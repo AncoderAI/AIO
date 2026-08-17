@@ -4,7 +4,6 @@ import type { AgentRpcManager } from './agent-rpc'
 import type { GitService } from './git'
 import type { ModelCatalogProvider } from './model-catalog'
 import type { PluginService } from './plugins'
-import type { PetService } from './pets'
 import type { PrimeProviderService } from './providers'
 import type { ProjectService } from './projects'
 import type { SettingsService } from './settings-schedules'
@@ -12,7 +11,6 @@ import type { AutomationService } from './schedules/service'
 import type { HeartbeatService } from './schedules/heartbeats'
 import type { SessionService } from './sessions'
 import type { TerminalService } from './terminal'
-import type { VoiceService } from './voice'
 import type { UpdateService } from './updates'
 import type { AgentBrowserService } from './browser/agent-service'
 import { requireExistingPath, requireRecord, requireString, requireWebUrl } from './validation'
@@ -34,8 +32,6 @@ interface Services {
   heartbeats: HeartbeatService
   schedules: AutomationService
   browser: AgentBrowserService
-  voice: VoiceService
-  pets: PetService
   /** OMP-harness counterparts; always constructed, even when the omp CLI is absent. */
   omp: HarnessServices
   /** Pi-harness counterparts; always constructed, even when the pi CLI is absent. */
@@ -348,18 +344,6 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   })
   handle('providers:respond-oauth', (_event, flowId, promptId, value) => services.providers.respondOAuth(flowId, promptId, value))
   handle('providers:cancel-oauth', (_event, flowId) => services.providers.cancelOAuth(flowId))
-
-  handle('voice:credential-status', () => services.voice.credentialStatus())
-  handle('voice:save-api-key', (_event, provider, apiKey) => services.voice.saveApiKey(provider, apiKey))
-  handle('voice:delete-api-key', (_event, provider) => services.voice.deleteApiKey(provider))
-  handle('voice:create-realtime-call', (_event, request) => services.voice.createRealtimeCall(request))
-  handle('voice:cancel-realtime-call', (_event, setupId) => services.voice.cancelRealtimeCall(setupId))
-  handle('voice:transcribe', (_event, request) => services.voice.transcribe(request))
-  handle('voice:test-self-hosted', (_event, request) => services.voice.testSelfHosted(request))
-  handle('voice:execute-tool', (_event, request, harness) => services.voice.executeTool(request, requireHarness(harness)))
-
-  handle('pets:list', () => services.pets.list())
-  handle('pets:sprite', (_event, id) => services.pets.sprite(id))
 
   handle('terminal:create', (event, options) => services.terminals.create(event.sender, options))
   handle('terminal:bind-session', (event, terminalId, sessionPath) => services.terminals.bindSession(event.sender, terminalId, sessionPath))

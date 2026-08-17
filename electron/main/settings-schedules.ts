@@ -2,7 +2,7 @@ import { session } from 'electron'
 import { isAbsolute } from 'node:path'
 import { BROWSER_PARTITION, HARNESS_IDS, INTERFACE_FONT_SCALES, type AppSettings } from '../../src/types/api'
 import type { JsonStateStore } from './store'
-import { isRecord, rejectUnknownKeys, requireBoolean, requireInteger, requireSelfHostedVoiceUrl, requireString, requireWebUrl } from './validation'
+import { isRecord, rejectUnknownKeys, requireBoolean, requireString, requireWebUrl } from './validation'
 
 export class SettingsService {
   constructor(
@@ -83,38 +83,6 @@ export class SettingsService {
         if (value !== 'inherit' && value !== 'always-ask' && value !== 'write' && value !== 'yolo') throw new TypeError('Invalid OMP approval mode')
         return value
       },
-      petEnabled: (value) => requireBoolean(value, 'petEnabled'),
-      petId: (value) => {
-        const id = requireString(value, 'petId', { min: 1, max: 128, trim: true })
-        if (!/^[a-z0-9][a-z0-9._/-]{0,127}$/i.test(id)) throw new TypeError('Invalid pet id')
-        return id
-      },
-      petSize: (value) => requireInteger(value, 'petSize', 50, 125),
-      voiceTranscriptionProvider: (value) => {
-        if (value !== 'openai-live' && value !== 'openai' && value !== 'groq' && value !== 'deepgram' && value !== 'self-hosted' && value !== 'local-whisper') throw new TypeError('Invalid voice transcription provider')
-        return value
-      },
-      voiceOpenAiLiveTranscriptionModel: (value) => this.voiceModel(value, 'voiceOpenAiLiveTranscriptionModel'),
-      voiceOpenAiTranscriptionModel: (value) => this.voiceModel(value, 'voiceOpenAiTranscriptionModel'),
-      voiceGroqTranscriptionModel: (value) => this.voiceModel(value, 'voiceGroqTranscriptionModel'),
-      voiceDeepgramTranscriptionModel: (value) => this.voiceModel(value, 'voiceDeepgramTranscriptionModel'),
-      voiceSelfHostedUrl: (value) => {
-        const url = requireString(value, 'voiceSelfHostedUrl', { max: 2_048, trim: true })
-        return url ? requireSelfHostedVoiceUrl(url) : ''
-      },
-      voiceSelfHostedModel: (value) => {
-        const model = requireString(value, 'voiceSelfHostedModel', { max: 128, trim: true })
-        if (model && !/^[a-z0-9][a-z0-9._:\/-]{0,127}$/i.test(model)) throw new TypeError('voiceSelfHostedModel is not valid')
-        return model
-      },
-      voiceLocalWhisperExecutable: (value) => requireString(value, 'voiceLocalWhisperExecutable', { max: 4_096, trim: true }),
-      voiceLocalWhisperModel: (value) => requireString(value, 'voiceLocalWhisperModel', { max: 4_096, trim: true }),
-      voiceRealtimeProvider: (value) => {
-        if (value !== 'openai' && value !== 'openai-codex') throw new TypeError('Invalid realtime voice provider')
-        return value
-      },
-      voiceRealtimeModel: (value) => this.voiceModel(value, 'voiceRealtimeModel'),
-      voiceRealtimeVoice: (value) => this.voiceModel(value, 'voiceRealtimeVoice'),
       disabledProviders: (value) => {
         if (!Array.isArray(value) || value.length > 128) throw new TypeError('disabledProviders must be a bounded array')
         return [...new Set(value.map((entry, index) => {
@@ -159,12 +127,6 @@ export class SettingsService {
     })
     await this.onDidUpdate(previous!, next)
     return next
-  }
-
-  private voiceModel(value: unknown, label: string): string {
-    const model = requireString(value, label, { min: 1, max: 128, trim: true })
-    if (!/^[a-z0-9][a-z0-9._:-]{0,127}$/i.test(model)) throw new TypeError(`${label} is not valid`)
-    return model
   }
 
   private disabledModels(value: unknown, label: string): string[] {

@@ -46,16 +46,6 @@ describe('preload project worktree bridge', () => {
     ])
   })
 
-  it('exposes fixed read-only pet IPC calls', async () => {
-    const api = electronMocks.api as { pets: { list(): Promise<unknown>; sprite(id: string): Promise<unknown> } }
-    await api.pets.list()
-    await api.pets.sprite('gooey-pi')
-    expect(electronMocks.ipcRenderer.invoke.mock.calls).toEqual([
-      ['pets:list'],
-      ['pets:sprite', 'gooey-pi'],
-    ])
-  })
-
   it('exposes update status, check, and consented download-and-install calls', async () => {
     const api = electronMocks.api as { updates: { getState(): Promise<unknown>; check(): Promise<unknown>; downloadAndInstall(): Promise<unknown> } }
     await api.updates.getState()

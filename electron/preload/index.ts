@@ -71,20 +71,6 @@ const api: PrimeWorkApi = {
     cancelOAuth: (flowId) => ipcRenderer.invoke('providers:cancel-oauth', flowId),
     onAuthEvent: (callback) => subscribe<ProviderAuthEvent>('providers:auth-event', callback),
   },
-  voice: {
-    credentialStatus: () => ipcRenderer.invoke('voice:credential-status'),
-    saveApiKey: (provider, apiKey) => ipcRenderer.invoke('voice:save-api-key', provider, apiKey),
-    deleteApiKey: (provider) => ipcRenderer.invoke('voice:delete-api-key', provider),
-    createRealtimeCall: (request) => ipcRenderer.invoke('voice:create-realtime-call', request),
-    cancelRealtimeCall: (setupId) => ipcRenderer.invoke('voice:cancel-realtime-call', setupId),
-    transcribe: (request) => ipcRenderer.invoke('voice:transcribe', request),
-    testSelfHosted: (request) => ipcRenderer.invoke('voice:test-self-hosted', request),
-    executeTool: (request, harness) => ipcRenderer.invoke('voice:execute-tool', request, harness),
-  },
-  pets: {
-    list: () => ipcRenderer.invoke('pets:list'),
-    sprite: (id) => ipcRenderer.invoke('pets:sprite', id),
-  },
   terminal: {
     create: (options) => ipcRenderer.invoke('terminal:create', options),
     bindSession: (terminalId, sessionPath) => ipcRenderer.invoke('terminal:bind-session', terminalId, sessionPath),

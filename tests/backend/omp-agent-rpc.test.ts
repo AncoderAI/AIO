@@ -234,7 +234,7 @@ describe('OMP RPC adapter argv', () => {
     expect(() => OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, approvalMode: 'sometimes' })).toThrow('Invalid approval mode')
   })
 
-  it('appends the enabled computer-use skill and forwards the scoped app extensions', () => {
+  it('forwards the scoped app extensions', () => {
     const environment = {
       PRIME_WORK_SCHEDULE_SKILL_PATH: '/skills/schedule.md',
       PRIME_WORK_BROWSER_SKILL_PATH: '/skills/browser.md',
@@ -242,11 +242,10 @@ describe('OMP RPC adapter argv', () => {
       PRIME_WORK_BROWSER_EXTENSION_PATH: '/extensions/browser.ts',
       PRIME_WORK_ASK_USER_EXTENSION_PATH: '/extensions/ask-user.ts',
       GOOEYPI_COLLABORATION_EXTENSION_PATH: '/extensions/collaboration.ts',
-      GOOEYPI_COMPUTER_USE_SKILL_PATH: '/skills/computer-use.md',
     } as NodeJS.ProcessEnv
     const args = OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, environment })
     expect(args).not.toContain('--skill')
-    expect(args).toContain('--append-system-prompt')
+    expect(args).not.toContain('--append-system-prompt')
     expect(args.slice(-8)).toEqual([
       '--extension', '/extensions/schedules.ts',
       '--extension', '/extensions/browser.ts',

@@ -366,17 +366,6 @@ export interface TerminalActiveContext { label: string; content: string; truncat
 export type MessageEnterAction = 'queue' | 'steer'
 export type PromptDeliveryIntent = 'queue' | 'steer'
 
-export interface PetDefinition {
-  /** Stable settings key. Codex pets are namespaced as codex/<folder>. */
-  id: string
-  /** Package manifest id, used to deduplicate bundled and Codex copies. */
-  petId: string
-  displayName: string
-  description: string
-  source: 'built-in' | 'codex'
-  kind: 'orb' | 'spritesheet'
-}
-
 export interface QueuedPrompt {
   id: string
   text: string
@@ -452,98 +441,6 @@ export interface AppSettings {
   activeHarness: HarnessId
   /** OMP tool-approval override; 'inherit' leaves OMP's own config in charge. */
   ompApprovalMode: OmpApprovalMode
-  /** Desktop companion shown above the workspace. */
-  petEnabled: boolean
-  /** Built-in or discovered pet selection id. */
-  petId: string
-  /** Desktop companion size as a percentage of its native workspace size. */
-  petSize: number
-  /** Speech-to-text path used by the composer microphone. */
-  voiceTranscriptionProvider: VoiceTranscriptionProvider
-  /** Provider model IDs stay configurable without exposing provider credentials. */
-  voiceOpenAiLiveTranscriptionModel: string
-  voiceOpenAiTranscriptionModel: string
-  voiceGroqTranscriptionModel: string
-  voiceDeepgramTranscriptionModel: string
-  /** User-managed OpenAI-compatible Parakeet or Whisper transcription server. */
-  voiceSelfHostedUrl: string
-  voiceSelfHostedModel: string
-  /** User-managed whisper.cpp installation for offline transcription. */
-  voiceLocalWhisperExecutable: string
-  voiceLocalWhisperModel: string
-  /** Authentication connection used by the realtime orb. */
-  voiceRealtimeProvider: VoiceRealtimeProvider
-  /** Realtime orb model and synthesized voice for the API-key connection. */
-  voiceRealtimeModel: string
-  voiceRealtimeVoice: string
-}
-
-export const VOICE_TRANSCRIPTION_PROVIDERS = ['openai-live', 'openai', 'groq', 'deepgram', 'self-hosted', 'local-whisper'] as const
-export type VoiceTranscriptionProvider = typeof VOICE_TRANSCRIPTION_PROVIDERS[number]
-export const VOICE_CREDENTIAL_PROVIDERS = ['openai', 'groq', 'deepgram', 'self-hosted'] as const
-export type VoiceCredentialProvider = typeof VOICE_CREDENTIAL_PROVIDERS[number]
-export const VOICE_REALTIME_PROVIDERS = ['openai', 'openai-codex'] as const
-export type VoiceRealtimeProvider = typeof VOICE_REALTIME_PROVIDERS[number]
-
-export interface VoiceCredentialStorageStatus {
-  available: boolean
-  message?: string
-}
-
-export interface VoiceCredentialStatus {
-  configured: Record<VoiceCredentialProvider, boolean>
-  source: Partial<Record<VoiceCredentialProvider, 'saved' | 'environment' | 'session'>>
-  storage: VoiceCredentialStorageStatus
-  codexSubscription: boolean
-}
-
-export type VoiceRealtimeCallRequest =
-  | { mode: 'conversation'; setupId: string; sdp: string; harness: HarnessId; projectId?: string }
-  | { mode: 'transcription'; sdp: string }
-
-export interface VoiceRealtimeCallResult {
-  sdp: string
-  protocol: 'openai' | 'codex-v3'
-}
-
-export interface VoiceTranscriptionRequest {
-  provider: Exclude<VoiceTranscriptionProvider, 'openai-live'>
-  audio: Uint8Array
-}
-
-export interface VoiceSelfHostedTestRequest {
-  url: string
-  model: string
-}
-
-export interface VoiceProjectSummary {
-  id: string
-  harness: HarnessId
-  name: string
-  lastOpenedAt: string
-}
-
-export interface VoiceTaskStarted {
-  projectId: string
-  projectName: string
-  harness: HarnessId
-  runtimeId: string
-  sessionId?: string
-  sessionFile: string
-  model?: Pick<PrimeModelDescriptor, 'key' | 'provider' | 'id' | 'name'>
-  reasoning?: PrimeThinkingLevel
-}
-
-export type VoiceToolRequest =
-  | { name: 'list_projects'; arguments: { query?: string } }
-  | { name: 'list_models'; arguments: { query?: string } }
-  | { name: 'start_task'; arguments: { project_id: string; prompt: string; title?: string; model?: string; reasoning?: string } }
-  | { name: 'get_local_context'; arguments: Record<string, never> }
-  | { name: 'search_web'; arguments: { query: string } }
-
-export interface VoiceToolResult {
-  output: string
-  task?: VoiceTaskStarted
 }
 
 export type ScheduleDefinitionStatus = 'active' | 'paused' | 'completed' | 'blocked'
@@ -727,20 +624,6 @@ export interface PrimeWorkApi {
     respondOAuth(flowId: string, promptId: string, value?: string): Promise<boolean>
     cancelOAuth(flowId: string): Promise<boolean>
     onAuthEvent(callback: (event: ProviderAuthEvent) => void): () => void
-  }
-  voice: {
-    credentialStatus(): Promise<VoiceCredentialStatus>
-    saveApiKey(provider: VoiceCredentialProvider, apiKey: string): Promise<VoiceCredentialStatus>
-    deleteApiKey(provider: VoiceCredentialProvider): Promise<VoiceCredentialStatus>
-    createRealtimeCall(request: VoiceRealtimeCallRequest): Promise<VoiceRealtimeCallResult>
-    cancelRealtimeCall(setupId: string): Promise<void>
-    transcribe(request: VoiceTranscriptionRequest): Promise<string>
-    testSelfHosted(request: VoiceSelfHostedTestRequest): Promise<boolean>
-    executeTool(request: VoiceToolRequest, harness: HarnessId): Promise<VoiceToolResult>
-  }
-  pets: {
-    list(): Promise<PetDefinition[]>
-    sprite(id: string): Promise<string | null>
   }
   terminal: {
     create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>

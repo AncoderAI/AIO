@@ -14,9 +14,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   interfaceFontScale: 110,
   activeHarness: 'omp',
   ompApprovalMode: 'inherit',
-  petEnabled: true,
-  petId: 'orb',
-  petSize: 75,
   sidebarOpen: true,
   inspectorOpen: true,
   showFileChangesPopup: true,
@@ -42,18 +39,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ompDisabledModels: [],
   piDisabledProviders: [],
   piDisabledModels: [],
-  voiceTranscriptionProvider: 'openai-live',
-  voiceOpenAiLiveTranscriptionModel: 'gpt-live-transcribe',
-  voiceOpenAiTranscriptionModel: 'gpt-4o-transcribe',
-  voiceGroqTranscriptionModel: 'whisper-large-v3-turbo',
-  voiceDeepgramTranscriptionModel: 'nova-3',
-  voiceSelfHostedUrl: '',
-  voiceSelfHostedModel: '',
-  voiceLocalWhisperExecutable: '',
-  voiceLocalWhisperModel: '',
-  voiceRealtimeProvider: 'openai',
-  voiceRealtimeModel: 'gpt-realtime-2.1',
-  voiceRealtimeVoice: 'marin',
 }
 
 export const SAMPLE_PROJECTS: ProjectRecord[] = [

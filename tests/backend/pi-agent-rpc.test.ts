@@ -117,7 +117,7 @@ describe('pi RPC adapter argv', () => {
     expect(PI_RPC_ADAPTER.buildStartArgs({ ...baseInput, approvalMode: 'yolo' })).toEqual(['--mode', 'rpc'])
   })
 
-  it('injects only the enabled computer-use skill and forwards the scoped app extensions', () => {
+  it('forwards the scoped app extensions', () => {
     const environment = {
       PRIME_WORK_SCHEDULE_SKILL_PATH: '/skills/schedule.md',
       PRIME_WORK_BROWSER_SKILL_PATH: '/skills/browser.md',
@@ -126,11 +126,10 @@ describe('pi RPC adapter argv', () => {
       PRIME_WORK_ASK_USER_EXTENSION_PATH: '/extensions/ask-user.ts',
       GOOEYPI_COLLABORATION_EXTENSION_PATH: '/extensions/collaboration.ts',
       GOOEYPI_PI_FAST_MODE_EXTENSION_PATH: '/extensions/pi-fast-mode.ts',
-      GOOEYPI_COMPUTER_USE_SKILL_PATH: '/skills/computer-use.md',
     } as NodeJS.ProcessEnv
     const args = PI_RPC_ADAPTER.buildStartArgs({ ...baseInput, environment })
-    expect(args.slice(-12)).toEqual([
-      '--skill', '/skills/computer-use.md',
+    expect(args).not.toContain('--skill')
+    expect(args.slice(-10)).toEqual([
       '--extension', '/extensions/pi-fast-mode.ts',
       '--extension', '/extensions/schedules.ts',
       '--extension', '/extensions/browser.ts',

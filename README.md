@@ -33,16 +33,24 @@
 
 ### 环境要求
 
-- Node **24.15.0**（见 `.nvmrc`）
-- 已安装并登录的 omp
+需要 Node.js 24.15.0 or newer and npm 12.0.2 or newer。仓库在 `.nvmrc` 里锁定了 24.15.0，配合
+[nvm](https://github.com/nvm-sh/nvm) 可以直接选中：
 
 ```bash
-nvm use            # 24.15.0
+nvm install && nvm use
+npm run toolchain:bootstrap
+```
+
+`toolchain:bootstrap` 会校验仓库内置 npm 归档的大小与 SHA-512，install-time lifecycle scripts disabled
+离线装进 invoked npm's configured global prefix，再核对 CLI 与两个工具版本是否与 `package.json`、
+`.nvmrc` 一致。这一步只在 CI 或需要固定 npm 版本时必要；本地开发通常直接用系统里已装好的 npm 即可跳过。
+
+```bash
 npm install
 npm run dev
 ```
 
-安装 omp：
+另需一份已安装并登录的 omp：
 
 ```bash
 curl -fsSL https://omp.sh/install | sh
@@ -77,6 +85,11 @@ npm run typecheck && npm test && npm run check
 
 `docs/` 下其余文件为上游文档，逐步替换中；我们自己的文档统一放在 `docs/ancoder/`，
 以便与上游做 cherry-pick 时不冲突。
+
+## 安全
+
+疑似安全漏洞请遵循[security policy](.github/SECURITY.md)，不要公开发布敏感细节；
+完整技术安全模型见 [docs/security.md](docs/security.md)。
 
 ## License
 

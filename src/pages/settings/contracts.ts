@@ -1,6 +1,6 @@
 import type { AppMeta, AppSettings } from '@/types/api'
 
-export type SettingsSection = 'general' | 'appearance' | 'agent' | 'providers' | 'voice' | 'pets' | 'browser' | 'terminal' | 'privacy' | 'about'
+export type SettingsSection = 'general' | 'appearance' | 'agent' | 'providers' | 'browser' | 'terminal' | 'privacy' | 'about'
 
 export type SettingsUpdate = (patch: Partial<AppSettings>) => Promise<void> | void
 
@@ -45,19 +45,4 @@ export const SETTINGS_FIELD_SECTIONS = {
   piDisabledModels: 'providers',
   activeHarness: 'agent',
   ompApprovalMode: 'agent',
-  petEnabled: 'pets',
-  petId: 'pets',
-  petSize: 'pets',
-  voiceTranscriptionProvider: 'voice',
-  voiceOpenAiLiveTranscriptionModel: 'voice',
-  voiceOpenAiTranscriptionModel: 'voice',
-  voiceGroqTranscriptionModel: 'voice',
-  voiceDeepgramTranscriptionModel: 'voice',
-  voiceSelfHostedUrl: 'voice',
-  voiceSelfHostedModel: 'voice',
-  voiceLocalWhisperExecutable: 'voice',
-  voiceLocalWhisperModel: 'voice',
-  voiceRealtimeProvider: 'voice',
-  voiceRealtimeModel: 'voice',
-  voiceRealtimeVoice: 'voice',
 } as const satisfies Record<keyof AppSettings, SettingsSection>

@@ -1,4 +1,4 @@
-import { ArrowUp, AtSign, Brain, Check, ChevronDown, Clock3, Command, Edit3, FolderGit2, Gauge, ImageIcon, LoaderCircle, MessageCirclePlus, Mic, Paperclip, Plus, Square, SquareTerminal, Trash2, X, Zap } from 'lucide-react'
+import { ArrowUp, AtSign, Brain, Check, ChevronDown, Clock3, Command, Edit3, FolderGit2, Gauge, ImageIcon, MessageCirclePlus, Paperclip, Plus, Square, SquareTerminal, Trash2, X, Zap } from 'lucide-react'
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type {
@@ -10,7 +10,6 @@ import type {
   PrimeModelDescriptor,
   PrimeProviderDescriptor,
   PrimeThinkingLevel,
-  PrimeWorkApi,
   PromptDeliveryIntent,
   PromptImage,
   QueuedPrompt,
@@ -18,7 +17,6 @@ import type {
   SkillRecord,
   TerminalPromptContext,
   TerminalSelectionContext,
-  VoiceTranscriptionProvider,
 } from '@/types/api'
 import { appendAnnotationsToPrompt } from '@/lib/browser-annotations'
 import { appendCapabilityRouting } from '@/lib/capability-mentions'
@@ -27,7 +25,6 @@ import { appendSessionRouting, findSessionMentions } from '@/lib/session-mention
 import { takeComposerDraft } from '@/lib/composer-draft'
 import { messageActionForKey } from '@/lib/message-shortcuts'
 import { useComposerImages } from '@/hooks/useComposerImages'
-import { useDictation } from '@/hooks/useDictation'
 import { IconButton, SelectControl } from './ui'
 
 interface ComposerProps {
@@ -52,8 +49,6 @@ interface ComposerProps {
   /** Primary action for Enter; Ctrl/Cmd+Enter selects the opposite action. */
   messageEnterAction?: MessageEnterAction
   contextUsage?: PrimeContextUsage
-  voice?: PrimeWorkApi['voice'] | null
-  transcriptionProvider?: VoiceTranscriptionProvider
   skills: SkillRecord[]
   /** Other sidebar sessions in the active project, available as @title references. */
   sessions?: SessionRecord[]
@@ -133,8 +128,6 @@ export const Composer = memo(function Composer({
   imageInputSupported,
   messageEnterAction = 'queue',
   contextUsage,
-  voice,
-  transcriptionProvider = 'openai-live',
   skills,
   sessions = [],
   annotations = EMPTY_ANNOTATIONS,
@@ -171,7 +164,6 @@ export const Composer = memo(function Composer({
   const [creatingWorktree, setCreatingWorktree] = useState(false)
   const [worktreeBranch, setWorktreeBranch] = useState('')
   const [worktreeError, setWorktreeError] = useState('')
-  const dictation = useDictation(voice, transcriptionProvider, setAttachmentError)
   const menuId = useId()
   const worktreeMenuId = useId()
   const menuRef = useRef<HTMLDivElement>(null)
@@ -352,15 +344,6 @@ export const Composer = memo(function Composer({
       submittingRef.current = false
       if (mountedRef.current) textareaRef.current?.focus()
     }
-  }
-
-  const finishDictation = async (send: boolean) => {
-    const transcript = await dictation.finish()
-    if (!transcript) return
-    const next = value.trimEnd() ? `${value.trimEnd()} ${transcript}` : transcript
-    setValue(next)
-    if (send) await submit('queue', next)
-    else requestAnimationFrame(() => textareaRef.current?.focus())
   }
 
   const insertAtCaret = (textarea: HTMLTextAreaElement, text: string) => {
@@ -814,7 +797,7 @@ export const Composer = memo(function Composer({
             </div>
           </div>
           <div className="composer__actions">
-            {dictation.state === 'connecting' || dictation.state === 'recording' ? <button type="button" className="context-usage-dial context-usage-dial--cancel" aria-label="Cancel dictation" title="Cancel dictation" onClick={dictation.cancel}><X size={14} /></button> : <span
+            <span
               className={`context-usage-dial ${contextPercent === null ? 'is-unavailable' : contextPercent >= 95 ? 'is-critical' : contextPercent >= 80 ? 'is-warning' : ''}`}
               role="meter"
               tabIndex={0}
@@ -828,19 +811,8 @@ export const Composer = memo(function Composer({
               style={contextStyle}
             >
               <span>{contextDisplayPercent ?? '—'}</span>
-            </span>}
-            <button
-              type="button"
-              className={`dictation-button ${dictation.state === 'recording' ? 'is-recording' : ''}`}
-              aria-label={dictation.state === 'recording' ? 'Stop and transcribe dictation' : dictation.state === 'connecting' ? 'Connecting microphone' : dictation.state === 'transcribing' ? 'Transcribing dictation' : 'Start dictation'}
-              disabled={!voice || loading || disabled || submitting || dictation.state === 'connecting' || dictation.state === 'transcribing'}
-              onClick={() => { if (dictation.state === 'recording') void finishDictation(false); else void dictation.start() }}
-            >
-              {dictation.state === 'recording' ? <Square size={10} fill="currentColor" /> : dictation.state === 'connecting' || dictation.state === 'transcribing' ? <LoaderCircle className="is-spinning" size={15} /> : <Mic size={15} />}
-            </button>
-            {dictation.state === 'recording' ? (
-              <button type="button" className="send-button" aria-label="Transcribe and send message" onClick={() => void finishDictation(true)}><ArrowUp size={17} /></button>
-            ) : busy ? (
+            </span>
+            {busy ? (
               <button type="button" className="send-button send-button--stop" aria-label="Stop Prime" onClick={() => void onStop()}>
                 <Square size={10} fill="currentColor" aria-hidden="true" />
               </button>

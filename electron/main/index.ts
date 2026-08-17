@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, Menu, nativeTheme, protocol, safeStorage, session, shell, webContents } from 'electron'
+import { app, BrowserWindow, dialog, Menu, nativeTheme, protocol, session, shell, webContents } from 'electron'
 import type { BrowserWindowConstructorOptions, Input, WebContents } from 'electron'
 import { extname, isAbsolute, join, relative, resolve, win32 as win32Path } from 'node:path'
 import { readFile } from 'node:fs/promises'
@@ -14,12 +14,11 @@ import { installCrashGuards } from './crash-guard'
 import { GitService } from './git'
 import { isTrustedRendererUrl, registerIpc, type IpcRegistration } from './ipc'
 import { HarnessDiscoveryService, reconcileActiveHarness } from './harness-discovery'
-import { beginProcessShutdown, runProcess, stopChildProcesses } from './process-utils'
+import { beginProcessShutdown, stopChildProcesses } from './process-utils'
 import { PluginService, beginPluginDiscoveryShutdown } from './plugins'
 import { PrimeProviderService } from './providers'
 import { OmpModelCatalogService } from './providers-omp'
 import { PiModelCatalogService } from './providers-pi'
-import { PetService } from './pets'
 import { ProjectService } from './projects'
 import { SettingsService } from './settings-schedules'
 import { ScheduledRunExecutor } from './schedules/executor'
@@ -35,8 +34,6 @@ import { ompSessionServiceOptions } from './sessions/omp'
 import { piSessionServiceOptions } from './sessions/pi'
 import { type JsonStateStore, openDesktopStateStore, StateCompatibilityError, StateMigrationError } from './store'
 import { TerminalService } from './terminal'
-import { VoiceService, voiceSecretStorageStatus } from './voice'
-import { isAllowedRendererAudioPermission } from './voice-permissions'
 import { createManualUpdateCheck, getAutoUpdater, UpdateService } from './updates'
 
 protocol.registerSchemesAsPrivileged([{ scheme: 'prime-work', privileges: { standard: true, secure: true, supportFetchAPI: true } }])
@@ -713,29 +710,6 @@ async function bootstrap(): Promise<void> {
     () => downloads?.cancelAll(true),
     (previous, next) => backgroundMode?.applySettings(previous, next),
   )
-  const voice = new VoiceService({
-    secretPath: join(app.getPath('userData'), 'voice-secrets.json'),
-    secretCodec: {
-      status: () => voiceSecretStorageStatus(
-        process.platform,
-        safeStorage.isEncryptionAvailable(),
-        process.platform === 'linux' ? safeStorage.getSelectedStorageBackend() : undefined,
-      ),
-      encrypt: (value) => safeStorage.encryptString(value),
-      decrypt: (value) => safeStorage.decryptString(value),
-    },
-    settings: () => stateStore.getSettings(),
-    projects: { prime: projects, omp: ompProjects, pi: piProjects },
-    agents: { prime: agents, omp: ompManager, pi: piManager },
-    catalogs: { prime: providers, omp: ompCatalog, pi: piCatalog },
-    codexVoiceAuth: () => providers.codexVoiceAuth(),
-    codexVoiceConfigured: () => providers.codexVoiceConfigured(),
-    runProcess,
-  })
-  const pets = new PetService({
-    builtInRoot: app.isPackaged ? join(process.resourcesPath, 'pets') : join(app.getAppPath(), 'assets', 'pets'),
-    codexRoot: join(homedir(), '.codex', 'pets'),
-  })
   const browserProfile = session.fromPartition(BROWSER_PARTITION)
   browserProfile.on('will-download', (event, item, owner) => downloads?.handle(event, item, owner, settings.get().browserAskForDownloads))
   const scheduleSkillPath = app.isPackaged
@@ -987,7 +961,7 @@ async function bootstrap(): Promise<void> {
   }
   trustedRendererUrl = resolveRendererUrl()
   ipc = registerIpc({
-    meta, refreshHarnesses, projects, sessions, agents, terminals, git, plugins, providers, settings, updates, heartbeats, schedules, browser: browserService, voice, pets,
+    meta, refreshHarnesses, projects, sessions, agents, terminals, git, plugins, providers, settings, updates, heartbeats, schedules, browser: browserService,
     popupApplicationMenu, setTitleBarTheme,
     omp: { projects: ompProjects, sessions: ompSessions, agents: ompManager, catalog: ompCatalog, plugins: ompPlugins },
     pi: { projects: piProjects, sessions: piSessions, agents: piManager, catalog: piCatalog, plugins: piPlugins },
@@ -1058,12 +1032,8 @@ else void app.whenReady().then(async () => {
     if (!startInBackground) app.dock?.setIcon(appIconPath())
   }
   const browserSession = session.defaultSession
-  browserSession.setPermissionRequestHandler((contents, permission, callback, details) => {
-    const mediaTypes = permission === 'media' && 'mediaTypes' in details ? details.mediaTypes : undefined
-    callback(permission === 'media' && isAllowedRendererAudioPermission(contents.getURL(), contents.mainFrame.url, trustedRendererUrl, mediaTypes))
-  })
-  browserSession.setPermissionCheckHandler((contents, permission, _origin, details) => Boolean(contents && permission === 'media' && details.isMainFrame
-    && isAllowedRendererAudioPermission(contents.getURL(), contents.mainFrame.url, trustedRendererUrl, details.mediaType ? [details.mediaType] : undefined)))
+  browserSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  browserSession.setPermissionCheckHandler(() => false)
   const browserProfile = session.fromPartition(BROWSER_PARTITION)
   browserProfile.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
   browserProfile.setPermissionCheckHandler(() => false)

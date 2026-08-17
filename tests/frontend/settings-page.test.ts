@@ -173,21 +173,6 @@ describe('settings field ownership', () => {
       piDisabledModels: 'providers',
       activeHarness: 'agent',
       ompApprovalMode: 'agent',
-      petEnabled: 'pets',
-      petId: 'pets',
-      petSize: 'pets',
-      voiceTranscriptionProvider: 'voice',
-      voiceOpenAiLiveTranscriptionModel: 'voice',
-      voiceOpenAiTranscriptionModel: 'voice',
-      voiceGroqTranscriptionModel: 'voice',
-      voiceDeepgramTranscriptionModel: 'voice',
-      voiceSelfHostedUrl: 'voice',
-      voiceSelfHostedModel: 'voice',
-      voiceLocalWhisperExecutable: 'voice',
-      voiceLocalWhisperModel: 'voice',
-      voiceRealtimeProvider: 'voice',
-      voiceRealtimeModel: 'voice',
-      voiceRealtimeVoice: 'voice',
     })
   })
 })

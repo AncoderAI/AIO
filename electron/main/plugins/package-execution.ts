@@ -19,7 +19,6 @@ function isNpmRegistrySource(source: string): boolean {
 
 function requireSecurePackageTransport(url: URL): void {
   if (url.protocol === 'git:') throw new TypeError('git:// package sources are not allowed; use HTTPS or SSH')
-  // Match the existing self-hosted voice contract: plaintext HTTP is local-only.
   if (url.protocol === 'http:' && !isLoopbackHostname(url.hostname)) throw new TypeError('Remote package sources must use HTTPS or SSH; plain HTTP is allowed only on this computer')
 }
 

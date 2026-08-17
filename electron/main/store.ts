@@ -130,21 +130,6 @@ export function defaultSettings(): AppSettings {
     piDisabledModels: [],
     activeHarness: 'omp',
     ompApprovalMode: 'inherit',
-    petEnabled: true,
-    petId: 'orb',
-    petSize: 75,
-    voiceTranscriptionProvider: 'openai-live',
-    voiceOpenAiLiveTranscriptionModel: 'gpt-live-transcribe',
-    voiceOpenAiTranscriptionModel: 'gpt-4o-transcribe',
-    voiceGroqTranscriptionModel: 'whisper-large-v3-turbo',
-    voiceDeepgramTranscriptionModel: 'nova-3',
-    voiceSelfHostedUrl: '',
-    voiceSelfHostedModel: '',
-    voiceLocalWhisperExecutable: '',
-    voiceLocalWhisperModel: '',
-    voiceRealtimeProvider: 'openai',
-    voiceRealtimeModel: 'gpt-realtime-2.1',
-    voiceRealtimeVoice: 'marin',
   }
 }
 
@@ -255,21 +240,6 @@ function parseSettings(value: unknown, legacyState = false): AppSettings {
     piDisabledModels: parseDisabledModels(value.piDisabledModels, defaults.piDisabledModels),
     activeHarness,
     ompApprovalMode: value.ompApprovalMode === 'inherit' || value.ompApprovalMode === 'always-ask' || value.ompApprovalMode === 'write' || value.ompApprovalMode === 'yolo' ? value.ompApprovalMode : defaults.ompApprovalMode,
-    petEnabled: typeof value.petEnabled === 'boolean' ? value.petEnabled : defaults.petEnabled,
-    petId: boundedString(value.petId, 128) && /^[a-z0-9][a-z0-9._/-]{0,127}$/i.test(value.petId) ? value.petId : defaults.petId,
-    petSize: Number.isInteger(value.petSize) && (value.petSize as number) >= 50 && (value.petSize as number) <= 125 ? value.petSize as number : defaults.petSize,
-    voiceTranscriptionProvider: value.voiceTranscriptionProvider === 'openai-live' || value.voiceTranscriptionProvider === 'openai' || value.voiceTranscriptionProvider === 'groq' || value.voiceTranscriptionProvider === 'deepgram' || value.voiceTranscriptionProvider === 'self-hosted' || value.voiceTranscriptionProvider === 'local-whisper' ? value.voiceTranscriptionProvider : defaults.voiceTranscriptionProvider,
-    voiceOpenAiLiveTranscriptionModel: boundedString(value.voiceOpenAiLiveTranscriptionModel, 128) ? value.voiceOpenAiLiveTranscriptionModel : defaults.voiceOpenAiLiveTranscriptionModel,
-    voiceOpenAiTranscriptionModel: boundedString(value.voiceOpenAiTranscriptionModel, 128) ? value.voiceOpenAiTranscriptionModel : defaults.voiceOpenAiTranscriptionModel,
-    voiceGroqTranscriptionModel: boundedString(value.voiceGroqTranscriptionModel, 128) ? value.voiceGroqTranscriptionModel : defaults.voiceGroqTranscriptionModel,
-    voiceDeepgramTranscriptionModel: boundedString(value.voiceDeepgramTranscriptionModel, 128) ? value.voiceDeepgramTranscriptionModel : defaults.voiceDeepgramTranscriptionModel,
-    voiceSelfHostedUrl: boundedString(value.voiceSelfHostedUrl, 2_048, true) ? value.voiceSelfHostedUrl : defaults.voiceSelfHostedUrl,
-    voiceSelfHostedModel: boundedString(value.voiceSelfHostedModel, 128, true) ? value.voiceSelfHostedModel : defaults.voiceSelfHostedModel,
-    voiceLocalWhisperExecutable: boundedString(value.voiceLocalWhisperExecutable, 4096, true) ? value.voiceLocalWhisperExecutable : defaults.voiceLocalWhisperExecutable,
-    voiceLocalWhisperModel: boundedString(value.voiceLocalWhisperModel, 4096, true) ? value.voiceLocalWhisperModel : defaults.voiceLocalWhisperModel,
-    voiceRealtimeProvider: value.voiceRealtimeProvider === 'openai' || value.voiceRealtimeProvider === 'openai-codex' ? value.voiceRealtimeProvider : defaults.voiceRealtimeProvider,
-    voiceRealtimeModel: boundedString(value.voiceRealtimeModel, 128) ? value.voiceRealtimeModel : defaults.voiceRealtimeModel,
-    voiceRealtimeVoice: boundedString(value.voiceRealtimeVoice, 64) ? value.voiceRealtimeVoice : defaults.voiceRealtimeVoice,
   }
 }
 

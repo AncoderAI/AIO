@@ -650,12 +650,10 @@ test.describe('Prime Work desktop smoke', () => {
   test('loads the sandboxed preload bridge and hermetic service data', async () => {
     const bridge = await page.evaluate(() => {
       const prime = (window as typeof window & { prime?: Record<string, unknown> }).prime
-      const voice = prime?.voice
-      return { type: typeof prime, groups: prime ? Object.keys(prime).sort() : [], voiceMethods: voice && typeof voice === 'object' ? Object.keys(voice).sort() : [] }
+      return { type: typeof prime, groups: prime ? Object.keys(prime).sort() : [] }
     })
     expect(bridge.type).toBe('object')
-    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'git', 'heartbeats', 'pets', 'plugins', 'projects', 'providers', 'schedules', 'sessions', 'settings', 'terminal', 'updates', 'voice'])
-    expect(bridge.voiceMethods).toContain('testSelfHosted')
+    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'git', 'heartbeats', 'plugins', 'projects', 'providers', 'schedules', 'sessions', 'settings', 'terminal', 'updates'])
     const updateMenu = await app!.evaluate(({ Menu }) => {
       const parents = Menu.getApplicationMenu()?.items ?? []
       const parent = parents.find((item) => item.submenu?.items.some((child) => child.label === 'Check for Updates…'))
@@ -664,14 +662,6 @@ test.describe('Prime Work desktop smoke', () => {
     expect(updateMenu.found).toBe(true)
     expect(updateMenu.parent).toBe(updateMenu.platform === 'darwin' ? 'GooeyPi' : 'Help')
     await expect(page.evaluate(() => window.prime.updates.getState())).resolves.toMatchObject({ phase: 'unsupported' })
-    const credentialStatus = await page.evaluate(() => window.prime.voice.credentialStatus())
-    expect(typeof credentialStatus.storage.available).toBe('boolean')
-    if (!credentialStatus.storage.available) expect(credentialStatus.storage.message).toMatch(/secure|credential|keyring|kwallet/i)
-    const invalidSelfHostedTest = await page.evaluate(async () => {
-      try { await window.prime.voice.testSelfHosted({ url: '', model: '' }); return '' }
-      catch (error) { return String(error) }
-    })
-    expect(invalidSelfHostedTest).toMatch(/too short|Invalid URL/)
     await expect.poll(() => app!.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().every((window) => !window.isVisible()))).toBe(true)
     await expect(page.getByRole('button', { name: 'Prime Work — switch harness' })).toBeVisible()
     await expect(page.locator('.sidebar__brand small')).toHaveText('Work')
@@ -707,64 +697,6 @@ test.describe('Prime Work desktop smoke', () => {
 
     await expect(page.getByRole('heading', { name: 'Startup & background' })).toBeVisible()
   })
-
-  test('uses the persisted selected pet for realtime voice after a full restart', async () => {
-    const desktopPet = page.getByRole('button', { name: /Orb, draggable GooeyPi pet/ })
-    await expect(desktopPet).toBeVisible()
-    await desktopPet.hover()
-    await expect(desktopPet).not.toHaveAttribute('title')
-    await expect(page.locator('.desktop-pet__name')).toHaveCount(0)
-    const idlePetGap = await page.locator('.desktop-pet').evaluate((surface) => {
-      const avatar = surface.querySelector<HTMLElement>('.desktop-pet__avatar')!.getBoundingClientRect()
-      const waveform = surface.querySelector<HTMLButtonElement>('[aria-label="Open realtime voice"]')!.getBoundingClientRect()
-      return waveform.top - avatar.bottom
-    })
-    expect(idlePetGap).toBeGreaterThanOrEqual(-8)
-    expect(idlePetGap).toBeLessThanOrEqual(1)
-    await page.locator('.title-toolbar').getByRole('button', { name: 'Open realtime voice' }).click()
-    await expect(page.getByRole('complementary', { name: 'Realtime voice session' })).toBeVisible()
-    await expect(page.getByRole('button', { name: /Orb, draggable GooeyPi pet/ })).toBeVisible()
-    await expect(page.locator('.voice-orb')).toHaveCount(0)
-    await page.getByRole('complementary', { name: 'Realtime voice session' }).getByRole('button', { name: 'Close realtime voice' }).click()
-
-    await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
-    await page.getByRole('button', { name: 'Pets', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Pets', exact: true })).toBeVisible()
-    await expect(page.getByRole('radio', { name: /^Orb Built/ })).toBeChecked()
-    await page.getByRole('radio', { name: /^GooeyPi Built/ }).click()
-    await expect(page.getByRole('radio', { name: /^GooeyPi Built/ })).toBeChecked()
-    await expect(page.getByRole('heading', { name: 'Codex Pets' })).toBeVisible()
-    const showPet = page.getByRole('checkbox', { name: 'Show desktop pet' })
-    await showPet.focus()
-    await showPet.press('Space')
-    await expect(showPet).not.toBeChecked()
-    await expect(page.locator('.desktop-pet')).toHaveCount(0)
-    await expect.poll(() => JSON.parse(readFileSync(join(fixtureRoot, 'user-data', CURRENT_DESKTOP_STATE_FILENAME), 'utf8')).settings).toMatchObject({ petEnabled: false, petId: 'gooey-pi' })
-
-    await closeHermeticApp(app)
-    app = undefined
-    if (!currentFixture) throw new Error('Missing hermetic fixture for relaunch')
-    app = await electron.launch({
-      args: ['.', `--user-data-dir=${currentFixture.userData}`],
-      cwd: process.cwd(),
-      env: hermeticEnvironment(currentFixture.home, currentFixture.executable, currentFixture.ompExecutable, currentFixture.piExecutable, false) as Record<string, string>,
-      timeout: 20_000,
-    })
-    app.context().on('page', attachDiagnostics)
-    for (const target of app.windows()) attachDiagnostics(target)
-    page = await app.firstWindow({ timeout: 15_000 })
-    attachDiagnostics(page)
-    await expect(page.locator('.app-shell')).toHaveAttribute('data-ready', 'true', { timeout: 20_000 })
-
-    await expect(page.locator('.desktop-pet')).toHaveCount(0)
-    await page.locator('.session-row-wrap').filter({ hasText: 'Hermetic desktop fixture' }).locator('.session-row').click()
-    await page.locator('.title-toolbar').getByRole('button', { name: 'Open realtime voice' }).click()
-    const realtimePet = page.getByRole('complementary', { name: 'Realtime voice session' })
-    await expect(realtimePet.getByRole('button', { name: /GooeyPi, draggable GooeyPi pet/ })).toBeVisible()
-    await expect(realtimePet.locator('.pet-sprite img')).toBeVisible()
-    await expect(page.locator('.voice-orb')).toHaveCount(0)
-  })
-
   test('switches to OMP Work and lists the OMP session catalog, then returns to Prime', async () => {
     await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
     await page.getByRole('menuitemradio', { name: /OMP Work/ }).click()
@@ -801,33 +733,16 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.getByRole('button', { name: 'Prime Work — switch harness' })).toBeVisible()
     await expect(page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' })).toBeVisible()
   })
-
-  test('closes realtime voice before switching harnesses', async () => {
-    await page.locator('.title-toolbar').getByRole('button', { name: 'Open realtime voice' }).click()
-    const petSurface = page.locator('.desktop-pet')
-    await expect(petSurface.getByRole('button', { name: 'Mute realtime voice' })).toBeVisible()
-    await expect(page.locator('.voice-orb')).toHaveCount(0)
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /OMP Work/ }).click()
-    await expect(petSurface.getByRole('button', { name: 'Mute realtime voice' })).toHaveCount(0)
-    await expect(petSurface.getByRole('button', { name: 'Open realtime voice' })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'OMP Work — switch harness' })).toBeVisible()
-  })
-
   test('persists a desktop-only OMP provider toggle and removes its models from the picker', async () => {
     await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
     await page.getByRole('menuitemradio', { name: /OMP Work/ }).click()
     await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
     await page.getByRole('button', { name: 'Providers', exact: true }).click()
-    const voiceModelsBefore = await page.evaluate(async () => JSON.parse((await window.prime.voice.executeTool({ name: 'list_models', arguments: {} }, 'omp')).output) as { models: Array<{ name: string }> })
-    expect(voiceModelsBefore.models.map((model) => model.name).sort()).toEqual(['Claude Fixture', 'GPT Fixture'])
     const anthropic = page.getByRole('checkbox', { name: 'Show anthropic provider' })
     await expect(anthropic).toBeChecked()
     await page.getByTitle('Hide provider in OMP').filter({ has: anthropic }).click()
     await expect(anthropic).not.toBeChecked()
     await expect.poll(() => JSON.parse(readFileSync(join(fixtureRoot, 'user-data', CURRENT_DESKTOP_STATE_FILENAME), 'utf8')).settings.ompDisabledProviders).toEqual(['anthropic'])
-    const voiceModelsAfter = await page.evaluate(async () => JSON.parse((await window.prime.voice.executeTool({ name: 'list_models', arguments: {} }, 'omp')).output) as { models: Array<{ name: string }> })
-    expect(voiceModelsAfter.models.map((model) => model.name)).toEqual(['GPT Fixture'])
 
     await page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' }).click()
     const modelPicker = page.getByRole('combobox', { name: 'Model' })
@@ -863,8 +778,6 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(groups.nth(0)).toContainText('Claude Fixture')
     await expect(groups.nth(1)).toContainText('GPT Fixture')
 
-    const voiceModels = await page.evaluate(async () => JSON.parse((await window.prime.voice.executeTool({ name: 'list_models', arguments: {} }, 'omp')).output) as { models: Array<{ name: string }> })
-    expect(voiceModels.models.map((model) => model.name)).toEqual(['Claude Fixture'])
     await page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' }).click()
     const modelPicker = page.getByRole('combobox', { name: 'Model' })
     await expect(modelPicker.locator('option', { hasText: 'GPT Fixture' })).toHaveCount(0)
