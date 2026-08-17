@@ -1,191 +1,83 @@
-# GooeyPi
+# AncoderWork
 
-GooeyPi is a desktop workspace for [Pi](https://pi.dev/), [OMP](https://github.com/can1357/oh-my-pi), and [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent). It gives all three coding agents the same friendly interface on macOS, Linux, and Windows while leaving each harness in charge of its own models, logins, and saved sessions.
+**一个 [oh-my-pi (omp)](https://github.com/can1357/oh-my-pi) 的桌面客户端，把「技能」做成主界面。**
 
-<img width="2234" height="1332" alt="GooeyPi desktop workspace" src="https://github.com/user-attachments/assets/864ff0e1-71cc-49da-955f-f226710ef890" />
+- 面向**有技能资产、想分发给团队**的人：技能库、来源与优先级可视化、一键启停、打包分发。
+- 面向**不熟悉终端**的人：图形化安装、登录引导、目录授权、看得懂的权限开关。
 
-## Three harnesses, one workspace
+> 状态：**Sprint 0（基线搭建）已完成**，尚未发布可用版本。
+> 开发计划见 [`docs/ancoder/ITERATION_PLAN.md`](docs/ancoder/ITERATION_PLAN.md)。
 
-Use the switcher in the top-left corner to move between Pi Work, OMP Work, and Prime Work. GooeyPi detects the harnesses installed on your computer and shows the ones that are ready. You can refresh detection or set a custom executable path in Settings.
+---
 
-Each harness keeps its own projects, sessions, model list, provider visibility, and running work. Switching harnesses changes the workspace without stopping work already running in another one.
+## 为什么是 omp
 
-You only need one harness to get started:
+- 技能体系最完整：`SKILL.md` 目录发现，多来源（`.omp` / `~/.claude/skills` / `.agents` /
+  `codex` / plugin 内置 / GitHub）带优先级去重，模型侧按需通过 `skill://` 读取正文。
+- 原生兼容 Claude Code 的技能格式——已有的 `~/.claude/skills` 开箱即用。
+- 嵌入接口完备：`omp --mode rpc` 是有完整规范的 NDJSON over stdio 协议，不需要 pty 抓屏。
+- MIT 协议，官方提供各平台单文件二进制。
 
-- [Pi](https://pi.dev/) is the base coding-agent harness in the Pi family.
-- [OMP](https://github.com/can1357/oh-my-pi) adds its own plugins, commands, and approval controls.
-- [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) adds Prime's provider integrations and native heartbeats.
+## 项目关系
 
-## What you can do
+本项目 fork 自 [am-will/gooey-pi](https://github.com/am-will/gooey-pi)（MIT），
+上游是「Pi / OMP / Prime Agent 三后端通用工作台」，我们收敛为 **omp 单后端 + 技能优先**。
+详见 [`NOTICE.md`](NOTICE.md)。
 
-### Work with agents
+视觉参考 [DeepSeek Harness Desktop](https://github.com/anywhere-labs/deepseek-harness-desktop)，
+设计规范见 [`docs/ancoder/design-system.md`](docs/ancoder/design-system.md)。
 
-- Stream conversations with Markdown, reasoning summaries, tool activity, retries, and context compaction.
-- Choose a model, reasoning level, and Fast mode when the selected model supports it.
-- Queue a follow-up or steer an agent while it is working.
-- Paste or drop PNG, JPEG, GIF, and WebP images into a prompt when the model supports vision.
-- Resume, rename, search, and archive persistent sessions.
-- See running, finished, failed, and waiting-for-input work in one Activity view, then clear items you have handled.
+---
 
-### Keep projects organized
+## 开发
 
-- Add local folders and reopen sessions grouped by project.
-- Search projects, chats, and branches from the sidebar.
-- Switch between linked Git worktrees from the composer.
-- Create a branch worktree and open it as a new GooeyPi workspace.
-- Mention another top-level session with `@session`, copy its UUID, or let agents create and message model-selected sessions for parallel work.
+### 环境要求
 
-### Use the built-in coding workspace
-
-- Review Git status and diffs, stage or unstage files, restore changes with confirmation, and commit without leaving the app.
-- Browse project files and reveal them in your system file manager.
-- Open multiple terminal tabs for a session. Highlight terminal output to attach it to the next prompt.
-- Open the right-hand Summary, Changes, Browser, or Files panel whenever you need it.
-
-### Browse with shared context
-
-- Use an isolated in-app browser with an address bar, navigation history, downloads, and an external-browser handoff.
-- Point at page elements and add notes. GooeyPi attaches those annotations to your next message.
-- Enable browser control so an agent can open and operate its own tabs. You can watch its cursor and work in the same tabs when you want to take over.
-
-### Automate repeat work
-
-- Create one-time or recurring schedules for the active harness.
-- Pick the project or existing session, model, reasoning level, timezone, and Fast mode.
-- Run a schedule immediately, pause or resume it, and inspect the result and run history.
-- Manage Prime heartbeats alongside GooeyPi schedules when Prime Agent exposes them.
-- On macOS, opt in under **Settings → General** to keep scheduled work running from the menu bar after closing the window, and optionally launch GooeyPi in the background at login. The packaged app also accepts `--background` to start without opening its window.
-
-### Add capabilities
-
-The Capabilities page brings together packages, plugins, extensions, skills, prompts, and MCP servers. GooeyPi can manage local stdio MCP definitions for OMP and adapter-enabled Pi. Network MCP and authentication stay under the selected harness's direct control; those entries are visible but read-only in GooeyPi, with bounded definition-only removal available for cleanup. MCP discovery has an independent 2,500-definition-per-settings-file limit and reports an explicit warning when that limit is exceeded, so unrelated capabilities cannot hide supported MCP rows.
-
-GooeyPi also ships optional capabilities for:
-
-- Let an agent ask you a small set of questions in a native dialog.
-- Give agents controlled access to the in-app browser.
-- Use TryCUA computer control when the separate CUA Driver is installed.
-
-Ask User and computer control are off by default. You can enable, disable, or remove capabilities from the app.
-
-### Talk instead of type
-
-- Dictate prompts with OpenAI, Groq, Deepgram, or a local `whisper.cpp` installation.
-- Open the realtime voice companion to search, discuss work, and start a task in the currently selected harness.
-- Choose an animated desktop pet that reacts while an agent works and carries the realtime voice controls. GooeyPi includes the Orb and GooeyPi pets and can discover compatible Codex pets.
-
-### Make it comfortable
-
-- Choose a light, dark, or system theme and adjust the interface text size.
-- Reduce motion, resize the workspace panels, or let them become overlays in a narrow window.
-- Use keyboard navigation and the command palette for common actions.
-
-## Get started
-
-1. Install Pi, OMP, Prime Agent, or any combination of the three.
-2. Sign in or configure a model provider through each harness's own CLI.
-3. Download GooeyPi from [GitHub Releases](https://github.com/am-will/gooey-pi/releases), or run it from source.
-4. Add a project folder and start a session.
-
-GooeyPi checks common install locations automatically. If a harness is missing, open **Settings → Harness** to refresh detection or choose its executable.
-
-GitHub Releases provides a DMG and ZIP for macOS, common Linux package formats plus AppImage, and a Windows installer and ZIP.
-
-Harness provider credentials stay with the harness. Optional voice keys are encrypted with the operating system's secure storage, and local `whisper.cpp` dictation needs no API key.
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=am-will%2Fgooey-pi&type=date&legend=top-left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=am-will/gooey-pi&type=date&theme=dark&legend=top-left&sealed_token=Gyqf4f7-dQQMVcOLDzasYvuEMUjpCSlTbbitvVvzi1dyMJRIttzqLWN-D1cijN9r-TqFj2A-ibdETPCeMHGsKGYRJrAzd9VflC7tpdapc0tRiSBi6qrSJQ" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=am-will/gooey-pi&type=date&legend=top-left&sealed_token=Gyqf4f7-dQQMVcOLDzasYvuEMUjpCSlTbbitvVvzi1dyMJRIttzqLWN-D1cijN9r-TqFj2A-ibdETPCeMHGsKGYRJrAzd9VflC7tpdapc0tRiSBi6qrSJQ" />
-    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=am-will/gooey-pi&type=date&legend=top-left&sealed_token=Gyqf4f7-dQQMVcOLDzasYvuEMUjpCSlTbbitvVvzi1dyMJRIttzqLWN-D1cijN9r-TqFj2A-ibdETPCeMHGsKGYRJrAzd9VflC7tpdapc0tRiSBi6qrSJQ" />
-  </picture>
-</a>
-
-## Run from source
-
-You will need Node.js 24.15.0 or newer and npm 12.0.2 or newer. The repository pins Node.js 24.15.0 in `.nvmrc`; with [nvm](https://github.com/nvm-sh/nvm), you can select it with:
+- Node **24.15.0**（见 `.nvmrc`）
+- 已安装并登录的 omp
 
 ```bash
-nvm install && nvm use
-npm run toolchain:bootstrap
-```
-
-The bootstrap command verifies the exact size and SHA-512 of the checked-in npm archive, then installs it offline with install-time lifecycle scripts disabled into the invoked npm's configured global prefix, verifies the installed CLI and both tool versions against `package.json` and `.nvmrc`, and makes its shim available to subsequent GitHub Actions steps before dependencies are installed.
-
-```bash
+nvm use            # 24.15.0
 npm install
 npm run dev
 ```
 
-If `node_modules/electron/dist` is missing after installation, fetch Electron's platform binary before starting the app:
+安装 omp：
 
 ```bash
-node node_modules/electron/install.js
-npm run dev
+curl -fsSL https://omp.sh/install | sh
 ```
 
-`npm install --ignore-scripts` skips both Electron's platform download and the native dependency rebuild, so it is not enough on its own for running GooeyPi from source. If you used it, the recovery sequence below runs those two steps explicitly.
+### 常用命令
 
-`node-pty` is a native dependency. If Electron cannot rebuild it with your default Python environment, point npm at a Python installation with the required build tools:
+| 命令 | 说明 |
+| --- | --- |
+| `npm run dev` | 启动开发环境（electron-vite） |
+| `npm run typecheck` | 4 个 tsconfig 的类型检查 |
+| `npm test` | vitest 单元与集成测试 |
+| `npm run check` | lint + 格式检查 |
+| `npm run package:mac` | 产出 macOS 安装包 |
+
+### 提交前
 
 ```bash
-export npm_config_python=/path/to/python3
-npm install --ignore-scripts
-node node_modules/electron/install.js
-npx electron-builder install-app-deps
+npm run typecheck && npm test && npm run check
 ```
 
-## Keyboard shortcuts
+---
 
-Use `⌘` on macOS and `Ctrl` on Linux or Windows.
+## 文档
 
-| Shortcut | Action |
-|---|---|
-| `⌘/Ctrl+N` | New session |
-| `⌘/Ctrl+K` | Command palette |
-| `⌘/Ctrl+B` | Toggle the project sidebar |
-| `⌘/Ctrl+Shift+B` | Open the browser |
-| `⌘/Ctrl+J` | Toggle the terminal |
-| `⌘/Ctrl+,` | Open Settings |
-| `Enter` | Queue a message while the agent is working |
-| `⌘/Ctrl+Enter` | Steer the current turn while the agent is working |
-| `Shift+Enter` | Add a new line |
-| `Esc` | Close the active menu, dialog, or overlay |
+| 文档 | 内容 |
+| --- | --- |
+| [开发迭代实施计划](docs/ancoder/ITERATION_PLAN.md) | Sprint 划分、验收条件、风险登记册 |
+| [设计规范](docs/ancoder/design-system.md) | 配色、布局、组件规则（DSH 风格取样） |
+| [裁剪方案](docs/ancoder/trim-plan.md) | 三后端收敛为 omp 单后端的执行方案 |
+| [上游 README](docs/ancoder/upstream-README.md) | 保留的 gooey-pi 原始说明，供对照 |
 
-The Queue and Steer shortcuts can be swapped in **Settings → Harness → Message shortcuts**.
-
-## Local data and safety
-
-GooeyPi is built around local projects and local harness sessions. It does not rewrite session history or take ownership of Pi, OMP, or Prime Agent credentials.
-
-Remote pages open in a separate browser profile with Node access disabled. Project paths and desktop actions are checked in the main process, and third-party capabilities still run with your operating-system permissions. Review packages, commands, MCP servers, and projects before allowing them to act.
-
-For suspected vulnerabilities, follow the [security policy](.github/SECURITY.md) and do not post sensitive details publicly. See [docs/security.md](docs/security.md) for the full technical security model.
-
-## Development checks
-
-Run these before submitting a code change:
-
-```bash
-npm run typecheck
-npm run check
-npm test
-npm run test:e2e
-npm run build
-```
-
-To make an installable local QA build, run the command for your operating system:
-
-```bash
-npm run package:mac:local-qa
-npm run package:linux:local-qa
-npm run package:win:local-qa
-```
-
-Build packages on their target operating system so native dependencies match the release.
+`docs/` 下其余文件为上游文档，逐步替换中；我们自己的文档统一放在 `docs/ancoder/`，
+以便与上游做 cherry-pick 时不冲突。
 
 ## License
 
-GooeyPi is released under the permissive [MIT License](LICENSE). See the [license text](LICENSE) for details.
+MIT，见 [`LICENSE`](LICENSE) 与 [`NOTICE.md`](NOTICE.md)。
