@@ -5,7 +5,6 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HarnessId } from '../../src/types/api'
-import { HARNESS_SHORT_NAMES } from '../../src/lib/harness'
 import App from '../../src/App'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -86,7 +85,6 @@ const expectedOrder = [
   'New session',
   'Open Projects',
   'Open Activity',
-  'Open Scheduled',
   'Open Capabilities',
   'Toggle browser',
   'Toggle terminal',
@@ -95,7 +93,7 @@ const expectedOrder = [
 ]
 
 describe.each<HarnessId>(['prime', 'omp', 'pi'])('command palette for %s', (harness) => {
-  it('keeps Scheduled searchable and activatable by keyboard and pointer', async () => {
+  it('keeps Activity searchable and activatable by keyboard and pointer', async () => {
     harnessState.activeHarness = harness
     await act(async () => { root.render(<App />) })
 
@@ -106,17 +104,16 @@ describe.each<HarnessId>(['prime', 'omp', 'pi'])('command palette for %s', (harn
     expect(options.map((option) => option.querySelector('strong')?.textContent)).toEqual(expectedOrder)
     expect(options[0].getAttribute('aria-selected')).toBe('true')
 
-    await search(input, 'scheduled')
+    await search(input, 'activity')
     options = commandOptions(dialog)
-    expect(options.map((option) => option.querySelector('strong')?.textContent)).toEqual(['Open Scheduled'])
+    expect(options.map((option) => option.querySelector('strong')?.textContent)).toEqual(['Open Activity'])
     expect(options[0].getAttribute('aria-selected')).toBe('true')
 
     await act(async () => {
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
     })
     expect(document.body.querySelector('[role="dialog"][aria-label="Command palette"]')).toBeNull()
-    await waitFor(() => [...document.body.querySelectorAll('h1')].find((heading) => heading.textContent === 'Scheduled'))
-    expect(document.body.textContent).toContain(`Unattended ${HARNESS_SHORT_NAMES[harness]} work`)
+    await waitFor(() => [...document.body.querySelectorAll('h1')].find((heading) => heading.textContent === 'Activity'))
 
     await act(async () => {
       container.querySelector<HTMLButtonElement>('.sidebar__primary button[title="Projects"]')!.click()
@@ -126,14 +123,13 @@ describe.each<HarnessId>(['prime', 'omp', 'pi'])('command palette for %s', (harn
     dialog = await openPalette()
     input = dialog.querySelector<HTMLInputElement>('[role="combobox"]')!
     await waitFor(() => document.activeElement === input ? input : null)
-    const scheduled = commandOptions(dialog).find((option) => option.textContent?.includes('Open Scheduled'))!
+    const activity = commandOptions(dialog).find((option) => option.textContent?.includes('Open Activity'))!
     await act(async () => {
-      scheduled.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+      activity.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
     })
-    expect(scheduled.getAttribute('aria-selected')).toBe('true')
-    await act(async () => { scheduled.click() })
+    expect(activity.getAttribute('aria-selected')).toBe('true')
+    await act(async () => { activity.click() })
     expect(document.body.querySelector('[role="dialog"][aria-label="Command palette"]')).toBeNull()
-    await waitFor(() => [...document.body.querySelectorAll('h1')].find((heading) => heading.textContent === 'Scheduled'))
-    expect(document.body.textContent).toContain(`Unattended ${HARNESS_SHORT_NAMES[harness]} work`)
+    await waitFor(() => [...document.body.querySelectorAll('h1')].find((heading) => heading.textContent === 'Activity'))
   })
 })

@@ -12,7 +12,6 @@ import {
 } from '../../electron/main/agent-rpc/runtime'
 import { RPC_READ_FRAME_LIMIT_BYTES } from '../../electron/main/jsonl-limits'
 import { OmpModelCatalogService, MAX_CATALOG_PROVIDERS } from '../../electron/main/providers-omp'
-import { ScheduledRunExecutor } from '../../electron/main/schedules/executor'
 import type { PrimeModelDescriptor } from '../../src/types/api'
 import { waitUntil } from '../helpers/wait'
 
@@ -356,12 +355,9 @@ describe('OMP RPC handshake', () => {
     const fake = fakeOmpAgent({ catalogModels: models })
     const catalog = new OmpModelCatalogService(fake.executable)
     const manager = ompManager(fake.executable, { providers: catalog })
-    const schedules = new ScheduledRunExecutor({} as never, {} as never, manager, catalog, () => new Set(), () => new Set())
     const retainedExecution = { model: 'provider-000/model', thinking: 'off', speed: 'normal' } as const
     const omittedExecution = { model: 'provider-256/model', thinking: 'off', speed: 'normal' } as const
 
-    await expect(schedules.validateExecution(retainedExecution)).resolves.toBeUndefined()
-    await expect(schedules.validateExecution(omittedExecution)).rejects.toThrow(/not found in the OMP catalog/)
     await expect(manager.start({ cwd: fake.cwd, model: omittedExecution.model })).rejects.toThrow(/not found in the OMP catalog/)
     expect(manager.list()).toEqual([])
 

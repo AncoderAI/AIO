@@ -6,7 +6,7 @@
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
-export type WorkspaceView = 'session' | 'projects' | 'activity' | 'scheduled' | 'plugins' | 'settings'
+export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'settings'
 export type InspectorTab = 'summary' | 'changes' | 'browser' | 'files'
 export type SessionStatus = 'idle' | 'running' | 'waiting' | 'complete' | 'failed' | 'unknown'
 
@@ -443,105 +443,6 @@ export interface AppSettings {
   ompApprovalMode: OmpApprovalMode
 }
 
-export type ScheduleDefinitionStatus = 'active' | 'paused' | 'completed' | 'blocked'
-export type ScheduleRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'skipped' | 'interrupted' | 'cancelled'
-export type ScheduleCreatedBy = 'user' | 'agent'
-
-export type ScheduleTarget =
-  | { kind: 'project'; projectId: string }
-  | { kind: 'session'; projectId: string; sessionId: string }
-
-export type ScheduleTiming =
-  | { kind: 'once'; at: string }
-  | { kind: 'rrule'; dtstartLocal: string; timeZone: string; rrule: string }
-
-export interface ScheduleExecution {
-  model: 'auto' | string
-  thinking: 'auto' | PrimeThinkingLevel
-  speed: 'normal' | 'fast'
-}
-
-export interface ScheduleRunRecord {
-  id: string
-  taskId: string
-  taskRevision: number
-  trigger: 'scheduled' | 'manual'
-  scheduledFor: string
-  queuedAt: string
-  startedAt?: string
-  finishedAt?: string
-  status: ScheduleRunStatus
-  execution: ScheduleExecution
-  sessionId?: string
-  sessionFile?: string
-  error?: string
-  skippedCount?: number
-}
-
-export interface AutomationScheduleRecord {
-  schemaVersion: 1
-  id: string
-  /** Harness that owns the target, model catalog, and runtime for every run. */
-  harness: HarnessId
-  revision: number
-  title: string
-  prompt: string
-  target: ScheduleTarget
-  timing: ScheduleTiming
-  execution: ScheduleExecution
-  status: ScheduleDefinitionStatus
-  createdBy: ScheduleCreatedBy
-  createdAt: string
-  updatedAt: string
-  nextRunAt?: string
-  blockedReason?: string
-  runs: ScheduleRunRecord[]
-}
-
-export interface ScheduleInput {
-  title?: string
-  prompt: string
-  target: ScheduleTarget
-  timing: ScheduleTiming
-  execution: ScheduleExecution
-  createdBy?: ScheduleCreatedBy
-}
-
-export interface SchedulePatch {
-  revision: number
-  title?: string
-  prompt?: string
-  target?: ScheduleTarget
-  timing?: ScheduleTiming
-  execution?: ScheduleExecution
-}
-
-export interface SchedulePreview {
-  timing: ScheduleTiming
-  occurrences: string[]
-}
-
-export interface ScheduleChangeEvent {
-  taskId?: string
-  reason: 'created' | 'updated' | 'deleted' | 'run'
-}
-
-export interface NativeHeartbeatRecord {
-  id: string
-  source: 'heartbeat' | 'rlm_heartbeat'
-  status: 'active' | 'paused'
-  prompt: string
-  schedule: string
-  sessionId: string
-  sessionFile: string
-  activeSessionId: string
-  deliveryMode?: 'steer' | 'follow_up'
-  nextRunAt?: string
-  lastRunAt?: string
-  label?: string
-  runtimeId?: string
-}
-
 /** One agent-controlled browser tab. The registry lives in the main process; the renderer hosts the webview guests and mirrors this state. */
 export interface AgentBrowserTabRecord {
   tabId: string
@@ -658,22 +559,6 @@ export interface PrimeWorkApi {
     onChanged(callback: (state: AgentBrowserState) => void): () => void
     onPointer(callback: (event: AgentBrowserPointerEvent) => void): () => void
     onActivity(callback: (event: AgentBrowserActivityEvent) => void): () => void
-  }
-  heartbeats: {
-    list(): Promise<NativeHeartbeatRecord[]>
-    manage(id: string, action: 'pause' | 'resume' | 'stop'): Promise<NativeHeartbeatRecord | null>
-  }
-  schedules: {
-    list(harness?: HarnessId): Promise<AutomationScheduleRecord[]>
-    get(id: string): Promise<AutomationScheduleRecord>
-    preview(timing: ScheduleTiming, count?: number): Promise<SchedulePreview>
-    create(input: ScheduleInput, harness?: HarnessId): Promise<AutomationScheduleRecord>
-    update(id: string, patch: SchedulePatch): Promise<AutomationScheduleRecord>
-    pause(id: string): Promise<AutomationScheduleRecord>
-    resume(id: string): Promise<AutomationScheduleRecord>
-    delete(id: string): Promise<boolean>
-    runNow(id: string): Promise<ScheduleRunRecord>
-    onChanged(callback: (event: ScheduleChangeEvent) => void): () => void
   }
 }
 

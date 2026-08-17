@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OmpExtensionApi as BrowserExtensionApi } from '../../assets/extensions/omp-work-browser'
-import type { OmpExtensionApi as ScheduleExtensionApi } from '../../assets/extensions/omp-work-schedules'
 import type { OmpExtensionApi as AskUserExtensionApi } from '../../assets/extensions/omp-work-ask-user'
 import type { OmpExtensionApi as CollaborationExtensionApi } from '../../assets/extensions/omp-work-collaboration'
 
@@ -51,13 +50,6 @@ async function loadBrowserExtension() {
   return (await import('../../assets/extensions/omp-work-browser')).default
 }
 
-async function loadScheduleExtension() {
-  vi.resetModules()
-  vi.stubEnv('PRIME_WORK_SCHEDULE_URL', 'http://127.0.0.1:1/')
-  vi.stubEnv('PRIME_WORK_SCHEDULE_TOKEN', 'token')
-  return (await import('../../assets/extensions/omp-work-schedules')).default
-}
-
 describe('extensions on a base pi host (no injected pi.typebox)', () => {
   it('browser extension registers the full tool surface with host-resolved schemas', async () => {
     const factory = await loadBrowserExtension()
@@ -99,25 +91,6 @@ describe('extensions on a base pi host (no injected pi.typebox)', () => {
     const { tools, pi } = piHost()
     await factory(pi as unknown as BrowserExtensionApi)
     expect(tools).toHaveLength(0)
-  })
-
-  it('schedules extension registers the full tool surface with host-resolved schemas', async () => {
-    const factory = await loadScheduleExtension()
-    const { tools, pi } = piHost()
-    await factory(pi as unknown as ScheduleExtensionApi)
-    expect(tools.map((tool) => tool.name)).toEqual([
-      'scheduled_tasks_list',
-      'scheduled_task_create_once',
-      'scheduled_task_create_recurring',
-      'scheduled_task_update',
-      'scheduled_task_manage',
-    ])
-    const manage = schemaOf(tools.find((tool) => tool.name === 'scheduled_task_manage')!)
-    expect(manage.required).toEqual(['id', 'action'])
-    expect(manage.properties.action.enum).toEqual(['pause', 'resume', 'run_now', 'delete'])
-    const createOnce = schemaOf(tools.find((tool) => tool.name === 'scheduled_task_create_once')!)
-    expect(createOnce.required).toEqual(['prompt', 'at'])
-    expect(createOnce.properties.target.enum).toEqual(['current_project', 'current_session'])
   })
 
   it('ask-user extension registers ask_user with host-resolved schemas', async () => {

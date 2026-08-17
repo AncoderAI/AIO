@@ -8,7 +8,6 @@ const englishCatalog = {
   'common.reload': 'Reload GooeyPi',
   'nav.projects': 'Projects',
   'nav.activity': 'Activity',
-  'nav.scheduled': 'Scheduled',
   'nav.capabilities': 'Capabilities',
   'nav.settings': 'Settings',
   'settings.sections': 'Settings sections',
@@ -51,7 +50,6 @@ export type ResolvedLocale = 'en' | 'zh-CN'
 const simplifiedChineseCatalog: Partial<Record<MessageKey, Message>> = {
   'nav.projects': '项目',
   'nav.activity': '动态',
-  'nav.scheduled': '定时任务',
   'nav.capabilities': '功能',
   'nav.settings': '设置',
   'settings.sections': '设置分类',

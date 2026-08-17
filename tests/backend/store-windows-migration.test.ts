@@ -82,7 +82,6 @@ function expectCompletedTombstone(path: string): { backupFile: string | null; re
 function expectReleasedLegacyReaderHasNoAuthority(path: string): void {
   const legacyReader = new JsonStateStore(path)
   expect(legacyReader.snapshot().projects).toEqual([])
-  expect(legacyReader.snapshot().schedules).toEqual([])
 }
 
 describe('Windows desktop-state compatibility protocol', () => {

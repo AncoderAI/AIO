@@ -472,15 +472,12 @@ describe('bootstrap critical path', () => {
           onEvent: (callback: typeof agentEvent) => { agentEvent = callback; return () => undefined },
         },
         app: { getMeta: async () => ({ version: '1', platform: 'darwin', arch: 'arm64', primeAvailable: true }) },
-        schedules: { list: async () => [] },
       } as unknown as PrimeWorkApi
       const runtimeIdRef = { current: runtime.runtimeId as string | null }
       const runtimeSessionsRef = { current: new Map([[runtime.runtimeId, session.filePath]]) }
       const runtimeOwnerRef = { current: null }
       const workspaceRef = { current: { generation: 0, project, session, cwd: project.path, sessionFile: session.filePath } }
       const setProjects = vi.fn()
-      const setSchedules = vi.fn()
-      const setScheduleError = vi.fn()
       const activateWorkspace = () => 0
       const attachRuntime = vi.fn()
       const reportError = vi.fn()
@@ -499,8 +496,6 @@ describe('bootstrap critical path', () => {
           bridge,
           setProjects,
           setSessions,
-          setSchedules,
-          setScheduleError,
           runtimeSessionsRef,
           workspaceRef,
           activateWorkspace,
@@ -561,15 +556,12 @@ describe('bootstrap critical path', () => {
       sessions: { list: async () => [session], onChanged: () => () => undefined },
       agent: { list: () => runtimes.promise },
       app: { getMeta: async () => ({ version: '1', platform: 'darwin', arch: 'arm64', primeAvailable: true }) },
-      schedules: { list: async () => [] },
     } as unknown as PrimeWorkApi
     const workspaceRef = { current: { generation: 0 } as { generation: number; project?: ProjectRecord; session?: SessionRecord; cwd?: string; sessionFile?: string } }
     const activated: Array<{ project?: ProjectRecord; session?: SessionRecord }> = []
     const attached: RuntimeInfo[] = []
     const setProjects = vi.fn()
     const setSessions = vi.fn()
-    const setSchedules = vi.fn()
-    const setScheduleError = vi.fn()
     const runtimeSessionsRef = { current: new Map<string, string>() }
     const reportError = vi.fn()
     const activateWorkspace = (nextProject?: ProjectRecord, nextSession?: SessionRecord) => {
@@ -581,7 +573,7 @@ describe('bootstrap critical path', () => {
     let initialized = false
     function BootstrapProbe() {
       const result = useBootstrap({
-        bridge, setProjects, setSessions, setSchedules, setScheduleError,
+        bridge, setProjects, setSessions,
         runtimeSessionsRef, workspaceRef,
         activateWorkspace, attachRuntime, reportError,
       })
@@ -604,20 +596,17 @@ describe('bootstrap critical path', () => {
       sessions: { list: async () => [session], onChanged: () => () => undefined },
       agent: { list: () => runtimes.promise },
       app: { getMeta: async () => ({ version: '1', platform: 'darwin', arch: 'arm64', primeAvailable: true }) },
-      schedules: { list: async () => [] },
     } as unknown as PrimeWorkApi
     const runtimeSessionsRef = { current: new Map<string, string>() }
     const workspaceRef = { current: { generation: 0 } }
     const setProjects = vi.fn()
     const setSessions = vi.fn()
-    const setSchedules = vi.fn()
-    const setScheduleError = vi.fn()
     const attachRuntime = vi.fn()
     const reportError = vi.fn()
     const activateWorkspace = () => 1
     function BootstrapProbe() {
       useBootstrap({
-        bridge, setProjects, setSessions, setSchedules, setScheduleError,
+        bridge, setProjects, setSessions,
         runtimeSessionsRef, workspaceRef,
         activateWorkspace, attachRuntime, reportError,
       })

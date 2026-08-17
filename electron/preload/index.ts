@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, PrimeEventEnvelope, PrimeWorkApi, ProviderAuthEvent, ScheduleChangeEvent, SessionChangeEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, PrimeEventEnvelope, PrimeWorkApi, ProviderAuthEvent, SessionChangeEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
 function subscribe<T>(channel: string, callback: (payload: T) => void): () => void {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
@@ -115,22 +115,6 @@ const api: PrimeWorkApi = {
     onChanged: (callback) => subscribe<AgentBrowserState>('browser:changed', callback),
     onPointer: (callback) => subscribe<AgentBrowserPointerEvent>('browser:pointer', callback),
     onActivity: (callback) => subscribe<AgentBrowserActivityEvent>('browser:activity', callback),
-  },
-  heartbeats: {
-    list: () => ipcRenderer.invoke('heartbeats:list'),
-    manage: (id, action) => ipcRenderer.invoke('heartbeats:manage', id, action),
-  },
-  schedules: {
-    list: (harness) => ipcRenderer.invoke('schedules:list', harness),
-    get: (id) => ipcRenderer.invoke('schedules:get', id),
-    preview: (timing, count) => ipcRenderer.invoke('schedules:preview', timing, count),
-    create: (input, harness) => ipcRenderer.invoke('schedules:create', input, harness),
-    update: (id, patch) => ipcRenderer.invoke('schedules:update', id, patch),
-    pause: (id) => ipcRenderer.invoke('schedules:pause', id),
-    resume: (id) => ipcRenderer.invoke('schedules:resume', id),
-    delete: (id) => ipcRenderer.invoke('schedules:delete', id),
-    runNow: (id) => ipcRenderer.invoke('schedules:run-now', id),
-    onChanged: (callback) => subscribe<ScheduleChangeEvent>('schedules:changed', callback),
   },
 }
 

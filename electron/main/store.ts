@@ -3,8 +3,7 @@ import { mkdirSync, readFileSync, renameSync, statSync } from 'node:fs'
 import { open, rename, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
-import { INTERFACE_FONT_SCALES, PRIME_THINKING_LEVELS, type AppSettings, type HarnessId, type ProjectRecord, type ScheduleExecution, type AutomationScheduleRecord, type ScheduleRunRecord, type ScheduleTarget, type ScheduleTiming } from '../../src/types/api'
-import { normalizeScheduleRunHistory } from './schedules/retention'
+import { INTERFACE_FONT_SCALES, type AppSettings, type HarnessId, type ProjectRecord } from '../../src/types/api'
 import { isRecord } from './validation'
 
 export interface FolderIdentity {
@@ -24,7 +23,6 @@ export interface DesktopState {
   settings: AppSettings
   archivedSessions: string[]
   dismissedProjectPaths: string[]
-  schedules: AutomationScheduleRecord[]
 }
 
 export const CURRENT_DESKTOP_STATE_FILENAME = 'prime-work-state-v4.json'
@@ -134,7 +132,7 @@ export function defaultSettings(): AppSettings {
 }
 
 function defaultState(): DesktopState {
-  return { version: CURRENT_DESKTOP_STATE_VERSION, projects: [], settings: defaultSettings(), archivedSessions: [], dismissedProjectPaths: [], schedules: [] }
+  return { version: CURRENT_DESKTOP_STATE_VERSION, projects: [], settings: defaultSettings(), archivedSessions: [], dismissedProjectPaths: [] }
 }
 
 /** Versions 1 and 2 predate harness scoping, so only an absent value migrates to Prime. */
@@ -250,90 +248,6 @@ function parseDisabledModels(value: unknown, fallback: string[]): string[] {
   )))].slice(0, 5_000)
 }
 
-const THINKING_LEVELS: ReadonlySet<string> = new Set(['auto', ...PRIME_THINKING_LEVELS])
-const RUN_STATUSES = new Set(['queued', 'running', 'succeeded', 'failed', 'skipped', 'interrupted', 'cancelled'])
-const SCHEDULE_STATUSES = new Set(['active', 'paused', 'completed', 'blocked'])
-
-function boundedString(value: unknown, max: number, allowEmpty = false): value is string {
-  return typeof value === 'string' && value.length <= max && (allowEmpty || value.trim().length > 0)
-}
-
-function parseScheduleTarget(value: unknown): ScheduleTarget | null {
-  if (!isRecord(value) || !boundedString(value.projectId, 256)) return null
-  if (value.kind === 'project') return { kind: 'project', projectId: value.projectId }
-  if (value.kind === 'session' && boundedString(value.sessionId, 256)) return { kind: 'session', projectId: value.projectId, sessionId: value.sessionId }
-  return null
-}
-
-function parseScheduleTiming(value: unknown): ScheduleTiming | null {
-  if (!isRecord(value)) return null
-  if (value.kind === 'once' && validDate(value.at)) return { kind: 'once', at: value.at }
-  if (value.kind === 'rrule' && boundedString(value.dtstartLocal, 64) && boundedString(value.timeZone, 128) && boundedString(value.rrule, 2_048)) {
-    return { kind: 'rrule', dtstartLocal: value.dtstartLocal, timeZone: value.timeZone, rrule: value.rrule }
-  }
-  return null
-}
-
-function parseScheduleExecution(value: unknown): ScheduleExecution | null {
-  if (!isRecord(value) || !boundedString(value.model, 512) || !THINKING_LEVELS.has(String(value.thinking))) return null
-  if (value.speed !== 'normal' && value.speed !== 'fast') return null
-  return { model: value.model, thinking: value.thinking as ScheduleExecution['thinking'], speed: value.speed }
-}
-
-function parseScheduleRun(value: unknown): ScheduleRunRecord | null {
-  if (!isRecord(value) || !boundedString(value.id, 256) || !boundedString(value.taskId, 256)) return null
-  if (!Number.isSafeInteger(value.taskRevision) || Number(value.taskRevision) < 1 || !RUN_STATUSES.has(String(value.status))) return null
-  if ((value.trigger !== 'scheduled' && value.trigger !== 'manual') || !validDate(value.scheduledFor) || !validDate(value.queuedAt)) return null
-  const execution = parseScheduleExecution(value.execution)
-  if (!execution) return null
-  return {
-    id: value.id,
-    taskId: value.taskId,
-    taskRevision: Number(value.taskRevision),
-    trigger: value.trigger,
-    scheduledFor: value.scheduledFor,
-    queuedAt: value.queuedAt,
-    startedAt: validDate(value.startedAt) ? value.startedAt : undefined,
-    finishedAt: validDate(value.finishedAt) ? value.finishedAt : undefined,
-    status: value.status as ScheduleRunRecord['status'],
-    execution,
-    sessionId: boundedString(value.sessionId, 256) ? value.sessionId : undefined,
-    sessionFile: boundedString(value.sessionFile, 4_096) ? value.sessionFile : undefined,
-    error: boundedString(value.error, 4_000, true) ? value.error : undefined,
-    skippedCount: Number.isSafeInteger(value.skippedCount) && Number(value.skippedCount) > 0 ? Number(value.skippedCount) : undefined,
-  }
-}
-
-function parseSchedule(value: unknown, preHarnessState: boolean): AutomationScheduleRecord | null {
-  if (!isRecord(value) || value.schemaVersion !== 1 || !boundedString(value.id, 256)) return null
-  if (!Number.isSafeInteger(value.revision) || Number(value.revision) < 1 || !boundedString(value.title, 200) || !boundedString(value.prompt, 1024 * 1024)) return null
-  const target = parseScheduleTarget(value.target)
-  const timing = parseScheduleTiming(value.timing)
-  const execution = parseScheduleExecution(value.execution)
-  const harness = parseHarness(value.harness, preHarnessState)
-  if (!target || !timing || !execution || !harness || !SCHEDULE_STATUSES.has(String(value.status))) return null
-  if ((value.createdBy !== 'user' && value.createdBy !== 'agent') || !validDate(value.createdAt) || !validDate(value.updatedAt)) return null
-  const runs = Array.isArray(value.runs) ? value.runs.map(parseScheduleRun).filter((run): run is ScheduleRunRecord => run !== null) : []
-  return {
-    schemaVersion: 1,
-    id: value.id,
-    harness,
-    revision: Number(value.revision),
-    title: value.title,
-    prompt: value.prompt,
-    target,
-    timing,
-    execution,
-    status: value.status as AutomationScheduleRecord['status'],
-    createdBy: value.createdBy,
-    createdAt: value.createdAt,
-    updatedAt: value.updatedAt,
-    nextRunAt: validDate(value.nextRunAt) ? value.nextRunAt : undefined,
-    blockedReason: boundedString(value.blockedReason, 4_000, true) ? value.blockedReason : undefined,
-    runs,
-  }
-}
-
 const MAX_ARCHIVED_SESSIONS = 5_000
 const MAX_DISMISSED_PROJECT_PATHS = 1_024
 const MAX_STATE_FILE_BYTES = 64 * 1024 * 1024
@@ -342,7 +256,6 @@ const MAX_STATE_FILE_BYTES = 64 * 1024 * 1024
 function capUnboundedCollections(state: DesktopState): void {
   if (state.archivedSessions.length > MAX_ARCHIVED_SESSIONS) state.archivedSessions = state.archivedSessions.slice(-MAX_ARCHIVED_SESSIONS)
   if (state.dismissedProjectPaths.length > MAX_DISMISSED_PROJECT_PATHS) state.dismissedProjectPaths = state.dismissedProjectPaths.slice(-MAX_DISMISSED_PROJECT_PATHS)
-  normalizeScheduleRunHistory(state.schedules)
 }
 
 function parseStateVersion(value: Record<string, unknown>, statePath: string): SupportedDesktopStateVersion {
@@ -359,17 +272,14 @@ function parseState(value: unknown, statePath: string): { sourceVersion: Support
   if (!isRecord(value)) throw new Error('Desktop state is missing a supported integer schema version')
   const version = parseStateVersion(value, statePath)
   const preHarnessProjectState = version === 1 || version === 2
-  const preHarnessScheduleState = version === 2
   // Versions 1 and 2 predate harness scoping. Their absent harness fields are
-  // the only project records allowed to inherit Prime; schedules first existed
-  // in v2, so a v1 schedule is never eligible for legacy authority migration.
+  // the only project records allowed to inherit Prime.
   const state: DesktopState = {
     version: CURRENT_DESKTOP_STATE_VERSION,
     projects: Array.isArray(value.projects) ? value.projects.map((project) => parseProject(project, preHarnessProjectState)).filter((item): item is PersistedProject => item !== null) : [],
     settings: parseSettings(value.settings, preHarnessProjectState),
     archivedSessions: Array.isArray(value.archivedSessions) ? value.archivedSessions.filter((item): item is string => typeof item === 'string') : [],
     dismissedProjectPaths: Array.isArray(value.dismissedProjectPaths) ? value.dismissedProjectPaths.filter((item): item is string => typeof item === 'string') : [],
-    schedules: version !== 1 && Array.isArray(value.schedules) ? value.schedules.map((schedule) => parseSchedule(schedule, preHarnessScheduleState)).filter((item): item is AutomationScheduleRecord => item !== null).slice(0, 500) : [],
   }
   capUnboundedCollections(state)
   return { sourceVersion: version, state }

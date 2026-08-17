@@ -46,9 +46,7 @@
     "js-yaml": "^5.3.0",
     "node-pty": "^1.1.0",
     "prime-agent": "file:vendor/prime-agent-0.7.0-gooeypi.1.tgz",
-    "prime-agent-ai": "file:vendor/prime-agent-ai-0.7.0-gooeypi.1.tgz",
-    "rrule": "^2.8.1",
-    "zeromq": "^6.1.2"
+    "prime-agent-ai": "file:vendor/prime-agent-ai-0.7.0-gooeypi.1.tgz"
   },
   "overrides": {
     "@earendil-works/pi-agent-core": "file:vendor/prime-agent-core-0.7.0.tgz",
@@ -106,14 +104,11 @@
       "notarize": true,
       "asarUnpack": [
         "**/node_modules/node-pty/build/Release/pty.node",
-        "**/node_modules/node-pty/build/Release/spawn-helper",
-        "**/node_modules/zeromq/build/darwin/${arch}/node/*-Release/addon.node"
+        "**/node_modules/node-pty/build/Release/spawn-helper"
       ],
       "files": [
         "out/**/*",
-        "package.json",
-        "!**/node_modules/zeromq/build/linux/**",
-        "!**/node_modules/zeromq/build/win32/**"
+        "package.json"
       ]
     },
     "linux": {
@@ -129,14 +124,11 @@
       "artifactName": "${productName}-${version}-linux-${arch}.${ext}",
       "icon": "assets/icon.png",
       "asarUnpack": [
-        "**/node_modules/node-pty/build/Release/pty.node",
-        "**/node_modules/zeromq/build/linux/${arch}/node/*-Release/addon.node"
+        "**/node_modules/node-pty/build/Release/pty.node"
       ],
       "files": [
         "out/**/*",
-        "package.json",
-        "!**/node_modules/zeromq/build/darwin/**",
-        "!**/node_modules/zeromq/build/win32/**"
+        "package.json"
       ]
     },
     "win": {
@@ -154,14 +146,11 @@
         "**/node_modules/node-pty/prebuilds/win32-${arch}/winpty-agent.exe",
         "**/node_modules/node-pty/prebuilds/win32-${arch}/winpty.dll",
         "**/node_modules/node-pty/prebuilds/win32-${arch}/conpty/OpenConsole.exe",
-        "**/node_modules/node-pty/prebuilds/win32-${arch}/conpty/conpty.dll",
-        "**/node_modules/zeromq/build/win32/${arch}/node/*-Release/addon.node"
+        "**/node_modules/node-pty/prebuilds/win32-${arch}/conpty/conpty.dll"
       ],
       "files": [
         "out/**/*",
-        "package.json",
-        "!**/node_modules/zeromq/build/darwin/**",
-        "!**/node_modules/zeromq/build/linux/**"
+        "package.json"
       ]
     },
     "directories": {

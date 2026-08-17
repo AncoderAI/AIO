@@ -98,7 +98,6 @@ describe('bootstrap harness switching', () => {
       sessions: { list: sessionsList, onChanged: () => () => undefined },
       agent: { list: agentList },
       app: { getMeta: async () => meta },
-      schedules: { list: async () => [] },
     } as unknown as PrimeWorkApi
     return { bridge, projectsList, sessionsList, agentList }
   }
@@ -109,8 +108,6 @@ describe('bootstrap harness switching', () => {
     const props = {
       setProjects: vi.fn(),
       setSessions: vi.fn(),
-      setSchedules: vi.fn(),
-      setScheduleError: vi.fn(),
       runtimeSessionsRef: { current: new Map<string, string>() },
       workspaceRef: workspace.workspaceRef,
       activateWorkspace: workspace.activateWorkspace,
@@ -152,15 +149,13 @@ describe('bootstrap harness switching', () => {
     const workspace = makeWorkspace()
     const setProjects = vi.fn()
     const setSessions = vi.fn()
-    const setSchedules = vi.fn()
-    const setScheduleError = vi.fn()
     const onHarnessSwitch = vi.fn()
     const reportError = vi.fn()
     const runtimeSessionsRef = { current: new Map<string, string>() }
     function BootstrapProbe({ harness }: { harness: HarnessId }) {
       useBootstrap({
         bridge, harness,
-        setProjects, setSessions, setSchedules, setScheduleError,
+        setProjects, setSessions,
         runtimeSessionsRef, workspaceRef: workspace.workspaceRef,
         activateWorkspace: workspace.activateWorkspace, attachRuntime: workspace.attachRuntime,
         onHarnessSwitch, reportError,
@@ -213,19 +208,16 @@ describe('bootstrap harness switching', () => {
       sessions: { list: async () => [ompSession], onChanged: () => () => undefined },
       agent: { list: async () => [] },
       app: { getMeta: async () => meta },
-      schedules: { list: async () => [] },
     } as unknown as PrimeWorkApi
     const workspace = makeWorkspace()
     const setProjects = vi.fn()
     const setSessions = vi.fn()
-    const setSchedules = vi.fn()
-    const setScheduleError = vi.fn()
     const reportError = vi.fn()
     const runtimeSessionsRef = { current: new Map<string, string>() }
     function BootstrapProbe({ harness }: { harness: HarnessId }) {
       useBootstrap({
         bridge, harness,
-        setProjects, setSessions, setSchedules, setScheduleError,
+        setProjects, setSessions,
         runtimeSessionsRef, workspaceRef: workspace.workspaceRef,
         activateWorkspace: workspace.activateWorkspace, attachRuntime: workspace.attachRuntime,
         reportError,
@@ -252,21 +244,18 @@ describe('bootstrap harness switching', () => {
       },
       agent: { list: async () => [] },
       app: { getMeta: async () => meta },
-      schedules: { list: async () => [] },
     } as unknown as PrimeWorkApi
     const workspace = makeWorkspace()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       const setProjects = vi.fn()
       const setSessions = vi.fn()
-      const setSchedules = vi.fn()
-      const setScheduleError = vi.fn()
       const reportError = vi.fn()
       const runtimeSessionsRef = { current: new Map<string, string>() }
       function BootstrapProbe() {
         useBootstrap({
           bridge, harness: 'omp',
-          setProjects, setSessions, setSchedules, setScheduleError,
+          setProjects, setSessions,
           runtimeSessionsRef, workspaceRef: workspace.workspaceRef,
           activateWorkspace: workspace.activateWorkspace, attachRuntime: workspace.attachRuntime,
           reportError,
@@ -411,7 +400,6 @@ describe('sidebar brand switcher', () => {
     const onSelectHarness = vi.fn()
     await renderSidebar(onSelectHarness, 'omp', allDetectedMeta)
 
-    expect([...container.querySelectorAll('nav.sidebar__primary button span')].map((item) => item.textContent)).toContain('Scheduled')
     expect(container.textContent).toContain('Capabilities')
 
     await click(container.querySelector('.brand-switcher__trigger')!)

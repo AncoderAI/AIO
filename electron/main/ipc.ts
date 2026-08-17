@@ -7,8 +7,6 @@ import type { PluginService } from './plugins'
 import type { PrimeProviderService } from './providers'
 import type { ProjectService } from './projects'
 import type { SettingsService } from './settings-schedules'
-import type { AutomationService } from './schedules/service'
-import type { HeartbeatService } from './schedules/heartbeats'
 import type { SessionService } from './sessions'
 import type { TerminalService } from './terminal'
 import type { UpdateService } from './updates'
@@ -29,8 +27,6 @@ interface Services {
   providers: PrimeProviderService
   settings: SettingsService
   updates: UpdateService
-  heartbeats: HeartbeatService
-  schedules: AutomationService
   browser: AgentBrowserService
   /** OMP-harness counterparts; always constructed, even when the omp CLI is absent. */
   omp: HarnessServices
@@ -392,19 +388,6 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('browser:set-preview-context', (_event, webContentsId, sessionFile) => services.browser.setPreviewContext(webContentsId, sessionFile))
   handle('browser:navigate-tab', (_event, tabId, action, url) => services.browser.navigateTab(tabId, action, url))
 
-  handle('heartbeats:list', () => services.heartbeats.list())
-  handle('heartbeats:manage', (_event, id, action) => services.heartbeats.manage(id, action))
-
-  handle('schedules:list', (_event, harness) => services.schedules.list(requireHarness(harness)))
-  handle('schedules:get', (_event, id) => services.schedules.get(id))
-  handle('schedules:preview', (_event, timing, count) => services.schedules.preview(timing, count))
-  handle('schedules:create', (_event, input, harness) => services.schedules.create(input, 'user', requireHarness(harness)))
-  handle('schedules:update', (_event, id, patch) => services.schedules.update(id, patch))
-  handle('schedules:pause', (_event, id) => services.schedules.pause(id))
-  handle('schedules:resume', (_event, id) => services.schedules.resume(id))
-  handle('schedules:delete', (_event, id) => services.schedules.delete(id))
-  handle('schedules:run-now', (_event, id) => services.schedules.runNow(id))
-
   const forwardSessionChange = (change: SessionChangeEvent): void => {
     for (const [id, contents] of authorized) {
       if (contents.isDestroyed()) { authorized.delete(id); continue }
@@ -415,14 +398,6 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   const unsubscribeSessionChanges = services.sessions.onDidChange(forwardSessionChange)
   const unsubscribeOmpSessionChanges = services.omp.sessions.onDidChange(forwardSessionChange)
   const unsubscribePiSessionChanges = services.pi.sessions.onDidChange(forwardSessionChange)
-  const scheduleSubscription = services.schedules.onDidChange((change) => {
-    for (const [id, contents] of authorized) {
-      if (contents.isDestroyed()) { authorized.delete(id); continue }
-      if (isTrustedRendererUrl(contents.getURL(), expectedRendererUrl)
-        && isTrustedRendererUrl(contents.mainFrame.url, expectedRendererUrl)) contents.send('schedules:changed', change)
-    }
-  })
-  const unsubscribeScheduleChanges = typeof scheduleSubscription === 'function' ? scheduleSubscription : () => undefined
   const browserSubscription = services.browser.onDidChange((state) => {
     for (const [id, contents] of authorized) {
       if (contents.isDestroyed()) { authorized.delete(id); continue }
@@ -459,7 +434,6 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
       unsubscribeSessionChanges()
       unsubscribeOmpSessionChanges()
       unsubscribePiSessionChanges()
-      if (typeof unsubscribeScheduleChanges === 'function') unsubscribeScheduleChanges()
       if (typeof unsubscribeBrowserChanges === 'function') unsubscribeBrowserChanges()
       if (typeof unsubscribeBrowserPointer === 'function') unsubscribeBrowserPointer()
       if (typeof unsubscribeBrowserActivity === 'function') unsubscribeBrowserActivity()

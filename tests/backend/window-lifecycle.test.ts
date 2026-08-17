@@ -83,15 +83,15 @@ describe('application window lifecycle', () => {
     expect(resolveRendererAssetPath(root, '/assets/app.css')).toBe(`${root}\\assets\\app.css`)
   })
 
-  it('asks nothing when no agent run or schedule is active', () => {
+  it('asks nothing when no agent run is active', () => {
     const idle: RuntimeInfo = { runtimeId: 'a', harness: 'prime', cwd: '/tmp', isStreaming: false }
 
-    expect(activeShutdownWork([idle], false)).toEqual({ runningAgents: 0, activeSchedules: false })
-    expect(shutdownPrompt(activeShutdownWork([idle], false))).toBeNull()
-    expect(shutdownPrompt(activeShutdownWork([], false))).toBeNull()
+    expect(activeShutdownWork([idle])).toEqual({ runningAgents: 0 })
+    expect(shutdownPrompt(activeShutdownWork([idle]))).toBeNull()
+    expect(shutdownPrompt(activeShutdownWork([]))).toBeNull()
   })
 
-  it('names the work at risk for streaming, compacting, queued, and scheduled state', () => {
+  it('names the work at risk for streaming, compacting, and queued state', () => {
     const base = { harness: 'prime' as const, cwd: '/tmp', isStreaming: false }
     const actions = { queuedCount: 0, steering: [], followUps: [] }
     const runtimes: RuntimeInfo[] = [
@@ -102,24 +102,21 @@ describe('application window lifecycle', () => {
       { ...base, runtimeId: 'e', sessionActions: actions },
     ]
 
-    expect(activeShutdownWork(runtimes, true)).toEqual({ runningAgents: 4, activeSchedules: true })
-    expect(shutdownPrompt({ runningAgents: 4, activeSchedules: true })).toEqual({
+    expect(activeShutdownWork(runtimes)).toEqual({ runningAgents: 4 })
+    expect(shutdownPrompt({ runningAgents: 4 })).toEqual({
       message: 'Close GooeyPi while an agent is running?',
-      detail: '4 agent runs are still in progress and will be stopped. Scheduled automations will not run while GooeyPi is closed.',
+      detail: '4 agent runs are still in progress and will be stopped.',
     })
-    expect(shutdownPrompt({ runningAgents: 1, activeSchedules: false })).toEqual({
+    expect(shutdownPrompt({ runningAgents: 1 })).toEqual({
       message: 'Close GooeyPi while an agent is running?',
       detail: 'An agent run is still in progress and will be stopped.',
     })
-    expect(shutdownPrompt({ runningAgents: 0, activeSchedules: true })).toEqual({
-      message: 'Close GooeyPi?',
-      detail: 'Scheduled automations will not run while GooeyPi is closed.',
-    })
+    expect(shutdownPrompt({ runningAgents: 0 })).toBeNull()
   })
 
   it('defaults to cancel and uses the non-blocking dialog', async () => {
     const window = { isDestroyed: () => false } as unknown as BrowserWindow
-    const prompt = { message: 'Close GooeyPi?', detail: 'Scheduled automations will not run while GooeyPi is closed.' }
+    const prompt = { message: 'Close GooeyPi while an agent is running?', detail: 'An agent run is still in progress and will be stopped.' }
     electron.dialog.showMessageBox.mockResolvedValueOnce({ response: 0 })
 
     await expect(confirmAppClose(window, prompt)).resolves.toBe(false)

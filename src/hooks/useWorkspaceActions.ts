@@ -7,7 +7,7 @@ import { parseMcpAuthenticationCommand } from '@/lib/mcp-policy'
 import { parseSessionActionSnapshot } from '@/lib/session-actions'
 import type { DEFAULT_SETTINGS } from '@/lib/data'
 import { type createSingleFlightAdmission, findProjectForSession, findRuntimeForWorkspace, newSessionProject, projectContainsPath, workspaceCwd } from '@/lib/workspace'
-import type { CapabilityMutationInput, ExtensionInstallInput, GitStatus, HarnessId, McpConnectionInput, McpStateInput, PrimeWorkApi, ProjectRecord, PromptDeliveryIntent, PromptImage, ScheduleInput, SchedulePatch, SessionRecord, TranscriptMessage, WorkspaceView } from '@/types/api'
+import type { CapabilityMutationInput, ExtensionInstallInput, GitStatus, HarnessId, McpConnectionInput, McpStateInput, PrimeWorkApi, ProjectRecord, PromptDeliveryIntent, PromptImage, SessionRecord, TranscriptMessage, WorkspaceView } from '@/types/api'
 import type { useAppSettings } from '@/hooks/useAppSettings'
 import type { usePanelLayout } from '@/hooks/usePanelLayout'
 import type { usePluginSkills } from '@/hooks/usePluginSkills'
@@ -36,8 +36,6 @@ export interface WorkspaceActionsDeps {
   setPaletteOpen: Dispatch<SetStateAction<boolean>>
   setToast: Dispatch<SetStateAction<string | null>>
   setSubmitting: Dispatch<SetStateAction<boolean>>
-  refreshSchedules(): Promise<void>
-  refreshHeartbeats(): Promise<void>
   resetBrowserView(): void
   closeTerminalForSession(sessionPath: string): void
   clearSessionAttention(session: SessionRecord): void
@@ -553,37 +551,6 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
       return response
     } catch (error) { reportError(error); return { ok: false, output: errorMessage(error) } }
   }
-  const createSchedule = async (input: ScheduleInput) => {
-    const { bridge, refreshSchedules, reportError, settingsState } = getDeps()
-    if (!bridge) throw new Error('Scheduled tasks are available in the desktop app.')
-    try { await bridge.schedules.create(input, settingsState.settings.activeHarness); await refreshSchedules() } catch (error) { reportError(error); throw error }
-  }
-  const updateSchedule = async (id: string, patch: SchedulePatch) => {
-    const { bridge, refreshSchedules, reportError } = getDeps()
-    if (!bridge) throw new Error('Scheduled tasks are available in the desktop app.')
-    try { await bridge.schedules.update(id, patch); await refreshSchedules() } catch (error) { reportError(error); throw error }
-  }
-  const mutateSchedule = async (operation: () => Promise<unknown>) => {
-    const { bridge, refreshSchedules, reportError } = getDeps()
-    if (!bridge) throw new Error('Scheduled tasks are available in the desktop app.')
-    try { await operation(); await refreshSchedules() } catch (error) { reportError(error); throw error }
-  }
-  const manageHeartbeat = async (id: string, action: 'pause' | 'resume' | 'stop') => {
-    const { bridge, refreshHeartbeats, reportError } = getDeps()
-    if (!bridge) throw new Error('Heartbeats are available in the desktop app.')
-    try { await bridge.heartbeats.manage(id, action); await refreshHeartbeats() } catch (error) { reportError(error); throw error }
-  }
-  const openScheduledSession = (sessionFile: string) => {
-    const { bridge, sessions, settingsState, setSessions, reportError } = getDeps()
-    const known = sessions.find((session) => session.filePath === sessionFile)
-    if (known) { void selectSession(known); return }
-    if (!bridge) return
-    void bridge.sessions.list(undefined, true, settingsState.settings.activeHarness).then((catalog) => {
-      setSessions(catalog)
-      const found = catalog.find((session) => session.filePath === sessionFile)
-      if (found) void selectSession(found)
-    }).catch(reportError)
-  }
   const openBrowser = () => {
     const { layout, settingsState, setView } = getDeps()
     if (layout.compactLayout && settingsState.sidebarOpen) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
@@ -602,7 +569,6 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     grantProject, persistPanel, toggleSidebar, toggleInspector, toggleTerminal,
     selectProject, selectSession, newSession, navigate, renameSession, setSessionArchived,
     addProject, removeProject, sendPrompt, stopRuntime, installSkill, installExtension, setMcpSupport, connectMcp, setMcpEnabled, mutateCapability,
-    createSchedule, updateSchedule, mutateSchedule, manageHeartbeat, openScheduledSession,
     openBrowser, openChanges,
   }
 }

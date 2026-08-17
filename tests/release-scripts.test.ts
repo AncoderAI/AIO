@@ -45,15 +45,7 @@ import { assertReleaseTag } from '../scripts/release/validate-release-tag.mjs'
 // after-pack.cjs is CommonJS; the interop layer exposes module.exports properties as named exports.
 import { executablePath } from '../scripts/release/after-pack.cjs'
 import { collectAuditAdvisories, describeAuditEvaluation, evaluateAuditReport, parseAuditExceptions, readAuditExceptions } from '../scripts/release/audit-exceptions.mjs'
-import {
-  assertValidAuthenticode,
-  assertUnpackedNativeLayout as assertCrossPlatformUnpackedNativeLayout,
-  expectedArtifactExtensions,
-  expectedAuthenticodeSigner,
-  expectedNativeFiles,
-  nativeRuntimeDirectory,
-  zeroMqAddonPattern,
-} from '../scripts/release/verify-cross-platform-package.mjs'
+import { assertValidAuthenticode, expectedArtifactExtensions, expectedAuthenticodeSigner, expectedNativeFiles } from '../scripts/release/verify-cross-platform-package.mjs'
 
 // js-yaml ships no type declarations, so it is required rather than imported.
 const load = createRequire(import.meta.url)('js-yaml').load as (source: string) => unknown
@@ -67,18 +59,9 @@ const baseEnvironment = {
   APPLE_TEAM_ID: 'TEAM123',
 }
 
-const FIXTURE_ZEROMQ_DIRECTORIES = new Map([
-  ['arm64', 'arm64'],
-  ['x86_64', 'x64'],
-])
-
-function fixtureAddonPath(architecture: string, runtime = 'libc-115-Release') {
-  return `node_modules/zeromq/build/darwin/${FIXTURE_ZEROMQ_DIRECTORIES.get(architecture)}/node/${runtime}/addon.node`
-}
-
 function createUnpackedFixture(architectures = new Set(['arm64'])) {
   const directory = mkdtempSync(join(tmpdir(), 'prime-work-unpacked-'))
-  const relativePaths = [...expectedUnpackedNativeLayout(architectures).files, ...[...architectures].map((architecture) => fixtureAddonPath(architecture))]
+  const relativePaths = expectedUnpackedNativeLayout(architectures).files
   for (const relativePath of relativePaths) {
     const path = join(directory, relativePath)
     mkdirSync(dirname(path), { recursive: true })
@@ -784,8 +767,8 @@ else if (JSON.stringify(args) === ${JSON.stringify(JSON.stringify(expectedInstal
   test('ships both mac architectures as separate builds from native-arch runners', () => {
     const releaseWorkflow = readFileSync('.github/workflows/release.yml', 'utf8')
     // Two matrix legs, each on a runner whose native architecture matches the
-    // target (arm64 on macos-15, x64 on macos-15-intel) so node-pty/zeromq never
-    // cross-compile, and one leg's failure never cancels the other's build.
+    // target (arm64 on macos-15, x64 on macos-15-intel) so node-pty never
+    // cross-compiles, and one leg's failure never cancels the other's build.
     expect(releaseWorkflow).toContain('fail-fast: false')
     expect(releaseWorkflow).toMatch(/- arch: arm64\n {12}runner: macos-15/)
     expect(releaseWorkflow).toMatch(/- arch: x64\n {12}runner: macos-15-intel/)
@@ -1103,14 +1086,7 @@ describe('post-package verification helpers', () => {
   })
 
   test('requires the ASAR and rejects duplicated renderer dependencies', () => {
-    const entries = [
-      '/out/main/index.js',
-      '/out/preload/index.js',
-      '/out/renderer/index.html',
-      '/node_modules/node-pty/lib/index.js',
-      '/node_modules/zeromq/lib/index.js',
-      '/node_modules/zeromq/build/manifest.json',
-    ]
+    const entries = ['/out/main/index.js', '/out/preload/index.js', '/out/renderer/index.html', '/node_modules/node-pty/lib/index.js']
     expect(() => assertAsarLayout(entries)).not.toThrow()
     expect(() => assertAsarLayout([...entries, '/node_modules/react/index.js'])).toThrow(/duplicated/)
     expect(() => assertAsarLayout(entries.filter((entry) => !entry.includes('node-pty')))).toThrow(/missing required/)
@@ -1147,12 +1123,8 @@ describe('post-package verification helpers', () => {
     expect(macIconChunks.has('ic04')).toBe(true)
     expect(macIconChunks.has('ic11')).toBe(true)
     expect(packageJson.build.asarUnpack).toBeUndefined()
-    expect(packageJson.build.mac.asarUnpack).toEqual([
-      '**/node_modules/node-pty/build/Release/pty.node',
-      '**/node_modules/node-pty/build/Release/spawn-helper',
-      '**/node_modules/zeromq/build/darwin/${arch}/node/*-Release/addon.node',
-    ])
-    expect(packageJson.build.linux.asarUnpack).toEqual(['**/node_modules/node-pty/build/Release/pty.node', '**/node_modules/zeromq/build/linux/${arch}/node/*-Release/addon.node'])
+    expect(packageJson.build.mac.asarUnpack).toEqual(['**/node_modules/node-pty/build/Release/pty.node', '**/node_modules/node-pty/build/Release/spawn-helper'])
+    expect(packageJson.build.linux.asarUnpack).toEqual(['**/node_modules/node-pty/build/Release/pty.node'])
     expect(packageJson.build.win.asarUnpack).toEqual([
       '**/node_modules/node-pty/prebuilds/win32-${arch}/pty.node',
       '**/node_modules/node-pty/prebuilds/win32-${arch}/conpty.node',
@@ -1161,7 +1133,6 @@ describe('post-package verification helpers', () => {
       '**/node_modules/node-pty/prebuilds/win32-${arch}/winpty.dll',
       '**/node_modules/node-pty/prebuilds/win32-${arch}/conpty/OpenConsole.exe',
       '**/node_modules/node-pty/prebuilds/win32-${arch}/conpty/conpty.dll',
-      '**/node_modules/zeromq/build/win32/${arch}/node/*-Release/addon.node',
     ])
     expect(packageJson.build.linux.target).toEqual(['AppImage', 'deb', 'rpm', 'pacman'])
     expect(packageJson.build.win.target).toEqual(['nsis', 'zip', 'appx'])
@@ -1233,43 +1204,6 @@ describe('post-package verification helpers', () => {
     expect(script).toContain('$certificate.Thumbprint.ToUpperInvariant() -ne $env:GOOEYPI_WINDOWS_CERT_THUMBPRINT')
   })
 
-  test('excludes other platform ZeroMQ build trees and declares zeromq directly', () => {
-    const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-    expect(packageJson.build.mac.files).toEqual(['out/**/*', 'package.json', '!**/node_modules/zeromq/build/linux/**', '!**/node_modules/zeromq/build/win32/**'])
-    expect(packageJson.build.linux.files).toEqual(['out/**/*', 'package.json', '!**/node_modules/zeromq/build/darwin/**', '!**/node_modules/zeromq/build/win32/**'])
-    expect(packageJson.build.win.files).toEqual(['out/**/*', 'package.json', '!**/node_modules/zeromq/build/darwin/**', '!**/node_modules/zeromq/build/linux/**'])
-    // Pin the app to the zeromq range prime-agent uses so the packaged addon
-    // and the agent's runtime expectations cannot drift apart silently.
-    const primeAgent = JSON.parse(readFileSync(new URL('../node_modules/prime-agent/package.json', import.meta.url), 'utf8'))
-    expect(packageJson.dependencies.zeromq).toBe(primeAgent.dependencies.zeromq)
-  })
-
-  test('accepts bounded ZeroMQ ABI fallbacks per architecture', () => {
-    const architectures = new Set(['arm64'])
-    const fallbackDirectory = createUnpackedFixture(architectures)
-    const fallback = join(fallbackDirectory, fixtureAddonPath('arm64', 'libc-999-Release'))
-    mkdirSync(dirname(fallback), { recursive: true })
-    writeFileSync(fallback, 'fixture')
-    try {
-      expect(() => assertUnpackedNativeLayout(fallbackDirectory, architectures, () => architectures)).not.toThrow()
-    } finally {
-      rmSync(fallbackDirectory, { recursive: true, force: true })
-    }
-
-    const futureDirectory = mkdtempSync(join(tmpdir(), 'prime-work-unpacked-'))
-    for (const relativePath of [...expectedUnpackedNativeLayout(architectures).files, fixtureAddonPath('arm64', 'libc-999-Release')]) {
-      const path = join(futureDirectory, relativePath)
-      mkdirSync(dirname(path), { recursive: true })
-      writeFileSync(path, 'fixture')
-    }
-    try {
-      // A future runtime-library name still matches the bounded wildcard.
-      expect(() => assertUnpackedNativeLayout(futureDirectory, architectures, () => architectures)).not.toThrow()
-    } finally {
-      rmSync(futureDirectory, { recursive: true, force: true })
-    }
-  })
-
   test('accepts the exact unpacked native fixture with complete architecture coverage', () => {
     const architectures = new Set(['arm64'])
     const directory = createUnpackedFixture(architectures)
@@ -1313,8 +1247,8 @@ describe('post-package verification helpers', () => {
     const architectures = new Set(['arm64'])
     const directory = createUnpackedFixture(architectures)
     try {
-      expect(() => assertUnpackedNativeLayout(directory, architectures, (path: string) => (path.endsWith('addon.node') ? new Set(['x86_64']) : new Set(['arm64'])))).toThrow(
-        /addon\.node is missing app architecture.*arm64/,
+      expect(() => assertUnpackedNativeLayout(directory, architectures, (path: string) => (path.endsWith('pty.node') ? new Set(['x86_64']) : new Set(['arm64'])))).toThrow(
+        /pty\.node is missing app architecture.*arm64/,
       )
     } finally {
       rmSync(directory, { recursive: true, force: true })
@@ -1380,7 +1314,7 @@ describe('cross-platform packaging repair', () => {
     }
   })
 
-  test('the verifier and package.json agree on native directory naming', () => {
+  test('the verifier and package.json agree on required native files', () => {
     const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
     for (const [target, architecture] of [
       ['win', 'x64'],
@@ -1392,33 +1326,6 @@ describe('cross-platform packaging repair', () => {
       for (const file of expectedNativeFiles(target, architecture)) {
         expect(globs, `verifier requires ${file} but no ${target} asarUnpack glob produces it`).toContain(file)
       }
-      const zeroMqGlob = globs.find((glob) => glob.includes('zeromq'))
-      expect(zeroMqGlob).toBe(`node_modules/zeromq/build/${nativeRuntimeDirectory(target)}/${architecture}/node/*-Release/addon.node`)
-      const sampleAddon = `node_modules/zeromq/build/${nativeRuntimeDirectory(target)}/${architecture}/node/glibc-x64-115-Release/addon.node`
-      expect(zeroMqAddonPattern(target, architecture).test(sampleAddon)).toBe(true)
-    }
-    expect(nativeRuntimeDirectory('win')).toBe('win32')
-    expect(nativeRuntimeDirectory('linux')).toBe('linux')
-  })
-
-  test('accepts ZeroMQ ABI and libc fallbacks only within the target architecture', () => {
-    const directory = mkdtempSync(join(tmpdir(), 'prime-work-cross-platform-unpacked-'))
-    const nativeFiles = [
-      ...expectedNativeFiles('linux', 'x64'),
-      'node_modules/zeromq/build/linux/x64/node/glibc-127-Release/addon.node',
-      'node_modules/zeromq/build/linux/x64/node/musl-127-Release/addon.node',
-    ]
-    for (const relativePath of nativeFiles) {
-      const path = join(directory, relativePath)
-      mkdirSync(dirname(path), { recursive: true })
-      writeFileSync(path, 'fixture')
-    }
-    try {
-      expect(() => assertCrossPlatformUnpackedNativeLayout(directory, 'linux', 'x64')).not.toThrow()
-      rmSync(join(directory, 'node_modules/zeromq'), { recursive: true, force: true })
-      expect(() => assertCrossPlatformUnpackedNativeLayout(directory, 'linux', 'x64')).toThrow(/expected at least 1/)
-    } finally {
-      rmSync(directory, { recursive: true, force: true })
     }
   })
 

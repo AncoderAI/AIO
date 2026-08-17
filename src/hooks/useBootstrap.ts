@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorMessage } from '@/lib/errors'
 import { findRuntimeForWorkspace, selectStartupWorkspace } from '@/lib/workspace'
 import type { WorkspaceSnapshot } from '@/app/workspace'
 import type {
@@ -8,7 +7,6 @@ import type {
   PrimeWorkApi,
   ProjectRecord,
   RuntimeInfo,
-  AutomationScheduleRecord,
   SessionRecord,
 } from '@/types/api'
 
@@ -20,8 +18,6 @@ interface UseBootstrapOptions {
   harness?: HarnessId
   setProjects: React.Dispatch<React.SetStateAction<ProjectRecord[]>>
   setSessions: React.Dispatch<React.SetStateAction<SessionRecord[]>>
-  setSchedules: React.Dispatch<React.SetStateAction<AutomationScheduleRecord[]>>
-  setScheduleError(value: string): void
   runtimeSessionsRef: React.RefObject<Map<string, string>>
   workspaceRef: React.RefObject<WorkspaceSnapshot>
   activateWorkspace(project?: ProjectRecord, session?: SessionRecord, runtime?: RuntimeInfo): number
@@ -121,8 +117,6 @@ export function useBootstrap({
   harness = 'prime',
   setProjects,
   setSessions,
-  setSchedules,
-  setScheduleError,
   runtimeSessionsRef,
   workspaceRef,
   activateWorkspace,
@@ -181,18 +175,6 @@ export function useBootstrap({
       if (!cancelled) setMeta(value)
     }).catch((error) => { if (!cancelled) reportError(error) })
 
-    void bridge.schedules.list(harness).then((value) => {
-      if (!cancelled) {
-        setSchedules(value)
-        setScheduleError('')
-      }
-    }).catch((error) => {
-      if (!cancelled) {
-        setScheduleError(errorMessage(error))
-        reportError(error)
-      }
-    })
-
     void Promise.allSettled([projectsRequest, sessionsRequest]).then((results) => {
       if (cancelled) return
       const [projectResult, sessionResult] = results
@@ -233,8 +215,6 @@ export function useBootstrap({
     ready,
     runtimeSessionsRef,
     setProjects,
-    setScheduleError,
-    setSchedules,
     setSessions,
     workspaceRef,
   ])

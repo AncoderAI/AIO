@@ -653,7 +653,7 @@ test.describe('Prime Work desktop smoke', () => {
       return { type: typeof prime, groups: prime ? Object.keys(prime).sort() : [] }
     })
     expect(bridge.type).toBe('object')
-    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'git', 'heartbeats', 'plugins', 'projects', 'providers', 'schedules', 'sessions', 'settings', 'terminal', 'updates'])
+    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'git', 'plugins', 'projects', 'providers', 'sessions', 'settings', 'terminal', 'updates'])
     const updateMenu = await app!.evaluate(({ Menu }) => {
       const parents = Menu.getApplicationMenu()?.items ?? []
       const parent = parents.find((item) => item.submenu?.items.some((child) => child.label === 'Check for Updates…'))
@@ -705,7 +705,6 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.locator('.sidebar__brand .omp-mark')).toBeVisible()
     await expect(page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' })).toBeVisible()
     await expect(page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Scheduled' })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Capabilities' })).toBeVisible()
     await page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' }).click()
     await expect(page.getByRole('main').getByText('OMP fixture reply.')).toBeVisible()
@@ -713,7 +712,6 @@ test.describe('Prime Work desktop smoke', () => {
     await page.getByRole('menuitemradio', { name: /Prime Work/ }).click()
     await expect(page.getByRole('button', { name: 'Prime Work — switch harness' })).toBeVisible()
     await expect(page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Scheduled' })).toBeVisible()
   })
 
   test('switches to Pi Work and lists the pi session catalog, then returns to Prime', async () => {
@@ -724,7 +722,6 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.locator('.sidebar__brand .pi-mark')).toBeVisible()
     await expect(page.locator('.session-row__title').filter({ hasText: 'Pi hermetic fixture' })).toBeVisible()
     await expect(page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Scheduled' })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Capabilities' })).toBeVisible()
     await page.locator('.session-row__title').filter({ hasText: 'Pi hermetic fixture' }).click()
     await expect(page.getByRole('main').getByText('Pi fixture reply.')).toBeVisible()
@@ -1303,7 +1300,7 @@ test.describe('Prime Work desktop smoke', () => {
   })
 
   test('navigates all primary workspace pages and command palette', async () => {
-    for (const destination of ['Projects', 'Activity', 'Scheduled', 'Capabilities']) {
+    for (const destination of ['Projects', 'Activity', 'Capabilities']) {
       await page.getByRole('button', { name: destination, exact: true }).click()
       await expect(page.locator('.page')).toBeVisible()
       if (destination === 'Capabilities') {

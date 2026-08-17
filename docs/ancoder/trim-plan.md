@@ -50,18 +50,38 @@ export const HARNESS_IDS = ['omp'] as const
 
 ### T1 · 摘掉独立特性（低风险，先做）
 
-这批有独立文件边界，删完只需要修少量调用点：
+| 特性 | 状态 | 提交 |
+| --- | --- | --- |
+| CUA 计算机控制 | ✅ 已完成 | `c68f5fc` |
+| 语音听写 / 实时语音、桌宠 | ✅ 已完成（合并一次提交，二者通过 `App.tsx`/`VoiceOrb`/`DesktopPet` 深度耦合，拆开做反而更容易出错） | `11c21ed` |
+| 定时任务（含 Heartbeats） | ✅ 已完成 | 待提交 |
+| Prime daemon socket 与协作分享 | ⏳ 未开始 | — |
 
-| 特性 | 主进程 | 渲染进程 | 样式 | 连带依赖 |
-| --- | --- | --- | --- | --- |
-| 语音听写 / 实时语音 | `electron/main/voice.ts`、`voice-permissions.ts` | `hooks/useDictation.ts`、`components/VoiceOrb.tsx`、`lib/voice.ts`、`lib/voice-options.ts` | `styles/voice.css` | 麦克风权限声明（`build.mac.extendInfo`） |
-| 桌宠 | `electron/main/pets.ts` | `components/DesktopPet.tsx`、`components/PetAvatar.tsx` | `styles/pets.css` | `assets/pets/` |
-| CUA 计算机控制 | `electron/main/cua-driver.ts` | — | — | — |
-| 定时任务 | `electron/main/schedules/*`（6 文件） | `pages/ScheduledPage.tsx` | — | `rrule` |
-| Prime daemon socket 与协作分享 | `electron/main/agent-daemon.ts`、`collaboration/*` | — | — | 无（见下） |
+**定时任务实际执行记录**（比预想深，记录下来供 T2 参考）：
 
-> 定时任务是唯一可能想留的。判断标准：它对「技能工作台」的价值 vs 维护成本。
-> 当前决定是删，后续若需要，用 omp 注入扩展的方式重做，而不是继承上游的 Prime 心跳架构。
+- `electron/main/schedules/*`（6 文件）+ `src/pages/ScheduledPage.tsx`（584 行）标准删除。
+- `extensionRuntimeEnvironment()`/`CapabilityExtensionPaths`（`index.ts`）与 schedule bridge
+  深度耦合在同一个「共享能力注入」函数里，与 browser/collaboration 共用一套
+  `revokeRuntimeCapabilities` 撤销逻辑——**不是**独立可摘的模块，需要重构函数签名
+  （去掉 `scheduleBridgeEnvironment` 参数）而不是整段删除。
+- `activeShutdownWork`/`shutdownPrompt`（关闭确认弹窗）的 `activeSchedules` 字段贯穿
+  `ActiveShutdownWork` 类型和两条消息文案，一并简化。
+- `electron/main/store.ts` 里 schedule 的持久化 parser（`parseSchedule`/`parseScheduleRun`/
+  `parseScheduleTarget`/`parseScheduleTiming`/`parseScheduleExecution` 等 5 个函数）随
+  `DesktopState.schedules` 字段一起删；但 Windows 兼容层的
+  `parseWindowsLegacyTombstone()`（校验旧版 v3 tombstone 文件的原始 JSON 结构）和
+  `publishWindowsLegacyTombstone()`（写入固定的历史 v3 格式）**故意保留 `schedules: []`
+  字面量不动**——那是模拟历史文件格式的死配置，不是我们当前的类型，改了反而破坏兼容层契约。
+- 麦克风相关的 `com.apple.security.device.audio-input` entitlement 和对应的
+  `scripts/release/verify-package.mjs` 打包校验一并清理（语音功能带来的残留）。
+- **`zeromq` 打包验证是一整套独立机制**，不只是 package.json 一行依赖：
+  `scripts/release/lib.mjs`（`assertAsarLayout`/`expectedUnpackedNativeLayout`/
+  `assertUnpackedNativeLayout`）、`scripts/release/verify-cross-platform-package.mjs`
+  （`nativeRuntimeDirectory`/`zeroMqAddonPattern`）、以及 `tests/release-scripts.test.ts`
+  里约 15 处断言都要同步改，否则 `npm test` 直接红。`zeromq` 本身作为 `prime-agent` 的
+  传递依赖，只有 T2 删掉 `prime-agent`/`prime-agent-ai` 后才会真正从 `node_modules` 消失。
+- 定时任务是当时唯一被认为「可能想留」的特性；执行后判断：价值不足以抵消它在
+  `index.ts` 共享能力注入函数里的耦合成本，维持删除决定。
 
 > **注意**：`electron/main/settings-schedules.ts` 尽管文件名带 schedules，实际是
 > 整个 `AppSettings` 的通用校验服务（主题、语言、harness 选择、MCP 禁用列表等都在这里），

@@ -4,8 +4,7 @@ import { extname, isAbsolute, join, relative, resolve, win32 as win32Path } from
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { pathToFileURL } from 'node:url'
-import { assertNoMcpAuthenticationCommand } from '../../src/lib/mcp-policy'
-import { BROWSER_PARTITION, type ApplicationMenuName, type AppMeta, type AppUpdateState, type HarnessId, type PrimeEventEnvelope, type ProviderAuthEvent, type RuntimeInfo, type ThemeMode } from '../../src/types/api'
+import { BROWSER_PARTITION, type ApplicationMenuName, type AppMeta, type AppUpdateState, type PrimeEventEnvelope, type ProviderAuthEvent, type RuntimeInfo, type ThemeMode } from '../../src/types/api'
 import { AgentRpcManager, OMP_RPC_ADAPTER, PI_RPC_ADAPTER } from './agent-rpc'
 import { installApplicationMenu } from './application-menu'
 import { MacBackgroundController, shouldStartInBackground } from './background'
@@ -21,10 +20,6 @@ import { OmpModelCatalogService } from './providers-omp'
 import { PiModelCatalogService } from './providers-pi'
 import { ProjectService } from './projects'
 import { SettingsService } from './settings-schedules'
-import { ScheduledRunExecutor } from './schedules/executor'
-import { HeartbeatService } from './schedules/heartbeats'
-import { AutomationService } from './schedules/service'
-import { AgentScheduleBridge } from './schedules/agent-bridge'
 import { AgentBrowserBridge } from './browser/agent-bridge'
 import { AgentBrowserService } from './browser/agent-service'
 import { AgentCollaborationBridge } from './collaboration/agent-bridge'
@@ -48,8 +43,6 @@ let downloads: BrowserDownloadGuard | null = null
 let providerService: PrimeProviderService | null = null
 let updateService: UpdateService | null = null
 let store: JsonStateStore | null = null
-let automation: AutomationService | null = null
-let agentScheduleBridges: AgentScheduleBridge[] = []
 let agentBrowser: AgentBrowserService | null = null
 let agentBrowserBridge: AgentBrowserBridge | null = null
 let agentCollaborationBridge: AgentCollaborationBridge | null = null
@@ -196,10 +189,9 @@ export async function loadInitialRenderer(window: InitialRendererWindow, rendere
   }
 }
 
-/** Work that would be lost by quitting: in-flight agent turns and armed schedules. */
+/** Work that would be lost by quitting: in-flight agent turns. */
 export interface ActiveShutdownWork {
   runningAgents: number
-  activeSchedules: boolean
 }
 
 export interface ShutdownPrompt {
@@ -207,27 +199,23 @@ export interface ShutdownPrompt {
   detail: string
 }
 
-export function activeShutdownWork(runtimes: readonly RuntimeInfo[], hasActiveSchedules: boolean): ActiveShutdownWork {
+export function activeShutdownWork(runtimes: readonly RuntimeInfo[]): ActiveShutdownWork {
   const running = runtimes.filter((runtime) => runtime.isStreaming
     || runtime.isCompacting === true
     || runtime.sessionActions?.active !== undefined
     || (runtime.sessionActions?.queuedCount ?? 0) > 0)
-  return { runningAgents: running.length, activeSchedules: hasActiveSchedules }
+  return { runningAgents: running.length }
 }
 
 /** Null when nothing is active, which is the signal to close without a prompt. */
 export function shutdownPrompt(work: ActiveShutdownWork): ShutdownPrompt | null {
-  const details: string[] = []
-  if (work.runningAgents > 0) {
-    details.push(work.runningAgents === 1
-      ? 'An agent run is still in progress and will be stopped.'
-      : `${work.runningAgents} agent runs are still in progress and will be stopped.`)
-  }
-  if (work.activeSchedules) details.push('Scheduled automations will not run while GooeyPi is closed.')
-  if (details.length === 0) return null
+  if (work.runningAgents === 0) return null
+  const detail = work.runningAgents === 1
+    ? 'An agent run is still in progress and will be stopped.'
+    : `${work.runningAgents} agent runs are still in progress and will be stopped.`
   return {
-    message: work.runningAgents > 0 ? 'Close GooeyPi while an agent is running?' : 'Close GooeyPi?',
-    detail: details.join(' '),
+    message: 'Close GooeyPi while an agent is running?',
+    detail,
   }
 }
 
@@ -249,7 +237,7 @@ export async function confirmAppClose(window: BrowserWindow | null, prompt: Shut
 
 function pendingShutdownPrompt(): ShutdownPrompt | null {
   const runtimes = [...(agents?.list() ?? []), ...(ompAgents?.list() ?? []), ...(piAgents?.list() ?? [])]
-  return shutdownPrompt(activeShutdownWork(runtimes, automation?.hasActiveSchedules() ?? false))
+  return shutdownPrompt(activeShutdownWork(runtimes))
 }
 
 /**
@@ -464,9 +452,8 @@ export function startupFailureDialog(error: unknown): StartupFailureDialog | nul
   return null
 }
 
-/** Filesystem locations of the three shared capability extensions injected into extension-based harnesses. */
+/** Filesystem locations of the shared capability extensions injected into extension-based harnesses. */
 export interface CapabilityExtensionPaths {
-  schedule: string
   browser: string
   askUser: string
 }
@@ -474,24 +461,20 @@ export interface CapabilityExtensionPaths {
 /**
  * Runtime environment for the extension-injected harnesses (OMP and pi, which
  * share pi's ancestral extension API): the capability-broker variables from
- * the schedule bridge and lazily enabled browser bridge minus the Prime-only
- * --skill paths, plus the three PRIME_WORK_*_EXTENSION_PATH variables the harness adapters turn
- * into --extension argv. Both harnesses must receive the identical surface.
+ * the lazily enabled browser bridge minus its Prime-only --skill path, plus
+ * the PRIME_WORK_*_EXTENSION_PATH variables the harness adapters turn into
+ * --extension argv. Both harnesses must receive the identical surface.
  */
 export function extensionRuntimeEnvironment(
-  scheduleBridgeEnvironment: NodeJS.ProcessEnv,
   browserBridgeEnvironment: () => NodeJS.ProcessEnv,
   extensionPaths: CapabilityExtensionPaths,
   askUserEnabled = true,
   browserEnabled = true,
 ): NodeJS.ProcessEnv {
-  const { PRIME_WORK_SCHEDULE_SKILL_PATH: _scheduleSkill, ...scheduleEnvironment } = scheduleBridgeEnvironment
   const browserEnvironment = browserEnabled ? browserBridgeEnvironment() : {}
   const { PRIME_WORK_BROWSER_SKILL_PATH: _browserSkill, ...runtimeBrowserEnvironment } = browserEnvironment
   return {
-    ...scheduleEnvironment,
     ...runtimeBrowserEnvironment,
-    PRIME_WORK_SCHEDULE_EXTENSION_PATH: extensionPaths.schedule,
     PRIME_WORK_BROWSER_EXTENSION_PATH: browserEnabled ? extensionPaths.browser : undefined,
     PRIME_WORK_ASK_USER_EXTENSION_PATH: askUserEnabled ? extensionPaths.askUser : undefined,
     GOOEYPI_MANAGES_ASK_USER: '1',
@@ -712,18 +695,12 @@ async function bootstrap(): Promise<void> {
   )
   const browserProfile = session.fromPartition(BROWSER_PARTITION)
   browserProfile.on('will-download', (event, item, owner) => downloads?.handle(event, item, owner, settings.get().browserAskForDownloads))
-  const scheduleSkillPath = app.isPackaged
-    ? join(process.resourcesPath, 'skills', 'prime-work-schedules')
-    : join(app.getAppPath(), 'assets', 'skills', 'prime-work-schedules')
   const browserSkillPath = app.isPackaged
     ? join(process.resourcesPath, 'skills', 'prime-work-browser')
     : join(app.getAppPath(), 'assets', 'skills', 'prime-work-browser')
   const ompBrowserExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'omp-work-browser.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-browser.ts')
-  const ompScheduleExtensionPath = app.isPackaged
-    ? join(process.resourcesPath, 'extensions', 'omp-work-schedules.ts')
-    : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-schedules.ts')
   const ompAskUserExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'omp-work-ask-user.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-ask-user.ts')
@@ -735,10 +712,6 @@ async function bootstrap(): Promise<void> {
     : join(app.getAppPath(), 'assets', 'extensions', 'pi-work-fast-mode.ts')
   const plugins = new PluginService(primeExecutable, (path) => projects.authorizeProjectRoot(path), {
     builtInSkills: async () => [{
-      id: 'prime-work-schedules', name: 'Scheduled tasks',
-      description: 'Create and manage durable project and thread schedules from an agent.',
-      kind: 'skill', location: 'system', path: scheduleSkillPath, enabled: true,
-    }, {
       id: 'gooeypi-ask-user', name: 'Ask user',
       description: 'Ask focused multiple-choice questions in the GooeyPi app across Prime, OMP, and Pi.',
       kind: 'extension', location: 'system', path: ompAskUserExtensionPath, enabled: stateStore.getSettings().askUserEnabled,
@@ -751,10 +724,6 @@ async function bootstrap(): Promise<void> {
   const ompPlugins = new PluginService(ompExecutable, (path) => ompProjects.authorizeProjectRoot(path), {
     harness: 'omp',
     builtInSkills: async () => [{
-      id: 'omp-work-schedules', name: 'Scheduled tasks',
-      description: 'OMP extension for durable project and thread schedules managed by GooeyPi.',
-      kind: 'extension', location: 'system', path: ompScheduleExtensionPath, enabled: true,
-    }, {
       id: 'omp-work-browser', name: 'Browser',
       description: 'OMP extension for driving this thread\'s in-app browser.',
       kind: 'extension', location: 'system', path: ompBrowserExtensionPath, enabled: stateStore.getSettings().browserEnabled,
@@ -769,10 +738,6 @@ async function bootstrap(): Promise<void> {
   const piPlugins = new PluginService(piExecutable, (path) => piProjects.authorizeProjectRoot(path), {
     harness: 'pi',
     builtInSkills: async () => [{
-      id: 'omp-work-schedules', name: 'Scheduled tasks',
-      description: 'Pi extension for durable project and thread schedules managed by GooeyPi.',
-      kind: 'extension', location: 'system', path: ompScheduleExtensionPath, enabled: true,
-    }, {
       id: 'omp-work-browser', name: 'Browser',
       description: 'Pi extension for driving this thread\'s in-app browser.',
       kind: 'extension', location: 'system', path: ompBrowserExtensionPath, enabled: stateStore.getSettings().browserEnabled,
@@ -782,93 +747,6 @@ async function bootstrap(): Promise<void> {
       kind: 'extension', location: 'system', path: ompAskUserExtensionPath, enabled: stateStore.getSettings().askUserEnabled,
     }],
   })
-  const heartbeats = new HeartbeatService(agents, primeExecutable)
-  const primeScheduledRuns = new ScheduledRunExecutor(
-    projects,
-    sessions,
-    agents,
-    providers,
-    () => new Set(stateStore.getSettings().disabledProviders),
-    () => new Set(stateStore.getSettings().disabledModels),
-  )
-  const ompScheduledRuns = new ScheduledRunExecutor(
-    ompProjects,
-    ompSessions,
-    ompManager,
-    ompCatalog,
-    () => new Set(stateStore.getSettings().ompDisabledProviders),
-    () => new Set(stateStore.getSettings().ompDisabledModels),
-  )
-  const piScheduledRuns = new ScheduledRunExecutor(
-    piProjects,
-    piSessions,
-    piManager,
-    piCatalog,
-    () => new Set(stateStore.getSettings().piDisabledProviders),
-    () => new Set(stateStore.getSettings().piDisabledModels),
-  )
-  const scheduledRuns: Record<HarnessId, ScheduledRunExecutor> = { prime: primeScheduledRuns, omp: ompScheduledRuns, pi: piScheduledRuns }
-  const schedules = new AutomationService(stateStore, {
-    validateTarget: (target, harness) => scheduledRuns[harness].validateTarget(target),
-    validateExecution: (execution, harness) => scheduledRuns[harness].validateExecution(execution),
-    validatePrompt: assertNoMcpAuthenticationCommand,
-    run: (task) => scheduledRuns[task.harness].run(task),
-  })
-  automation = schedules
-  await schedules.start()
-  const scheduleBridge = new AgentScheduleBridge({
-    service: schedules,
-    harness: 'prime',
-    skillPath: scheduleSkillPath,
-    resolveScope: async ({ cwd, sessionPath }) => {
-      const catalog = await projects.list()
-      const canonicalCwd = resolve(cwd)
-      const project = catalog.find((candidate) => !candidate.inferred && candidate.folders.some((folder) => {
-        const root = resolve(folder)
-        return canonicalCwd === root || canonicalCwd.startsWith(`${root}${process.platform === 'win32' ? '\\' : '/'}`)
-      }))
-      if (!project) throw new Error('The agent is not running in an explicitly granted Prime Work project')
-      if (!sessionPath) return { projectId: project.id }
-      const scheduledSession = (await sessions.list(undefined, true)).find((candidate) => resolve(candidate.filePath) === resolve(sessionPath))
-      return { projectId: project.id, sessionId: scheduledSession?.id }
-    },
-  })
-  const ompScheduleBridge = new AgentScheduleBridge({
-    service: schedules,
-    harness: 'omp',
-    skillPath: scheduleSkillPath,
-    resolveScope: async ({ cwd, sessionPath }) => {
-      const catalog = await ompProjects.list()
-      const canonicalCwd = resolve(cwd)
-      const project = catalog.find((candidate) => !candidate.inferred && candidate.folders.some((folder) => {
-        const root = resolve(folder)
-        return canonicalCwd === root || canonicalCwd.startsWith(`${root}${process.platform === 'win32' ? '\\' : '/'}`)
-      }))
-      if (!project) throw new Error('The agent is not running in an explicitly granted OMP Work project')
-      if (!sessionPath) return { projectId: project.id }
-      const scheduledSession = (await ompSessions.list(undefined, true)).find((candidate) => resolve(candidate.filePath) === resolve(sessionPath))
-      return { projectId: project.id, sessionId: scheduledSession?.id }
-    },
-  })
-  const piScheduleBridge = new AgentScheduleBridge({
-    service: schedules,
-    harness: 'pi',
-    skillPath: scheduleSkillPath,
-    resolveScope: async ({ cwd, sessionPath }) => {
-      const catalog = await piProjects.list()
-      const canonicalCwd = resolve(cwd)
-      const project = catalog.find((candidate) => !candidate.inferred && candidate.folders.some((folder) => {
-        const root = resolve(folder)
-        return canonicalCwd === root || canonicalCwd.startsWith(`${root}${process.platform === 'win32' ? '\\' : '/'}`)
-      }))
-      if (!project) throw new Error('The agent is not running in an explicitly granted Pi Work project')
-      if (!sessionPath) return { projectId: project.id }
-      const scheduledSession = (await piSessions.list(undefined, true)).find((candidate) => resolve(candidate.filePath) === resolve(sessionPath))
-      return { projectId: project.id, sessionId: scheduledSession?.id }
-    },
-  })
-  await Promise.all([scheduleBridge.start(), ompScheduleBridge.start(), piScheduleBridge.start()])
-  agentScheduleBridges = [scheduleBridge, ompScheduleBridge, piScheduleBridge]
   const browserService = new AgentBrowserService({
     getGuest: (webContentsId) => {
       const contents = webContents.fromId(webContentsId)
@@ -891,9 +769,8 @@ async function bootstrap(): Promise<void> {
   await Promise.all([browserBridge.start(), collaborationBridge.start()])
   agentBrowserBridge = browserBridge
   agentCollaborationBridge = collaborationBridge
-  const revokeRuntimeCapabilities = (environment: NodeJS.ProcessEnv, runtimeScheduleBridge: AgentScheduleBridge): void => {
+  const revokeRuntimeCapabilities = (environment: NodeJS.ProcessEnv): void => {
     const claims: Array<[string, { revoke(token: string | undefined): boolean }, string | undefined]> = [
-      ['schedule', runtimeScheduleBridge, environment.PRIME_WORK_SCHEDULE_TOKEN],
       ['browser', browserBridge, environment.PRIME_WORK_BROWSER_TOKEN],
       ['collaboration', collaborationBridge, environment.GOOEYPI_COLLABORATION_TOKEN],
     ]
@@ -904,7 +781,6 @@ async function bootstrap(): Promise<void> {
     }
   }
   agents.setRuntimeEnvironmentProvider((scope) => ({
-    ...scheduleBridge.environmentFor(scope),
     ...(stateStore.getSettings().browserEnabled ? browserBridge.environmentFor(scope) : {}),
     ...collaborationBridge.environmentFor({ ...scope, harness: 'prime' }),
     PRIME_WORK_ASK_USER_EXTENSION_PATH: stateStore.getSettings().askUserEnabled && scope.interactive ? ompAskUserExtensionPath : undefined,
@@ -914,28 +790,27 @@ async function bootstrap(): Promise<void> {
     browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, info.sessionFile)
     collaborationBridge.bindSession(environment.GOOEYPI_COLLABORATION_TOKEN, info.sessionFile, info.runtimeId)
   })
-  agents.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment, scheduleBridge))
+  agents.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment))
   // OMP runtimes get the same capability-scoped brokers through OMP-flavored
   // extensions. OMP has no --skill flag, so their tool descriptions carry the
   // app-specific usage guidance while OMP's own skills stay discovery-based.
   const capabilityExtensionPaths: CapabilityExtensionPaths = {
-    schedule: ompScheduleExtensionPath,
     browser: ompBrowserExtensionPath,
     askUser: ompAskUserExtensionPath,
   }
   ompManager.setRuntimeEnvironmentProvider((scope) => ({
-    ...extensionRuntimeEnvironment(ompScheduleBridge.environmentFor(scope), () => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled),
+    ...extensionRuntimeEnvironment(() => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled),
     ...collaborationBridge.environmentFor({ ...scope, harness: 'omp' }),
   }))
   ompManager.setRuntimeStartListener((environment, info) => {
     browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, info.sessionFile)
     collaborationBridge.bindSession(environment.GOOEYPI_COLLABORATION_TOKEN, info.sessionFile, info.runtimeId)
   })
-  ompManager.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment, ompScheduleBridge))
+  ompManager.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment))
   // Pi runtimes receive the identical capability surface: pi's extension API
   // is the ancestor of OMP's, so the omp-work-* files are shared by design.
   piManager.setRuntimeEnvironmentProvider((scope) => ({
-    ...extensionRuntimeEnvironment(piScheduleBridge.environmentFor(scope), () => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled),
+    ...extensionRuntimeEnvironment(() => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled),
     ...collaborationBridge.environmentFor({ ...scope, harness: 'pi' }),
     GOOEYPI_PI_FAST_MODE_EXTENSION_PATH: piFastModeExtensionPath,
   }))
@@ -943,7 +818,7 @@ async function bootstrap(): Promise<void> {
     browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, info.sessionFile)
     collaborationBridge.bindSession(environment.GOOEYPI_COLLABORATION_TOKEN, info.sessionFile, info.runtimeId)
   })
-  piManager.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment, piScheduleBridge))
+  piManager.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment))
   if (shutdownStarted) return
   const meta: AppMeta = {
     version: app.getVersion(),
@@ -961,7 +836,7 @@ async function bootstrap(): Promise<void> {
   }
   trustedRendererUrl = resolveRendererUrl()
   ipc = registerIpc({
-    meta, refreshHarnesses, projects, sessions, agents, terminals, git, plugins, providers, settings, updates, heartbeats, schedules, browser: browserService,
+    meta, refreshHarnesses, projects, sessions, agents, terminals, git, plugins, providers, settings, updates, browser: browserService,
     popupApplicationMenu, setTitleBarTheme,
     omp: { projects: ompProjects, sessions: ompSessions, agents: ompManager, catalog: ompCatalog, plugins: ompPlugins },
     pi: { projects: piProjects, sessions: piSessions, agents: piManager, catalog: piCatalog, plugins: piPlugins },
@@ -1092,10 +967,8 @@ app.on('before-quit', (event) => {
   providerService?.cancelAll()
   agentBrowser?.beginShutdown()
   void settleShutdown([
-    ...agentScheduleBridges.map((bridge) => bridge.stop()),
     agentBrowserBridge?.stop() ?? Promise.resolve(),
     agentCollaborationBridge?.stop() ?? Promise.resolve(),
-    automation?.stop() ?? Promise.resolve(),
     terminals?.killAll() ?? Promise.resolve(),
     agents?.stopAll() ?? Promise.resolve(),
     ompAgents?.stopAll() ?? Promise.resolve(),

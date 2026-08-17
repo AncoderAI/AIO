@@ -23,17 +23,11 @@ import { extensionRuntimeEnvironment, type CapabilityExtensionPaths } from '../.
 import { OMP_RPC_ADAPTER, PI_RPC_ADAPTER, PRIME_RPC_ADAPTER } from '../../electron/main/agent-rpc'
 
 const extensionPaths: CapabilityExtensionPaths = {
-  schedule: '/app/extensions/omp-work-schedules.ts',
   browser: '/app/extensions/omp-work-browser.ts',
   askUser: '/app/extensions/omp-work-ask-user.ts',
 }
 
-/** What the schedule and browser bridges hand every runtime of the harness. */
-const scheduleBridgeEnvironment = {
-  PRIME_WORK_SCHEDULE_URL: 'http://127.0.0.1:45001',
-  PRIME_WORK_SCHEDULE_TOKEN: 'schedule-token',
-  PRIME_WORK_SCHEDULE_SKILL_PATH: '/app/skills/prime-work-schedules',
-}
+/** What the browser bridge hands every runtime of the harness. */
 const browserBridgeEnvironment = {
   PRIME_WORK_BROWSER_URL: 'http://127.0.0.1:45002',
   PRIME_WORK_BROWSER_TOKEN: 'browser-token',
@@ -42,19 +36,15 @@ const browserBridgeEnvironment = {
 }
 
 describe('capability extension environment parity (OMP and pi)', () => {
-  it('populates the three shared extension paths and strips the Prime-only skill paths', () => {
-    const environment = extensionRuntimeEnvironment(scheduleBridgeEnvironment, () => browserBridgeEnvironment, extensionPaths)
+  it('populates the shared extension paths and strips the Prime-only browser skill path', () => {
+    const environment = extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPaths)
 
-    expect(environment.PRIME_WORK_SCHEDULE_EXTENSION_PATH).toBe('/app/extensions/omp-work-schedules.ts')
     expect(environment.PRIME_WORK_BROWSER_EXTENSION_PATH).toBe('/app/extensions/omp-work-browser.ts')
     expect(environment.PRIME_WORK_ASK_USER_EXTENSION_PATH).toBe('/app/extensions/omp-work-ask-user.ts')
     expect(environment.GOOEYPI_MANAGES_ASK_USER).toBe('1')
-    // The Prime-only --skill inputs never reach an extension-based harness.
-    expect(environment.PRIME_WORK_SCHEDULE_SKILL_PATH).toBeUndefined()
+    // The Prime-only --skill input never reaches an extension-based harness.
     expect(environment.PRIME_WORK_BROWSER_SKILL_PATH).toBeUndefined()
-    // The loopback-broker contract from both bridges is preserved untouched.
-    expect(environment.PRIME_WORK_SCHEDULE_URL).toBe('http://127.0.0.1:45001')
-    expect(environment.PRIME_WORK_SCHEDULE_TOKEN).toBe('schedule-token')
+    // The loopback-broker contract from the bridge is preserved untouched.
     expect(environment.PRIME_WORK_BROWSER_URL).toBe('http://127.0.0.1:45002')
     expect(environment.PRIME_WORK_BROWSER_TOKEN).toBe('browser-token')
   })
@@ -62,8 +52,8 @@ describe('capability extension environment parity (OMP and pi)', () => {
   it.each([
     ['omp', OMP_RPC_ADAPTER],
     ['pi', PI_RPC_ADAPTER],
-  ] as const)('turns the shared environment into all three --extension injections for %s runtimes', (_harness, adapter) => {
-    const environment = extensionRuntimeEnvironment(scheduleBridgeEnvironment, () => browserBridgeEnvironment, extensionPaths)
+  ] as const)('turns the shared environment into both --extension injections for %s runtimes', (_harness, adapter) => {
+    const environment = extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPaths)
     const args = adapter.buildStartArgs({ cwd: '/work', environment })
 
     const injected: string[] = []
@@ -71,7 +61,6 @@ describe('capability extension environment parity (OMP and pi)', () => {
       if (args[index] === '--extension') injected.push(args[index + 1])
     }
     expect(injected).toEqual([
-      '/app/extensions/omp-work-schedules.ts',
       '/app/extensions/omp-work-browser.ts',
       '/app/extensions/omp-work-ask-user.ts',
     ])
@@ -81,7 +70,7 @@ describe('capability extension environment parity (OMP and pi)', () => {
 
   it('injects the Pi-only fast-mode compatibility extension without adding it to OMP', () => {
     const environment = {
-      ...extensionRuntimeEnvironment(scheduleBridgeEnvironment, () => browserBridgeEnvironment, extensionPaths),
+      ...extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPaths),
       GOOEYPI_PI_FAST_MODE_EXTENSION_PATH: '/app/extensions/pi-work-fast-mode.ts',
     }
     expect(PI_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })).toContain('/app/extensions/pi-work-fast-mode.ts')
@@ -89,7 +78,7 @@ describe('capability extension environment parity (OMP and pi)', () => {
   })
 
   it('keeps standalone copies suppressed while omitting the bundled tool when disabled', () => {
-    const environment = extensionRuntimeEnvironment(scheduleBridgeEnvironment, () => browserBridgeEnvironment, extensionPaths, false)
+    const environment = extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPaths, false)
     expect(environment.GOOEYPI_MANAGES_ASK_USER).toBe('1')
     expect(environment.PRIME_WORK_ASK_USER_EXTENSION_PATH).toBeUndefined()
     for (const adapter of [OMP_RPC_ADAPTER, PI_RPC_ADAPTER]) {
@@ -102,7 +91,7 @@ describe('capability extension environment parity (OMP and pi)', () => {
     ['pi', PI_RPC_ADAPTER],
   ] as const)('does not mint or inject a browser claim for %s when Browser is disabled', (_harness, adapter) => {
     const mintBrowserClaim = vi.fn(() => browserBridgeEnvironment)
-    const environment = extensionRuntimeEnvironment(scheduleBridgeEnvironment, mintBrowserClaim, extensionPaths, true, false)
+    const environment = extensionRuntimeEnvironment(mintBrowserClaim, extensionPaths, true, false)
     expect(mintBrowserClaim).not.toHaveBeenCalled()
     expect(environment.PRIME_WORK_BROWSER_EXTENSION_PATH).toBeUndefined()
     expect(environment.PRIME_WORK_BROWSER_URL).toBeUndefined()

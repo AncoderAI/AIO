@@ -103,8 +103,6 @@ function buildServices() {
       get: vi.fn(() => settingsState),
       update: vi.fn(async (patch: Partial<typeof settingsState>) => { Object.assign(settingsState, patch); return settingsState }),
     },
-    heartbeats: serviceStub(),
-    schedules: { ...serviceStub(), onDidChange: vi.fn(() => () => undefined), list: vi.fn(() => 'scheduled'), create: vi.fn(async () => 'created') },
     browser: { ...serviceStub(), closeForSession: vi.fn(() => true), onDidChange: vi.fn(() => vi.fn()), onPointer: vi.fn(() => vi.fn()), onActivity: vi.fn(() => vi.fn()) },
     omp: harnessSet('omp', OMP_SESSION),
     pi: harnessSet('pi', PI_SESSION),
@@ -237,10 +235,4 @@ describe('pi harness IPC routing', () => {
     expect(harness.services.providers.saveApiKey).not.toHaveBeenCalled()
   })
 
-  it('routes schedules channels with the pi harness argument', async () => {
-    expect(harness.invoke('schedules:list', 'pi')).toBe('scheduled')
-    expect(harness.services.schedules.list).toHaveBeenCalledWith('pi')
-    await expect(harness.invoke('schedules:create', { prompt: 'p' }, 'pi')).resolves.toBe('created')
-    expect(harness.services.schedules.create).toHaveBeenCalledWith({ prompt: 'p' }, 'user', 'pi')
-  })
 })
