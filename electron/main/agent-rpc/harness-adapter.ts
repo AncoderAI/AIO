@@ -77,13 +77,11 @@ export const PRIME_RPC_ADAPTER: HarnessRpcAdapter = {
       args.push('--model', input.modelId)
     }
     if (input.thinking) args.push('--thinking', input.thinking)
-    for (const skillPath of [input.environment.PRIME_WORK_SCHEDULE_SKILL_PATH, input.environment.PRIME_WORK_BROWSER_SKILL_PATH, input.environment.GOOEYPI_COMPUTER_USE_SKILL_PATH]) {
-      if (skillPath && !unsafeArgValue(skillPath)) args.push('--skill', skillPath)
-    }
+    const skillPath = input.environment.PRIME_WORK_BROWSER_SKILL_PATH
+    if (skillPath && !unsafeArgValue(skillPath)) args.push('--skill', skillPath)
     for (const extensionPath of [
       input.environment.PRIME_WORK_BROWSER_EXTENSION_PATH,
       input.environment.PRIME_WORK_ASK_USER_EXTENSION_PATH,
-      input.environment.GOOEYPI_COLLABORATION_EXTENSION_PATH,
     ]) {
       if (extensionPath && !unsafeArgValue(extensionPath)) args.push('--extension', extensionPath)
     }
@@ -126,10 +124,8 @@ export const OMP_RPC_ADAPTER: HarnessRpcAdapter = {
     // OMP has no --skill flag: app capabilities are injected as explicit,
     // self-contained extensions while normal OMP skills remain discovery-based.
     for (const extensionPath of [
-      input.environment.PRIME_WORK_SCHEDULE_EXTENSION_PATH,
       input.environment.PRIME_WORK_BROWSER_EXTENSION_PATH,
       input.environment.PRIME_WORK_ASK_USER_EXTENSION_PATH,
-      input.environment.GOOEYPI_COLLABORATION_EXTENSION_PATH,
     ]) {
       if (extensionPath && !unsafeArgValue(extensionPath)) args.push('--extension', extensionPath)
     }
@@ -187,10 +183,8 @@ export const PI_RPC_ADAPTER: HarnessRpcAdapter = {
     // (the same decision as OMP); pi's --skill flag stays unused.
     for (const extensionPath of [
       input.environment.GOOEYPI_PI_FAST_MODE_EXTENSION_PATH,
-      input.environment.PRIME_WORK_SCHEDULE_EXTENSION_PATH,
       input.environment.PRIME_WORK_BROWSER_EXTENSION_PATH,
       input.environment.PRIME_WORK_ASK_USER_EXTENSION_PATH,
-      input.environment.GOOEYPI_COLLABORATION_EXTENSION_PATH,
     ]) {
       if (extensionPath && !unsafeArgValue(extensionPath)) args.push('--extension', extensionPath)
     }

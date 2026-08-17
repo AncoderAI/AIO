@@ -48,14 +48,49 @@ export const HARNESS_IDS = ['omp'] as const
 
 每个阶段结束都必须：`npm run typecheck && npm test && npm run check` 全绿，然后单独提交。
 
-### T1 · 摘掉独立特性（低风险，先做）
+### T1 · 摘掉独立特性（低风险，先做）— 全部完成
 
 | 特性 | 状态 | 提交 |
 | --- | --- | --- |
-| CUA 计算机控制 | ✅ 已完成 | `c68f5fc` |
-| 语音听写 / 实时语音、桌宠 | ✅ 已完成（合并一次提交，二者通过 `App.tsx`/`VoiceOrb`/`DesktopPet` 深度耦合，拆开做反而更容易出错） | `11c21ed` |
-| 定时任务（含 Heartbeats） | ✅ 已完成 | 待提交 |
-| Prime daemon socket 与协作分享 | ⏳ 未开始 | — |
+| CUA 计算机控制 | ✅ | `c68f5fc` |
+| 语音听写 / 实时语音、桌宠 | ✅（合并一次提交，二者通过 `App.tsx`/`VoiceOrb`/`DesktopPet` 深度耦合，拆开做反而更容易出错） | `11c21ed` |
+| 定时任务（含 Heartbeats） | ✅ | `4959135` |
+| Prime daemon socket 与协作分享（`/collab`） | ✅ | 待提交 |
+
+**协作分享（`/collab`）与 daemon socket 实际执行记录**：
+
+- 一开始按 trim-plan 原计划把两者归为一组，动手后发现范围判断有误：
+  `agent-daemon.ts` 的 `queueDaemonFollowUp` 被 `sessions.ts`（T2 列表里的"核心资产"）
+  直接调用，而不是像最初设想的完全独立文件。拆解后确认：`sessions.ts` 的
+  `primeAgentPath` 对 OMP 恒为 `null`，daemon 分支对 OMP 从未可达，删除对
+  OMP 行为零影响，遂当场决定连带处理，不再拖到 T2。
+- `collaboration/*`（2 文件）与 daemon socket 相互独立，分别处理：
+  - collaboration 触达 `index.ts`（`AgentCollaborationBridge` 构造、三个 harness 的
+    `setRuntimeEnvironmentProvider`/`setRuntimeStartListener`/`revokeRuntimeCapabilities`）、
+    `harness-adapter.ts`（三个 adapter 的 `--extension` 注入列表）、
+    `sessions/transcript.ts`（渲染 guest 消息的信封解析）。
+  - daemon socket 只触达 `sessions.ts` 的 `queueActiveFollowUp` 私有方法尾部，
+    简化为固定 `return false`（"没有常驻 daemon 集成，外部会话收不到回复"），
+    保留了方法前半的入参校验与"找不到可执行文件就抛错"契约，未来 T2 再决定
+    是否连 `followUp()` 整个方法一起删。
+- 顺手清理了 T1 前几步遗留的死引用：`harness-adapter.ts` 三个 adapter 里
+  `PRIME_WORK_SCHEDULE_SKILL_PATH`/`PRIME_WORK_SCHEDULE_EXTENSION_PATH`
+  （schedules 提交时只删了 `index.ts` 侧的注入源，没删 `harness-adapter.ts`
+  侧的消费点，因为当时这两个文件的改动分属不同的关注点，容易漏），
+  在这次改 collaboration 时一并清掉。
+- 测试层：删除 `agent-collaboration-bridge.test.ts`；`transcript.test.ts` 删除整个
+  `'GooeyPi agent messages'` describe 块；`pi-extension-host.test.ts` 删除 collaboration
+  扩展注册测试；`omp/pi-agent-rpc.test.ts`、`extension-environment.test.ts` 修正
+  `--extension` 注入断言；`sessions.test.ts` 删除两个 daemon 投递专属测试
+  （`queues a follow-up through the active Prime Agent daemon...`、
+  `rejects a daemon endpoint that is not a same-user Unix socket`）。
+- **已知技术债，留给 T2**：`sessions.test.ts` 里
+  `'resolves follow-up candidates through the cached live catalog...'` 和
+  `'does not send a follow-up when the session is no longer active'` 两个测试
+  目前仍能通过，但断言已经不再验证真实行为——`followUp()` 现在无论会话状态
+  如何都直接返回 `false`，这两个测试是"凑巧通过"而非"验证正确"。T2 删除
+  Prime 时应重新审视 `followUp()`/`queueActiveFollowUp()` 整个方法是否还有
+  存在必要。
 
 **定时任务实际执行记录**（比预想深，记录下来供 T2 参考）：
 

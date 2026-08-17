@@ -1,6 +1,5 @@
 import { appendFileSync, chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs'
 import { lstat, readdir, realpath, stat } from 'node:fs/promises'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -1003,98 +1002,6 @@ describe('SessionService orchestration', () => {
 
     await expect(service.followUp(join(dir, 'missing.jsonl'), '/mcp login notion'))
       .rejects.toThrow('Network MCP authentication is managed outside GooeyPi')
-  })
-
-  it('queues a follow-up through the active Prime Agent daemon instead of resuming its locked session', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'prime-work-active-session-')); dirs.push(dir)
-    const root = join(dir, 'sessions'); mkdirSync(root)
-    const project = join(dir, 'project'); mkdirSync(project)
-    const file = join(root, 'active.jsonl')
-    writeSession(file, project, 'active')
-    const socketPath = join(dir, 'daemon.sock')
-    const deliveredMessages: Array<Record<string, unknown>> = []
-    const daemon = createServer((socket) => {
-      socket.write(`${JSON.stringify({ type: 'daemon_hello', protocol: { name: 'prime-agent.daemon', version: 7 }, serverCapabilities: ['session_input_admission'] })}\n`)
-      let buffer = ''
-      socket.on('data', (chunk: Buffer) => {
-        buffer += chunk.toString('utf8')
-        while (buffer.includes('\n')) {
-          const index = buffer.indexOf('\n')
-          const line = buffer.slice(0, index)
-          buffer = buffer.slice(index + 1)
-          const envelope = JSON.parse(line) as { id?: string; command?: Record<string, unknown> }
-          if (envelope.command?.type !== 'follow_up' && envelope.command?.type !== 'steer') continue
-          deliveredMessages.push(envelope)
-          socket.write(`${JSON.stringify({ id: envelope.id, type: 'response', command: envelope.command.type, success: true, data: {} })}\n`)
-        }
-      })
-    })
-    await new Promise<void>((resolveListen, rejectListen) => {
-      daemon.once('error', rejectListen)
-      daemon.listen(socketPath, resolveListen)
-    })
-
-    const executable = join(dir, 'prime-agent.cjs')
-    writeFileSync(executable, `#!/usr/bin/env node
-const args = process.argv.slice(2)
-if (args[0] === 'list') {
-  process.stdout.write(JSON.stringify({ sessions: [{ id: 'active-worker', activeSessionId: 'active-worker', lifecycle: 'live', isSessionActive: true, sessionFile: ${JSON.stringify(file)} }] }))
-  process.exit(0)
-}
-if (args[0] === 'status') {
-  process.stdout.write(JSON.stringify([{ isDefault: true, status: 'current', socketPath: ${JSON.stringify(socketPath)} }]))
-  process.exit(0)
-}
-process.exit(2)
-`)
-    chmodSync(executable, 0o755)
-    const service = new SessionService(new JsonStateStore(join(dir, 'state.json')), executable)
-    Object.defineProperty(service, 'sessionRoot', { value: root })
-
-    try {
-      await expect(service.followUp(file, 'queue this reply')).resolves.toBe(true)
-      await expect(service.followUp(file, 'change direction', 'steer')).resolves.toBe(true)
-      expect(deliveredMessages).toHaveLength(2)
-      expect(deliveredMessages[0]).toMatchObject({
-        type: 'command',
-        protocol: { name: 'prime-agent.daemon', version: 7 },
-        command: { type: 'follow_up', activeSessionId: 'active-worker', message: 'queue this reply' },
-      })
-      expect(deliveredMessages[1]).toMatchObject({
-        command: { type: 'steer', activeSessionId: 'active-worker', message: 'change direction' },
-      })
-      await expect(service.followUp(file, 'invalid', 'later')).rejects.toThrow('Invalid active-session message intent')
-    } finally {
-      await new Promise<void>((resolveClose) => daemon.close(() => resolveClose()))
-    }
-  })
-
-  it('rejects a daemon endpoint that is not a same-user Unix socket', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'prime-work-untrusted-daemon-')); dirs.push(dir)
-    const root = join(dir, 'sessions'); mkdirSync(root)
-    const project = join(dir, 'project'); mkdirSync(project)
-    const file = join(root, 'active.jsonl')
-    writeSession(file, project, 'active')
-    const socketPath = join(dir, 'not-a-socket')
-    writeFileSync(socketPath, 'not a daemon')
-    const executable = join(dir, 'prime-agent.cjs')
-    writeFileSync(executable, `#!/usr/bin/env node
-const args = process.argv.slice(2)
-if (args[0] === 'list') {
-  process.stdout.write(JSON.stringify({ sessions: [{ id: 'active-worker', lifecycle: 'live', isSessionActive: true, sessionFile: ${JSON.stringify(file)} }] }))
-  process.exit(0)
-}
-if (args[0] === 'status') {
-  process.stdout.write(JSON.stringify([{ status: 'current', isDefault: true, socketPath: ${JSON.stringify(socketPath)} }]))
-  process.exit(0)
-}
-process.exit(2)
-`)
-    chmodSync(executable, 0o755)
-    const service = new SessionService(new JsonStateStore(join(dir, 'state.json')), executable)
-    Object.defineProperty(service, 'sessionRoot', { value: root })
-
-    await expect(service.followUp(file, 'do not disclose this')).rejects.toThrow('untrusted daemon socket')
   })
 
   it('resolves follow-up candidates through the cached live catalog instead of a second listing', async () => {

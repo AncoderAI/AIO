@@ -22,8 +22,6 @@ import { ProjectService } from './projects'
 import { SettingsService } from './settings-schedules'
 import { AgentBrowserBridge } from './browser/agent-bridge'
 import { AgentBrowserService } from './browser/agent-service'
-import { AgentCollaborationBridge } from './collaboration/agent-bridge'
-import { configureGooeyPiAgentMessageSigning, loadOrCreateGooeyPiAgentMessageKey } from './collaboration/message-envelope'
 import { SessionService } from './sessions'
 import { ompSessionServiceOptions } from './sessions/omp'
 import { piSessionServiceOptions } from './sessions/pi'
@@ -45,7 +43,6 @@ let updateService: UpdateService | null = null
 let store: JsonStateStore | null = null
 let agentBrowser: AgentBrowserService | null = null
 let agentBrowserBridge: AgentBrowserBridge | null = null
-let agentCollaborationBridge: AgentCollaborationBridge | null = null
 let backgroundMode: MacBackgroundController | null = null
 let shutdownStarted = false
 let shutdownApproved = false
@@ -537,7 +534,6 @@ export function routeAllWindowsClosed(
 
 async function bootstrap(): Promise<void> {
   const userDataPath = app.getPath('userData')
-  configureGooeyPiAgentMessageSigning(loadOrCreateGooeyPiAgentMessageKey(join(userDataPath, 'agent-message-signing.key')))
   const stateStore = await openDesktopStateStore(userDataPath)
   store = stateStore
   backgroundMode = new MacBackgroundController({
@@ -704,9 +700,6 @@ async function bootstrap(): Promise<void> {
   const ompAskUserExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'omp-work-ask-user.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-ask-user.ts')
-  const collaborationExtensionPath = app.isPackaged
-    ? join(process.resourcesPath, 'extensions', 'omp-work-collaboration.ts')
-    : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-collaboration.ts')
   const piFastModeExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'pi-work-fast-mode.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'pi-work-fast-mode.ts')
@@ -758,21 +751,11 @@ async function bootstrap(): Promise<void> {
     ? join(process.resourcesPath, 'extensions', 'prime-work-browser.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'prime-work-browser.ts')
   const browserBridge = new AgentBrowserBridge({ service: browserService, terminals, extensionPath: browserExtensionPath, skillPath: browserSkillPath })
-  const collaborationBridge = new AgentCollaborationBridge({
-    extensionPath: collaborationExtensionPath,
-    sessions: { prime: sessions, omp: ompSessions, pi: piSessions },
-    agents: { prime: agents, omp: ompManager, pi: piManager },
-    catalogs: { prime: providers, omp: ompCatalog, pi: piCatalog },
-    disabledProviders: { prime: disabledProviders, omp: ompDisabledProviders, pi: piDisabledProviders },
-    disabledModels: { prime: disabledModels, omp: ompDisabledModels, pi: piDisabledModels },
-  })
-  await Promise.all([browserBridge.start(), collaborationBridge.start()])
+  await browserBridge.start()
   agentBrowserBridge = browserBridge
-  agentCollaborationBridge = collaborationBridge
   const revokeRuntimeCapabilities = (environment: NodeJS.ProcessEnv): void => {
     const claims: Array<[string, { revoke(token: string | undefined): boolean }, string | undefined]> = [
       ['browser', browserBridge, environment.PRIME_WORK_BROWSER_TOKEN],
-      ['collaboration', collaborationBridge, environment.GOOEYPI_COLLABORATION_TOKEN],
     ]
     for (const [name, bridge, token] of claims) {
       try { bridge.revoke(token) } catch (error) {
@@ -782,13 +765,11 @@ async function bootstrap(): Promise<void> {
   }
   agents.setRuntimeEnvironmentProvider((scope) => ({
     ...(stateStore.getSettings().browserEnabled ? browserBridge.environmentFor(scope) : {}),
-    ...collaborationBridge.environmentFor({ ...scope, harness: 'prime' }),
     PRIME_WORK_ASK_USER_EXTENSION_PATH: stateStore.getSettings().askUserEnabled && scope.interactive ? ompAskUserExtensionPath : undefined,
     GOOEYPI_MANAGES_ASK_USER: '1',
   }))
-  agents.setRuntimeStartListener((environment, info) => {
-    browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, info.sessionFile)
-    collaborationBridge.bindSession(environment.GOOEYPI_COLLABORATION_TOKEN, info.sessionFile, info.runtimeId)
+  agents.setRuntimeStartListener((environment, _info) => {
+    browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, _info.sessionFile)
   })
   agents.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment))
   // OMP runtimes get the same capability-scoped brokers through OMP-flavored
@@ -798,25 +779,21 @@ async function bootstrap(): Promise<void> {
     browser: ompBrowserExtensionPath,
     askUser: ompAskUserExtensionPath,
   }
-  ompManager.setRuntimeEnvironmentProvider((scope) => ({
-    ...extensionRuntimeEnvironment(() => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled),
-    ...collaborationBridge.environmentFor({ ...scope, harness: 'omp' }),
-  }))
-  ompManager.setRuntimeStartListener((environment, info) => {
-    browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, info.sessionFile)
-    collaborationBridge.bindSession(environment.GOOEYPI_COLLABORATION_TOKEN, info.sessionFile, info.runtimeId)
+  ompManager.setRuntimeEnvironmentProvider((scope) => (
+    extensionRuntimeEnvironment(() => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled)
+  ))
+  ompManager.setRuntimeStartListener((environment, _info) => {
+    browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, _info.sessionFile)
   })
   ompManager.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment))
   // Pi runtimes receive the identical capability surface: pi's extension API
   // is the ancestor of OMP's, so the omp-work-* files are shared by design.
   piManager.setRuntimeEnvironmentProvider((scope) => ({
     ...extensionRuntimeEnvironment(() => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled),
-    ...collaborationBridge.environmentFor({ ...scope, harness: 'pi' }),
     GOOEYPI_PI_FAST_MODE_EXTENSION_PATH: piFastModeExtensionPath,
   }))
-  piManager.setRuntimeStartListener((environment, info) => {
-    browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, info.sessionFile)
-    collaborationBridge.bindSession(environment.GOOEYPI_COLLABORATION_TOKEN, info.sessionFile, info.runtimeId)
+  piManager.setRuntimeStartListener((environment, _info) => {
+    browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, _info.sessionFile)
   })
   piManager.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment))
   if (shutdownStarted) return
@@ -968,7 +945,6 @@ app.on('before-quit', (event) => {
   agentBrowser?.beginShutdown()
   void settleShutdown([
     agentBrowserBridge?.stop() ?? Promise.resolve(),
-    agentCollaborationBridge?.stop() ?? Promise.resolve(),
     terminals?.killAll() ?? Promise.resolve(),
     agents?.stopAll() ?? Promise.resolve(),
     ompAgents?.stopAll() ?? Promise.resolve(),

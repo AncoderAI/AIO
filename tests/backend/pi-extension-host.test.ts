@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OmpExtensionApi as BrowserExtensionApi } from '../../assets/extensions/omp-work-browser'
 import type { OmpExtensionApi as AskUserExtensionApi } from '../../assets/extensions/omp-work-ask-user'
-import type { OmpExtensionApi as CollaborationExtensionApi } from '../../assets/extensions/omp-work-collaboration'
 
 /**
  * Base pi host simulation: unlike OMP, pi injects no `pi.typebox` shim.
@@ -107,23 +106,4 @@ describe('extensions on a base pi host (no injected pi.typebox)', () => {
     expect(schema.properties.questions.items.required).toEqual(['question', 'options'])
   })
 
-  it('collaboration extension registers the same session tools on base pi', async () => {
-    vi.resetModules()
-    vi.stubEnv('GOOEYPI_COLLABORATION_URL', 'http://127.0.0.1:1/')
-    vi.stubEnv('GOOEYPI_COLLABORATION_TOKEN', 'token')
-    const factory = (await import('../../assets/extensions/omp-work-collaboration')).default
-    const { tools, pi } = piHost()
-    await factory(pi as unknown as CollaborationExtensionApi)
-    expect(tools.map((tool) => tool.name)).toEqual(['session_list', 'session_models', 'session_create', 'session_read', 'session_send', 'session_wait'])
-    expect(schemaOf(tools[1]).required).toBeUndefined()
-    expect(schemaOf(tools[2]).required).toEqual(['prompt'])
-    expect(schemaOf(tools[2]).properties).toHaveProperty('model')
-    expect(schemaOf(tools[2]).properties).toHaveProperty('reasoning')
-    expect(schemaOf(tools[2]).properties.fast.type).toBe('boolean')
-    expect(schemaOf(tools[3]).required).toEqual(['target_session_id'])
-    expect(schemaOf(tools[4]).required).toEqual(['target_session_id', 'message'])
-    expect(tools[4].description).toContain('reply directly to its from_session_id')
-    expect(JSON.stringify(schemaOf(tools[4]).properties.target_session_id)).toContain('from_session_id')
-    expect(schemaOf(tools[5]).properties.timeout_ms.type).toBe('number')
-  })
 })

@@ -4,14 +4,13 @@ import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import type { HarnessId, SessionChangeEvent, SessionRecord, TranscriptMessage } from '../../src/types/api'
 import { assertNoMcpAuthenticationCommand } from '../../src/lib/mcp-policy'
-import { queueDaemonFollowUp } from './agent-daemon'
 import { comparePaths, createAdmissionQueue, createSingleFlight, type AdmissionQueue } from './lib/async'
 import { resolveExecutable, runProcess, type ExecutableSource } from './process-utils'
 import { SessionMetadataCatalog, type SessionCatalogIo, type SessionNameTimestamp } from './sessions/catalog'
 import { createSessionMetadataReader, type SessionMetadata, type SessionMetadataReader } from './sessions/metadata'
 import { readTranscript } from './sessions/transcript'
 import type { JsonStateStore } from './store'
-import { isPathWithin, isRecord, requireBoolean, requireExistingDirectory, requireId, requireString } from './validation'
+import { isPathWithin, requireBoolean, requireExistingDirectory, requireString } from './validation'
 
 interface RuntimeSessionState { isStreaming: boolean; isCompacting?: boolean }
 
@@ -216,29 +215,13 @@ export class SessionService {
     finally { this.followUpsInFlight -= 1 }
   }
 
-  private async queueActiveFollowUp(filePath: unknown, message: unknown, intent: 'queue' | 'steer'): Promise<boolean> {
-    const safePath = await this.requireSessionPath(filePath)
-    const safeMessage = requireString(message, 'message', { min: 1, max: 64 * 1024 })
+  private async queueActiveFollowUp(filePath: unknown, _message: unknown, _intent: 'queue' | 'steer'): Promise<boolean> {
+    await this.requireSessionPath(filePath)
     const primeAgentPath = resolveExecutable(this.primeAgentPath)
     if (!primeAgentPath) throw new Error('Prime Agent executable was not found')
-
-    // The catalog canonicalizes candidate session files with bounded
-    // parallelism and caches the result; reuse it instead of re-listing with
-    // up to MAX_SESSION_FILES * 4 serial realpath calls.
-    const active = (await this.catalog.liveSessions()).get(safePath)
-    if (active?.lifecycle !== 'live' || active.isSessionActive !== true) return false
-    const activeSessionId = requireId(active.activeSessionId ?? active.id, 'activeSessionId')
-    if (activeSessionId.startsWith('-')) throw new Error('Prime Agent returned an invalid active session identifier')
-
-    const status = await runProcess(primeAgentPath, ['status', '--json'], { timeoutMs: 15_000, maxBytes: 1024 * 1024 })
-    if (status.code !== 0 || status.timedOut || status.outputExceeded) throw new Error('GooeyPi could not inspect the Prime Agent daemon')
-    let statuses: unknown
-    try { statuses = JSON.parse(status.stdout) } catch { throw new Error('Prime Agent returned an invalid daemon status') }
-    if (!Array.isArray(statuses) || statuses.length > 64) throw new Error('Prime Agent returned an invalid daemon status')
-    const current = statuses.find((value) => isRecord(value) && value.status === 'current' && value.isDefault === true)
-    if (!isRecord(current) || typeof current.socketPath !== 'string') throw new Error('Prime Agent did not report its active daemon socket')
-    await queueDaemonFollowUp(current.socketPath, activeSessionId, safeMessage, intent === 'steer' ? 'steer' : 'follow_up')
-    return true
+    // GooeyPi has no resident-daemon integration, so a session active outside
+    // the app cannot receive a reply; the caller falls back to another delivery path.
+    return false
   }
 
   async rename(filePath: unknown, title: unknown): Promise<boolean> {
