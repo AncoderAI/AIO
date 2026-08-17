@@ -57,11 +57,20 @@ export const HARNESS_IDS = ['omp'] as const
 | 语音听写 / 实时语音 | `electron/main/voice.ts`、`voice-permissions.ts` | `hooks/useDictation.ts`、`components/VoiceOrb.tsx`、`lib/voice.ts`、`lib/voice-options.ts` | `styles/voice.css` | 麦克风权限声明（`build.mac.extendInfo`） |
 | 桌宠 | `electron/main/pets.ts` | `components/DesktopPet.tsx`、`components/PetAvatar.tsx` | `styles/pets.css` | `assets/pets/` |
 | CUA 计算机控制 | `electron/main/cua-driver.ts` | — | — | — |
-| 定时任务 | `electron/main/schedules/*`（6 文件）、`settings-schedules.ts` | `pages/ScheduledPage.tsx` | — | `rrule` |
-| Prime daemon socket | `electron/main/agent-daemon.ts`、`collaboration/*` | — | — | `zeromq`（原生模块，删掉可显著简化三平台打包） |
+| 定时任务 | `electron/main/schedules/*`（6 文件） | `pages/ScheduledPage.tsx` | — | `rrule` |
+| Prime daemon socket 与协作分享 | `electron/main/agent-daemon.ts`、`collaboration/*` | — | — | 无（见下） |
 
 > 定时任务是唯一可能想留的。判断标准：它对「技能工作台」的价值 vs 维护成本。
 > 当前决定是删，后续若需要，用 omp 注入扩展的方式重做，而不是继承上游的 Prime 心跳架构。
+
+> **注意**：`electron/main/settings-schedules.ts` 尽管文件名带 schedules，实际是
+> 整个 `AppSettings` 的通用校验服务（主题、语言、harness 选择、MCP 禁用列表等都在这里），
+> **不能删除**，只能在对应特性被摘除后同步删掉该文件里属于那些特性的字段校验器
+> （`petEnabled`/`petId`/`petSize`、`voice*`、`computerUseEnabled`）。
+
+> **注意**：`zeromq` 未被任何源码 `import`，只出现在 `package.json` 的
+> `build.*.asarUnpack`/`files` 排除规则与 `tests/release-scripts.test.ts` 里，
+> 是已死配置，不依附于 daemon/collaboration 的删除，直接清理。
 
 ### T2 · 收敛 HarnessId（主刀）
 
@@ -100,7 +109,7 @@ src/components/ExtensionUiModal.tsx   ★ omp 的工具审批弹窗载体，安�
 
 ### T4 · 依赖与体积复核
 
-删完后应当能移除：`rrule`、`zeromq`、`prime-agent`、`prime-agent-ai`。
+删完后应当能移除：`rrule`（随定时任务）、`zeromq`（已死配置，与 daemon/collaboration 删除无关但顺手清）、`prime-agent`、`prime-agent-ai`（T2 阶段）。
 `node-pty` 保留（内置终端，给高级用户的后门）。
 验收：`npm ls --omit=dev` 中不再出现上述包；`.git` 之外的仓库体积较基线明显下降。
 

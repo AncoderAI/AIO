@@ -165,7 +165,6 @@ describe('settings field ownership', () => {
       telemetry: 'privacy',
       askUserEnabled: 'agent',
       browserEnabled: 'agent',
-      computerUseEnabled: 'agent',
       disabledProviders: 'providers',
       disabledModels: 'providers',
       ompDisabledProviders: 'providers',

@@ -11,7 +11,6 @@ import { installApplicationMenu } from './application-menu'
 import { MacBackgroundController, shouldStartInBackground } from './background'
 import { BrowserDownloadGuard } from './browser-downloads'
 import { installCrashGuards } from './crash-guard'
-import { CuaDriverService } from './cua-driver'
 import { GitService } from './git'
 import { isTrustedRendererUrl, registerIpc, type IpcRegistration } from './ipc'
 import { HarnessDiscoveryService, reconcileActiveHarness } from './harness-discovery'
@@ -714,8 +713,6 @@ async function bootstrap(): Promise<void> {
     () => downloads?.cancelAll(true),
     (previous, next) => backgroundMode?.applySettings(previous, next),
   )
-  const cuaDriver = new CuaDriverService()
-  await cuaDriver.status()
   const voice = new VoiceService({
     secretPath: join(app.getPath('userData'), 'voice-secrets.json'),
     secretCodec: {
@@ -747,9 +744,6 @@ async function bootstrap(): Promise<void> {
   const browserSkillPath = app.isPackaged
     ? join(process.resourcesPath, 'skills', 'prime-work-browser')
     : join(app.getAppPath(), 'assets', 'skills', 'prime-work-browser')
-  const computerUseSkillPath = app.isPackaged
-    ? join(process.resourcesPath, 'skills', 'gooeypi-computer-use', 'SKILL.md')
-    : join(app.getAppPath(), 'assets', 'skills', 'gooeypi-computer-use', 'SKILL.md')
   const ompBrowserExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'omp-work-browser.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-browser.ts')
@@ -765,16 +759,6 @@ async function bootstrap(): Promise<void> {
   const piFastModeExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'pi-work-fast-mode.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'pi-work-fast-mode.ts')
-  const computerUseSkill = async () => {
-    const status = await cuaDriver.status()
-    return {
-      id: 'gooeypi-computer-use', name: 'Computer Use | TryCUA',
-      description: 'Drive native apps through a separately installed TryCUA driver. Install the driver before enabling.',
-      kind: 'extension' as const, location: 'system' as const, path: computerUseSkillPath,
-      enabled: stateStore.getSettings().computerUseEnabled,
-      availability: { available: status.available, detail: status.detail, actionUrl: status.available ? undefined : status.installUrl },
-    }
-  }
   const plugins = new PluginService(primeExecutable, (path) => projects.authorizeProjectRoot(path), {
     builtInSkills: async () => [{
       id: 'prime-work-schedules', name: 'Scheduled tasks',
@@ -788,7 +772,7 @@ async function bootstrap(): Promise<void> {
       id: 'prime-work-browser', name: 'Browser',
       description: 'Drive the in-app browser for this thread: tabs, navigation, clicks, typing, and screenshots.',
       kind: 'skill', location: 'system', path: browserSkillPath, enabled: stateStore.getSettings().browserEnabled,
-    }, await computerUseSkill(), ...providers.mcpCapabilities()],
+    }, ...providers.mcpCapabilities()],
   })
   const ompPlugins = new PluginService(ompExecutable, (path) => ompProjects.authorizeProjectRoot(path), {
     harness: 'omp',
@@ -804,7 +788,7 @@ async function bootstrap(): Promise<void> {
       id: 'gooeypi-ask-user', name: 'Ask user',
       description: 'OMP extension for asking focused multiple-choice questions in the GooeyPi app.',
       kind: 'extension', location: 'system', path: ompAskUserExtensionPath, enabled: stateStore.getSettings().askUserEnabled,
-    }, await computerUseSkill()],
+    }],
   })
   // Pi's extension API is the ancestor of OMP's, so pi runtimes inject the
   // same omp-work-* extension files (accepted naming drift; never forked).
@@ -822,7 +806,7 @@ async function bootstrap(): Promise<void> {
       id: 'gooeypi-ask-user', name: 'Ask user',
       description: 'Pi extension for asking focused multiple-choice questions in the GooeyPi app.',
       kind: 'extension', location: 'system', path: ompAskUserExtensionPath, enabled: stateStore.getSettings().askUserEnabled,
-    }, await computerUseSkill()],
+    }],
   })
   const heartbeats = new HeartbeatService(agents, primeExecutable)
   const primeScheduledRuns = new ScheduledRunExecutor(
@@ -951,8 +935,6 @@ async function bootstrap(): Promise<void> {
     ...collaborationBridge.environmentFor({ ...scope, harness: 'prime' }),
     PRIME_WORK_ASK_USER_EXTENSION_PATH: stateStore.getSettings().askUserEnabled && scope.interactive ? ompAskUserExtensionPath : undefined,
     GOOEYPI_MANAGES_ASK_USER: '1',
-    GOOEYPI_CUA_DRIVER_PATH: stateStore.getSettings().computerUseEnabled ? cuaDriver.executable() ?? undefined : undefined,
-    GOOEYPI_COMPUTER_USE_SKILL_PATH: stateStore.getSettings().computerUseEnabled && cuaDriver.executable() ? computerUseSkillPath : undefined,
   }))
   agents.setRuntimeStartListener((environment, info) => {
     browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, info.sessionFile)
@@ -970,8 +952,6 @@ async function bootstrap(): Promise<void> {
   ompManager.setRuntimeEnvironmentProvider((scope) => ({
     ...extensionRuntimeEnvironment(ompScheduleBridge.environmentFor(scope), () => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled),
     ...collaborationBridge.environmentFor({ ...scope, harness: 'omp' }),
-    GOOEYPI_CUA_DRIVER_PATH: stateStore.getSettings().computerUseEnabled ? cuaDriver.executable() ?? undefined : undefined,
-    GOOEYPI_COMPUTER_USE_SKILL_PATH: stateStore.getSettings().computerUseEnabled && cuaDriver.executable() ? computerUseSkillPath : undefined,
   }))
   ompManager.setRuntimeStartListener((environment, info) => {
     browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, info.sessionFile)
@@ -984,8 +964,6 @@ async function bootstrap(): Promise<void> {
     ...extensionRuntimeEnvironment(piScheduleBridge.environmentFor(scope), () => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled),
     ...collaborationBridge.environmentFor({ ...scope, harness: 'pi' }),
     GOOEYPI_PI_FAST_MODE_EXTENSION_PATH: piFastModeExtensionPath,
-    GOOEYPI_CUA_DRIVER_PATH: stateStore.getSettings().computerUseEnabled ? cuaDriver.executable() ?? undefined : undefined,
-    GOOEYPI_COMPUTER_USE_SKILL_PATH: stateStore.getSettings().computerUseEnabled && cuaDriver.executable() ? computerUseSkillPath : undefined,
   }))
   piManager.setRuntimeStartListener((environment, info) => {
     browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, info.sessionFile)
@@ -1009,7 +987,7 @@ async function bootstrap(): Promise<void> {
   }
   trustedRendererUrl = resolveRendererUrl()
   ipc = registerIpc({
-    meta, refreshHarnesses, projects, sessions, agents, terminals, git, plugins, providers, settings, updates, cuaDriver, heartbeats, schedules, browser: browserService, voice, pets,
+    meta, refreshHarnesses, projects, sessions, agents, terminals, git, plugins, providers, settings, updates, heartbeats, schedules, browser: browserService, voice, pets,
     popupApplicationMenu, setTitleBarTheme,
     omp: { projects: ompProjects, sessions: ompSessions, agents: ompManager, catalog: ompCatalog, plugins: ompPlugins },
     pi: { projects: piProjects, sessions: piSessions, agents: piManager, catalog: piCatalog, plugins: piPlugins },

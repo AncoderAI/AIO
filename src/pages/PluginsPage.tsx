@@ -49,8 +49,6 @@ interface PluginsPageProps {
   onSetAskUserEnabled(enabled: boolean): Promise<void>
   browserEnabled: boolean
   onSetBrowserEnabled(enabled: boolean): Promise<void>
-  computerUseEnabled: boolean
-  onSetComputerUseEnabled(enabled: boolean): Promise<void>
   onOpenExternal(url: string): void
   onInstall(source: string): Promise<{ ok: boolean; output: string }>
   onInstallExtension(input: ExtensionInstallInput): Promise<{ ok: boolean; output: string }>
@@ -60,7 +58,7 @@ interface PluginsPageProps {
   onMutateCapability?(input: CapabilityMutationInput): Promise<{ ok: boolean; output: string }>
 }
 
-export function PluginsPage({ harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, computerUseEnabled, onSetComputerUseEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onSetMcpSupport, onConnectMcp, onSetMcpEnabled, onMutateCapability = async () => ({ ok: false, output: 'Capability changes are unavailable.' }) }: PluginsPageProps) {
+export function PluginsPage({ harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onSetMcpSupport, onConnectMcp, onSetMcpEnabled, onMutateCapability = async () => ({ ok: false, output: 'Capability changes are unavailable.' }) }: PluginsPageProps) {
   const [tab, setTab] = useState<DirectoryTab>('plugins')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
@@ -75,8 +73,6 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
   const [adding, setAdding] = useState(false)
   const [askUserUpdating, setAskUserUpdating] = useState(false)
   const [browserUpdating, setBrowserUpdating] = useState(false)
-  const [computerUseUpdating, setComputerUseUpdating] = useState(false)
-  const [computerUseAlert, setComputerUseAlert] = useState('')
   const [mcpSupportUpdating, setMcpSupportUpdating] = useState(false)
   const [mcpSupportAlert, setMcpSupportAlert] = useState('')
   const [mcpSupportNotice, setMcpSupportNotice] = useState('')
@@ -89,13 +85,12 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
 
   const visible = useMemo(() => skills.map((skill) => skill.id === 'gooeypi-ask-user'
     ? { ...skill, enabled: askUserEnabled }
-    : skill.id === 'prime-work-browser' || skill.id === 'omp-work-browser' ? { ...skill, enabled: browserEnabled }
-    : skill.id === 'gooeypi-computer-use' ? { ...skill, enabled: computerUseEnabled } : skill).filter((skill) => {
+    : skill.id === 'prime-work-browser' || skill.id === 'omp-work-browser' ? { ...skill, enabled: browserEnabled } : skill).filter((skill) => {
     const capability = skill.id === 'prime-work-browser' || skill.id === 'omp-work-browser' || skill.kind !== 'skill' && skill.kind !== 'prompt'
     return (tab === 'plugins' ? capability : !capability)
       && (filter === 'all' || filter === 'installed' && skill.enabled || filter === skill.location)
       && `${skill.name} ${skill.description}`.toLowerCase().includes(query.toLowerCase())
-  }), [askUserEnabled, browserEnabled, computerUseEnabled, skills, tab, filter, query])
+  }), [askUserEnabled, browserEnabled, skills, tab, filter, query])
 
   const canAdd = addKind === 'bundle'
     ? Boolean(source.trim())
@@ -152,22 +147,6 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
       setBrowserUpdating(false)
     }
   }
-  const setComputerUse = async (skill: SkillRecord, enabled: boolean) => {
-    if (computerUseUpdating) return
-    if (enabled && skill.availability?.available === false) {
-      setComputerUseAlert(skill.availability.detail)
-      if (skill.availability.actionUrl) onOpenExternal(skill.availability.actionUrl)
-      return
-    }
-    setComputerUseAlert('')
-    setComputerUseUpdating(true)
-    try {
-      await onSetComputerUseEnabled(enabled)
-      await onRefresh()
-    } finally {
-      setComputerUseUpdating(false)
-    }
-  }
   const setMcpSupport = async (_skill: SkillRecord, enabling: boolean) => {
     if (mcpSupportUpdating) return
     setMcpSupportUpdating(true)
@@ -207,7 +186,6 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
     setConfirmDisable(null)
     if (skill.id === 'gooeypi-ask-user') await setAskUser(false)
     else if (skill.id === 'prime-work-browser' || skill.id === 'omp-work-browser') await setBrowser(false)
-    else if (skill.id === 'gooeypi-computer-use') await setComputerUse(skill, false)
     else if (skill.id === 'gooeypi-pi-mcp') await setMcpSupport(skill, false)
     else if (skill.kind === 'mcp') await setMcp(skill, false)
     else if (skill.kind === 'package') await mutate(skill, 'disable')
@@ -250,17 +228,15 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
       return <span className="plugin-toggle" role="img" aria-label={`Pi MCP Adapter required for ${skill.name}`} aria-describedby={capabilityDetailId(skill)}><ShieldCheck aria-hidden="true" size={14}/></span>
     }
     const isBrowser = skill.id === 'prime-work-browser' || skill.id === 'omp-work-browser'
-    const actionable = skill.id === 'gooeypi-ask-user' || isBrowser || skill.id === 'gooeypi-computer-use' || skill.id === 'gooeypi-pi-mcp' || skill.kind === 'mcp' || skill.kind === 'package'
+    const actionable = skill.id === 'gooeypi-ask-user' || isBrowser || skill.id === 'gooeypi-pi-mcp' || skill.kind === 'mcp' || skill.kind === 'package'
     if (!actionable) return <span className={skill.enabled ? 'plugin-toggle is-enabled' : 'plugin-toggle'} aria-label={`${skill.enabled ? 'Enabled' : 'Unavailable'} ${skill.name}`}>{skill.enabled ? <Check size={14}/> : <Plus size={14}/>}</span>
     const updating = skill.id === 'gooeypi-ask-user' ? askUserUpdating
       : isBrowser ? browserUpdating
-        : skill.id === 'gooeypi-computer-use' ? computerUseUpdating
-          : skill.id === 'gooeypi-pi-mcp' ? mcpSupportUpdating
-            : capabilityUpdating === skill.id
+        : skill.id === 'gooeypi-pi-mcp' ? mcpSupportUpdating
+          : capabilityUpdating === skill.id
     const enable = () => {
       if (skill.id === 'gooeypi-ask-user') return setAskUser(true)
       if (isBrowser) return setBrowser(true)
-      if (skill.id === 'gooeypi-computer-use') return setComputerUse(skill, true)
       if (skill.id === 'gooeypi-pi-mcp') return setMcpSupport(skill, true)
       if (skill.kind === 'package') return mutate(skill, 'enable')
       return setMcp(skill, true)
@@ -295,7 +271,6 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
           </p>
         ))}
         {capabilityAlert ? <p className="page-inline-error" role="alert"><AlertTriangle size={13}/> {capabilityAlert}</p> : null}
-        {computerUseAlert ? <p className="page-inline-error" role="alert"><AlertTriangle size={13}/> {computerUseAlert}</p> : null}
         {harness === 'pi' && mcpSupportAlert ? <p className="page-inline-error" role="alert"><AlertTriangle size={13}/> {mcpSupportAlert}</p> : null}
         {harness === 'pi' && mcpSupportNotice ? <p className="connection-warning" role="status">{mcpSupportUpdating ? <RefreshCw className="spin" size={13}/> : <ShieldCheck size={13}/>} {mcpSupportNotice}</p> : null}
         {harness === 'pi' && !piMcpAdapterInstalled ? <p className="connection-warning"><ShieldCheck size={13}/> Pi core has no MCP client. Enable Pi MCP Adapter below before adding servers.</p> : null}

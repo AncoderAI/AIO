@@ -2,7 +2,6 @@ import { ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent, type WebCon
 import type { ApplicationMenuName, AppMeta, HarnessId, SessionChangeEvent, ThemeMode } from '../../src/types/api'
 import type { AgentRpcManager } from './agent-rpc'
 import type { GitService } from './git'
-import type { CuaDriverService } from './cua-driver'
 import type { ModelCatalogProvider } from './model-catalog'
 import type { PluginService } from './plugins'
 import type { PetService } from './pets'
@@ -32,7 +31,6 @@ interface Services {
   providers: PrimeProviderService
   settings: SettingsService
   updates: UpdateService
-  cuaDriver: CuaDriverService
   heartbeats: HeartbeatService
   schedules: AutomationService
   browser: AgentBrowserService
@@ -390,11 +388,9 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('settings:get', () => services.settings.get())
   handle('settings:update', async (_event, patch) => {
     const previous = services.settings.get()
-    const patchRecord = requireRecord(patch, 'settings patch')
-    if (patchRecord.computerUseEnabled === true && !previous.computerUseEnabled) await services.cuaDriver.requireAvailable()
     const settings = await services.settings.update(patch)
     if (settings.interfaceFontScale !== previous.interfaceFontScale) services.applyInterfaceZoom?.(settings.interfaceFontScale)
-    if (settings.askUserEnabled !== previous.askUserEnabled || settings.browserEnabled !== previous.browserEnabled || settings.computerUseEnabled !== previous.computerUseEnabled) {
+    if (settings.askUserEnabled !== previous.askUserEnabled || settings.browserEnabled !== previous.browserEnabled) {
       await Promise.all([
         services.agents.requestRuntimeEnvironmentRefresh(),
         services.omp.agents.requestRuntimeEnvironmentRefresh(),

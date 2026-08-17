@@ -436,8 +436,6 @@ export interface AppSettings {
   askUserEnabled: boolean
   /** Expose GooeyPi's thread-scoped in-app browser controls to new sessions. */
   browserEnabled: boolean
-  /** Expose the separately installed TryCUA driver to new sessions through its official CLI. */
-  computerUseEnabled: boolean
   /** Providers hidden from Prime Work's Prime model picker. */
   disabledProviders: string[]
   /** Models hidden from Prime Work's Prime model picker, stored as provider/model keys. */

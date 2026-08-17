@@ -37,7 +37,6 @@ export const SETTINGS_FIELD_SECTIONS = {
   telemetry: 'privacy',
   askUserEnabled: 'agent',
   browserEnabled: 'agent',
-  computerUseEnabled: 'agent',
   disabledProviders: 'providers',
   disabledModels: 'providers',
   ompDisabledProviders: 'providers',

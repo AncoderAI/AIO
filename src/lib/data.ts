@@ -36,7 +36,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   telemetry: false,
   askUserEnabled: false,
   browserEnabled: true,
-  computerUseEnabled: false,
   disabledProviders: [],
   disabledModels: [],
   ompDisabledProviders: [],

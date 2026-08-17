@@ -12,11 +12,6 @@ const askUser: SkillRecord = {
   id: 'gooeypi-ask-user', name: 'Ask user', description: 'Ask focused questions.',
   kind: 'extension', location: 'system', enabled: true,
 }
-const computerUse: SkillRecord = {
-  id: 'gooeypi-computer-use', name: 'Computer Use | TryCUA', description: 'Native computer use.',
-  kind: 'extension', location: 'system', enabled: false,
-  availability: { available: false, detail: 'Install Cua Driver before enabling Computer Use.', actionUrl: 'https://cua.ai/docs/how-to-guides/driver/install' },
-}
 function changeInput(input: HTMLInputElement, value: string): void {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
   input.dispatchEvent(new Event('input', { bubbles: true }))
@@ -40,7 +35,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="pi" skills={[askUser]} warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={setEnabled}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={refresh} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })}
         onSetMcpSupport={async () => ({ ok: true, output: '' })}
@@ -73,7 +68,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="prime" skills={[browser]} warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={enabled} onSetBrowserEnabled={setBrowserEnabled}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })} onSetMcpSupport={async () => ({ ok: true, output: '' })}
         onConnectMcp={async () => ({ ok: true, output: '' })} onSetMcpEnabled={async () => ({ ok: true, output: '' })}
@@ -106,7 +101,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="prime" skills={[{ ...notion, enabled }]} warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={refresh} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })} onSetMcpSupport={async () => ({ ok: true, output: '' })}
         onConnectMcp={async () => ({ ok: true, output: '' })} onSetMcpEnabled={async () => ({ ok: true, output: '' })}
@@ -139,7 +134,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="omp" skills={[{ ...docs, enabled }]} warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })} onSetMcpSupport={async () => ({ ok: true, output: '' })}
         onConnectMcp={async () => ({ ok: true, output: '' })} onSetMcpEnabled={setMcpEnabled}
@@ -171,7 +166,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="prime" skills={[docs]} warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })} onSetMcpSupport={async () => ({ ok: true, output: '' })}
         onConnectMcp={async () => ({ ok: true, output: '' })} onSetMcpEnabled={async () => ({ ok: true, output: '' })}
@@ -203,7 +198,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="prime" skills={[record]} warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })} onSetMcpSupport={async () => ({ ok: true, output: '' })}
         onConnectMcp={async () => ({ ok: true, output: '' })} onSetMcpEnabled={async () => ({ ok: true, output: '' })}
@@ -214,30 +209,6 @@ describe('PluginsPage bundled capability controls', () => {
     expect(container.querySelector('[role="img"][aria-label="Externally managed oversized definition"]')).not.toBeNull()
   })
 
-  it('opens the TryCUA installer instead of enabling when the driver is missing', async () => {
-    const setEnabled = vi.fn(async () => undefined)
-    const openExternal = vi.fn()
-    await act(async () => {
-      root.render(<PluginsPage
-        harness="omp" skills={[computerUse]} warnings={[]} loading={false}
-        askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
-        browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={setEnabled} onOpenExternal={openExternal}
-        onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
-        onInstallExtension={async () => ({ ok: true, output: '' })}
-        onSetMcpSupport={async () => ({ ok: true, output: '' })}
-        onConnectMcp={async () => ({ ok: true, output: '' })}
-        onSetMcpEnabled={async () => ({ ok: true, output: '' })}
-      />)
-    })
-
-    const toggle = container.querySelector<HTMLButtonElement>('button[aria-label="Enable Computer Use | TryCUA"]')
-    await act(async () => { toggle!.click(); await Promise.resolve() })
-    expect(openExternal).toHaveBeenCalledWith('https://cua.ai/docs/how-to-guides/driver/install')
-    expect(setEnabled).not.toHaveBeenCalled()
-    expect(container.textContent).toContain('Install Cua Driver before enabling Computer Use.')
-  })
-
   it('disables Prime MCP creation and only submits local stdio servers for OMP', async () => {
     const connect = vi.fn(async () => ({ ok: true, output: 'saved server' }))
     await act(async () => {
@@ -245,7 +216,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="prime" skills={[]} warnings={[]} loading={false} activeProjectPath="/repo"
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })}
         onSetMcpSupport={async () => ({ ok: true, output: '' })}
@@ -267,7 +238,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="omp" skills={[]} warnings={[]} loading={false} activeProjectPath="/repo"
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })} onSetMcpSupport={async () => ({ ok: true, output: '' })}
         onConnectMcp={connect} onSetMcpEnabled={async () => ({ ok: true, output: '' })}
@@ -302,7 +273,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="pi" skills={[piMcp]} warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={refresh} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })}
         onSetMcpSupport={setMcpSupport}
@@ -321,7 +292,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="prime" skills={[]} warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={refresh} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })}
         onSetMcpSupport={setMcpSupport}
@@ -341,7 +312,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="pi" skills={[]} warnings={[]} loading={false} activeProjectPath="/repo"
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={openExternal}
+        onOpenExternal={openExternal}
         onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={installExtension}
         onSetMcpSupport={async () => ({ ok: true, output: '' })}
@@ -387,7 +358,7 @@ describe('PluginsPage bundled capability controls', () => {
         harness="pi" skills={[adapter, files]} warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })}
         onSetMcpSupport={async () => ({ ok: true, output: '' })}
@@ -433,7 +404,7 @@ describe('PluginsPage bundled capability controls', () => {
         warnings={[]} loading={false}
         askUserEnabled={true} onSetAskUserEnabled={async () => undefined}
         browserEnabled={true} onSetBrowserEnabled={async () => undefined}
-        computerUseEnabled={false} onSetComputerUseEnabled={async () => undefined} onOpenExternal={() => undefined}
+        onOpenExternal={() => undefined}
         onRefresh={async () => undefined} onInstall={async () => ({ ok: true, output: '' })}
         onInstallExtension={async () => ({ ok: true, output: '' })}
         onSetMcpSupport={async () => ({ ok: true, output: '' })}
