@@ -124,6 +124,7 @@ export function defaultSettings(): AppSettings {
     ompDisabledModels: [],
     activeHarness: 'omp',
     ompApprovalMode: 'inherit',
+    onboardingCompleted: false,
   }
 }
 
@@ -222,6 +223,7 @@ function parseSettings(value: unknown, legacyState = false): AppSettings {
     ompDisabledModels: parseDisabledModels(value.ompDisabledModels, defaults.ompDisabledModels),
     activeHarness,
     ompApprovalMode: value.ompApprovalMode === 'inherit' || value.ompApprovalMode === 'always-ask' || value.ompApprovalMode === 'write' || value.ompApprovalMode === 'yolo' ? value.ompApprovalMode : defaults.ompApprovalMode,
+    onboardingCompleted: typeof value.onboardingCompleted === 'boolean' ? value.onboardingCompleted : defaults.onboardingCompleted,
   }
 }
 

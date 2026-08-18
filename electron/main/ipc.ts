@@ -1,5 +1,5 @@
 import { ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from 'electron'
-import type { ApplicationMenuName, AppMeta, HarnessId, SessionChangeEvent, ThemeMode } from '../../src/types/api'
+import type { ApplicationMenuName, AppMeta, HarnessId, InstalledOmp, OmpInstallPhase, SessionChangeEvent, ThemeMode } from '../../src/types/api'
 import type { AgentRpcManager } from './agent-rpc'
 import type { GitService } from './git'
 import type { ModelCatalogProvider } from './model-catalog'
@@ -29,6 +29,7 @@ interface Services {
   browser: AgentBrowserService
   /** Applies the persisted interface scale to every live app renderer. */
   applyInterfaceZoom?(scale: number): void
+  installOmp(onProgress: (phase: OmpInstallPhase) => void): Promise<InstalledOmp>
 }
 
 /** Strict enum gate for the untrusted optional harness argument; absence means 'omp'. */
@@ -139,6 +140,9 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
     console.warn('Rejected app:reveal-path: no authorization domain covers the path')
     return false
   })
+  handle('app:install-omp', (event) => services.installOmp((phase) => {
+    if (!event.sender.isDestroyed()) event.sender.send('app:install-omp-progress', { phase })
+  }))
   handle('updates:get-state', () => services.updates.getState())
   handle('updates:check', () => services.updates.check())
   handle('updates:download-and-install', () => services.updates.downloadAndInstall())

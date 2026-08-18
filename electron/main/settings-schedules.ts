@@ -83,6 +83,7 @@ export class SettingsService {
         if (value !== 'inherit' && value !== 'always-ask' && value !== 'write' && value !== 'yolo') throw new TypeError('Invalid OMP approval mode')
         return value
       },
+      onboardingCompleted: (value) => requireBoolean(value, 'onboardingCompleted'),
       ompDisabledProviders: (value) => {
         if (!Array.isArray(value) || value.length > 256) throw new TypeError('ompDisabledProviders must be a bounded array')
         return [...new Set(value.map((entry, index) => {

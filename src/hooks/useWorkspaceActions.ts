@@ -226,13 +226,14 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
       setToast(archived ? 'Session archived.' : 'Session restored.')
     } catch (error) { reportError(error) }
   }
-  const addProject = async () => {
+  const addProject = async (): Promise<ProjectRecord | null> => {
     const { bridge, workspace, setProjects, setView, setToast, settingsState, reportError } = getDeps()
-    if (!bridge) { setToast('Project picker is available in the desktop app.'); return }
+    if (!bridge) { setToast('Project picker is available in the desktop app.'); return null }
     try {
       const project = await bridge.projects.add(settingsState.settings.activeHarness)
       if (project) { setProjects((items) => [project, ...items.filter((item) => item.id !== project.id)]); workspace.activateWorkspace(project); setView('session') }
-    } catch (error) { reportError(error) }
+      return project ?? null
+    } catch (error) { reportError(error); return null }
   }
   const removeProject = async (project: ProjectRecord) => {
     const { bridge, projects, sessions, workspace, setProjects, setToast, reportError } = getDeps()

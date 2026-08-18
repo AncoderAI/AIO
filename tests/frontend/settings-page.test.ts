@@ -169,6 +169,7 @@ describe('settings field ownership', () => {
       ompDisabledModels: 'providers',
       activeHarness: 'agent',
       ompApprovalMode: 'agent',
+      onboardingCompleted: 'general',
     })
   })
 })

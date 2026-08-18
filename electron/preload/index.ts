@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
 function subscribe<T>(channel: string, callback: (payload: T) => void): () => void {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
@@ -26,6 +26,8 @@ const api: PrimeWorkApi = {
     popupMenu: (menu, x, y) => ipcRenderer.invoke('app:popup-menu', menu, x, y),
     setTitleBarTheme: (theme) => ipcRenderer.invoke('app:set-title-bar-theme', theme),
     onOpenSettings: (callback) => subscribeSignal('app:open-settings', callback),
+    installOmp: () => ipcRenderer.invoke('app:install-omp'),
+    onInstallOmpProgress: (callback) => subscribe<{ phase: OmpInstallPhase }>('app:install-omp-progress', (payload) => callback(payload.phase)),
   },
   updates: {
     getState: () => ipcRenderer.invoke('updates:get-state'),

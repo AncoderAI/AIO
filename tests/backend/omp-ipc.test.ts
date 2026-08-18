@@ -53,6 +53,7 @@ function serviceStub(): Record<string, unknown> {
 interface Harness {
   invoke(channel: string, ...args: unknown[]): unknown
   services: ReturnType<typeof buildServices>
+  sender: { send: ReturnType<typeof vi.fn> }
   registration: IpcRegistration
 }
 
@@ -107,6 +108,11 @@ function buildServices() {
       update: vi.fn(async (patch: Partial<typeof settingsState>) => { Object.assign(settingsState, patch); return settingsState }),
     },
     browser: { ...serviceStub(), closeForSession: vi.fn(() => true), onDidChange: vi.fn(() => vi.fn()), onPointer: vi.fn(() => vi.fn()), onActivity: vi.fn(() => vi.fn()) },
+    installOmp: vi.fn(async (onProgress: (phase: string) => void) => {
+      onProgress('checking')
+      onProgress('downloading')
+      return { path: '/managed/bin/omp', version: 'v17.3.5' }
+    }),
   }
 }
 
@@ -123,12 +129,13 @@ describe('harness-aware IPC routing', () => {
     const services = buildServices()
     const registration = registerIpc(services as never, EXPECTED_URL)
     const mainFrame = { url: EXPECTED_URL }
-    const sender = { id: 1, isDestroyed: () => false, getURL: () => EXPECTED_URL, mainFrame }
+    const sender = { id: 1, isDestroyed: () => false, getURL: () => EXPECTED_URL, mainFrame, send: vi.fn() }
     registration.authorize(sender as never)
     const event = { sender, senderFrame: mainFrame }
     harness = {
       invoke: (channel, ...args) => handlers.get(channel)!(event, ...args),
       services,
+      sender,
       registration,
     }
   })
@@ -141,6 +148,12 @@ describe('harness-aware IPC routing', () => {
   it('exposes harness refresh through the fixed authorized app channel', async () => {
     await expect(harness.invoke('app:refresh-harnesses')).resolves.toMatchObject({ meta: { version: '0.0.0-refreshed' } })
     expect(harness.services.refreshHarnesses).toHaveBeenCalledTimes(1)
+  })
+
+  it('installs omp and forwards progress phases to the requesting renderer', async () => {
+    await expect(harness.invoke('app:install-omp')).resolves.toEqual({ path: '/managed/bin/omp', version: 'v17.3.5' })
+    expect(harness.sender.send).toHaveBeenCalledWith('app:install-omp-progress', { phase: 'checking' })
+    expect(harness.sender.send).toHaveBeenCalledWith('app:install-omp-progress', { phase: 'downloading' })
   })
 
   it('rejects harness values outside the strict enum on every routed channel', async () => {

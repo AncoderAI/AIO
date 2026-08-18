@@ -33,6 +33,9 @@ export interface AppMeta {
   harnesses: Record<HarnessId, HarnessStatus>
 }
 
+export type OmpInstallPhase = 'checking' | 'downloading' | 'verifying' | 'installing'
+export interface InstalledOmp { path: string; version: string }
+
 export type ApplicationMenuName = 'file' | 'edit' | 'view' | 'window' | 'help'
 
 export type AppUpdatePhase = 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'not-available' | 'error' | 'unsupported'
@@ -439,14 +442,16 @@ export interface AppSettings {
   askUserEnabled: boolean
   /** Expose AncoderWork's thread-scoped in-app browser controls to new sessions. */
   browserEnabled: boolean
-  /** Providers hidden from Prime Work's OMP model picker; OMP config is untouched. */
+  /** Providers hidden from AncoderWork's OMP model picker; OMP config is untouched. */
   ompDisabledProviders: string[]
-  /** Models hidden from Prime Work's OMP model picker; OMP config is untouched. */
+  /** Models hidden from AncoderWork's OMP model picker; OMP config is untouched. */
   ompDisabledModels: string[]
   /** Harness whose workspace the renderer shows; new installs default to 'omp'. */
   activeHarness: HarnessId
   /** OMP tool-approval override; 'inherit' leaves OMP's own config in charge. */
   ompApprovalMode: OmpApprovalMode
+  /** True once the first-run wizard has been completed or explicitly skipped. */
+  onboardingCompleted: boolean
 }
 
 /** One agent-controlled browser tab. The registry lives in the main process; the renderer hosts the webview guests and mirrors this state. */
@@ -487,7 +492,7 @@ export interface AgentBrowserPointerEvent {
 }
 
 export interface PrimeWorkApi {
-  app: { getMeta(): Promise<AppMeta>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void }
+  app: { getMeta(): Promise<AppMeta>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void }
   updates: {
     getState(): Promise<AppUpdateState>
     check(): Promise<AppUpdateState>

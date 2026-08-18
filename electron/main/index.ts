@@ -13,6 +13,7 @@ import { installCrashGuards } from './crash-guard'
 import { GitService } from './git'
 import { isTrustedRendererUrl, registerIpc, type IpcRegistration } from './ipc'
 import { HarnessDiscoveryService, reconcileActiveHarness } from './harness-discovery'
+import { installOmp, managedOmpExecutablePath } from './omp-installer'
 import { beginProcessShutdown, stopChildProcesses } from './process-utils'
 import { PluginService, beginPluginDiscoveryShutdown } from './plugins'
 import { OmpModelCatalogService } from './providers-omp'
@@ -534,7 +535,10 @@ async function bootstrap(): Promise<void> {
     onQuit: () => app.quit(),
     startInBackground,
   })
-  const discovery = new HarnessDiscoveryService(() => stateStore.getSettings().runtimePaths)
+  const discovery = new HarnessDiscoveryService(() => {
+    const runtimePaths = stateStore.getSettings().runtimePaths
+    return { omp: runtimePaths.omp || managedOmpExecutablePath(userDataPath) }
+  })
   const initialHarnesses = await discovery.refresh()
   await reconcileActiveHarness(stateStore, initialHarnesses)
   if (shutdownStarted) return
@@ -664,6 +668,7 @@ async function bootstrap(): Promise<void> {
     meta, refreshHarnesses, projects: ompProjects, sessions: ompSessions, agents: ompManager, terminals, git, plugins: ompPlugins, catalog: ompCatalog, settings, updates, browser: browserService,
     popupApplicationMenu, setTitleBarTheme,
     applyInterfaceZoom,
+    installOmp: (onProgress) => installOmp(userDataPath, { onProgress }),
   }, trustedRendererUrl)
   const forwardAgentEvent = (envelope: PrimeEventEnvelope): void => {
     const renderer = mainWindow?.webContents

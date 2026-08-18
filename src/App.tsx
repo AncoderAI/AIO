@@ -43,6 +43,7 @@ const ProjectsPage = lazy(() => import('@/pages/ProjectsPage').then((module) => 
 const ActivityPage = lazy(() => import('@/pages/ActivityPage').then((module) => ({ default: module.ActivityPage })))
 const PluginsPage = lazy(() => import('@/pages/PluginsPage').then((module) => ({ default: module.PluginsPage })))
 const SkillsPage = lazy(() => import('@/pages/SkillsPage').then((module) => ({ default: module.SkillsPage })))
+const OnboardingWizard = lazy(() => import('@/components/onboarding/OnboardingWizard').then((module) => ({ default: module.OnboardingWizard })))
 const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((module) => ({ default: module.SettingsPage })))
 
 const hasBridge = () => typeof window !== 'undefined' && typeof window.prime !== 'undefined'
@@ -449,7 +450,23 @@ export default function App() {
     </div>
     {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={newSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} platform={platform} /></Suspense> : null}
     {extension.extensionUi ? <Suspense fallback={<LoadingPanel label="request" />}><ExtensionUiModal request={extension.extensionUi.request} onRespond={(response) => void extension.respondToExtensionUi(response)} platform={platform} /></Suspense> : null}
-    {meta && !detectedHarnesses.length && !noHarnessPromptDismissed ? (
+    {meta && initialized && !settingsState.settings.onboardingCompleted ? (
+      <Suspense fallback={null}>
+        <OnboardingWizard
+          meta={meta}
+          settings={settingsState.settings}
+          hasProject={projects.length > 0}
+          onUpdateSettings={settingsState.updateSettings}
+          onRefreshHarnesses={refreshDetectedHarnesses}
+          onInstallOmp={() => { if (!bridge) throw new Error('omp can only be installed in the desktop app.'); return bridge.app.installOmp() }}
+          onSubscribeInstallProgress={(callback) => bridge?.app.onInstallOmpProgress(callback) ?? (() => undefined)}
+          onAddProject={addProject}
+          onOpenTerminal={() => { void toggleTerminal() }}
+          onOpenHarnessSettings={() => { setSettingsSectionRequest((current) => ({ section: 'agent', id: current.id + 1 })); setView('settings') }}
+          onFinish={() => { void settingsState.updateSettings({ onboardingCompleted: true }) }}
+        />
+      </Suspense>
+    ) : meta && !detectedHarnesses.length && !noHarnessPromptDismissed ? (
       <NoHarnessPrompt
         onClose={() => setNoHarnessPromptDismissed(true)}
         onOpenHarnessSettings={() => {

@@ -41,4 +41,5 @@ export const SETTINGS_FIELD_SECTIONS = {
   ompDisabledModels: 'providers',
   activeHarness: 'agent',
   ompApprovalMode: 'agent',
+  onboardingCompleted: 'general',
 } as const satisfies Record<keyof AppSettings, SettingsSection>
