@@ -14,6 +14,5 @@ mode-0600 credential store, then applies the same method to authorization-code
 and refresh-token requests. Confidential registrations without a secret fail
 closed.
 
-`tests/backend/mcp-oauth.test.ts` verifies `client_secret_post` exchange and
-refresh behavior, while the dependency-pin release tests bind the archive to
-its reviewed SHA-512 digest.
+The dependency-pin release tests bind the archive to its reviewed SHA-512
+digest.
