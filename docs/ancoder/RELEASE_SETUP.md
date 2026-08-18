@@ -48,52 +48,35 @@ git push origin main --tags
 
 ### 2.1 创建 Developer ID Application 证书
 
+> **实测结论（2026-08-18，团队 R9G6NSM985）**：用 App Store Connect API Key 走
+> `fastlane get_certificates` 创建 Developer ID 证书**会被 Apple 拒绝**，原文是：
+>
+> ```
+> This request is forbidden for security reasons -
+> This operation can only be performed by the Account Holder.
+> ```
+>
+> API Key 本身是有效的（可以正常列出团队现有证书），但 Apple 对 Developer ID 证书的签发
+> 有额外限制：**只有 Account Holder 本人登录才能创建**，Admin 角色的 API Key 也不行。
+> 所以这一步无法自动化，必须由账号持有人手动完成。
+
 注意两条 Apple 的硬性限制：
 
-- 只有团队的 **Account Holder（账号持有人）** 能创建 Developer ID 证书，Admin 角色不行。
+- 只有团队的 **Account Holder（账号持有人）** 能创建 Developer ID 证书，Admin 角色不行，
+  API Key 也不行。
 - 每个团队的 Developer ID Application 证书数量有上限（目前 5 个），且**吊销会导致已发布的
   旧版本失效**，所以不要反复创建、删除。
 
-#### 方式 A：App Store Connect API Key（推荐，无需密码与 2FA）
+#### 唯一可行方式：Account Holder 登录网页端创建
 
-fastlane 的 `cert` 支持用 API Key 认证，全程非交互，也不必把 Apple ID 密码交给任何工具。
+1. 用**账号持有人**的 Apple ID 登录 [developer.apple.com/account/resources/certificates](https://developer.apple.com/account/resources/certificates/list)
+2. 确认右上角团队切换到 **Wuxi Marvin Technology Co., Ltd (R9G6NSM985)**
+3. 点 `+` → 选 **Developer ID Application** → Continue
+4. 需要上传 CSR：打开「钥匙串访问」→ 菜单栏「证书助理」→「从证书颁发机构请求证书」→
+   邮箱填账号持有人邮箱、常用名随意、选「存储到磁盘」→ 生成 `.certSigningRequest`
+5. 上传该 CSR → 下载生成的 `.cer` → 双击导入钥匙串
 
-1. 打开 [App Store Connect → 用户和访问 → 集成 → App Store Connect API](https://appstoreconnect.apple.com/access/integrations/api)
-2. 生成一个密钥，角色选 **Admin**（权限不足无法签发证书）
-3. 下载 `.p8` 文件——**只能下载一次**，记好 Key ID 与 Issuer ID
-4. 把 `.p8` 放到一个稳定路径，例如 `~/.appstoreconnect/AuthKey_XXXXXXXX.p8`
-
-然后创建证书（把三个占位符换成你的实际值）：
-
-```bash
-fastlane run get_certificate type:developer_id_application team_id:R9G6NSM985 api_key_path:~/.appstoreconnect/key.json
-```
-
-其中 `key.json` 是 fastlane 的 API Key 描述文件，格式：
-
-```json
-{
-  "key_id": "XXXXXXXXXX",
-  "issuer_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
-  "key": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
-  "in_house": false
-}
-```
-
-#### 方式 B：Apple ID 密码 + 2FA（交互式）
-
-```bash
-fastlane run get_certificate type:developer_id_application username:301063915@qq.com team_id:R9G6NSM985
-```
-
-会提示输入 Apple ID 密码并做一次 2FA 验证。
-
-#### 方式 C：网页端手动创建
-
-developer.apple.com → Certificates → `+` → **Developer ID Application** →
-按提示用「钥匙串访问 → 证书助理 → 从证书颁发机构请求证书」生成 CSR 上传 → 下载 `.cer` 双击导入。
-
-无论哪种方式，导入后确认它出现了：
+导入后确认它出现了：
 
 ```bash
 security find-identity -v -p codesigning | grep "Developer ID Application"
@@ -127,6 +110,12 @@ base64 -i /path/to/DeveloperID.p12 | pbcopy
 
 App Store Connect → 用户和访问 → 集成 → App Store Connect API → 生成密钥，
 下载 `.p8`（**只能下载一次**），记下 Key ID 与 Issuer ID。
+
+> 注意：公证（notarization）用 API Key 是**可以**的，受 Account Holder 限制的只有
+> 证书签发那一步。所以即便证书必须手动创建，公证依然可以全自动。
+>
+> 本机已配好一份可用的 API Key 描述文件：`~/.appstoreconnect/ancoderwork-key.json`
+> （权限 600，位于仓库之外，不会被 git 追踪）。它已验证可以正常访问 Apple API。
 
 流水线会强制要求「恰好配齐其中一套」，两套都填或都不填都会失败。
 
