@@ -205,44 +205,82 @@ S4 实现技能页时一并做，避免先搭一个空壳 tab 再返工。
 上游已有 `PluginsPage.tsx`（Capabilities：packages/plugins/extensions/skills/prompts/MCP 混在一起）。
 本 Sprint 把 skills 从中**独立出来提升为主导航**，并新增三块上游没有的能力。
 
-#### 4.1 技能库页（3 天）
+> **本节 4.1/4.2 的原始描述已被证实不符合实际代码，执行前用 Explore agent
+> 通读了 `electron/main/plugins/catalog.ts`/`plugins.ts` 全文并作了修正**
+> （详见下方每小节的「实际情况」）。这是单后端裁剪之前针对多来源生态
+> （claude/claude-plugins/opencode/github 等）的过时设想，omp-only 的这个
+> fork 里从未真正实现过那套多来源优先级或 disabledExtensions 之类的配置项。
 
-- 按 provider 分组展示，标注 omp 的发现优先级：
-  `native(.omp) 100 → omp-plugins 90 → claude 80 → claude-plugins/agents/codex 70 → opencode 55 → github 30 → omp-managed 5`。
-- **同名冲突可视化**：omp 按名字去重、高优先级胜出。命令行用户看不见这件事，
-  GUI 必须画出来——这是本页最有价值的一个功能。
-- 启停映射到 omp 配置：`disabledExtensions: skill:<name>`、`ignoredSkills` / `includeSkills`（glob）。
-- 搜索、按来源筛选、按项目/全局作用域筛选。
+#### 4.1 技能库页（3 天）—— ✅ 已完成，按修正后的模型实现
 
-#### 4.2 技能详情（2 天）
+原文设想的 `native(.omp) 100 → omp-plugins 90 → claude 80 → ...` 发现优先级链，
+以及 `disabledExtensions` / `ignoredSkills` / `includeSkills` 配置项，在代码里
+全文搜索**均不存在**——这是单后端裁剪前的过时设想。实际情况：
 
-- `SKILL.md` 正文渲染。
-- frontmatter 表单化：`name` / `description` / `globs` / `alwaysApply` / `disable-model-invocation`。
-- 附带脚本与资源文件清单，`baseDir` 一键在系统文件管理器打开。
-- 校验器：**目录发现是非递归的**（`<root>/skills/<name>/SKILL.md`），
-  嵌套分组会被 omp 静默忽略——必须在 UI 上直接报错，而不是让用户困惑。
+- 只有一个后端（omp），技能来源维度是 `location: 'bundled' | 'user' | 'project' | 'system'`，
+  不是多引擎优先级。`SkillsPage.tsx` 按 location 分组（Project → Personal → Bundled → System）。
+- **同名冲突**：omp 的发现逻辑按 `${kind}:realpath` 去重，两个不同路径下同名的技能
+  会**同时**出现在列表里，代码里没有任何"谁生效"的判定逻辑。因此没有做（也不可能
+  诚实地做）"哪个生效、哪个被覆盖"的可视化，而是标注醒目的「重名」徽章，如实告诉
+  用户"这两个文件都声明了同一个名字，AncoderWork 不知道 omp 会用哪个，请自己检查"。
+- **启停**：单个技能/prompt 文件在当前代码里**没有独立启停开关**（发现时硬编码
+  `enabled: true`）；只有其容器（package）能通过 `omp plugin enable/disable` 启停，
+  已有的 Capabilities 页面已经覆盖这条路径。技能库页因此是纯浏览/搜索/筛选，
+  不提供也不假装提供单个技能的启停控制。
+- 搜索 + 按 location 筛选已实现，复用了 `PluginsPage.tsx` 已验证过的过滤逻辑。
 
-#### 4.3 技能命中可视化（2 天）
+#### 4.2 技能详情（2 天）—— ✅ 已完成
 
-从 RPC 事件流里识别 `read skill://…` 与 `/skill:<name>`，在「轨迹」tab 渲染成时间线，
-并在会话流顶部挂一张「本轮命中技能」卡片。
+- 新增 `electron/main/plugins/catalog.ts` 的 `readSkillDocument()`：按需读取单个
+  SKILL.md 全文，复用已有的 frontmatter 扫描基础设施解析
+  `description`/`globs`/`alwaysApply`/`disable-model-invocation`，正文用现成的
+  `MarkdownText` 渲染。
+- 同级文件清单 + reveal-in-file-manager（复用已有的 `authorizeReveal` 白名单
+  鉴权，未引入新的任意文件读取面）。
+- **非递归发现校验器**：因为 omp 的实际目录扫描只认
+  `<root>/skills/<name>/SKILL.md` 这一层，技能详情里列出的每个子目录都会检查
+  是否自带一个会被静默忽略的嵌套 SKILL.md，命中则在 UI 上直接标红提示。
 
-> 这是整个产品最能打的差异点：让用户**第一次看见**技能在起作用。
-> 命令行里这件事完全是黑盒。
+#### 4.3 技能命中可视化（2 天）—— ⏳ 未开始，需要先决定检测策略
 
-#### 4.4 技能包安装与分发（2–3 天）
+调研确认（`electron/main/agent-rpc/harness-adapter.ts` 的注释直接写明）omp 的
+skill 加载完全是 discovery-based、对桌面端不可见——**没有任何 `skill://` 读取
+事件或 `/skill:<name>` 命令**流经现有 RPC 层，`src/lib/events/reduce.ts` 对
+`toolCall` 只是原样转发 harness 给的 name/args，没有做过技能匹配。这不是一个
+"接线"工作，是要从零发明一套检测启发式，可行方案至少有两条，取舍需要产品判断：
 
-- 安装源三种：omp plugin（`omp plugin install <target> --json`）、本地目录、GitHub 仓库。
-- 以 **omp plugin 作为分发单元**，不做「往用户目录拷文件」——只有 plugin 才有版本、更新、启停。
-- 与 `Ancoder_SkillsCreator` / `skill-cli` 打通：应用内「新建技能」调起既有生成器。
+1. **路径匹配**：渲染器已经有完整的技能目录（含每个技能的 `path`），可以在
+   `toolCall`（如 `read`/`grep` 等文件类工具）的 args 路径与已知技能路径做前缀
+   匹配，命中就标记「技能被读取」。缺点：模型读某个技能文件不等于真的采纳了它，
+   会有假阳性；且必须先完成本节暂缓的「轨迹」tab 信息架构调整（把 Activity 从
+   独立侧栏页面改造成会话内 tab）才有地方渲染时间线。
+2. **prompt 侧标注**：类似 `src/lib/capability-mentions.ts` 已有的 `@skill`
+   注入模式，只能覆盖用户显式 `@提及` 的技能，覆盖不到模型自主发现并读取的技能，
+   价值有限。
 
-**S4 端到端验收场景**（缺一不可）
+暂缓到下一轮，需要与你确认想要哪种检测口径、以及是否现在就做「轨迹」tab 的
+信息架构调整，还是先接受"没有时间线，只有会话结束后的一份命中清单"这种更小的
+版本。
 
-1. 用户装上应用 → 技能库能看到 `~/.claude/skills` 下的既有技能。
-2. 安装一个技能包 → 列表出现 → 详情可读。
-3. 发起一次会话 → 技能被命中 → 轨迹 tab 能看到命中记录。
-4. 禁用该技能 → 同一提问不再命中。
-5. 制造一次同名冲突 → 页面明确显示哪个生效、哪个被覆盖。
+#### 4.4 技能包安装与分发（2–3 天）—— 🔶 核心安装路径已存在，`Ancoder_SkillsCreator` 集成待澄清
+
+- omp plugin / 本地目录 / MCP 三种安装源已经在 `PluginsPage.tsx` 的 Add 弹窗里
+  实现并测试覆盖（`omp plugin install <target> --json`，本地扩展文件安装，
+  本地 stdio MCP）。技能库页刻意没有重复这套 UI，而是保持技能库为纯浏览视图，
+  安装/管理仍走 Capabilities 页——这与 4.1 的"技能没有独立启停"结论是一致的。
+- **未知项**：`Ancoder_SkillsCreator` / `skill-cli` 具体是什么（本机可执行文件？
+  npm 包？需要网络的 Web 服务？），仓库里没有任何相关文件或文档。在明确这一点
+  之前，"应用内新建技能调起既有生成器"这条无法开工。
+
+**S4 端到端验收场景（原始 5 条，按实际模型修正）**
+
+1. ✅ 用户装上应用 → 技能库能看到 `~/.omp/skills` 下的既有技能。
+2. ✅ 安装一个 omp plugin（走 Capabilities 页）→ 其内含技能出现在技能库 → 详情可读。
+3. ⏳ 发起一次会话 → 技能被命中 → 某处能看到命中记录（4.3，检测口径待定）。
+4. ❌ 不适用——单个技能文件在当前 omp 模型里没有独立启停开关，只有其容器
+   package 可以启停（已可用，Capabilities 页）。
+5. ✅（但表现改为诚实的"重名"提示而非"谁生效"判定）制造一次同名冲突 →
+   技能库明确标注两条记录都存在同一个名字，而不是编造一个虚假的胜负判定。
 
 ---
 
