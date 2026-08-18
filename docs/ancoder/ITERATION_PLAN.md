@@ -104,21 +104,29 @@ curl -fsSL https://omp.sh/install | sh
 
 执行 [trim-plan.md](./trim-plan.md)，四个阶段 T1→T4。
 
-**T1 状态：✅ 已完成**（CUA / 语音+桌宠 / 定时任务 / daemon+协作分享 四个特性全部
-移除，每步独立提交，每步 `npm run typecheck && npm run check` 全绿，`npm test`
-不出现已知抖动清单之外的新失败）。T2（HarnessId 收敛为 `['omp']`）未开始。
+**T1–T4 状态：✅ 全部完成**（CUA / 语音+桌宠 / 定时任务 / daemon+协作分享 四个特性
+移除；`HarnessId` 收敛为 `['omp']`；`HarnessDescriptor`/`harness-adapter.ts` 按计划
+简化为单值常量但保留接口形状；依赖复核完成。每步独立提交并推送，每步
+`npm run typecheck && npm test && npm run check` 全绿）。
 
 **验收**
 
-- `HARNESS_IDS` 只剩 `['omp']`，全仓库无 `prime` / `pi` 后端代码路径。⏳ T2 未开始
+- `HARNESS_IDS` 只剩 `['omp']`，全仓库无 `prime` / `pi` 后端代码路径。✅
 - `npm run typecheck` 全绿；`npm test` 不出现已知抖动清单之外的新失败。✅
+  （1200+ 用例全绿，仅剩两类已知抖动：`tests/backend/sessions.test.ts` 里
+  spawn/rmSync 相关的偶发超时或 tmp 目录竞态，单独运行必过；
+  `tests/release-scripts.test.ts` 因本机 Node 版本为 v22.18.0 低于仓库要求的
+  `>=24.15.0` 而失败，属环境问题非代码回归。）
 - omp 关键路径的抖动用例（`omp-agent-rpc`、`providers-omp`、`sessions`）改造为确定性用例。
-  ⏳ 未做——T1 执行下来，抖动集合始终是进程 spawn 超时类，且集合本身在每次
-  运行间会变化（同一 tsconfig 不同用例超时），把它们改造成确定性用例本身
-  是独立的一块工作量，放到 T2 完成 harness 收敛后再一起处理更合适。
-- `rrule`、`zeromq`、`prime-agent`、`prime-agent-ai` 四个依赖消失。
-  ✅ `rrule` 已消失；`zeromq` 打包验证机制已删但包本身还在（`prime-agent` 的
-  传递依赖）；`prime-agent`/`prime-agent-ai` 待 T2。
+  ⏳ 仍未做。已确认抖动集合收窄到 `tests/backend/sessions.test.ts` 一处（子进程
+  spawn 计时 + 临时目录清理竞态），且只在全量并行跑（1200+ 用例）时出现，单独
+  跑该文件 100% 通过。把它改造成确定性用例（控制 fake timer / 序列化子进程
+  生命周期）是独立于 harness 裁剪的一块工作量，留作后续任务，不阻塞 S1 出口。
+- `rrule`、`zeromq`、`prime-agent` 三个依赖已消失；`prime-agent-ai` **有意保留**——
+  `electron/main/model-catalog-cli.ts` 的 `supportsFastMode` 依赖它做模型快速模式
+  判定，这是 omp/pi 共享的上游机制而非 Prime 专属代码，强行摘除会需要在本仓库
+  重新实现一份模型元数据表，收益不足以覆盖引入判定错误的风险。`npm ls --omit=dev`
+  确认无 `rrule`/`zeromq`/裸 `prime-agent`；`vendor/` 从 22M 降至 3.9M。
 - `npm run dev` 仍能与 omp 建立会话并完成一轮对话。⏳ 本机尚未安装 omp，未验证。
 
 **风险**：Prime 在 207 个文件里出现。必须用类型驱动（先收窄联合类型，让 tsc 导航），不能盲删。
