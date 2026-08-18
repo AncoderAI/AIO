@@ -187,16 +187,14 @@ export function OmpMark({ size = 24 }: { size?: number }) {
 export function AppMark({ size = 24 }: { size?: number }) {
   return (
     <span className="app-mark" style={{ width: size, height: size }} role="img" aria-label="AncoderWork">
-      <svg viewBox="0 0 120 90" fill="none" focusable="false" aria-hidden="true">
-        <rect x="0" y="0" width="120" height="90" rx="20" fill="#0B0F14" />
-        <rect x="10" y="8" width="100" height="12" rx="2" fill="#fafafa" />
-        <rect x="25" y="20" width="12" height="62" rx="2" fill="#fafafa" />
-        <rect x="75" y="20" width="12" height="45" rx="2" fill="#fafafa" />
-        <rect x="71" y="55" width="20" height="16" rx="3" fill="#f97316" />
-        <rect x="76" y="59" width="3" height="8" rx="1" fill="#0B0F14" />
-        <rect x="82" y="59" width="3" height="8" rx="1" fill="#0B0F14" />
-        <circle cx="18" cy="14" r="2" fill="#f97316" opacity="0.8" />
-        <circle cx="102" cy="14" r="2" fill="#f97316" opacity="0.8" />
+      <svg viewBox="0 0 96 96" fill="none" focusable="false" aria-hidden="true">
+        <rect x="0" y="0" width="96" height="96" fill="#111318" />
+        <g transform="translate(11.52 11.52) scale(0.76)" stroke="#F4F2EE" strokeWidth={12} strokeLinecap="butt">
+          <path d="M11 83 L48 13" />
+          <path d="M48 13 L75 64" />
+          <path d="M79 72 L85 83" />
+          <path d="M26 54 H70" />
+        </g>
       </svg>
     </span>
   )
