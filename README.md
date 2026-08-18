@@ -2,18 +2,22 @@
 
 **一个 [oh-my-pi (omp)](https://github.com/can1357/oh-my-pi) 的桌面客户端，把「技能」做成主界面。**
 
-- 面向**有技能资产、想分发给团队**的人：技能库、来源与优先级可视化、一键启停、打包分发。
-- 面向**不熟悉终端**的人：图形化安装、登录引导、目录授权、看得懂的权限开关。
+- 面向**有技能资产、想分发给团队**的人：技能库（按项目/个人/内置分组浏览，同名冲突诚实提示，
+  而不是假装能判断哪个生效）、技能详情（frontmatter、正文渲染、非递归发现校验）、
+  会话内「可能命中的技能」提示。
+- 面向**不熟悉终端**的人：首启向导——自动检测/下载 omp（校验官方 SHA256SUMS.txt）、
+  图形化选工作目录、审批模式用大白话解释、登录引导直接带你打开终端。
 
-> 状态：**Sprint 0（基线搭建）已完成**，尚未发布可用版本。
-> 开发计划见 [`docs/ancoder/ITERATION_PLAN.md`](docs/ancoder/ITERATION_PLAN.md)。
+> 状态：**S1–S5 已完成，S6（打磨与 0.1.0 发布）进行中**，尚未发布正式版本。
+> 开发计划与每个 Sprint 的实际完成情况见 [`docs/ancoder/ITERATION_PLAN.md`](docs/ancoder/ITERATION_PLAN.md)。
 
 ---
 
 ## 为什么是 omp
 
-- 技能体系最完整：`SKILL.md` 目录发现，多来源（`.omp` / `~/.claude/skills` / `.agents` /
-  `codex` / plugin 内置 / GitHub）带优先级去重，模型侧按需通过 `skill://` 读取正文。
+- 技能体系完整：`SKILL.md` 目录发现（`~/.omp/skills`、项目内 `.omp/skills`、omp plugin
+  内置技能），模型侧按需读取正文。**没有跨来源优先级判定**——omp 按 `kind:realpath` 去重，
+  两个不同文件即使同名也会一起出现；AncoderWork 如实标注「重名」而不是编造一个仲裁结果。
 - 原生兼容 Claude Code 的技能格式——已有的 `~/.claude/skills` 开箱即用。
 - 嵌入接口完备：`omp --mode rpc` 是有完整规范的 NDJSON over stdio 协议，不需要 pty 抓屏。
 - MIT 协议，官方提供各平台单文件二进制。
@@ -78,7 +82,8 @@ npm run typecheck && npm test && npm run check
 
 | 文档 | 内容 |
 | --- | --- |
-| [开发迭代实施计划](docs/ancoder/ITERATION_PLAN.md) | Sprint 划分、验收条件、风险登记册 |
+| [使用指南](docs/user-guide-zh.md) | 面向最终用户：首启向导、日常使用、常见问题 FAQ |
+| [开发迭代实施计划](docs/ancoder/ITERATION_PLAN.md) | Sprint 划分、验收条件、每个 Sprint 的实际完成情况 |
 | [设计规范](docs/ancoder/design-system.md) | 配色、布局、组件规则（DSH 风格取样） |
 | [裁剪方案](docs/ancoder/trim-plan.md) | 三后端收敛为 omp 单后端的执行方案 |
 | [上游 README](docs/ancoder/upstream-README.md) | 保留的 gooey-pi 原始说明，供对照 |
