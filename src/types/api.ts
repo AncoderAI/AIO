@@ -10,7 +10,7 @@ export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 's
 export type InspectorTab = 'summary' | 'changes' | 'browser' | 'files'
 export type SessionStatus = 'idle' | 'running' | 'waiting' | 'complete' | 'failed' | 'unknown'
 
-export const HARNESS_IDS = ['omp', 'prime', 'pi'] as const
+export const HARNESS_IDS = ['omp'] as const
 export type HarnessId = (typeof HARNESS_IDS)[number]
 
 /**
@@ -229,14 +229,6 @@ export interface PrimeModelCatalog {
   warning?: string
 }
 
-export type ProviderAuthEvent =
-  | { flowId: string; providerId: string; type: 'auth'; url: string; instructions?: string }
-  | { flowId: string; providerId: string; type: 'progress'; message: string }
-  | { flowId: string; providerId: string; type: 'prompt'; promptId: string; message: string; placeholder?: string; allowEmpty?: boolean }
-  | { flowId: string; providerId: string; type: 'select'; promptId: string; message: string; options: Array<{ id: string; label: string }> }
-  | { flowId: string; providerId: string; type: 'complete' | 'cancelled' }
-  | { flowId: string; providerId: string; type: 'error'; error: string }
-
 export interface PrimeEventEnvelope {
   runtimeId: string
   event: Record<string, unknown>
@@ -425,18 +417,10 @@ export interface AppSettings {
   askUserEnabled: boolean
   /** Expose GooeyPi's thread-scoped in-app browser controls to new sessions. */
   browserEnabled: boolean
-  /** Providers hidden from Prime Work's Prime model picker. */
-  disabledProviders: string[]
-  /** Models hidden from Prime Work's Prime model picker, stored as provider/model keys. */
-  disabledModels: string[]
   /** Providers hidden from Prime Work's OMP model picker; OMP config is untouched. */
   ompDisabledProviders: string[]
   /** Models hidden from Prime Work's OMP model picker; OMP config is untouched. */
   ompDisabledModels: string[]
-  /** Providers hidden from Prime Work's pi model picker; pi config is untouched. */
-  piDisabledProviders: string[]
-  /** Models hidden from Prime Work's pi model picker; pi config is untouched. */
-  piDisabledModels: string[]
   /** Harness whose workspace the renderer shows; new installs default to 'omp'. */
   activeHarness: HarnessId
   /** OMP tool-approval override; 'inherit' leaves OMP's own config in charge. */
@@ -502,7 +486,6 @@ export interface PrimeWorkApi {
   sessions: {
     list(projectPath?: string, includeArchived?: boolean, harness?: HarnessId, force?: boolean): Promise<SessionRecord[]>
     read(filePath: string): Promise<TranscriptMessage[]>
-    followUp(filePath: string, message: string, intent?: PromptDeliveryIntent): Promise<boolean>
     rename(filePath: string, title: string): Promise<boolean>
     archive(filePath: string, archived?: boolean): Promise<boolean>
     onChanged(callback: (event: SessionChangeEvent) => void): () => void
@@ -516,15 +499,9 @@ export interface PrimeWorkApi {
   }
   providers: {
     catalog(force?: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
-    saveApiKey(providerId: string, apiKey: string): Promise<PrimeModelCatalog>
-    logout(providerId: string): Promise<PrimeModelCatalog>
     setEnabled(providerId: string, enabled: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
     setDisabled(providerIds: string[], harness?: HarnessId): Promise<PrimeModelCatalog>
     setModelEnabled(modelKey: string, enabled: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
-    startOAuth(providerId: string): Promise<{ flowId: string }>
-    respondOAuth(flowId: string, promptId: string, value?: string): Promise<boolean>
-    cancelOAuth(flowId: string): Promise<boolean>
-    onAuthEvent(callback: (event: ProviderAuthEvent) => void): () => void
   }
   terminal: {
     create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>
@@ -542,7 +519,6 @@ export interface PrimeWorkApi {
     list(projectPath?: string, harness?: HarnessId): Promise<PluginCatalog>
     install(source: string, harness?: HarnessId): Promise<ProcessOutcome>
     installExtension(input: ExtensionInstallInput, harness?: HarnessId): Promise<ProcessOutcome>
-    setMcpSupport(enabled: boolean, harness?: HarnessId): Promise<ProcessOutcome>
     connectMcp(input: McpConnectionInput, harness?: HarnessId): Promise<ProcessOutcome>
     setMcpEnabled(input: McpStateInput, harness?: HarnessId): Promise<ProcessOutcome>
     mutateCapability(input: CapabilityMutationInput, harness?: HarnessId): Promise<ProcessOutcome>

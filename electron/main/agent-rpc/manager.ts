@@ -5,13 +5,13 @@ import { resolveExecutable, type ExecutableSource } from '../process-utils'
 import { canonicalSessionPath } from '../session-paths'
 import { isPathWithin, isRecord, rejectUnknownKeys, requireId, requireRecord, requireString } from '../validation'
 import { isThinkingLevel, validateRpcCommand } from './command-schema'
-import { PRIME_RPC_ADAPTER, type HarnessRpcAdapter } from './harness-adapter'
+import { OMP_RPC_ADAPTER, type HarnessRpcAdapter } from './harness-adapter'
 import { RpcRuntime } from './runtime'
 import type { RpcObject } from './types'
 
 /**
- * Structural slice of the provider catalog the manager needs; PrimeProviderService
- * satisfies it today and a future OMP model catalog can be injected in its place.
+ * Structural slice of the provider catalog the manager needs; OmpModelCatalogService
+ * satisfies it today.
  */
 export interface ProviderCatalog {
   requireAvailableModel(rawKey: unknown, disabledProviders?: ReadonlySet<string>, disabledModels?: ReadonlySet<string>): Promise<PrimeModelDescriptor>
@@ -37,7 +37,7 @@ export class AgentRpcManager {
     private readonly validateSessionPath: (path: string) => Promise<string>,
     private readonly providers?: ProviderCatalog,
     private readonly disabledProviders: () => ReadonlySet<string> = () => new Set(),
-    private readonly adapter: HarnessRpcAdapter = PRIME_RPC_ADAPTER,
+    private readonly adapter: HarnessRpcAdapter = OMP_RPC_ADAPTER,
     /** Approval-mode override consumed only by harness arg builders that support it (OMP). */
     private readonly approvalMode: () => string | undefined = () => undefined,
   ) {}

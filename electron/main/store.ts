@@ -115,17 +115,13 @@ export function defaultSettings(): AppSettings {
     showReasoningSummaries: true,
     showToolCalls: true,
     messageEnterAction: 'queue',
-    runtimePaths: { prime: '', omp: '', pi: '' },
-    enabledHarnesses: ['omp', 'prime', 'pi'],
+    runtimePaths: { omp: '' },
+    enabledHarnesses: ['omp'],
     telemetry: false,
     askUserEnabled: false,
     browserEnabled: true,
-    disabledProviders: [],
-    disabledModels: [],
     ompDisabledProviders: [],
     ompDisabledModels: [],
-    piDisabledProviders: [],
-    piDisabledModels: [],
     activeHarness: 'omp',
     ompApprovalMode: 'inherit',
   }
@@ -135,10 +131,10 @@ function defaultState(): DesktopState {
   return { version: CURRENT_DESKTOP_STATE_VERSION, projects: [], settings: defaultSettings(), archivedSessions: [], dismissedProjectPaths: [] }
 }
 
-/** Versions 1 and 2 predate harness scoping, so only an absent value migrates to Prime. */
+/** Versions 1 and 2 predate harness scoping, so only an absent value migrates to omp. */
 function parseHarness(value: unknown, preHarnessState: boolean): HarnessId | null {
-  if (value === 'prime' || value === 'omp' || value === 'pi') return value
-  return preHarnessState && value === undefined ? 'prime' : null
+  if (value === 'omp') return value
+  return preHarnessState && value === undefined ? 'omp' : null
 }
 
 function validDate(value: unknown): value is string {
@@ -186,19 +182,15 @@ function parseSettings(value: unknown, legacyState = false): AppSettings {
     typeof path === 'string' && path.length <= 4_096 && (!path || isAbsolute(path)) ? path : fallback
   )
   const runtimePaths = isRecord(value.runtimePaths)
-    ? {
-        prime: parseRuntimePath(value.runtimePaths.prime, defaults.runtimePaths.prime),
-        omp: parseRuntimePath(value.runtimePaths.omp, defaults.runtimePaths.omp),
-        pi: parseRuntimePath(value.runtimePaths.pi, defaults.runtimePaths.pi),
-      }
+    ? { omp: parseRuntimePath(value.runtimePaths.omp, defaults.runtimePaths.omp) }
     : defaults.runtimePaths
   const enabledHarnesses = Array.isArray(value.enabledHarnesses)
-    ? [...new Set(value.enabledHarnesses.filter((item): item is HarnessId => item === 'prime' || item === 'omp' || item === 'pi'))]
+    ? [...new Set(value.enabledHarnesses.filter((item): item is HarnessId => item === 'omp'))]
     : defaults.enabledHarnesses
   const usableHarnesses = enabledHarnesses.length ? enabledHarnesses : defaults.enabledHarnesses
-  const activeHarness = value.activeHarness === 'prime' || value.activeHarness === 'omp' || value.activeHarness === 'pi'
+  const activeHarness = value.activeHarness === 'omp'
     ? value.activeHarness as HarnessId
-    : legacyState ? 'prime' : defaults.activeHarness
+    : legacyState ? 'omp' : defaults.activeHarness
   return {
     theme: value.theme === 'light' || value.theme === 'dark' || value.theme === 'system' ? value.theme : defaults.theme,
     locale: value.locale === 'en' || value.locale === 'zh-CN' || value.locale === 'system' ? value.locale : defaults.locale,
@@ -224,18 +216,10 @@ function parseSettings(value: unknown, legacyState = false): AppSettings {
     telemetry: typeof value.telemetry === 'boolean' ? value.telemetry : defaults.telemetry,
     askUserEnabled: typeof value.askUserEnabled === 'boolean' ? value.askUserEnabled : defaults.askUserEnabled,
     browserEnabled: typeof value.browserEnabled === 'boolean' ? value.browserEnabled : defaults.browserEnabled,
-    disabledProviders: Array.isArray(value.disabledProviders)
-      ? [...new Set(value.disabledProviders.filter((item): item is string => typeof item === 'string' && /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(item)))].slice(0, 128)
-      : defaults.disabledProviders,
-    disabledModels: parseDisabledModels(value.disabledModels, defaults.disabledModels),
     ompDisabledProviders: Array.isArray(value.ompDisabledProviders)
       ? [...new Set(value.ompDisabledProviders.filter((item): item is string => typeof item === 'string' && /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(item)))].slice(0, 256)
       : defaults.ompDisabledProviders,
     ompDisabledModels: parseDisabledModels(value.ompDisabledModels, defaults.ompDisabledModels),
-    piDisabledProviders: Array.isArray(value.piDisabledProviders)
-      ? [...new Set(value.piDisabledProviders.filter((item): item is string => typeof item === 'string' && /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(item)))].slice(0, 256)
-      : defaults.piDisabledProviders,
-    piDisabledModels: parseDisabledModels(value.piDisabledModels, defaults.piDisabledModels),
     activeHarness,
     ompApprovalMode: value.ompApprovalMode === 'inherit' || value.ompApprovalMode === 'always-ask' || value.ompApprovalMode === 'write' || value.ompApprovalMode === 'yolo' ? value.ompApprovalMode : defaults.ompApprovalMode,
   }

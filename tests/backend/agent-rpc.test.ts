@@ -5,13 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { AgentRpcManager, OMP_RPC_ADAPTER, PI_RPC_ADAPTER, PRIME_RPC_ADAPTER } from '../../electron/main/agent-rpc'
+import { AgentRpcManager, OMP_RPC_ADAPTER, type ProviderCatalog } from '../../electron/main/agent-rpc'
 import { validateRpcCommand } from '../../electron/main/agent-rpc/command-schema'
 import { MAX_RPC_WRITE_FRAME_BYTES, rpcRequestFrameBytes } from '../../electron/main/agent-rpc/limits'
 import { RpcRuntime } from '../../electron/main/agent-rpc/runtime'
 import { FramedRpcTransport } from '../../electron/main/agent-rpc/transport'
 import type { RpcObject } from '../../electron/main/agent-rpc/types'
-import { PrimeProviderService } from '../../electron/main/providers'
 import type { RuntimeInfo } from '../../src/types/api'
 import { waitUntil } from '../helpers/wait'
 
@@ -33,6 +32,7 @@ const input = readline.createInterface({ input: process.stdin })
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 input.on('line', (line) => {
   const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }); return }
   if (command.type === 'get_state') {
     send(${stateResponse ?? "{ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'session-1', thinkingLevel: 'medium', isStreaming: false } }"})
   } else if (command.type === 'get_session_stats') {
@@ -43,6 +43,8 @@ input.on('line', (line) => {
     send({ id: command.id, type: 'response', command: 'abort', success: true })
   } else if (command.type === 'set_service_tier') {
     send({ id: command.id, type: 'response', command: 'set_service_tier', success: true })
+  } else if (command.type === 'set_fast_mode') {
+    send({ id: command.id, type: 'response', command: 'set_fast_mode', success: true })
   }
 })
 `)
@@ -87,9 +89,7 @@ describe('agent RPC command frame bounds', () => {
   })
 
   it.each([
-    ['prime', PRIME_RPC_ADAPTER, '/mcp login notion'],
     ['omp', OMP_RPC_ADAPTER, '/mcp reauth docs'],
-    ['pi', PI_RPC_ADAPTER, '/mcp-auth files'],
   ] as const)('rejects forged %s auth commands for every main-process delivery mode', async (harness, adapter, message) => {
     const wireCommand = vi.fn(async () => ({ type: 'response', command: 'prompt', success: true, data: {} }))
     const runtime = {
@@ -123,9 +123,9 @@ describe('agent RPC responses', () => {
     const manager = new AgentRpcManager(() => executable, async (cwd) => cwd, async (path) => path)
     managers.push(manager)
 
-    await expect(manager.start({ cwd: fake.cwd })).rejects.toThrow('Prime Agent executable was not found')
+    await expect(manager.start({ cwd: fake.cwd })).rejects.toThrow('OMP executable was not found')
     executable = fake.executable
-    await expect(manager.start({ cwd: fake.cwd })).resolves.toMatchObject({ harness: 'prime', cwd: fake.cwd })
+    await expect(manager.start({ cwd: fake.cwd })).resolves.toMatchObject({ harness: 'omp', cwd: fake.cwd })
   })
 
   it('hydrates and refreshes authoritative context-window usage', async () => {
@@ -138,6 +138,7 @@ let stats = 0
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }); return }
   if (command.type === 'get_state') send({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'context', isStreaming: false } })
   else if (command.type === 'get_session_stats') {
     stats += 1
@@ -172,6 +173,7 @@ let contextTokens = 40000
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }); return }
   if (command.type === 'get_state') {
     send({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'live-context', isStreaming: false } })
   } else if (command.type === 'get_session_stats') {
@@ -241,6 +243,7 @@ let statsRequests = 0
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }); return }
   if (command.type === 'get_state') {
     send({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'trailing-context', isStreaming: false } })
   } else if (command.type === 'get_session_stats') {
@@ -287,6 +290,7 @@ const readline = require('node:readline')
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }); return }
   if (command.type === 'get_state') {
     send({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'compaction', isStreaming: false, isCompacting: false } })
   } else if (command.type === 'get_session_stats') {
@@ -330,6 +334,7 @@ const readline = require('node:readline')
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }); return }
   if (command.type === 'get_state') {
     send({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'retry', isStreaming: false, isCompacting: false } })
   } else if (command.type === 'get_session_stats') {
@@ -440,6 +445,7 @@ const readline = require('node:readline')
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }); return }
   if (command.type === 'get_state') send({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'natural-exit', isStreaming: false } })
   else if (command.type === 'get_session_stats') {
     send({ id: command.id, type: 'response', command: 'get_session_stats', success: true, data: { contextUsage: { tokens: 1, contextWindow: 100, percent: 1 } } })
@@ -554,10 +560,16 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     expect(manager.list()).toHaveLength(5)
   })
 
-  it('decorates runtime reasoning and fast-mode capabilities from the Prime catalog', async () => {
+  it('decorates runtime reasoning and fast-mode capabilities from the model catalog', async () => {
     const state = "{ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'session-1', thinkingLevel: 'high', isStreaming: false, model: { provider: 'openai-codex', id: 'gpt-5.4', name: 'GPT-5.4' } } }"
     const fake = fakeAgent("{ id: command.id, type: 'response', command: 'prompt', success: true }", state)
-    const providers = new PrimeProviderService({ authPath: join(fake.cwd, 'auth.json'), modelsPath: join(fake.cwd, 'models.json') })
+    const providers = {
+      capabilities: async () => ({
+        key: 'openai-codex/gpt-5.4', provider: 'openai-codex', id: 'gpt-5.4', name: 'GPT-5.4', reasoning: true,
+        input: ['text'], contextWindow: 200_000, maxTokens: 32_000, availableThinkingLevels: ['off', 'low', 'medium', 'high', 'xhigh'], fastModeSupported: true, available: true,
+      }),
+      requireAvailableModel: async () => { throw new Error('not used') },
+    } as unknown as ProviderCatalog
     const manager = new AgentRpcManager(fake.executable, async (cwd) => cwd, async (path) => path, providers)
     managers.push(manager)
 
@@ -578,7 +590,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         input: ['text'], contextWindow: 1_000, maxTokens: 100, availableThinkingLevels: ['off'], fastModeSupported: false, available: true,
       }),
       requireAvailableModel: async () => { throw new Error('not used') },
-    } as unknown as PrimeProviderService
+    } as unknown as ProviderCatalog
     const manager = new AgentRpcManager(fake.executable, async (cwd) => cwd, async (path) => path, providers)
     managers.push(manager)
     const runtime = await manager.start({ cwd: fake.cwd })
@@ -601,6 +613,7 @@ fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
 process.on('SIGTERM', () => {})
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { process.stdout.write(JSON.stringify({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }) + '\\n'); return }
   if (command.type === 'get_state') {
     process.stdout.write(JSON.stringify({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'overflow', isStreaming: false } }) + '\\n')
     setTimeout(() => process.stdout.write('x'.repeat(17 * 1024 * 1024)), 25)
@@ -754,6 +767,7 @@ const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 let compacting = false
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }); return }
   if (command.type === 'get_state') {
     send({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'watchdog', isStreaming: false, isCompacting: compacting } })
   } else if (command.type === 'get_session_stats') {

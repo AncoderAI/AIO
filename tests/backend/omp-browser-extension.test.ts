@@ -76,7 +76,7 @@ afterEach(async () => {
 async function fixture() {
   const { calls, service } = fakeService()
   const terminals = { readActive: vi.fn(() => ({ label: 'zsh 1', cwd: '/project', content: '$ npm test\npassed', truncated: false })) }
-  const bridge = new AgentBrowserBridge({ service, terminals, extensionPath: '/app/extensions/omp-work-browser.ts', skillPath: '/app/skills/prime-work-browser' })
+  const bridge = new AgentBrowserBridge({ service, terminals, extensionPath: '/app/extensions/omp-work-browser.ts' })
   await bridge.start()
   bridges.push(bridge)
   const environment = bridge.environmentFor({ cwd: '/project', sessionPath: '/sessions/one.jsonl' })

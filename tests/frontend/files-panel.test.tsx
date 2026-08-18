@@ -53,7 +53,7 @@ const sampleEntries: ProjectFileEntry[] = [
 
 const sampleProject: ProjectRecord = {
   id: 'test-project',
-  harness: 'prime',
+  harness: 'omp',
   name: 'test-project',
   path: '/workspace/test-project',
   folders: ['/workspace/test-project'],
@@ -245,7 +245,7 @@ describe('FilesPanel component', () => {
       await Promise.resolve()
     })
 
-    expect(listFiles).toHaveBeenCalledWith('/workspace/test-project', 'prime')
+    expect(listFiles).toHaveBeenCalledWith('/workspace/test-project', 'omp')
 
     // Root button should show project name
     const treeRoot = container.querySelector('.tree-root')

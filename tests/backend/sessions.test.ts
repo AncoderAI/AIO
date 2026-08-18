@@ -139,7 +139,7 @@ describe('SessionService catalog scaling', () => {
     const info = lstatSync(project, { bigint: true })
     const now = new Date().toISOString()
     await store.update((state) => { state.projects.push({
-      id: 'project', harness: 'prime', name: 'Project', path: project, folders: [project], primaryFolder: project,
+      id: 'project', harness: 'omp', name: 'Project', path: project, folders: [project], primaryFolder: project,
       pinned: false, createdAt: now, lastOpenedAt: now,
       folderIdentities: { [project]: { dev: info.dev.toString(), ino: info.ino.toString() } },
     }) })
@@ -996,62 +996,6 @@ describe('SessionService transcript bounds', () => {
 
 
 describe('SessionService orchestration', () => {
-  it('rejects a Prime MCP auth command before daemon or session-path work', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'prime-work-auth-command-')); dirs.push(dir)
-    const service = new SessionService(new JsonStateStore(join(dir, 'state.json')), null)
-
-    await expect(service.followUp(join(dir, 'missing.jsonl'), '/mcp login notion'))
-      .rejects.toThrow('Network MCP authentication is managed outside GooeyPi')
-  })
-
-  it('resolves follow-up candidates through the cached live catalog instead of a second listing', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'prime-work-followup-catalog-')); dirs.push(dir)
-    const root = join(dir, 'sessions'); mkdirSync(root)
-    const project = join(dir, 'project'); mkdirSync(project)
-    const file = join(root, 'busy.jsonl')
-    writeSession(file, project, 'busy')
-    const countFile = join(dir, 'list-count')
-    const executable = join(dir, 'prime-agent.cjs')
-    writeFileSync(executable, `#!/usr/bin/env node
-const fs = require('node:fs')
-if (process.argv[2] === 'list') {
-  fs.appendFileSync(${JSON.stringify(countFile)}, 'x')
-  process.stdout.write(JSON.stringify({ sessions: [{ id: 'busy-worker', activeSessionId: 'busy-worker', lifecycle: 'live', isSessionActive: false, sessionFile: ${JSON.stringify(file)} }] }))
-  process.exit(0)
-}
-process.exit(9)
-`)
-    chmodSync(executable, 0o755)
-    const service = new SessionService(new JsonStateStore(join(dir, 'state.json')), executable)
-    Object.defineProperty(service, 'sessionRoot', { value: root })
-
-    await service.list()
-    await expect(service.followUp(file, 'reuse the catalog')).resolves.toBe(false)
-    const { readFileSync } = await import('node:fs')
-    expect(readFileSync(countFile, 'utf8')).toBe('x')
-  })
-
-  it('does not send a follow-up when the session is no longer active', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'prime-work-inactive-session-')); dirs.push(dir)
-    const root = join(dir, 'sessions'); mkdirSync(root)
-    const project = join(dir, 'project'); mkdirSync(project)
-    const file = join(root, 'inactive.jsonl')
-    writeSession(file, project, 'inactive')
-    const executable = join(dir, 'prime-agent.cjs')
-    writeFileSync(executable, `#!/usr/bin/env node
-if (process.argv[2] === 'list') {
-  process.stdout.write(JSON.stringify({ sessions: [{ id: 'inactive-worker', activeSessionId: 'inactive-worker', lifecycle: 'live', isSessionActive: false, sessionFile: ${JSON.stringify(file)} }] }))
-  process.exit(0)
-}
-process.exit(9)
-`)
-    chmodSync(executable, 0o755)
-    const service = new SessionService(new JsonStateStore(join(dir, 'state.json')), executable)
-    Object.defineProperty(service, 'sessionRoot', { value: root })
-
-    await expect(service.followUp(file, 'start normally instead')).resolves.toBe(false)
-  })
-
   it('snapshots runtimes once per list() instead of once per session', async () => {
     const { root, project, service } = setup()
     for (let index = 0; index < 5; index += 1) writeSession(join(root, `snapshot-${index}.jsonl`), project, `snapshot-${index}`)
@@ -1084,7 +1028,9 @@ const readline = require('node:readline')
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
-  if (command.type === 'get_state') {
+  if (command.type === 'negotiate_protocol') {
+    send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true })
+  } else if (command.type === 'get_state') {
     send({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'runtime', sessionFile: ${JSON.stringify(aliasFile)}, isStreaming: true } })
   } else if (command.type === 'abort') {
     send({ id: command.id, type: 'response', command: 'abort', success: true })

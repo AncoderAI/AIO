@@ -1,10 +1,10 @@
-import { accessSync, constants as fsConstants, readdirSync } from 'node:fs'
+import { constants as fsConstants, readdirSync } from 'node:fs'
 import { access, readdir } from 'node:fs/promises'
 import { delimiter, posix, win32 } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { homedir } from 'node:os'
 import { createAdmissionQueue } from './lib/async'
-import { HARNESSES, type HarnessDescriptor } from './harness'
+import type { HarnessDescriptor } from './harness'
 
 import type { ProcessFailureReason, ProcessOutcome } from '../../src/types/api'
 
@@ -237,19 +237,8 @@ export interface ExecutableSpawnInvocation {
 
 interface PrepareExecutableSpawnOptions {
   platform?: NodeJS.Platform
-  home?: string
-  canAccess?: (candidate: string, mode: number) => boolean
 }
 
-function canAccessPath(candidate: string, mode: number): boolean {
-  try { accessSync(candidate, mode); return true } catch { return false }
-}
-
-/**
- * Resolves the official Windows npm Pi shim without running cmd.exe. npm puts
- * the package entry point below the shim directory, so GooeyPi can invoke that
- * fixed JavaScript file with a validated Node executable and keep shell=false.
- */
 export function prepareExecutableSpawn(
   file: string,
   args: readonly string[],
@@ -258,37 +247,7 @@ export function prepareExecutableSpawn(
 ): ExecutableSpawnInvocation {
   const platform = options.platform ?? process.platform
   const childEnvironment = executableChildEnvironment(file, env, platform)
-  if (platform !== 'win32' || win32.basename(file).toLowerCase() !== 'pi.cmd') {
-    return { file, args: [...args], env: childEnvironment }
-  }
-
-  const canAccess = options.canAccess ?? canAccessPath
-  const entrypoint = win32.join(win32.dirname(file), 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'cli.js')
-  if (!canAccess(entrypoint, fsConstants.F_OK)) throw new Error('The Pi npm command shim does not point to an official Pi installation')
-  const homeValue = options.home ?? childEnvironment.USERPROFILE
-  const home = homeValue && win32.isAbsolute(homeValue) ? homeValue : homedir()
-  const pathDirectories = [childEnvironment.Path, childEnvironment.PATH]
-    .flatMap((value) => (value ?? '').split(';'))
-    .filter((directory) => Boolean(directory && win32.isAbsolute(directory)))
-  const nodeDirectories = [
-    win32.dirname(file),
-    ...versionManagerRuntimeDirs(childEnvironment, platform, home),
-    ...pathDirectories,
-    childEnvironment.ProgramFiles ? win32.join(childEnvironment.ProgramFiles, 'nodejs') : '',
-    childEnvironment.LOCALAPPDATA ? win32.join(childEnvironment.LOCALAPPDATA, 'Programs', 'nodejs') : '',
-  ]
-  const seen = new Set<string>()
-  const node = nodeDirectories
-    .filter((directory) => {
-      const key = directory.toLowerCase()
-      if (!directory || seen.has(key)) return false
-      seen.add(key)
-      return true
-    })
-    .map((directory) => win32.join(directory, 'node.exe'))
-    .find((candidate) => canAccess(candidate, fsConstants.X_OK))
-  if (!node) throw new Error('Node.js was not found for the Pi npm command shim')
-  return { file: node, args: [entrypoint, ...args], env: childEnvironment }
+  return { file, args: [...args], env: childEnvironment }
 }
 
 /**
@@ -403,7 +362,7 @@ export function harnessExecutableCandidates(
 ): string[] {
   const pathApi = platform === 'win32' ? win32 : posix
   const executable = descriptor.executableName(platform)
-  const executableNames = platform === 'win32' && descriptor.id === 'pi' ? [executable, 'pi.cmd'] : [executable]
+  const executableNames = [executable]
   const candidates: string[] = []
   if (configuredPath && isAbsolutePathForPlatform(configuredPath, platform)) candidates.push(configuredPath)
   const configured = env[descriptor.binaryEnvVar]
@@ -481,18 +440,6 @@ export type ExecutableSource = string | null | (() => string | null)
 /** Resolves a startup-fixed path or a live discovery-backed executable source. */
 export function resolveExecutable(source: ExecutableSource): string | null {
   return typeof source === 'function' ? source() : source
-}
-
-export function primeAgentExecutableName(platform = process.platform): string {
-  return HARNESSES.prime.executableName(platform)
-}
-
-export function primeAgentCandidates(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string[] {
-  return harnessExecutableCandidates(HARNESSES.prime, env, platform)
-}
-
-export async function findPrimeAgent(): Promise<string | null> {
-  return findHarnessExecutable(HARNESSES.prime)
 }
 
 export function runProcess(file: string, args: readonly string[], options: {

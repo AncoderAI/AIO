@@ -43,7 +43,7 @@ function fakeTerminals() {
 async function fixture(scope: { cwd: string; sessionPath?: string } = { cwd: '/project', sessionPath: '/sessions/one.jsonl' }) {
   const { calls, service } = fakeService()
   const terminals = fakeTerminals()
-  const bridge = new TestAgentBrowserBridge({ service, terminals, extensionPath: '/app/extensions/prime-work-browser.ts', skillPath: '/app/skills/prime-work-browser' })
+  const bridge = new TestAgentBrowserBridge({ service, terminals, extensionPath: '/app/extensions/omp-work-browser.ts' })
   await bridge.start()
   bridges.push(bridge)
   const environment = bridge.environmentFor(scope)
@@ -99,10 +99,9 @@ describe('AgentBrowserBridge', () => {
     expect(calls).toHaveLength(0)
   })
 
-  it('exposes the extension and skill paths and dispatches scoped methods', async () => {
+  it('exposes the extension path and dispatches scoped methods', async () => {
     const { calls, environment, call } = await fixture()
-    expect(environment.PRIME_WORK_BROWSER_EXTENSION_PATH).toBe('/app/extensions/prime-work-browser.ts')
-    expect(environment.PRIME_WORK_BROWSER_SKILL_PATH).toBe('/app/skills/prime-work-browser')
+    expect(environment.PRIME_WORK_BROWSER_EXTENSION_PATH).toBe('/app/extensions/omp-work-browser.ts')
     const response = await call('tabs.open', { url: 'https://example.com' })
     expect(response.status).toBe(200)
     expect(response.body.ok).toBe(true)
@@ -160,7 +159,7 @@ describe('AgentBrowserBridge', () => {
     const { calls, service } = fakeService()
     void calls
     ;(service as unknown as Record<string, unknown>).readPage = vi.fn(async () => { throw new Error('boom') })
-    const bridge = new AgentBrowserBridge({ service, terminals: fakeTerminals(), extensionPath: '/x.ts', skillPath: '/s' })
+    const bridge = new AgentBrowserBridge({ service, terminals: fakeTerminals(), extensionPath: '/x.ts' })
     await bridge.start()
     bridges.push(bridge)
     const environment = bridge.environmentFor({ cwd: '/project', sessionPath: '/sessions/one.jsonl' })

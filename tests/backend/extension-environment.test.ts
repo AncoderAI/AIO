@@ -20,7 +20,7 @@ const electron = vi.hoisted(() => ({
 vi.mock('electron', () => electron)
 
 import { extensionRuntimeEnvironment, type CapabilityExtensionPaths } from '../../electron/main/index'
-import { OMP_RPC_ADAPTER, PI_RPC_ADAPTER, PRIME_RPC_ADAPTER } from '../../electron/main/agent-rpc'
+import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc'
 
 const extensionPaths: CapabilityExtensionPaths = {
   browser: '/app/extensions/omp-work-browser.ts',
@@ -31,30 +31,23 @@ const extensionPaths: CapabilityExtensionPaths = {
 const browserBridgeEnvironment = {
   PRIME_WORK_BROWSER_URL: 'http://127.0.0.1:45002',
   PRIME_WORK_BROWSER_TOKEN: 'browser-token',
-  PRIME_WORK_BROWSER_EXTENSION_PATH: '/app/extensions/prime-work-browser.ts',
-  PRIME_WORK_BROWSER_SKILL_PATH: '/app/skills/prime-work-browser',
 }
 
-describe('capability extension environment parity (OMP and pi)', () => {
-  it('populates the shared extension paths and strips the Prime-only browser skill path', () => {
+describe('capability extension environment (OMP)', () => {
+  it('populates the shared extension paths', () => {
     const environment = extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPaths)
 
     expect(environment.PRIME_WORK_BROWSER_EXTENSION_PATH).toBe('/app/extensions/omp-work-browser.ts')
     expect(environment.PRIME_WORK_ASK_USER_EXTENSION_PATH).toBe('/app/extensions/omp-work-ask-user.ts')
     expect(environment.GOOEYPI_MANAGES_ASK_USER).toBe('1')
-    // The Prime-only --skill input never reaches an extension-based harness.
-    expect(environment.PRIME_WORK_BROWSER_SKILL_PATH).toBeUndefined()
     // The loopback-broker contract from the bridge is preserved untouched.
     expect(environment.PRIME_WORK_BROWSER_URL).toBe('http://127.0.0.1:45002')
     expect(environment.PRIME_WORK_BROWSER_TOKEN).toBe('browser-token')
   })
 
-  it.each([
-    ['omp', OMP_RPC_ADAPTER],
-    ['pi', PI_RPC_ADAPTER],
-  ] as const)('turns the shared environment into both --extension injections for %s runtimes', (_harness, adapter) => {
+  it('turns the shared environment into --extension injections for OMP runtimes', () => {
     const environment = extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPaths)
-    const args = adapter.buildStartArgs({ cwd: '/work', environment })
+    const args = OMP_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })
 
     const injected: string[] = []
     for (let index = 0; index < args.length - 1; index += 1) {
@@ -64,46 +57,24 @@ describe('capability extension environment parity (OMP and pi)', () => {
       '/app/extensions/omp-work-browser.ts',
       '/app/extensions/omp-work-ask-user.ts',
     ])
-    // Neither extension-based harness receives Prime's --skill injections.
+    // OMP has no --skill flag; capabilities are extension-injected only.
     expect(args).not.toContain('--skill')
   })
 
-  it('injects the Pi-only fast-mode compatibility extension without adding it to OMP', () => {
-    const environment = {
-      ...extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPaths),
-      GOOEYPI_PI_FAST_MODE_EXTENSION_PATH: '/app/extensions/pi-work-fast-mode.ts',
-    }
-    expect(PI_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })).toContain('/app/extensions/pi-work-fast-mode.ts')
-    expect(OMP_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })).not.toContain('/app/extensions/pi-work-fast-mode.ts')
-  })
-
-  it('keeps standalone copies suppressed while omitting the bundled tool when disabled', () => {
+  it('omits the ask_user extension when disabled', () => {
     const environment = extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPaths, false)
     expect(environment.GOOEYPI_MANAGES_ASK_USER).toBe('1')
     expect(environment.PRIME_WORK_ASK_USER_EXTENSION_PATH).toBeUndefined()
-    for (const adapter of [OMP_RPC_ADAPTER, PI_RPC_ADAPTER]) {
-      expect(adapter.buildStartArgs({ cwd: '/work', environment })).not.toContain(extensionPaths.askUser)
-    }
+    expect(OMP_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })).not.toContain(extensionPaths.askUser)
   })
 
-  it.each([
-    ['omp', OMP_RPC_ADAPTER],
-    ['pi', PI_RPC_ADAPTER],
-  ] as const)('does not mint or inject a browser claim for %s when Browser is disabled', (_harness, adapter) => {
+  it('does not mint or inject a browser claim when Browser is disabled', () => {
     const mintBrowserClaim = vi.fn(() => browserBridgeEnvironment)
     const environment = extensionRuntimeEnvironment(mintBrowserClaim, extensionPaths, true, false)
     expect(mintBrowserClaim).not.toHaveBeenCalled()
     expect(environment.PRIME_WORK_BROWSER_EXTENSION_PATH).toBeUndefined()
     expect(environment.PRIME_WORK_BROWSER_URL).toBeUndefined()
     expect(environment.PRIME_WORK_BROWSER_TOKEN).toBeUndefined()
-    expect(adapter.buildStartArgs({ cwd: '/work', environment })).not.toContain(extensionPaths.browser)
-  })
-
-  it('injects the bundled ask_user extension into Prime interactive runtimes', () => {
-    const args = PRIME_RPC_ADAPTER.buildStartArgs({
-      cwd: '/work',
-      environment: { PRIME_WORK_ASK_USER_EXTENSION_PATH: extensionPaths.askUser },
-    })
-    expect(args.slice(-2)).toEqual(['--extension', extensionPaths.askUser])
+    expect(OMP_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })).not.toContain(extensionPaths.browser)
   })
 })

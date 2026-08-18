@@ -8,7 +8,7 @@ import type { TranscriptMessage } from '../../src/types/api'
 vi.mock('../../src/components/ui', async () => {
   const actual = await vi.importActual<typeof import('../../src/components/ui')>('../../src/components/ui')
   const { createElement: element } = await import('react')
-  return { ...actual, PrimeMark: ({ size = 24 }: { size?: number }) => element('span', { className: 'prime-mark', style: { width: size, height: size } }) }
+  return { ...actual, OmpMark: ({ size = 24 }: { size?: number }) => element('span', { className: 'omp-mark', style: { width: size, height: size } }) }
 })
 
 const git = { isRepo: false, files: [] }
@@ -152,13 +152,11 @@ describe('transcript rendering', () => {
     expect(html).toContain('Worked for 1s')
     expect(html).not.toContain('Prior completed reasoning.')
     expect(html).toContain('transcript-active-placeholder')
-    expect(html).toContain('Prime is working')
+    expect(html).toContain('OMP is working')
   })
 
   it.each([
-    ['prime', 'Prime'],
     ['omp', 'OMP'],
-    ['pi', 'Pi'],
   ] as const)('keeps an accepted %s steer in history without duplicating the working indicator', (harness, shortName) => {
     const html = renderToStaticMarkup(createElement(Transcript, {
       messages: [
@@ -310,7 +308,7 @@ describe('transcript rendering', () => {
   it('renders system failures as compact expandable activity instead of red boxes', () => {
     const html = render([{ id: 'failure', role: 'system', parts: [{ type: 'text', text: 'Request failed with details.' }] }])
     expect(html).toContain('message--activity')
-    expect(html).toContain('Prime message')
+    expect(html).toContain('OMP message')
     expect(html).toContain('failed')
     expect(html).toContain('aria-expanded="false"')
     expect(html).not.toContain('Request failed with details.')
@@ -328,7 +326,7 @@ describe('transcript rendering', () => {
     expect(html).toContain('overflow recovery')
     expect(html).toContain('99,175 tokens before')
     expect(html).toContain('aria-expanded="false"')
-    expect(html).not.toContain('Prime message')
+    expect(html).not.toContain('OMP message')
   })
 
   it('renders standalone informational output as a collapsed tool row', () => {

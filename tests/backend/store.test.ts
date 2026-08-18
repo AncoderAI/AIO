@@ -343,7 +343,7 @@ describe('JsonStateStore', () => {
     expect(store.getArchivedSessions()).toEqual(['/sessions/kept.jsonl'])
   })
 
-  it('migrates version 2 state: projects gain the prime harness and settings gain harness defaults', () => {
+  it('migrates version 2 state: projects gain the omp harness and settings gain harness defaults', () => {
     const dir = makeDirectory()
     const path = join(dir, 'state.json')
     const { activeHarness: _activeHarness, ompApprovalMode: _ompApprovalMode, ...legacySettings } = defaultSettings()
@@ -357,8 +357,8 @@ describe('JsonStateStore', () => {
     }))
     const state = new JsonStateStore(path).snapshot()
     expect(state.version).toBe(4)
-    expect(state.projects.map((project) => project.harness)).toEqual(['prime'])
-    expect(state.settings.activeHarness).toBe('prime')
+    expect(state.projects.map((project) => project.harness)).toEqual(['omp'])
+    expect(state.settings.activeHarness).toBe('omp')
     expect(state.settings.ompApprovalMode).toBe('inherit')
     expect(state.settings.askUserEnabled).toBe(false)
   })
@@ -390,7 +390,8 @@ describe('JsonStateStore', () => {
       dismissedProjectPaths: [],
       schedules: [],
     }))
-    expect(new JsonStateStore(path).snapshot().settings.activeHarness).toBe('prime')
+    // 'prime' predates the omp-only collapse; a non-legacy state resets it to the default.
+    expect(new JsonStateStore(path).snapshot().settings.activeHarness).toBe('omp')
 
     writeFileSync(path, JSON.stringify({
       version: 3,
@@ -405,7 +406,7 @@ describe('JsonStateStore', () => {
     expect(reset.settings.ompApprovalMode).toBe('inherit')
   })
 
-  it('accepts the pi harness for projects and the active workspace', () => {
+  it('drops projects with unrecognized harnesses and resets the active workspace', () => {
     const dir = makeDirectory()
     const path = join(dir, 'state.json')
     writeFileSync(path, JSON.stringify({
@@ -421,46 +422,45 @@ describe('JsonStateStore', () => {
     }))
     const state = new JsonStateStore(path).snapshot()
     expect(state.version).toBe(4)
-    expect(state.projects.map((project) => project.harness)).toEqual(['pi'])
-    expect(state.settings.activeHarness).toBe('pi')
+    expect(state.projects).toEqual([])
+    expect(state.settings.activeHarness).toBe('omp')
   })
 
-  it('bounds piDisabledProviders and defaults the field when absent', () => {
+  it('bounds ompDisabledProviders and defaults the field when absent', () => {
     const dir = makeDirectory()
     const path = join(dir, 'state.json')
     writeFileSync(path, JSON.stringify({
       version: 3,
       projects: [],
-      settings: { ...defaultSettings(), piDisabledProviders: ['openai', 'openai', '../evil', 42, 'anthropic'] },
+      settings: { ...defaultSettings(), ompDisabledProviders: ['openai', 'openai', '../evil', 42, 'anthropic'] },
       archivedSessions: [],
       dismissedProjectPaths: [],
       schedules: [],
     }))
-    expect(new JsonStateStore(path).snapshot().settings.piDisabledProviders).toEqual(['openai', 'anthropic'])
+    expect(new JsonStateStore(path).snapshot().settings.ompDisabledProviders).toEqual(['openai', 'anthropic'])
 
     writeFileSync(path, JSON.stringify({
       version: 3,
       projects: [],
-      settings: { ...defaultSettings(), piDisabledProviders: Array.from({ length: 400 }, (_, index) => `provider-${index}`) },
+      settings: { ...defaultSettings(), ompDisabledProviders: Array.from({ length: 400 }, (_, index) => `provider-${index}`) },
       archivedSessions: [],
       dismissedProjectPaths: [],
       schedules: [],
     }))
-    expect(new JsonStateStore(path).snapshot().settings.piDisabledProviders).toHaveLength(256)
+    expect(new JsonStateStore(path).snapshot().settings.ompDisabledProviders).toHaveLength(256)
 
-    // A version-3 state written before pi support keeps its version and gains the default.
-    const { piDisabledProviders: _piDisabledProviders, ...prePiSettings } = defaultSettings()
+    const { ompDisabledProviders: _ompDisabledProviders, ...priorSettings } = defaultSettings()
     writeFileSync(path, JSON.stringify({
       version: 3,
       projects: [],
-      settings: prePiSettings,
+      settings: priorSettings,
       archivedSessions: [],
       dismissedProjectPaths: [],
       schedules: [],
     }))
     const state = new JsonStateStore(path).snapshot()
     expect(state.version).toBe(4)
-    expect(state.settings.piDisabledProviders).toEqual([])
+    expect(state.settings.ompDisabledProviders).toEqual([])
   })
 
   it('preserves an unsupported future state byte-for-byte and refuses updates', async () => {
@@ -784,7 +784,7 @@ describe('JsonStateStore', () => {
     expect(readFileSync(legacyPath, 'utf8')).toBe(legacyRaw)
   })
 
-  it('keeps only bounded absolute runtime path overrides without changing the active harness', () => {
+  it('keeps only a bounded absolute runtime path override without changing the active harness', () => {
     const dir = makeDirectory()
     const path = join(dir, 'state.json')
     writeFileSync(path, JSON.stringify({
@@ -792,7 +792,7 @@ describe('JsonStateStore', () => {
       projects: [],
       settings: {
         ...defaultSettings(),
-        runtimePaths: { prime: '/opt/prime-agent', omp: 'relative/omp', pi: 'x'.repeat(4_097) },
+        runtimePaths: { omp: 'relative/omp' },
         enabledHarnesses: ['pi', 'pi', 'invalid'],
         activeHarness: 'omp',
       },
@@ -801,9 +801,19 @@ describe('JsonStateStore', () => {
       schedules: [],
     }))
     const state = new JsonStateStore(path).snapshot()
-    expect(state.settings.runtimePaths).toEqual({ prime: '/opt/prime-agent', omp: '', pi: '' })
-    expect(state.settings.enabledHarnesses).toEqual(['pi'])
+    expect(state.settings.runtimePaths).toEqual({ omp: '' })
+    expect(state.settings.enabledHarnesses).toEqual(['omp'])
     expect(state.settings.activeHarness).toBe('omp')
+
+    writeFileSync(path, JSON.stringify({
+      version: 3,
+      projects: [],
+      settings: { ...defaultSettings(), runtimePaths: { omp: '/opt/omp' } },
+      archivedSessions: [],
+      dismissedProjectPaths: [],
+      schedules: [],
+    }))
+    expect(new JsonStateStore(path).snapshot().settings.runtimePaths).toEqual({ omp: '/opt/omp' })
   })
 
   it('preserves an oversized state file and fails closed without rewriting it', async () => {

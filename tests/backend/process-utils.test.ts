@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { probeHarnessExecutable } from '../../electron/main/harness-discovery'
 import { HARNESSES } from '../../electron/main/harness'
-import { PROCESS_CONCURRENCY_LIMIT, executableChildEnvironment, harnessExecutableCandidates, isAbsolutePathForPlatform, killProcessTree, nvmHarnessExecutableCandidates, prepareExecutableSpawn, primeAgentCandidates, primeAgentExecutableName, processFailureReason, processOutcome, runProcess, stopChildProcesses, waitForProcessExit, type ProcessResult } from '../../electron/main/process-utils'
+import { PROCESS_CONCURRENCY_LIMIT, executableChildEnvironment, harnessExecutableCandidates, isAbsolutePathForPlatform, killProcessTree, nvmHarnessExecutableCandidates, prepareExecutableSpawn, processFailureReason, processOutcome, runProcess, stopChildProcesses, waitForProcessExit, type ProcessResult } from '../../electron/main/process-utils'
 import { waitUntil } from '../helpers/wait'
 
 const spawnOverride = vi.hoisted(() => ({ current: null as null | ((...args: unknown[]) => unknown) }))
@@ -253,30 +253,13 @@ describe('waitForProcessExit', () => {
   }, 10_000)
 })
 
-describe('Prime Agent discovery candidates', () => {
-  it('uses native executable names and absolute paths for every supported desktop platform', () => {
-    expect(primeAgentExecutableName('darwin')).toBe('prime-agent')
-    expect(primeAgentExecutableName('linux')).toBe('prime-agent')
-    expect(primeAgentExecutableName('win32')).toBe('prime-agent.exe')
-    expect(isAbsolutePathForPlatform('/opt/prime-agent', 'linux')).toBe(true)
-    expect(isAbsolutePathForPlatform('C:\\Tools\\prime-agent.exe', 'win32')).toBe(true)
-    expect(isAbsolutePathForPlatform('prime-agent.exe', 'win32')).toBe(false)
-  })
-
-  it('accepts explicit Windows binaries and searches the Windows PATH without speculative install locations', () => {
-    const candidates = primeAgentCandidates({
-      PRIME_AGENT_BINARY: 'C:\\Tools\\prime-agent.exe',
-      Path: 'C:\\Program Files\\Prime Agent;D:\\bin',
-      LOCALAPPDATA: 'C:\\Users\\Ada\\AppData\\Local',
-    }, 'win32')
-    expect(candidates).toContain('C:\\Tools\\prime-agent.exe')
-    expect(candidates).toContain('C:\\Program Files\\Prime Agent\\prime-agent.exe')
-    expect(candidates).toContain('D:\\bin\\prime-agent.exe')
-    expect(candidates).not.toContain('C:\\Users\\Ada\\AppData\\Local\\Programs\\Prime Agent\\prime-agent.exe')
-  })
-})
-
 describe('OMP discovery candidates', () => {
+  it('uses native absolute paths for every supported desktop platform', () => {
+    expect(isAbsolutePathForPlatform('/opt/omp', 'linux')).toBe(true)
+    expect(isAbsolutePathForPlatform('C:\\Tools\\omp.exe', 'win32')).toBe(true)
+    expect(isAbsolutePathForPlatform('omp.exe', 'win32')).toBe(false)
+  })
+
   it('uses native executable names for every supported desktop platform', () => {
     expect(HARNESSES.omp.executableName('darwin')).toBe('omp')
     expect(HARNESSES.omp.executableName('linux')).toBe('omp')
@@ -326,56 +309,21 @@ describe('OMP discovery candidates', () => {
     expect(candidates.some((candidate) => candidate.includes('resources'))).toBe(false)
   })
 
-  it('discovers only the official Pi npm command shim alongside native Windows executables', () => {
-    const candidates = harnessExecutableCandidates(HARNESSES.pi, {
-      Path: 'C:\\Windows', APPDATA: 'C:\\Users\\Ada\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\Ada\\AppData\\Local',
-    }, 'win32', undefined, 'C:\\Users\\Ada')
-    expect(candidates).toContain('C:\\Users\\Ada\\AppData\\Roaming\\npm\\pi.exe')
-    expect(candidates).toContain('C:\\Users\\Ada\\AppData\\Roaming\\npm\\pi.cmd')
-    expect(candidates.some((candidate) => candidate.endsWith('omp.cmd') || candidate.endsWith('prime-agent.cmd'))).toBe(false)
-  })
-
-  it('resolves the official Windows Pi npm shim to Node without invoking a shell', () => {
-    const shim = 'C:\\Users\\Ada\\AppData\\Roaming\\npm\\pi.cmd'
-    const entrypoint = 'C:\\Users\\Ada\\AppData\\Roaming\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js'
-    const node = 'C:\\Program Files\\nodejs\\node.exe'
-    const accessible = new Set([entrypoint.toLowerCase(), node.toLowerCase()])
-    const invocation = prepareExecutableSpawn(shim, ['--version'], {
-      Path: 'C:\\Windows',
-      ProgramFiles: 'C:\\Program Files',
-      USERPROFILE: 'C:\\Users\\Ada',
-    }, {
-      platform: 'win32',
-      home: 'C:\\Users\\Ada',
-      canAccess: (candidate) => accessible.has(candidate.toLowerCase()),
-    })
-
-    expect(invocation.file).toBe(node)
-    expect(invocation.args).toEqual([entrypoint, '--version'])
-    expect(invocation.env.Path).toContain('C:\\Users\\Ada\\AppData\\Roaming\\npm')
-  })
-
-  it('rejects missing official Pi entrypoints without enabling arbitrary Windows shims', () => {
+  it('passes Windows executables through unchanged', () => {
     expect(prepareExecutableSpawn('C:\\Tools\\omp.cmd', ['--version'], {}, { platform: 'win32' })).toMatchObject({
       file: 'C:\\Tools\\omp.cmd',
+      args: ['--version'],
     })
-    expect(() => prepareExecutableSpawn('C:\\Tools\\pi.cmd', ['--version'], {}, {
-      platform: 'win32',
-      home: 'C:\\Users\\Ada',
-      canAccess: () => false,
-    })).toThrow(/official Pi installation/)
   })
 
   it('keeps E2E discovery hermetic when a fixture executable disappears', async () => {
     const env = { PRIME_WORK_E2E_HIDE_WINDOWS: '1', PATH: '/fixture/bin' }
-    expect(harnessExecutableCandidates(HARNESSES.pi, env, 'darwin', undefined, '/fixture/home')).toEqual(['/fixture/bin/pi'])
-    await expect(nvmHarnessExecutableCandidates(HARNESSES.pi, env, 'darwin', '/fixture/home')).resolves.toEqual([])
+    expect(harnessExecutableCandidates(HARNESSES.omp, env, 'darwin', undefined, '/fixture/home')).toEqual(['/fixture/bin/omp'])
+    await expect(nvmHarnessExecutableCandidates(HARNESSES.omp, env, 'darwin', '/fixture/home')).resolves.toEqual([])
   })
 
-  it('adds official standalone-node locations for Pi and Prime on Linux', () => {
+  it('adds official standalone-node locations for OMP on Linux', () => {
     const env = { PATH: '/usr/bin', XDG_DATA_HOME: '/data' }
-    expect(harnessExecutableCandidates(HARNESSES.pi, env, 'linux', undefined, '/home/ada')).toContain('/data/pi-node/current/bin/pi')
-    expect(harnessExecutableCandidates(HARNESSES.prime, env, 'linux', undefined, '/home/ada')).toContain('/data/prime-agent-node/current/bin/prime-agent')
     expect(harnessExecutableCandidates(HARNESSES.omp, env, 'linux', undefined, '/home/ada')).toContain('/home/linuxbrew/.linuxbrew/bin/omp')
   })
 
@@ -385,10 +333,10 @@ describe('OMP discovery candidates', () => {
     for (const version of ['v20.1.0', 'v22.12.0', 'v23.0.0']) {
       mkdirSync(join(versions, version), { recursive: true })
     }
-    await expect(nvmHarnessExecutableCandidates(HARNESSES.pi, {}, 'linux', home)).resolves.toEqual([
-      join(versions, 'v23.0.0', 'bin', 'pi'),
-      join(versions, 'v22.12.0', 'bin', 'pi'),
-      join(versions, 'v20.1.0', 'bin', 'pi'),
+    await expect(nvmHarnessExecutableCandidates(HARNESSES.omp, {}, 'linux', home)).resolves.toEqual([
+      join(versions, 'v23.0.0', 'bin', 'omp'),
+      join(versions, 'v22.12.0', 'bin', 'omp'),
+      join(versions, 'v20.1.0', 'bin', 'omp'),
     ])
   })
 })

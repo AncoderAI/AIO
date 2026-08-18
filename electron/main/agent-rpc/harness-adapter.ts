@@ -64,35 +64,6 @@ export function parseContextUsage(raw: unknown): PrimeContextUsage | null {
 
 const unsafeArgValue = (value: string): boolean => value.startsWith('-') || /[\r\n]/.test(value)
 
-export const PRIME_RPC_ADAPTER: HarnessRpcAdapter = {
-  id: 'prime',
-  agentName: HARNESSES.prime.agentName,
-  chunkedFrames: false,
-  buildStartArgs: (input) => {
-    const args = ['--mode', 'rpc', '--cwd', input.cwd]
-    if (input.sessionPath) args.push('--resume', input.sessionPath)
-    if (input.modelId !== undefined) {
-      if (unsafeArgValue(input.modelId)) throw new TypeError('Invalid model')
-      if (input.providerId) args.push('--provider', input.providerId)
-      args.push('--model', input.modelId)
-    }
-    if (input.thinking) args.push('--thinking', input.thinking)
-    const skillPath = input.environment.PRIME_WORK_BROWSER_SKILL_PATH
-    if (skillPath && !unsafeArgValue(skillPath)) args.push('--skill', skillPath)
-    for (const extensionPath of [
-      input.environment.PRIME_WORK_BROWSER_EXTENSION_PATH,
-      input.environment.PRIME_WORK_ASK_USER_EXTENSION_PATH,
-    ]) {
-      if (extensionPath && !unsafeArgValue(extensionPath)) args.push('--extension', extensionPath)
-    }
-    return args
-  },
-  translateCommand: (command) => command,
-  normalizeEvent: (event) => event,
-  buildServiceTierCommand: (serviceTier) => ({ type: 'set_service_tier', serviceTier }),
-  readState: (data) => data.serviceTier === 'default' || data.serviceTier === 'priority' ? { serviceTier: data.serviceTier } : {},
-}
-
 const OMP_UNSUPPORTED_COMMANDS = new Set([
   'send_message', 'clone', 'set_heartbeat', 'update_heartbeat', 'manage_heartbeat', 'observe', 'unobserve',
   'list_heartbeats', 'get_heartbeat', 'agent_messages_status', 'agent_messages_pause', 'agent_messages_resume',
@@ -154,55 +125,4 @@ export const OMP_RPC_ADAPTER: HarnessRpcAdapter = {
     if (usage) reading.contextUsage = usage
     return reading
   },
-}
-
-/**
- * Base pi speaks Prime's request/response envelope, command vocabulary, and
- * event names with no handshake extras: no ready frame, no protocol
- * negotiation, no chunked frames. The Prime-only daemon/heartbeat family is
- * missing; fast mode is supplied by GooeyPi's bundled compatibility extension.
- */
-export const PI_RPC_ADAPTER: HarnessRpcAdapter = {
-  id: 'pi',
-  agentName: HARNESSES.pi.agentName,
-  chunkedFrames: false,
-  // pi has no --cwd flag: the session bucket derives from the child process
-  // working directory, which the runtime sets to the authorized cwd.
-  spawnsInCwd: true,
-  buildStartArgs: (input) => {
-    const args = ['--mode', 'rpc']
-    // pi's --resume is an interactive selector; an exact session file rides --session.
-    if (input.sessionPath) args.push('--session', input.sessionPath)
-    if (input.modelId !== undefined) {
-      if (unsafeArgValue(input.modelId)) throw new TypeError('Invalid model')
-      if (input.providerId) args.push('--provider', input.providerId)
-      args.push('--model', input.modelId)
-    }
-    if (input.thinking) args.push('--thinking', input.thinking)
-    // App capabilities are injected as explicit, self-contained extensions
-    // (the same decision as OMP); pi's --skill flag stays unused.
-    for (const extensionPath of [
-      input.environment.GOOEYPI_PI_FAST_MODE_EXTENSION_PATH,
-      input.environment.PRIME_WORK_BROWSER_EXTENSION_PATH,
-      input.environment.PRIME_WORK_ASK_USER_EXTENSION_PATH,
-    ]) {
-      if (extensionPath && !unsafeArgValue(extensionPath)) args.push('--extension', extensionPath)
-    }
-    return args
-  },
-  translateCommand: (command) => {
-    const type = String(command.type)
-    // pi keeps Prime's vocabulary (fork/get_fork_messages pass through
-    // untranslated) but lacks the same Prime-only daemon/heartbeat family OMP
-    // rejects, clone included.
-    if (OMP_UNSUPPORTED_COMMANDS.has(type)) throw new Error(`RPC command ${type} is not supported by the Pi harness`)
-    return command
-  },
-  normalizeEvent: (event) => event,
-  // Pi has no native tier command. Its prompt RPC invokes the bundled private
-  // slash command, whose provider hook applies service_tier to supported models.
-  buildServiceTierCommand: (serviceTier) => ({ type: 'prompt', message: `/gooeypi-fast-mode ${serviceTier}` }),
-  // pi's get_state carries no serviceTier, fastModeEnabled, or contextUsage;
-  // context usage flows through the shared get_session_stats path.
-  readState: () => ({}),
 }

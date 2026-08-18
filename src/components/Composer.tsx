@@ -4,7 +4,6 @@ import type { CSSProperties } from 'react'
 import type {
   BrowserAnnotation,
   GitWorktree,
-  HarnessId,
   MessageEnterAction,
   PrimeContextUsage,
   PrimeModelDescriptor,
@@ -44,7 +43,6 @@ interface ComposerProps {
   agentName?: string
   /** Active harness short name for inline copy ("Prime" / "OMP"). */
   shortName?: string
-  harness?: HarnessId
   imageInputSupported: boolean
   /** Primary action for Enter; Ctrl/Cmd+Enter selects the opposite action. */
   messageEnterAction?: MessageEnterAction
@@ -89,11 +87,6 @@ const commands = [
   { command: '/status', detail: 'Show runtime status' },
 ]
 
-const primeCommands = [
-  ...commands,
-  { command: '/mcp', detail: 'View MCP integrations and local servers' },
-]
-
 const reasoningLabels: Record<PrimeThinkingLevel, string> = {
   off: 'Off',
   minimal: 'Minimal',
@@ -122,9 +115,8 @@ export const Composer = memo(function Composer({
   fast,
   fastSupported,
   fastAvailable,
-  agentName = 'Prime Agent',
-  shortName = 'Prime',
-  harness = 'prime',
+  agentName = 'OMP',
+  shortName = 'OMP',
   imageInputSupported,
   messageEnterAction = 'queue',
   contextUsage,
@@ -387,7 +379,7 @@ export const Composer = memo(function Composer({
 
   const suggestions =
     menu === 'command'
-      ? (harness === 'prime' ? primeCommands : commands)
+      ? commands
           .filter((item) => item.command.startsWith(value))
           .map((item) => ({
             key: item.command,

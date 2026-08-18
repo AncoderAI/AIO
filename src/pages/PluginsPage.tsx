@@ -7,19 +7,15 @@ import { EmptyState, Modal } from '@/components/ui'
 
 const MCP_STDIO_HELP: Record<HarnessId, string> = {
   omp: 'OMP starts this stdio MCP server directly in each new session.',
-  prime: 'Prime Agent MCP setup is managed outside GooeyPi.',
-  pi: 'Pi starts this stdio MCP server through the pi-mcp-adapter extension (pi install npm:pi-mcp-adapter) in each new session.',
 }
 
 type DirectoryTab = 'plugins' | 'skills'
 type AddKind = 'mcp' | 'bundle' | 'extension'
 type McpScope = 'user' | 'project'
 
-const PACKAGE_LABELS: Record<HarnessId, string> = { prime: 'Prime package', omp: 'OMP plugin', pi: 'Pi package' }
+const PACKAGE_LABELS: Record<HarnessId, string> = { omp: 'OMP plugin' }
 const PACKAGE_HELP: Record<HarnessId, string> = {
-  prime: 'Install a Prime package containing extensions, skills, prompts, or themes with Prime Agent’s package manager.',
   omp: 'Install an OMP plugin bundle with OMP’s native plugin manager. Marketplace targets use name@marketplace.',
-  pi: 'Install a Pi package containing extensions, skills, prompts, or themes with Pi’s package manager.',
 }
 const GITHUB_ISSUES_URL = 'https://github.com/am-will/gooey-pi/issues/new'
 
@@ -52,13 +48,12 @@ interface PluginsPageProps {
   onOpenExternal(url: string): void
   onInstall(source: string): Promise<{ ok: boolean; output: string }>
   onInstallExtension(input: ExtensionInstallInput): Promise<{ ok: boolean; output: string }>
-  onSetMcpSupport(enabled: boolean): Promise<{ ok: boolean; output: string }>
   onConnectMcp(input: McpConnectionInput): Promise<{ ok: boolean; output: string }>
   onSetMcpEnabled(input: McpStateInput): Promise<{ ok: boolean; output: string }>
   onMutateCapability?(input: CapabilityMutationInput): Promise<{ ok: boolean; output: string }>
 }
 
-export function PluginsPage({ harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onSetMcpSupport, onConnectMcp, onSetMcpEnabled, onMutateCapability = async () => ({ ok: false, output: 'Capability changes are unavailable.' }) }: PluginsPageProps) {
+export function PluginsPage({ harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability = async () => ({ ok: false, output: 'Capability changes are unavailable.' }) }: PluginsPageProps) {
   const [tab, setTab] = useState<DirectoryTab>('plugins')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
@@ -73,20 +68,15 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
   const [adding, setAdding] = useState(false)
   const [askUserUpdating, setAskUserUpdating] = useState(false)
   const [browserUpdating, setBrowserUpdating] = useState(false)
-  const [mcpSupportUpdating, setMcpSupportUpdating] = useState(false)
-  const [mcpSupportAlert, setMcpSupportAlert] = useState('')
-  const [mcpSupportNotice, setMcpSupportNotice] = useState('')
   const [capabilityUpdating, setCapabilityUpdating] = useState('')
   const [confirmDisable, setConfirmDisable] = useState<SkillRecord | null>(null)
   const [confirmRemove, setConfirmRemove] = useState<SkillRecord | null>(null)
   const [capabilityAlert, setCapabilityAlert] = useState('')
-  const piMcpAdapterInstalled = skills.some((skill) => skill.id === 'gooeypi-pi-mcp' && skill.enabled)
-  const canConfigureMcp = harness === 'omp' || harness === 'pi' && piMcpAdapterInstalled
 
   const visible = useMemo(() => skills.map((skill) => skill.id === 'gooeypi-ask-user'
     ? { ...skill, enabled: askUserEnabled }
-    : skill.id === 'prime-work-browser' || skill.id === 'omp-work-browser' ? { ...skill, enabled: browserEnabled } : skill).filter((skill) => {
-    const capability = skill.id === 'prime-work-browser' || skill.id === 'omp-work-browser' || skill.kind !== 'skill' && skill.kind !== 'prompt'
+    : skill.id === 'omp-work-browser' ? { ...skill, enabled: browserEnabled } : skill).filter((skill) => {
+    const capability = skill.id === 'omp-work-browser' || skill.kind !== 'skill' && skill.kind !== 'prompt'
     return (tab === 'plugins' ? capability : !capability)
       && (filter === 'all' || filter === 'installed' && skill.enabled || filter === skill.location)
       && `${skill.name} ${skill.description}`.toLowerCase().includes(query.toLowerCase())
@@ -96,7 +86,7 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
     ? Boolean(source.trim())
     : addKind === 'extension'
       ? Boolean(source.trim() && (mcpScope !== 'project' || activeProjectPath))
-    : addKind === 'mcp' && canConfigureMcp && Boolean(
+    : addKind === 'mcp' && Boolean(
       mcpName.trim()
       && mcpCommand.trim()
       && (mcpScope !== 'project' || activeProjectPath),
@@ -147,37 +137,13 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
       setBrowserUpdating(false)
     }
   }
-  const setMcpSupport = async (_skill: SkillRecord, enabling: boolean) => {
-    if (mcpSupportUpdating) return
-    setMcpSupportUpdating(true)
-    setMcpSupportAlert('')
-    setMcpSupportNotice(enabling ? 'Installing Pi MCP Adapter…' : 'Disabling Pi MCP Adapter…')
-    try {
-      const response = await onSetMcpSupport(enabling)
-      if (!response.ok) {
-        const busy = /lock file is already being held|settings are busy/i.test(response.output)
-        setMcpSupportAlert(busy ? 'Pi settings are busy. Close any other Pi package operation and try again.' : response.output)
-        setMcpSupportNotice('')
-      } else {
-        setMcpSupportNotice(enabling ? 'Pi MCP Adapter installed.' : 'Pi MCP Adapter disabled.')
-      }
-    } finally {
-      setMcpSupportUpdating(false)
-    }
-  }
-  const mcpServerName = (skill: SkillRecord): string => skill.id.startsWith('prime-mcp-') ? skill.id.slice('prime-mcp-'.length) : skill.name
   const setMcp = async (skill: SkillRecord, enabled: boolean) => {
     if (capabilityUpdating) return
     setCapabilityUpdating(skill.id)
     setCapabilityAlert('')
     try {
-      if (skill.id.startsWith('prime-mcp-')) {
-        const response = await onMutateCapability({ kind: 'mcp', action: enabled ? 'enable' : 'disable', name: mcpServerName(skill), scope: 'user' })
-        if (!response.ok) setCapabilityAlert(response.output)
-      } else {
-        const response = await onSetMcpEnabled({ name: skill.name, scope: skill.location === 'project' ? 'project' : 'user', projectPath: skill.location === 'project' ? activeProjectPath : undefined, enabled })
-        if (!response.ok) setCapabilityAlert(response.output)
-      }
+      const response = await onSetMcpEnabled({ name: skill.name, scope: skill.location === 'project' ? 'project' : 'user', projectPath: skill.location === 'project' ? activeProjectPath : undefined, enabled })
+      if (!response.ok) setCapabilityAlert(response.output)
     } finally {
       setCapabilityUpdating('')
     }
@@ -185,8 +151,7 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
   const disableCapability = async (skill: SkillRecord) => {
     setConfirmDisable(null)
     if (skill.id === 'gooeypi-ask-user') await setAskUser(false)
-    else if (skill.id === 'prime-work-browser' || skill.id === 'omp-work-browser') await setBrowser(false)
-    else if (skill.id === 'gooeypi-pi-mcp') await setMcpSupport(skill, false)
+    else if (skill.id === 'omp-work-browser') await setBrowser(false)
     else if (skill.kind === 'mcp') await setMcp(skill, false)
     else if (skill.kind === 'package') await mutate(skill, 'disable')
   }
@@ -197,7 +162,7 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
       const response = await onMutateCapability({
         kind: skill.kind === 'mcp' ? 'mcp' : 'package',
         action,
-        name: skill.kind === 'mcp' ? mcpServerName(skill) : skill.name,
+        name: skill.name,
         ...(skill.kind === 'mcp' && action === 'remove' && skill.definitionKey !== undefined ? { definitionKey: skill.definitionKey } : {}),
         ...(skill.kind === 'package' ? { source: skill.source } : {}),
         scope: skill.location === 'project' ? 'project' : 'user',
@@ -215,29 +180,23 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
   const mcpStatusDetail = (skill: SkillRecord): string | undefined => {
     if (skill.kind !== 'mcp') return undefined
     if (skill.availability?.available === false) return skill.availability.detail
-    if (harness === 'pi' && !piMcpAdapterInstalled) return 'Enable Pi MCP Adapter before changing this local MCP server.'
     return undefined
   }
   const capabilityControl = (skill: SkillRecord) => {
     if (skill.kind === 'mcp' && skill.availability?.available === false) {
       const external = skill.availability.detail.includes('managed outside GooeyPi')
-      const label = external ? `Externally managed ${skill.name}` : harness === 'pi' ? `Pi MCP Adapter required for ${skill.name}` : `Unavailable ${skill.name}`
+      const label = external ? `Externally managed ${skill.name}` : `Unavailable ${skill.name}`
       return <span className="plugin-toggle" role="img" aria-label={label} aria-describedby={capabilityDetailId(skill)}><ShieldCheck aria-hidden="true" size={14}/></span>
     }
-    if (harness === 'pi' && skill.kind === 'mcp' && !piMcpAdapterInstalled) {
-      return <span className="plugin-toggle" role="img" aria-label={`Pi MCP Adapter required for ${skill.name}`} aria-describedby={capabilityDetailId(skill)}><ShieldCheck aria-hidden="true" size={14}/></span>
-    }
-    const isBrowser = skill.id === 'prime-work-browser' || skill.id === 'omp-work-browser'
-    const actionable = skill.id === 'gooeypi-ask-user' || isBrowser || skill.id === 'gooeypi-pi-mcp' || skill.kind === 'mcp' || skill.kind === 'package'
+    const isBrowser = skill.id === 'omp-work-browser'
+    const actionable = skill.id === 'gooeypi-ask-user' || isBrowser || skill.kind === 'mcp' || skill.kind === 'package'
     if (!actionable) return <span className={skill.enabled ? 'plugin-toggle is-enabled' : 'plugin-toggle'} aria-label={`${skill.enabled ? 'Enabled' : 'Unavailable'} ${skill.name}`}>{skill.enabled ? <Check size={14}/> : <Plus size={14}/>}</span>
     const updating = skill.id === 'gooeypi-ask-user' ? askUserUpdating
       : isBrowser ? browserUpdating
-        : skill.id === 'gooeypi-pi-mcp' ? mcpSupportUpdating
-          : capabilityUpdating === skill.id
+        : capabilityUpdating === skill.id
     const enable = () => {
       if (skill.id === 'gooeypi-ask-user') return setAskUser(true)
       if (isBrowser) return setBrowser(true)
-      if (skill.id === 'gooeypi-pi-mcp') return setMcpSupport(skill, true)
       if (skill.kind === 'package') return mutate(skill, 'enable')
       return setMcp(skill, true)
     }
@@ -271,9 +230,6 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
           </p>
         ))}
         {capabilityAlert ? <p className="page-inline-error" role="alert"><AlertTriangle size={13}/> {capabilityAlert}</p> : null}
-        {harness === 'pi' && mcpSupportAlert ? <p className="page-inline-error" role="alert"><AlertTriangle size={13}/> {mcpSupportAlert}</p> : null}
-        {harness === 'pi' && mcpSupportNotice ? <p className="connection-warning" role="status">{mcpSupportUpdating ? <RefreshCw className="spin" size={13}/> : <ShieldCheck size={13}/>} {mcpSupportNotice}</p> : null}
-        {harness === 'pi' && !piMcpAdapterInstalled ? <p className="connection-warning"><ShieldCheck size={13}/> Pi core has no MCP client. Enable Pi MCP Adapter below before adding servers.</p> : null}
         <p className="connection-warning"><ShieldCheck size={13}/> {NETWORK_MCP_UNAVAILABLE_DETAIL}</p>
         <div className="directory-heading"><h2>{filter === 'installed' ? 'Installed' : tab === 'plugins' ? 'Capabilities' : 'Skills'}</h2><span>{visible.length} shown</span></div>
         {visible.length ? (
@@ -291,23 +247,23 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
         ) : <EmptyState icon={<Sparkles size={23}/>} title="Nothing here yet">Try another filter or add a capability package supported by {HARNESS_SHORT_NAMES[harness]}.</EmptyState>}
 
         {confirmDisable ? <Modal title={`Disable ${confirmDisable.name}?`} onClose={() => setConfirmDisable(null)} footer={<><button type="button" className="button" onClick={() => setConfirmDisable(null)}>Cancel</button><button type="button" className="button button--danger" onClick={() => void disableCapability(confirmDisable)}>Yes, disable</button></>}><p className="modal-intro">Are you sure? New sessions will no longer receive this capability until you enable it again. Installed files, server settings, and saved authorization are kept.</p></Modal> : null}
-        {confirmRemove ? <Modal title={`Remove ${confirmRemove.name}?`} onClose={() => setConfirmRemove(null)} footer={<><button type="button" className="button" onClick={() => setConfirmRemove(null)}>Cancel</button><button type="button" className="button button--danger" onClick={() => void removeCapability(confirmRemove)}>Yes, remove completely</button></>}><p className="modal-intro">Are you sure? This removes {confirmRemove.kind === 'mcp' ? harness === 'prime' ? 'only the server definition. Prime authorization is unchanged and must be managed directly in Prime Agent.' : 'only the server definition; harness-owned authorization is not changed.' : 'the package registration and harness-managed files.'} Other packages and MCP entries will be kept.</p></Modal> : null}
+        {confirmRemove ? <Modal title={`Remove ${confirmRemove.name}?`} onClose={() => setConfirmRemove(null)} footer={<><button type="button" className="button" onClick={() => setConfirmRemove(null)}>Cancel</button><button type="button" className="button button--danger" onClick={() => void removeCapability(confirmRemove)}>Yes, remove completely</button></>}><p className="modal-intro">Are you sure? This removes {confirmRemove.kind === 'mcp' ? 'only the server definition; harness-owned authorization is not changed.' : 'the package registration and harness-managed files.'} Other packages and MCP entries will be kept.</p></Modal> : null}
 
         {addOpen ? (
           <Modal
             title={addKind ? `Add ${addKind === 'mcp' ? 'MCP server' : addKind === 'extension' ? 'extension' : PACKAGE_LABELS[harness].toLowerCase()}` : `Add a ${HARNESS_SHORT_NAMES[harness]} capability`}
             onClose={() => setAddOpen(false)}
             footer={addKind
-              ? <><button type="button" className="button" onClick={() => selectAddKind(null)}><ArrowLeft size={13}/> Back</button><button type="button" className="button button--primary" disabled={!canAdd || adding} onClick={() => void add()}>{adding ? (addKind === 'mcp' ? 'Saving…' : 'Installing…') : (addKind === 'mcp' ? 'Save local server' : addKind === 'extension' ? 'Install extension' : `Install ${harness === 'omp' ? 'plugin' : 'package'}`)}</button></>
+              ? <><button type="button" className="button" onClick={() => selectAddKind(null)}><ArrowLeft size={13}/> Back</button><button type="button" className="button button--primary" disabled={!canAdd || adding} onClick={() => void add()}>{adding ? (addKind === 'mcp' ? 'Saving…' : 'Installing…') : (addKind === 'mcp' ? 'Save local server' : addKind === 'extension' ? 'Install extension' : 'Install plugin')}</button></>
               : <button type="button" className="button" onClick={() => setAddOpen(false)}>Cancel</button>}
           >
             {addKind === null ? (
               <div className="capability-choice-list">
-                <button type="button" disabled={harness === 'prime' || harness === 'pi' && !piMcpAdapterInstalled} onClick={() => selectAddKind('mcp')}>
-                  <span><Globe2 size={17}/></span><span><strong>Add MCP</strong><small>{harness === 'prime' ? 'Prime MCP setup is managed outside GooeyPi' : harness === 'pi' && !piMcpAdapterInstalled ? 'Enable Pi MCP Adapter first' : 'Add a local stdio server; network servers stay externally managed'}</small></span><ChevronRight size={15}/>
+                <button type="button" onClick={() => selectAddKind('mcp')}>
+                  <span><Globe2 size={17}/></span><span><strong>Add MCP</strong><small>Add a local stdio server; network servers stay externally managed</small></span><ChevronRight size={15}/>
                 </button>
                 <button type="button" onClick={() => selectAddKind('bundle')}>
-                  <span><Package size={17}/></span><span><strong>Add {harness === 'omp' ? 'Plugin' : 'Package'}</strong><small>{PACKAGE_HELP[harness]}</small></span><ChevronRight size={15}/>
+                  <span><Package size={17}/></span><span><strong>Add Plugin</strong><small>{PACKAGE_HELP[harness]}</small></span><ChevronRight size={15}/>
                 </button>
                 <button type="button" onClick={() => selectAddKind('extension')}>
                   <span><FileCode2 size={17}/></span><span><strong>Add Extension</strong><small>Install one local JavaScript or TypeScript extension module for {HARNESS_SHORT_NAMES[harness]}.</small></span><ChevronRight size={15}/>
@@ -317,14 +273,12 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
             ) : addKind === 'bundle' ? (
               <div className="add-tool-form">
                 <p className="modal-intro">{PACKAGE_HELP[harness]} This installs executable code; it does not connect to an arbitrary MCP endpoint.</p>
-                <label className="field"><span>{PACKAGE_LABELS[harness]} source</span><input autoFocus value={source} onChange={(event) => setSource(event.target.value)} placeholder={harness === 'omp' ? 'plugin-name@marketplace' : 'npm:@scope/package'}/></label>
-                <small className="field-help">{harness === 'omp' ? <>Examples: <code>name@marketplace</code>, a Git URL, or an absolute local folder path.</> : <>Examples: a Git URL, <code>npm:@scope/package</code>, or an absolute local folder path.</>}</small>
+                <label className="field"><span>{PACKAGE_LABELS[harness]} source</span><input autoFocus value={source} onChange={(event) => setSource(event.target.value)} placeholder="plugin-name@marketplace"/></label>
+                <small className="field-help">Examples: <code>name@marketplace</code>, a Git URL, or an absolute local folder path.</small>
               </div>
             ) : addKind === 'extension' ? (
               <div className="add-tool-form">
-                <p className="modal-intro">{harness === 'omp'
-                  ? 'OMP installs standalone modules into its native extensions directory. Use Add Plugin instead when the source is a bundle with a package.json manifest.'
-                  : `${HARNESS_SHORT_NAMES[harness]} records a standalone local extension file through its native package manager. The original file remains the source of truth.`}</p>
+                <p className="modal-intro">OMP installs standalone modules into its native extensions directory. Use Add Plugin instead when the source is a bundle with a package.json manifest.</p>
                 <label className="field"><span>Extension file</span><input autoFocus value={source} onChange={(event) => setSource(event.target.value)} placeholder="/absolute/path/to/my-extension.ts"/></label>
                 <small className="field-help">Choose an absolute local <code>.ts</code>, <code>.js</code>, <code>.mjs</code>, or <code>.cjs</code> file. Extensions run with your user permissions.</small>
                 <label className="field"><span>Available in</span><select value={mcpScope} onChange={(event) => setMcpScope(event.target.value as McpScope)}><option value="user">All projects (personal)</option><option value="project" disabled={!activeProjectPath}>Current project</option></select></label>
@@ -332,9 +286,7 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
               </div>
             ) : (
               <div className="add-tool-form">
-                <p className="modal-intro">{harness === 'omp'
-                  ? 'Add a local stdio server to OMP’s native MCP configuration. HTTP/SSE servers and OAuth are managed directly in OMP, outside GooeyPi.'
-                  : 'Add a local stdio server to pi-mcp-adapter’s configuration. HTTP/SSE servers and OAuth are managed outside GooeyPi.'}</p>
+                <p className="modal-intro">Add a local stdio server to OMP’s native MCP configuration. HTTP/SSE servers and OAuth are managed directly in OMP, outside GooeyPi.</p>
                 <label className="field"><span>Server name</span><input autoFocus value={mcpName} onChange={(event) => setMcpName(event.target.value)} placeholder="my-local-tools"/></label>
                 <p className="field-help">{MCP_STDIO_HELP[harness]}</p>
                 <label className="field"><span>Executable</span><input value={mcpCommand} onChange={(event) => setMcpCommand(event.target.value)} placeholder="npx"/></label>

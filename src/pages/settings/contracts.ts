@@ -37,12 +37,8 @@ export const SETTINGS_FIELD_SECTIONS = {
   telemetry: 'privacy',
   askUserEnabled: 'agent',
   browserEnabled: 'agent',
-  disabledProviders: 'providers',
-  disabledModels: 'providers',
   ompDisabledProviders: 'providers',
   ompDisabledModels: 'providers',
-  piDisabledProviders: 'providers',
-  piDisabledModels: 'providers',
   activeHarness: 'agent',
   ompApprovalMode: 'agent',
 } as const satisfies Record<keyof AppSettings, SettingsSection>

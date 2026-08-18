@@ -114,7 +114,7 @@ export function mergeSessionCatalog(
 export function useBootstrap({
   bridge,
   ready = true,
-  harness = 'prime',
+  harness = 'omp',
   setProjects,
   setSessions,
   runtimeSessionsRef,
@@ -228,8 +228,8 @@ export function useBootstrap({
     let pendingCatalogRevision = 0
     let nextRevision = 0
     const unsubscribe = bridge.sessions.onChanged((change) => {
-      // Events that predate harness scoping carry no harness and mean prime.
-      if ((change.harness ?? 'prime') !== harness) return
+      // Events that predate harness scoping carry no harness and mean omp.
+      if ((change.harness ?? 'omp') !== harness) return
       const revision = ++nextRevision
       if (change.filePath) pendingChangedFiles.set(change.filePath, revision)
       else pendingCatalogRevision = revision

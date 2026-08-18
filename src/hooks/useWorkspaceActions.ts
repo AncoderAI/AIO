@@ -42,7 +42,7 @@ export interface WorkspaceActionsDeps {
   reportError(error: unknown): void
 }
 
-export type McpCommand = { type: 'open' } | { type: 'authenticate'; server?: string }
+export type McpCommand = { type: 'authenticate'; server?: string }
 
 interface StartedSessionIndexInput {
   bridge: PrimeWorkApi
@@ -99,7 +99,6 @@ export async function titleStartedSession({ bridge, harness, runtimeId, sessionF
 
 export function parseMcpCommand(prompt: string, harness: HarnessId): McpCommand | undefined {
   const value = prompt.trim()
-  if (harness === 'prime' && value === '/mcp') return { type: 'open' }
   const authentication = parseMcpAuthenticationCommand(value, harness)
   return authentication
     ? authentication.server ? { type: 'authenticate', server: authentication.server } : { type: 'authenticate' }
@@ -250,14 +249,9 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
   }
 
   const sendPrompt = async (prompt: string, images: PromptImage[] = [], intent: PromptDeliveryIntent = 'queue') => {
-    const { bridge, sessions, workspace, provider, settingsState, submissionAdmissionRef, demoTimerRef, setSessions, setSubmitting, setView, setToast, reportError } = getDeps()
+    const { bridge, sessions, workspace, provider, settingsState, submissionAdmissionRef, demoTimerRef, setSessions, setSubmitting, setToast, reportError } = getDeps()
     const commandHarness = workspace.workspaceRef?.current?.project?.harness ?? settingsState.settings.activeHarness
     const mcpCommand = parseMcpCommand(prompt, commandHarness)
-    if (mcpCommand?.type === 'open' && images.length === 0) {
-      setView('plugins')
-      setToast('Manage MCP integrations in Capabilities.')
-      return
-    }
     if (mcpCommand?.type === 'authenticate') {
       const target = mcpCommand.server ? ` to sign in to ${mcpCommand.server}` : ' to authenticate network MCP servers'
       setToast(`Network MCP authentication is managed outside GooeyPi. Use ${HARNESS_AGENT_NAMES[commandHarness]} directly${target}.`)
@@ -311,12 +305,6 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
       const generation = admitted.generation
       let startedPrompt = false
       let queuedPromptId: string | undefined
-      const followUpExternalSession = async (sessionFile: string): Promise<boolean> => {
-        if (!bridge) return false
-        // The daemon owns the message once accepted; queuing it locally as
-        // well would deliver it a second time via the idle flush.
-        return bridge.sessions.followUp(sessionFile, prompt, intent)
-      }
       try {
         if (!admitted.project || !admitted.cwd) { reportError('Add a project before starting a session.'); return }
         // The harness comes from the workspace's own project, never global
@@ -372,20 +360,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
           if (images.length > 0 && selected.sessionFile && selectedSession?.status === 'running') {
             throw new Error('Image attachments cannot be queued while this session is active outside GooeyPi. Wait for it to finish, then try again.')
           }
-          if (images.length === 0 && selected.sessionFile && selectedSession?.status === 'running'
-            && await followUpExternalSession(selected.sessionFile)) {
-            if (intent === 'steer') appendUserMessage()
-            return
-          }
-          try {
-            activeRuntime = await bridge.agent.start({ cwd: selected.cwd, sessionPath: selected.sessionFile, model: provider.model === 'auto' ? undefined : provider.model, thinking: provider.effort, fast: provider.fast, harness: activeHarness })
-          } catch (startError) {
-            if (images.length === 0 && selected.sessionFile && await followUpExternalSession(selected.sessionFile)) {
-              if (intent === 'steer') appendUserMessage()
-              return
-            }
-            throw startError
-          }
+          activeRuntime = await bridge.agent.start({ cwd: selected.cwd, sessionPath: selected.sessionFile, model: provider.model === 'auto' ? undefined : provider.model, thinking: provider.effort, fast: provider.fast, harness: activeHarness })
           startedRuntime = true
           if (workspace.workspaceRef.current.generation !== generation) { await bridge.agent.stop(activeRuntime.runtimeId).catch(() => false); return }
           const indexedSession = await indexStartedSession({
@@ -500,15 +475,6 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
       return response
     } catch (error) { reportError(error); return { ok: false, output: errorMessage(error) } }
   }
-  const setMcpSupport = async (enabled: boolean) => {
-    const { bridge, pluginSkills, reportError, settingsState } = getDeps()
-    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: 'MCP support can only be changed in the desktop app.' }
-    try {
-      const response = await bridge.plugins.setMcpSupport(enabled, settingsState.settings.activeHarness)
-      if (response.ok) await pluginSkills.refresh()
-      return response
-    } catch (error) { reportError(error); return { ok: false, output: errorMessage(error) } }
-  }
   const connectMcp = async (input: McpConnectionInput) => {
     const { bridge, activeProject, pluginSkills, reportError, settingsState } = getDeps()
     if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: 'MCP connections are available in the desktop app.' }
@@ -568,7 +534,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
   return {
     grantProject, persistPanel, toggleSidebar, toggleInspector, toggleTerminal,
     selectProject, selectSession, newSession, navigate, renameSession, setSessionArchived,
-    addProject, removeProject, sendPrompt, stopRuntime, installSkill, installExtension, setMcpSupport, connectMcp, setMcpEnabled, mutateCapability,
+    addProject, removeProject, sendPrompt, stopRuntime, installSkill, installExtension, connectMcp, setMcpEnabled, mutateCapability,
     openBrowser, openChanges,
   }
 }

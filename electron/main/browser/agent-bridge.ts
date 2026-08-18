@@ -7,7 +7,6 @@ export interface AgentBrowserBridgeOptions {
   service: AgentBrowserService
   terminals: Pick<TerminalService, 'readActive'>
   extensionPath: string
-  skillPath: string
 }
 
 export class AgentBrowserBridge extends CapabilityBridge {
@@ -23,7 +22,6 @@ export class AgentBrowserBridge extends CapabilityBridge {
       PRIME_WORK_BROWSER_URL: url,
       PRIME_WORK_BROWSER_TOKEN: token,
       PRIME_WORK_BROWSER_EXTENSION_PATH: this.options.extensionPath,
-      PRIME_WORK_BROWSER_SKILL_PATH: this.options.skillPath,
     }
   }
 

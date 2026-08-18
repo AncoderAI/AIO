@@ -822,9 +822,7 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.getByText('Pi is ready', { exact: true })).toBeVisible()
 
     const result = await page.evaluate(() => window.prime.app.refreshHarnesses())
-    expect(result.meta.harnesses.prime.path).toBeTruthy()
     expect(result.meta.harnesses.omp.path).toBeTruthy()
-    expect(result.meta.harnesses.pi.path).toBeTruthy()
 
     await page.getByRole('button', { name: /Work — switch harness/ }).click()
     await expect(page.getByRole('menuitemradio')).toHaveCount(3)

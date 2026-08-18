@@ -22,8 +22,6 @@ function hasControlCharacter(value: string): boolean {
 
 const emptyStatuses = (): Record<HarnessId, HarnessStatus> => ({
   omp: { path: null, version: null },
-  prime: { path: null, version: null },
-  pi: { path: null, version: null },
 })
 
 export async function probeHarnessExecutable(executable: string): Promise<HarnessProbe> {

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, PrimeEventEnvelope, PrimeWorkApi, ProviderAuthEvent, SessionChangeEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
 function subscribe<T>(channel: string, callback: (payload: T) => void): () => void {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
@@ -47,7 +47,6 @@ const api: PrimeWorkApi = {
   sessions: {
     list: (projectPath, includeArchived, harness, force) => ipcRenderer.invoke('sessions:list', projectPath, includeArchived, harness, force),
     read: (filePath) => ipcRenderer.invoke('sessions:read', filePath),
-    followUp: (filePath, message, intent) => ipcRenderer.invoke('sessions:follow-up', filePath, message, intent),
     rename: (filePath, title) => ipcRenderer.invoke('sessions:rename', filePath, title),
     archive: (filePath, archived) => ipcRenderer.invoke('sessions:archive', filePath, archived),
     onChanged: (callback) => subscribe<SessionChangeEvent>('sessions:changed', callback),
@@ -61,15 +60,9 @@ const api: PrimeWorkApi = {
   },
   providers: {
     catalog: (force, harness) => ipcRenderer.invoke('providers:catalog', force, harness),
-    saveApiKey: (providerId, apiKey) => ipcRenderer.invoke('providers:save-api-key', providerId, apiKey),
-    logout: (providerId) => ipcRenderer.invoke('providers:logout', providerId),
     setEnabled: (providerId, enabled, harness) => ipcRenderer.invoke('providers:set-enabled', providerId, enabled, harness),
     setDisabled: (providerIds, harness) => ipcRenderer.invoke('providers:set-disabled', providerIds, harness),
     setModelEnabled: (modelKey, enabled, harness) => ipcRenderer.invoke('providers:set-model-enabled', modelKey, enabled, harness),
-    startOAuth: (providerId) => ipcRenderer.invoke('providers:start-oauth', providerId),
-    respondOAuth: (flowId, promptId, value) => ipcRenderer.invoke('providers:respond-oauth', flowId, promptId, value),
-    cancelOAuth: (flowId) => ipcRenderer.invoke('providers:cancel-oauth', flowId),
-    onAuthEvent: (callback) => subscribe<ProviderAuthEvent>('providers:auth-event', callback),
   },
   terminal: {
     create: (options) => ipcRenderer.invoke('terminal:create', options),
@@ -94,7 +87,6 @@ const api: PrimeWorkApi = {
     list: (projectPath, harness) => ipcRenderer.invoke('plugins:list', projectPath, harness),
     install: (source, harness) => ipcRenderer.invoke('plugins:install', source, harness),
     installExtension: (input, harness) => ipcRenderer.invoke('plugins:install-extension', input, harness),
-    setMcpSupport: (enabled, harness) => ipcRenderer.invoke('plugins:set-mcp-support', enabled, harness),
     connectMcp: (input, harness) => ipcRenderer.invoke('plugins:connect-mcp', input, harness),
     setMcpEnabled: (input, harness) => ipcRenderer.invoke('plugins:set-mcp-enabled', input, harness),
     mutateCapability: (input, harness) => ipcRenderer.invoke('plugins:mutate-capability', input, harness),

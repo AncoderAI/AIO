@@ -67,7 +67,7 @@ export class SettingsService {
       enabledHarnesses: (value) => {
         if (!Array.isArray(value) || value.length > HARNESS_IDS.length) throw new TypeError('enabledHarnesses must be a bounded array')
         const enabled = [...new Set(value.map((entry, index) => {
-          if (entry !== 'prime' && entry !== 'omp' && entry !== 'pi') throw new TypeError(`enabledHarnesses[${index}] is invalid`)
+          if (entry !== 'omp') throw new TypeError(`enabledHarnesses[${index}] is invalid`)
           return entry
         }))]
         if (!enabled.length) throw new TypeError('At least one harness must be enabled')
@@ -76,22 +76,13 @@ export class SettingsService {
       browserHome: (value) => requireWebUrl(value),
       terminalShell: (value) => this.validateShell(value),
       activeHarness: (value) => {
-        if (value !== 'prime' && value !== 'omp' && value !== 'pi') throw new TypeError('Invalid harness')
+        if (value !== 'omp') throw new TypeError('Invalid harness')
         return value
       },
       ompApprovalMode: (value) => {
         if (value !== 'inherit' && value !== 'always-ask' && value !== 'write' && value !== 'yolo') throw new TypeError('Invalid OMP approval mode')
         return value
       },
-      disabledProviders: (value) => {
-        if (!Array.isArray(value) || value.length > 128) throw new TypeError('disabledProviders must be a bounded array')
-        return [...new Set(value.map((entry, index) => {
-          const id = requireString(entry, `disabledProviders[${index}]`, { min: 1, max: 128, trim: true })
-          if (!/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(id)) throw new TypeError(`disabledProviders[${index}] is not a valid provider ID`)
-          return id
-        }))]
-      },
-      disabledModels: (value) => this.disabledModels(value, 'disabledModels'),
       ompDisabledProviders: (value) => {
         if (!Array.isArray(value) || value.length > 256) throw new TypeError('ompDisabledProviders must be a bounded array')
         return [...new Set(value.map((entry, index) => {
@@ -101,15 +92,6 @@ export class SettingsService {
         }))]
       },
       ompDisabledModels: (value) => this.disabledModels(value, 'ompDisabledModels'),
-      piDisabledProviders: (value) => {
-        if (!Array.isArray(value) || value.length > 256) throw new TypeError('piDisabledProviders must be a bounded array')
-        return [...new Set(value.map((entry, index) => {
-          const id = requireString(entry, `piDisabledProviders[${index}]`, { min: 1, max: 128, trim: true })
-          if (!/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(id)) throw new TypeError(`piDisabledProviders[${index}] is not a valid provider ID`)
-          return id
-        }))]
-      },
-      piDisabledModels: (value) => this.disabledModels(value, 'piDisabledModels'),
     }
     const keys = Object.keys(validators) as Array<keyof AppSettings>
     rejectUnknownKeys(raw, keys, 'settings patch')

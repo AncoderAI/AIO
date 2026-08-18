@@ -22,7 +22,7 @@ describe('persisted project parsing', () => {
       version: 3,
       projects: [{
         id: 'project-1',
-        harness: 'prime',
+        harness: 'omp',
         name: 'GooeyPi',
         path: '/repos/gooey-pi',
         primaryFolder: '/repos/gooey-pi',
@@ -32,7 +32,7 @@ describe('persisted project parsing', () => {
       }],
     })
     expect(projects).toHaveLength(1)
-    expect(projects[0]).toMatchObject({ harness: 'prime', folders: ['/repos/gooey-pi'], pinned: false, lastOpenedAt: '2025-12-02T09:00:00.000Z' })
+    expect(projects[0]).toMatchObject({ harness: 'omp', folders: ['/repos/gooey-pi'], pinned: false, lastOpenedAt: '2025-12-02T09:00:00.000Z' })
     expect(Number.isFinite(Date.parse(projects[0].createdAt))).toBe(true)
     expect(projects[0].folderIdentities).toBeUndefined()
   })
@@ -50,7 +50,7 @@ describe('persisted project parsing', () => {
       version: 3,
       projects: [{
         id: 'project-1',
-        harness: 'prime',
+        harness: 'omp',
         name: 'GooeyPi',
         path: '/repos/gooey-pi',
         folders: ['/repos/gooey-pi', 7],
@@ -70,7 +70,7 @@ describe('persisted project parsing', () => {
     })
   })
 
-  it.each([1, 2])('migrates only absent harnesses from recognized pre-harness version %s to Prime', (version) => {
+  it.each([1, 2])('migrates only absent harnesses from recognized pre-harness version %s to omp', (version) => {
     const legacyProject = {
       id: 'legacy-project',
       name: 'Legacy',
@@ -84,7 +84,7 @@ describe('persisted project parsing', () => {
     })
 
     expect(projects).toHaveLength(1)
-    expect(projects[0]).toMatchObject({ id: 'legacy-project', harness: 'prime' })
+    expect(projects[0]).toMatchObject({ id: 'legacy-project', harness: 'omp' })
   })
 
   it.each([3, 4])('drops version %s projects whose harness is absent or unknown', (version) => {
@@ -97,10 +97,10 @@ describe('persisted project parsing', () => {
     }
     const { projects } = loadState({
       version,
-      projects: [project, { ...project, id: 'unknown-project', harness: 'future-harness' }, { ...project, id: 'prime-project', harness: 'prime' }],
+      projects: [project, { ...project, id: 'unknown-project', harness: 'future-harness' }, { ...project, id: 'omp-project', harness: 'omp' }],
     })
 
-    expect(projects.map(({ id, harness }) => ({ id, harness }))).toEqual([{ id: 'prime-project', harness: 'prime' }])
+    expect(projects.map(({ id, harness }) => ({ id, harness }))).toEqual([{ id: 'omp-project', harness: 'omp' }])
   })
 })
 
@@ -114,11 +114,23 @@ describe('persisted settings parsing', () => {
   it('keeps only absolute, bounded runtime paths and known harness identifiers', () => {
     const { settings } = loadState({
       version: 3,
-      settings: { runtimePaths: { prime: '/usr/local/bin/prime', omp: 'omp', pi: '/'.padEnd(4_097, 'x') }, enabledHarnesses: ['omp', 'omp', 'ollama'], activeHarness: 'ollama' },
+      settings: { runtimePaths: { omp: 'omp' }, enabledHarnesses: ['omp', 'omp', 'ollama'], activeHarness: 'ollama' },
     })
-    expect(settings.runtimePaths).toEqual({ prime: '/usr/local/bin/prime', omp: '', pi: '' })
+    expect(settings.runtimePaths).toEqual({ omp: '' })
     expect(settings.enabledHarnesses).toEqual(['omp'])
     expect(settings.activeHarness).toBe('omp')
+
+    const { settings: absolute } = loadState({
+      version: 3,
+      settings: { runtimePaths: { omp: '/usr/local/bin/omp' } },
+    })
+    expect(absolute.runtimePaths).toEqual({ omp: '/usr/local/bin/omp' })
+
+    const { settings: oversized } = loadState({
+      version: 3,
+      settings: { runtimePaths: { omp: '/'.padEnd(4_097, 'x') } },
+    })
+    expect(oversized.runtimePaths).toEqual({ omp: '' })
   })
 
   it('defaults background behavior off and preserves valid opt-in values', () => {
@@ -140,19 +152,16 @@ describe('persisted settings parsing', () => {
     const { settings } = loadState({
       version: 3,
       settings: {
+        // Legacy Prime/pi keys from older state files are silently ignored.
         disabledProviders: ['openai', 'openai', '-bad', 42],
         disabledModels: ['openai/gpt-5', 'gpt-5', 7],
-        ompDisabledProviders: ['anthropic'],
-        ompDisabledModels: 'anthropic/claude',
         piDisabledProviders: 'openai',
         piDisabledModels: ['openai/gpt-5'],
+        ompDisabledProviders: ['anthropic', 'anthropic', '-bad', 42],
+        ompDisabledModels: 'anthropic/claude',
       },
     })
-    expect(settings.disabledProviders).toEqual(['openai'])
-    expect(settings.disabledModels).toEqual(['openai/gpt-5'])
     expect(settings.ompDisabledProviders).toEqual(['anthropic'])
     expect(settings.ompDisabledModels).toEqual([])
-    expect(settings.piDisabledProviders).toEqual([])
-    expect(settings.piDisabledModels).toEqual(['openai/gpt-5'])
   })
 })

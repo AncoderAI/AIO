@@ -84,7 +84,7 @@ describe('application window lifecycle', () => {
   })
 
   it('asks nothing when no agent run is active', () => {
-    const idle: RuntimeInfo = { runtimeId: 'a', harness: 'prime', cwd: '/tmp', isStreaming: false }
+    const idle: RuntimeInfo = { runtimeId: 'a', harness: 'omp', cwd: '/tmp', isStreaming: false }
 
     expect(activeShutdownWork([idle])).toEqual({ runningAgents: 0 })
     expect(shutdownPrompt(activeShutdownWork([idle]))).toBeNull()
@@ -92,7 +92,7 @@ describe('application window lifecycle', () => {
   })
 
   it('names the work at risk for streaming, compacting, and queued state', () => {
-    const base = { harness: 'prime' as const, cwd: '/tmp', isStreaming: false }
+    const base = { harness: 'omp' as const, cwd: '/tmp', isStreaming: false }
     const actions = { queuedCount: 0, steering: [], followUps: [] }
     const runtimes: RuntimeInfo[] = [
       { ...base, runtimeId: 'a', isStreaming: true },

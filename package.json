@@ -168,16 +168,8 @@
         "to": "icon.png"
       },
       {
-        "from": "assets/skills",
-        "to": "skills"
-      },
-      {
         "from": "assets/extensions",
         "to": "extensions"
-      },
-      {
-        "from": "assets/pets",
-        "to": "pets"
       }
     ],
     "electronLanguages": [

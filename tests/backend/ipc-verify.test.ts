@@ -21,15 +21,6 @@ function serviceStub(): Record<string, unknown> {
   return new Proxy({}, { get: () => vi.fn(async () => undefined) })
 }
 
-function harnessStub(): Record<string, unknown> {
-  return {
-    projects: { ...serviceStub(), authorizePath: vi.fn(async () => { throw new Error('denied') }) },
-    sessions: { ...serviceStub(), onDidChange: vi.fn(() => () => undefined), requireSessionPath: vi.fn(async () => { throw new Error('denied') }) },
-    agents: { ...serviceStub(), has: vi.fn(() => false) },
-    catalog: serviceStub(),
-  }
-}
-
 function services(): Record<string, unknown> {
   return {
     meta: { version: '0.0.0-test' },
@@ -39,13 +30,9 @@ function services(): Record<string, unknown> {
     terminals: { ...serviceStub(), input: vi.fn(), killOwner: vi.fn(async () => undefined) },
     git: serviceStub(),
     plugins: serviceStub(),
-    providers: serviceStub(),
+    catalog: serviceStub(),
     settings: serviceStub(),
-    heartbeats: serviceStub(),
-    schedules: { ...serviceStub(), onDidChange: vi.fn(() => () => undefined) },
     browser: { ...serviceStub(), onDidChange: vi.fn(() => vi.fn()), onPointer: vi.fn(() => vi.fn()), onActivity: vi.fn(() => vi.fn()) },
-    omp: harnessStub(),
-    pi: harnessStub(),
     applyInterfaceZoom: vi.fn(),
   }
 }
@@ -135,25 +122,19 @@ describe('registerIpc verify gate', () => {
     registration.dispose()
   })
 
-  it('recycles all harness runtimes when the universal ask_user toggle changes', async () => {
+  it('recycles the agent runtime when the universal ask_user toggle changes', async () => {
     const event = fakeEvent()
-    const refreshPrime = vi.fn(async () => undefined)
-    const refreshOmp = vi.fn(async () => undefined)
-    const refreshPi = vi.fn(async () => undefined)
+    const refresh = vi.fn(async () => undefined)
     stubs.settings = {
       get: () => ({ askUserEnabled: true }),
       update: vi.fn(async () => ({ interfaceFontScale: 110, askUserEnabled: false })),
     }
-    stubs.agents = { ...serviceStub(), requestRuntimeEnvironmentRefresh: refreshPrime }
-    ;(stubs.omp as { agents: unknown }).agents = { ...serviceStub(), requestRuntimeEnvironmentRefresh: refreshOmp }
-    ;(stubs.pi as { agents: unknown }).agents = { ...serviceStub(), requestRuntimeEnvironmentRefresh: refreshPi }
+    stubs.agents = { ...serviceStub(), requestRuntimeEnvironmentRefresh: refresh }
     registration.authorize(event.sender as never)
 
     await handlers.get('settings:update')!(event, { askUserEnabled: false })
 
-    expect(refreshPrime).toHaveBeenCalledOnce()
-    expect(refreshOmp).toHaveBeenCalledOnce()
-    expect(refreshPi).toHaveBeenCalledOnce()
+    expect(refresh).toHaveBeenCalledOnce()
     registration.dispose()
   })
 
