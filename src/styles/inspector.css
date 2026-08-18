@@ -13,7 +13,7 @@
 .summary-panel { padding: 22px; }
 .summary-hero { padding-bottom: 22px; border-bottom: 1px solid var(--border); }
 .run-state { min-height: 24px; display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; border-radius: 6px; color: var(--success); background: var(--success-soft); font-size: 10.5px; font-weight: 550; }
-.run-state.is-running { color: var(--prime); background: var(--prime-soft); }
+.run-state.is-running { color: var(--accent); background: var(--accent-bg); }
 .summary-hero h2 { margin: 14px 0 6px; font-size: 18px; line-height: 1.25; font-weight: 560; letter-spacing: -.01em; }
 .summary-hero .prose { margin: 0; color: var(--text-secondary); font-size: 12.5px; line-height: 1.55; }
 .summary-hero .prose > :last-child { margin-bottom: 0; }
@@ -26,11 +26,11 @@
 .progress-list { display: flex; flex-direction: column; gap: 9px; }
 .progress-list div { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 12px; }
 .progress-list div svg { color: var(--success); }
-.progress-list div.is-current svg { color: var(--prime); }
+.progress-list div.is-current svg { color: var(--accent); }
 .context-meter > div { display: flex; justify-content: space-between; margin-bottom: 6px; color: var(--text-secondary); font-size: 11px; }
 .context-meter progress { width: 100%; height: 5px; display: block; overflow: hidden; border: 0; border-radius: 3px; background: var(--surface-selected); appearance: none; }
 .context-meter progress::-webkit-progress-bar { background: var(--surface-selected); }
-.context-meter progress::-webkit-progress-value { background: var(--prime); border-radius: 3px; }
+.context-meter progress::-webkit-progress-value { background: var(--accent); border-radius: 3px; }
 .context-meter small { display: block; margin-top: 7px; color: var(--text-tertiary); font-size: 10.5px; }
 
 /* Changes */
@@ -164,7 +164,7 @@
 .file-tree__item.is-directory .file-tree__icon { color: var(--text-secondary); }
 .file-tree__name { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 10.5px/1.2 "SFMono-Regular", Menlo, monospace; }
 .file-tree__status { margin-left: auto; padding: 0 4px; color: var(--text-tertiary); font: 9.5px/1.2 "SFMono-Regular", Menlo, monospace; }
-.file-tree__status--modified { color: var(--prime, #3b82f6); }
+.file-tree__status--modified { color: var(--accent, #4d6bfe); }
 .file-tree__status--added { color: var(--success, #22c55e); }
 .file-tree__status--deleted { color: var(--danger, #ef4444); }
 .file-tree__skipped { padding: 8px 10px; color: var(--text-tertiary); font-size: 10.5px; }
@@ -182,6 +182,6 @@
 .summary-automation-list > button > span:last-child { min-width: 0; display: grid; gap: 0.125rem; }
 .summary-automation-list strong { overflow: hidden; font-size: 0.72rem; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .summary-automation-list small { color: var(--text-tertiary); font-size: 0.64rem; text-transform: capitalize; }
-.summary-automation-icon { width: 1.75rem; height: 1.75rem; display: grid; place-items: center; flex: 0 0 auto; border-radius: 0.45rem; color: var(--prime); background: var(--prime-soft); }
+.summary-automation-icon { width: 1.75rem; height: 1.75rem; display: grid; place-items: center; flex: 0 0 auto; border-radius: 0.45rem; color: var(--accent); background: var(--accent-bg); }
 .summary-automation-icon.is-heartbeat { color: var(--success); background: var(--success-soft); }
 .summary-automation-list > .summary-automation-more { min-height: 2.25rem; justify-content: center; color: var(--text-secondary); font-size: 0.68rem; }
