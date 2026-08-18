@@ -5,7 +5,7 @@ type Message = string | { one: string; other: string }
 type MessageValues = Record<string, string | number>
 
 const englishCatalog = {
-  'common.reload': 'Reload GooeyPi',
+  'common.reload': 'Reload AncoderWork',
   'nav.projects': 'Projects',
   'nav.activity': 'Activity',
   'nav.capabilities': 'Capabilities',
@@ -27,7 +27,7 @@ const englishCatalog = {
   'appearance.theme.dark': 'Dark',
   'appearance.language.title': 'Language',
   'appearance.language.label': 'Interface language',
-  'appearance.language.description': 'Choose the language used in GooeyPi.',
+  'appearance.language.description': 'Choose the language used in AncoderWork.',
   'appearance.language.system': 'System default',
   'appearance.language.english': 'English',
   'appearance.language.chinese': 'Simplified Chinese',
@@ -69,7 +69,7 @@ const simplifiedChineseCatalog: Partial<Record<MessageKey, Message>> = {
   'appearance.theme.dark': '深色',
   'appearance.language.title': '语言',
   'appearance.language.label': '界面语言',
-  'appearance.language.description': '选择 GooeyPi 界面所使用的语言。',
+  'appearance.language.description': '选择 AncoderWork 界面所使用的语言。',
   'appearance.language.system': '跟随系统',
   'appearance.language.english': '英语',
   'appearance.language.chinese': '简体中文',

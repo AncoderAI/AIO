@@ -116,9 +116,9 @@
 .shortcut-choice { display: flex !important; flex-direction: row !important; gap: 4px; flex: 0 0 auto; }
 .shortcut-choice .button.is-active { color: var(--text); border-color: var(--prime); background: var(--surface-selected); }
 .about-card { display: flex; align-items: center; gap: 12px; margin-bottom: 30px; }
-.about-card .prime-mark { box-shadow: 0 3px 10px rgba(0,0,0,.18), inset 0 0 0 1px rgba(255,255,255,.03); }
-.gooeypi-mark { display: inline-grid; flex: 0 0 auto; place-items: center; overflow: hidden; border-radius: 24%; }
-.gooeypi-mark img { width: 100%; height: 100%; display: block; object-fit: contain; }
+.about-card .app-mark { box-shadow: 0 3px 10px rgba(0,0,0,.18), inset 0 0 0 1px rgba(255,255,255,.03); }
+.app-mark { display: inline-grid; flex: 0 0 auto; place-items: center; overflow: hidden; border-radius: 24%; }
+.app-mark svg { width: 100%; height: 100%; display: block; }
 .about-card h2 { margin: 0; font-size: 15px; font-weight: 560; }
 .about-card p { margin: 2px 0 0; color: var(--text-tertiary); font-size: 10.5px; }
 .settings-group__heading { min-height: 34px; display: flex; align-items: center; justify-content: space-between; margin-top: -17px; }

@@ -203,7 +203,7 @@ export function shutdownPrompt(work: ActiveShutdownWork): ShutdownPrompt | null 
     ? 'An agent run is still in progress and will be stopped.'
     : `${work.runningAgents} agent runs are still in progress and will be stopped.`
   return {
-    message: 'Close GooeyPi while an agent is running?',
+    message: 'Close AncoderWork while an agent is running?',
     detail,
   }
 }
@@ -211,11 +211,11 @@ export function shutdownPrompt(work: ActiveShutdownWork): ShutdownPrompt | null 
 export async function confirmAppClose(window: BrowserWindow | null, prompt: ShutdownPrompt): Promise<boolean> {
   const options = {
     type: 'warning' as const,
-    buttons: ['Cancel', 'Close GooeyPi'],
+    buttons: ['Cancel', 'Close AncoderWork'],
     defaultId: 0,
     cancelId: 0,
     noLink: true,
-    title: 'GooeyPi',
+    title: 'AncoderWork',
     ...prompt,
   }
   const { response } = window && !window.isDestroyed()
@@ -241,7 +241,7 @@ function requestShutdown(window: BrowserWindow | null, prompt: ShutdownPrompt): 
     shutdownApproved = true
     app.quit()
   }).catch((error: unknown) => {
-    console.error(`GooeyPi close confirmation failed: ${boundedErrorMessage(error)}`)
+    console.error(`AncoderWork close confirmation failed: ${boundedErrorMessage(error)}`)
   }).finally(() => { confirmingShutdown = false })
 }
 
@@ -284,7 +284,7 @@ export function mainWindowChromeOptions(platform: NodeJS.Platform = process.plat
     visualEffectState: 'active',
   }
   if (platform === 'win32') return {
-    // The native caption controls share a dedicated menu row. GooeyPi's own
+    // The native caption controls share a dedicated menu row. AncoderWork's own
     // 52px toolbar remains a separate application surface below it.
     titleBarStyle: 'hidden',
     titleBarOverlay: windowsTitleBarOverlay(theme),
@@ -433,10 +433,10 @@ export interface StartupFailureDialog {
 
 export function startupFailureDialog(error: unknown): StartupFailureDialog | null {
   if (error instanceof StateMigrationError) {
-    return { title: 'GooeyPi state migration failed', detail: boundedErrorMessage(error, 2_048) }
+    return { title: 'AncoderWork state migration failed', detail: boundedErrorMessage(error, 2_048) }
   }
   if (error instanceof StateCompatibilityError) {
-    return { title: 'GooeyPi update required', detail: boundedErrorMessage(error, 2_048) }
+    return { title: 'AncoderWork update required', detail: boundedErrorMessage(error, 2_048) }
   }
   return null
 }
@@ -474,13 +474,13 @@ export async function settleShutdown(
   const watchdogMs = options.watchdogMs ?? 10_000
   const settled = Promise.allSettled(steps).then((results) => {
     for (const result of results) {
-      if (result.status === 'rejected') log(`GooeyPi shutdown step failed: ${boundedErrorMessage(result.reason)}`)
+      if (result.status === 'rejected') log(`AncoderWork shutdown step failed: ${boundedErrorMessage(result.reason)}`)
     }
   })
   let timer: NodeJS.Timeout | undefined
   const watchdog = new Promise<void>((resolve) => {
     timer = setTimeout(() => {
-      log(`GooeyPi shutdown did not finish within ${watchdogMs} ms; quitting anyway`)
+      log(`AncoderWork shutdown did not finish within ${watchdogMs} ms; quitting anyway`)
       resolve()
     }, watchdogMs)
     timer.unref?.()
@@ -502,7 +502,7 @@ function requestWindow(reason: 'activation' | 'second instance' | 'menu bar' | '
     }
     afterOpen?.(window)
   }).catch((error: unknown) => {
-    if (!shutdownStarted) console.error(`GooeyPi failed to open a window after ${reason}: ${boundedErrorMessage(error)}`)
+    if (!shutdownStarted) console.error(`AncoderWork failed to open a window after ${reason}: ${boundedErrorMessage(error)}`)
   })
 }
 
@@ -606,7 +606,7 @@ async function bootstrap(): Promise<void> {
       kind: 'extension', location: 'system', path: ompBrowserExtensionPath, enabled: stateStore.getSettings().browserEnabled,
     }, {
       id: 'gooeypi-ask-user', name: 'Ask user',
-      description: 'OMP extension for asking focused multiple-choice questions in the GooeyPi app.',
+      description: 'OMP extension for asking focused multiple-choice questions in the AncoderWork app.',
       kind: 'extension', location: 'system', path: ompAskUserExtensionPath, enabled: stateStore.getSettings().askUserEnabled,
     }],
   })
@@ -626,7 +626,7 @@ async function bootstrap(): Promise<void> {
     ]
     for (const [name, bridge, token] of claims) {
       try { bridge.revoke(token) } catch (error) {
-        console.error(`GooeyPi failed to revoke ${name} runtime capability: ${boundedErrorMessage(error)}`)
+        console.error(`AncoderWork failed to revoke ${name} runtime capability: ${boundedErrorMessage(error)}`)
       }
     }
   }
@@ -683,7 +683,7 @@ async function bootstrap(): Promise<void> {
     }
   })
   installApplicationMenu({
-    appName: 'GooeyPi',
+    appName: 'AncoderWork',
     updatesEnabled: updates.isEnabled(),
     closeWindow: () => {
       const window = mainWindow
@@ -693,7 +693,7 @@ async function bootstrap(): Promise<void> {
     checkForUpdates: createManualUpdateCheck(() => updates.check(), async (notification) => {
       await dialog.showMessageBox({
         type: notification.type,
-        title: 'GooeyPi',
+        title: 'AncoderWork',
         message: notification.message,
         detail: notification.detail,
       })
@@ -743,7 +743,7 @@ else void app.whenReady().then(async () => {
 }).catch((error: unknown) => {
   const failureDialog = startupFailureDialog(error)
   if (failureDialog) dialog.showErrorBox(failureDialog.title, failureDialog.detail)
-  if (!shutdownStarted) console.error(`GooeyPi failed to start: ${boundedErrorMessage(error)}`)
+  if (!shutdownStarted) console.error(`AncoderWork failed to start: ${boundedErrorMessage(error)}`)
   app.quit()
 })
 
@@ -781,6 +781,6 @@ app.on('before-quit', (event) => {
     stopChildProcesses(),
   ]).then(async () => {
     // Await the drain so the final persist lands before the process exits.
-    try { await store?.beginShutdown() } catch (error) { console.error(`GooeyPi store shutdown failed: ${boundedErrorMessage(error)}`) }
+    try { await store?.beginShutdown() } catch (error) { console.error(`AncoderWork store shutdown failed: ${boundedErrorMessage(error)}`) }
   }).finally(() => app.quit())
 })

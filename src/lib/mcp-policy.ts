@@ -1,15 +1,15 @@
 import type { HarnessId } from '../types/api'
 
 /**
- * GooeyPi does not own the network transport or OAuth discovery performed by
+ * AncoderWork does not own the network transport or OAuth discovery performed by
  * OMP. Keep network MCP management outside the app instead of implying that
  * selected app-side validation can secure an upstream runtime.
  */
-export const NETWORK_MCP_UNAVAILABLE_DETAIL = 'Network MCP servers are managed outside GooeyPi. GooeyPi does not create, enable, disable, or authenticate HTTP/SSE servers; use the harness directly. Externally configured definitions are read-only here except explicit definition removal. Authorization is never inspected or changed by GooeyPi.'
+export const NETWORK_MCP_UNAVAILABLE_DETAIL = 'Network MCP servers are managed outside AncoderWork. AncoderWork does not create, enable, disable, or authenticate HTTP/SSE servers; use the harness directly. Externally configured definitions are read-only here except explicit definition removal. Authorization is never inspected or changed by AncoderWork.'
 
-export const NETWORK_MCP_AUTH_UNAVAILABLE = 'Network MCP authentication is managed outside GooeyPi. Use the harness directly; GooeyPi does not inspect or change MCP credentials.'
+export const NETWORK_MCP_AUTH_UNAVAILABLE = 'Network MCP authentication is managed outside AncoderWork. Use the harness directly; AncoderWork does not inspect or change MCP credentials.'
 
-export const LOCAL_MCP_STATE_UNAVAILABLE_DETAIL = 'This local MCP definition uses a key GooeyPi cannot safely enable or disable. Its state is managed outside GooeyPi; use the harness directly. Bounded exact-definition removal remains available when supported.'
+export const LOCAL_MCP_STATE_UNAVAILABLE_DETAIL = 'This local MCP definition uses a key AncoderWork cannot safely enable or disable. Its state is managed outside AncoderWork; use the harness directly. Bounded exact-definition removal remains available when supported.'
 
 /** Exact MCP map keys above this limit stay visible but are not app-removable. */
 export const MAX_MCP_DEFINITION_KEY_LENGTH = 1_024

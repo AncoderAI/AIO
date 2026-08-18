@@ -489,7 +489,7 @@ describe('PluginService MCP connections', () => {
       { name: 'remote', scope: 'user', type: 'sse', url: 'https://mcp.example/sse' } as never,
       undefined,
       { harness: 'omp', agentName: 'OMP' },
-    )).rejects.toThrow(/managed outside GooeyPi/)
+    )).rejects.toThrow(/managed outside AncoderWork/)
     expect(existsSync(settingsPath)).toBe(false)
   })
 
@@ -521,7 +521,7 @@ describe('PluginService MCP connections', () => {
       { type: 'stdio', command: 'mcp-local', url: 42 },
     ] as const) {
       await expect(service.connectMcp({ name: 'remote', scope: 'user', ...input } as never))
-        .rejects.toThrow('Network MCP servers are managed outside GooeyPi')
+        .rejects.toThrow('Network MCP servers are managed outside AncoderWork')
       expect(existsSync(settingsPath)).toBe(false)
     }
   })
@@ -581,17 +581,17 @@ describe('PluginService MCP connections', () => {
       enabled: true,
       availability: {
         available: false,
-        detail: expect.stringContaining('managed outside GooeyPi'),
+        detail: expect.stringContaining('managed outside AncoderWork'),
       },
     })
 
     const original = readFileSync(settingsPath, 'utf8')
     await expect(service.setMcpEnabled({ name: 'remote', scope: 'user', enabled: false }))
-      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside GooeyPi') })
+      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside AncoderWork') })
     await expect(service.mutateCapability({ kind: 'mcp', action: 'enable', name: 'remote', scope: 'user' }))
-      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside GooeyPi') })
+      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside AncoderWork') })
     await expect(service.mutateCapability({ kind: 'mcp', action: 'disable', name: 'remote', scope: 'user' }))
-      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside GooeyPi') })
+      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside AncoderWork') })
     expect(readFileSync(settingsPath, 'utf8')).toBe(original)
   })
 
@@ -786,7 +786,7 @@ describe('PluginService MCP connections', () => {
     writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({ mcpServers: { existing: { type: 'stdio', command: 'safe' } } }))
     const service = new PluginService(null, async (path) => resolve(path), { agentDir, harness: 'omp' })
 
-    await expect(service.connectMcp({ name: 'secret', scope: 'user', type: 'http', url: 'https://token@example.test/mcp' })).rejects.toThrow(/managed outside GooeyPi/)
+    await expect(service.connectMcp({ name: 'secret', scope: 'user', type: 'http', url: 'https://token@example.test/mcp' })).rejects.toThrow(/managed outside AncoderWork/)
     const duplicate = await service.connectMcp({ name: 'existing', scope: 'user', type: 'stdio', command: 'other' })
     expect(duplicate.ok).toBe(false)
     expect(JSON.parse(readFileSync(join(agentDir, 'mcp.json'), 'utf8')).mcpServers.existing.command).toBe('safe')
@@ -961,7 +961,7 @@ describe('PluginService OMP parity', () => {
     expect(catalog.skills.some((item) => item.name === 'transitive-only')).toBe(false)
     expect(catalog.skills).toContainEqual(expect.objectContaining({
       name: 'docs', kind: 'mcp', location: 'user',
-      availability: { available: false, detail: expect.stringContaining('managed outside GooeyPi') },
+      availability: { available: false, detail: expect.stringContaining('managed outside AncoderWork') },
     }))
     expect(catalog.skills).toContainEqual(expect.objectContaining({ name: 'files', kind: 'mcp', location: 'project' }))
   })
@@ -975,9 +975,9 @@ describe('PluginService OMP parity', () => {
     const service = new PluginService(null, async (path) => realpathSync(path), { agentDir, harness: 'omp' })
 
     await expect(service.connectMcp({ name: 'docs:remote', scope: 'user', type: 'http', url: 'https://docs.example/mcp', auth: 'oauth' }))
-      .rejects.toThrow(/managed outside GooeyPi/)
+      .rejects.toThrow(/managed outside AncoderWork/)
     await expect(service.connectMcp({ name: 'stream', scope: 'user', type: 'sse', url: 'https://docs.example/sse' } as never))
-      .rejects.toThrow(/managed outside GooeyPi/)
+      .rejects.toThrow(/managed outside AncoderWork/)
     const user = await service.connectMcp({ name: 'local', scope: 'user', type: 'stdio', command: 'mcp-local' })
     const projectResult = await service.connectMcp({ name: 'files', scope: 'project', projectPath: project, type: 'stdio', command: 'npx', args: ['-y', 'server'] })
     await expect(service.connectMcp({ name: 'invalid name', scope: 'user', type: 'stdio', command: 'npx' })).rejects.toThrow(/unsupported characters/)

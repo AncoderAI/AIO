@@ -140,7 +140,7 @@ export function verifyPackage(target, architecture, { unpackedOnly = false, mode
     const installer = artifacts.find((name) => name.endsWith('.exe'))
     if (!installer) throw new Error('Windows installer is missing')
     assertValidAuthenticode(join(outputDirectory, installer))
-    assertValidAuthenticode(join(app, 'GooeyPi.exe'))
+    assertValidAuthenticode(join(app, 'AncoderWork.exe'))
   }
   const scope = unpackedOnly ? 'unpacked directory build' : 'installable artifacts'
   const signature = !unpackedOnly && target === 'win' && mode === 'public' ? ', and valid Authenticode signatures' : ''

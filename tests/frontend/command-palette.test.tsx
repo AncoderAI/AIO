@@ -17,7 +17,7 @@ vi.mock('../../src/hooks/useAppSettings', async (importOriginal) => {
     ...actual,
     useAppSettings(options: Parameters<typeof actual.useAppSettings>[0]) {
       const state = actual.useAppSettings(options)
-      return { ...state, settings: { ...state.settings, activeHarness: harnessState.activeHarness } }
+      return { ...state, settings: { ...state.settings, activeHarness: harnessState.activeHarness, locale: 'en' } }
     },
   }
 })

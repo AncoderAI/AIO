@@ -62,7 +62,7 @@ describe('JsonStateStore', () => {
     expect(new JsonStateStore(path).getSettings().locale).toBe('zh-CN')
 
     writeFileSync(path, JSON.stringify({ version: 4, projects: [], settings: { ...settings, locale: 'fr' }, archivedSessions: [], dismissedProjectPaths: [], schedules: [] }))
-    expect(new JsonStateStore(path).getSettings().locale).toBe('system')
+    expect(new JsonStateStore(path).getSettings().locale).toBe('zh-CN')
   })
 
   it('serializes concurrent updates without losing data', async () => {
@@ -479,7 +479,7 @@ describe('JsonStateStore', () => {
     expect(() => store.getProjects()).toThrow(UnsupportedStateVersionError)
     expect(() => store.getArchivedSessions()).toThrow(UnsupportedStateVersionError)
     await expect(store.ready()).rejects.toBeInstanceOf(UnsupportedStateVersionError)
-    await expect(store.ready()).rejects.toThrow(/version 99.*newer.*version 4.*upgrade GooeyPi/i)
+    await expect(store.ready()).rejects.toThrow(/version 99.*newer.*version 4.*upgrade AncoderWork/i)
     await expect(store.update(mutator)).rejects.toBeInstanceOf(UnsupportedStateVersionError)
     expect(mutator).not.toHaveBeenCalled()
     await store.beginShutdown()

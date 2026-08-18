@@ -119,17 +119,17 @@ function HarnessMark({ harness, size }: { harness: HarnessId; size: number }) {
 function updateControlCopy(state: AppUpdateState): { label: string; title: string } {
   const version = state.version ? ` ${state.version}` : ''
   switch (state.phase) {
-    case 'checking': return { label: 'Checking for updates', title: 'Checking GitHub Releases for a new GooeyPi version' }
-    case 'available': return { label: `Download${version}`, title: `Download and restart GooeyPi${version}` }
+    case 'checking': return { label: 'Checking for updates', title: 'Checking GitHub Releases for a new AncoderWork version' }
+    case 'available': return { label: `Download${version}`, title: `Download and restart AncoderWork${version}` }
     case 'downloading': return {
       label: state.percent === undefined ? `Downloading${version}` : `Downloading${version} · ${state.percent}%`,
-      title: `Downloading GooeyPi${version}`,
+      title: `Downloading AncoderWork${version}`,
     }
-    case 'downloaded': return { label: `Restart for${version}`, title: `Restart GooeyPi and install version${version}` }
-    case 'not-available': return { label: 'GooeyPi is up to date', title: 'Check again for a new GooeyPi release' }
+    case 'downloaded': return { label: `Restart for${version}`, title: `Restart AncoderWork and install version${version}` }
+    case 'not-available': return { label: 'AncoderWork is up to date', title: 'Check again for a new AncoderWork release' }
     case 'error': return { label: version ? `Retry update${version}` : 'Retry update', title: state.message ?? 'Update failed — try checking again' }
     case 'unsupported': return { label: 'Automatic updates', title: state.message ?? 'Automatic updates are available in installed builds' }
-    default: return { label: 'Release updates', title: 'Check for a new GooeyPi release' }
+    default: return { label: 'Release updates', title: 'Check for a new AncoderWork release' }
   }
 }
 
@@ -137,22 +137,22 @@ function updateControlCopy(state: AppUpdateState): { label: string; title: strin
 function updateAnnouncement(state: AppUpdateState): string {
   const version = state.version ? ` ${state.version}` : ''
   switch (state.phase) {
-    case 'available': return `GooeyPi update${version} is available`
-    case 'downloading': return `Downloading GooeyPi update${version}`
-    case 'downloaded': return `GooeyPi update${version} is ready to install`
-    case 'error': return `GooeyPi update failed. ${state.message ?? 'Try again.'}`
+    case 'available': return `AncoderWork update${version} is available`
+    case 'downloading': return `Downloading AncoderWork update${version}`
+    case 'downloaded': return `AncoderWork update${version} is ready to install`
+    case 'error': return `AncoderWork update failed. ${state.message ?? 'Try again.'}`
     default: return ''
   }
 }
 
 function updateConfirmCopy(state: AppUpdateState): { title: string; body: string } {
   if (state.phase === 'downloaded') return {
-    title: 'Restart GooeyPi to install the update?',
-    body: 'GooeyPi will close and restart to finish installing the update.',
+    title: 'Restart AncoderWork to install the update?',
+    body: 'AncoderWork will close and restart to finish installing the update.',
   }
   return {
-    title: 'Download and Restart GooeyPi?',
-    body: 'GooeyPi will download the update, close, and restart when it is ready.',
+    title: 'Download and Restart AncoderWork?',
+    body: 'AncoderWork will download the update, close, and restart when it is ready.',
   }
 }
 

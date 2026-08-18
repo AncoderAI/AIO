@@ -660,7 +660,7 @@ test.describe('Prime Work desktop smoke', () => {
       return { found: Boolean(parent), parent: parent?.label, platform: process.platform }
     })
     expect(updateMenu.found).toBe(true)
-    expect(updateMenu.parent).toBe(updateMenu.platform === 'darwin' ? 'GooeyPi' : 'Help')
+    expect(updateMenu.parent).toBe(updateMenu.platform === 'darwin' ? 'AncoderWork' : 'Help')
     await expect(page.evaluate(() => window.prime.updates.getState())).resolves.toMatchObject({ phase: 'unsupported' })
     await expect.poll(() => app!.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().every((window) => !window.isVisible()))).toBe(true)
     await expect(page.getByRole('button', { name: 'Prime Work — switch harness' })).toBeVisible()
@@ -1325,10 +1325,10 @@ test.describe('Prime Work desktop smoke', () => {
         await expect(addDialog.getByText('Add MCP', { exact: true })).toBeVisible()
         await expect(addDialog.getByText('Add Package', { exact: true })).toBeVisible()
         await expect(addDialog.getByText('Add Extension', { exact: true })).toBeVisible()
-        await expect(addDialog.getByText(/Not every third-party package, plugin, or extension will work in GooeyPi/)).toBeVisible()
+        await expect(addDialog.getByText(/Not every third-party package, plugin, or extension will work in AncoderWork/)).toBeVisible()
         const addMcp = addDialog.getByRole('button', { name: /Add MCP/ })
         await expect(addMcp).toBeDisabled()
-        await expect(addMcp).toContainText('Prime MCP setup is managed outside GooeyPi')
+        await expect(addMcp).toContainText('Prime MCP setup is managed outside AncoderWork')
         await expect(addDialog.getByText('Server URL', { exact: true })).toHaveCount(0)
         await expect(addDialog.getByText('Authentication', { exact: true })).toHaveCount(0)
         await addDialog.getByRole('button', { name: 'Close' }).click()
@@ -2040,8 +2040,8 @@ test.describe('Prime Work desktop smoke', () => {
       const originalBuildFromTemplate = Menu.buildFromTemplate.bind(Menu)
       Menu.buildFromTemplate = ((template) => {
         const items = template as Array<{ label?: string; type?: string; click?: () => void }>
-        if (items.map((item) => item.label ?? item.type).join('|') === 'Open GooeyPi|separator|Settings...|Quit') {
-          scope.__trayOpen = items.find((item) => item.label === 'Open GooeyPi')?.click
+        if (items.map((item) => item.label ?? item.type).join('|') === 'Open AncoderWork|separator|Settings...|Quit') {
+          scope.__trayOpen = items.find((item) => item.label === 'Open AncoderWork')?.click
         }
         return originalBuildFromTemplate(template)
       }) as typeof Menu.buildFromTemplate
@@ -2080,7 +2080,7 @@ test.describe('Prime Work desktop smoke', () => {
       const originalBuildFromTemplate = Menu.buildFromTemplate.bind(Menu)
       Menu.buildFromTemplate = ((template) => {
         const items = template as Array<{ label?: string; type?: string }>
-        if (items.map((item) => item.label ?? item.type).join('|') === 'Open GooeyPi|separator|Settings...|Quit') {
+        if (items.map((item) => item.label ?? item.type).join('|') === 'Open AncoderWork|separator|Settings...|Quit') {
           process.getBuiltinModule('node:fs').appendFileSync(markerPath, 'tray\n')
         }
         return originalBuildFromTemplate(template)
@@ -2106,9 +2106,9 @@ test.describe('Prime Work desktop smoke', () => {
     await stubCloseDialog(app!)
 
     const runningPrompt = {
-      message: 'Close GooeyPi while an agent is running?',
+      message: 'Close AncoderWork while an agent is running?',
       detail: 'An agent run is still in progress and will be stopped.',
-      buttons: ['Cancel', 'Close GooeyPi'],
+      buttons: ['Cancel', 'Close AncoderWork'],
     }
     await app!.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]?.close() })
     await expect.poll(() => closePrompts(app!)).toEqual([runningPrompt])
@@ -2137,7 +2137,7 @@ test.describe('Prime Work desktop smoke', () => {
       const originalBuildFromTemplate = Menu.buildFromTemplate.bind(Menu)
       Menu.buildFromTemplate = ((template) => {
         const items = template as Array<{ label?: string; type?: string; click?: () => void }>
-        if (items.map((item) => item.label ?? item.type).join('|') === 'Open GooeyPi|separator|Settings...|Quit') {
+        if (items.map((item) => item.label ?? item.type).join('|') === 'Open AncoderWork|separator|Settings...|Quit') {
           scope.__trayQuit = items.find((item) => item.label === 'Quit')?.click
         }
         return originalBuildFromTemplate(template)
@@ -2170,9 +2170,9 @@ test.describe('Prime Work desktop smoke', () => {
     expect(processIsAlive(runtimePid)).toBe(true)
 
     const runningPrompt = {
-      message: 'Close GooeyPi while an agent is running?',
+      message: 'Close AncoderWork while an agent is running?',
       detail: 'An agent run is still in progress and will be stopped.',
-      buttons: ['Cancel', 'Close GooeyPi'],
+      buttons: ['Cancel', 'Close AncoderWork'],
     }
     await app!.evaluate(() => {
       const quit = (globalThis as { __trayQuit?: () => void }).__trayQuit

@@ -1,15 +1,18 @@
 {
-  "name": "gooeypi",
-  "version": "1.1.11",
+  "name": "ancoder-work",
+  "version": "0.1.0",
   "private": true,
-  "description": "A desktop workspace for Pi, OMP, and Prime Agent",
+  "description": "A skill-first desktop workspace for oh-my-pi (OMP)",
   "main": "out/main/index.js",
-  "desktopName": "gooeypi.desktop",
+  "desktopName": "ancoderwork.desktop",
   "author": {
-    "name": "GooeyPi contributors",
-    "email": "42459108+am-will@users.noreply.github.com"
+    "name": "AncoderWork contributors"
   },
-  "homepage": "https://github.com/am-will/gooey-pi",
+  "homepage": "https://github.com/AncoderAI/AncoderWork",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AncoderAI/AncoderWork.git"
+  },
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -73,8 +76,8 @@
     "vitest": "^4.1.10"
   },
   "build": {
-    "appId": "app.gooeypi.desktop",
-    "productName": "GooeyPi",
+    "appId": "ai.ancoder.work",
+    "productName": "AncoderWork",
     "asar": {
       "smartUnpack": false
     },
@@ -107,7 +110,7 @@
     },
     "linux": {
       "category": "Development",
-      "synopsis": "A desktop workspace for Pi, OMP, and Prime Agent",
+      "synopsis": "A skill-first desktop workspace for oh-my-pi (OMP)",
       "syncDesktopName": true,
       "target": [
         "AppImage",
@@ -152,8 +155,8 @@
     },
     "publish": {
       "provider": "github",
-      "owner": "am-will",
-      "repo": "gooey-pi"
+      "owner": "AncoderAI",
+      "repo": "AncoderWork"
     },
     "afterPack": "scripts/release/after-pack.cjs",
     "extraResources": [
@@ -170,10 +173,10 @@
       "en-US"
     ],
     "appx": {
-      "applicationId": "GooeyPi",
-      "identityName": "GooeyPi",
-      "publisherDisplayName": "GooeyPi",
-      "displayName": "GooeyPi",
+      "applicationId": "AncoderWork",
+      "identityName": "AncoderWork",
+      "publisherDisplayName": "AncoderWork",
+      "displayName": "AncoderWork",
       "backgroundColor": "#171716",
       "languages": [
         "en-US"

@@ -254,7 +254,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     const mcpCommand = parseMcpCommand(prompt, commandHarness)
     if (mcpCommand?.type === 'authenticate') {
       const target = mcpCommand.server ? ` to sign in to ${mcpCommand.server}` : ' to authenticate network MCP servers'
-      setToast(`Network MCP authentication is managed outside GooeyPi. Use ${HARNESS_AGENT_NAMES[commandHarness]} directly${target}.`)
+      setToast(`Network MCP authentication is managed outside AncoderWork. Use ${HARNESS_AGENT_NAMES[commandHarness]} directly${target}.`)
       return
     }
     const currentWorkspace = workspace.workspaceRef.current
@@ -358,7 +358,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
         if (!activeRuntime) {
           workspace.attachRuntime(undefined, generation)
           if (images.length > 0 && selected.sessionFile && selectedSession?.status === 'running') {
-            throw new Error('Image attachments cannot be queued while this session is active outside GooeyPi. Wait for it to finish, then try again.')
+            throw new Error('Image attachments cannot be queued while this session is active outside AncoderWork. Wait for it to finish, then try again.')
           }
           activeRuntime = await bridge.agent.start({ cwd: selected.cwd, sessionPath: selected.sessionFile, model: provider.model === 'auto' ? undefined : provider.model, thinking: provider.effort, fast: provider.fast, harness: activeHarness })
           startedRuntime = true
