@@ -323,11 +323,28 @@ Electron 窗口），已通过 8 个 omp-installer 单元测试（真实 GitHub 
 
 ---
 
-### S6 · 打磨与 0.1.0 发布（3 天）
+### S6 · 打磨与 0.1.0 发布（3 天）—— 🔶 能自动化的部分已完成，签名发布留给你手动做
 
-- 中文用户指南 + FAQ。
-- 崩溃与错误上报路径（上游有 `crash-guard.ts`）。
-- 三平台 release 产物与 SHA-256 摘要。
+- ✅ **中文用户指南 + FAQ**：[`docs/user-guide-zh.md`](../user-guide-zh.md)，覆盖首启向导
+  每一步、日常使用、常见问题。技能相关章节严格按 S4 的诚实语义写，没有重复早前文档
+  里已经证伪的"多来源优先级"描述。
+- ✅ **崩溃与错误上报路径**：`electron/main/crash-guard.ts` 从 fork 基线就存在，本次
+  核对了它已经正确改用 `AncoderWork fatal ...` 前缀（S2 阶段完成的改名），日志写入
+  `app.getPath('userData')/crash.log`，有完整测试覆盖（`tests/backend/crash-guard.test.ts`），
+  不需要额外开发。
+- ⏳ **三平台 release 产物与 SHA-256 摘要**：产出机制本身已经在
+  `scripts/release/prepare-github-release.mjs` 里实现好了（打包完会为每个产物算
+  SHA-256 并写一份 `SHA256SUMS.txt`，和 `omp-installer.ts` 校验 omp 二进制用的是同一套
+  约定）。**没有在本次会话里实际执行** `npm run package:mac/linux/win`——真正产出
+  可分发的安装包需要真实的 Apple 开发者签名证书和（Windows 侧）Authenticode 证书，
+  这些凭据不存在于当前环境，而且"产出并可能公开发布的安装包"本身就是一个需要你
+  知情、按你自己的节奏来做的动作，不适合在没有凭据、也没有你在场确认的情况下由我
+  自动跑完。等你配置好签名身份后，跑 `npm run release:verify` 走一遍完整校验，
+  再用 `npm run package:mac`（以及 `:linux`/`:win`）产出三平台安装包即可——脚本、
+  校验、体积预算全都已经就位，只差真实凭据这一步。
+
+**整体验收**：`npm run typecheck && npm test && npm run check` 全绿（已确认，
+`npm run check` 现在是本会话开始以来第一次零警告零错误）。
 
 ---
 
