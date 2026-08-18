@@ -161,7 +161,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: gooeypi-public-macos-${{ matrix.arch }}
+          name: ancoderwork-public-macos-${{ matrix.arch }}
           path: |
             release/mac/${{ matrix.arch }}/*.dmg
             release/mac/${{ matrix.arch }}/*.zip
@@ -207,7 +207,7 @@ jobs:
       - run: npm run package:linux -- --skip-verify --arch ${{ matrix.arch }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: gooeypi-public-linux-${{ matrix.arch }}
+          name: ancoderwork-public-linux-${{ matrix.arch }}
           path: |
             release/linux/${{ matrix.arch }}/*.AppImage
             release/linux/${{ matrix.arch }}/*.deb
@@ -244,14 +244,14 @@ jobs:
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
-          GOOEYPI_WINDOWS_CERT_SUBJECT: ${{ vars.GOOEYPI_WINDOWS_CERT_SUBJECT }}
-          GOOEYPI_WINDOWS_CERT_THUMBPRINT: ${{ vars.GOOEYPI_WINDOWS_CERT_THUMBPRINT }}
+          ANCODERWORK_WINDOWS_CERT_SUBJECT: ${{ vars.ANCODERWORK_WINDOWS_CERT_SUBJECT }}
+          ANCODERWORK_WINDOWS_CERT_THUMBPRINT: ${{ vars.ANCODERWORK_WINDOWS_CERT_THUMBPRINT }}
       - name: Build unsigned Windows packages for beta distribution
         if: (github.event_name == 'workflow_dispatch' && inputs.include_windows_unsigned && !inputs.include_windows) || (github.event_name == 'push' && vars.RELEASE_WINDOWS_UNSIGNED_ENABLED == 'true' && vars.RELEASE_WINDOWS_ENABLED != 'true')
         run: npm run package:win:local-qa -- --skip-verify
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: gooeypi-public-windows
+          name: ancoderwork-public-windows
           path: |
             release/win/**/*.exe
             release/win/**/*.zip
@@ -296,7 +296,7 @@ jobs:
       - run: npm run release:preflight:toolchain
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
-          pattern: gooeypi-public-*
+          pattern: ancoderwork-public-*
           path: downloaded-release-artifacts
       - name: Select release assets and generate SHA-256 checksums
         run: |
@@ -330,7 +330,7 @@ jobs:
               --fail-on-no-commits \
               --generate-notes \
               --notes "Every installer and archive is covered by SHA256SUMS.txt and GitHub build-provenance attestations." \
-              --title "GooeyPi ${RELEASE_TAG#v}" \
+              --title "AncoderWork ${RELEASE_TAG#v}" \
               --latest
           fi
         env:

@@ -84,6 +84,7 @@ npm run typecheck && npm test && npm run check
 | --- | --- |
 | [使用指南](docs/user-guide-zh.md) | 面向最终用户：首启向导、日常使用、常见问题 FAQ |
 | [开发迭代实施计划](docs/ancoder/ITERATION_PLAN.md) | Sprint 划分、验收条件、每个 Sprint 的实际完成情况 |
+| [发布配置指南](docs/ancoder/RELEASE_SETUP.md) | 打 tag 自动发布流程、签名证书与 secrets 配置清单 |
 | [设计规范](docs/ancoder/design-system.md) | 配色、布局、组件规则（DSH 风格取样） |
 | [裁剪方案](docs/ancoder/trim-plan.md) | 三后端收敛为 omp 单后端的执行方案 |
 | [上游 README](docs/ancoder/upstream-README.md) | 保留的 gooey-pi 原始说明，供对照 |
