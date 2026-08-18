@@ -54,16 +54,46 @@ git push origin main --tags
 - 每个团队的 Developer ID Application 证书数量有上限（目前 5 个），且**吊销会导致已发布的
   旧版本失效**，所以不要反复创建、删除。
 
-用 fastlane 创建（本机已装 fastlane 2.237.0）：
+#### 方式 A：App Store Connect API Key（推荐，无需密码与 2FA）
+
+fastlane 的 `cert` 支持用 API Key 认证，全程非交互，也不必把 Apple ID 密码交给任何工具。
+
+1. 打开 [App Store Connect → 用户和访问 → 集成 → App Store Connect API](https://appstoreconnect.apple.com/access/integrations/api)
+2. 生成一个密钥，角色选 **Admin**（权限不足无法签发证书）
+3. 下载 `.p8` 文件——**只能下载一次**，记好 Key ID 与 Issuer ID
+4. 把 `.p8` 放到一个稳定路径，例如 `~/.appstoreconnect/AuthKey_XXXXXXXX.p8`
+
+然后创建证书（把三个占位符换成你的实际值）：
 
 ```bash
-fastlane run get_certificate development:false type:developer_id_application username:301063915@qq.com team_id:R9G6NSM985
+fastlane run get_certificate type:developer_id_application team_id:R9G6NSM985 api_key_path:~/.appstoreconnect/key.json
 ```
 
-或在网页端手动创建：developer.apple.com → Certificates → `+` → **Developer ID Application** →
+其中 `key.json` 是 fastlane 的 API Key 描述文件，格式：
+
+```json
+{
+  "key_id": "XXXXXXXXXX",
+  "issuer_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+  "key": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
+  "in_house": false
+}
+```
+
+#### 方式 B：Apple ID 密码 + 2FA（交互式）
+
+```bash
+fastlane run get_certificate type:developer_id_application username:301063915@qq.com team_id:R9G6NSM985
+```
+
+会提示输入 Apple ID 密码并做一次 2FA 验证。
+
+#### 方式 C：网页端手动创建
+
+developer.apple.com → Certificates → `+` → **Developer ID Application** →
 按提示用「钥匙串访问 → 证书助理 → 从证书颁发机构请求证书」生成 CSR 上传 → 下载 `.cer` 双击导入。
 
-导入后确认它出现了：
+无论哪种方式，导入后确认它出现了：
 
 ```bash
 security find-identity -v -p codesigning | grep "Developer ID Application"
