@@ -148,7 +148,17 @@ curl -fsSL https://omp.sh/install | sh
 - i18n 默认中文（上游有 `src/lib/i18n.tsx`，已具备框架）。
 - 窗口标题、关于面板、错误文案里的 GooeyPi / Prime Work 字样清理干净。
 
-**验收**：`npm run package:mac` 能产出 DMG，应用名与图标正确，启动无残留品牌字样。
+**状态：✅ 机械/文案部分已完成**（package.json 全字段改名、图标重绘并通过防篡改
+测试、GooeyPi 吉祥物与残留字样清理、NOTICE.md 已在更早阶段就位、i18n 默认切至
+zh-CN，全部通过 `typecheck && test && check`）。
+
+**未验证**：`npm run package:mac` 需要真实的 Apple 开发者签名/公证凭据，属于
+需要人工在本机（配置好签名证书后）执行并检查产物的步骤，不在自动化范围内。
+
+**有意未动**（内部标识，用户不可见，改名成本大于收益，留作后续任务）：
+`prime-work://` 自定义协议名、`prime-work-state*.json` 状态文件名、
+`window.prime` contextBridge 全局名、`PRIME_WORK_*`/`GOOEYPI_*` 环境变量名、
+`.gooeypi` 设置锁文件后缀、`gooeypi-ask-user` 技能 id。
 
 ---
 
