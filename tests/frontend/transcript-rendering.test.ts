@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { Transcript } from '../../src/components/Transcript'
 import { replayPrimeEvents } from '../../src/lib/events/reduce'
-import type { TranscriptMessage } from '../../src/types/api'
+import type { SkillRecord, TranscriptMessage } from '../../src/types/api'
 
 vi.mock('../../src/components/ui', async () => {
   const actual = await vi.importActual<typeof import('../../src/components/ui')>('../../src/components/ui')
@@ -14,12 +14,13 @@ vi.mock('../../src/components/ui', async () => {
 const git = { isRepo: false, files: [] }
 const noop = () => undefined
 
-function render(messages: TranscriptMessage[], active = false, showTools = true): string {
+function render(messages: TranscriptMessage[], active = false, showTools = true, skills: SkillRecord[] = []): string {
   return renderToStaticMarkup(createElement(Transcript, {
     messages,
     git,
     active,
     showTools,
+    skills,
     onOpenChanges: noop,
     onSuggestion: noop,
   }))
@@ -346,4 +347,48 @@ describe('transcript rendering', () => {
     expect(html).not.toContain('message--system')
   })
 
+  it('flags a completed turn that touched a known skill file with a best-effort hit card', () => {
+    const skills: SkillRecord[] = [{
+      id: 'reviewer-skill', name: 'reviewer', description: '', kind: 'skill', location: 'user', enabled: true,
+      path: '/home/user/.omp/skills/reviewer/SKILL.md',
+    }]
+    const html = render([{
+      id: 'used-skill',
+      role: 'assistant',
+      timestamp: 1_000,
+      completedAt: 2_000,
+      parts: [
+        { type: 'toolCall', id: 'tool-1', name: 'read', args: { path: '/home/user/.omp/skills/reviewer/checklist.md' } },
+        { type: 'toolResult', name: 'read', text: 'done' },
+        { type: 'text', text: 'Applied the checklist.' },
+      ],
+    }], false, false, skills)
+
+    expect(html).toContain('skill-hit-card')
+    expect(html).toContain('Possibly used reviewer')
+  })
+
+  it('does not render a skill-hit card while a turn is still streaming or when nothing matched', () => {
+    const skills: SkillRecord[] = [{
+      id: 'reviewer-skill', name: 'reviewer', description: '', kind: 'skill', location: 'user', enabled: true,
+      path: '/home/user/.omp/skills/reviewer/SKILL.md',
+    }]
+    const streaming = render([{
+      id: 'active',
+      role: 'assistant',
+      timestamp: 1_000,
+      streaming: true,
+      parts: [{ type: 'toolCall', id: 'tool-1', name: 'read', args: { path: '/home/user/.omp/skills/reviewer/checklist.md' } }],
+    }], true, false, skills)
+    expect(streaming).not.toContain('skill-hit-card')
+
+    const noMatch = render([{
+      id: 'unrelated',
+      role: 'assistant',
+      timestamp: 1_000,
+      completedAt: 2_000,
+      parts: [{ type: 'toolCall', id: 'tool-1', name: 'read', args: { path: '/tmp/unrelated.txt' } }],
+    }], false, false, skills)
+    expect(noMatch).not.toContain('skill-hit-card')
+  })
 })

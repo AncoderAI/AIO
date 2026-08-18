@@ -33,6 +33,7 @@
 .message--assistant { display: grid; grid-template-columns: 26px minmax(0, 1fr); gap: 12px; }
 .assistant-mark { padding-top: 1px; }
 .message__content { min-width: 0; font-size: 14px; line-height: 1.62; }
+.skill-hit-card { display: inline-flex; align-items: center; gap: 5px; margin-bottom: 8px; padding: 3px 8px; border-radius: 999px; color: var(--accent); background: var(--accent-bg); font-size: 10.5px; font-weight: 550; cursor: help; }
 .prose { margin: 0 0 15px; white-space: normal; overflow-wrap: anywhere; }
 .prose:last-child { margin-bottom: 0; }
 .prose > :first-child { margin-top: 0; }

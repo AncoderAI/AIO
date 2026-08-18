@@ -1,6 +1,6 @@
-import { Fragment, memo, useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronDown, ChevronRight, Copy, Target } from 'lucide-react'
-import type { HarnessId, MessagePart, TranscriptMessage } from '@/types/api'
+import { Fragment, memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Check, ChevronDown, ChevronRight, Copy, Target, WandSparkles } from 'lucide-react'
+import type { HarnessId, MessagePart, SkillRecord, TranscriptMessage } from '@/types/api'
 import { splitAnnotationBlock } from '@/lib/browser-annotations'
 import { splitCapabilityRouting } from '@/lib/capability-mentions'
 import { routedSessionReferences, splitSessionRouting, type RoutedSessionReference } from '@/lib/session-mentions'
@@ -8,6 +8,7 @@ import { splitTerminalContextBlock } from '@/lib/terminal-context'
 import { writeClipboardText } from '@/lib/clipboard'
 import { boundText } from '@/lib/render-bounds'
 import { HARNESS_SHORT_NAMES } from '@/lib/harness'
+import { detectSkillHits } from '@/lib/skill-hits'
 import { MarkdownText } from '../MarkdownText'
 import { OmpMark } from '../ui'
 import { InlineText } from './syntax'
@@ -104,8 +105,19 @@ function AssistantHarnessMark({ harness, size = 24 }: { harness: HarnessId; size
   return <Mark size={size} />
 }
 
+function SkillHitCard({ skills }: { skills: SkillRecord[] }) {
+  if (!skills.length) return null
+  return (
+    <div className="skill-hit-card" title="Best-effort match against files this response touched. Not a guarantee the skill's instructions were followed.">
+      <WandSparkles size={12} />
+      <span>Possibly used {skills.map((skill) => skill.name).join(', ')}</span>
+    </div>
+  )
+}
+
 export const AssistantMessage = memo(
-  function AssistantMessage({ message, harness = 'omp', showReasoning, showTools }: { message: TranscriptMessage; harness?: HarnessId; showReasoning: boolean; showTools: boolean }) {
+  function AssistantMessage({ message, harness = 'omp', showReasoning, showTools, skills = [] }: { message: TranscriptMessage; harness?: HarnessId; showReasoning: boolean; showTools: boolean; skills?: SkillRecord[] }) {
+    const skillHits = useMemo(() => detectSkillHits(message.parts, skills), [message.parts, skills])
     const isActivity = (part: MessagePart) => part.type === 'thinking' || part.type === 'toolCall' || part.type === 'toolResult' || part.type === 'agentMessage' || part.type === 'compaction'
     const isCoreActivity = (part: MessagePart) => part.type === 'thinking' || part.type === 'toolCall' || part.type === 'toolResult' || part.type === 'compaction'
     const firstActivity = message.parts.findIndex(isActivity)
@@ -135,6 +147,7 @@ export const AssistantMessage = memo(
           <AssistantHarnessMark harness={harness} />
         </div>
         <div className="message__content">
+          {!message.streaming ? <SkillHitCard skills={skillHits} /> : null}
           {renderNarrative(before, 'before', message.streaming)}
           {hasVisibleActivity ? (
             <WorkDisclosure message={message} parts={work} showReasoning={showReasoning} showTools={showTools} />
@@ -152,7 +165,7 @@ export const AssistantMessage = memo(
       </article>
     )
   },
-  (previous, next) => previous.message === next.message && previous.harness === next.harness && previous.showReasoning === next.showReasoning && previous.showTools === next.showTools,
+  (previous, next) => previous.message === next.message && previous.harness === next.harness && previous.showReasoning === next.showReasoning && previous.showTools === next.showTools && previous.skills === next.skills,
 )
 
 function SessionReferenceText({ text, references, onOpen }: { text: string; references: RoutedSessionReference[]; onOpen?(sessionId: string, harness: HarnessId): void }) {
