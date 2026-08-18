@@ -1034,3 +1034,82 @@ describe('PluginService OMP parity', () => {
   })
 })
 
+describe('PluginService skill documents', () => {
+  it('reads a discovered skill\'s frontmatter, body, and sibling files', async () => {
+    const root = temp()
+    const agentDir = join(root, 'agent')
+    const skillDir = join(root, 'skills', 'reviewer')
+    mkdirSync(agentDir)
+    mkdirSync(skillDir, { recursive: true })
+    writeFileSync(join(skillDir, 'SKILL.md'), [
+      '---',
+      'name: reviewer',
+      'description: Reviews pull requests',
+      'globs: "*.ts,*.tsx"',
+      'alwaysApply: false',
+      'disable-model-invocation: true',
+      '---',
+      '',
+      'Full instructions for the reviewer skill.',
+    ].join('\n'))
+    writeFileSync(join(skillDir, 'checklist.md'), '- one\n- two\n')
+    mkdirSync(join(skillDir, 'scripts'))
+    writeFileSync(join(skillDir, 'scripts', 'lint.sh'), '#!/bin/sh\n')
+    const service = new PluginService(null, async (path) => realpathSync(path), { agentDir })
+
+    const catalog = await service.list()
+    const skill = catalog.skills.find((item) => item.name === 'reviewer')
+    expect(skill?.path).toBeDefined()
+
+    const document = await service.readSkillDocument(skill!.path)
+
+    expect(document.frontmatter).toEqual({
+      name: 'reviewer',
+      description: 'Reviews pull requests',
+      globs: '*.ts,*.tsx',
+      alwaysApply: 'false',
+      disableModelInvocation: 'true',
+    })
+    expect(document.body.trim()).toBe('Full instructions for the reviewer skill.')
+    expect(document.truncated).toBe(false)
+    expect(document.baseDir).toBe(realpathSync(skillDir))
+    expect(document.files).toEqual(expect.arrayContaining([
+      { name: 'checklist.md', isDirectory: false, hasNestedSkill: false },
+      { name: 'scripts', isDirectory: true, hasNestedSkill: false },
+    ]))
+  })
+
+  it('flags a subdirectory whose own SKILL.md omp will never discover', async () => {
+    const root = temp()
+    const agentDir = join(root, 'agent')
+    const skillDir = join(root, 'skills', 'grouped')
+    const nestedDir = join(skillDir, 'inner')
+    mkdirSync(agentDir)
+    mkdirSync(nestedDir, { recursive: true })
+    writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: grouped\n---\nOuter skill')
+    writeFileSync(join(nestedDir, 'SKILL.md'), '---\nname: inner\n---\nThis will be silently ignored by omp')
+    const service = new PluginService(null, async (path) => realpathSync(path), { agentDir })
+
+    const catalog = await service.list()
+    const skill = catalog.skills.find((item) => item.name === 'grouped')
+    const document = await service.readSkillDocument(skill!.path)
+
+    expect(document.files).toEqual(expect.arrayContaining([
+      { name: 'inner', isDirectory: true, hasNestedSkill: true },
+    ]))
+  })
+
+  it('rejects reading a file the service never discovered', async () => {
+    const root = temp()
+    const agentDir = join(root, 'agent')
+    const outsideFile = join(root, 'outside.md')
+    mkdirSync(agentDir)
+    writeFileSync(outsideFile, '---\nname: outside\n---\nNot discovered')
+    const service = new PluginService(null, async (path) => realpathSync(path), { agentDir })
+
+    await service.list()
+
+    await expect(service.readSkillDocument(outsideFile)).rejects.toThrow('plugin path was not discovered')
+  })
+})
+

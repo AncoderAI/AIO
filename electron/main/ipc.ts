@@ -261,6 +261,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('plugins:set-mcp-enabled', (_event, input, harness) => { requireHarness(harness); return services.plugins.setMcpEnabled(input) })
   handle('plugins:mutate-capability', (_event, input, harness) => { requireHarness(harness); return services.plugins.mutateCapability(input) })
   handle('plugins:refresh', (_event, harness) => { requireHarness(harness); return services.plugins.refresh() })
+  handle('plugins:read-skill-document', (_event, path, harness) => { requireHarness(harness); return services.plugins.readSkillDocument(path) })
 
   handle('settings:get', () => services.settings.get())
   handle('settings:update', async (_event, patch) => {

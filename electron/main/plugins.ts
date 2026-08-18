@@ -1,12 +1,12 @@
 import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { HarnessId, PluginCatalog, ProcessOutcome, SkillRecord } from '../../src/types/api'
+import type { HarnessId, PluginCatalog, ProcessOutcome, SkillDocument, SkillRecord } from '../../src/types/api'
 import { HARNESSES } from './harness'
 import { createAdmissionQueue, createSingleFlight } from './lib/async'
 import { resolveExecutable, type ExecutableSource } from './process-utils'
 import { requireString } from './validation'
-import { discoverPlugins } from './plugins/catalog'
+import { discoverPlugins, readSkillDocument as readSkillDocumentFromDisk } from './plugins/catalog'
 import { acquireSettingsLock, prepareProjectSettingsPath, removeMcpDefinition, settingsFingerprint, updateMcpSettings, updateMcpState, validateCapabilityMutation, validateMcpConnection, validateMcpStateInput } from './plugins/mcp'
 import type { ProjectSettingsPath } from './plugins/mcp'
 import { executeOmpPluginAction, executeOmpPluginInstall, validatePackageSource } from './plugins/package-execution'
@@ -129,6 +129,10 @@ export class PluginService {
       throw new TypeError('plugin path was not discovered')
     }
     return path
+  }
+
+  async readSkillDocument(pathValue: unknown): Promise<SkillDocument> {
+    return readSkillDocumentFromDisk(this.authorizeReveal(pathValue))
   }
 
   async install(sourceValue: unknown): Promise<ProcessOutcome> {

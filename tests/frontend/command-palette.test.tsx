@@ -86,6 +86,7 @@ const expectedOrder = [
   'Open Projects',
   'Open Activity',
   'Open Capabilities',
+  'Open Skills',
   'Toggle browser',
   'Toggle terminal',
   'Toggle sidebar',

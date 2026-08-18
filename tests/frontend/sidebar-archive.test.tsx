@@ -62,9 +62,9 @@ describe('sidebar project context menu', () => {
     })
 
     const update = container.querySelector('.sidebar__footer .sidebar-update')
-    const settings = container.querySelector('.sidebar__footer button[title="Settings"]')
+    const skills = container.querySelector('.sidebar__footer button[title="Skills"]')
     expect(update).not.toBeNull()
-    expect(update?.nextElementSibling).toBe(settings)
+    expect(update?.nextElementSibling).toBe(skills)
     expect(update?.textContent).toContain('Download 0.2.0')
     expect(update?.querySelector('.lucide-download')).not.toBeNull()
     await press(update!)

@@ -3,7 +3,7 @@ import type { Dir } from 'node:fs'
 import { lstat, opendir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
-import type { HarnessId, PluginCatalog, PluginWarning, SkillRecord } from '../../../src/types/api'
+import type { HarnessId, PluginCatalog, PluginWarning, SkillDocument, SkillDocumentFile, SkillRecord } from '../../../src/types/api'
 import {
   isAppManageableLocalMcpKey,
   isNetworkMcpDefinition,
@@ -66,6 +66,62 @@ async function markdownMetadata(path: string): Promise<{ name?: string; descript
     ?? content.split(/\r?\n/).map((line) => line.trim()).find((line) => line && !line.startsWith('---') && !line.startsWith('#'))
     ?? ''
   return { name, description: description.slice(0, 500) }
+}
+
+async function directoryHasSkillFile(path: string): Promise<boolean> {
+  try {
+    const directory = await opendir(path)
+    for await (const entry of directory) {
+      if (entry.isFile() && entry.name === 'SKILL.md') return true
+    }
+  } catch { /* unreadable, or not a directory */ }
+  return false
+}
+
+const MAX_SKILL_DOCUMENT_FILES = 200
+
+/**
+ * Reads one skill's full markdown document and lists its sibling files for
+ * the detail view. The caller must have already authorized `safePath` (e.g.
+ * via `PluginService.authorizeReveal`) — this function performs no access
+ * control of its own.
+ */
+export async function readSkillDocument(safePath: string): Promise<SkillDocument> {
+  const { content, truncated } = await readAtMost(safePath, MAX_METADATA_BYTES)
+  const frontmatterEnd = content.indexOf('\n---', 3)
+  const frontmatter = content.startsWith('---') ? content.slice(3, frontmatterEnd >= 0 ? frontmatterEnd : 0) : ''
+  const body = content.startsWith('---') && frontmatterEnd >= 0 ? content.slice(frontmatterEnd + 4).replace(/^\r?\n/, '') : content
+  const baseDir = dirname(safePath)
+
+  const files: SkillDocumentFile[] = []
+  try {
+    const directory = await opendir(baseDir)
+    for await (const entry of directory) {
+      if (files.length >= MAX_SKILL_DOCUMENT_FILES) break
+      if (entry.name.startsWith('.') || entry.name === 'SKILL.md' || entry.isSymbolicLink()) continue
+      const isDirectory = entry.isDirectory()
+      // A subdirectory's own SKILL.md is invisible to omp's non-recursive
+      // discovery (only <root>/skills/<name>/SKILL.md is scanned); surfacing
+      // it here is the only place the UI can catch that mistake.
+      const hasNestedSkill = isDirectory ? await directoryHasSkillFile(join(baseDir, entry.name)) : false
+      files.push({ name: entry.name, isDirectory, hasNestedSkill })
+    }
+  } catch { /* directory changed while it was being traversed */ }
+  files.sort((left, right) => (left.isDirectory === right.isDirectory ? left.name.localeCompare(right.name) : left.isDirectory ? -1 : 1))
+
+  return {
+    frontmatter: {
+      name: scalar(frontmatter, 'name'),
+      description: scalar(frontmatter, 'description'),
+      globs: scalar(frontmatter, 'globs'),
+      alwaysApply: scalar(frontmatter, 'alwaysApply') ?? scalar(frontmatter, 'always_apply'),
+      disableModelInvocation: scalar(frontmatter, 'disable-model-invocation'),
+    },
+    body,
+    truncated,
+    baseDir,
+    files,
+  }
 }
 
 function normalizedPackageSlug(source: string): string {

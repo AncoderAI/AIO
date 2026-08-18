@@ -97,7 +97,7 @@ function buildServices() {
     },
     terminals: { ...serviceStub(), killForSession: vi.fn(async () => undefined) },
     git: serviceStub(),
-    plugins: { ...serviceStub(), list: vi.fn(async () => 'omp-plugins'), install: vi.fn(async () => undefined), installExtension: vi.fn(async () => undefined), connectMcp: vi.fn(async () => undefined), setMcpEnabled: vi.fn(async () => undefined), mutateCapability: vi.fn(async () => undefined), refresh: vi.fn(async () => 'omp-plugins') },
+    plugins: { ...serviceStub(), list: vi.fn(async () => 'omp-plugins'), install: vi.fn(async () => undefined), installExtension: vi.fn(async () => undefined), connectMcp: vi.fn(async () => undefined), setMcpEnabled: vi.fn(async () => undefined), mutateCapability: vi.fn(async () => undefined), refresh: vi.fn(async () => 'omp-plugins'), readSkillDocument: vi.fn(async () => 'omp-skill-document') },
     catalog: {
       catalog: vi.fn(async (_force: boolean, disabled: ReadonlySet<string>, disabledModels: ReadonlySet<string>) => catalog(disabled, disabledModels)),
     },
@@ -202,6 +202,8 @@ describe('harness-aware IPC routing', () => {
     expect(harness.services.plugins.mutateCapability).toHaveBeenCalledWith({ name: 'docs', action: 'enable' })
     await harness.invoke('plugins:refresh')
     expect(harness.services.plugins.refresh).toHaveBeenCalledOnce()
+    await expect(harness.invoke('plugins:read-skill-document', '/repo/skills/reviewer/SKILL.md')).resolves.toBe('omp-skill-document')
+    expect(harness.services.plugins.readSkillDocument).toHaveBeenCalledWith('/repo/skills/reviewer/SKILL.md')
   })
 
   it('routes session file operations and disposes browser/terminal state on archive', async () => {

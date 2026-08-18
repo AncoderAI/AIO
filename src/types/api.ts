@@ -6,7 +6,7 @@
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
-export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'settings'
+export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings'
 export type InspectorTab = 'summary' | 'changes' | 'browser' | 'files'
 export type SessionStatus = 'idle' | 'running' | 'waiting' | 'complete' | 'failed' | 'unknown'
 
@@ -270,6 +270,28 @@ export interface PluginWarning {
   message: string
 }
 
+export interface SkillDocumentFile {
+  name: string
+  isDirectory: boolean
+  /** True when this subdirectory itself contains a SKILL.md that omp's non-recursive discovery will never see. */
+  hasNestedSkill: boolean
+}
+
+/** Full contents of one SKILL.md, read on demand for the skill detail view. */
+export interface SkillDocument {
+  frontmatter: {
+    name?: string
+    description?: string
+    globs?: string
+    alwaysApply?: string
+    disableModelInvocation?: string
+  }
+  body: string
+  truncated: boolean
+  baseDir: string
+  files: SkillDocumentFile[]
+}
+
 export interface PluginCatalog {
   skills: SkillRecord[]
   warnings: PluginWarning[]
@@ -523,6 +545,7 @@ export interface PrimeWorkApi {
     setMcpEnabled(input: McpStateInput, harness?: HarnessId): Promise<ProcessOutcome>
     mutateCapability(input: CapabilityMutationInput, harness?: HarnessId): Promise<ProcessOutcome>
     refresh(harness?: HarnessId): Promise<PluginCatalog>
+    readSkillDocument(path: string, harness?: HarnessId): Promise<SkillDocument>
   }
   settings: { get(): Promise<AppSettings>; update(patch: Partial<AppSettings>): Promise<AppSettings>; resetBrowserData(): Promise<boolean> }
   browser: {

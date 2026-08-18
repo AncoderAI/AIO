@@ -91,6 +91,7 @@ const api: PrimeWorkApi = {
     setMcpEnabled: (input, harness) => ipcRenderer.invoke('plugins:set-mcp-enabled', input, harness),
     mutateCapability: (input, harness) => ipcRenderer.invoke('plugins:mutate-capability', input, harness),
     refresh: (harness) => ipcRenderer.invoke('plugins:refresh', harness),
+    readSkillDocument: (path, harness) => ipcRenderer.invoke('plugins:read-skill-document', path, harness),
   },
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
