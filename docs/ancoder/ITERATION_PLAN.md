@@ -281,23 +281,45 @@ skill 加载完全是 discovery-based、对桌面端不可见——**没有任�
 
 ---
 
-### S5 · 首启向导与分发（5 天）
+### S5 · 首启向导与分发（5 天）—— 🔶 核心向导已完成，签名公证不在自动化范围
 
 面向「不熟悉终端」的用户，这一段决定产品成败。
 
-1. **omp 运行时获取**：检测 PATH / `OMP_BINARY` / 常见安装目录；未找到则从
-   GitHub Releases 下载对应平台单文件二进制，用官方 `SHA256SUMS.txt` 校验后放进应用数据目录。
-   - 不内嵌进安装包：macOS arm64 单文件就有 113MB。
-   - 复用上游 `HarnessDescriptor.bundledResourceDirs` 机制（上游已为 Prime 实现过一遍）。
-2. **登录引导**：omp 凭据在 CLI 侧（`agent.db`）。用内置终端跑一次官方登录流程并给出图形化指引，
+1. ✅ **omp 运行时获取**：`electron/main/omp-installer.ts`。执行前先用 `gh api`
+   核对了 `can1357/oh-my-pi` 仓库真实的 release 资产命名（`omp-darwin-arm64`/
+   `omp-darwin-x64`/`omp-linux-arm64`/`omp-linux-x64`/`omp-windows-x64.exe`）
+   和 `SHA256SUMS.txt` 的实际格式，没有凭空假设。SHA256 逐字节比对官方校验和，
+   失败直接丢弃、绝不安装未验证的二进制；成功后写入 `<userData>/bin/omp`。
+   - 确实没有内嵌进安装包：实测 darwin-arm64 资产 113,530,368 字节，与原文
+     「113MB」的估计吻合。
+   - **未按原文用 `bundledResourceDirs`**：调研发现该字段对 omp 当前是空数组，
+     且语义上是给「安装包自带资源」用的，被 `process.resourcesPath` 是否为
+     字符串这个判断天然挡在了开发环境之外。改为把托管目录接入
+     `HARNESSES.omp.candidateDirs` 同级的解析链（作为 `HarnessDiscoveryService`
+     `runtimePaths` 的默认回退值），语义更准确，也不需要改
+     `HarnessDescriptor` 接口。
+   - macOS Gatekeeper 隔离属性（`com.apple.quarantine`）没有做任何自动摘除
+     处理——那是操作系统的安全边界，应用不应该越权替用户摘掉。
+2. ✅ **登录引导**：向导最后一步给出文案，引导用户打开终端、运行 `omp`、
+   输入 `/login`（这条命令语法是从 omp 官方 README 里核实的，不是猜的）。
+   没有在向导里另起一个迷你终端，而是复用应用已有的终端面板——因为终端
+   创建本身就要求 cwd 落在已授权项目根目录内，向导已经把「选工作目录」这步
+   排在前面，直接解锁了已有终端功能，不需要重新实现一遍。全程
    **不代持、不解析、不落盘任何凭据**。
-3. **工作目录授权**：图形化选目录，写入项目列表。
-4. **审批模式**：默认 `always-ask`，用面向普通用户的文案解释三档
-   （`always-ask` / `write` / `yolo`），不直接暴露 CLI 参数名。
-5. **签名公证**：macOS notarize（上游已有 `build/entitlements.mac.plist` 与 notarize 配置）。
+3. ✅ **工作目录授权**：复用已有的 `ProjectService.add()` / `bridge.projects.add()`
+   原生目录选择器，没有另建一套。
+4. ✅ **审批模式**：默认 `always-ask`；文案复用 `AgentSettings.tsx` 里已有的
+   三档说明并按向导语境重写为更完整的句子，不暴露 CLI 参数名。
+5. ⏳ **签名公证**：`build/entitlements.mac.plist` 与 `notarize: true` 配置本来
+   就在（S2 阶段确认过），但公证需要真实的 Apple 开发者证书，属于打包发布
+   流水线的范畴而不是应用运行时代码，不在能自动化验证的范围内——需要你在
+   本机配置好签名身份后手动跑一次 `npm run package:mac` 验收。
 
 **验收**：一台没装过任何终端工具的干净机器，从下载安装包到完成第一轮对话，
-**全程不需要打开终端**。
+**全程不需要打开终端**——⏳ 未做真实机器走查（本环境没有 GUI 可交互的
+Electron 窗口），已通过 8 个 omp-installer 单元测试（真实 GitHub release
+资产命名/校验和格式）+ 7 个向导组件测试（覆盖每一步的成功/失败/跳过路径）
+在结构上验证过，但没有人工点击一遍真实安装包。
 
 ---
 
