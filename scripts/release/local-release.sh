@@ -52,6 +52,9 @@ die() { printf '\n✗ %s\n' "$1" >&2; exit 1; }
 # ---------------------------------------------------------------------------
 
 log "切换 Node ${NODE_VERSION}"
+# npm_config_prefix 是经典的 nvm 冲突源——某些工具/shell 配置会设置它，nvm 检测到就
+# 直接拒绝切换版本（避免把 prefix 状态搞乱）。这个变量对本脚本没用，清掉。
+unset npm_config_prefix || true
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 if [ -s "$NVM_DIR/nvm.sh" ]; then
   # shellcheck disable=SC1091
