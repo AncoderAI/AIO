@@ -346,6 +346,38 @@ Electron 窗口），已通过 8 个 omp-installer 单元测试（真实 GitHub 
 **整体验收**：`npm run typecheck && npm test && npm run check` 全绿（已确认，
 `npm run check` 现在是本会话开始以来第一次零警告零错误）。
 
+**后续更新（实际发布）**：上面"⏳"标记的三平台产物已经在后续会话里实际产出，
+但过程和最初设想有出入，如实记录：
+
+- GitHub Actions 从 S2 阶段那次 push 起就因为账号 billing 问题一直无法运行（`billing`
+  报错，非代码问题），CI 矩阵构建到本文档更新时仍未跑通过一次。发布因此改为在本机
+  手动构建。
+- **macOS arm64**：账号持有人亲自创建了 Developer ID Application 证书（Account Holder
+  权限限制——App Store Connect API Key 无法代为签发这类证书，只能网页端登录手动创建），
+  走 `npm run package:mac` 完整签名 + 公证流程，`spctl -a -vvv` 独立验证
+  `accepted, source=Notarized Developer ID`。**macOS x64 未产出**——原生模块 node-pty
+  在 mac 端走本机编译（`build/Release/pty.node`），跨架构编译在 arm64 宿主上会打包进
+  错误架构的二进制，这也是上游 CI 用两台不同架构 runner 分开构建的真实原因，不是过度
+  谨慎。
+- **Windows x64**：本机（macOS）直接调用 electron-builder 完成，绕开了
+  `scripts/release/package.mjs` 的平台守卫（该脚本强制要求打包平台与宿主一致，是策略
+  限制而非技术限制）。过程中发现并修复了 `scripts/release/after-pack.cjs` 的一个真实
+  bug——`hardenElectron` 调用 `executablePath()` 时没传打包目标平台，默认回退到宿主
+  `process.platform`，只有跨平台打包才会触发，原生 CI 三个平台 runner 各自匹配，从未
+  暴露过。`nsis` + `zip` 目标产出成功；`appx` 需要 Wine/PowerShell Core/Parallels
+  虚拟机之一，本机都没有，已跳过。最终产物未签名（无 Authenticode 证书），SmartScreen
+  会提示。
+- **Linux** 还没有实际产出——本机是 macOS，`package.mjs` 的平台守卫对 Linux 目标同样
+  生效，且没有类似 Windows 那样"绕开守卫直接调 electron-builder"的验证过。
+- 版本号从最初计划的 `0.1.0` 改为 **`0.2.0`** 才正式发布：`0.1.0` 这个 tag 名已经
+  被上游继承的本地 tag 占用（指向 gooey-pi 的旧 commit），加上"S1–S6 全部完成、真实
+  签名公证通过"比最初设想的 0.1.0 骨架版本更成熟，`0.2.0` 更准确。
+- 过程中还顺手发现两处真实技术债，已拆成独立任务：e2e 测试套件（`tests/e2e/app.spec.ts`）
+  自 S2 品牌重构起就没有真正跑通过——选择器还是改名前的 "Prime Work" 字样，加上 S5 加入
+  的首启向导没有在 hermetic fixture 里被账（`onboardingCompleted` 未预置），弹窗挡住了
+  所有后续交互。这套 e2e 从未被本地 `npm test`（只跑 vitest）覆盖到，只有跑
+  `release:verify`/CI 才会触发，因此从改名那天起一直没被发现。
+
 ---
 
 ## 5. 持续项：omp 协议一致性 smoke

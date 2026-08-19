@@ -8,7 +8,7 @@
 - 面向**不熟悉终端**的人：首启向导——自动检测/下载 omp（校验官方 SHA256SUMS.txt）、
   图形化选工作目录、审批模式用大白话解释、登录引导直接带你打开终端。
 
-> 状态：**S1–S5 已完成，S6（打磨与 0.1.0 发布）进行中**，尚未发布正式版本。
+> 状态：**S1–S6 已完成，0.2.0 已发布**（macOS 已签名公证，Windows 为免签名 beta，Linux 待补）。
 > 开发计划与每个 Sprint 的实际完成情况见 [`docs/ancoder/ITERATION_PLAN.md`](docs/ancoder/ITERATION_PLAN.md)。
 
 ---

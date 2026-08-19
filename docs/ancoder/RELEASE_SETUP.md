@@ -10,9 +10,9 @@
 流水线只认**语义化版本 tag**，且 tag 名必须与 `package.json` 的 `version` 完全一致：
 
 ```bash
-npm version 0.1.0 --no-git-tag-version   # 若版本号还没对齐
-git commit -am "chore(release): 0.1.0"
-git tag v0.1.0
+npm version 0.2.0 --no-git-tag-version   # 若版本号还没对齐，记得 package-lock.json 也要跟着更新
+git commit -am "chore(release): 0.2.0"
+git tag v0.2.0
 git push origin main --tags
 ```
 
