@@ -3,6 +3,9 @@
 打 tag → GitHub Actions 自动构建三平台 → 自动发布 GitHub Release。
 本文列出跑通这条流水线**必须**先配好的凭据，以及每一项的获取方式。
 
+> GitHub Actions 跑不了（比如账号 billing 问题）时的应急路径——本机签名公证、跨平台交叉构建、
+> 手动发布——见 [`LOCAL_BUILD_AND_RELEASE.md`](LOCAL_BUILD_AND_RELEASE.md)，本文不覆盖那条路径。
+
 ---
 
 ## 1. 发布怎么触发
