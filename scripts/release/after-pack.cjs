@@ -1,7 +1,7 @@
 const { join } = require('node:path')
 const { flipFuses, FuseVersion, FuseV1Options } = require('@electron/fuses')
 
-function executablePath(context, platform = process.platform) {
+function executablePath(context, platform) {
   const { appOutDir, packager } = context
   const { productFilename } = packager.appInfo
   if (platform === 'darwin') return join(appOutDir, `${productFilename}.app`, 'Contents', 'MacOS', productFilename)
@@ -13,9 +13,10 @@ function executablePath(context, platform = process.platform) {
 exports.executablePath = executablePath
 
 exports.default = async function hardenElectron(context) {
-  await flipFuses(executablePath(context), {
+  const platform = context.electronPlatformName
+  await flipFuses(executablePath(context, platform), {
     version: FuseVersion.V1,
-    resetAdHocDarwinSignature: process.platform === 'darwin',
+    resetAdHocDarwinSignature: platform === 'darwin',
     [FuseV1Options.RunAsNode]: false,
     [FuseV1Options.EnableCookieEncryption]: true,
     [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
