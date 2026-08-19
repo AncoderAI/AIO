@@ -76,7 +76,6 @@ describe('sidebar update control', () => {
     const update = container.querySelector<HTMLButtonElement>('.sidebar-update')
     expect(update).not.toBeNull()
     expect(update?.classList.contains('sidebar-update--error')).toBe(true)
-    expect(update?.textContent).toContain('Retry update 0.2.0')
     expect(update?.getAttribute('title')).toBe('network went away')
     expect(update?.disabled).toBe(false)
 
@@ -91,14 +90,15 @@ describe('sidebar update control', () => {
     await renderSidebar({ phase: 'downloading', version: '0.2.0' }, onUpdateAction)
 
     const update = container.querySelector('.sidebar-update')
-    expect(update?.textContent).toContain('Downloading 0.2.0')
-    expect(update?.textContent).not.toContain('%')
     expect(update?.classList.contains('sidebar-update--indeterminate')).toBe(true)
+    const icon = update?.querySelector<HTMLElement>('.sidebar-update__icon')
+    expect(icon?.style.getPropertyValue('--update-progress')).toBe('0%')
 
     await renderSidebar({ phase: 'downloading', version: '0.2.0', percent: 12 }, onUpdateAction)
     const progressing = container.querySelector('.sidebar-update')
-    expect(progressing?.textContent).toContain('Downloading 0.2.0 · 12%')
     expect(progressing?.classList.contains('sidebar-update--indeterminate')).toBe(false)
+    const progressingIcon = progressing?.querySelector<HTMLElement>('.sidebar-update__icon')
+    expect(progressingIcon?.style.getPropertyValue('--update-progress')).toBe('12%')
   })
 
   it('announces phase changes from a dedicated status element without the percentage', async () => {
@@ -110,5 +110,20 @@ describe('sidebar update control', () => {
     const status = container.querySelector('.sidebar__footer [role="status"]')
     expect(status?.getAttribute('aria-live')).toBe('polite')
     expect(status?.textContent).toBe('Downloading AncoderWork update 0.2.0')
+  })
+
+  it('is always visible next to Settings and checks immediately when idle', async () => {
+    const onUpdateAction = vi.fn()
+    await renderSidebar({ phase: 'idle' }, onUpdateAction)
+
+    const row = container.querySelector('.sidebar__footer-row')
+    const update = row?.querySelector('.sidebar-update')
+    const settings = row?.querySelector('button[title="Settings"]')
+    expect(update).not.toBeNull()
+    expect(settings).not.toBeNull()
+
+    await press(update!)
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    expect(onUpdateAction).toHaveBeenCalledOnce()
   })
 })

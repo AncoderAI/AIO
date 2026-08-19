@@ -62,10 +62,10 @@ describe('sidebar project context menu', () => {
     })
 
     const update = container.querySelector('.sidebar__footer .sidebar-update')
-    const skills = container.querySelector('.sidebar__footer button[title="Skills"]')
+    const settings = container.querySelector('.sidebar__footer button[title="Settings"]')
     expect(update).not.toBeNull()
-    expect(update?.nextElementSibling).toBe(skills)
-    expect(update?.textContent).toContain('Download 0.2.0')
+    expect(update?.parentElement).toBe(settings?.parentElement)
+    expect(update?.getAttribute('title')).toBe('Download and restart AncoderWork 0.2.0')
     expect(update?.querySelector('.lucide-download')).not.toBeNull()
     await press(update!)
     expect(onUpdateAction).not.toHaveBeenCalled()
@@ -77,19 +77,26 @@ describe('sidebar project context menu', () => {
     expect(onUpdateAction).toHaveBeenCalledOnce()
   })
 
-  it('keeps the release control hidden when no update is available', async () => {
+  it('keeps the update control visible next to Settings and checks immediately when no update is available', async () => {
+    const onUpdateAction = vi.fn()
     await act(async () => {
       root.render(
         <Sidebar
-          projects={[project]} sessions={[session]} activeView="session" updateState={{ phase: 'not-available' }}
+          projects={[project]} sessions={[session]} activeView="session" updateState={{ phase: 'not-available' }} onUpdateAction={onUpdateAction}
           onSelectProject={noop} onSelectSession={noop} onNavigate={noop} onNewSession={noop} onAddProject={noop} onRemoveProject={noop}
           onClose={noop} onOpenPalette={noop} onRenameSession={async () => undefined} onArchiveSession={async () => undefined}
         />,
       )
     })
 
-    expect(container.querySelector('.sidebar__footer .sidebar-update')).toBeNull()
-    expect(container.querySelector('.sidebar__footer button[title="Settings"]')).not.toBeNull()
+    const update = container.querySelector('.sidebar__footer .sidebar-update')
+    const settings = container.querySelector('.sidebar__footer button[title="Settings"]')
+    expect(update).not.toBeNull()
+    expect(update?.parentElement).toBe(settings?.parentElement)
+
+    await press(update!)
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+    expect(onUpdateAction).toHaveBeenCalledOnce()
   })
 
   it('copies the exact session UUID from the session context menu', async () => {
