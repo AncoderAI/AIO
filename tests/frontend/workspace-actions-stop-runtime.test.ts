@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createWorkspaceActions, type WorkspaceActionsDeps } from '../../src/hooks/useWorkspaceActions'
+import { translate } from '../../src/lib/i18n'
 import type { PrimeWorkApi, RuntimeInfo, TranscriptMessage } from '../../src/types/api'
 
 interface Deferred<T> {
@@ -55,6 +56,7 @@ function stopRuntimeFixture(command: ReturnType<typeof deferred<unknown>>) {
     bridge: { agent: { command: agentCommand } } as unknown as PrimeWorkApi,
     workspace,
     reportError,
+    t: (key: string, values?: Record<string, string | number>) => translate('en', key as never, values),
   } as unknown as WorkspaceActionsDeps))
 
   return {
@@ -197,6 +199,7 @@ describe('workspace MCP command policy', () => {
       provider: {},
       settingsState: { settings: { activeHarness: harness } },
       setToast,
+      t: (key: string, values?: Record<string, string | number>) => translate('en', key as never, values),
     } as unknown as WorkspaceActionsDeps))
 
     await actions.sendPrompt(prompt)

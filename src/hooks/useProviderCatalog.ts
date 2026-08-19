@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { MessageKey } from '@/lib/i18n'
 import type { HarnessId, PrimeModelCatalog, PrimeModelDescriptor, PrimeThinkingLevel, PrimeWorkApi, RuntimeInfo } from '@/types/api'
+
+type Translate = (key: MessageKey, values?: Record<string, string | number>) => string
 
 /** Stable fallback identities so consumers can memoize on prop equality. */
 const DEFAULT_REASONING_LEVELS: PrimeThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -24,9 +27,10 @@ interface UseProviderCatalogOptions {
   runtime: RuntimeInfo | null
   syncRuntime(runtimeId: string): Promise<void>
   reportError(error: unknown): void
+  t: Translate
 }
 
-export function useProviderCatalog({ bridge, ready = true, harness = 'omp', runtime, syncRuntime, reportError }: UseProviderCatalogOptions) {
+export function useProviderCatalog({ bridge, ready = true, harness = 'omp', runtime, syncRuntime, reportError, t }: UseProviderCatalogOptions) {
   const [model, setModel] = useState('auto')
   const [effort, setEffort] = useState<PrimeThinkingLevel>('medium')
   const [fast, setFast] = useState(false)
@@ -171,37 +175,37 @@ export function useProviderCatalog({ bridge, ready = true, harness = 'omp', runt
   }, [bridge, queueRuntimeMutation, runtime, updateFast])
 
   const setEnabled = useCallback(async (providerId: string, enabled: boolean) => {
-    if (!bridge) throw new Error('Providers can only be configured in the desktop app.')
+    if (!bridge) throw new Error(t('providerCatalog.error.desktopOnly'))
     const next = await bridge.providers.setEnabled(providerId, enabled, harness)
     setCatalogFor(harness, next)
     const disabledProviders = next.providers.filter((provider) => !provider.enabled).map((provider) => provider.id)
     const selectedProvider = catalog?.models.find((candidate) => candidate.key === modelRef.current)?.provider
     if (selectedProvider && disabledProviders.includes(selectedProvider)) { updateModel('auto'); updateFast(false) }
-  }, [bridge, catalog?.models, harness, setCatalogFor, updateFast, updateModel])
+  }, [bridge, catalog?.models, harness, setCatalogFor, t, updateFast, updateModel])
 
   const setAllEnabled = useCallback(async () => {
-    if (!bridge) throw new Error('Providers can only be configured in the desktop app.')
+    if (!bridge) throw new Error(t('providerCatalog.error.desktopOnly'))
     setCatalogFor(harness, await bridge.providers.setDisabled([], harness))
-  }, [bridge, harness, setCatalogFor])
+  }, [bridge, harness, setCatalogFor, t])
 
   const setAllDisabled = useCallback(async () => {
-    if (!bridge) throw new Error('Providers can only be configured in the desktop app.')
+    if (!bridge) throw new Error(t('providerCatalog.error.desktopOnly'))
     const providerIds = catalog?.providers.map((provider) => provider.id).sort() ?? []
-    if (!providerIds.length) throw new Error('Provider catalogue is not loaded.')
+    if (!providerIds.length) throw new Error(t('providerCatalog.error.catalogNotLoaded'))
     setCatalogFor(harness, await bridge.providers.setDisabled(providerIds, harness))
     const selectedProvider = catalog?.models.find((candidate) => candidate.key === modelRef.current)?.provider
     if (selectedProvider && providerIds.includes(selectedProvider)) {
       updateModel('auto')
       updateFast(false)
     }
-  }, [bridge, catalog?.models, catalog?.providers, harness, setCatalogFor, updateFast, updateModel])
+  }, [bridge, catalog?.models, catalog?.providers, harness, setCatalogFor, t, updateFast, updateModel])
 
   const setModelEnabled = useCallback(async (modelKey: string, enabled: boolean) => {
-    if (!bridge) throw new Error('Models can only be configured in the desktop app.')
+    if (!bridge) throw new Error(t('providerCatalog.error.modelsDesktopOnly'))
     const next = await bridge.providers.setModelEnabled(modelKey, enabled, harness)
     setCatalogFor(harness, next)
     if (!enabled && modelRef.current === modelKey) { updateModel('auto'); updateFast(false) }
-  }, [bridge, harness, setCatalogFor, updateFast, updateModel])
+  }, [bridge, harness, setCatalogFor, t, updateFast, updateModel])
 
   return {
     model, effort, fast, catalog, selectedModel, reasoningLevels, modelsByProvider,

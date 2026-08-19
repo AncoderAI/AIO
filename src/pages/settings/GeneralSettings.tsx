@@ -1,33 +1,35 @@
+import { useI18n } from '@/lib/i18n'
 import type { AppSettings } from '@/types/api'
 import type { SettingsSectionProps } from './contracts'
 import { SettingsToggle } from './SettingsToggle'
 
 export function GeneralSettings({ settings, onUpdate, platform }: SettingsSectionProps & { platform: NodeJS.Platform }) {
+  const { t } = useI18n()
   return (
     <>
-      <header><h1>General</h1><p>Choose how AncoderWork behaves across projects.</p></header>
+      <header><h1>{t('settings.general')}</h1><p>{t('settings.generalPage.description')}</p></header>
       <section className="settings-group">
-        <h2>Window</h2>
-        <SettingsToggle checked={settings.sidebarOpen} onChange={(sidebarOpen) => { void onUpdate({ sidebarOpen }) }} label="Show project sidebar" description="Keep projects and sessions visible when the app opens." />
-        <SettingsToggle checked={settings.inspectorOpen} onChange={(inspectorOpen) => { void onUpdate({ inspectorOpen }) }} label="Open session inspector" description="Show the summary pane for newly opened sessions." />
-        <SettingsToggle checked={settings.showFileChangesPopup} onChange={(showFileChangesPopup) => { void onUpdate({ showFileChangesPopup }) }} label="Show file changes popup" description="Show the review card above the composer when the workspace has uncommitted changes." />
+        <h2>{t('settings.generalPage.window.title')}</h2>
+        <SettingsToggle checked={settings.sidebarOpen} onChange={(sidebarOpen) => { void onUpdate({ sidebarOpen }) }} label={t('settings.generalPage.sidebar.label')} description={t('settings.generalPage.sidebar.description')} />
+        <SettingsToggle checked={settings.inspectorOpen} onChange={(inspectorOpen) => { void onUpdate({ inspectorOpen }) }} label={t('settings.generalPage.inspector.label')} description={t('settings.generalPage.inspector.description')} />
+        <SettingsToggle checked={settings.showFileChangesPopup} onChange={(showFileChangesPopup) => { void onUpdate({ showFileChangesPopup }) }} label={t('settings.generalPage.fileChangesPopup.label')} description={t('settings.generalPage.fileChangesPopup.description')} />
       </section>
       {platform === 'darwin' ? (
         <section className="settings-group">
-          <h2>Startup &amp; background</h2>
-          <SettingsToggle checked={settings.keepRunningInBackground} onChange={(keepRunningInBackground) => { void onUpdate({ keepRunningInBackground }) }} label="Keep running after closing the app window" description="Keep scheduled work running from the menu bar until you quit the app." />
-          <SettingsToggle checked={settings.launchAtLogin} onChange={(launchAtLogin) => { void onUpdate({ launchAtLogin }) }} label="Launch at login" description="Start the app in the background when you log in to this Mac." />
+          <h2>{t('settings.generalPage.startup.title')}</h2>
+          <SettingsToggle checked={settings.keepRunningInBackground} onChange={(keepRunningInBackground) => { void onUpdate({ keepRunningInBackground }) }} label={t('settings.generalPage.keepRunning.label')} description={t('settings.generalPage.keepRunning.description')} />
+          <SettingsToggle checked={settings.launchAtLogin} onChange={(launchAtLogin) => { void onUpdate({ launchAtLogin }) }} label={t('settings.generalPage.launchAtLogin.label')} description={t('settings.generalPage.launchAtLogin.description')} />
         </section>
       ) : null}
       <section className="settings-group">
-        <h2>Session defaults</h2>
+        <h2>{t('settings.generalPage.sessionDefaults.title')}</h2>
         <label className="settings-row">
-          <span><strong>Default inspector tab</strong><small>The first detail surface shown in a session.</small></span>
+          <span><strong>{t('settings.generalPage.defaultInspectorTab.label')}</strong><small>{t('settings.generalPage.defaultInspectorTab.description')}</small></span>
           <select value={settings.defaultInspectorTab} onChange={(event) => { void onUpdate({ defaultInspectorTab: event.target.value as AppSettings['defaultInspectorTab'] }) }}>
-            <option value="summary">Summary</option>
-            <option value="changes">Changes</option>
-            <option value="browser">Browser</option>
-            <option value="files">Files</option>
+            <option value="summary">{t('settings.generalPage.inspectorTab.summary')}</option>
+            <option value="changes">{t('settings.generalPage.inspectorTab.changes')}</option>
+            <option value="browser">{t('settings.browser')}</option>
+            <option value="files">{t('settings.generalPage.inspectorTab.files')}</option>
           </select>
         </label>
       </section>

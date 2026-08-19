@@ -14,12 +14,12 @@ const viewTitles: Record<Exclude<WorkspaceView, 'session'>, MessageKey> = {
   projects: 'nav.projects', activity: 'nav.activity', plugins: 'nav.capabilities', skills: 'nav.skills', settings: 'nav.settings',
 }
 
-const windowsMenus: ReadonlyArray<{ name: ApplicationMenuName; label: string }> = [
-  { name: 'file', label: 'File' },
-  { name: 'edit', label: 'Edit' },
-  { name: 'view', label: 'View' },
-  { name: 'window', label: 'Window' },
-  { name: 'help', label: 'Help' },
+const windowsMenus: ReadonlyArray<{ name: ApplicationMenuName; label: MessageKey }> = [
+  { name: 'file', label: 'titlebar.menu.file' },
+  { name: 'edit', label: 'titlebar.menu.edit' },
+  { name: 'view', label: 'titlebar.menu.view' },
+  { name: 'window', label: 'titlebar.menu.window' },
+  { name: 'help', label: 'titlebar.menu.help' },
 ]
 
 function openApplicationMenu(menu: ApplicationMenuName, event: MouseEvent<HTMLButtonElement>): void {
@@ -50,21 +50,21 @@ export function TitleToolbar({ project, view, productName = 'Prime Work', sideba
   return (
     <header className="title-toolbar drag-region">
       {!sidebarOpen && platform === 'darwin' ? <div className="traffic-light-clearance traffic-light-clearance--toolbar" aria-hidden="true" /> : null}
-      {platform === 'win32' ? <nav className="windows-app-menu" aria-label="Application menu">
-        {windowsMenus.map(({ name, label }) => <button key={name} type="button" className="windows-app-menu__button" onClick={(event) => openApplicationMenu(name, event)}>{label}</button>)}
+      {platform === 'win32' ? <nav className="windows-app-menu" aria-label={t('titlebar.appMenuAria')}>
+        {windowsMenus.map(({ name, label }) => <button key={name} type="button" className="windows-app-menu__button" onClick={(event) => openApplicationMenu(name, event)}>{t(label)}</button>)}
       </nav> : null}
       <div className="title-toolbar__nav no-drag">
-        {!sidebarOpen ? <IconButton label={`Show sidebar (${sidebarShortcut})`} onClick={onToggleSidebar}><PanelLeft size={16} /></IconButton> : null}
+        {!sidebarOpen ? <IconButton label={t('layout.showSidebar', { shortcut: sidebarShortcut })} onClick={onToggleSidebar}><PanelLeft size={16} /></IconButton> : null}
       </div>
       <div className="title-toolbar__identity">
         <strong>{project?.name ?? (view === 'session' ? productName : t(viewTitles[view]))}</strong>
         {project?.gitBranch && view === 'session' ? <span className="branch-pill"><GitBranch size={12} />{project.gitBranch}</span> : null}
       </div>
       <div className="title-toolbar__actions no-drag">
-        {view === 'session' ? <IconButton className={terminalOpen ? 'is-active' : ''} label={`Toggle terminal (${terminalShortcut})`} onClick={onToggleTerminal}><Terminal size={17} /></IconButton> : null}
-        {view === 'session' ? <IconButton label={`Open browser (${browserShortcut})`} onClick={onOpenBrowser}><BrowserGlobe size={18} /></IconButton> : null}
-        {view === 'session' ? <IconButton className={inspectorOpen ? 'is-active' : ''} label="Toggle inspector" onClick={onToggleInspector}><PanelRight size={16} /></IconButton> : null}
-        {view !== 'session' && sidebarOpen ? <IconButton label={`Hide sidebar (${sidebarShortcut})`} onClick={onToggleSidebar}><PanelLeft size={16} /></IconButton> : null}
+        {view === 'session' ? <IconButton className={terminalOpen ? 'is-active' : ''} label={t('layout.toggleTerminal', { shortcut: terminalShortcut })} onClick={onToggleTerminal}><Terminal size={17} /></IconButton> : null}
+        {view === 'session' ? <IconButton label={t('layout.openBrowser', { shortcut: browserShortcut })} onClick={onOpenBrowser}><BrowserGlobe size={18} /></IconButton> : null}
+        {view === 'session' ? <IconButton className={inspectorOpen ? 'is-active' : ''} label={t('layout.toggleInspector')} onClick={onToggleInspector}><PanelRight size={16} /></IconButton> : null}
+        {view !== 'session' && sidebarOpen ? <IconButton label={t('layout.hideSidebar', { shortcut: sidebarShortcut })} onClick={onToggleSidebar}><PanelLeft size={16} /></IconButton> : null}
       </div>
     </header>
   )

@@ -1,6 +1,7 @@
 import { ArrowDownToLine, File, FileCode2, GitBranch, LoaderCircle, RefreshCw, Sparkles, Undo2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
+import { useI18n } from '@/lib/i18n'
 import type { GitStatus } from '@/types/api'
 import { boundLines } from '@/lib/render-bounds'
 import { EmptyState, IconButton, Modal, Segmented } from '../ui'
@@ -19,12 +20,14 @@ function generateCommitSummary(files: GitStatus['files']): string {
 }
 
 function DiffView({ text }: { text: string }) {
-  if (!text) return <div className="diff-placeholder"><FileCode2 size={22} /><span>Select a changed file to inspect its diff.</span></div>
+  const { t } = useI18n()
+  if (!text) return <div className="diff-placeholder"><FileCode2 size={22} /><span>{t('inspector.changes.diffPlaceholder')}</span></div>
   const { lines, truncated } = boundLines(text, MAX_RENDERED_DIFF_CHARACTERS, MAX_RENDERED_DIFF_LINES)
-  return <pre className="diff-view">{lines.map((line, index) => <span key={index} className={line.startsWith('+') && !line.startsWith('+++') ? 'diff-line diff-line--add' : line.startsWith('-') && !line.startsWith('---') ? 'diff-line diff-line--remove' : line.startsWith('@@') ? 'diff-line diff-line--hunk' : 'diff-line'}><i>{index + 1}</i><code>{line || ' '}</code></span>)}{truncated ? <span className="diff-line diff-line--truncated"><i>…</i><code>Diff truncated in the desktop view. Open the file or use Git for the complete diff.</code></span> : null}</pre>
+  return <pre className="diff-view">{lines.map((line, index) => <span key={index} className={line.startsWith('+') && !line.startsWith('+++') ? 'diff-line diff-line--add' : line.startsWith('-') && !line.startsWith('---') ? 'diff-line diff-line--remove' : line.startsWith('@@') ? 'diff-line diff-line--hunk' : 'diff-line'}><i>{index + 1}</i><code>{line || ' '}</code></span>)}{truncated ? <span className="diff-line diff-line--truncated"><i>…</i><code>{t('inspector.changes.diffTruncated')}</code></span> : null}</pre>
 }
 
 export function ChangesPanel({ cwd, git, onRefreshGit }: { cwd?: string; git: GitStatus; onRefreshGit(): Promise<void> | void }) {
+  const { t } = useI18n()
   const [scope, setScope] = useState<'unstaged' | 'staged'>('unstaged')
   const [selectedPath, setSelectedPath] = useState<string | undefined>(git.files[0]?.path)
   const [diff, setDiff] = useState('')
@@ -55,7 +58,7 @@ export function ChangesPanel({ cwd, git, onRefreshGit }: { cwd?: string; git: Gi
     }
     let cancelled = false
     setLoading(true)
-    window.prime.git.diff(cwd, activeSelectedPath, scope === 'staged').then((value) => { if (!cancelled) setDiff(value.text) }).catch(() => { if (!cancelled) setDiff('Unable to load this diff.') }).finally(() => { if (!cancelled) setLoading(false) })
+    window.prime.git.diff(cwd, activeSelectedPath, scope === 'staged').then((value) => { if (!cancelled) setDiff(value.text) }).catch(() => { if (!cancelled) setDiff(t('inspector.changes.diffLoadError')) }).finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [cwd, activeSelectedPath, scope])
 
@@ -68,7 +71,10 @@ export function ChangesPanel({ cwd, git, onRefreshGit }: { cwd?: string; git: Gi
         : kind === 'unstage'
           ? await window.prime.git.unstage(cwd, paths)
           : await window.prime.git.restore(cwd, paths)
-      if (!ok) throw new Error(`Git could not ${kind} the selected ${paths.length === 1 ? 'file' : 'files'}.`)
+      if (!ok) {
+        const action = kind === 'stage' ? t('inspector.changes.actionStageVerb') : kind === 'unstage' ? t('inspector.changes.actionUnstageVerb') : t('inspector.changes.actionRestoreVerb')
+        throw new Error(t('inspector.changes.mutateError', { action, count: paths.length }))
+      }
       await onRefreshGit()
       return true
     } catch (error) {
@@ -87,40 +93,40 @@ export function ChangesPanel({ cwd, git, onRefreshGit }: { cwd?: string; git: Gi
     setActionError('')
     try {
       const result = await window.prime.git.commit(cwd, commitMessage.trim())
-      if (!result.ok) throw new Error(result.output || 'Git could not create the commit.')
+      if (!result.ok) throw new Error(result.output || t('inspector.changes.commitError'))
       setCommitOpen(false); setCommitMessage(''); await onRefreshGit()
     } catch (error) { setActionError(errorMessage(error)) }
   }
 
-  if (!git.isRepo) return <EmptyState icon={<GitBranch size={24} />} title="No Git repository">Open a project backed by Git to review, stage, and commit changes.</EmptyState>
+  if (!git.isRepo) return <EmptyState icon={<GitBranch size={24} />} title={t('inspector.changes.noRepoTitle')}>{t('inspector.changes.noRepoBody')}</EmptyState>
   if (git.error) {
     return <EmptyState
       icon={<GitBranch size={24} />}
-      title="Git status unavailable"
-      action={<button type="button" className="button" onClick={() => void onRefreshGit()}><RefreshCw size={13} /> Try again</button>}
+      title={t('inspector.changes.statusUnavailableTitle')}
+      action={<button type="button" className="button" onClick={() => void onRefreshGit()}><RefreshCw size={13} /> {t('inspector.changes.tryAgain')}</button>}
     >{git.error}</EmptyState>
   }
   return (
     <div className="changes-panel">
       <div className="changes-toolbar">
-        <div><strong><GitBranch size={13} /> {git.branch ?? 'Repository'}</strong>{git.ahead ? <small>{git.ahead} ahead</small> : null}</div>
-        <IconButton label="Refresh changes" onClick={() => void onRefreshGit()}><RefreshCw size={14} /></IconButton>
+        <div><strong><GitBranch size={13} /> {git.branch ?? t('inspector.changes.repositoryFallback')}</strong>{git.ahead ? <small>{t('inspector.changes.aheadCount', { count: git.ahead })}</small> : null}</div>
+        <IconButton label={t('inspector.changes.refresh')} onClick={() => void onRefreshGit()}><RefreshCw size={14} /></IconButton>
       </div>
-      <div className="changes-scopes"><Segmented value={scope} label="Diff scope" options={[{ value: 'unstaged', label: 'Unstaged' }, { value: 'staged', label: 'Staged' }]} onChange={(value) => { setActionError(''); setScope(value as 'unstaged' | 'staged') }} /><button type="button" className="button button--compact" disabled={!git.files.some((file) => file.staged)} onClick={() => setCommitOpen(true)}>Commit</button></div>
+      <div className="changes-scopes"><Segmented value={scope} label={t('inspector.changes.diffScopeAria')} options={[{ value: 'unstaged', label: t('inspector.changes.unstaged') }, { value: 'staged', label: t('inspector.changes.staged') }]} onChange={(value) => { setActionError(''); setScope(value as 'unstaged' | 'staged') }} /><button type="button" className="button button--compact" disabled={!git.files.some((file) => file.staged)} onClick={() => setCommitOpen(true)}>{t('inspector.changes.commitButton')}</button></div>
       {actionError ? <p className="changes-error" role="alert">{actionError}</p> : null}
       <div className="changes-body">
         <div className="file-changes scroll-area">
-          <div className="file-changes__header"><span>{visibleFiles.length} changed {visibleFiles.length === 1 ? 'file' : 'files'}</span>{visibleFiles.length ? <button type="button" onClick={() => void mutate(scope === 'staged' ? 'unstage' : 'stage', visibleFiles.map((file) => file.path))}>{scope === 'staged' ? 'Unstage all' : 'Stage all'}</button> : null}</div>
+          <div className="file-changes__header"><span>{t('inspector.changes.changedCount', { count: visibleFiles.length })}</span>{visibleFiles.length ? <button type="button" onClick={() => void mutate(scope === 'staged' ? 'unstage' : 'stage', visibleFiles.map((file) => file.path))}>{scope === 'staged' ? t('inspector.changes.unstageAll') : t('inspector.changes.stageAll')}</button> : null}</div>
           {visibleFiles.map((file) => <button type="button" key={file.path} className={selectedPath === file.path ? 'is-selected' : ''} onClick={() => setSelectedPath(file.path)}><File size={13} /><span title={file.path}>{file.path}</span><small className="additions">+{file.additions}</small><small className="deletions">−{file.deletions}</small><span className="file-status">{file.status}</span></button>)}
-          {visibleFiles.length === 0 ? <p className="file-changes__empty">No {scope} changes.</p> : null}
+          {visibleFiles.length === 0 ? <p className="file-changes__empty">{scope === 'staged' ? t('inspector.changes.noStagedChanges') : t('inspector.changes.noUnstagedChanges')}</p> : null}
         </div>
         <div className="diff-pane scroll-area">
-          {selectedPath ? <div className="diff-header"><div><FileCode2 size={13} /><span>{selectedPath}</span></div><div>{scope === 'unstaged' ? <button type="button" onClick={() => void mutate('stage', [selectedPath])}><ArrowDownToLine size={12} /> Stage</button> : <button type="button" onClick={() => void mutate('unstage', [selectedPath])}><Undo2 size={12} /> Unstage</button>}<button type="button" className="danger-action" onClick={() => setConfirmUndo(selectedPath)}><Undo2 size={12} /> Undo changes</button></div></div> : null}
-          {loading ? <div className="diff-loading"><LoaderCircle className="spin" size={15} /> Loading diff…</div> : <DiffView text={diff} />}
+          {selectedPath ? <div className="diff-header"><div><FileCode2 size={13} /><span>{selectedPath}</span></div><div>{scope === 'unstaged' ? <button type="button" onClick={() => void mutate('stage', [selectedPath])}><ArrowDownToLine size={12} /> {t('inspector.changes.stage')}</button> : <button type="button" onClick={() => void mutate('unstage', [selectedPath])}><Undo2 size={12} /> {t('inspector.changes.unstage')}</button>}<button type="button" className="danger-action" onClick={() => setConfirmUndo(selectedPath)}><Undo2 size={12} /> {t('inspector.changes.undoChanges')}</button></div></div> : null}
+          {loading ? <div className="diff-loading"><LoaderCircle className="spin" size={15} /> {t('inspector.changes.loadingDiff')}</div> : <DiffView text={diff} />}
         </div>
       </div>
-      {commitOpen ? <Modal title="Commit staged changes" onClose={() => setCommitOpen(false)} footer={<><button className="button" type="button" onClick={() => setCommitOpen(false)}>Cancel</button><button className="button button--primary" type="button" disabled={!commitMessage.trim()} onClick={() => void commit()}>Commit changes</button></>}><label className="field"><span>Commit message</span><div className="commit-message-input"><input autoFocus value={commitMessage} onChange={(event) => setCommitMessage(event.target.value)} placeholder="Describe this change" /><button type="button" className="button button--compact" onClick={fillCommitSummary} title="Generate a summary from staged files"><Sparkles size={13} /> Generate summary</button></div></label><p className="muted-copy">This will commit all staged files on <code>{git.branch}</code>.</p></Modal> : null}
-      {confirmUndo ? <Modal title="Undo file changes?" onClose={() => setConfirmUndo(null)} footer={<><button className="button" type="button" onClick={() => setConfirmUndo(null)}>Cancel</button><button className="button button--danger" type="button" onClick={() => { const path = confirmUndo; void mutate('restore', [path]).then((ok) => { if (ok) setConfirmUndo(null) }) }}>Undo changes</button></>}><p>This discards the staged and unstaged changes to <code>{confirmUndo}</code> and restores the file to its last commit. A new untracked file will be deleted.</p></Modal> : null}
+      {commitOpen ? <Modal title={t('inspector.changes.commitModalTitle')} onClose={() => setCommitOpen(false)} footer={<><button className="button" type="button" onClick={() => setCommitOpen(false)}>{t('common.cancel')}</button><button className="button button--primary" type="button" disabled={!commitMessage.trim()} onClick={() => void commit()}>{t('inspector.changes.commitChangesButton')}</button></>}><label className="field"><span>{t('inspector.changes.commitMessageLabel')}</span><div className="commit-message-input"><input autoFocus value={commitMessage} onChange={(event) => setCommitMessage(event.target.value)} placeholder={t('inspector.changes.commitMessagePlaceholder')} /><button type="button" className="button button--compact" onClick={fillCommitSummary} title={t('inspector.changes.generateSummaryTitle')}><Sparkles size={13} /> {t('inspector.changes.generateSummaryButton')}</button></div></label><p className="muted-copy">{t('inspector.changes.commitOnBranch', { branch: git.branch ?? '' })}</p></Modal> : null}
+      {confirmUndo ? <Modal title={t('inspector.changes.undoModalTitle')} onClose={() => setConfirmUndo(null)} footer={<><button className="button" type="button" onClick={() => setConfirmUndo(null)}>{t('common.cancel')}</button><button className="button button--danger" type="button" onClick={() => { const path = confirmUndo; void mutate('restore', [path]).then((ok) => { if (ok) setConfirmUndo(null) }) }}>{t('inspector.changes.undoChanges')}</button></>}><p>{t('inspector.changes.undoModalBody', { path: confirmUndo })}</p></Modal> : null}
     </div>
   )
 }

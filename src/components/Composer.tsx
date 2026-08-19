@@ -24,6 +24,7 @@ import { appendSessionRouting, findSessionMentions } from '@/lib/session-mention
 import { takeComposerDraft } from '@/lib/composer-draft'
 import { messageActionForKey } from '@/lib/message-shortcuts'
 import { useComposerImages } from '@/hooks/useComposerImages'
+import { useI18n, type MessageKey } from '@/lib/i18n'
 import { IconButton, SelectControl } from './ui'
 
 interface ComposerProps {
@@ -80,21 +81,21 @@ interface ComposerProps {
   onClearTerminalSelection?(): void
 }
 
-const commands = [
-  { command: '/review', detail: 'Review current changes' },
-  { command: '/plan', detail: 'Create an implementation plan' },
-  { command: '/compact', detail: 'Compact session context' },
-  { command: '/status', detail: 'Show runtime status' },
+const commands: { command: string; detailKey: MessageKey }[] = [
+  { command: '/review', detailKey: 'composer.commands.review' },
+  { command: '/plan', detailKey: 'composer.commands.plan' },
+  { command: '/compact', detailKey: 'composer.commands.compact' },
+  { command: '/status', detailKey: 'composer.commands.status' },
 ]
 
-const reasoningLabels: Record<PrimeThinkingLevel, string> = {
-  off: 'Off',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Standard',
-  high: 'High',
-  xhigh: 'Extra high',
-  max: 'Max',
+const reasoningLabelKeys: Record<PrimeThinkingLevel, MessageKey> = {
+  off: 'composer.reasoning.off',
+  minimal: 'composer.reasoning.minimal',
+  low: 'composer.reasoning.low',
+  medium: 'composer.reasoning.standard',
+  high: 'composer.reasoning.high',
+  xhigh: 'composer.reasoning.extraHigh',
+  max: 'composer.reasoning.max',
 }
 
 const MAX_IMAGE_PROMPT_BYTES = 2 * 1024 * 1024
@@ -144,6 +145,7 @@ export const Composer = memo(function Composer({
   onClearAnnotations = noop,
   onClearTerminalSelection = noop,
 }: ComposerProps) {
+  const { t } = useI18n()
   const [value, setValue] = useState(takeComposerDraft)
   const [menu, setMenu] = useState<'add' | 'mention' | 'command' | null>(null)
   const [sessionReferenceIds, setSessionReferenceIds] = useState<ReadonlyMap<string, string>>(() => new Map())
@@ -240,7 +242,7 @@ export const Composer = memo(function Composer({
   }, [worktreeMenuOpen])
   const activeWorktree = worktrees.find((worktree) => worktree.path === activeWorktreePath)
     ?? worktrees.find((worktree) => worktree.current)
-  const worktreeLabel = activeWorktree?.branch ?? activeWorktree?.name ?? checkoutLabel ?? 'Checkout'
+  const worktreeLabel = activeWorktree?.branch ?? activeWorktree?.name ?? checkoutLabel ?? t('composer.worktree.checkoutFallback')
   const createWorktree = async () => {
     const branch = worktreeBranch.trim()
     if (!branch || !onCreateWorktree || creatingWorktree) return
@@ -251,7 +253,7 @@ export const Composer = memo(function Composer({
       setWorktreeBranch('')
       setWorktreeMenuOpen(false)
     } catch (error) {
-      setWorktreeError(error instanceof Error ? error.message : 'Could not create worktree')
+      setWorktreeError(error instanceof Error ? error.message : t('composer.worktree.createError'))
     } finally {
       setCreatingWorktree(false)
     }
@@ -279,17 +281,21 @@ export const Composer = memo(function Composer({
         : currentAnnotations.length > 0 ? '[Page annotations]' : '[Terminal selection]')
     if ((!draftValue.trim() && currentImages.length === 0 && currentUnsupportedFiles.length === 0 && currentAnnotations.length === 0 && !hasTerminalSelection) || loading || disabled || (intent !== 'steer' && !busy && (submitting || submittingRef.current))) return
     if (imageAttachments.hasPending()) {
-      setAttachmentError('Wait for the file to finish processing before sending.')
+      setAttachmentError(t('composer.attachment.waitProcessing'))
       return
     }
     if (currentUnsupportedFiles.length > 0) {
       const first = currentUnsupportedFiles[0]
       const remainder = currentUnsupportedFiles.length - 1
-      setAttachmentError(`${first.name}${remainder ? ` and ${remainder} more file${remainder === 1 ? '' : 's'}` : ''} cannot be sent to this model or agent. Remove ${remainder ? 'them' : 'it'} before sending.`)
+      setAttachmentError(
+        remainder > 0
+          ? t('composer.attachment.unsupportedMultiple', { name: first.name, count: remainder })
+          : t('composer.attachment.unsupportedSingle', { name: first.name }),
+      )
       return
     }
     if (currentImages.length > 0 && !imageInputSupported) {
-      setAttachmentError('This model does not accept images. Remove the attachment or choose a vision model.')
+      setAttachmentError(t('composer.attachment.imagesNotSupported'))
       return
     }
     const submittedImages = currentImages.map(({ type, data, mimeType }) => ({ type, data, mimeType }))
@@ -305,7 +311,7 @@ export const Composer = memo(function Composer({
     const promptWithContext = appendTerminalContextToPrompt(promptWithAnnotations, currentTerminalContext)
     const frame = `${JSON.stringify({ type: intent === 'steer' ? 'steer' : 'follow_up', message: promptWithContext, ...(submittedImages.length ? { images: submittedImages } : {}), id: '00000000-0000-0000-0000-000000000000' })}\n`
     if (new TextEncoder().encode(frame).byteLength > MAX_IMAGE_PROMPT_BYTES) {
-      setAttachmentError('This message and its attachments are too large to send. Shorten the message or remove an attachment.')
+      setAttachmentError(t('composer.attachment.tooLarge'))
       return
     }
     submittingRef.current = true
@@ -324,12 +330,12 @@ export const Composer = memo(function Composer({
         setValue((current) => current || submittedValue)
         const restoration = imageAttachments.restoreWithinLimits(submittedComposerImages)
         if (restoration.omitted > 0) {
-          const restoredImages = restoration.restored > 0 ? ` along with ${restoration.restored} submitted image${restoration.restored === 1 ? '' : 's'}` : ''
-          setAttachmentError(`Message was not sent. Your draft was restored${restoredImages}, but ${restoration.omitted} submitted image${restoration.omitted === 1 ? '' : 's'} could not be restored because the attachment limits are full.`)
+          const suffix = restoration.restored > 0 ? t('composer.restore.suffixWithImages', { count: restoration.restored }) : ''
+          setAttachmentError(t('composer.restore.failed', { suffix, count: restoration.omitted }))
         } else if (submittedComposerImages.length > 0) {
-          setAttachmentError('Message was not sent. Your draft and images were restored.')
+          setAttachmentError(t('composer.restore.withImages'))
         } else {
-          setAttachmentError('Message was not sent. Your draft was restored.')
+          setAttachmentError(t('composer.restore.draftOnly'))
         }
       }
     } finally {
@@ -384,7 +390,7 @@ export const Composer = memo(function Composer({
           .map((item) => ({
             key: item.command,
             label: item.command,
-            detail: item.detail,
+            detail: t(item.detailKey),
             icon: <Command size={14} />,
             choose: () => {
               setValue(`${item.command} `)
@@ -397,7 +403,7 @@ export const Composer = memo(function Composer({
             ...sessions.filter((session) => session.title.toLocaleLowerCase().includes(mentionQuery)).slice(0, 6).map((session) => ({
               key: `session:${session.harness}:${session.id}`,
               label: `@${session.title}`,
-              detail: `${session.harness.toUpperCase()} session · ${session.status}`,
+              detail: t('composer.mention.sessionDetail', { harness: session.harness.toUpperCase(), status: session.status }),
               icon: <MessageCirclePlus size={14} />,
               choose: () => insertMention(session.title, session),
             })),
@@ -411,8 +417,8 @@ export const Composer = memo(function Composer({
           ].slice(0, 8)
         : menu === 'add'
           ? [
-              { key: 'files', label: 'Add files', detail: 'Attach images, audio, video, or other files', icon: <Paperclip size={14} />, choose: () => { setMenu(null); fileInputRef.current?.click() } },
-              { key: 'mention', label: 'Mention a session or skill', detail: 'Reference sidebar work or an enabled capability', icon: <AtSign size={14} />, choose: () => insert('@') },
+              { key: 'files', label: t('composer.addMenu.filesLabel'), detail: t('composer.addMenu.filesDetail'), icon: <Paperclip size={14} />, choose: () => { setMenu(null); fileInputRef.current?.click() } },
+              { key: 'mention', label: t('composer.addMenu.mentionLabel'), detail: t('composer.addMenu.mentionDetail'), icon: <AtSign size={14} />, choose: () => insert('@') },
             ]
           : []
 
@@ -426,22 +432,22 @@ export const Composer = memo(function Composer({
       providers
         .filter((provider) => provider.enabled && (modelsByProvider.get(provider.id)?.length ?? 0) > 0)
         .map((provider) => (
-          <optgroup key={provider.id} label={`${provider.name}${provider.configured ? '' : ' · not connected'}`}>
+          <optgroup key={provider.id} label={`${provider.name}${provider.configured ? '' : ` · ${t('composer.provider.notConnected')}`}`}>
             {(modelsByProvider.get(provider.id) ?? []).map((candidate) => (
               <option key={candidate.key} value={candidate.key} disabled={!candidate.available}>
                 {candidate.name}
-                {candidate.available ? '' : ' · connect provider'}
+                {candidate.available ? '' : ` · ${t('composer.provider.connectProvider')}`}
               </option>
             ))}
           </optgroup>
         )),
-    [modelsByProvider, providers],
+    [modelsByProvider, providers, t],
   )
   const contextPercent = contextUsage?.percent === null || contextUsage?.percent === undefined ? null : Math.min(100, Math.max(0, contextUsage.percent))
   const contextLabel =
     contextUsage && contextUsage.tokens !== null
-      ? `${contextUsage.tokens.toLocaleString('en-US')} / ${contextUsage.contextWindow.toLocaleString('en-US')} tokens`
-      : 'Context usage unavailable until the next response'
+      ? t('composer.context.tokensLabel', { tokens: contextUsage.tokens.toLocaleString('en-US'), contextWindow: contextUsage.contextWindow.toLocaleString('en-US') })
+      : t('composer.context.unavailable')
   const contextDisplayPercent = contextPercent === null ? null : Math.min(99, Math.round(contextPercent))
   const contextStyle = { '--context-percent': `${contextPercent ?? 0}%` } as CSSProperties
   const sendQueuedMessageImmediately = async (queued: QueuedPrompt) => {
@@ -456,9 +462,9 @@ export const Composer = memo(function Composer({
   return (
     <div className="composer-wrap">
       {queuedMessages.length ? (
-        <section className="composer-queue" aria-label="Queued messages" aria-live="polite">
+        <section className="composer-queue" aria-label={t('composer.queue.title')} aria-live="polite">
           <div className="composer-queue__header">
-            <span><Clock3 size={13} />Queued messages</span>
+            <span><Clock3 size={13} />{t('composer.queue.title')}</span>
             <strong>{queuedMessages.length}</strong>
           </div>
           <div className="composer-queue__list">
@@ -466,9 +472,9 @@ export const Composer = memo(function Composer({
               <div className="composer-queue__item" key={queued.id}>
                 <span className="composer-queue__text">{queued.text}</span>
                 <span className="composer-queue__actions">
-                  <button type="button" className="composer-queue__action" aria-label={`Send queued message immediately: ${queued.text}`} title="Send queued message immediately" onClick={() => { void sendQueuedMessageImmediately(queued) }}><ArrowUp size={13} /></button>
-                  <button type="button" className="composer-queue__action" aria-label={`Edit queued message: ${queued.text}`} title="Edit queued message" onClick={() => { onEditQueuedMessage?.(queued); setValue(queued.text); requestAnimationFrame(() => textareaRef.current?.focus()) }}><Edit3 size={13} /></button>
-                  <button type="button" className="composer-queue__action composer-queue__action--delete" aria-label={`Delete queued message: ${queued.text}`} title="Delete queued message" onClick={() => onDeleteQueuedMessage?.(queued)}><Trash2 size={13} /></button>
+                  <button type="button" className="composer-queue__action" aria-label={t('composer.queue.sendNowAria', { text: queued.text })} title={t('composer.queue.sendNow')} onClick={() => { void sendQueuedMessageImmediately(queued) }}><ArrowUp size={13} /></button>
+                  <button type="button" className="composer-queue__action" aria-label={t('composer.queue.editAria', { text: queued.text })} title={t('composer.queue.edit')} onClick={() => { onEditQueuedMessage?.(queued); setValue(queued.text); requestAnimationFrame(() => textareaRef.current?.focus()) }}><Edit3 size={13} /></button>
+                  <button type="button" className="composer-queue__action composer-queue__action--delete" aria-label={t('composer.queue.deleteAria', { text: queued.text })} title={t('composer.queue.delete')} onClick={() => onDeleteQueuedMessage?.(queued)}><Trash2 size={13} /></button>
                 </span>
               </div>
             ))}
@@ -479,15 +485,15 @@ export const Composer = memo(function Composer({
         className={`composer ${busy || submitting ? 'composer--busy' : ''} ${imageAttachments.dragging ? 'composer--image-dragging' : ''}`}
         {...imageAttachments.dragHandlers}
       >
-        {imageAttachments.dragging ? <div className="composer-drop-feedback" aria-hidden="true"><Paperclip size={18} />Drop files to attach</div> : null}
+        {imageAttachments.dragging ? <div className="composer-drop-feedback" aria-hidden="true"><Paperclip size={18} />{t('composer.drop.hint')}</div> : null}
         <div className="composer-input">
           <textarea
             ref={textareaRef}
             value={value}
             disabled={disabled || loading}
             rows={2}
-            placeholder={disabled ? 'Add a project to begin' : loading ? 'Loading session…' : submitting ? `Starting ${shortName}…` : `Ask ${shortName} anything, @ for sessions and skills, / for commands`}
-            aria-label={`Message ${shortName}`}
+            placeholder={disabled ? t('composer.placeholder.disabled') : loading ? t('composer.placeholder.loading') : submitting ? t('composer.placeholder.starting', { shortName }) : t('composer.placeholder.default', { shortName })}
+            aria-label={t('composer.input.aria', { shortName })}
             role="combobox"
             aria-autocomplete="list"
             aria-expanded={Boolean(menu && suggestions.length)}
@@ -542,7 +548,7 @@ export const Composer = memo(function Composer({
           />
         </div>
         {menu && suggestions.length ? (
-          <div ref={menuRef} id={menuId} className="composer-menu" role="listbox" aria-label={menu === 'command' ? 'Commands' : menu === 'mention' ? 'Sessions and skills' : 'Add context'}>
+          <div ref={menuRef} id={menuId} className="composer-menu" role="listbox" aria-label={menu === 'command' ? t('composer.menu.commands') : menu === 'mention' ? t('composer.menu.sessionsAndSkills') : t('composer.menu.addContext')}>
             {suggestions.map((suggestion, index) => (
               <button
                 id={`${menuId}-option-${index}`}
@@ -565,7 +571,7 @@ export const Composer = memo(function Composer({
           </div>
         ) : null}
         {annotationsOpen && annotations.length ? (
-          <div className="composer-annotations" role="region" aria-label="Page annotation details">
+          <div className="composer-annotations" role="region" aria-label={t('composer.annotations.detailsAria')}>
             {annotations.map((annotation, index) => {
               return (
                 <div className="composer-annotation" key={annotation.id}>
@@ -574,9 +580,9 @@ export const Composer = memo(function Composer({
                   </span>
                   <div className="composer-annotation__body">
                     <p>{annotation.comment}</p>
-                    {annotation.stale ? <small>page changed since capture</small> : null}
+                    {annotation.stale ? <small>{t('composer.annotations.stale')}</small> : null}
                   </div>
-                  <button type="button" aria-label={`Remove annotation ${index + 1}`} onClick={() => onRemoveAnnotation(annotation.id)}>
+                  <button type="button" aria-label={t('composer.annotations.removeAria', { index: index + 1 })} onClick={() => onRemoveAnnotation(annotation.id)}>
                     <X size={12} />
                   </button>
                 </div>
@@ -585,24 +591,24 @@ export const Composer = memo(function Composer({
           </div>
         ) : null}
         {terminalSelectionOpen && terminalSelection?.text ? (
-          <div className="composer-terminal-selection" role="region" aria-label="Selected terminal text">
+          <div className="composer-terminal-selection" role="region" aria-label={t('composer.terminal.selectionAria')}>
             <div>
               <SquareTerminal size={14} aria-hidden="true" />
               <strong>{terminalSelection.label}</strong>
-              {terminalSelection.truncated ? <small>start truncated</small> : null}
+              {terminalSelection.truncated ? <small>{t('composer.terminal.truncated')}</small> : null}
             </div>
             <pre>{terminalSelection.text}</pre>
           </div>
         ) : null}
         {images.length || unsupportedFiles.length || annotations.length || terminalSelection?.text ? (
-          <div className="composer-attachments" aria-label="Attachments">
+          <div className="composer-attachments" aria-label={t('composer.attachments.aria')}>
             {annotations.length ? (
-              <div className="composer-attachment composer-attachment--annotations" title={`${annotations.length} page annotation${annotations.length === 1 ? '' : 's'}`}>
+              <div className="composer-attachment composer-attachment--annotations" title={t('composer.attachments.annotationsCount', { count: annotations.length })}>
                 <button
                   type="button"
                   className="composer-attachment__expand"
                   aria-expanded={annotationsOpen}
-                  aria-label={`Inspect ${annotations.length} page annotation${annotations.length === 1 ? '' : 's'}`}
+                  aria-label={t('composer.attachments.inspectAnnotations', { count: annotations.length })}
                   onClick={() => setAnnotationsOpen((open) => !open)}
                 >
                   <MessageCirclePlus size={13} />
@@ -612,7 +618,7 @@ export const Composer = memo(function Composer({
                 <button
                   type="button"
                   className="composer-attachment__clear"
-                  aria-label="Remove page annotations"
+                  aria-label={t('composer.attachments.removeAnnotations')}
                   onClick={() => {
                     setAnnotationsOpen(false)
                     onClearAnnotations()
@@ -623,19 +629,19 @@ export const Composer = memo(function Composer({
               </div>
             ) : null}
             {terminalSelection?.text ? (
-              <div className="composer-attachment composer-attachment--terminal has-selection" title={`Selected text from ${terminalSelection.label}`}>
+              <div className="composer-attachment composer-attachment--terminal has-selection" title={t('composer.attachments.selectedTextFrom', { label: terminalSelection.label })}>
                 <button
                   type="button"
                   className="composer-attachment__expand"
                   aria-expanded={terminalSelectionOpen}
-                  aria-label={`Inspect selected text from ${terminalSelection.label}`}
+                  aria-label={t('composer.attachments.inspectSelectedText', { label: terminalSelection.label })}
                   onClick={() => setTerminalSelectionOpen((open) => !open)}
                 >
                   <SquareTerminal size={13} />
                   <span>{terminalSelection.label}</span>
-                  <small>selected</small><ChevronDown size={11} className={terminalSelectionOpen ? 'is-open' : ''} />
+                  <small>{t('composer.attachments.selected')}</small><ChevronDown size={11} className={terminalSelectionOpen ? 'is-open' : ''} />
                 </button>
-                <button type="button" className="composer-attachment__clear" aria-label="Clear terminal selection" onClick={onClearTerminalSelection}><X size={12} /></button>
+                <button type="button" className="composer-attachment__clear" aria-label={t('composer.attachments.clearTerminalSelection')} onClick={onClearTerminalSelection}><X size={12} /></button>
               </div>
             ) : null}
             {images.map((image) => (
@@ -647,7 +653,7 @@ export const Composer = memo(function Composer({
                 </span>
                 <button
                   type="button"
-                  aria-label={`Remove ${image.name}`}
+                  aria-label={t('composer.attachments.removeNamed', { name: image.name })}
                   onClick={() => imageAttachments.remove(image.id)}
                 >
                   <X size={12} />
@@ -662,7 +668,7 @@ export const Composer = memo(function Composer({
                 </span>
                 <button
                   type="button"
-                  aria-label={`Remove ${file.name}`}
+                  aria-label={t('composer.attachments.removeNamed', { name: file.name })}
                   onClick={() => imageAttachments.remove(file.id)}
                 >
                   <X size={12} />
@@ -677,12 +683,12 @@ export const Composer = memo(function Composer({
           </p>
         ) : null}
         <p id={imageStatusId} className="sr-only" role="status" aria-live="polite">
-          {imageAttachments.dragging ? 'Drop files to attach.' : processingImages ? 'Adding files.' : images.length + unsupportedFiles.length ? `${images.length + unsupportedFiles.length} file${images.length + unsupportedFiles.length === 1 ? '' : 's'} attached.` : ''}
+          {imageAttachments.dragging ? t('composer.status.dropHint') : processingImages ? t('composer.status.addingFiles') : images.length + unsupportedFiles.length ? t('composer.status.filesAttached', { count: images.length + unsupportedFiles.length }) : ''}
         </p>
         <div className="composer__footer">
           <div className="composer__controls">
             <IconButton
-              label="Add context"
+              label={t('composer.menu.addContext')}
               data-composer-menu-trigger
               aria-expanded={menu === 'add'}
               aria-controls={menu === 'add' ? menuId : undefined}
@@ -699,7 +705,7 @@ export const Composer = memo(function Composer({
               type="file"
               multiple
               tabIndex={-1}
-              aria-label="Choose files to attach"
+              aria-label={t('composer.attach.chooseFilesAria')}
               aria-describedby={imageStatusId}
               disabled={disabled || loading || submitting}
               onChange={(event) => {
@@ -708,14 +714,14 @@ export const Composer = memo(function Composer({
                 void imageAttachments.ingest(files)
               }}
             />
-            <SelectControl label="Model" compact icon={<Brain size={14} />} value={model} onChange={(event) => onModelChange(event.target.value)}>
-              <option value="auto">Auto</option>
+            <SelectControl label={t('composer.select.model')} compact icon={<Brain size={14} />} value={model} onChange={(event) => onModelChange(event.target.value)}>
+              <option value="auto">{t('composer.model.auto')}</option>
               {modelOptions}
             </SelectControl>
-            <SelectControl label="Reasoning effort" compact icon={<Gauge size={12} />} value={effort} onChange={(event) => onEffortChange(event.target.value as PrimeThinkingLevel)}>
+            <SelectControl label={t('composer.select.reasoningEffort')} compact icon={<Gauge size={12} />} value={effort} onChange={(event) => onEffortChange(event.target.value as PrimeThinkingLevel)}>
               {reasoningLevels.map((level) => (
                 <option key={level} value={level}>
-                  {reasoningLabels[level]}
+                  {t(reasoningLabelKeys[level])}
                 </option>
               ))}
             </SelectControl>
@@ -725,17 +731,17 @@ export const Composer = memo(function Composer({
                 className={`fast-mode-toggle ${fast ? 'is-active' : ''}`}
                 aria-pressed={fast}
                 disabled={!fastAvailable}
-                title={fastAvailable ? `Use ${agentName} priority service tier` : `The installed ${agentName} RPC runtime does not expose fast mode`}
+                title={fastAvailable ? t('composer.fastMode.enabledTitle', { agentName }) : t('composer.fastMode.disabledTitle', { agentName })}
                 onClick={() => onFastChange(!fast)}
               >
-                <Zap size={12} fill={fast ? 'currentColor' : 'none'} /> <span className="fast-mode-toggle__label">Fast</span>
+                <Zap size={12} fill={fast ? 'currentColor' : 'none'} /> <span className="fast-mode-toggle__label">{t('composer.fastMode.label')}</span>
               </button>
             ) : null}
             <div className="worktree-picker" ref={worktreeMenuRef}>
               <button
                 type="button"
                 className="permissions-chip worktree-picker__trigger"
-                aria-label={`Checkout: ${worktreeLabel}`}
+                aria-label={t('composer.worktree.checkoutAria', { label: worktreeLabel })}
                 aria-expanded={worktreeMenuOpen}
                 aria-controls={worktreeMenuOpen ? worktreeMenuId : undefined}
                 disabled={!onOpenWorktree && !onCreateWorktree}
@@ -746,10 +752,10 @@ export const Composer = memo(function Composer({
                 <ChevronDown className="worktree-picker__chevron" size={11} />
               </button>
               {worktreeMenuOpen ? (
-                <div className="worktree-picker__menu" id={worktreeMenuId} role="menu" aria-label="Git worktrees">
-                  <div className="worktree-picker__heading">Checkouts</div>
+                <div className="worktree-picker__menu" id={worktreeMenuId} role="menu" aria-label={t('composer.worktree.menuAria')}>
+                  <div className="worktree-picker__heading">{t('composer.worktree.heading')}</div>
                   <div className="worktree-picker__options">
-                    {worktreesLoading ? <span className="worktree-picker__empty">Loading…</span> : worktrees.length === 0 ? <span className="worktree-picker__empty">No worktrees found</span> : worktrees.map((worktree) => {
+                    {worktreesLoading ? <span className="worktree-picker__empty">{t('common.loading')}</span> : worktrees.length === 0 ? <span className="worktree-picker__empty">{t('composer.worktree.empty')}</span> : worktrees.map((worktree) => {
                       const selected = worktree.path === activeWorktreePath || (!activeWorktreePath && worktree.current)
                       const label = worktree.branch ?? worktree.name
                       return (
@@ -776,10 +782,10 @@ export const Composer = memo(function Composer({
                   </div>
                   {onCreateWorktree ? (
                     <form className="worktree-picker__create" onSubmit={(event) => { event.preventDefault(); void createWorktree() }}>
-                      <label htmlFor={`${worktreeMenuId}-branch`}>Create worktree</label>
+                      <label htmlFor={`${worktreeMenuId}-branch`}>{t('composer.worktree.createLabel')}</label>
                       <div>
-                        <input id={`${worktreeMenuId}-branch`} value={worktreeBranch} placeholder="New branch name" onChange={(event) => { setWorktreeBranch(event.target.value); setWorktreeError('') }} />
-                        <button type="submit" disabled={!worktreeBranch.trim() || creatingWorktree}>{creatingWorktree ? 'Creating…' : 'Create'}</button>
+                        <input id={`${worktreeMenuId}-branch`} value={worktreeBranch} placeholder={t('composer.worktree.branchPlaceholder')} onChange={(event) => { setWorktreeBranch(event.target.value); setWorktreeError('') }} />
+                        <button type="submit" disabled={!worktreeBranch.trim() || creatingWorktree}>{creatingWorktree ? t('composer.worktree.creating') : t('composer.worktree.create')}</button>
                       </div>
                       {worktreeError ? <span role="alert">{worktreeError}</span> : null}
                     </form>
@@ -793,7 +799,7 @@ export const Composer = memo(function Composer({
               className={`context-usage-dial ${contextPercent === null ? 'is-unavailable' : contextPercent >= 95 ? 'is-critical' : contextPercent >= 80 ? 'is-warning' : ''}`}
               role="meter"
               tabIndex={0}
-              aria-label="Context usage"
+              aria-label={t('composer.context.usageAria')}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={contextPercent === null ? undefined : Math.round(contextPercent)}
@@ -805,14 +811,14 @@ export const Composer = memo(function Composer({
               <span>{contextDisplayPercent ?? '—'}</span>
             </span>
             {busy ? (
-              <button type="button" className="send-button send-button--stop" aria-label="Stop Prime" onClick={() => void onStop()}>
+              <button type="button" className="send-button send-button--stop" aria-label={t('composer.actions.stopAria')} onClick={() => void onStop()}>
                 <Square size={10} fill="currentColor" aria-hidden="true" />
               </button>
             ) : (
               <button
                 type="button"
                 className="send-button"
-                aria-label="Send message"
+                aria-label={t('composer.actions.sendAria')}
                 disabled={(!value.trim() && images.length === 0 && unsupportedFiles.length === 0 && annotations.length === 0 && !terminalSelection?.text) || processingImages || submitting || loading || disabled}
                 onClick={() => void submit()}
               >
@@ -822,7 +828,7 @@ export const Composer = memo(function Composer({
           </div>
         </div>
       </div>
-      <p className="composer-note">{shortName} can make mistakes. Review commands and changes before committing.</p>
+      <p className="composer-note">{t('composer.note', { shortName })}</p>
     </div>
   )
 })

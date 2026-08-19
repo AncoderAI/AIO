@@ -9,37 +9,40 @@ import { writeClipboardText } from '@/lib/clipboard'
 import { boundText } from '@/lib/render-bounds'
 import { HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { detectSkillHits } from '@/lib/skill-hits'
+import { useI18n, type MessageKey } from '@/lib/i18n'
 import { MarkdownText } from '../MarkdownText'
 import { OmpMark } from '../ui'
 import { InlineText } from './syntax'
 import { TranscriptImage } from './TranscriptImage'
 import { ThinkingDots, WorkDisclosure, WorkTimeline } from './timeline'
 
+type TFunction = ReturnType<typeof useI18n>['t']
+
 function imageSource(part: Extract<MessagePart, { type: 'image' }>): string | undefined {
   if (part.dataTruncated || !part.data || !part.mimeType || !/^image\/(png|jpeg|gif|webp)$/i.test(part.mimeType) || !/^[a-z\d+/=\s]+$/i.test(part.data)) return undefined
   return `data:${part.mimeType};base64,${part.data.replace(/\s/g, '')}`
 }
 
-function renderImage(part: Extract<MessagePart, { type: 'image' }>, key: string) {
+function renderImage(part: Extract<MessagePart, { type: 'image' }>, key: string, t: TFunction) {
   const source = imageSource(part)
   return source ? (
-    <TranscriptImage key={key} source={source} alt="User attachment" />
+    <TranscriptImage key={key} source={source} alt={t('transcript.userAttachmentAlt')} />
   ) : (
     <div key={key} className="image-part image-part--unavailable">
-      Image attachment unavailable
+      {t('transcript.imageUnavailable')}
     </div>
   )
 }
 
-function renderNarrative(parts: MessagePart[], keyPrefix: string, streaming = false) {
+function renderNarrative(parts: MessagePart[], keyPrefix: string, t: TFunction, streaming = false) {
   return parts.map((part, index) => {
     if (part.type === 'text') return <MarkdownText key={`${keyPrefix}-${index}`} text={part.text} streaming={streaming} />
-    if (part.type === 'image') return renderImage(part, `${keyPrefix}-${index}`)
+    if (part.type === 'image') return renderImage(part, `${keyPrefix}-${index}`, t)
     return null
   })
 }
 
-function renderNarrativeWithActivity(parts: MessagePart[], keyPrefix: string, showReasoning: boolean, showTools: boolean, streaming = false) {
+function renderNarrativeWithActivity(parts: MessagePart[], keyPrefix: string, t: TFunction, showReasoning: boolean, showTools: boolean, streaming = false) {
   const groups: Array<{ activity: boolean; parts: MessagePart[] }> = []
   for (const part of parts) {
     const activity = part.type !== 'text' && part.type !== 'image'
@@ -51,7 +54,7 @@ function renderNarrativeWithActivity(parts: MessagePart[], keyPrefix: string, sh
     group.activity ? (
       <WorkTimeline key={`${keyPrefix}-activity-${index}`} parts={group.parts} showReasoning={showReasoning} showTools={showTools} streaming={streaming} />
     ) : (
-      <div key={`${keyPrefix}-narrative-${index}`}>{renderNarrative(group.parts, `${keyPrefix}-${index}`, streaming)}</div>
+      <div key={`${keyPrefix}-narrative-${index}`}>{renderNarrative(group.parts, `${keyPrefix}-${index}`, t, streaming)}</div>
     ),
   )
 }
@@ -63,7 +66,14 @@ function messageText(message: TranscriptMessage): string {
     .join('\n')
 }
 
+const COPY_MESSAGE_ARIA_KEYS = {
+  assistant: 'transcript.copyMessageAria.assistant',
+  agent: 'transcript.copyMessageAria.agent',
+  user: 'transcript.copyMessageAria.user',
+} satisfies Record<'assistant' | 'agent' | 'user', MessageKey>
+
 function MessageActions({ message, text: suppliedText }: { message: TranscriptMessage; text?: string }) {
+  const { t } = useI18n()
   const [copied, setCopied] = useState(false)
   const resetTimerRef = useRef<number | null>(null)
   const text = suppliedText ?? messageText(message)
@@ -91,8 +101,8 @@ function MessageActions({ message, text: suppliedText }: { message: TranscriptMe
 
   return (
     <div className="message-actions">
-      <button type="button" disabled={!text} aria-label={`${copied ? 'Copied' : 'Copy'} ${role} message`} onClick={() => void copyMessage()}>
-        {copied ? <Check size={12} /> : <Copy size={12} />} {copied ? 'Copied' : 'Copy'}
+      <button type="button" disabled={!text} aria-label={t(COPY_MESSAGE_ARIA_KEYS[role], { action: copied ? t('common.copied') : t('common.copy') })} onClick={() => void copyMessage()}>
+        {copied ? <Check size={12} /> : <Copy size={12} />} {copied ? t('common.copied') : t('common.copy')}
       </button>
     </div>
   )
@@ -106,17 +116,19 @@ function AssistantHarnessMark({ harness, size = 24 }: { harness: HarnessId; size
 }
 
 function SkillHitCard({ skills }: { skills: SkillRecord[] }) {
+  const { t } = useI18n()
   if (!skills.length) return null
   return (
-    <div className="skill-hit-card" title="Best-effort match against files this response touched. Not a guarantee the skill's instructions were followed.">
+    <div className="skill-hit-card" title={t('transcript.skillHit.tooltip')}>
       <WandSparkles size={12} />
-      <span>Possibly used {skills.map((skill) => skill.name).join(', ')}</span>
+      <span>{t('transcript.skillHit.possiblyUsed', { names: skills.map((skill) => skill.name).join(', ') })}</span>
     </div>
   )
 }
 
 export const AssistantMessage = memo(
   function AssistantMessage({ message, harness = 'omp', showReasoning, showTools, skills = [] }: { message: TranscriptMessage; harness?: HarnessId; showReasoning: boolean; showTools: boolean; skills?: SkillRecord[] }) {
+    const { t } = useI18n()
     const skillHits = useMemo(() => detectSkillHits(message.parts, skills), [message.parts, skills])
     const isActivity = (part: MessagePart) => part.type === 'thinking' || part.type === 'toolCall' || part.type === 'toolResult' || part.type === 'agentMessage' || part.type === 'compaction'
     const isCoreActivity = (part: MessagePart) => part.type === 'thinking' || part.type === 'toolCall' || part.type === 'toolResult' || part.type === 'compaction'
@@ -148,16 +160,16 @@ export const AssistantMessage = memo(
         </div>
         <div className="message__content">
           {!message.streaming ? <SkillHitCard skills={skillHits} /> : null}
-          {renderNarrative(before, 'before', message.streaming)}
+          {renderNarrative(before, 'before', t, message.streaming)}
           {hasVisibleActivity ? (
             <WorkDisclosure message={message} parts={work} showReasoning={showReasoning} showTools={showTools} />
           ) : (
-            renderNarrative(hiddenMiddleNarrative, 'middle', message.streaming)
+            renderNarrative(hiddenMiddleNarrative, 'middle', t, message.streaming)
           )}
-          {renderNarrativeWithActivity(after, 'after', showReasoning, showTools, message.streaming)}
+          {renderNarrativeWithActivity(after, 'after', t, showReasoning, showTools, message.streaming)}
           {message.streaming && !hasVisibleActivity ? (
             <div className="streaming-state" aria-live="polite">
-              <ThinkingDots /> {HARNESS_SHORT_NAMES[harness]} is working
+              <ThinkingDots /> {t('transcript.assistantWorking', { name: HARNESS_SHORT_NAMES[harness] })}
             </div>
           ) : null}
           {!message.streaming ? <MessageActions message={message} text={copyableText} /> : null}
@@ -169,6 +181,7 @@ export const AssistantMessage = memo(
 )
 
 function SessionReferenceText({ text, references, onOpen }: { text: string; references: RoutedSessionReference[]; onOpen?(sessionId: string, harness: HarnessId): void }) {
+  const { t } = useI18n()
   if (!references.length) return <InlineText text={text} />
   const ordered = [...references].sort((left, right) => right.label.length - left.label.length)
   const lines = text.split('\n')
@@ -195,7 +208,7 @@ function SessionReferenceText({ text, references, onOpen }: { text: string; refe
         type="button"
         key={`${reference.harness}:${reference.sessionId}:${foundIndex}`}
         className="session-reference"
-        aria-label={`Open session ${reference.label.slice(1)}`}
+        aria-label={t('transcript.openSessionAria', { label: reference.label.slice(1) })}
         onClick={() => onOpen?.(reference.sessionId, reference.harness)}
       >{reference.label}</button>)
       cursor = foundIndex + reference.label.length
@@ -212,6 +225,7 @@ function visibleUserText(text: string): string {
 }
 
 function UserText({ text, onOpenSessionReference }: { text: string; onOpenSessionReference?(sessionId: string, harness: HarnessId): void }) {
+  const { t } = useI18n()
   // Sent prompts can carry verbose model-facing context blocks. Keep both
   // attachments collapsed and capability routing hidden while preserving the
   // user's own message.
@@ -226,13 +240,13 @@ function UserText({ text, onOpenSessionReference }: { text: string; onOpenSessio
       {sessions.text && sessions.text !== '[Page annotations]' && sessions.text !== '[Terminal selection]' ? <SessionReferenceText text={sessions.text} references={references} onOpen={onOpenSessionReference} /> : null}
       {annotations.block ? (
         <details className="user-annotations">
-          <summary>{annotations.count > 0 ? `${annotations.count} page annotation${annotations.count === 1 ? '' : 's'}` : 'Page annotations'}</summary>
+          <summary>{annotations.count > 0 ? t('transcript.pageAnnotationsCount', { count: annotations.count }) : t('transcript.pageAnnotations')}</summary>
           <pre>{annotations.block}</pre>
         </details>
       ) : null}
       {terminal.selection ? (
         <details className="user-annotations user-terminal-context">
-          <summary>{`Selected text from ${terminal.label ?? 'terminal'}`}</summary>
+          <summary>{t('transcript.selectedTextFrom', { label: terminal.label ?? t('transcript.terminalDefaultLabel') })}</summary>
           <pre>{terminal.selection}</pre>
         </details>
       ) : null}
@@ -241,13 +255,14 @@ function UserText({ text, onOpenSessionReference }: { text: string; onOpenSessio
 }
 
 export const UserMessage = memo(function UserMessage({ message, onOpenSessionReference }: { message: TranscriptMessage; onOpenSessionReference?(sessionId: string, harness: HarnessId): void }) {
+  const { t } = useI18n()
   const copyableText = message.parts.filter((part) => part.type === 'text').map((part) => visibleUserText(part.text)).filter(Boolean).join('\n')
   return (
     <article className="message message--user">
       <div className="user-bubble">
-        {message.parts.map((part, index) => (part.type === 'text' ? <UserText key={index} text={part.text} onOpenSessionReference={onOpenSessionReference} /> : part.type === 'image' ? renderImage(part, `user-${index}`) : null))}
+        {message.parts.map((part, index) => (part.type === 'text' ? <UserText key={index} text={part.text} onOpenSessionReference={onOpenSessionReference} /> : part.type === 'image' ? renderImage(part, `user-${index}`, t) : null))}
       </div>
-      {message.steerState ? <div className={`message__steer-state is-${message.steerState}`} role="status">{message.steerState === 'accepted' ? 'Accepted — waiting for the next safe steering point' : 'Read by agent'}</div> : null}
+      {message.steerState ? <div className={`message__steer-state is-${message.steerState}`} role="status">{message.steerState === 'accepted' ? t('transcript.steerState.accepted') : t('transcript.steerState.read')}</div> : null}
       <MessageActions message={message} text={copyableText} />
     </article>
   )
@@ -258,7 +273,8 @@ export const SteerReadMarker = memo(function SteerReadMarker({ message }: { mess
 })
 
 export const ActivityMessage = memo(function ActivityMessage({ message, harness = 'omp' }: { message: TranscriptMessage; harness?: HarnessId }) {
-  const activityLabel = `${HARNESS_SHORT_NAMES[harness]} message`
+  const { t } = useI18n()
+  const activityLabel = t('transcript.harnessMessageLabel', { name: HARNESS_SHORT_NAMES[harness] })
   const sourceParts: MessagePart[] =
     message.role === 'system' && !message.parts.some((part) => part.type === 'compaction')
       ? [
@@ -267,7 +283,7 @@ export const ActivityMessage = memo(function ActivityMessage({ message, harness 
         ]
       : message.parts
   const parts = sourceParts.flatMap((part, index) =>
-    part.type === 'toolResult' && sourceParts[index - 1]?.type !== 'toolCall' ? [{ type: 'toolCall' as const, id: `${message.id}-${index}`, name: part.name ?? 'Tool' }, part] : [part],
+    part.type === 'toolResult' && sourceParts[index - 1]?.type !== 'toolCall' ? [{ type: 'toolCall' as const, id: `${message.id}-${index}`, name: part.name ?? t('transcript.tool.genericName') }, part] : [part],
   )
   return (
     <article className="message message--activity">
@@ -277,21 +293,22 @@ export const ActivityMessage = memo(function ActivityMessage({ message, harness 
 })
 
 export const AgentMessage = memo(function AgentMessage({ message }: { message: TranscriptMessage }) {
+  const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const contentId = useId()
   const text = messageText(message)
-  const label = message.agentName ? `Message from agent: ${message.agentName}` : 'Message from agent'
+  const label = message.agentName ? t('transcript.messageFromAgentNamed', { name: message.agentName }) : t('transcript.messageFromAgent')
   return (
     <article className={`message message--agent ${open ? 'is-open' : ''}`}>
       <button type="button" className="agent-message__summary" aria-expanded={open} aria-controls={contentId} aria-label={label} onClick={() => setOpen((value) => !value)}>
         <OmpMark size={18} />
-        <span className="agent-message__label">Message from agent</span>
+        <span className="agent-message__label">{t('transcript.messageFromAgent')}</span>
         {message.agentName ? <span className="agent-message__name">{message.agentName}</span> : null}
         {open ? <ChevronDown className="agent-message__chevron" size={13} /> : <ChevronRight className="agent-message__chevron" size={13} />}
       </button>
       {open ? (
         <div className="agent-message__content" id={contentId}>
-          <MarkdownText text={boundText(text, 40_000, '\n… [Agent message truncated in the desktop view.]')} />
+          <MarkdownText text={boundText(text, 40_000, t('transcript.truncated.agentMessage'))} />
           <MessageActions message={message} />
         </div>
       ) : null}
@@ -300,21 +317,22 @@ export const AgentMessage = memo(function AgentMessage({ message }: { message: T
 })
 
 export const GoalMessage = memo(function GoalMessage({ message }: { message: TranscriptMessage }) {
+  const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const contentId = useId()
   const text = messageText(message)
   return (
     <article className={`message message--goal ${open ? 'is-open' : ''}`}>
-      <button type="button" className="goal-message__summary" aria-expanded={open} aria-controls={contentId} aria-label="Goal summary" onClick={() => setOpen((value) => !value)}>
+      <button type="button" className="goal-message__summary" aria-expanded={open} aria-controls={contentId} aria-label={t('transcript.goalSummaryAria')} onClick={() => setOpen((value) => !value)}>
         <span className="goal-message__icon">
           <Target size={15} />
         </span>
-        <span className="goal-message__label">Goal summary</span>
+        <span className="goal-message__label">{t('transcript.goalSummaryAria')}</span>
         {open ? <ChevronDown className="goal-message__chevron" size={13} /> : <ChevronRight className="goal-message__chevron" size={13} />}
       </button>
       {open ? (
         <div className="goal-message__content" id={contentId}>
-          <MarkdownText text={boundText(text, 40_000, '\n… [Goal summary truncated in the desktop view.]')} />
+          <MarkdownText text={boundText(text, 40_000, t('transcript.truncated.goalSummary'))} />
         </div>
       ) : null}
     </article>

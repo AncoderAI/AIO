@@ -95,16 +95,16 @@ export function SettingsPage({ settings, meta, providerCatalog, onUpdate, onRese
       <div className="settings-content scroll-area"><div className="settings-content__inner">{content}</div></div>
       {confirmReset ? (
         <Modal
-          title="Clear browser data?"
+          title={t('settings.confirmReset.title')}
           onClose={() => { if (!resetting) setConfirmReset(false) }}
           footer={(
             <>
-              <button type="button" className="button" disabled={resetting} onClick={() => setConfirmReset(false)}>Cancel</button>
-              <button type="button" className="button button--danger" disabled={resetting} onClick={() => { void resetBrowser() }}>{resetting ? 'Clearing…' : 'Clear browsing data'}</button>
+              <button type="button" className="button" disabled={resetting} onClick={() => setConfirmReset(false)}>{t('common.cancel')}</button>
+              <button type="button" className="button button--danger" disabled={resetting} onClick={() => { void resetBrowser() }}>{resetting ? t('settings.confirmReset.clearing') : t('settings.confirmReset.clear')}</button>
             </>
           )}
         >
-          <p>This signs you out of websites opened in AncoderWork and removes history, cache, cookies, and saved permissions. This cannot be undone.</p>
+          <p>{t('settings.confirmReset.body')}</p>
           {resetError ? <p className="settings-error" role="alert">{resetError}</p> : null}
         </Modal>
       ) : null}

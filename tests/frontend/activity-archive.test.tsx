@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { activityNotificationSignature, sessionShowsCompanionNotification } from '../../src/app/session-attention'
 import { createWorkspaceActions, type WorkspaceActionsDeps } from '../../src/hooks/useWorkspaceActions'
+import { translate } from '../../src/lib/i18n'
 import { ActivityPage } from '../../src/pages/ActivityPage'
 import type { ProjectRecord, SessionRecord } from '../../src/types/api'
 
@@ -129,6 +130,7 @@ describe('archived activity cleanup', () => {
       closeTerminalForSession,
       clearSessionAttention,
       reportError: vi.fn(),
+      t: (key: string, values?: Record<string, string | number>) => translate('en', key as never, values),
     } as unknown as WorkspaceActionsDeps))
 
     await actions.setSessionArchived(activeSession, true)
@@ -159,6 +161,7 @@ describe('archived activity cleanup', () => {
       closeTerminalForSession: vi.fn(),
       clearSessionAttention: vi.fn(),
       reportError: vi.fn(),
+      t: (key: string, values?: Record<string, string | number>) => translate('en', key as never, values),
     } as unknown as WorkspaceActionsDeps))
 
     await actions.setSessionArchived(activeSession, true)

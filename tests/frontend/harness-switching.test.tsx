@@ -352,7 +352,7 @@ describe('provider catalog', () => {
     } as unknown as PrimeWorkApi
     const reportError = vi.fn()
     function CatalogProbe({ ready }: { ready: boolean }) {
-      useProviderCatalog({ bridge, ready, harness: 'omp', runtime: null, syncRuntime: async () => undefined, reportError })
+      useProviderCatalog({ bridge, ready, harness: 'omp', runtime: null, syncRuntime: async () => undefined, reportError, t: (key) => key })
       return <Probe />
     }
 
@@ -371,7 +371,7 @@ describe('provider catalog', () => {
     const syncRuntime = async () => undefined
     const reportError = vi.fn()
     function CatalogProbe() {
-      state = useProviderCatalog({ bridge, harness: 'omp', runtime: null, syncRuntime, reportError })
+      state = useProviderCatalog({ bridge, harness: 'omp', runtime: null, syncRuntime, reportError, t: (key) => key })
       return <Probe />
     }
     await act(async () => { root.render(<CatalogProbe />); await Promise.resolve() })

@@ -166,7 +166,7 @@ describe('provider runtime mutations', () => {
     const syncRuntime = options.syncRuntime ?? vi.fn().mockResolvedValue(undefined)
     const reportError = options.reportError ?? vi.fn()
     function Harness() {
-      value = useProviderCatalog({ bridge, harness: options.harness, runtime, syncRuntime, reportError })
+      value = useProviderCatalog({ bridge, harness: options.harness, runtime, syncRuntime, reportError, t: (key) => key })
       return null
     }
     return render(<Harness />).then(() => ({ get value() { return value! }, catalogMock, syncRuntime, setDisabled: bridge.providers.setDisabled, reportError }))

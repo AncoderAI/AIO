@@ -3,6 +3,7 @@ import type { Dispatch, MutableRefObject, SetStateAction } from 'react'
 import { requestFailureMessage } from '@/app/workspace'
 import { errorMessage } from '@/lib/errors'
 import { HARNESS_AGENT_NAMES } from '@/lib/harness'
+import type { MessageKey } from '@/lib/i18n'
 import { parseMcpAuthenticationCommand } from '@/lib/mcp-policy'
 import { parseSessionActionSnapshot } from '@/lib/session-actions'
 import type { DEFAULT_SETTINGS } from '@/lib/data'
@@ -14,6 +15,8 @@ import type { usePluginSkills } from '@/hooks/usePluginSkills'
 import type { useProviderCatalog } from '@/hooks/useProviderCatalog'
 import type { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
 import { mergeSessionCatalog } from '@/hooks/useBootstrap'
+
+export type Translate = (key: MessageKey, values?: Record<string, string | number>) => string
 
 export interface WorkspaceActionsDeps {
   bridge: PrimeWorkApi | null
@@ -40,6 +43,7 @@ export interface WorkspaceActionsDeps {
   closeTerminalForSession(sessionPath: string): void
   clearSessionAttention(session: SessionRecord): void
   reportError(error: unknown): void
+  t: Translate
 }
 
 export type McpCommand = { type: 'authenticate'; server?: string }
@@ -175,12 +179,12 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     } catch (error) { if (workspace.workspaceRef.current.generation === generation) reportError(error) }
   }
   const selectSession = async (session: SessionRecord) => {
-    const { layout, settingsState, projects, workspace, setSessions, setView, clearSessionAttention, reportError } = getDeps()
+    const { layout, settingsState, projects, workspace, setSessions, setView, clearSessionAttention, reportError, t } = getDeps()
     if (layout.compactLayout) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
     clearSessionAttention(session)
     setSessions((items) => items.map((item) => item.id === session.id ? { ...item, unread: false } : item))
     const project = findProjectForSession(projects, session)
-    if (!project) { reportError('This session is not contained by an available project.'); return }
+    if (!project) { reportError(t('toast.sessionNotInProject')); return }
     const generation = workspace.activateWorkspace(project, session)
     setView('session')
     try { await workspace.reconcileRuntime(generation) }
@@ -202,15 +206,15 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     setView(nextView); setPaletteOpen(false)
   }
   const renameSession = async (session: SessionRecord, title: string) => {
-    const { bridge, settingsState, setSessions, setToast, reportError } = getDeps()
+    const { bridge, settingsState, setSessions, setToast, reportError, t } = getDeps()
     if (!bridge) return
     try {
-      if (!await bridge.sessions.rename(session.filePath, title)) throw new Error(`${HARNESS_AGENT_NAMES[settingsState.settings.activeHarness]} could not rename this session.`)
-      setSessions((items) => items.map((item) => item.id === session.id ? { ...item, title } : item)); setToast('Session renamed.')
+      if (!await bridge.sessions.rename(session.filePath, title)) throw new Error(t('toast.sessionRenameFailed', { agent: HARNESS_AGENT_NAMES[settingsState.settings.activeHarness] }))
+      setSessions((items) => items.map((item) => item.id === session.id ? { ...item, title } : item)); setToast(t('toast.sessionRenamed'))
     } catch (error) { reportError(error) }
   }
   const setSessionArchived = async (session: SessionRecord, archived: boolean) => {
-    const { bridge, workspace, setSessions, setToast, resetBrowserView, closeTerminalForSession, clearSessionAttention, reportError } = getDeps()
+    const { bridge, workspace, setSessions, setToast, resetBrowserView, closeTerminalForSession, clearSessionAttention, reportError, t } = getDeps()
     if (!bridge) return
     try {
       await bridge.sessions.archive(session.filePath, archived)
@@ -223,12 +227,12 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
         resetBrowserView()
         newSession()
       }
-      setToast(archived ? 'Session archived.' : 'Session restored.')
+      setToast(archived ? t('toast.sessionArchived') : t('toast.sessionRestored'))
     } catch (error) { reportError(error) }
   }
   const addProject = async (): Promise<ProjectRecord | null> => {
-    const { bridge, workspace, setProjects, setView, setToast, settingsState, reportError } = getDeps()
-    if (!bridge) { setToast('Project picker is available in the desktop app.'); return null }
+    const { bridge, workspace, setProjects, setView, setToast, settingsState, reportError, t } = getDeps()
+    if (!bridge) { setToast(t('toast.projectPickerDesktopOnly')); return null }
     try {
       const project = await bridge.projects.add(settingsState.settings.activeHarness)
       if (project) { setProjects((items) => [project, ...items.filter((item) => item.id !== project.id)]); workspace.activateWorkspace(project); setView('session') }
@@ -236,26 +240,26 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     } catch (error) { reportError(error); return null }
   }
   const removeProject = async (project: ProjectRecord) => {
-    const { bridge, projects, sessions, workspace, setProjects, setToast, reportError } = getDeps()
+    const { bridge, projects, sessions, workspace, setProjects, setToast, reportError, t } = getDeps()
     try {
-      if (bridge && !await bridge.projects.remove(project.id, project.harness)) throw new Error('This project could not be removed.')
+      if (bridge && !await bridge.projects.remove(project.id, project.harness)) throw new Error(t('toast.projectRemoveFailed'))
       setProjects((items) => items.filter((item) => item.id !== project.id))
       if (workspace.workspaceRef.current.project?.id === project.id) {
         const fallback = projects.find((item) => item.id !== project.id)
         const session = fallback ? sessions.find((candidate) => !candidate.archived && projectContainsPath(fallback, candidate.projectPath)) : undefined
         workspace.activateWorkspace(fallback, session)
       }
-      setToast('Project removed. Files and saved sessions were kept.')
+      setToast(t('toast.projectRemoved'))
     } catch (error) { reportError(error) }
   }
 
   const sendPrompt = async (prompt: string, images: PromptImage[] = [], intent: PromptDeliveryIntent = 'queue') => {
-    const { bridge, sessions, workspace, provider, settingsState, submissionAdmissionRef, demoTimerRef, setSessions, setSubmitting, setToast, reportError } = getDeps()
+    const { bridge, sessions, workspace, provider, settingsState, submissionAdmissionRef, demoTimerRef, setSessions, setSubmitting, setToast, reportError, t } = getDeps()
     const commandHarness = workspace.workspaceRef?.current?.project?.harness ?? settingsState.settings.activeHarness
     const mcpCommand = parseMcpCommand(prompt, commandHarness)
     if (mcpCommand?.type === 'authenticate') {
-      const target = mcpCommand.server ? ` to sign in to ${mcpCommand.server}` : ' to authenticate network MCP servers'
-      setToast(`Network MCP authentication is managed outside AncoderWork. Use ${HARNESS_AGENT_NAMES[commandHarness]} directly${target}.`)
+      const agent = HARNESS_AGENT_NAMES[commandHarness]
+      setToast(mcpCommand.server ? t('toast.mcpAuthWithServer', { agent, server: mcpCommand.server }) : t('toast.mcpAuthGeneral', { agent }))
       return
     }
     const currentWorkspace = workspace.workspaceRef.current
@@ -292,7 +296,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
             // silently vanishing steer reads as "sent but ignored".
             workspace.setMessages((items) => [
               ...items,
-              { id: `error-${Date.now()}`, role: 'system', timestamp: Date.now(), parts: [{ type: 'text', text: `Steer was not delivered: ${requestFailureMessage(error)} Your draft was restored.` }] },
+              { id: `error-${Date.now()}`, role: 'system', timestamp: Date.now(), parts: [{ type: 'text', text: t('workspace.steerNotDelivered', { detail: requestFailureMessage(error) }) }] },
             ])
           }
           reportError(error)
@@ -307,14 +311,14 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
       let startedPrompt = false
       let queuedPromptId: string | undefined
       try {
-        if (!admitted.project || !admitted.cwd) { reportError('Add a project before starting a session.'); return }
+        if (!admitted.project || !admitted.cwd) { reportError(t('toast.addProjectBeforeSession')); return }
         // The harness comes from the workspace's own project, never global
         // settings: a prompt landing between a harness switch and the
         // bootstrap effect's workspace reset would otherwise start the new
         // harness against the old workspace's cwd and session.
         const activeHarness = admitted.project.harness
         if (images.length > 0 && provider.model !== 'auto' && !provider.selectedModel?.input.includes('image')) {
-          reportError('This model does not accept images. Remove the attachment or choose a vision model.')
+          reportError(t('toast.modelNoImageSupport'))
           return
         }
         if (!workspace.prepareForPrompt(generation)) return
@@ -334,15 +338,15 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
         if (!bridge) {
           appendUserMessage()
           const assistantId = `assistant-${Date.now()}`
-          workspace.setMessages((items) => [...items, { id: assistantId, role: 'assistant', timestamp: Date.now(), startedAt: Date.now(), streaming: true, parts: [{ type: 'thinking', text: 'Reviewing the request and current workspace context.' }] }])
-          demoTimerRef.current.push(window.setTimeout(() => workspace.setMessages((items) => items.map((item) => item.id === assistantId ? { ...item, parts: [...item.parts, { type: 'toolCall', id: 'demo-tool', name: 'Inspect project', args: { cwd: admitted.cwd } }] } : item)), 450))
-          demoTimerRef.current.push(window.setTimeout(() => workspace.setMessages((items) => items.map((item) => item.id === assistantId ? { ...item, streaming: false, completedAt: Date.now(), parts: [...item.parts, { type: 'toolResult', name: 'Inspect project', text: 'Project context loaded' }, { type: 'text', text: 'I’ve reviewed the project context and prepared the workspace. Connect the desktop bridge to run this request with Prime Agent.' }] } : item)), 1_250))
+          workspace.setMessages((items) => [...items, { id: assistantId, role: 'assistant', timestamp: Date.now(), startedAt: Date.now(), streaming: true, parts: [{ type: 'thinking', text: t('workspace.demo.reviewing') }] }])
+          demoTimerRef.current.push(window.setTimeout(() => workspace.setMessages((items) => items.map((item) => item.id === assistantId ? { ...item, parts: [...item.parts, { type: 'toolCall', id: 'demo-tool', name: t('workspace.demo.toolName'), args: { cwd: admitted.cwd } }] } : item)), 450))
+          demoTimerRef.current.push(window.setTimeout(() => workspace.setMessages((items) => items.map((item) => item.id === assistantId ? { ...item, streaming: false, completedAt: Date.now(), parts: [...item.parts, { type: 'toolResult', name: t('workspace.demo.toolName'), text: t('workspace.demo.toolResult') }, { type: 'text', text: t('workspace.demo.response') }] } : item)), 1_250))
           return
         }
         await grantProject(admitted.project)
         if (workspace.workspaceRef.current.generation !== generation) return
         const selected = workspace.workspaceRef.current
-        if (!selected.cwd) throw new Error('The selected workspace has no working directory.')
+        if (!selected.cwd) throw new Error(t('workspace.noWorkingDirectory'))
         const liveRuntimes = (await bridge.agent.list()).filter((candidate) => candidate.harness === activeHarness)
         if (workspace.workspaceRef.current.generation !== generation) return
         const owner = workspace.runtimeOwnerRef.current
@@ -359,7 +363,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
         if (!activeRuntime) {
           workspace.attachRuntime(undefined, generation)
           if (images.length > 0 && selected.sessionFile && selectedSession?.status === 'running') {
-            throw new Error('Image attachments cannot be queued while this session is active outside AncoderWork. Wait for it to finish, then try again.')
+            throw new Error(t('workspace.imagesQueueBlocked'))
           }
           activeRuntime = await bridge.agent.start({ cwd: selected.cwd, sessionPath: selected.sessionFile, model: provider.model === 'auto' ? undefined : provider.model, thinking: provider.effort, fast: provider.fast, harness: activeHarness })
           startedRuntime = true
@@ -379,7 +383,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
         }
         if (activeRuntime.cwd !== selected.cwd || (selected.sessionFile && activeRuntime.sessionFile !== selected.sessionFile)) {
           if (startedRuntime) await bridge.agent.stop(activeRuntime.runtimeId).catch(() => false)
-          throw new Error(`${HARNESS_AGENT_NAMES[activeHarness]} returned a runtime for a different workspace or session.`)
+          throw new Error(t('workspace.runtimeMismatch', { agent: HARNESS_AGENT_NAMES[activeHarness] }))
         }
         workspace.attachRuntime(activeRuntime, generation)
         if (activeRuntime.isStreaming) {
@@ -425,7 +429,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
       } finally { setSubmitting(false) }
     })
     if (!admittedSubmission) {
-      const error = new Error('Another message is still being admitted. Try steering again.')
+      const error = new Error(t('toast.submissionBusy'))
       reportError(error)
       throw error
     }
@@ -457,17 +461,17 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
   }
 
   const installSkill = async (source: string) => {
-    const { bridge, reportError, settingsState } = getDeps()
-    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: 'Package installation is available in the desktop app.' }
+    const { bridge, reportError, settingsState, t } = getDeps()
+    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.packageInstallDesktopOnly') }
     try { return await bridge.plugins.install(source, settingsState.settings.activeHarness) } catch (error) { reportError(error); return { ok: false, output: errorMessage(error) } }
   }
   const installExtension = async (input: ExtensionInstallInput) => {
-    const { activeProject, bridge, pluginSkills, reportError, settingsState } = getDeps()
-    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: 'Extension installation is available in the desktop app.' }
+    const { activeProject, bridge, pluginSkills, reportError, settingsState, t } = getDeps()
+    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.extensionInstallDesktopOnly') }
     try {
       let installation = input
       if (input.scope === 'project') {
-        if (!activeProject) return { ok: false as const, reason: 'blocked' as const, output: 'Open a project before adding a project extension.' }
+        if (!activeProject) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.openProjectBeforeExtension') }
         const project = await grantProject(activeProject)
         installation = { ...input, projectPath: project.primaryFolder }
       }
@@ -477,12 +481,12 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     } catch (error) { reportError(error); return { ok: false, output: errorMessage(error) } }
   }
   const connectMcp = async (input: McpConnectionInput) => {
-    const { bridge, activeProject, pluginSkills, reportError, settingsState } = getDeps()
-    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: 'MCP connections are available in the desktop app.' }
+    const { bridge, activeProject, pluginSkills, reportError, settingsState, t } = getDeps()
+    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.mcpConnectionsDesktopOnly') }
     try {
       let connection = input
       if (input.scope === 'project') {
-        if (!activeProject) return { ok: false as const, reason: 'blocked' as const, output: 'Open a project before adding a project MCP server.' }
+        if (!activeProject) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.openProjectBeforeMcp') }
         const project = await grantProject(activeProject); connection = { ...input, projectPath: project.primaryFolder }
       }
       const response = await bridge.plugins.connectMcp(connection, settingsState.settings.activeHarness)
@@ -491,12 +495,12 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     } catch (error) { reportError(error); return { ok: false, output: errorMessage(error) } }
   }
   const setMcpEnabled = async (input: McpStateInput) => {
-    const { bridge, activeProject, pluginSkills, reportError, settingsState } = getDeps()
-    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: 'MCP connections are available in the desktop app.' }
+    const { bridge, activeProject, pluginSkills, reportError, settingsState, t } = getDeps()
+    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.mcpConnectionsDesktopOnly') }
     try {
       let update = input
       if (input.scope === 'project') {
-        if (!activeProject) return { ok: false as const, reason: 'blocked' as const, output: 'Open a project before changing a project MCP server.' }
+        if (!activeProject) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.openProjectBeforeMcpChange') }
         const project = await grantProject(activeProject); update = { ...input, projectPath: project.primaryFolder }
       }
       const response = await bridge.plugins.setMcpEnabled(update, settingsState.settings.activeHarness)
@@ -505,12 +509,12 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     } catch (error) { reportError(error); return { ok: false, output: errorMessage(error) } }
   }
   const mutateCapability = async (input: CapabilityMutationInput) => {
-    const { bridge, activeProject, pluginSkills, reportError, settingsState } = getDeps()
-    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: 'Capabilities can only be changed in the desktop app.' }
+    const { bridge, activeProject, pluginSkills, reportError, settingsState, t } = getDeps()
+    if (!bridge) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.capabilitiesDesktopOnly') }
     try {
       let update = input
       if (input.scope === 'project') {
-        if (!activeProject) return { ok: false as const, reason: 'blocked' as const, output: 'Open a project before changing a project capability.' }
+        if (!activeProject) return { ok: false as const, reason: 'blocked' as const, output: t('workspace.openProjectBeforeCapability') }
         const project = await grantProject(activeProject); update = { ...input, projectPath: project.primaryFolder }
       }
       const response = await bridge.plugins.mutateCapability(update, settingsState.settings.activeHarness)

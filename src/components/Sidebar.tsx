@@ -26,7 +26,7 @@ import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactEleme
 import type { AppMeta, AppUpdateState, HarnessId, ProjectRecord, SessionRecord, WorkspaceView } from '@/types/api'
 import { formatRelative } from '@/lib/data'
 import { HARNESS_PRODUCT_NAMES, HARNESS_SELECTOR_ORDER, HARNESS_SHORT_NAMES } from '@/lib/harness'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type MessageKey } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/platform-shortcuts'
 import { sessionAttentionSignature } from '@/app/session-attention'
 import { IconButton, Modal, OmpMark, useFocusTrap } from './ui'
@@ -57,8 +57,8 @@ export interface SidebarProps {
   platform?: NodeJS.Platform
 }
 
-const statusLabel: Record<SessionRecord['status'], string> = {
-  idle: 'Idle', running: 'Running', waiting: 'Waiting for input', complete: 'Finished', failed: 'Failed', unknown: 'Unknown',
+const statusLabelKey: Record<SessionRecord['status'], MessageKey> = {
+  idle: 'sidebar.status.idle', running: 'sidebar.status.running', waiting: 'sidebar.status.waiting', complete: 'sidebar.status.finished', failed: 'sidebar.status.failed', unknown: 'sidebar.status.unknown',
 }
 
 export const SIDEBAR_SESSION_LIMIT = 7
@@ -103,10 +103,11 @@ export function boundedSidebarSessions(sessions: SessionRecord[]): SessionRecord
 
 
 function SessionStatusMark({ status, attention }: { status: SessionRecord['status']; attention: boolean }) {
-  const title = status === 'failed' && !attention ? 'Failed — notification cleared' : statusLabel[status]
-  if (status === 'running') return <span className="session-status-mark session-status-mark--running" title={statusLabel[status]}><LoaderCircle className="spin" size={13} /></span>
-  if (status === 'waiting') return <span className="session-status-mark session-status-mark--waiting" title={statusLabel[status]}><MessageCircleQuestion size={12} /></span>
-  if (status === 'complete') return <span className="session-status-mark session-status-mark--complete" title={statusLabel[status]}><CheckCircle2 size={12} /></span>
+  const { t } = useI18n()
+  const title = status === 'failed' && !attention ? t('sidebar.status.failedCleared') : t(statusLabelKey[status])
+  if (status === 'running') return <span className="session-status-mark session-status-mark--running" title={t(statusLabelKey[status])}><LoaderCircle className="spin" size={13} /></span>
+  if (status === 'waiting') return <span className="session-status-mark session-status-mark--waiting" title={t(statusLabelKey[status])}><MessageCircleQuestion size={12} /></span>
+  if (status === 'complete') return <span className="session-status-mark session-status-mark--complete" title={t(statusLabelKey[status])}><CheckCircle2 size={12} /></span>
   return <span className={`session-status-mark session-status-mark--${status}`} title={title}><span /></span>
 }
 
@@ -117,43 +118,45 @@ function HarnessMark({ harness, size }: { harness: HarnessId; size: number }) {
   return <Mark size={size} />
 }
 
-function updateControlCopy(state: AppUpdateState): { label: string; title: string } {
+type Translate = (key: MessageKey, values?: Record<string, string | number>) => string
+
+function updateControlCopy(state: AppUpdateState, t: Translate): { label: string; title: string } {
   const version = state.version ? ` ${state.version}` : ''
   switch (state.phase) {
-    case 'checking': return { label: 'Checking for updates', title: 'Checking GitHub Releases for a new AncoderWork version' }
-    case 'available': return { label: `Download${version}`, title: `Download and restart AncoderWork${version}` }
+    case 'checking': return { label: t('sidebar.update.checking.label'), title: t('sidebar.update.checking.title') }
+    case 'available': return { label: t('sidebar.update.download.label', { version }), title: t('sidebar.update.download.title', { version }) }
     case 'downloading': return {
-      label: state.percent === undefined ? `Downloading${version}` : `Downloading${version} · ${state.percent}%`,
-      title: `Downloading AncoderWork${version}`,
+      label: state.percent === undefined ? t('sidebar.update.downloading.label', { version }) : t('sidebar.update.downloading.labelPercent', { version, percent: state.percent }),
+      title: t('sidebar.update.downloading.title', { version }),
     }
-    case 'downloaded': return { label: `Restart for${version}`, title: `Restart AncoderWork and install version${version}` }
-    case 'not-available': return { label: 'AncoderWork is up to date', title: 'Check again for a new AncoderWork release' }
-    case 'error': return { label: version ? `Retry update${version}` : 'Retry update', title: state.message ?? 'Update failed — try checking again' }
-    case 'unsupported': return { label: 'Automatic updates', title: state.message ?? 'Automatic updates are available in installed builds' }
-    default: return { label: 'Release updates', title: 'Check for a new AncoderWork release' }
+    case 'downloaded': return { label: t('sidebar.update.downloaded.label', { version }), title: t('sidebar.update.downloaded.title', { version }) }
+    case 'not-available': return { label: t('sidebar.update.notAvailable.label'), title: t('sidebar.update.notAvailable.title') }
+    case 'error': return { label: t('sidebar.update.error.label', { version }), title: state.message ?? t('sidebar.update.error.title') }
+    case 'unsupported': return { label: t('sidebar.update.unsupported.label'), title: state.message ?? t('sidebar.update.unsupported.title') }
+    default: return { label: t('sidebar.update.default.label'), title: t('sidebar.update.default.title') }
   }
 }
 
 /** Announced without the percentage so progress ticks do not spam assistive tech. */
-function updateAnnouncement(state: AppUpdateState): string {
+function updateAnnouncement(state: AppUpdateState, t: Translate): string {
   const version = state.version ? ` ${state.version}` : ''
   switch (state.phase) {
-    case 'available': return `AncoderWork update${version} is available`
-    case 'downloading': return `Downloading AncoderWork update${version}`
-    case 'downloaded': return `AncoderWork update${version} is ready to install`
-    case 'error': return `AncoderWork update failed. ${state.message ?? 'Try again.'}`
+    case 'available': return t('sidebar.update.announce.available', { version })
+    case 'downloading': return t('sidebar.update.announce.downloading', { version })
+    case 'downloaded': return t('sidebar.update.announce.downloaded', { version })
+    case 'error': return t('sidebar.update.announce.error', { detail: state.message ?? t('common.tryAgain') })
     default: return ''
   }
 }
 
-function updateConfirmCopy(state: AppUpdateState): { title: string; body: string } {
+function updateConfirmCopy(state: AppUpdateState, t: Translate): { title: string; body: string } {
   if (state.phase === 'downloaded') return {
-    title: 'Restart AncoderWork to install the update?',
-    body: 'AncoderWork will close and restart to finish installing the update.',
+    title: t('sidebar.update.confirmRestart.title'),
+    body: t('sidebar.update.confirmRestart.body'),
   }
   return {
-    title: 'Download and Restart AncoderWork?',
-    body: 'AncoderWork will download the update, close, and restart when it is ready.',
+    title: t('sidebar.update.confirmDownload.title'),
+    body: t('sidebar.update.confirmDownload.body'),
   }
 }
 
@@ -201,8 +204,8 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
   const sidebarShortcut = shortcutLabel(platform, ['Primary', 'B'])
   const commandsShortcut = shortcutLabel(platform, ['Primary', 'K'])
   const settingsShortcut = shortcutLabel(platform, ['Primary', ','])
-  const updateCopy = updateControlCopy(updateState)
-  const updateConfirm = updateConfirmCopy(updateState)
+  const updateCopy = updateControlCopy(updateState, t)
+  const updateConfirm = updateConfirmCopy(updateState, t)
   const updateBusy = updateState.phase === 'checking' || updateState.phase === 'downloading'
   const updateIndeterminate = updateState.phase === 'downloading' && updateState.percent === undefined
   const updateVisible = updateState.phase === 'available' || updateState.phase === 'downloading' || updateState.phase === 'downloaded' || updateState.phase === 'error'
@@ -240,7 +243,7 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
   const visibleProjects = useMemo(() => projects.filter((project) => !normalized || project.name.toLowerCase().includes(normalized) || (sessionsByProject.get(project.id) ?? []).some((session) => `${session.title} ${session.preview ?? ''}`.toLowerCase().includes(normalized))), [projects, sessionsByProject, normalized])
 
   return (
-    <aside ref={sidebarRef} className="sidebar" aria-label="Project and session navigation" tabIndex={overlay ? -1 : undefined}>
+    <aside ref={sidebarRef} className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
       <div className="sidebar__titlebar drag-region">
         <div className="traffic-light-clearance" aria-hidden="true" />
         <div className="sidebar__brand brand-switcher no-drag">
@@ -249,8 +252,8 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
             className="brand-switcher__trigger"
             aria-haspopup="menu"
             aria-expanded={harnessMenuOpen}
-            aria-label={`${HARNESS_PRODUCT_NAMES[activeHarness]} — switch harness`}
-            title={`${HARNESS_PRODUCT_NAMES[activeHarness]} — switch harness`}
+            aria-label={t('sidebar.harness.switchAria', { name: HARNESS_PRODUCT_NAMES[activeHarness] })}
+            title={t('sidebar.harness.switchAria', { name: HARNESS_PRODUCT_NAMES[activeHarness] })}
             onClick={() => setHarnessMenuOpen((open) => !open)}
           >
             <HarnessMark harness={activeHarness} size={24} />
@@ -258,7 +261,7 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
             <ChevronDown size={12} aria-hidden="true" />
           </button>
           {harnessMenuOpen ? (
-            <div className="brand-switcher__menu" role="menu" aria-label="Harness">
+            <div className="brand-switcher__menu" role="menu" aria-label={t('settings.harness')}>
               {HARNESS_SELECTOR_ORDER.filter((harness) => Boolean(harnesses?.[harness]?.path)).map((harness) => (
                   <button
                     type="button"
@@ -277,19 +280,19 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
           ) : null}
         </div>
         <div className="sidebar__title-actions no-drag">
-          <IconButton label={`New session (${newSessionShortcut})`} onClick={() => onNewSession()}><NotebookPen size={16} /></IconButton>
-          <IconButton label={`Hide sidebar (${sidebarShortcut})`} onClick={onClose}><PanelLeftClose size={16} /></IconButton>
+          <IconButton label={t('sidebar.newSession.withShortcut', { shortcut: newSessionShortcut })} onClick={() => onNewSession()}><NotebookPen size={16} /></IconButton>
+          <IconButton label={t('layout.hideSidebar', { shortcut: sidebarShortcut })} onClick={onClose}><PanelLeftClose size={16} /></IconButton>
         </div>
       </div>
 
-      <nav className="sidebar__primary" aria-label="Primary">
-        <button type="button" className="sidebar__new-session" title={`New session (${newSessionShortcut})`} onClick={() => onNewSession()}><NotebookPen size={15} /><span>New session</span><kbd>{newSessionShortcut}</kbd></button>
-        <button type="button" title="Search" onClick={() => { setSearchOpen((open) => !open); window.setTimeout(() => document.getElementById('session-search')?.focus(), 0) }} className={searchOpen ? 'is-active' : ''}><Search size={15} /><span>Search</span></button>
+      <nav className="sidebar__primary" aria-label={t('sidebar.nav.primaryAria')}>
+        <button type="button" className="sidebar__new-session" title={t('sidebar.newSession.withShortcut', { shortcut: newSessionShortcut })} onClick={() => onNewSession()}><NotebookPen size={15} /><span>{t('sidebar.newSession')}</span><kbd>{newSessionShortcut}</kbd></button>
+        <button type="button" title={t('common.search')} onClick={() => { setSearchOpen((open) => !open); window.setTimeout(() => document.getElementById('session-search')?.focus(), 0) }} className={searchOpen ? 'is-active' : ''}><Search size={15} /><span>{t('common.search')}</span></button>
         {searchOpen ? (
           <div className="sidebar-search">
             <Search size={13} />
-            <input id="session-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Projects, chats, branches" aria-label="Search projects and sessions" />
-            {query ? <button type="button" title="Clear search" aria-label="Clear search" onClick={() => setQuery('')}>×</button> : null}
+            <input id="session-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('sidebar.search.placeholder')} aria-label={t('sidebar.search.aria')} />
+            {query ? <button type="button" title={t('sidebar.search.clear')} aria-label={t('sidebar.search.clear')} onClick={() => setQuery('')}>×</button> : null}
           </div>
         ) : null}
         <button type="button" title={t('nav.projects')} className={activeView === 'projects' ? 'is-active' : ''} onClick={() => onNavigate('projects')}><Folder size={15} /><span>{t('nav.projects')}</span></button>
@@ -298,8 +301,8 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
       </nav>
 
       <div className="sidebar__scroll scroll-area">
-        <div className="sidebar__section-heading"><span>Projects</span><IconButton size="small" label="Add project" onClick={onAddProject}><FolderPlus size={13} /></IconButton></div>
-        {visibleProjects.length === 0 ? <p className="sidebar__empty">No matching work</p> : null}
+        <div className="sidebar__section-heading"><span>{t('nav.projects')}</span><IconButton size="small" label={t('sidebar.addProject')} onClick={onAddProject}><FolderPlus size={13} /></IconButton></div>
+        {visibleProjects.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
         {visibleProjects.map((project) => {
           const projectSessions = (sessionsByProject.get(project.id) ?? []).filter((session) => !normalized || `${session.title} ${session.preview ?? ''}`.toLowerCase().includes(normalized) || project.name.toLowerCase().includes(normalized))
           const isCollapsed = collapsed[project.id] ?? false
@@ -310,16 +313,16 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
                 className={`project-row ${activeProjectId === project.id && activeView === 'session' ? 'is-selected' : ''}`}
                 onContextMenu={(event) => { event.preventDefault(); setProjectMenu(project.id) }}
               >
-                <button className="project-row__collapse" type="button" aria-label={`${isCollapsed ? 'Expand' : 'Collapse'} ${project.name}`} title={`${isCollapsed ? 'Expand' : 'Collapse'} ${project.name}`} onClick={() => { setProjectMenu(null); setCollapsed((value) => ({ ...value, [project.id]: !isCollapsed })) }}>
+                <button className="project-row__collapse" type="button" aria-label={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} title={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} onClick={() => { setProjectMenu(null); setCollapsed((value) => ({ ...value, [project.id]: !isCollapsed })) }}>
                   {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 </button>
                 <button className="project-row__main" type="button" onClick={() => { setProjectMenu(null); onSelectProject(project) }} title={project.path}>
                   {activeProjectId === project.id ? <FolderOpen size={14} /> : <Folder size={14} />}
                   <span>{project.name}</span>
                 </button>
-                <IconButton size="small" className="project-row__new-session row-action" label={`New session in ${project.name}`} onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={13} /></IconButton>
-                {running ? <span className="project-working" title="Agent working"><LoaderCircle className="spin" size={13} /></span> : null}
-                {projectMenu === project.id ? <div className="project-row__menu" role="menu" aria-label={`Project options for ${project.name}`}><button type="button" role="menuitem" onClick={() => { setProjectMenu(null); setRemoveTarget(project) }}><Trash2 size={12} /> Remove project</button></div> : null}
+                <IconButton size="small" className="project-row__new-session row-action" label={t('sidebar.project.newSessionIn', { name: project.name })} onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={13} /></IconButton>
+                {running ? <span className="project-working" title={t('sidebar.agentWorking')}><LoaderCircle className="spin" size={13} /></span> : null}
+                {projectMenu === project.id ? <div className="project-row__menu" role="menu" aria-label={t('sidebar.project.optionsAria', { name: project.name })}><button type="button" role="menuitem" onClick={() => { setProjectMenu(null); setRemoveTarget(project) }}><Trash2 size={12} /> {t('sidebar.project.remove')}</button></div> : null}
               </div>
               {!isCollapsed ? (
                 <div className="session-list">
@@ -327,12 +330,12 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
                     <div key={session.id} className={`session-row-wrap session-row-wrap--${session.status} ${needsAttention(session) ? 'has-attention' : ''} ${activeSessionId === session.id && activeView === 'session' ? 'is-selected' : ''}`}>
                       <button type="button" title={session.title} className="session-row" onClick={() => { setSessionMenu(null); onSelectSession(session) }} onContextMenu={(event) => { event.preventDefault(); setSessionMenu(session.id) }}>
                         <SessionStatusMark status={session.status} attention={needsAttention(session)} />
-                        <span className="session-row__text"><span className="session-row__title">{session.title}</span><span className="session-row__meta">{session.status === 'running' ? 'Working' : session.status === 'waiting' ? 'Needs attention' : session.status === 'complete' ? 'Finished' : formatRelative(session.updatedAt)}</span></span>
+                        <span className="session-row__text"><span className="session-row__title">{session.title}</span><span className="session-row__meta">{session.status === 'running' ? t('sidebar.session.working') : session.status === 'waiting' ? t('sidebar.session.needsAttention') : session.status === 'complete' ? t('sidebar.status.finished') : formatRelative(session.updatedAt)}</span></span>
                       </button>
                       <IconButton
                         size="small"
                         className={`session-row__archive ${archiveTarget?.id === session.id ? 'is-confirming' : ''}`}
-                        label={archiveTarget?.id === session.id ? `Confirm archive ${session.title}` : `Archive ${session.title}`}
+                        label={archiveTarget?.id === session.id ? t('sidebar.session.confirmArchive', { title: session.title }) : t('sidebar.session.archive', { title: session.title })}
                         data-archive-confirming={archiveTarget?.id === session.id}
                         onClick={() => {
                           setSessionMenu(null)
@@ -341,11 +344,11 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
                           void onArchiveSession(session)
                         }}
                       >{archiveTarget?.id === session.id ? <Check size={13} /> : <Archive size={13}/>}</IconButton>
-                      <IconButton size="small" className="session-row__more" label={`Session options for ${session.title}`} onClick={() => setSessionMenu((current) => current === session.id ? null : session.id)}><MoreHorizontal size={13}/></IconButton>
-                      {sessionMenu === session.id ? <div className="session-row__menu" aria-label="Session options"><button type="button" onClick={() => { void copySessionUuid(session.id); setSessionMenu(null) }}><Copy size={12}/> Copy session UUID</button><button type="button" onClick={() => { setRenameTarget(session); setRenameValue(session.title); setSessionMenu(null) }}><SquarePen size={12}/> Rename</button></div> : null}
+                      <IconButton size="small" className="session-row__more" label={t('sidebar.session.optionsAria', { title: session.title })} onClick={() => setSessionMenu((current) => current === session.id ? null : session.id)}><MoreHorizontal size={13}/></IconButton>
+                      {sessionMenu === session.id ? <div className="session-row__menu" aria-label={t('sidebar.session.optionsMenuAria')}><button type="button" onClick={() => { void copySessionUuid(session.id); setSessionMenu(null) }}><Copy size={12}/> {t('sidebar.session.copyUuid')}</button><button type="button" onClick={() => { setRenameTarget(session); setRenameValue(session.title); setSessionMenu(null) }}><SquarePen size={12}/> {t('common.rename')}</button></div> : null}
                     </div>
                   ))}
-                  {projectSessions.length === 0 ? <button type="button" title={`New session in ${project.name}`} className="session-row session-row--empty" onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={12} /> New session</button> : null}
+                  {projectSessions.length === 0 ? <button type="button" title={t('sidebar.project.newSessionIn', { name: project.name })} className="session-row session-row--empty" onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={12} /> {t('sidebar.newSession')}</button> : null}
                 </div>
               ) : null}
             </div>
@@ -354,10 +357,10 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
       </div>
 
       <div className="sidebar__footer">
-        <button type="button" title="Commands" onClick={onOpenPalette}><Search size={15} /><span>Commands</span><kbd>{commandsShortcut}</kbd></button>
+        <button type="button" title={t('sidebar.commands')} onClick={onOpenPalette}><Search size={15} /><span>{t('sidebar.commands')}</span><kbd>{commandsShortcut}</kbd></button>
         {updateVisible ? (
           <>
-            <span className="sr-only" role="status" aria-live="polite">{updateAnnouncement(updateState)}</span>
+            <span className="sr-only" role="status" aria-live="polite">{updateAnnouncement(updateState, t)}</span>
             <button
               type="button"
               className={`sidebar-update sidebar-update--${updateState.phase} ${updateIndeterminate ? 'sidebar-update--indeterminate' : ''}`}
@@ -374,9 +377,9 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
         <button type="button" title={t('nav.skills')} className={activeView === 'skills' ? 'is-active' : ''} onClick={() => onNavigate('skills')}><WandSparkles size={15} /><span>{t('nav.skills')}</span></button>
         <button type="button" title={t('nav.settings')} className={activeView === 'settings' ? 'is-active' : ''} onClick={() => onNavigate('settings')}><Settings size={15} /><span>{t('nav.settings')}</span><kbd>{settingsShortcut}</kbd></button>
       </div>
-      {renameTarget ? <Modal title="Rename session" onClose={() => setRenameTarget(null)} footer={<><button type="button" className="button" onClick={() => setRenameTarget(null)}>Cancel</button><button type="button" className="button button--primary" disabled={!renameValue.trim()} onClick={() => { const target = renameTarget; const title = renameValue.trim(); setRenameTarget(null); void onRenameSession(target, title) }}>Rename</button></>}><label className="field"><span>Session name</span><input autoFocus value={renameValue} maxLength={200} onChange={(event) => setRenameValue(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && renameValue.trim()) { event.preventDefault(); const target = renameTarget; const title = renameValue.trim(); setRenameTarget(null); void onRenameSession(target, title) } }}/></label></Modal> : null}
-      {removeTarget ? <Modal title="Remove project" onClose={() => setRemoveTarget(null)} footer={<><button type="button" className="button" onClick={() => setRemoveTarget(null)}>Cancel</button><button type="button" className="button button--danger" onClick={() => { const target = removeTarget; setRemoveTarget(null); onRemoveProject(target) }}>Remove</button></>}><p>Remove “{removeTarget.name}” from {HARNESS_PRODUCT_NAMES[activeHarness]}? The folder and saved sessions will not be deleted.</p></Modal> : null}
-      {confirmUpdate ? <Modal title={updateConfirm.title} onClose={() => setConfirmUpdate(false)} footer={<><button type="button" className="button" onClick={() => setConfirmUpdate(false)}>No</button><button type="button" className="button button--primary" onClick={() => { setConfirmUpdate(false); void onUpdateAction?.() }}>Yes</button></>}><p>{updateConfirm.body}</p></Modal> : null}
+      {renameTarget ? <Modal title={t('sidebar.renameSession.title')} onClose={() => setRenameTarget(null)} footer={<><button type="button" className="button" onClick={() => setRenameTarget(null)}>{t('common.cancel')}</button><button type="button" className="button button--primary" disabled={!renameValue.trim()} onClick={() => { const target = renameTarget; const title = renameValue.trim(); setRenameTarget(null); void onRenameSession(target, title) }}>{t('common.rename')}</button></>}><label className="field"><span>{t('sidebar.renameSession.fieldLabel')}</span><input autoFocus value={renameValue} maxLength={200} onChange={(event) => setRenameValue(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && renameValue.trim()) { event.preventDefault(); const target = renameTarget; const title = renameValue.trim(); setRenameTarget(null); void onRenameSession(target, title) } }}/></label></Modal> : null}
+      {removeTarget ? <Modal title={t('sidebar.project.remove')} onClose={() => setRemoveTarget(null)} footer={<><button type="button" className="button" onClick={() => setRemoveTarget(null)}>{t('common.cancel')}</button><button type="button" className="button button--danger" onClick={() => { const target = removeTarget; setRemoveTarget(null); onRemoveProject(target) }}>{t('common.remove')}</button></>}><p>{t('sidebar.removeProject.body', { name: removeTarget.name, product: HARNESS_PRODUCT_NAMES[activeHarness] })}</p></Modal> : null}
+      {confirmUpdate ? <Modal title={updateConfirm.title} onClose={() => setConfirmUpdate(false)} footer={<><button type="button" className="button" onClick={() => setConfirmUpdate(false)}>{t('common.no')}</button><button type="button" className="button button--primary" onClick={() => { setConfirmUpdate(false); void onUpdateAction?.() }}>{t('common.yes')}</button></>}><p>{updateConfirm.body}</p></Modal> : null}
     </aside>
   )
 }

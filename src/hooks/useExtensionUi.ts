@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ExtensionUiResponse } from '@/components/ExtensionUiModal'
 import { ASK_USER_TIMEOUT_MS, parseExtensionUiRequest, type ExtensionUiRequest } from '@/lib/extension-ui'
+import { useI18n } from '@/lib/i18n'
 import type { PrimeWorkApi, RuntimeInfo, SessionRecord } from '@/types/api'
 
 interface UseExtensionUiOptions {
@@ -41,6 +42,7 @@ export function useExtensionUi({
   setRuntime,
   reportError,
 }: UseExtensionUiOptions) {
+  const { t } = useI18n()
   const [extensionUi, setExtensionUi] = useState<PendingExtensionUi | null>(null)
   const extensionUiRef = useRef<PendingExtensionUi | null>(null)
   const pendingByRuntimeRef = useRef<Map<string, PendingExtensionUi>>(new Map())
@@ -188,7 +190,7 @@ export function useExtensionUi({
         request: {
           method: 'questionnaire',
           id: request.questionnaire.groupId,
-          title: `Answer ${total} question${total === 1 ? '' : 's'}`,
+          title: t('extensionUi.answerQuestions', { count: total }),
           questions,
           total,
           complete: questions.length >= total,
@@ -219,7 +221,7 @@ export function useExtensionUi({
       setExtensionUi(pending)
     }
     scheduleTimeout(pending)
-  }, [bridge, cancelPending, clearExtensionUi, scheduleTimeout])
+  }, [bridge, cancelPending, clearExtensionUi, scheduleTimeout, t])
 
   const hasOpenRequestForSession = useCallback((filePath: string): boolean => {
     for (const runtimeId of pendingByRuntimeRef.current.keys()) {

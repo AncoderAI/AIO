@@ -3,6 +3,7 @@ import type { Components } from 'react-markdown'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { openExternalUrl } from '@/lib/desktop-actions'
+import { useI18n } from '@/lib/i18n'
 
 interface MarkdownTextProps {
   text: string
@@ -30,11 +31,19 @@ function openMarkdownLink(event: MouseEvent<HTMLAnchorElement>, href?: string): 
 }
 
 const markdownPlugins = [remarkGfm]
-const markdownComponents: Components = {
-  a: ({ node: _node, href, children, ...props }) => href && (/^(https?:|mailto:|#)/i.test(href))
+const MarkdownLink: Components['a'] = ({ node: _node, href, children, ...props }) => {
+  const { t } = useI18n()
+  return href && (/^(https?:|mailto:|#)/i.test(href))
     ? <a {...props} href={href} rel="noreferrer" onClick={(event) => openMarkdownLink(event, href)}>{children}</a>
-    : <span className="markdown-link-unsupported" title={href ? `Project-relative link: ${href}` : undefined}>{children}</span>,
-  img: ({ alt }) => <span className="markdown-image-placeholder">[Image: {alt || 'attachment'}]</span>,
+    : <span className="markdown-link-unsupported" title={href ? t('transcript.projectRelativeLink', { href }) : undefined}>{children}</span>
+}
+const MarkdownImage: Components['img'] = ({ alt }) => {
+  const { t } = useI18n()
+  return <span className="markdown-image-placeholder">{t('transcript.imagePlaceholder', { alt: alt || t('transcript.imagePlaceholderDefaultAlt') })}</span>
+}
+const markdownComponents: Components = {
+  a: MarkdownLink,
+  img: MarkdownImage,
 }
 
 export const STREAMING_PARSE_INTERVAL_MS = 100

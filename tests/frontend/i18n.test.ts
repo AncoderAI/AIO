@@ -14,10 +14,13 @@ describe('i18n', () => {
     expect(resolveLocale('zh-CN', ['en-US'])).toBe('zh-CN')
   })
 
-  it('interpolates values, selects plural forms, and falls back to English', () => {
+  it('interpolates values and selects plural forms', () => {
     expect(translate('en', 'appearance.language.available', { count: 1 })).toBe('1 language available')
     expect(translate('en', 'appearance.language.available', { count: 2 })).toBe('2 languages available')
     expect(translate('zh-CN', 'appearance.language.available', { count: 2 })).toBe('支持 2 种语言')
-    expect(translate('zh-CN', 'common.reload')).toBe('Reload AncoderWork')
+    // common.reload is fully translated (used on the top-level fatal-error screen in main.tsx,
+    // which renders outside the I18nProvider tree and calls translate() directly).
+    expect(translate('zh-CN', 'common.reload')).toBe('重新加载 AncoderWork')
+    expect(translate('en', 'common.reload')).toBe('Reload AncoderWork')
   })
 })

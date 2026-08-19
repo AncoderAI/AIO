@@ -1,4 +1,5 @@
 import { RotateCcw } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 import type { SettingsSectionProps } from './contracts'
 import { browserHomeValidation, normalizeBrowserHome } from './draft-state'
 import { DraftSettingField } from './DraftSettingField'
@@ -9,27 +10,28 @@ interface BrowserSettingsProps extends SettingsSectionProps {
 }
 
 export function BrowserSettings({ settings, onUpdate, onRequestReset }: BrowserSettingsProps) {
+  const { t } = useI18n()
   return (
     <>
-      <header><h1>Browser</h1><p>Manage the isolated profile used inside AncoderWork.</p></header>
+      <header><h1>{t('settings.browser')}</h1><p>{t('settings.browserPage.description')}</p></header>
       <section className="settings-group">
-        <h2>Startup</h2>
+        <h2>{t('settings.browserPage.startup.title')}</h2>
         <DraftSettingField
           id="browser-home"
-          label="Home page"
-          description="Opened when you create a browser tab."
+          label={t('settings.browserPage.homePage.label')}
+          description={t('settings.browserPage.homePage.description')}
           committedValue={settings.browserHome}
           validate={browserHomeValidation}
           normalize={normalizeBrowserHome}
           onCommit={(browserHome) => onUpdate({ browserHome })}
         />
-        <SettingsToggle checked={settings.browserAskForDownloads} onChange={(browserAskForDownloads) => { void onUpdate({ browserAskForDownloads }) }} label="Ask where to save downloads" description="Choose a location before every browser download." />
+        <SettingsToggle checked={settings.browserAskForDownloads} onChange={(browserAskForDownloads) => { void onUpdate({ browserAskForDownloads }) }} label={t('settings.browserPage.askDownloads.label')} description={t('settings.browserPage.askDownloads.description')} />
       </section>
       <section className="settings-group">
-        <h2>Browser data</h2>
+        <h2>{t('settings.browserPage.data.title')}</h2>
         <div className="danger-row">
-          <span><strong>Clear browsing data</strong><small>Remove cookies, cache, permissions, and browsing history.</small></span>
-          <button type="button" className="button" onClick={onRequestReset}><RotateCcw size={13} /> Clear data</button>
+          <span><strong>{t('settings.browserPage.clearData.label')}</strong><small>{t('settings.browserPage.clearData.description')}</small></span>
+          <button type="button" className="button" onClick={onRequestReset}><RotateCcw size={13} /> {t('settings.browserPage.clearData.button')}</button>
         </div>
       </section>
     </>
