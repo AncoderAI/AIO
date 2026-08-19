@@ -4,11 +4,18 @@
 # 那条 tag-push 自动发布的路。
 #
 # 用法：
-#   scripts/release/local-release.sh                 # 构建 mac + win，确认后发布
+#   scripts/release/local-release.sh                 # 版本号 patch +1，构建 mac + win，确认后发布
+#   scripts/release/local-release.sh --minor          # 版本号 minor +1（0.2.3 -> 0.3.0）
+#   scripts/release/local-release.sh --major          # 版本号 major +1（0.2.3 -> 1.0.0）
+#   scripts/release/local-release.sh --no-bump        # 不自动升版本号，用 package.json 里现有的
 #   scripts/release/local-release.sh --mac-only
 #   scripts/release/local-release.sh --win-only
-#   scripts/release/local-release.sh --dry-run        # 只构建，不 tag / push / publish
+#   scripts/release/local-release.sh --dry-run        # 只构建，不升版本号 / 不 tag / 不 push / 不 publish
 #   scripts/release/local-release.sh --yes            # 跳过发布前的确认提示
+#
+# 默认每次跑都会自动把版本号 patch +1（改 package.json + package-lock.json，提交一个
+# "chore(release): 版本号提升到 x.y.z" commit）。已经手动定好版本号、不想被脚本改动时用
+# --no-bump（--dry-run 下永远不会真的升号，只是预览）。
 #
 # 不做的事：不产出 Linux 包（未验证过在 macOS 宿主上交叉构建 Linux 是否可行），
 # 不产出 macOS x64（arm64 宿主上跨架构编译 node-pty 会打包进错误架构的二进制）。
@@ -26,6 +33,7 @@ KEYCHAIN_ACCOUNT="ancoderwork-release"
 PLATFORMS="mac,win"
 DRY_RUN=0
 ASSUME_YES=0
+BUMP_LEVEL="patch"
 
 for arg in "$@"; do
   case "$arg" in
@@ -33,8 +41,11 @@ for arg in "$@"; do
     --win-only) PLATFORMS="win" ;;
     --dry-run) DRY_RUN=1 ;;
     --yes|-y) ASSUME_YES=1 ;;
+    --minor) BUMP_LEVEL="minor" ;;
+    --major) BUMP_LEVEL="major" ;;
+    --no-bump) BUMP_LEVEL="" ;;
     -h|--help)
-      sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -76,6 +87,16 @@ if [ -n "$(git status --porcelain)" ]; then
   die "工作区有未提交的改动，先 commit 或 stash 干净再发布——发布的产物版本号要能对应到一个具体 commit"
 fi
 
+if [ "$DRY_RUN" != "1" ] && [ -n "$BUMP_LEVEL" ]; then
+  log "版本号自动 +1（$BUMP_LEVEL）"
+  OLD_VERSION="$(node -p "require('./package.json').version")"
+  NEW_VERSION="$(npm version "$BUMP_LEVEL" --no-git-tag-version)"
+  NEW_VERSION="${NEW_VERSION#v}"
+  git add package.json package-lock.json
+  git commit -m "chore(release): 版本号提升到 $NEW_VERSION" >/dev/null
+  echo "  $OLD_VERSION -> $NEW_VERSION"
+fi
+
 if [ "$DRY_RUN" != "1" ]; then
   log "推送 main 到 origin"
   git push origin main
@@ -91,7 +112,7 @@ node scripts/release/validate-release-tag.mjs --tag "$TAG" >/dev/null \
   || die "package.json/package-lock.json 版本号没对齐，先修好（validate-release-tag.mjs 会告诉你具体哪里不一致）"
 
 if git rev-parse "$TAG" >/dev/null 2>&1; then
-  die "本地已经有 tag $TAG 了——如果要重新发布这个版本号，先删掉旧 tag；更常见的情况是你忘了 npm version 升号"
+  die "本地已经有 tag $TAG 了——用 --no-bump 时容易撞到这个，去掉 --no-bump 让脚本自动升号，或者自己先 npm version 升一下"
 fi
 if git ls-remote --tags origin | grep -q "refs/tags/$TAG\$"; then
   die "远端已经有 tag $TAG 了，同上"

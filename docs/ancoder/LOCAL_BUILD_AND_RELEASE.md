@@ -8,10 +8,11 @@
 错误平台的包——本文档记录的是什么时候、怎么安全地绕开它，以及绕不开的地方。
 
 > **想直接跑，不想看这堆背景**：`npm run release:local`（等价于
-> `scripts/release/local-release.sh`）把下面第 1–5 节全部自动化了——质量门禁、mac 签名公证、
-> win 交叉构建、改名、算 SHA256SUMS、打 tag、发布 Release，一条命令走完，中间只在没有缓存密码
-> 时问你两个密码。`--mac-only`/`--win-only`/`--dry-run`/`--yes` 看 `--help`。本文档剩下的部分
-> 是这个脚本背后的原理和排错参考——脚本报错时回来查对应章节。
+> `scripts/release/local-release.sh`）把下面第 1–5 节全部自动化了——版本号 patch +1、质量门禁、
+> mac 签名公证、win 交叉构建、改名、算 SHA256SUMS、打 tag、发布 Release，一条命令走完，中间只
+> 在没有缓存密码时问你两个密码。`--minor`/`--major`/`--no-bump`/`--mac-only`/`--win-only`/
+> `--dry-run`/`--yes` 看 `--help`。本文档剩下的部分是这个脚本背后的原理和排错参考——脚本
+> 报错时回来查对应章节。
 
 2026-08-19 用（当时还是手工版本的）这套流程在一台 macOS (Apple 芯片) 机器上手动构建并发布了 `v0.2.0`
 （macOS arm64 签名公证 + Windows x64 免签名 beta），过程中的具体产出见
