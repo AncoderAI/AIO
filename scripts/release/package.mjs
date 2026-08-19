@@ -45,7 +45,10 @@ try {
   if (process.platform !== platformHosts[platform]) throw new Error(`${platform} packaging must run natively on ${platformHosts[platform]}`)
   if (isPublic && platform === 'mac') validateReleaseCredentials(process.env)
   if (isPublic && platform === 'win') validateWindowsReleaseCredentials(process.env)
-  const verifyScript = skipVerify ? 'build:bundle' : platform === 'mac' ? 'release:verify' : 'release:verify:package'
+  // CI runs the hermetic e2e suite as its own job (see .github/workflows/release.yml),
+  // independent of packaging, for every platform — mirror that split here so local
+  // packaging never depends on e2e; run `npm run test:e2e:hermetic` separately when needed.
+  const verifyScript = skipVerify ? 'build:bundle' : 'release:verify:package'
   run('npm', ['run', verifyScript], withoutReleaseCredentials(process.env))
   if (!dryRun) rmSync(resolve('release', platform, arch), { recursive: true, force: true })
 
