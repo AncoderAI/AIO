@@ -36,7 +36,7 @@ export type SessionCatalogReconcileResult =
   | { kind: 'full-scan' }
 
 const LIVE_CATALOG_TTL_MS = 2_000
-const LIVE_CATALOG_MIN_SPAWN_INTERVAL_MS = 2_000
+export const LIVE_CATALOG_MIN_SPAWN_INTERVAL_MS = 2_000
 const FULL_SCAN = { kind: 'full-scan' } as const
 
 export interface SessionCatalogEntry {

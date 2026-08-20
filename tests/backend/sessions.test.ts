@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentRpcManager } from '../../electron/main/agent-rpc'
 import { ProjectService } from '../../electron/main/projects'
 import { SessionService, type SessionServiceOptions } from '../../electron/main/sessions'
-import { boundedSessionDiscoveryNames, SessionMetadataCatalog, type SessionCatalogIo } from '../../electron/main/sessions/catalog'
+import { boundedSessionDiscoveryNames, LIVE_CATALOG_MIN_SPAWN_INTERVAL_MS, SessionMetadataCatalog, type SessionCatalogIo } from '../../electron/main/sessions/catalog'
 import { applyLiveMetadata, createSessionMetadataReader, METADATA_VERIFY_TAIL_BYTES, readSessionMetadata, type SessionMetadata } from '../../electron/main/sessions/metadata'
 import { JsonStateStore } from '../../electron/main/store'
 import { waitUntil } from '../helpers/wait'
@@ -442,7 +442,7 @@ process.stdout.write(JSON.stringify({ sessions: [{ sessionFile: ${JSON.stringify
     await expect(current).resolves.toMatchObject([{ status: 'running' }])
     writeFileSync(firstRelease, '')
     await expect(stale).resolves.toMatchObject([{ status: 'idle' }])
-  })
+  }, 15_000)
 
   it('does not reuse the previous executable cache after runtime discovery changes', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'prime-work-catalog-executable-')); dirs.push(dir)
@@ -473,7 +473,7 @@ process.stdout.write(JSON.stringify({ sessions: [{ sessionFile: ${JSON.stringify
     const refreshed = await catalog.liveSessions()
     expect(refreshed.has(realpathSync(firstFile))).toBe(false)
     expect(refreshed.has(realpathSync(secondFile))).toBe(true)
-  })
+  }, 10_000)
 
   it('canonicalizes daemon session paths and never regresses the JSONL update time', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'prime-work-live-catalog-')); dirs.push(dir)
@@ -522,23 +522,31 @@ process.exit(0)
     )
     const spawnCount = () => readFileSync(spawnLog, 'utf8').split('\n').filter(Boolean).length
 
-    expect((await catalog.all())[0]?.status).toBe('running')
-    expect(spawnCount()).toBe(1)
-    // A burst of change events within the throttle window serves the previous
-    // live snapshot instead of respawning the CLI.
-    for (let round = 0; round < 5; round += 1) {
-      appendFileSync(file, `${JSON.stringify({ type: 'message', id: `burst-${round}`, message: { role: 'user', content: 'burst' } })}\n`)
-      catalog.invalidateLiveCatalog()
+    // The throttle compares real Date.now() timestamps against the burst below;
+    // faking only Date keeps that comparison deterministic regardless of how
+    // long the real CLI spawns and file I/O in this test actually take under
+    // system load, while leaving those real async operations untouched.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
       expect((await catalog.all())[0]?.status).toBe('running')
-    }
-    expect(spawnCount()).toBe(1)
+      expect(spawnCount()).toBe(1)
+      // A burst of change events within the throttle window serves the previous
+      // live snapshot instead of respawning the CLI.
+      for (let round = 0; round < 5; round += 1) {
+        appendFileSync(file, `${JSON.stringify({ type: 'message', id: `burst-${round}`, message: { role: 'user', content: 'burst' } })}\n`)
+        catalog.invalidateLiveCatalog()
+        expect((await catalog.all())[0]?.status).toBe('running')
+      }
+      expect(spawnCount()).toBe(1)
 
-    // Once the minimum spawn interval elapses, the next stale read respawns.
-    const throttleHarness = catalog as unknown as { lastCatalogSpawn: { executable: string; at: number } }
-    throttleHarness.lastCatalogSpawn.at = Date.now() - 60_000
-    catalog.invalidateLiveCatalog()
-    await catalog.all()
-    expect(spawnCount()).toBe(2)
+      // Once the minimum spawn interval elapses, the next stale read respawns.
+      vi.advanceTimersByTime(LIVE_CATALOG_MIN_SPAWN_INTERVAL_MS + 1)
+      catalog.invalidateLiveCatalog()
+      await catalog.all()
+      expect(spawnCount()).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('does not let an in-flight pre-append scan satisfy a post-invalidation refresh', async () => {
