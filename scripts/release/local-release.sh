@@ -49,7 +49,7 @@ for arg in "$@"; do
       exit 0
       ;;
     *)
-      echo "未知参数: $arg（用 --help 看用法）" >&2
+      echo "未知参数: ${arg}（用 --help 看用法）" >&2
       exit 2
       ;;
   esac
@@ -77,7 +77,7 @@ npm run toolchain:bootstrap >/dev/null || die "toolchain:bootstrap 失败，看�
 
 if [[ "$PLATFORMS" == *mac* ]]; then
   [ "$(uname -s)" = "Darwin" ] || die "构建 mac 目标必须在 macOS 宿主上跑"
-  [ -f "$P12_PATH" ] || die "找不到签名证书: $P12_PATH（设置 ANCODERWORK_P12_PATH 指到正确路径，或先看 docs/ancoder/RELEASE_SETUP.md 生成一个）"
+  [ -f "$P12_PATH" ] || die "找不到签名证书: ${P12_PATH}（设置 ANCODERWORK_P12_PATH 指到正确路径，或先看 docs/ancoder/RELEASE_SETUP.md 生成一个）"
 fi
 
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
@@ -87,8 +87,8 @@ if [ -n "$(git status --porcelain)" ]; then
   die "工作区有未提交的改动，先 commit 或 stash 干净再发布——发布的产物版本号要能对应到一个具体 commit"
 fi
 
-if [ "$DRY_RUN" != "1" ] && [ -n "$BUMP_LEVEL" ]; then
-  log "版本号自动 +1（$BUMP_LEVEL）"
+if [ "${DRY_RUN:-0}" != "1" ] && [ -n "${BUMP_LEVEL:-}" ]; then
+  log "版本号自动 +1（${BUMP_LEVEL}）"
   OLD_VERSION="$(node -p "require('./package.json').version")"
   NEW_VERSION="$(npm version "$BUMP_LEVEL" --no-git-tag-version)"
   NEW_VERSION="${NEW_VERSION#v}"
