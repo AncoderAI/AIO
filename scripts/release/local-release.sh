@@ -111,14 +111,16 @@ log "本次发布版本: $TAG"
 node scripts/release/validate-release-tag.mjs --tag "$TAG" >/dev/null \
   || die "package.json/package-lock.json 版本号没对齐，先修好（validate-release-tag.mjs 会告诉你具体哪里不一致）"
 
-if git rev-parse "$TAG" >/dev/null 2>&1; then
-  die "本地已经有 tag $TAG 了——用 --no-bump 时容易撞到这个，去掉 --no-bump 让脚本自动升号，或者自己先 npm version 升一下"
-fi
-if git ls-remote --tags origin | grep -q "refs/tags/$TAG\$"; then
-  die "远端已经有 tag $TAG 了，同上"
-fi
-if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-  die "GitHub 上已经有 $TAG 的 Release 了，不会覆盖已发布的版本——换个版本号"
+if [ "$DRY_RUN" != "1" ]; then
+  if git rev-parse "$TAG" >/dev/null 2>&1; then
+    die "本地已经有 tag $TAG 了——用 --no-bump 时容易撞到这个，去掉 --no-bump 让脚本自动升号，或者自己先 npm version 升一下"
+  fi
+  if git ls-remote --tags origin | grep -q "refs/tags/$TAG\$"; then
+    die "远端已经有 tag $TAG 了，同上"
+  fi
+  if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+    die "GitHub 上已经有 $TAG 的 Release 了，不会覆盖已发布的版本——换个版本号"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
