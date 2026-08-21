@@ -1,5 +1,5 @@
-import { ChevronDown, X } from 'lucide-react'
-import { useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactNode, type RefObject, type SelectHTMLAttributes } from 'react'
+import { Check, ChevronDown, X } from 'lucide-react'
+import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useI18n } from '@/lib/i18n'
 
@@ -37,20 +37,103 @@ export function BrowserGlobe({ size = 18 }: { size?: number }) {
   )
 }
 
-interface SelectControlProps extends SelectHTMLAttributes<HTMLSelectElement> {
-  icon?: ReactNode
-  compact?: boolean
+export interface MenuSelectOption {
+  value: string
   label: string
+  disabled?: boolean
+  /** Secondary line under the label (e.g. "Connect provider"). */
+  hint?: string
 }
 
-export function SelectControl({ icon, compact, className = '', label, children, ...props }: SelectControlProps) {
+export interface MenuSelectGroup {
+  key: string
+  /** Uppercase heading above the group's options; omit for an ungrouped leading section. */
+  heading?: string
+  options: MenuSelectOption[]
+}
+
+interface MenuSelectProps {
+  label: string
+  icon?: ReactNode
+  compact?: boolean
+  value: string
+  valueLabel: ReactNode
+  groups: readonly MenuSelectGroup[]
+  disabled?: boolean
+  align?: 'start' | 'end'
+  onChange(value: string): void
+}
+
+/** Custom-styled dropdown replacing a native `<select>` so the popup matches the app's own menu chrome. */
+export function MenuSelect({ label, icon, compact, value, valueLabel, groups, disabled, align = 'start', onChange }: MenuSelectProps) {
+  const [open, setOpen] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const menuId = useId()
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || rootRef.current?.contains(event.target)) return
+      setOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
   return (
-    <label className={`select-control ${compact ? 'select-control--compact' : ''} ${className}`} title={label}>
-      <span className="select-control__icon" aria-hidden="true">{icon}</span>
-      <span className="sr-only">{label}</span>
-      <select aria-label={label} {...props}>{children}</select>
-      <ChevronDown className="select-control__chevron" size={12} aria-hidden="true" />
-    </label>
+    <div className={`menu-select ${compact ? 'menu-select--compact' : ''}`} ref={rootRef}>
+      <button
+        type="button"
+        className="menu-select__trigger"
+        title={label}
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
+        disabled={disabled}
+        onClick={() => { setOpen((current) => !current) }}
+      >
+        {icon ? <span className="menu-select__icon" aria-hidden="true">{icon}</span> : null}
+        <span className="menu-select__value">{valueLabel}</span>
+        <ChevronDown className="menu-select__chevron" size={12} aria-hidden="true" />
+      </button>
+      {open ? (
+        <div className={`menu-select__menu ${align === 'end' ? 'menu-select__menu--end' : ''}`} id={menuId} role="menu" aria-label={label}>
+          {groups.map((group) => (
+            <div className="menu-select__group" key={group.key} role="group" aria-label={group.heading}>
+              {group.heading ? <div className="menu-select__heading">{group.heading}</div> : null}
+              {group.options.map((option) => {
+                const selected = option.value === value
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    className={`menu-select__option ${selected ? 'is-selected' : ''}`}
+                    disabled={option.disabled}
+                    onClick={() => { setOpen(false); onChange(option.value) }}
+                  >
+                    <span className="menu-select__option-label">
+                      {option.label}
+                      {option.hint ? <small>{option.hint}</small> : null}
+                    </span>
+                    {selected ? <Check className="menu-select__check" size={13} aria-hidden="true" /> : null}
+                  </button>
+                )
+              })}
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
   )
 }
 

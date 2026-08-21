@@ -596,7 +596,12 @@ describe('Composer memoization', () => {
     // memo(Composer) bails out for identical props: no further renders.
     expect(renderProbes).toBe(initialRenders)
 
-    expect(container.querySelectorAll('optgroup')).toHaveLength(1)
-    expect(container.querySelectorAll('optgroup option')).toHaveLength(1)
+    const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Model"]')
+    expect(trigger?.textContent).toContain('Vision')
+
+    act(() => trigger?.click())
+    const menu = container.querySelector('[role="menu"][aria-label="Model"]')
+    expect(menu?.querySelectorAll('.menu-select__group')).toHaveLength(2) // ungrouped "auto" + the one provider
+    expect(menu?.querySelectorAll('[role="menuitemradio"]')).toHaveLength(2) // "auto" + the one model
   })
 })

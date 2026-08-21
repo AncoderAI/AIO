@@ -25,7 +25,7 @@ import { takeComposerDraft } from '@/lib/composer-draft'
 import { messageActionForKey } from '@/lib/message-shortcuts'
 import { useComposerImages } from '@/hooks/useComposerImages'
 import { useI18n, type MessageKey } from '@/lib/i18n'
-import { IconButton, SelectControl } from './ui'
+import { IconButton, MenuSelect, type MenuSelectGroup } from './ui'
 
 interface ComposerProps {
   busy: boolean
@@ -426,22 +426,36 @@ export const Composer = memo(function Composer({
     setActiveSuggestion(0)
   }, [menu, value, suggestions.length])
   const chooseSuggestion = (index: number) => suggestions[index]?.choose()
-  // The option tree only depends on catalog identity, not on per-keystroke state.
-  const modelOptions = useMemo(
-    () =>
-      providers
+  // The group tree only depends on catalog identity, not on per-keystroke state.
+  const modelGroups = useMemo<MenuSelectGroup[]>(
+    () => [
+      { key: 'auto', options: [{ value: 'auto', label: t('composer.model.auto') }] },
+      ...providers
         .filter((provider) => provider.enabled && (modelsByProvider.get(provider.id)?.length ?? 0) > 0)
-        .map((provider) => (
-          <optgroup key={provider.id} label={`${provider.name}${provider.configured ? '' : ` · ${t('composer.provider.notConnected')}`}`}>
-            {(modelsByProvider.get(provider.id) ?? []).map((candidate) => (
-              <option key={candidate.key} value={candidate.key} disabled={!candidate.available}>
-                {candidate.name}
-                {candidate.available ? '' : ` · ${t('composer.provider.connectProvider')}`}
-              </option>
-            ))}
-          </optgroup>
-        )),
+        .map((provider) => ({
+          key: provider.id,
+          heading: `${provider.name}${provider.configured ? '' : ` · ${t('composer.provider.notConnected')}`}`,
+          options: (modelsByProvider.get(provider.id) ?? []).map((candidate) => ({
+            value: candidate.key,
+            label: candidate.name,
+            disabled: !candidate.available,
+            ...candidate.available ? {} : { hint: t('composer.provider.connectProvider') },
+          })),
+        })),
+    ],
     [modelsByProvider, providers, t],
+  )
+  const modelValueLabel = useMemo(() => {
+    if (model === 'auto') return t('composer.model.auto')
+    for (const candidates of modelsByProvider.values()) {
+      const found = candidates.find((candidate) => candidate.key === model)
+      if (found) return found.name
+    }
+    return model
+  }, [model, modelsByProvider, t])
+  const effortGroups = useMemo<MenuSelectGroup[]>(
+    () => [{ key: 'effort', options: reasoningLevels.map((level) => ({ value: level, label: t(reasoningLabelKeys[level]) })) }],
+    [reasoningLevels, t],
   )
   const contextPercent = contextUsage?.percent === null || contextUsage?.percent === undefined ? null : Math.min(100, Math.max(0, contextUsage.percent))
   const contextLabel =
@@ -714,17 +728,24 @@ export const Composer = memo(function Composer({
                 void imageAttachments.ingest(files)
               }}
             />
-            <SelectControl label={t('composer.select.model')} compact icon={<Brain size={14} />} value={model} onChange={(event) => onModelChange(event.target.value)}>
-              <option value="auto">{t('composer.model.auto')}</option>
-              {modelOptions}
-            </SelectControl>
-            <SelectControl label={t('composer.select.reasoningEffort')} compact icon={<Gauge size={12} />} value={effort} onChange={(event) => onEffortChange(event.target.value as PrimeThinkingLevel)}>
-              {reasoningLevels.map((level) => (
-                <option key={level} value={level}>
-                  {t(reasoningLabelKeys[level])}
-                </option>
-              ))}
-            </SelectControl>
+            <MenuSelect
+              label={t('composer.select.model')}
+              compact
+              icon={<Brain size={14} />}
+              value={model}
+              valueLabel={modelValueLabel}
+              groups={modelGroups}
+              onChange={onModelChange}
+            />
+            <MenuSelect
+              label={t('composer.select.reasoningEffort')}
+              compact
+              icon={<Gauge size={12} />}
+              value={effort}
+              valueLabel={t(reasoningLabelKeys[effort])}
+              groups={effortGroups}
+              onChange={(value) => { onEffortChange(value as PrimeThinkingLevel) }}
+            />
             {fastSupported ? (
               <button
                 type="button"

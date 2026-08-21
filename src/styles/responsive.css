@@ -2,14 +2,13 @@
   .permissions-chip:not(.worktree-picker__trigger) { display: none; }
   .worktree-picker__trigger { display: inline-flex; max-width: 112px; }
   .composer__controls { min-width: 0; }
-  .select-control select { max-width: 92px; }
-  .select-control__chevron, .worktree-picker__chevron { display: none; }
+  .menu-select__value { max-width: 92px; }
+  .menu-select__chevron, .worktree-picker__chevron { display: none; }
 }
 
 @container (max-width: 490px) {
-  .select-control { position: relative; width: 28px; flex: 0 0 28px; justify-content: center; gap: 0; padding-inline: 0; }
-  .select-control select { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; opacity: 0; cursor: pointer; }
-  .select-control__icon { pointer-events: none; }
+  .menu-select__trigger { width: 28px; flex: 0 0 28px; justify-content: center; gap: 0; padding-inline: 0; }
+  .menu-select__value { display: none; }
   .fast-mode-toggle { width: 28px; justify-content: center; padding-inline: 0; }
   .fast-mode-toggle__label, .worktree-picker__label { display: none; }
   .worktree-picker, .worktree-picker__trigger { width: 28px; max-width: 28px; flex: 0 0 28px; }
@@ -66,11 +65,11 @@
   .composer { min-height: 118px; }
   .composer__footer { align-items: flex-end; }
   .composer__controls { flex-wrap: wrap; }
-  .select-control { min-height: 28px; }
-  .select-control select { max-width: 91px; }
+  .menu-select__trigger { min-height: 28px; }
+  .menu-select__value { max-width: 91px; }
   .composer__controls > .icon-button { width: 32px; height: 32px; }
   .composer__actions .icon-button { display: none; }
-  .worktree-picker__menu { position: fixed; right: 9px; bottom: 58px; left: 9px; width: auto; }
+  .worktree-picker__menu, .menu-select__menu { position: fixed; right: 9px; bottom: 58px; left: 9px; width: auto; max-width: none; }
   .composer-note { display: none; }
   .terminal-drawer { height: var(--terminal-height, 46vh); flex-basis: var(--terminal-height, 46vh); }
   .terminal-toolbar .icon-button { width: 32px; height: 32px; }
