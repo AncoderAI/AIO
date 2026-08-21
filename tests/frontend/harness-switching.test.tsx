@@ -276,9 +276,9 @@ describe('inactive runtime event isolation', () => {
   })
 })
 
-describe('sidebar brand switcher', () => {
+describe('sidebar brand', () => {
   const noop = () => undefined
-  function renderSidebar(onSelectHarness: (harness: HarnessId) => void) {
+  function renderSidebar() {
     return act(async () => {
       root.render(
         <Sidebar
@@ -286,8 +286,6 @@ describe('sidebar brand switcher', () => {
           sessions={[ompSession]}
           activeView="session"
           activeHarness="omp"
-          harnesses={meta.harnesses}
-          onSelectHarness={onSelectHarness}
           onSelectProject={noop}
           onSelectSession={noop}
           onNavigate={noop}
@@ -303,38 +301,16 @@ describe('sidebar brand switcher', () => {
     })
   }
 
-  it('lists the single detected harness and shows shared navigation', async () => {
-    const onSelectHarness = vi.fn()
-    await renderSidebar(onSelectHarness)
+  it('shows the active harness as a static, non-interactive label', async () => {
+    await renderSidebar()
 
     expect(container.textContent).toContain('Capabilities')
-    const trigger = container.querySelector<HTMLButtonElement>('.brand-switcher__trigger')
-    expect(trigger).not.toBeNull()
-    expect(trigger!.getAttribute('aria-haspopup')).toBe('menu')
-    expect(trigger!.getAttribute('aria-expanded')).toBe('false')
-    expect(trigger!.textContent).toContain('OMP')
-
-    await click(trigger!)
-    const menu = container.querySelector('[role="menu"]')
-    expect(menu).not.toBeNull()
-    const options = [...menu!.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
-    expect(options.map((option) => option.textContent)).toEqual(['OMP Work'])
-    expect(options[0].getAttribute('aria-checked')).toBe('true')
-
-    await click(options[0])
-    expect(onSelectHarness).not.toHaveBeenCalled()
-    expect(container.querySelector('[role="menu"]')).toBeNull()
-  })
-
-  it('closes on Escape without selecting', async () => {
-    const onSelectHarness = vi.fn()
-    await renderSidebar(onSelectHarness)
-
-    await click(container.querySelector('.brand-switcher__trigger')!)
-    expect(container.querySelector('[role="menu"]')).not.toBeNull()
-    await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
-    expect(container.querySelector('[role="menu"]')).toBeNull()
-    expect(onSelectHarness).not.toHaveBeenCalled()
+    expect(container.querySelector('.brand-switcher__trigger')).toBeNull()
+    const brand = container.querySelector('.sidebar__brand')
+    expect(brand).not.toBeNull()
+    expect(brand!.tagName).toBe('DIV')
+    expect(brand!.textContent).toContain('OMP')
+    expect(brand!.querySelector('button')).toBeNull()
   })
 })
 

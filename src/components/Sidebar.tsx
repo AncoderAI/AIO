@@ -25,7 +25,7 @@ import {
 import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactElement } from 'react'
 import type { AppMeta, AppUpdateState, HarnessId, ProjectRecord, SessionRecord, WorkspaceView } from '@/types/api'
 import { formatRelative } from '@/lib/data'
-import { HARNESS_PRODUCT_NAMES, HARNESS_SELECTOR_ORDER, HARNESS_SHORT_NAMES } from '@/lib/harness'
+import { HARNESS_PRODUCT_NAMES, HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/platform-shortcuts'
 import { sessionAttentionSignature } from '@/app/session-attention'
@@ -180,10 +180,9 @@ async function copySessionUuid(id: string): Promise<void> {
   if (!copied) throw new Error('Copy is unavailable')
 }
 
-function SidebarView({ projects, sessions, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', harnesses, clearedAttention = {}, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectHarness, onSelectProject, onSelectSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+function SidebarView({ projects, sessions, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
-  const [harnessMenuOpen, setHarnessMenuOpen] = useState(false)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [searchOpen, setSearchOpen] = useState(false)
   const sidebarRef = useFocusTrap<HTMLElement>(overlay, onClose)
@@ -208,13 +207,6 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
   const updateConfirm = updateConfirmCopy(updateState, t)
   const updateBusy = updateState.phase === 'checking' || updateState.phase === 'downloading'
   const updateIndeterminate = updateState.phase === 'downloading' && updateState.percent === undefined
-  useEffect(() => {
-    if (!harnessMenuOpen) return
-    const dismiss = (event: PointerEvent) => { if (!(event.target instanceof Element) || !event.target.closest('.brand-switcher')) setHarnessMenuOpen(false) }
-    const dismissOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); setHarnessMenuOpen(false) } }
-    document.addEventListener('pointerdown', dismiss, true); document.addEventListener('keydown', dismissOnEscape, true)
-    return () => { document.removeEventListener('pointerdown', dismiss, true); document.removeEventListener('keydown', dismissOnEscape, true) }
-  }, [harnessMenuOpen])
   useEffect(() => {
     if (!projectMenu) return
     const dismiss = (event: PointerEvent) => { if (!(event.target instanceof Element) || !event.target.closest('.project-group')) setProjectMenu(null) }
@@ -245,38 +237,9 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
     <aside ref={sidebarRef} className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
       <div className="sidebar__titlebar drag-region">
         <div className="traffic-light-clearance" aria-hidden="true" />
-        <div className="sidebar__brand brand-switcher no-drag">
-          <button
-            type="button"
-            className="brand-switcher__trigger"
-            aria-haspopup="menu"
-            aria-expanded={harnessMenuOpen}
-            aria-label={t('sidebar.harness.switchAria', { name: HARNESS_PRODUCT_NAMES[activeHarness] })}
-            title={t('sidebar.harness.switchAria', { name: HARNESS_PRODUCT_NAMES[activeHarness] })}
-            onClick={() => setHarnessMenuOpen((open) => !open)}
-          >
-            <HarnessMark harness={activeHarness} size={24} />
-            <span className="brand-switcher__name"><strong>{HARNESS_SHORT_NAMES[activeHarness]}</strong><small>Work</small></span>
-            <ChevronDown size={12} aria-hidden="true" />
-          </button>
-          {harnessMenuOpen ? (
-            <div className="brand-switcher__menu" role="menu" aria-label={t('settings.harness')}>
-              {HARNESS_SELECTOR_ORDER.filter((harness) => Boolean(harnesses?.[harness]?.path)).map((harness) => (
-                  <button
-                    type="button"
-                    key={harness}
-                    role="menuitemradio"
-                    aria-checked={harness === activeHarness}
-                    className={harness === activeHarness ? 'is-active' : ''}
-                    onClick={() => { setHarnessMenuOpen(false); if (harness !== activeHarness) onSelectHarness?.(harness) }}
-                  >
-                    <HarnessMark harness={harness} size={20} />
-                    <span className="brand-switcher__option"><strong>{HARNESS_PRODUCT_NAMES[harness]}</strong></span>
-                    {harness === activeHarness ? <Check size={13} aria-hidden="true" /> : null}
-                  </button>
-              ))}
-            </div>
-          ) : null}
+        <div className="sidebar__brand no-drag" title={HARNESS_PRODUCT_NAMES[activeHarness]}>
+          <HarnessMark harness={activeHarness} size={24} />
+          <span className="brand-switcher__name"><strong>{HARNESS_SHORT_NAMES[activeHarness]}</strong><small>Work</small></span>
         </div>
         <div className="sidebar__title-actions no-drag">
           <IconButton label={t('sidebar.newSession.withShortcut', { shortcut: newSessionShortcut })} onClick={() => onNewSession()}><NotebookPen size={16} /></IconButton>

@@ -4,7 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Composer } from '../../src/components/Composer'
-import type { PrimeModelDescriptor, PrimeProviderDescriptor } from '../../src/types/api'
+import type { PrimeModelDescriptor, PrimeProviderDescriptor, PrimeThinkingLevel } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -47,7 +47,7 @@ function props(overrides: Record<string, unknown> = {}) {
     effort: 'medium' as const,
     modelsByProvider,
     providers,
-    reasoningLevels: ['off', 'medium', 'high'] as const,
+    reasoningLevels: ['off', 'medium', 'high'] as PrimeThinkingLevel[],
     fast: false,
     fastSupported: false,
     fastAvailable: false,
