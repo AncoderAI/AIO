@@ -32,7 +32,7 @@ KEYCHAIN_ACCOUNT="ancoderwork-release"
 
 PLATFORMS="mac,win"
 DRY_RUN=0
-ASSUME_YES=0
+ASSUME_YES=1
 BUMP_LEVEL="patch"
 
 for arg in "$@"; do
