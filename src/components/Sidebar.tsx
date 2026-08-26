@@ -160,6 +160,12 @@ function updateConfirmCopy(state: AppUpdateState, t: Translate): { title: string
   }
 }
 
+/** Manual "Check for Updates…" already lives in the app menu, so the sidebar control only needs to surface a concrete update to act on. */
+function hasVisibleUpdate(state: AppUpdateState): boolean {
+  return state.phase === 'available' || state.phase === 'downloading' || state.phase === 'downloaded'
+    || (state.phase === 'error' && Boolean(state.version))
+}
+
 async function copySessionUuid(id: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     try {
@@ -207,6 +213,7 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
   const updateConfirm = updateConfirmCopy(updateState, t)
   const updateBusy = updateState.phase === 'checking' || updateState.phase === 'downloading'
   const updateIndeterminate = updateState.phase === 'downloading' && updateState.percent === undefined
+  const updateVisible = hasVisibleUpdate(updateState)
   useEffect(() => {
     if (!projectMenu) return
     const dismiss = (event: PointerEvent) => { if (!(event.target instanceof Element) || !event.target.closest('.project-group')) setProjectMenu(null) }
@@ -323,20 +330,24 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
         <button type="button" title={t('nav.skills')} className={activeView === 'skills' ? 'is-active' : ''} onClick={() => onNavigate('skills')}><WandSparkles size={15} /><span>{t('nav.skills')}</span></button>
         <div className="sidebar__footer-row">
           <button type="button" title={t('nav.settings')} className={activeView === 'settings' ? 'is-active' : ''} onClick={() => onNavigate('settings')}><Settings size={15} /><span>{t('nav.settings')}</span><kbd>{settingsShortcut}</kbd></button>
-          <span className="sr-only" role="status" aria-live="polite">{updateAnnouncement(updateState, t)}</span>
-          <button
-            type="button"
-            className={`sidebar-update sidebar-update--${updateState.phase} ${updateIndeterminate ? 'sidebar-update--indeterminate' : ''}`}
-            title={updateCopy.title}
-            aria-label={updateCopy.title}
-            disabled={updateBusy}
-            onClick={() => {
-              if (updateState.phase === 'available' || updateState.phase === 'downloaded') setConfirmUpdate(true)
-              else void onUpdateAction?.()
-            }}
-          >
-            <span className="sidebar-update__icon" style={{ '--update-progress': `${updateState.percent ?? 0}%` } as CSSProperties}><Download size={12} /></span>
-          </button>
+          {updateVisible ? (
+            <>
+              <span className="sr-only" role="status" aria-live="polite">{updateAnnouncement(updateState, t)}</span>
+              <button
+                type="button"
+                className={`sidebar-update sidebar-update--${updateState.phase} ${updateIndeterminate ? 'sidebar-update--indeterminate' : ''}`}
+                title={updateCopy.title}
+                aria-label={updateCopy.title}
+                disabled={updateBusy}
+                onClick={() => {
+                  if (updateState.phase === 'available' || updateState.phase === 'downloaded') setConfirmUpdate(true)
+                  else void onUpdateAction?.()
+                }}
+              >
+                <span className="sidebar-update__icon" style={{ '--update-progress': `${updateState.percent ?? 0}%` } as CSSProperties}><Download size={12} /></span>
+              </button>
+            </>
+          ) : null}
         </div>
       </div>
       {renameTarget ? <Modal title={t('sidebar.renameSession.title')} onClose={() => setRenameTarget(null)} footer={<><button type="button" className="button" onClick={() => setRenameTarget(null)}>{t('common.cancel')}</button><button type="button" className="button button--primary" disabled={!renameValue.trim()} onClick={() => { const target = renameTarget; const title = renameValue.trim(); setRenameTarget(null); void onRenameSession(target, title) }}>{t('common.rename')}</button></>}><label className="field"><span>{t('sidebar.renameSession.fieldLabel')}</span><input autoFocus value={renameValue} maxLength={200} onChange={(event) => setRenameValue(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && renameValue.trim()) { event.preventDefault(); const target = renameTarget; const title = renameValue.trim(); setRenameTarget(null); void onRenameSession(target, title) } }}/></label></Modal> : null}

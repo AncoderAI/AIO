@@ -77,7 +77,7 @@ describe('sidebar project context menu', () => {
     expect(onUpdateAction).toHaveBeenCalledOnce()
   })
 
-  it('keeps the update control visible next to Settings and checks immediately when no update is available', async () => {
+  it('hides the update control next to Settings when no update is available', async () => {
     const onUpdateAction = vi.fn()
     await act(async () => {
       root.render(
@@ -91,12 +91,9 @@ describe('sidebar project context menu', () => {
 
     const update = container.querySelector('.sidebar__footer .sidebar-update')
     const settings = container.querySelector('.sidebar__footer button[title="Settings"]')
-    expect(update).not.toBeNull()
-    expect(update?.parentElement).toBe(settings?.parentElement)
-
-    await press(update!)
-    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
-    expect(onUpdateAction).toHaveBeenCalledOnce()
+    expect(settings).not.toBeNull()
+    expect(update).toBeNull()
+    expect(onUpdateAction).not.toHaveBeenCalled()
   })
 
   it('copies the exact session UUID from the session context menu', async () => {

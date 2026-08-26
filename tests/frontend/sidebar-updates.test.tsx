@@ -112,18 +112,15 @@ describe('sidebar update control', () => {
     expect(status?.textContent).toBe('Downloading AncoderWork update 0.2.0')
   })
 
-  it('is always visible next to Settings and checks immediately when idle', async () => {
+  it('stays hidden next to Settings until there is a concrete update to act on', async () => {
     const onUpdateAction = vi.fn()
-    await renderSidebar({ phase: 'idle' }, onUpdateAction)
-
-    const row = container.querySelector('.sidebar__footer-row')
-    const update = row?.querySelector('.sidebar-update')
-    const settings = row?.querySelector('button[title="Settings"]')
-    expect(update).not.toBeNull()
-    expect(settings).not.toBeNull()
-
-    await press(update!)
-    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
-    expect(onUpdateAction).toHaveBeenCalledOnce()
+    for (const state of [{ phase: 'idle' }, { phase: 'checking' }, { phase: 'not-available' }, { phase: 'unsupported' }, { phase: 'error', message: 'network went away' }] as const) {
+      await renderSidebar(state, onUpdateAction)
+      const row = container.querySelector('.sidebar__footer-row')
+      const settings = row?.querySelector('button[title="Settings"]')
+      expect(settings, `settings should render for phase ${state.phase}`).not.toBeNull()
+      expect(row?.querySelector('.sidebar-update'), `update control should be hidden for phase ${state.phase}`).toBeNull()
+    }
+    expect(onUpdateAction).not.toHaveBeenCalled()
   })
 })

@@ -130,7 +130,7 @@
 .fast-mode-toggle:hover:not(:disabled) { color: var(--text); background: var(--surface-hover); }
 .fast-mode-toggle.is-active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); background: color-mix(in srgb, var(--accent) 10%, var(--surface-subtle)); }
 .fast-mode-toggle:disabled { opacity: .5; cursor: not-allowed; }
-.send-button { width: 40px; height: 40px; display: grid; place-items: center; flex: 0 0 auto; padding: 0; border-radius: 50%; color: #fff; background: var(--accent); }
+.send-button { width: 26.4px; height: 26.4px; display: grid; place-items: center; flex: 0 0 26.4px; padding: 0; border-radius: 50%; color: #fff; background: var(--accent); }
 .send-button:hover:not(:disabled) { opacity: .88; }
 .send-button:disabled { color: #fff; background: var(--accent-idle); opacity: 1; }
 .send-button--stop { color: white; background: var(--danger); }
