@@ -91,6 +91,8 @@ const expectedOrder = [
   'Toggle terminal',
   'Toggle sidebar',
   'Open Settings',
+  // PoC-only vault decryption demo; see CommandPalette.tsx.
+  'Vault demo: code review',
 ]
 
 describe.each<HarnessId>(['omp'])('command palette for %s', (harness) => {

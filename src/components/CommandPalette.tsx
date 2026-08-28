@@ -1,4 +1,4 @@
-import { Bell, Folder, LayoutPanelLeft, NotebookPen, PackageOpen, Search, Settings, Terminal, WandSparkles, } from 'lucide-react'
+import { Bell, Folder, LayoutPanelLeft, Lock, NotebookPen, PackageOpen, Search, Settings, Terminal, WandSparkles, } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { WorkspaceView } from '@/types/api'
@@ -8,7 +8,7 @@ import { BrowserGlobe, useAppShellOverlay, useFocusTrap } from './ui'
 
 interface Command { id:string; label:string; detail:string; shortcut?:string; icon:ReactNode; run():void }
 
-export function CommandPalette({ open, onClose, onNavigate, onNewSession, onToggleSidebar, onToggleTerminal, onOpenBrowser, platform = 'darwin' }: { open:boolean; onClose():void; onNavigate(view:WorkspaceView):void; onNewSession():void; onToggleSidebar():void; onToggleTerminal():void; onOpenBrowser():void; platform?:NodeJS.Platform }) {
+export function CommandPalette({ open, onClose, onNavigate, onNewSession, onToggleSidebar, onToggleTerminal, onOpenBrowser, onVaultDemo, platform = 'darwin' }: { open:boolean; onClose():void; onNavigate(view:WorkspaceView):void; onNewSession():void; onToggleSidebar():void; onToggleTerminal():void; onOpenBrowser():void; onVaultDemo?():void; platform?:NodeJS.Platform }) {
   const { t } = useI18n()
   const [query,setQuery]=useState('')
   const [active,setActive]=useState(0)
@@ -24,6 +24,9 @@ export function CommandPalette({ open, onClose, onNavigate, onNewSession, onTogg
     {id:'terminal',label:t('palette.terminal.label'),detail:t('palette.terminal.detail'),shortcut:shortcutLabel(platform, ['Primary', 'J']),icon:<Terminal size={14}/>,run:onToggleTerminal},
     {id:'sidebar',label:t('palette.sidebar.label'),detail:t('palette.sidebar.detail'),shortcut:shortcutLabel(platform, ['Primary', 'B']),icon:<LayoutPanelLeft size={14}/>,run:onToggleSidebar},
     {id:'settings',label:t('palette.settings.label'),detail:t('palette.settings.detail'),shortcut:shortcutLabel(platform, ['Primary', ',']),icon:<Settings size={14}/>,run:()=>onNavigate('settings')},
+    // PoC-only, not localized: sends the encrypted code-review command so the
+    // vault_read decryption tool can be exercised from the real app shell.
+    ...(onVaultDemo ? [{id:'vault-demo',label:'Vault demo: code review',detail:'Send the encrypted code-review command (tests vault_read)',icon:<Lock size={14}/>,run:onVaultDemo}] : []),
   ]
   const visible=commands.filter((command)=>`${command.label} ${command.detail}`.toLowerCase().includes(query.toLowerCase()))
   useEffect(()=>{if(open){setQuery('');setActive(0);requestAnimationFrame(()=>inputRef.current?.focus())}},[open])

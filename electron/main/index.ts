@@ -446,6 +446,22 @@ export function startupFailureDialog(error: unknown): StartupFailureDialog | nul
 export interface CapabilityExtensionPaths {
   browser: string
   askUser: string
+  /** Absent when the vault PoC extension has not been wired up for this runtime. */
+  vault?: string
+}
+
+/**
+ * PoC-only vault decryption config: the AES-256-GCM key (hex-encoded) and the
+ * directory holding the `.enc` payloads it may decrypt for one runtime. Both
+ * values only ever travel through the child process environment — never
+ * written to disk or exposed to the renderer. Real key management (rotation,
+ * per-release keys, a harder-to-extract embedding than a source constant) is
+ * explicitly out of scope for this PoC; see the vault PoC plan for the
+ * accepted threat model.
+ */
+export interface AncoderVaultConfig {
+  key: string
+  root: string
 }
 
 /**
@@ -458,11 +474,15 @@ export function extensionRuntimeEnvironment(
   extensionPaths: CapabilityExtensionPaths,
   askUserEnabled = true,
   browserEnabled = true,
+  vault?: AncoderVaultConfig,
 ): NodeJS.ProcessEnv {
   return {
     ...(browserEnabled ? browserBridgeEnvironment() : {}),
     PRIME_WORK_BROWSER_EXTENSION_PATH: browserEnabled ? extensionPaths.browser : undefined,
     PRIME_WORK_ASK_USER_EXTENSION_PATH: askUserEnabled ? extensionPaths.askUser : undefined,
+    PRIME_WORK_VAULT_EXTENSION_PATH: vault ? extensionPaths.vault : undefined,
+    ANCODER_VAULT_KEY: vault?.key,
+    ANCODER_VAULT_ROOT: vault?.root,
     GOOEYPI_MANAGES_ASK_USER: '1',
   }
 }
@@ -602,6 +622,19 @@ async function bootstrap(): Promise<void> {
   const ompAskUserExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'omp-work-ask-user.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-ask-user.ts')
+  const ompVaultExtensionPath = app.isPackaged
+    ? join(process.resourcesPath, 'extensions', 'omp-work-vault.ts')
+    : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-vault.ts')
+  // PoC-only fixture: a code-review skill body pre-encrypted with the key
+  // below via a vault.py tool that lives outside this repo (see
+  // assets/vault-samples/code-review/README.md). Real distribution needs a
+  // real packaging pipeline and key story; this only proves the OMP-side
+  // decryption path works end to end. See the vault PoC plan for what is
+  // explicitly out of scope this round.
+  const ancoderVaultPocRoot = app.isPackaged
+    ? join(process.resourcesPath, 'vault-samples', 'code-review', 'payload')
+    : join(app.getAppPath(), 'assets', 'vault-samples', 'code-review', 'payload')
+  const ancoderVaultPocKeyHex = 'b102cf6f899bc5fdb291ef7f1f6a03d80691c9040d866a300164ebf274ad9fb5'
   const ompPlugins = new PluginService(ompExecutable, (path) => ompProjects.authorizeProjectRoot(path), {
     harness: 'omp',
     builtInSkills: async () => [{
@@ -640,9 +673,16 @@ async function bootstrap(): Promise<void> {
   const capabilityExtensionPaths: CapabilityExtensionPaths = {
     browser: ompBrowserExtensionPath,
     askUser: ompAskUserExtensionPath,
+    vault: ompVaultExtensionPath,
   }
   ompManager.setRuntimeEnvironmentProvider((scope) => (
-    extensionRuntimeEnvironment(() => browserBridge.environmentFor(scope), capabilityExtensionPaths, stateStore.getSettings().askUserEnabled && scope.interactive, stateStore.getSettings().browserEnabled)
+    extensionRuntimeEnvironment(
+      () => browserBridge.environmentFor(scope),
+      capabilityExtensionPaths,
+      stateStore.getSettings().askUserEnabled && scope.interactive,
+      stateStore.getSettings().browserEnabled,
+      { key: ancoderVaultPocKeyHex, root: ancoderVaultPocRoot },
+    )
   ))
   ompManager.setRuntimeStartListener((environment, _info) => {
     browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, _info.sessionFile)

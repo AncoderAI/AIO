@@ -27,6 +27,11 @@ const extensionPaths: CapabilityExtensionPaths = {
   askUser: '/app/extensions/omp-work-ask-user.ts',
 }
 
+const extensionPathsWithVault: CapabilityExtensionPaths = {
+  ...extensionPaths,
+  vault: '/app/extensions/omp-work-vault.ts',
+}
+
 /** What the browser bridge hands every runtime of the harness. */
 const browserBridgeEnvironment = {
   PRIME_WORK_BROWSER_URL: 'http://127.0.0.1:45002',
@@ -76,5 +81,32 @@ describe('capability extension environment (OMP)', () => {
     expect(environment.PRIME_WORK_BROWSER_URL).toBeUndefined()
     expect(environment.PRIME_WORK_BROWSER_TOKEN).toBeUndefined()
     expect(OMP_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })).not.toContain(extensionPaths.browser)
+  })
+
+  it('omits the vault extension and key/root when no vault config is provided', () => {
+    const environment = extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPathsWithVault)
+    expect(environment.PRIME_WORK_VAULT_EXTENSION_PATH).toBeUndefined()
+    expect(environment.ANCODER_VAULT_KEY).toBeUndefined()
+    expect(environment.ANCODER_VAULT_ROOT).toBeUndefined()
+    expect(OMP_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })).not.toContain(extensionPathsWithVault.vault)
+  })
+
+  it('injects the vault extension, key, and root when vault config is provided', () => {
+    const environment = extensionRuntimeEnvironment(
+      () => browserBridgeEnvironment,
+      extensionPathsWithVault,
+      true,
+      true,
+      { key: 'deadbeef', root: '/app/vault-samples/code-review/payload' },
+    )
+    expect(environment.PRIME_WORK_VAULT_EXTENSION_PATH).toBe('/app/extensions/omp-work-vault.ts')
+    expect(environment.ANCODER_VAULT_KEY).toBe('deadbeef')
+    expect(environment.ANCODER_VAULT_ROOT).toBe('/app/vault-samples/code-review/payload')
+    const args = OMP_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })
+    const injected: string[] = []
+    for (let index = 0; index < args.length - 1; index += 1) {
+      if (args[index] === '--extension') injected.push(args[index + 1])
+    }
+    expect(injected).toContain('/app/extensions/omp-work-vault.ts')
   })
 })
