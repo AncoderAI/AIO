@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OmpExtensionApi as BrowserExtensionApi } from '../../assets/extensions/omp-work-browser'
 import type { OmpExtensionApi as AskUserExtensionApi } from '../../assets/extensions/omp-work-ask-user'
+import type { OmpExtensionApi as VaultExtensionApi } from '../../assets/extensions/omp-work-vault'
 
 /**
  * Base pi host simulation: unlike OMP, pi injects no `pi.typebox` shim.
@@ -104,6 +105,21 @@ describe('extensions on a base pi host (no injected pi.typebox)', () => {
     expect(schema.required).toEqual(['questions'])
     expect(schema.properties.questions.type).toBe('array')
     expect(schema.properties.questions.items.required).toEqual(['question', 'options'])
+  })
+
+  it('vault extension registers vault_read with host-resolved schemas', async () => {
+    vi.resetModules()
+    vi.stubEnv('ANCODER_VAULT_KEY', 'ab'.repeat(32))
+    vi.stubEnv('ANCODER_VAULT_ROOT', '/tmp/ancoder-vault-host-fallback-fixture')
+    const factory = (await import('../../assets/extensions/omp-work-vault')).default
+    const { tools, pi } = piHost()
+    await factory(pi as unknown as VaultExtensionApi)
+    expect(tools).toHaveLength(1)
+    expect(tools[0].name).toBe('vault_read')
+    const schema = schemaOf(tools[0])
+    expect(schema.type).toBe('object')
+    expect(schema.required).toEqual(['file'])
+    expect(schema.properties.file.type).toBe('string')
   })
 
 })

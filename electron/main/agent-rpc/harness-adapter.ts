@@ -97,6 +97,7 @@ export const OMP_RPC_ADAPTER: HarnessRpcAdapter = {
     for (const extensionPath of [
       input.environment.PRIME_WORK_BROWSER_EXTENSION_PATH,
       input.environment.PRIME_WORK_ASK_USER_EXTENSION_PATH,
+      input.environment.PRIME_WORK_VAULT_EXTENSION_PATH,
     ]) {
       if (extensionPath && !unsafeArgValue(extensionPath)) args.push('--extension', extensionPath)
     }

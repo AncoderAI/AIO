@@ -168,6 +168,10 @@
       {
         "from": "assets/extensions",
         "to": "extensions"
+      },
+      {
+        "from": "assets/vault-samples",
+        "to": "vault-samples"
       }
     ],
     "electronLanguages": [
