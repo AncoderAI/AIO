@@ -149,6 +149,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
 
   handle('projects:list', (_event, harness) => { requireHarness(harness); return services.projects.list() })
   handle('projects:list-files', (_event, root, harness) => { requireHarness(harness); return services.projects.listFiles(root) })
+  handle('projects:list-directory', (_event, root, directory, harness) => { requireHarness(harness); return services.projects.listDirectory(root, directory) })
   handle('projects:list-worktrees', (_event, cwd, harness) => { requireHarness(harness); return services.projects.listWorktrees(cwd) })
   handle('projects:open-worktree', (_event, cwd, path, harness) => { requireHarness(harness); return services.projects.openWorktree(cwd, path) })
   handle('projects:create-worktree', (_event, cwd, branch, harness) => { requireHarness(harness); return services.projects.createWorktree(cwd, branch) })

@@ -24,6 +24,8 @@ export interface FileTreeNode {
   root: string
   type: 'directory' | 'file'
   children: FileTreeNode[]
+  /** Whether `children` reflects a real fetch. Always true for files; false for a directory not yet expanded. */
+  childrenLoaded: boolean
   depth: number
 }
 
@@ -41,10 +43,17 @@ export function getFileIcon(filename: string) {
   return <FileText size={13} />
 }
 
+function compareNodes(a: FileTreeNode, b: FileTreeNode): number {
+  if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
+  return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
+}
+
 export function buildTreeFromEntries(
   entries: ProjectFileEntry[],
   root: string,
   baseDepth = 0,
+  /** Whether `entries` is a complete recursive listing (true, e.g. search) vs. a single directory level (false). */
+  childrenLoaded = true,
 ): FileTreeNode[] {
   const rootNodes: FileTreeNode[] = []
   const nodeMap = new Map<string, FileTreeNode>()
@@ -67,6 +76,7 @@ export function buildTreeFromEntries(
       root,
       type: 'directory',
       children: [],
+      childrenLoaded,
       depth,
     }
     nodeMap.set(normalized, node)
@@ -100,6 +110,7 @@ export function buildTreeFromEntries(
         root,
         type: entry.type,
         children: [],
+        childrenLoaded: entry.type === 'file' ? true : childrenLoaded,
         depth,
       }
       nodeMap.set(normalized, node)
@@ -113,10 +124,7 @@ export function buildTreeFromEntries(
   }
 
   const sortNodes = (nodes: FileTreeNode[]) => {
-    nodes.sort((a, b) => {
-      if (a.type !== b.type) return a.type === 'directory' ? -1 : 1
-      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
-    })
+    nodes.sort(compareNodes)
     for (const node of nodes) {
       if (node.children.length > 0) {
         sortNodes(node.children)
@@ -128,13 +136,65 @@ export function buildTreeFromEntries(
   return rootNodes
 }
 
+/**
+ * Maps one directory's immediate children (from `listDirectory`) to sibling nodes. Unlike
+ * `buildTreeFromEntries`, it never fabricates ancestor placeholders — every entry here already
+ * shares the same, already-known parent, so there is nothing to reconstruct.
+ */
+export function mapEntriesToNodes(entries: ProjectFileEntry[], root: string, depth: number): FileTreeNode[] {
+  const nodes = entries.map((entry): FileTreeNode => {
+    const normalized = entry.path.replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/')
+    const lastSlash = normalized.lastIndexOf('/')
+    const name = lastSlash === -1 ? normalized : normalized.slice(lastSlash + 1)
+    return {
+      id: `${root}\0${normalized}`,
+      name,
+      path: normalized,
+      fullPath: `${root}/${normalized}`,
+      root,
+      type: entry.type,
+      children: [],
+      childrenLoaded: entry.type === 'file',
+      depth,
+    }
+  })
+  nodes.sort(compareNodes)
+  return nodes
+}
+
+/** Immutably replaces one node's children by id; the rest of the tree is left untouched (same array reference if `targetId` isn't found). */
+export function updateNode(
+  nodes: FileTreeNode[],
+  targetId: string,
+  updater: (node: FileTreeNode) => FileTreeNode,
+): FileTreeNode[] {
+  let changed = false
+  const next = nodes.map((node) => {
+    if (node.id === targetId) {
+      changed = true
+      return updater(node)
+    }
+    if (node.type === 'directory' && node.children.length > 0) {
+      const children = updateNode(node.children, targetId, updater)
+      if (children !== node.children) {
+        changed = true
+        return { ...node, children }
+      }
+    }
+    return node
+  })
+  return changed ? next : nodes
+}
+
 export function buildProjectTree(
   groups: Array<{ root: string; listing: { entries: ProjectFileEntry[]; skipped: number } }>,
   _primaryFolder: string,
+  /** Whether each group's `entries` is a complete recursive listing (true, e.g. search) vs. a single directory level (false). */
+  childrenLoaded = true,
 ): FileTreeNode[] {
   if (groups.length === 0) return []
   if (groups.length === 1) {
-    return buildTreeFromEntries(groups[0].listing.entries, groups[0].root, 0)
+    return buildTreeFromEntries(groups[0].listing.entries, groups[0].root, 0, childrenLoaded)
   }
 
   return groups.map(({ root, listing }) => ({
@@ -144,7 +204,8 @@ export function buildProjectTree(
     fullPath: root,
     root,
     type: 'directory' as const,
-    children: buildTreeFromEntries(listing.entries, root, 1),
+    children: buildTreeFromEntries(listing.entries, root, 1, childrenLoaded),
+    childrenLoaded: true,
     depth: 0,
   }))
 }
@@ -228,6 +289,12 @@ export function FilesPanel({
   const [error, setError] = useState('')
   const [skipped, setSkipped] = useState(0)
   const [visibleLimit, setVisibleLimit] = useState(1_000)
+  const [loadingIds, setLoadingIds] = useState<Set<string>>(() => new Set())
+  const [expandErrors, setExpandErrors] = useState<Map<string, string>>(() => new Map())
+  const [searchTree, setSearchTree] = useState<FileTreeNode[] | null>(null)
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [searchError, setSearchError] = useState('')
+  const [searchTruncated, setSearchTruncated] = useState(false)
   const loadToken = useRef(0)
 
   const load = async () => {
@@ -237,6 +304,12 @@ export function FilesPanel({
     setError('')
     setSkipped(0)
     setVisibleLimit(1_000)
+    setLoadingIds(new Set())
+    setExpandErrors(new Map())
+    setSearchTree(null)
+    setSearchError('')
+    setSearchTruncated(false)
+    setSearchLoading(false)
     if (!project || !window.prime) return
     setLoading(true)
     try {
@@ -244,12 +317,12 @@ export function FilesPanel({
       const groups = await Promise.all(
         roots.map(async (root) => ({
           root,
-          listing: await window.prime.projects.listFiles(root, project.harness),
+          listing: await window.prime.projects.listDirectory(root, root, project.harness),
         })),
       )
       if (loadToken.current !== token) return
       setSkipped(groups.reduce((sum, group) => sum + group.listing.skipped, 0))
-      const builtTree = buildProjectTree(groups, project.primaryFolder)
+      const builtTree = buildProjectTree(groups, project.primaryFolder, false)
       setTreeRoots(builtTree)
     } catch (reason) {
       if (loadToken.current === token) setError(errorMessage(reason))
@@ -265,13 +338,76 @@ export function FilesPanel({
     }
   }, [project?.id, project?.primaryFolder, project?.folders.join('\0'), project?.harness])
 
+  const loadChildren = async (node: FileTreeNode) => {
+    if (!project || !window.prime) return
+    const token = loadToken.current
+    setExpandErrors((prev) => {
+      if (!prev.has(node.id)) return prev
+      const next = new Map(prev)
+      next.delete(node.id)
+      return next
+    })
+    setLoadingIds((prev) => new Set(prev).add(node.id))
+    try {
+      const listing = await window.prime.projects.listDirectory(node.root, node.fullPath, project.harness)
+      if (loadToken.current !== token) return
+      const children = mapEntriesToNodes(listing.entries, node.root, node.depth + 1)
+      setTreeRoots((prev) =>
+        updateNode(prev, node.id, (current) => ({ ...current, children, childrenLoaded: true })),
+      )
+      if (listing.skipped > 0) setSkipped((prev) => prev + listing.skipped)
+    } catch (reason) {
+      if (loadToken.current !== token) return
+      setExpandErrors((prev) => new Map(prev).set(node.id, errorMessage(reason)))
+      setExpandedIds((prev) => {
+        const next = new Set(prev)
+        next.delete(node.id)
+        return next
+      })
+    } finally {
+      if (loadToken.current === token) {
+        setLoadingIds((prev) => {
+          const next = new Set(prev)
+          next.delete(node.id)
+          return next
+        })
+      }
+    }
+  }
+
+  const loadSearchTree = async () => {
+    if (!project || !window.prime) return
+    const token = loadToken.current
+    setSearchLoading(true)
+    setSearchError('')
+    try {
+      const roots = project.folders.length ? project.folders : [project.primaryFolder]
+      const groups = await Promise.all(
+        roots.map(async (root) => ({
+          root,
+          listing: await window.prime.projects.listFiles(root, project.harness),
+        })),
+      )
+      if (loadToken.current !== token) return
+      setSearchTruncated(groups.some((group) => group.listing.truncated))
+      setSearchTree(buildProjectTree(groups, project.primaryFolder))
+    } catch (reason) {
+      if (loadToken.current === token) setSearchError(errorMessage(reason))
+    } finally {
+      if (loadToken.current === token) setSearchLoading(false)
+    }
+  }
+
   const changed = useMemo(
     () => new Map(git.files.map((file) => [file.path, file.status])),
     [git.files],
   )
 
   const isSearching = Boolean(query.trim())
-  const filteredTree = useMemo(() => filterFileTree(treeRoots, query), [treeRoots, query])
+  const filteredTree = useMemo(() => {
+    if (!isSearching) return treeRoots
+    return searchTree ? filterFileTree(searchTree, query) : []
+  }, [isSearching, treeRoots, searchTree, query])
   const visibleNodes = useMemo(
     () => flattenVisibleTree(filteredTree, expandedIds, isSearching),
     [filteredTree, expandedIds, isSearching],
@@ -280,16 +416,23 @@ export function FilesPanel({
 
   const allDirIds = useMemo(() => collectDirectoryIds(treeRoots), [treeRoots])
 
-  const toggleExpand = (id: string) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) {
-        next.delete(id)
-      } else {
-        next.add(id)
-      }
-      return next
-    })
+  const handleQueryChange = (value: string) => {
+    setQuery(value)
+    if (value.trim() && searchTree === null && !searchLoading) void loadSearchTree()
+  }
+
+  const toggleExpand = (node: FileTreeNode) => {
+    if (expandedIds.has(node.id)) {
+      setExpandedIds((prev) => {
+        const next = new Set(prev)
+        next.delete(node.id)
+        return next
+      })
+      return
+    }
+    setExpandedIds((prev) => new Set(prev).add(node.id))
+    if (node.childrenLoaded || loadingIds.has(node.id)) return
+    void loadChildren(node)
   }
 
   const collapseAll = () => {
@@ -297,7 +440,19 @@ export function FilesPanel({
   }
 
   const expandAll = () => {
-    setExpandedIds(new Set(allDirIds))
+    const directories: FileTreeNode[] = []
+    const collect = (nodes: FileTreeNode[]) => {
+      for (const node of nodes) {
+        if (node.type !== 'directory') continue
+        directories.push(node)
+        collect(node.children)
+      }
+    }
+    collect(treeRoots)
+    setExpandedIds(new Set(directories.map((node) => node.id)))
+    for (const node of directories) {
+      if (!node.childrenLoaded && !loadingIds.has(node.id)) void loadChildren(node)
+    }
   }
 
   if (!project) {
@@ -308,13 +463,16 @@ export function FilesPanel({
     )
   }
 
+  const contentLoading = isSearching ? searchLoading : loading
+  const contentError = isSearching ? searchError : error
+
   return (
     <div className="files-panel">
       <div className="files-search">
         <Search size={13} />
         <input
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => handleQueryChange(event.target.value)}
           placeholder={t('inspector.files.filterPlaceholder')}
         />
         {!isSearching && allDirIds.size > 0 ? (
@@ -348,18 +506,24 @@ export function FilesPanel({
           </strong>
         </button>
 
-        {loading ? <p>{t('inspector.files.loading')}</p> : null}
-        {error ? <p>{t('inspector.files.listError', { error })}</p> : null}
-        {!loading && !error && skipped > 0 ? (
+        {contentLoading ? <p>{t('inspector.files.loading')}</p> : null}
+        {contentError ? <p>{t('inspector.files.listError', { error: contentError })}</p> : null}
+        {!contentLoading && !contentError && !isSearching && skipped > 0 ? (
           <p className="file-tree__skipped">
             {t('inspector.files.skippedFolders', { count: skipped })}
           </p>
         ) : null}
+        {!contentLoading && !contentError && isSearching && searchTruncated ? (
+          <p className="file-tree__skipped">{t('inspector.files.searchTruncated')}</p>
+        ) : null}
 
-        {!loading && !error
+        {!contentLoading && !contentError
           ? displayedNodes.map((node) => {
               const isDirectory = node.type === 'directory'
               const isExpanded = isSearching || expandedIds.has(node.id)
+              const isLoadingNode = loadingIds.has(node.id)
+              const nodeError = expandErrors.get(node.id)
+              const canExpand = isDirectory && (!node.childrenLoaded || node.children.length > 0)
               const status =
                 node.root === project.primaryFolder ? changed.get(node.path) : undefined
 
@@ -370,16 +534,18 @@ export function FilesPanel({
                     key={node.id}
                     className="file-tree__item is-directory"
                     style={{ paddingLeft: `${8 + node.depth * 14}px` }}
-                    title={node.path || node.name}
+                    title={nodeError ? `${node.path || node.name}\n${nodeError}` : node.path || node.name}
                     aria-expanded={isExpanded}
-                    onClick={isSearching ? undefined : () => toggleExpand(node.id)}
+                    onClick={isSearching ? undefined : () => toggleExpand(node)}
                     onDoubleClick={(e) => {
                       e.stopPropagation()
                       onReveal(node.fullPath)
                     }}
                   >
                     <span className="file-tree__chevron">
-                      {node.children.length > 0 ? (
+                      {isLoadingNode ? (
+                        <RefreshCw className="spin" size={13} />
+                      ) : canExpand ? (
                         isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />
                       ) : (
                         <span className="file-tree__expander-placeholder" />
@@ -389,6 +555,7 @@ export function FilesPanel({
                       {isExpanded ? <FolderOpen size={13} /> : <Folder size={13} />}
                     </span>
                     <span className="file-tree__name">{node.name}</span>
+                    {nodeError ? <small className="file-tree__status file-tree__status--deleted">!</small> : null}
                     {status ? (
                       <small
                         className={`file-tree__status ${
@@ -440,7 +607,7 @@ export function FilesPanel({
             })
           : null}
 
-        {!loading && !error && visibleNodes.length > displayedNodes.length ? (
+        {!contentLoading && !contentError && visibleNodes.length > displayedNodes.length ? (
           <button
             type="button"
             className="file-tree__show-more"
@@ -452,11 +619,11 @@ export function FilesPanel({
           </button>
         ) : null}
 
-        {!loading && !error && treeRoots.length > 0 && visibleNodes.length === 0 ? (
+        {!contentLoading && !contentError && treeRoots.length > 0 && visibleNodes.length === 0 ? (
           <p>{query.trim() ? t('inspector.files.noMatch', { query }) : t('inspector.files.noProjectFiles')}</p>
         ) : null}
 
-        {!loading && !error && treeRoots.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
+        {!contentLoading && !contentError && treeRoots.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
       </div>
     </div>
   )

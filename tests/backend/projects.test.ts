@@ -341,6 +341,7 @@ describe('ProjectService file listing', () => {
         { path: 'README.md', type: 'file' },
       ],
       skipped: 0,
+      truncated: false,
     })
   })
 
@@ -368,13 +369,65 @@ describe('ProjectService file listing', () => {
     await expect(service.listFiles(root)).rejects.toThrow(/not inside an added OMP Work project/)
   })
 
+  it('listDirectory lists only the immediate children of the requested directory', async () => {
+    const { root, service, store } = setup()
+    mkdirSync(join(root, 'src')); mkdirSync(join(root, '.git')); mkdirSync(join(root, 'node_modules'))
+    writeFileSync(join(root, 'README.md'), 'read me')
+    writeFileSync(join(root, 'src', 'index.ts'), 'export {}')
+    writeFileSync(join(root, '.git', 'config'), 'private metadata')
+    symlinkSync('/etc/hosts', join(root, 'hosts-link'))
+    await store.update((state) => { state.projects.push({ id: 'project', harness: 'omp', name: 'Project', path: root, folders: [root], primaryFolder: root, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(root) }) })
+    await service.list()
+
+    expect(await service.listDirectory(root, root)).toEqual({
+      entries: [
+        { path: 'src', type: 'directory' },
+        { path: 'README.md', type: 'file' },
+      ],
+      skipped: 0,
+      truncated: false,
+    })
+
+    expect(await service.listDirectory(root, join(root, 'src'))).toEqual({
+      entries: [{ path: 'src/index.ts', type: 'file' }],
+      skipped: 0,
+      truncated: false,
+    })
+  })
+
+  it('listDirectory reports an unreadable target directory as skipped instead of throwing', async () => {
+    const { root, service, store } = setup()
+    mkdirSync(join(root, 'unreadable'))
+    writeFileSync(join(root, 'unreadable', 'hidden.txt'), 'hidden')
+    chmodSync(join(root, 'unreadable'), 0o000)
+    await store.update((state) => { state.projects.push({ id: 'project', harness: 'omp', name: 'Project', path: root, folders: [root], primaryFolder: root, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(root) }) })
+    await service.list()
+    try {
+      expect(await service.listDirectory(root, join(root, 'unreadable'))).toEqual({ entries: [], skipped: 1, truncated: false })
+    } finally {
+      chmodSync(join(root, 'unreadable'), 0o700)
+    }
+  })
+
+  it('listDirectory rejects a directory belonging to a different authorized project', async () => {
+    const { root, service, store } = setup()
+    const other = join(root, '..', 'other-project'); mkdirSync(other)
+    await store.update((state) => { state.projects.push(
+      { id: 'project', harness: 'omp', name: 'Project', path: root, folders: [root], primaryFolder: root, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(root) },
+      { id: 'other', harness: 'omp', name: 'Other', path: other, folders: [other], primaryFolder: other, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(other) },
+    ) })
+    await service.list()
+
+    await expect(service.listDirectory(root, other)).rejects.toThrow(/directory must be inside root/)
+  })
+
   it.skipIf(process.platform === 'win32')('preserves backslashes in POSIX filenames', async () => {
     const { root, service, store } = setup()
     writeFileSync(join(root, 'weird\\name.txt'), 'posix filename with a backslash')
     await store.update((state) => { state.projects.push({ id: 'project', harness: 'omp', name: 'Project', path: root, folders: [root], primaryFolder: root, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(root) }) })
 
     await service.list()
-    expect(await service.listFiles(root)).toEqual({ entries: [{ path: 'weird\\name.txt', type: 'file' }], skipped: 0 })
+    expect(await service.listFiles(root)).toEqual({ entries: [{ path: 'weird\\name.txt', type: 'file' }], skipped: 0, truncated: false })
   })
 
   it('migrates explicit project grants created before folder identities were persisted', async () => {
@@ -385,7 +438,7 @@ describe('ProjectService file listing', () => {
       createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(),
     }) })
 
-    expect(await service.listFiles(root)).toEqual({ entries: [{ path: 'README.md', type: 'file' }], skipped: 0 })
+    expect(await service.listFiles(root)).toEqual({ entries: [{ path: 'README.md', type: 'file' }], skipped: 0, truncated: false })
     expect(store.snapshot().projects[0].folderIdentities).toEqual(identities(root))
   })
 

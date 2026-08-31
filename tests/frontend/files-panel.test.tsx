@@ -38,6 +38,38 @@ async function enter(input: HTMLInputElement, value: string) {
   })
 }
 
+// Lets pending IPC-mock promises (and the state updates chained after them) settle.
+async function flush() {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+function findTreeItem(el: HTMLElement, name: string): HTMLButtonElement {
+  const match = [...el.querySelectorAll<HTMLButtonElement>('.file-tree__item')].find(
+    (item) => item.querySelector('.file-tree__name')?.textContent === name,
+  )
+  if (!match) throw new Error(`no tree item named ${name}`)
+  return match
+}
+
+// Simulates the backend's non-recursive listDirectory by slicing a flat, fully-recursive
+// entries fixture down to the immediate children of whichever directory is requested.
+function makeListDirectory(entries: ProjectFileEntry[]) {
+  return vi.fn(async (root: string, directory: string) => {
+    const prefix = directory === root ? '' : `${directory.slice(root.length + 1)}/`
+    const seen = new Set<string>()
+    const children: ProjectFileEntry[] = []
+    for (const entry of entries) {
+      if (prefix && !entry.path.startsWith(prefix)) continue
+      const rest = prefix ? entry.path.slice(prefix.length) : entry.path
+      if (!rest || rest.includes('/') || seen.has(rest)) continue
+      seen.add(rest)
+      children.push(entry)
+    }
+    return { entries: children, skipped: 0, truncated: false }
+  })
+}
+
 const sampleEntries: ProjectFileEntry[] = [
   { path: 'src', type: 'directory' },
   { path: 'src/components', type: 'directory' },
@@ -229,29 +261,26 @@ describe('FilesPanel component', () => {
     expect(container.textContent).toContain('Choose a local project to inspect files.')
   })
 
-  it('renders files in a hierarchical tree and expands/collapses folders on click', async () => {
-    const listFiles = vi.fn(async () => ({
-      entries: sampleEntries,
-      skipped: 0,
-    }))
+  it('renders files in a hierarchical tree, lazily fetching each folder on click', async () => {
+    const listDirectory = makeListDirectory(sampleEntries)
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listFiles } },
+      value: { projects: { listDirectory } },
     })
 
     const onReveal = vi.fn()
     await act(async () => {
       root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={onReveal} />)
-      await Promise.resolve()
+      await flush()
     })
 
-    expect(listFiles).toHaveBeenCalledWith('/workspace/test-project', 'omp')
+    expect(listDirectory).toHaveBeenCalledWith('/workspace/test-project', '/workspace/test-project', 'omp')
 
     // Root button should show project name
     const treeRoot = container.querySelector('.tree-root')
     expect(treeRoot?.textContent).toContain('test-project')
 
-    // Initially collapsed by default: top-level files and folders only
+    // Initially collapsed by default: top-level files and folders only, none fetched yet
     const initialItems = [...container.querySelectorAll<HTMLButtonElement>('.file-tree__item')]
     const initialNames = initialItems.map((el) => el.querySelector('.file-tree__name')?.textContent)
 
@@ -265,10 +294,12 @@ describe('FilesPanel component', () => {
     const srcButton = initialItems[0]
     expect(srcButton.style.paddingLeft).toBe('8px') // depth 0
 
-    // Clicking 'src' expands it -> 'components' appears
-    act(() => {
+    // Clicking 'src' fetches and expands it -> 'components' appears
+    await act(async () => {
       srcButton.click()
+      await flush()
     })
+    expect(listDirectory).toHaveBeenCalledWith('/workspace/test-project', '/workspace/test-project/src', 'omp')
 
     const afterSrcItems = [...container.querySelectorAll<HTMLButtonElement>('.file-tree__item')]
     const afterSrcNames = afterSrcItems.map((el) => el.querySelector('.file-tree__name')?.textContent)
@@ -282,9 +313,10 @@ describe('FilesPanel component', () => {
     const componentsButton = afterSrcItems[1]
     expect(componentsButton.style.paddingLeft).toBe('22px') // depth 1
 
-    // Clicking 'components' expands it -> chat, layout, terminal appear
-    act(() => {
+    // Clicking 'components' fetches and expands it -> chat, layout, terminal appear
+    await act(async () => {
       componentsButton.click()
+      await flush()
     })
 
     const afterComponentsItems = [...container.querySelectorAll<HTMLButtonElement>('.file-tree__item')]
@@ -302,9 +334,10 @@ describe('FilesPanel component', () => {
     const chatButton = afterComponentsItems[2]
     expect(chatButton.style.paddingLeft).toBe('36px') // depth 2
 
-    // Clicking 'chat' expands it -> AgentProgress.tsx, ChatPanel.tsx appear
-    act(() => {
+    // Clicking 'chat' fetches and expands it -> AgentProgress.tsx, ChatPanel.tsx appear
+    await act(async () => {
       chatButton.click()
+      await flush()
     })
 
     const afterChatItems = [...container.querySelectorAll<HTMLButtonElement>('.file-tree__item')]
@@ -325,14 +358,41 @@ describe('FilesPanel component', () => {
     expect(onReveal).toHaveBeenCalledWith('/workspace/test-project/src/components')
   })
 
-  it('displays git modification status for changed files', async () => {
-    const listFiles = vi.fn(async () => ({
-      entries: sampleEntries,
-      skipped: 0,
-    }))
+  it('does not refetch a folder that is collapsed and re-expanded', async () => {
+    const listDirectory = makeListDirectory(sampleEntries)
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listFiles } },
+      value: { projects: { listDirectory } },
+    })
+
+    await act(async () => {
+      root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
+      await flush()
+    })
+
+    await act(async () => {
+      findTreeItem(container, 'src').click() // expand + fetch
+      await flush()
+    })
+    expect(listDirectory).toHaveBeenCalledTimes(2) // root + src
+
+    act(() => { findTreeItem(container, 'src').click() }) // collapse, no fetch
+    act(() => { findTreeItem(container, 'src').click() }) // re-expand, already loaded
+    expect(listDirectory).toHaveBeenCalledTimes(2)
+
+    expect([...container.querySelectorAll('.file-tree__name')].map((el) => el.textContent)).toEqual([
+      'src',
+      'components',
+      'package.json',
+      'README.md',
+    ])
+  })
+
+  it('displays git modification status for changed files as their folders are expanded', async () => {
+    const listDirectory = makeListDirectory(sampleEntries)
+    Object.defineProperty(window, 'prime', {
+      configurable: true,
+      value: { projects: { listDirectory } },
     })
 
     const git: GitStatus = {
@@ -345,47 +405,55 @@ describe('FilesPanel component', () => {
 
     await act(async () => {
       root.render(<FilesPanel project={sampleProject} git={git} onReveal={vi.fn()} />)
-      await Promise.resolve()
+      await flush()
     })
 
     // Root-level changed file is visible initially
     let statuses = [...container.querySelectorAll('.file-tree__status')].map((el) => el.textContent)
     expect(statuses).toEqual(['A'])
 
-    // Expand all folders to see nested changed file
-    const expandAllBtn = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Expand all folders"]',
-    )
-    act(() => {
-      expandAllBtn?.click()
+    // Drill down to the nested changed file, fetching each level on the way
+    await act(async () => {
+      findTreeItem(container, 'src').click()
+      await flush()
+    })
+    await act(async () => {
+      findTreeItem(container, 'components').click()
+      await flush()
+    })
+    await act(async () => {
+      findTreeItem(container, 'chat').click()
+      await flush()
     })
 
     statuses = [...container.querySelectorAll('.file-tree__status')].map((el) => el.textContent)
     expect(statuses).toEqual(['M', 'A'])
   })
 
-  it('filters project paths with search input', async () => {
-    const listFiles = vi.fn(async () => ({
-      entries: sampleEntries,
-      skipped: 0,
-    }))
+  it('searches the full project tree via a separate recursive fetch, not just loaded folders', async () => {
+    const listDirectory = makeListDirectory(sampleEntries)
+    const listFiles = vi.fn(async () => ({ entries: sampleEntries, skipped: 0, truncated: false }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listFiles } },
+      value: { projects: { listDirectory, listFiles } },
     })
 
     await act(async () => {
       root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
-      await Promise.resolve()
+      await flush()
     })
+    expect(listFiles).not.toHaveBeenCalled()
 
     const searchInput = container.querySelector<HTMLInputElement>('.files-search input')!
     await enter(searchInput, 'Progress')
+    await act(async () => {
+      await flush()
+    })
 
+    expect(listFiles).toHaveBeenCalledWith('/workspace/test-project', 'omp')
     const filteredNames = [
       ...container.querySelectorAll<HTMLButtonElement>('.file-tree__item'),
     ].map((el) => el.querySelector('.file-tree__name')?.textContent)
-
     expect(filteredNames).toEqual(['src', 'components', 'chat', 'AgentProgress.tsx'])
 
     act(() => {
@@ -397,39 +465,98 @@ describe('FilesPanel component', () => {
       ...container.querySelectorAll<HTMLButtonElement>('.file-tree__item'),
     ].map((el) => el.querySelector('.file-tree__name')?.textContent)
     expect(namesAfterSearch).toEqual(['src', 'package.json', 'README.md'])
+
+    // Cached full listing is reused for a second search - no second fetch.
+    await enter(searchInput, 'ChatPanel')
+    await act(async () => {
+      await flush()
+    })
+    expect(listFiles).toHaveBeenCalledTimes(1)
   })
 
-  it('displays skipped folder message when skipped > 0', async () => {
-    const listFiles = vi.fn(async () => ({
-      entries: [{ path: 'App.tsx', type: 'file' as const }],
-      skipped: 2,
-    }))
+  it('flags incomplete search results when the recursive scan is truncated', async () => {
+    const listDirectory = makeListDirectory(sampleEntries)
+    const listFiles = vi.fn(async () => ({ entries: sampleEntries, skipped: 0, truncated: true }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listFiles } },
+      value: { projects: { listDirectory, listFiles } },
     })
 
     await act(async () => {
       root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
-      await Promise.resolve()
+      await flush()
+    })
+
+    const searchInput = container.querySelector<HTMLInputElement>('.files-search input')!
+    await enter(searchInput, 'Progress')
+    await act(async () => {
+      await flush()
+    })
+
+    expect(container.textContent).toContain(
+      'Search results are incomplete — this project has too many files to search in full.',
+    )
+  })
+
+  it('displays skipped folder message when skipped > 0', async () => {
+    const listDirectory = vi.fn(async () => ({
+      entries: [{ path: 'App.tsx', type: 'file' as const }],
+      skipped: 2,
+      truncated: false,
+    }))
+    Object.defineProperty(window, 'prime', {
+      configurable: true,
+      value: { projects: { listDirectory } },
+    })
+
+    await act(async () => {
+      root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
+      await flush()
     })
 
     expect(container.textContent).toContain('2 folders could not be read and were skipped.')
   })
 
-  it('handles collapse all and expand all toolbar actions', async () => {
-    const listFiles = vi.fn(async () => ({
-      entries: sampleEntries,
-      skipped: 0,
-    }))
+  it('shows an inline error and leaves the tree intact when expanding one folder fails', async () => {
+    const listDirectory = vi.fn(async (_root: string, directory: string) => {
+      if (directory.endsWith('/src')) throw new Error('Permission denied')
+      return { entries: sampleEntries.filter((entry) => !entry.path.includes('/')), skipped: 0, truncated: false }
+    })
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listFiles } },
+      value: { projects: { listDirectory } },
     })
 
     await act(async () => {
       root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
-      await Promise.resolve()
+      await flush()
+    })
+
+    await act(async () => {
+      findTreeItem(container, 'src').click()
+      await flush()
+    })
+
+    // The failed folder collapses back and shows an inline error; the rest of the tree survives.
+    expect(container.querySelector('.file-tree__status--deleted')?.textContent).toBe('!')
+    expect(findTreeItem(container, 'src').getAttribute('aria-expanded')).toBe('false')
+    expect([...container.querySelectorAll('.file-tree__name')].map((el) => el.textContent)).toEqual([
+      'src',
+      'package.json',
+      'README.md',
+    ])
+  })
+
+  it('handles collapse all and expand all toolbar actions, fetching newly-known folders', async () => {
+    const listDirectory = makeListDirectory(sampleEntries)
+    Object.defineProperty(window, 'prime', {
+      configurable: true,
+      value: { projects: { listDirectory } },
+    })
+
+    await act(async () => {
+      root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
+      await flush()
     })
 
     // Initially all collapsed, toolbar button has label "Expand all folders"
@@ -438,15 +565,17 @@ describe('FilesPanel component', () => {
     )
     expect(expandAllBtn).toBeTruthy()
 
-    act(() => {
+    await act(async () => {
       expandAllBtn?.click()
+      await flush()
     })
 
-    // Now all 10 nodes are visible
+    // "Expand all" expands and fetches every currently-known directory ('src' is the only
+    // one yet known); newly-revealed 'components' stays collapsed until expanded itself.
     const expandedNames = [
       ...container.querySelectorAll<HTMLButtonElement>('.file-tree__item'),
     ].map((el) => el.querySelector('.file-tree__name')?.textContent)
-    expect(expandedNames).toHaveLength(10)
+    expect(expandedNames).toEqual(['src', 'components', 'package.json', 'README.md'])
 
     // Toolbar button changes to "Collapse all folders"
     const collapseAllBtn = container.querySelector<HTMLButtonElement>(
@@ -470,26 +599,20 @@ describe('FilesPanel component', () => {
       folders: ['/workspace/frontend', '/workspace/backend'],
     }
 
-    const listFiles = vi.fn(async (root: string) => {
+    const listDirectory = vi.fn(async (root: string) => {
       if (root.includes('frontend')) {
-        return {
-          entries: [{ path: 'src/App.tsx', type: 'file' as const }],
-          skipped: 0,
-        }
+        return { entries: [{ path: 'App.tsx', type: 'file' as const }], skipped: 0, truncated: false }
       }
-      return {
-        entries: [{ path: 'src/server.ts', type: 'file' as const }],
-        skipped: 0,
-      }
+      return { entries: [{ path: 'server.ts', type: 'file' as const }], skipped: 0, truncated: false }
     })
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listFiles } },
+      value: { projects: { listDirectory } },
     })
 
     await act(async () => {
       root.render(<FilesPanel project={multiProject} git={emptyGit} onReveal={vi.fn()} />)
-      await Promise.resolve()
+      await flush()
     })
 
     expect(container.querySelector('.tree-root')?.textContent).toContain('2 project folders')
@@ -501,40 +624,41 @@ describe('FilesPanel component', () => {
     expect(initialNames).toEqual(['frontend', 'backend'])
   })
 
-  it('renders error banner if listFiles fails', async () => {
-    const listFiles = vi.fn(async () => {
+  it('renders error banner if the initial listDirectory call fails', async () => {
+    const listDirectory = vi.fn(async () => {
       throw new Error('Permission denied')
     })
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listFiles } },
+      value: { projects: { listDirectory } },
     })
 
     await act(async () => {
       root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
-      await Promise.resolve()
+      await flush()
     })
 
     expect(container.textContent).toContain('Unable to list project files: Permission denied')
   })
 
   it('displays message when search query does not match any file', async () => {
-    const listFiles = vi.fn(async () => ({
-      entries: sampleEntries,
-      skipped: 0,
-    }))
+    const listDirectory = makeListDirectory(sampleEntries)
+    const listFiles = vi.fn(async () => ({ entries: sampleEntries, skipped: 0, truncated: false }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listFiles } },
+      value: { projects: { listDirectory, listFiles } },
     })
 
     await act(async () => {
       root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
-      await Promise.resolve()
+      await flush()
     })
 
     const searchInput = container.querySelector<HTMLInputElement>('.files-search input')!
     await enter(searchInput, 'non-existent-file-name')
+    await act(async () => {
+      await flush()
+    })
 
     expect(container.textContent).toContain('No files match “non-existent-file-name”.')
   })

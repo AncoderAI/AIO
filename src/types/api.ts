@@ -334,7 +334,7 @@ export interface ExtensionInstallInput {
 }
 
 export interface ProjectFileEntry { path: string; type: 'file' | 'directory' }
-export interface ProjectFileListing { entries: ProjectFileEntry[]; skipped: number }
+export interface ProjectFileListing { entries: ProjectFileEntry[]; skipped: number; truncated: boolean }
 
 export interface GitWorktree {
   path: string
@@ -502,6 +502,7 @@ export interface PrimeWorkApi {
   projects: {
     list(harness?: HarnessId): Promise<ProjectRecord[]>
     listFiles(root: string, harness?: HarnessId): Promise<ProjectFileListing>
+    listDirectory(root: string, directory: string, harness?: HarnessId): Promise<ProjectFileListing>
     listWorktrees(cwd: string, harness?: HarnessId): Promise<GitWorktree[]>
     openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>
     createWorktree(cwd: string, branch: string, harness?: HarnessId): Promise<ProjectRecord | null>

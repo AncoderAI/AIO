@@ -13,6 +13,23 @@ import { isPathWithin, requireExistingDirectory, requireExistingPath, requireId,
 
 const MAX_CONCURRENT_BRANCH_LOOKUPS = 4
 
+const IGNORED_DIRECTORIES = new Set([
+  '.git',
+  'node_modules',
+  'vendor',
+  'out',
+  'dist',
+  'build',
+  'release',
+  'coverage',
+  '.next',
+  '.venv',
+])
+/** Cap for the recursive, whole-tree scan backing the file-tree search box. */
+const MAX_RECURSIVE_ENTRIES = 50_000
+/** Cap for a single directory's immediate children, backing lazy tree expansion. */
+const MAX_DIRECTORY_ENTRIES = 5_000
+
 function inferredId(path: string): string {
   return `inferred-${createHash('sha256').update(path).digest('hex').slice(0, 24)}`
 }
@@ -571,51 +588,70 @@ export class ProjectService {
     })
   }
 
+  /** Reads one directory's children, applying the ignore/symlink/type rules shared by every listing mode. */
+  private async readVisibleChildren(directory: string): Promise<{ children: Dirent[]; readable: boolean }> {
+    let children: Dirent[]
+    try {
+      children = await readdir(directory, { withFileTypes: true })
+    } catch {
+      // An unreadable directory (permissions, races) must not fail the whole
+      // listing; report it so the UI can note the gap.
+      return { children: [], readable: false }
+    }
+    const visible = children.filter((child) => {
+      if (child.isSymbolicLink()) return false
+      if (child.isDirectory() && IGNORED_DIRECTORIES.has(child.name)) return false
+      if (!child.isDirectory() && !child.isFile()) return false
+      return true
+    })
+    visible.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
+    return { children: visible, readable: true }
+  }
+
+  private relativeEntryPath(root: string, absolutePath: string): string {
+    const relativePath = relative(root, absolutePath)
+    return process.platform === 'win32' ? relativePath.split('\\').join('/') : relativePath
+  }
+
+  /** Full recursive scan of the project tree, used to back the file-tree search box. */
   async listFiles(rootValue: unknown): Promise<ProjectFileListing> {
     const root = await this.authorizeCwd(rootValue as string)
     const entries: ProjectFileEntry[] = []
     let skipped = 0
-    const ignoredDirectories = new Set([
-      '.git',
-      'node_modules',
-      'vendor',
-      'out',
-      'dist',
-      'build',
-      'release',
-      'coverage',
-      '.next',
-      '.venv',
-    ])
-    const maxEntries = 5_000
 
     const visit = async (directory: string): Promise<void> => {
-      if (entries.length >= maxEntries) return
-      let children: Dirent[]
-      try {
-        children = await readdir(directory, { withFileTypes: true })
-      } catch {
-        // An unreadable directory (permissions, races) must not fail the whole
-        // listing; report it so the UI can note the gap.
+      if (entries.length >= MAX_RECURSIVE_ENTRIES) return
+      const { children, readable } = await this.readVisibleChildren(directory)
+      if (!readable) {
         skipped += 1
         return
       }
-      children.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
       for (const child of children) {
-        if (entries.length >= maxEntries) break
-        if (child.isSymbolicLink()) continue
-        if (child.isDirectory() && ignoredDirectories.has(child.name)) continue
-        if (!child.isDirectory() && !child.isFile()) continue
+        if (entries.length >= MAX_RECURSIVE_ENTRIES) break
         const absolutePath = resolve(directory, child.name)
-        const relativePath = relative(root, absolutePath)
-        const path = process.platform === 'win32' ? relativePath.split('\\').join('/') : relativePath
-        entries.push({ path, type: child.isDirectory() ? 'directory' : 'file' })
+        entries.push({ path: this.relativeEntryPath(root, absolutePath), type: child.isDirectory() ? 'directory' : 'file' })
         if (child.isDirectory()) await visit(absolutePath)
       }
     }
 
     await visit(root)
-    return { entries, skipped }
+    return { entries, skipped, truncated: entries.length >= MAX_RECURSIVE_ENTRIES }
+  }
+
+  /** Immediate children of a single directory, used to expand one node of the file tree on demand. */
+  async listDirectory(rootValue: unknown, directoryValue: unknown): Promise<ProjectFileListing> {
+    const root = await this.authorizeCwd(rootValue as string)
+    const directory = await this.authorizeCwd(directoryValue as string)
+    if (!isPathWithin(root, directory)) throw new TypeError('directory must be inside root')
+
+    const { children, readable } = await this.readVisibleChildren(directory)
+    if (!readable) return { entries: [], skipped: 1, truncated: false }
+
+    const entries: ProjectFileEntry[] = children.slice(0, MAX_DIRECTORY_ENTRIES).map((child) => ({
+      path: this.relativeEntryPath(root, resolve(directory, child.name)),
+      type: child.isDirectory() ? 'directory' : 'file',
+    }))
+    return { entries, skipped: 0, truncated: children.length > entries.length }
   }
 
   private async authorizedRootFor(path: string): Promise<string> {
