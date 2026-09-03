@@ -514,6 +514,12 @@ else if (JSON.stringify(args) === ${JSON.stringify(JSON.stringify(expectedInstal
     expect(() => validateReleaseCredentials({ ...baseEnvironment, CSC_LINK: '' }, { checkApiKeyFile: false })).toThrow(/CSC_LINK/)
   })
 
+  test('accepts a keychain-identity signing credential set (CSC_NAME) in place of a p12', () => {
+    const { CSC_LINK, CSC_KEY_PASSWORD, ...identityEnvironment } = baseEnvironment
+    expect(() => validateReleaseCredentials(identityEnvironment, { checkApiKeyFile: false })).toThrow(/CSC_NAME/)
+    expect(() => validateReleaseCredentials({ ...identityEnvironment, CSC_NAME: 'Developer ID Application: Example (TEAM123)' }, { checkApiKeyFile: false })).not.toThrow()
+  })
+
   test('accepts exactly one complete notarization credential set', () => {
     expect(() => validateReleaseCredentials(baseEnvironment, { checkApiKeyFile: false })).not.toThrow()
     const apiEnvironment = {
@@ -541,7 +547,7 @@ else if (JSON.stringify(args) === ${JSON.stringify(JSON.stringify(expectedInstal
   })
 
   test('removes release credentials from untrusted verification commands', () => {
-    const environment = { PATH: '/usr/bin', ...baseEnvironment, APPLE_API_KEY: '/tmp/private-key' }
+    const environment = { PATH: '/usr/bin', ...baseEnvironment, APPLE_API_KEY: '/tmp/private-key', CSC_NAME: 'Developer ID Application: Example (TEAM123)' }
     expect(withoutReleaseCredentials(environment)).toEqual({ PATH: '/usr/bin' })
     expect(withoutReleaseCredentials(environment, ['RELEASE_SIGNING_TEAM_ID'])).toEqual({
       PATH: '/usr/bin',

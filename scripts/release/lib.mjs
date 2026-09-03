@@ -65,6 +65,7 @@ export const RELEASE_CREDENTIAL_NAMES = [
   'RELEASE_SIGNING_TEAM_ID',
   'CSC_LINK',
   'CSC_KEY_PASSWORD',
+  'CSC_NAME',
   'APPLE_ID',
   'APPLE_APP_SPECIFIC_PASSWORD',
   'APPLE_TEAM_ID',
@@ -189,10 +190,21 @@ function requireNonEmpty(env, names, label) {
   if (missing.length) throw new Error(`${label} credentials are incomplete; missing ${missing.join(', ')}`)
 }
 
+// electron-builder supports two mutually exclusive Developer ID signing paths: importing a
+// p12 (CSC_LINK + CSC_KEY_PASSWORD) or matching an identity already installed in the login
+// keychain (CSC_NAME). local-release.sh uses CSC_NAME — see its comment for why the p12 path
+// is broken on electron-builder 26.15.7 — so both option sets must be accepted here.
+function requireOneCredentialSet(env, optionSets, label) {
+  const satisfied = optionSets.some((names) => names.every((name) => env[name]?.trim()))
+  if (satisfied) return
+  const description = optionSets.map((names) => names.join('+')).join(' or ')
+  throw new Error(`${label} credentials are incomplete; provide one of: ${description}`)
+}
+
 export function validateReleaseCredentials(env = process.env, options = {}) {
   const { checkApiKeyFile = true } = options
   requireNonEmpty(env, ['RELEASE_SIGNING_TEAM_ID'], 'Developer ID signing')
-  requireNonEmpty(env, ['CSC_LINK', 'CSC_KEY_PASSWORD'], 'Developer ID signing')
+  requireOneCredentialSet(env, [['CSC_LINK', 'CSC_KEY_PASSWORD'], ['CSC_NAME']], 'Developer ID signing')
 
   const appleIdNames = ['APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID']
   const apiKeyNames = ['APPLE_API_KEY', 'APPLE_API_KEY_ID', 'APPLE_API_ISSUER']
