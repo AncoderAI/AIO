@@ -26,7 +26,6 @@ cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 REPO="AncoderAI/AncoderWork"
 TEAM_ID="${ANCODERWORK_APPLE_TEAM_ID:-R9G6NSM985}"
 APPLE_ID="${ANCODERWORK_APPLE_ID:-301063915@qq.com}"
-P12_PATH="${ANCODERWORK_P12_PATH:-$HOME/AncoderWork-signing/DeveloperID.p12}"
 NODE_VERSION="24.15.0"
 KEYCHAIN_ACCOUNT="ancoderwork-release"
 
@@ -77,7 +76,8 @@ npm run toolchain:bootstrap >/dev/null || die "toolchain:bootstrap 失败，看�
 
 if [[ "$PLATFORMS" == *mac* ]]; then
   [ "$(uname -s)" = "Darwin" ] || die "构建 mac 目标必须在 macOS 宿主上跑"
-  [ -f "$P12_PATH" ] || die "找不到签名证书: ${P12_PATH}（设置 ANCODERWORK_P12_PATH 指到正确路径，或先看 docs/ancoder/RELEASE_SETUP.md 生成一个）"
+  security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID Application:.*${TEAM_ID}" \
+    || die "登录钥匙串里找不到团队 ${TEAM_ID} 的 Developer ID Application 证书。先把证书装进钥匙串（双击 .p12 导入），或看 docs/ancoder/RELEASE_SETUP.md"
 fi
 
 CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
@@ -169,12 +169,16 @@ trap 'rm -rf "$RELEASE_STAGE"' EXIT
 if [[ "$PLATFORMS" == *mac* ]]; then
   log "构建 macOS arm64（签名 + 公证，Apple 服务器排队处理可能要十几分钟）"
 
-  CSC_KEY_PASSWORD="$(get_secret ancoderwork-mac-p12 'p12 导出密码')"
   APPLE_APP_SPECIFIC_PASSWORD="$(get_secret ancoderwork-apple-asp 'App 专用密码 (xxxx-xxxx-xxxx-xxxx)')"
 
-  export CSC_LINK
-  CSC_LINK="$(base64 -i "$P12_PATH")"
-  export CSC_KEY_PASSWORD
+  # 用登录钥匙串里已安装的证书签名，不走 CSC_LINK 的 p12 导入路径。
+  # 后者在 electron-builder 26.15.7 上是坏的：createKeychain 用随机密码建临时钥匙串，
+  # importCerts 却拿 p12 密码去 set-key-partition-list 解锁它，必然 SecKeychainUnlock
+  # 失败（见 node_modules/app-builder-lib/out/codeSign/macCodeSign.js 的 createKeychain
+  # 与 importCerts）。顺带好处：p12 密码不再需要出现在进程环境里，也就不会被
+  # electron-builder 打进失败日志。
+  # CSC_NAME 作为子串匹配签名身份，用 team ID 就能唯一锁定本团队的 Developer ID 证书。
+  export CSC_NAME="$TEAM_ID"
   export APPLE_APP_SPECIFIC_PASSWORD
   export RELEASE_SIGNING_TEAM_ID="$TEAM_ID"
   export APPLE_TEAM_ID="$TEAM_ID"
@@ -182,7 +186,7 @@ if [[ "$PLATFORMS" == *mac* ]]; then
 
   npm run package:mac -- --arch arm64 --skip-verify
 
-  unset CSC_LINK CSC_KEY_PASSWORD APPLE_APP_SPECIFIC_PASSWORD RELEASE_SIGNING_TEAM_ID APPLE_TEAM_ID APPLE_ID
+  unset CSC_NAME APPLE_APP_SPECIFIC_PASSWORD RELEASE_SIGNING_TEAM_ID APPLE_TEAM_ID APPLE_ID
 
   log "独立校验 Gatekeeper / 公证票据"
   spctl -a -vvv "release/mac/arm64/mac-arm64/AncoderWork.app" 2>&1 | grep -q "accepted" \
