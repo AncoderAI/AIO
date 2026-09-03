@@ -9,7 +9,6 @@ let app: ElectronApplication | undefined
 let page: Page
 let fixtureRoot = ''
 let fixtureSessionFile = ''
-let currentFixture: ReturnType<typeof createHermeticFixture> | undefined
 let actionableErrors: string[] = []
 
 const instrumentedPages = new WeakSet<Page>()
@@ -71,13 +70,34 @@ function processIsAlive(pid: number): boolean {
   }
 }
 
-function createHermeticFixture(activeSession = false): { userData: string; home: string; project: string; executable: string; ompExecutable: string; piExecutable: string; sessionFile: string } {
+/**
+ * OMP session JSONL v3 layout under `~/.omp/agent/sessions/<bucket>/`: line 1 is
+ * a fixed-width 256-byte title slot, line 2 is the `session` header, and every
+ * following line is an append-only entry keyed by `id`/`parentId`. The bucket
+ * directory name and the `.jsonl` file name are cosmetic — the reader assigns a
+ * session to a project purely from the `cwd` field in its `session` header.
+ */
+function titleSlot(title: string, updatedAt: string): string {
+  const unpadded = JSON.stringify({ type: 'title', v: 1, title, updatedAt, pad: '' })
+  return JSON.stringify({ type: 'title', v: 1, title, updatedAt, pad: ' '.repeat(255 - Buffer.byteLength(unpadded, 'utf8')) })
+}
+
+function writeOmpSession(file: string, options: { id: string; cwd: string; title: string; timestamp: string; entries: string[] }): void {
+  writeFileSync(file, [
+    titleSlot(options.title, options.timestamp),
+    JSON.stringify({ type: 'session', version: 3, id: options.id, timestamp: options.timestamp, cwd: options.cwd }),
+    ...options.entries,
+    '',
+  ].join('\n'))
+}
+
+function createHermeticFixture(): { userData: string; home: string; project: string; ompExecutable: string; sessionFile: string } {
   fixtureRoot = mkdtempSync(join(tmpdir(), 'prime-work-e2e-'))
   const userData = join(fixtureRoot, 'user-data')
   const home = join(fixtureRoot, 'home')
   const project = join(fixtureRoot, 'project')
   const secondary = join(fixtureRoot, 'secondary-project')
-  const sessions = join(home, '.prime', 'agent', 'sessions')
+  const sessions = join(home, '.omp', 'agent', 'sessions', '-fixture-project')
   mkdirSync(userData, { recursive: true })
   mkdirSync(project, { recursive: true })
   mkdirSync(secondary, { recursive: true })
@@ -101,59 +121,42 @@ function createHermeticFixture(activeSession = false): { userData: string; home:
   initializeRepository(secondary, 'secondary-change.txt')
   writeFileSync(join(secondary, 'secondary-change.txt'), 'base\nsecondary workspace change\n')
   writeFileSync(join(project, 'README.md'), '# Hermetic Prime Work fixture\n')
-  const ompSessions = join(home, '.omp', 'agent', 'sessions', '-omp-project')
-  mkdirSync(ompSessions, { recursive: true })
-  const ompTitleUnpadded = JSON.stringify({ type: 'title', v: 1, title: 'OMP hermetic fixture', updatedAt: '2026-02-01T00:00:00.000Z', pad: '' })
-  const ompTitleSlot = JSON.stringify({ type: 'title', v: 1, title: 'OMP hermetic fixture', updatedAt: '2026-02-01T00:00:00.000Z', pad: ' '.repeat(256 - 1 - Buffer.byteLength(ompTitleUnpadded, 'utf8')) })
-  const ompSessionFile = join(ompSessions, '2026-02-01T00-00-00-000Z_019fdf24-aaaa-7000-8000-000000000001.jsonl')
-  writeFileSync(ompSessionFile, [
-    ompTitleSlot,
-    JSON.stringify({ type: 'session', version: 3, id: '019fdf24-aaaa-7000-8000-000000000001', timestamp: '2026-02-01T00:00:00.000Z', cwd: canonicalProject }),
-    JSON.stringify({ type: 'message', id: 'omp-user', parentId: null, timestamp: '2026-02-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'OMP hermetic fixture' }], timestamp: 1774915201000 } }),
-    JSON.stringify({ type: 'message', id: 'omp-assistant', parentId: 'omp-user', timestamp: '2026-02-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'OMP fixture reply.' }] } }),
-    '',
-  ].join('\n'))
-  const piSessions = join(home, '.pi', 'agent', 'sessions', '--pi-project--')
-  mkdirSync(piSessions, { recursive: true })
-  const piSessionFile = join(piSessions, '2026-03-01T00-00-00-000Z_019fdf24-bbbb-7000-8000-000000000002.jsonl')
-  writeFileSync(piSessionFile, [
-    JSON.stringify({ type: 'session', version: 3, id: '019fdf24-bbbb-7000-8000-000000000002', timestamp: '2026-03-01T00:00:00.000Z', cwd: canonicalProject }),
-    JSON.stringify({ type: 'session_info', id: 'pi-info', parentId: null, timestamp: '2026-03-01T00:00:00.500Z', name: 'Pi hermetic fixture' }),
-    JSON.stringify({ type: 'message', id: 'pi-user', parentId: 'pi-info', timestamp: '2026-03-01T00:00:01.000Z', message: { role: 'user', content: [{ type: 'text', text: 'Pi hermetic fixture' }], timestamp: 1777341601000 } }),
-    JSON.stringify({ type: 'message', id: 'pi-assistant', parentId: 'pi-user', timestamp: '2026-03-01T00:00:02.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Pi fixture reply.' }] } }),
-    '',
-  ].join('\n'))
+
   const sessionFile = join(sessions, 'fixture.jsonl')
-  writeFileSync(sessionFile, [
-    JSON.stringify({ type: 'session', id: 'fixture-session', cwd: canonicalSecondary, timestamp: '2026-01-01T00:00:00.000Z' }),
-    JSON.stringify({ type: 'message', id: 'fixture-message', parentId: null, message: { role: 'user', content: [
-      { type: 'text', text: 'Hermetic desktop fixture' },
-      { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' },
-    ], timestamp: '2026-01-01T00:00:00.000Z' } }),
-    JSON.stringify({
-      type: 'custom_message', id: 'fixture-agent-message', parentId: 'fixture-message', customType: 'agent_message', display: true,
-      content: '[from child:fixture-reviewer]\nAgent-to-agent message received.\n\nEnvelope metadata that should stay hidden.',
-      details: { message: 'Fixture review complete. The readable agent response is available here.', from: { sessionName: 'fixture-reviewer', runtimeKind: 'subagent' } },
-      timestamp: '2026-01-01T00:00:01.000Z',
-    }),
-    JSON.stringify({
-      type: 'custom_message', id: 'fixture-goal-summary', parentId: 'fixture-agent-message', customType: 'goal_context', display: true,
-      content: '<goal_context>Fixture control envelope that should stay hidden.</goal_context>',
-      details: { kind: 'created', goalId: 'fixture-goal', objective: 'Verify the readable blue goal summary.', status: 'active', continuationsUsed: 0 },
-      timestamp: '2026-01-01T00:00:02.000Z',
-    }),
-    '',
-  ].join('\n'))
-  writeFileSync(join(sessions, 'primary.jsonl'), [
-    JSON.stringify({ type: 'session', id: 'primary-session', cwd: canonicalProject, timestamp: '2025-01-01T00:00:00.000Z' }),
-    JSON.stringify({ type: 'message', id: 'primary-message', parentId: null, message: { role: 'user', content: 'Primary workspace fixture', timestamp: '2025-01-01T00:00:00.000Z' } }),
-    '',
-  ].join('\n'))
-  writeFileSync(join(sessions, 'collaboration-peer.jsonl'), [
-    JSON.stringify({ type: 'session', id: '019fdf24-cccc-7000-8000-000000000003', cwd: canonicalSecondary, timestamp: '2024-01-01T00:00:00.000Z' }),
-    JSON.stringify({ type: 'message', id: 'collaboration-peer-message', parentId: null, message: { role: 'user', content: 'Ownership peer fixture', timestamp: '2024-01-01T00:00:00.000Z' } }),
-    '',
-  ].join('\n'))
+  writeOmpSession(sessionFile, {
+    id: 'fixture-session', cwd: canonicalSecondary, title: 'Hermetic desktop fixture', timestamp: '2026-01-01T00:00:00.000Z',
+    entries: [
+      JSON.stringify({ type: 'message', id: 'fixture-message', parentId: null, timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'user', content: [
+        { type: 'text', text: 'Hermetic desktop fixture' },
+        { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' },
+      ], timestamp: '2026-01-01T00:00:00.000Z' } }),
+      JSON.stringify({
+        type: 'custom_message', id: 'fixture-agent-message', parentId: 'fixture-message', customType: 'agent_message', display: true,
+        content: '[from child:fixture-reviewer]\nAgent-to-agent message received.\n\nEnvelope metadata that should stay hidden.',
+        details: { message: 'Fixture review complete. The readable agent response is available here.', from: { sessionName: 'fixture-reviewer', runtimeKind: 'subagent' } },
+        timestamp: '2026-01-01T00:00:01.000Z',
+      }),
+      JSON.stringify({
+        type: 'custom_message', id: 'fixture-goal-summary', parentId: 'fixture-agent-message', customType: 'goal_context', display: true,
+        content: '<goal_context>Fixture control envelope that should stay hidden.</goal_context>',
+        details: { kind: 'created', goalId: 'fixture-goal', objective: 'Verify the readable blue goal summary.', status: 'active', continuationsUsed: 0 },
+        timestamp: '2026-01-01T00:00:02.000Z',
+      }),
+    ],
+  })
+  writeOmpSession(join(sessions, 'primary.jsonl'), {
+    id: 'primary-session', cwd: canonicalProject, title: 'Primary workspace fixture', timestamp: '2025-01-01T00:00:00.000Z',
+    entries: [
+      JSON.stringify({ type: 'message', id: 'primary-message', parentId: null, timestamp: '2025-01-01T00:00:00.000Z', message: { role: 'user', content: 'Primary workspace fixture', timestamp: '2025-01-01T00:00:00.000Z' } }),
+    ],
+  })
+  writeOmpSession(join(sessions, 'collaboration-peer.jsonl'), {
+    id: '019fdf24-cccc-7000-8000-000000000003', cwd: canonicalSecondary, title: 'Ownership peer fixture', timestamp: '2024-01-01T00:00:00.000Z',
+    entries: [
+      JSON.stringify({ type: 'message', id: 'collaboration-peer-message', parentId: null, timestamp: '2024-01-01T00:00:00.000Z', message: { role: 'user', content: 'Ownership peer fixture', timestamp: '2024-01-01T00:00:00.000Z' } }),
+    ],
+  })
+
   const identity = (path: string) => {
     const info = lstatSync(path, { bigint: true })
     return {
@@ -170,150 +173,11 @@ function createHermeticFixture(activeSession = false): { userData: string; home:
       pinned: false, createdAt: '2025-01-01T00:00:00.000Z', lastOpenedAt: '2026-01-01T00:00:00.000Z',
       folderIdentities: { [canonicalProject]: identity(canonicalProject), [canonicalSecondary]: identity(canonicalSecondary) },
     }],
-    settings: { activeHarness: 'prime', browserHome: 'about:blank', telemetry: true, locale: 'en' },
+    settings: { activeHarness: 'omp', browserHome: 'about:blank', telemetry: true, locale: 'en', onboardingCompleted: true },
     archivedSessions: [],
     dismissedProjectPaths: [],
   }))
 
-  const daemonExecutable = join(fixtureRoot, 'prime-agent-daemon-fixture.cjs')
-  writeFileSync(daemonExecutable, `#!/usr/bin/env node
-const fs = require('node:fs')
-const net = require('node:net')
-const socketPath = ${JSON.stringify(join(fixtureRoot, 'daemon.sock'))}
-try { fs.unlinkSync(socketPath) } catch {}
-const server = net.createServer((socket) => {
-  socket.write(JSON.stringify({ type: 'daemon_hello', protocol: { name: 'prime-agent.daemon', version: 7 }, serverCapabilities: ['session_input_admission'] }) + '\\n')
-  let buffer = ''
-  socket.on('data', (chunk) => {
-    buffer += chunk.toString('utf8')
-    while (buffer.includes('\\n')) {
-      const index = buffer.indexOf('\\n')
-      const line = buffer.slice(0, index)
-      buffer = buffer.slice(index + 1)
-      const envelope = JSON.parse(line)
-      if (envelope.command?.type === 'ack_result') {
-        fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'follow-up-ack.json'))}, JSON.stringify(envelope.command))
-        continue
-      }
-      if (envelope.command?.type !== 'follow_up') continue
-      fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'follow-up-args.json'))}, JSON.stringify(envelope.command))
-      const timestamp = new Date().toISOString()
-      fs.appendFileSync(${JSON.stringify(sessionFile)}, [
-        JSON.stringify({ type: 'message', id: 'fixture-external-user', parentId: 'fixture-goal-summary', timestamp, message: { role: 'user', content: envelope.command.message } }),
-        JSON.stringify({ type: 'message', id: 'fixture-external-assistant', parentId: 'fixture-external-user', timestamp, message: { role: 'assistant', content: 'The external Prime Agent received the queued reply.' } }),
-      ].join('\\n') + '\\n')
-      socket.write(JSON.stringify({ id: envelope.id, type: 'response', command: 'follow_up', success: true, data: {} }) + '\\n')
-    }
-  })
-  socket.on('end', () => server.close())
-})
-server.listen(socketPath)
-setTimeout(() => server.close(), 30_000).unref()
-`)
-  chmodSync(daemonExecutable, 0o755)
-
-  const executable = join(fixtureRoot, 'prime-agent-fixture.cjs')
-  writeFileSync(executable, `#!/usr/bin/env node
-const fs = require('node:fs')
-const readline = require('node:readline')
-const args = process.argv.slice(2)
-if (args.includes('--version')) { process.stdout.write('prime-agent 0.7.0\\n'); process.exit(0) }
-if (args[0] === 'schedule') { process.stdout.write(JSON.stringify({ jobs: [] }) + '\\n'); process.exit(0) }
-const resumeIndex = args.indexOf('--resume')
-const sessionFile = resumeIndex >= 0 ? args[resumeIndex + 1] : ${JSON.stringify(realpathSync(sessionFile))}
-if (args[0] === 'list') {
-  const sessions = ${JSON.stringify(activeSession)}
-    ? [{ id: 'active-fixture', activeSessionId: 'active-fixture', lifecycle: 'live', isSessionActive: true, activity: 'working', isStreaming: true, sessionFile, modified: new Date().toISOString() }]
-    : []
-  process.stdout.write(JSON.stringify({ sessions }) + '\\n')
-  process.exit(0)
-}
-if (args[0] === 'status') {
-  const { spawn } = require('node:child_process')
-  if (!fs.existsSync(${JSON.stringify(join(fixtureRoot, 'daemon.sock'))})) {
-    const child = spawn(process.execPath, [${JSON.stringify(join(fixtureRoot, 'prime-agent-daemon-fixture.cjs'))}], { detached: true, stdio: 'ignore' })
-    child.unref()
-    const wait = new Int32Array(new SharedArrayBuffer(4))
-    const deadline = Date.now() + 3_000
-    while (!fs.existsSync(${JSON.stringify(join(fixtureRoot, 'daemon.sock'))}) && Date.now() < deadline) Atomics.wait(wait, 0, 0, 20)
-  }
-  if (!fs.existsSync(${JSON.stringify(join(fixtureRoot, 'daemon.sock'))})) process.exit(2)
-  process.stdout.write(JSON.stringify([{ isDefault: true, status: 'current', socketPath: ${JSON.stringify(join(fixtureRoot, 'daemon.sock'))} }]) + '\\n')
-  process.exit(0)
-}
-fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'prime-runtime.pid'))}, String(process.pid))
-fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'prime-runtime-args.json'))}, JSON.stringify(args))
-const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
-let pendingPrompt
-let streaming = false
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
-  const command = JSON.parse(line)
-  if (command.type === 'get_state') {
-    send({ type: 'response', id: command.id, command: command.type, success: true, data: { sessionId: 'fixture-session', sessionFile, isStreaming: streaming, thinkingLevel: 'medium', model: { provider: 'fixture', id: 'fixture-model', name: 'Fixture Model' } } })
-  } else if (command.type === 'get_session_stats') {
-    send({ type: 'response', id: command.id, command: command.type, success: true, data: { contextUsage: { tokens: 12000, contextWindow: 100000, percent: 12 } } })
-  } else if (command.type === 'list_schedules') {
-    send({ type: 'response', id: command.id, command: command.type, success: true, data: { jobs: [] } })
-  } else if (command.type === 'steer') {
-    fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'steer-args.json'))}, JSON.stringify(command))
-    setTimeout(() => send({ type: 'response', id: command.id, command: command.type, success: true, data: {} }), 500)
-  } else if (command.type === 'prompt' || command.type === 'follow_up') {
-    pendingPrompt = command
-    if (typeof command.message === 'string' && command.message.includes('stay busy')) {
-      fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'prompt-args.json'))}, JSON.stringify(command))
-      streaming = true
-      send({ type: 'agent_start' })
-      send({ type: 'response', id: command.id, command: command.type, success: true, data: {} })
-      return
-    }
-    fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'prompt-args.json'))}, JSON.stringify(command))
-    send({ type: 'agent_start' })
-    if (typeof command.message !== 'string' || !command.message.includes('two questions')) {
-      send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Fixture response.' } })
-      send({ type: 'agent_end' })
-      send({ type: 'response', id: command.id, command: command.type, success: true, data: {} })
-      pendingPrompt = undefined
-      return
-    }
-    send({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: '**Reviewing the available release channels before asking for input.**' } })
-    send({ type: 'tool_execution_start', toolCallId: 'ask-2', toolName: 'ask_user', args: { questions: [
-      { question: 'Which release channel?', options: ['Stable', 'Beta'] },
-      { question: 'What should I optimize for?', options: ['Speed', 'Safety'] },
-    ] } })
-    send({ type: 'extension_ui_request', id: 'fixture-question-1', method: 'select', title: 'Which release channel?', options: ['__prime_ask_user__fixture-group:0:2', 'Stable', 'Beta', 'Other (type your own answer)'] })
-    send({ type: 'extension_ui_request', id: 'fixture-question-2', method: 'select', title: 'What should I optimize for?', options: ['__prime_ask_user__fixture-group:1:2', 'Speed', 'Safety', 'Other (type your own answer)'] })
-  } else if (command.type === 'extension_ui_response' && pendingPrompt) {
-    pendingPrompt.values = { ...(pendingPrompt.values || {}), [command.id]: command.value }
-    if (Object.keys(pendingPrompt.values).length < 2) return
-    const prompt = pendingPrompt
-    pendingPrompt = undefined
-    fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'questionnaire-values.json'))}, JSON.stringify(prompt.values))
-    send({ type: 'tool_execution_end', toolCallId: 'ask-2', toolName: 'ask_user', result: { values: prompt.values } })
-    send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'The questionnaire answers are ready.' } })
-    const completedAt = new Date().toISOString()
-    fs.appendFileSync(sessionFile, [
-      JSON.stringify({ type: 'message', id: 'fixture-live-assistant-multi', parentId: 'fixture-goal-summary', message: { role: 'assistant', timestamp: completedAt, content: [{ type: 'toolCall', id: 'ask-2', name: 'ask_user', arguments: { questions: [{ question: 'Which release channel?', options: ['Stable', 'Beta'] }, { question: 'What should I optimize for?', options: ['Speed', 'Safety'] }] } }] } }),
-      JSON.stringify({ type: 'message', id: 'fixture-live-result-multi', parentId: 'fixture-live-assistant-multi', message: { role: 'toolResult', timestamp: completedAt, toolCallId: 'ask-2', toolName: 'ask_user', content: JSON.stringify({ values: prompt.values }) } }),
-      JSON.stringify({ type: 'message', id: 'fixture-live-final-multi', parentId: 'fixture-live-result-multi', message: { role: 'assistant', timestamp: completedAt, content: 'The questionnaire answers are ready.' } }),
-    ].join('\\n') + '\\n')
-    send({ type: 'agent_end' })
-    send({ type: 'response', id: prompt.id, command: prompt.type, success: true, data: {} })
-    setTimeout(() => {
-      const refreshedAt = new Date().toISOString()
-      fs.appendFileSync(sessionFile, JSON.stringify({
-        type: 'session_info',
-        id: 'fixture-post-completion-catalog-refresh',
-        parentId: 'fixture-live-final-multi',
-        timestamp: refreshedAt,
-        name: 'Post-completion catalog refresh',
-      }) + '\\n')
-    }, 250)
-  } else if (command.id) {
-    send({ type: 'response', id: command.id, command: command.type, success: true, data: {} })
-  }
-})
-`)
-  chmodSync(executable, 0o755)
   const ompExecutable = join(fixtureRoot, 'omp-fixture.cjs')
   writeFileSync(ompExecutable, `#!/usr/bin/env node
 const fs = require('node:fs')
@@ -328,12 +192,14 @@ if (args[0] === 'models' && args.includes('--json')) {
 }
 if (!args.includes('--mode') || args[args.indexOf('--mode') + 1] !== 'rpc') process.exit(2)
 fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'omp-runtime-args.json'))}, JSON.stringify(args))
+fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'runtime.pid'))}, String(process.pid))
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 const resumeIndex = args.indexOf('--resume')
-const sessionFile = resumeIndex >= 0 ? args[resumeIndex + 1] : ${JSON.stringify(ompSessionFile)}
+const sessionFile = resumeIndex >= 0 ? args[resumeIndex + 1] : ${JSON.stringify(realpathSync(sessionFile))}
 let negotiated = false
 let pendingPrompt
 let answers = {}
+let streaming = false
 send({ type: 'ready', protocolVersion: 1, supportedProtocolVersions: [1, 2] })
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
@@ -344,31 +210,59 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     send({ id: command.id, type: 'response', command: command.type, success: false, error: 'Protocol was not negotiated' })
   } else if (command.type === 'get_state') {
     send({ id: command.id, type: 'response', command: command.type, success: true, data: {
-      sessionId: '019fdf24-aaaa-7000-8000-000000000001', sessionFile, isStreaming: false, thinkingLevel: 'medium',
+      sessionId: 'fixture-session', sessionFile, isStreaming: streaming, thinkingLevel: 'medium',
       model: { provider: 'openai-codex', id: 'gpt-fixture', name: 'GPT Fixture' },
-      contextUsage: { tokens: 1000, contextWindow: 200000, percent: 0.5 },
+      contextUsage: { tokens: 12000, contextWindow: 100000, percent: 12 },
     } })
   } else if (command.type === 'get_session_stats') {
-    send({ id: command.id, type: 'response', command: command.type, success: true, data: { contextUsage: { tokens: 1000, contextWindow: 200000, percent: 0.5 } } })
+    send({ id: command.id, type: 'response', command: command.type, success: true, data: { contextUsage: { tokens: 12000, contextWindow: 100000, percent: 12 } } })
+  } else if (command.type === 'steer') {
+    fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'steer-args.json'))}, JSON.stringify(command))
+    setTimeout(() => send({ id: command.id, type: 'response', command: command.type, success: true, data: {} }), 500)
   } else if (command.type === 'prompt' || command.type === 'follow_up') {
-    pendingPrompt = command
-    answers = {}
+    fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'prompt-args.json'))}, JSON.stringify(command))
+    if (typeof command.message === 'string' && command.message.includes('stay busy')) {
+      streaming = true
+      send({ type: 'agent_start' })
+      send({ id: command.id, type: 'response', command: command.type, success: true, data: { agentInvoked: true } })
+      return
+    }
+    if (typeof command.message === 'string' && command.message.includes('two questions')) {
+      pendingPrompt = command
+      answers = {}
+      streaming = true
+      send({ type: 'agent_start' })
+      send({ id: command.id, type: 'response', command: command.type, success: true, data: { agentInvoked: true } })
+      send({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: '**Reviewing the available release channels before asking for input.**' } })
+      send({ type: 'tool_execution_start', toolCallId: 'omp-ask-2', toolName: 'ask_user', args: { questions: [
+        { question: 'Which release channel?', options: ['Stable', 'Beta'] },
+        { question: 'What should I optimize for?', options: ['Speed', 'Safety'] },
+      ] } })
+      send({ type: 'extension_ui_request', id: 'omp-fixture-question-1', method: 'select', title: 'Which release channel?', options: ['__prime_ask_user__omp-fixture-group:0:2', 'Stable', 'Beta', 'Other (type your own answer)'] })
+      send({ type: 'extension_ui_request', id: 'omp-fixture-question-2', method: 'select', title: 'What should I optimize for?', options: ['__prime_ask_user__omp-fixture-group:1:2', 'Speed', 'Safety', 'Other (type your own answer)'] })
+      return
+    }
     send({ type: 'agent_start' })
     send({ id: command.id, type: 'response', command: command.type, success: true, data: { agentInvoked: true } })
-    send({ type: 'tool_execution_start', toolCallId: 'omp-ask-2', toolName: 'ask_user', args: { questions: [
-      { question: 'Which OMP release channel?', options: ['Stable', 'Beta'] },
-      { question: 'What should OMP optimize for?', options: ['Speed', 'Safety'] },
-    ] } })
-    send({ type: 'extension_ui_request', id: 'omp-fixture-question-1', method: 'select', title: 'Which OMP release channel?', options: ['__prime_ask_user__omp-fixture-group:0:2', 'Stable', 'Beta', 'Other (type your own answer)'] })
-    send({ type: 'extension_ui_request', id: 'omp-fixture-question-2', method: 'select', title: 'What should OMP optimize for?', options: ['__prime_ask_user__omp-fixture-group:1:2', 'Speed', 'Safety', 'Other (type your own answer)'] })
+    send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Fixture response.' } })
+    send({ type: 'agent_end', isTerminal: true })
   } else if (command.type === 'extension_ui_response') {
     answers[command.id] = command.value
     send({ id: command.id, type: 'response', command: command.type, success: true, data: {} })
     if (pendingPrompt && Object.keys(answers).length === 2) {
-      fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'omp-questionnaire-values.json'))}, JSON.stringify(answers))
+      fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'questionnaire-values.json'))}, JSON.stringify(answers))
+      const prompt = pendingPrompt
       pendingPrompt = undefined
+      streaming = false
       send({ type: 'tool_execution_end', toolCallId: 'omp-ask-2', toolName: 'ask_user', result: { values: answers } })
-      send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'The OMP questionnaire answers are ready.' } })
+      send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'The questionnaire answers are ready.' } })
+      const completedAt = new Date().toISOString()
+      fs.appendFileSync(sessionFile, [
+        JSON.stringify({ type: 'message', id: 'fixture-live-ask-user', parentId: 'fixture-goal-summary', timestamp: completedAt, message: { role: 'user', timestamp: completedAt, content: prompt.message } }),
+        JSON.stringify({ type: 'message', id: 'fixture-live-assistant-multi', parentId: 'fixture-live-ask-user', timestamp: completedAt, message: { role: 'assistant', timestamp: completedAt, content: [{ type: 'toolCall', id: 'omp-ask-2', name: 'ask_user', arguments: { questions: [{ question: 'Which release channel?', options: ['Stable', 'Beta'] }, { question: 'What should I optimize for?', options: ['Speed', 'Safety'] }] } }] } }),
+        JSON.stringify({ type: 'message', id: 'fixture-live-result-multi', parentId: 'fixture-live-assistant-multi', timestamp: completedAt, message: { role: 'toolResult', timestamp: completedAt, toolCallId: 'omp-ask-2', toolName: 'ask_user', content: JSON.stringify({ values: answers }) } }),
+        JSON.stringify({ type: 'message', id: 'fixture-live-final-multi', parentId: 'fixture-live-result-multi', timestamp: completedAt, message: { role: 'assistant', timestamp: completedAt, content: 'The questionnaire answers are ready.' } }),
+      ].join('\\n') + '\\n')
       send({ type: 'agent_end', isTerminal: true })
     }
   } else if (command.id) {
@@ -377,82 +271,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 })
 `)
   chmodSync(ompExecutable, 0o755)
-  const piExecutable = join(fixtureRoot, 'pi-fixture.cjs')
-  writeFileSync(piExecutable, `#!/usr/bin/env node
-const fs = require('node:fs')
-const readline = require('node:readline')
-const args = process.argv.slice(2)
-if (args.includes('--version')) { process.stdout.write('0.84.1\\n'); process.exit(0) }
-if (args[0] === 'install' || args[0] === 'remove') {
-  const settingsPath = require('node:path').join(process.env.HOME, '.pi', 'agent', 'settings.json')
-  fs.mkdirSync(require('node:path').dirname(settingsPath), { recursive: true })
-  let settings = {}
-  try { settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) } catch {}
-  const packages = Array.isArray(settings.packages) ? settings.packages.filter((source) => source !== args[1]) : []
-  if (args[0] === 'install') packages.push(args[1])
-  fs.writeFileSync(settingsPath, JSON.stringify({ ...settings, packages }))
-  process.stdout.write(args[0] === 'install' ? 'installed\\n' : 'removed\\n')
-  process.exit(0)
-}
-if (!args.includes('--mode') || args[args.indexOf('--mode') + 1] !== 'rpc') process.exit(2)
-if (!args.includes('--no-session')) fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'pi-runtime-args.json'))}, JSON.stringify({ args, cwd: process.cwd() }))
-const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
-const sessionIndex = args.indexOf('--session')
-const sessionFile = sessionIndex >= 0 ? args[sessionIndex + 1] : ${JSON.stringify(piSessionFile)}
-let pendingPrompt
-let answers = {}
-// Base pi pushes no ready frame and negotiates nothing: answer Prime-shaped
-// request/response envelopes immediately.
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
-  const command = JSON.parse(line)
-  if (command.type === 'get_available_models') {
-    send({ id: command.id, type: 'response', command: command.type, success: true, data: { models: [
-      { provider: 'anthropic', id: 'claude-fixture', name: 'Claude Fixture', api: 'anthropic-messages', reasoning: true, input: ['text'], contextWindow: 200000, maxTokens: 8192 },
-      { provider: 'openai-codex', id: 'gpt-fixture', name: 'GPT Fixture', api: 'openai-responses', reasoning: true, input: ['text'], contextWindow: 200000, maxTokens: 8192 },
-    ] } })
-  } else if (command.type === 'get_state') {
-    send({ id: command.id, type: 'response', command: command.type, success: true, data: {
-      sessionId: '019fdf24-bbbb-7000-8000-000000000002', sessionFile, isStreaming: false, thinkingLevel: 'medium',
-      model: { provider: 'openai-codex', id: 'gpt-fixture', name: 'GPT Fixture' },
-    } })
-  } else if (command.type === 'get_session_stats') {
-    send({ id: command.id, type: 'response', command: command.type, success: true, data: { contextUsage: { tokens: 1000, contextWindow: 200000, percent: 0.5 } } })
-  } else if (command.type === 'prompt' || command.type === 'follow_up') {
-    fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'pi-prompt-args.json'))}, JSON.stringify(command))
-    send({ type: 'agent_start' })
-    send({ id: command.id, type: 'response', command: command.type, success: true, data: { agentInvoked: true } })
-    if (typeof command.message === 'string' && command.message.includes('two Pi questions')) {
-      pendingPrompt = command
-      answers = {}
-      send({ type: 'tool_execution_start', toolCallId: 'pi-ask-2', toolName: 'ask_user', args: { questions: [
-        { question: 'Which Pi release channel?', options: ['Stable', 'Beta'] },
-        { question: 'What should Pi optimize for?', options: ['Speed', 'Safety'] },
-      ] } })
-      send({ type: 'extension_ui_request', id: 'pi-fixture-question-1', method: 'select', title: 'Which Pi release channel?', options: ['__prime_ask_user__pi-fixture-group:0:2', 'Stable', 'Beta', 'Other (type your own answer)'] })
-      send({ type: 'extension_ui_request', id: 'pi-fixture-question-2', method: 'select', title: 'What should Pi optimize for?', options: ['__prime_ask_user__pi-fixture-group:1:2', 'Speed', 'Safety', 'Other (type your own answer)'] })
-      return
-    }
-    send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Pi fixture response.' } })
-    send({ type: 'agent_end' })
-  } else if (command.type === 'extension_ui_response') {
-    answers[command.id] = command.value
-    if (pendingPrompt && Object.keys(answers).length === 2) {
-      fs.writeFileSync(${JSON.stringify(join(fixtureRoot, 'pi-questionnaire-values.json'))}, JSON.stringify(answers))
-      pendingPrompt = undefined
-      send({ type: 'tool_execution_end', toolCallId: 'pi-ask-2', toolName: 'ask_user', result: { values: answers } })
-      send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'The Pi questionnaire answers are ready.' } })
-      send({ type: 'agent_end' })
-    }
-  } else if (command.id) {
-    send({ id: command.id, type: 'response', command: command.type, success: true, data: {} })
-  }
-})
-`)
-  chmodSync(piExecutable, 0o755)
-  return { userData, home, project, executable, ompExecutable, piExecutable, sessionFile: realpathSync(sessionFile) }
+  return { userData, home, project, ompExecutable, sessionFile: realpathSync(sessionFile) }
 }
 
-function hermeticEnvironment(home: string, executable: string, ompExecutable: string, piExecutable: string, restrictPath = false): NodeJS.ProcessEnv {
+function hermeticEnvironment(home: string, ompExecutable: string, restrictPath = false): NodeJS.ProcessEnv {
   let path = process.env.PATH
   if (restrictPath) {
     const bin = join(fixtureRoot, 'bin')
@@ -469,9 +291,7 @@ function hermeticEnvironment(home: string, executable: string, ompExecutable: st
     LC_ALL: 'C',
     NO_COLOR: '1',
     PRIME_WORK_E2E_HIDE_WINDOWS: '1',
-    PRIME_AGENT_BINARY: executable,
     OMP_BINARY: ompExecutable,
-    PI_BINARY: piExecutable,
   }
   for (const key of ['USER', 'LOGNAME', '__CF_USER_TEXT_ENCODING', 'DISPLAY', 'XAUTHORITY']) if (process.env[key]) env[key] = process.env[key]
   return env
@@ -483,23 +303,15 @@ test.describe('Prime Work desktop smoke', () => {
   test.beforeEach(async ({}, testInfo) => {
     actionableErrors = []
     app = undefined
-    const activeSession = testInfo.title === 'defers a reply to a session that is active outside Prime Work'
-      || testInfo.title === 'reflects an external JSONL append without reselecting the live session'
     const liveInstall = testInfo.title === 'adds and connects to a harness installed while the app is open'
     const noHarnesses = testInfo.title === 'opens Harness settings from the no-harness recovery prompt'
-    const authenticatedMcp = testInfo.title === 'shows built-in Prime MCPs without inspecting or changing authorization'
     let startupError: unknown
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const fixture = createHermeticFixture(activeSession)
-      if (authenticatedMcp) writeFileSync(join(fixture.home, '.prime', 'agent', 'auth.json'), JSON.stringify({ 'mcp:notion': { type: 'oauth', access: 'fixture-token', refresh: 'fixture-refresh', expires: Date.now() + 3_600_000 } }))
-      currentFixture = fixture
+      const fixture = createHermeticFixture()
       fixtureSessionFile = fixture.sessionFile
-      if (liveInstall) renameSync(fixture.ompExecutable, `${fixture.ompExecutable}.pending`)
-      if (noHarnesses) {
-        for (const executable of [fixture.executable, fixture.ompExecutable, fixture.piExecutable]) renameSync(executable, `${executable}.pending`)
-      }
+      if (liveInstall || noHarnesses) renameSync(fixture.ompExecutable, `${fixture.ompExecutable}.pending`)
       try {
-        const environment = hermeticEnvironment(fixture.home, fixture.executable, fixture.ompExecutable, fixture.piExecutable, liveInstall || noHarnesses)
+        const environment = hermeticEnvironment(fixture.home, fixture.ompExecutable, liveInstall || noHarnesses)
         if (testInfo.title === 'Command-Q backgrounds the window and menu-bar Open restores it') environment.PRIME_WORK_E2E_HIDE_WINDOWS = '0'
         app = await electron.launch({
           args: ['.', `--user-data-dir=${fixture.userData}`],
@@ -531,12 +343,11 @@ test.describe('Prime Work desktop smoke', () => {
     if (fixtureRoot) rmSync(fixtureRoot, { recursive: true, force: true })
     fixtureRoot = ''
     fixtureSessionFile = ''
-    currentFixture = undefined
   })
 
   test('steers the active turn with Ctrl+Enter', async () => {
     await page.locator('.session-row-wrap').filter({ hasText: 'Hermetic desktop fixture' }).locator('.session-row').click()
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('stay busy while I steer')
     await composer.press('Enter')
     await expect(page.getByRole('button', { name: 'Stop Prime' })).toBeVisible()
@@ -570,7 +381,7 @@ test.describe('Prime Work desktop smoke', () => {
     await page.locator('.session-row-wrap').filter({ hasText: 'Hermetic desktop fixture' }).locator('.session-row').click()
     const dial = page.locator('.context-usage-dial')
     await expect(dial).toBeVisible()
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('Refresh context usage')
     await composer.press('Enter')
     await expect(dial).toHaveText('12')
@@ -615,18 +426,18 @@ test.describe('Prime Work desktop smoke', () => {
       if (pane) pane.style.minWidth = '0'
     })
 
-    const model = page.locator('.select-control').filter({ has: page.getByRole('combobox', { name: 'Model' }) })
-    const reasoning = page.locator('.select-control').filter({ has: page.getByRole('combobox', { name: 'Reasoning effort' }) })
-    await expect(model.locator('.select-control__chevron')).toHaveCSS('display', 'none')
-    await expect(reasoning.locator('.select-control__chevron')).toHaveCSS('display', 'none')
-    await expect(model.getByRole('combobox')).toHaveCSS('opacity', '1')
-    await expect(reasoning.getByRole('combobox')).toHaveCSS('opacity', '1')
+    const model = page.locator('.menu-select').filter({ has: page.getByRole('button', { name: 'Model' }) })
+    const reasoning = page.locator('.menu-select').filter({ has: page.getByRole('button', { name: 'Reasoning effort' }) })
+    await expect(model.locator('.menu-select__chevron')).toHaveCSS('display', 'none')
+    await expect(reasoning.locator('.menu-select__chevron')).toHaveCSS('display', 'none')
+    await expect(model.locator('.menu-select__value')).not.toHaveCSS('display', 'none')
+    await expect(reasoning.locator('.menu-select__value')).not.toHaveCSS('display', 'none')
 
     await page.locator('.conversation-column').evaluate((node) => { node.style.flex = '0 0 300px' })
-    await expect(model.getByRole('combobox')).toHaveCSS('opacity', '0')
-    await expect(reasoning.getByRole('combobox')).toHaveCSS('opacity', '0')
-    await expect(model.locator('.select-control__icon')).not.toHaveCSS('display', 'none')
-    await expect(reasoning.locator('.select-control__icon')).not.toHaveCSS('display', 'none')
+    await expect(model.locator('.menu-select__value')).toHaveCSS('display', 'none')
+    await expect(reasoning.locator('.menu-select__value')).toHaveCSS('display', 'none')
+    await expect(model.locator('.menu-select__icon')).not.toHaveCSS('display', 'none')
+    await expect(reasoning.locator('.menu-select__icon')).not.toHaveCSS('display', 'none')
 
     const controlBounds = await page.locator('.composer__footer').evaluate((footer) => {
       const controls = footer.querySelector<HTMLElement>('.composer__controls')!
@@ -663,23 +474,23 @@ test.describe('Prime Work desktop smoke', () => {
     expect(updateMenu.parent).toBe(updateMenu.platform === 'darwin' ? 'AncoderWork' : 'Help')
     await expect(page.evaluate(() => window.prime.updates.getState())).resolves.toMatchObject({ phase: 'unsupported' })
     await expect.poll(() => app!.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().every((window) => !window.isVisible()))).toBe(true)
-    await expect(page.getByRole('button', { name: 'Prime Work — switch harness' })).toBeVisible()
+    await expect(page.locator('.sidebar__brand')).toBeVisible()
     await expect(page.locator('.sidebar__brand small')).toHaveText('Work')
-    await expect(page.locator('.sidebar__brand .prime-mark svg path')).toHaveCount(2)
-    await expect(page.locator('.prime-mark img')).toHaveCount(0)
+    await expect(page.locator('.sidebar__brand .omp-mark svg path')).toHaveCount(4)
+    await expect(page.locator('.omp-mark img')).toHaveCount(0)
     await expect(page.locator('.sidebar__footer .sidebar-update')).toHaveCount(0)
     await expect(page.locator('.sidebar__footer button[title="Settings"]')).toBeVisible()
   })
 
-  test('left aligns the harness picker for Linux and Windows chrome', async () => {
+  test('left aligns the sidebar brand mark for Linux and Windows chrome', async () => {
     const shell = page.locator('.app-shell')
     const sidebar = page.locator('.sidebar')
     const clearance = page.locator('.sidebar__titlebar .traffic-light-clearance')
-    const trigger = page.getByRole('button', { name: 'Prime Work — switch harness' })
+    const brand = page.locator('.sidebar__brand')
     for (const platform of ['linux', 'win32']) {
       await shell.evaluate((node, value) => { node.setAttribute('data-platform', value) }, platform)
       await expect(clearance).toHaveCSS('display', 'none')
-      const offset = await trigger.evaluate((node) => node.getBoundingClientRect().left - node.closest('.sidebar')!.getBoundingClientRect().left)
+      const offset = await brand.evaluate((node) => node.getBoundingClientRect().left - node.closest('.sidebar')!.getBoundingClientRect().left)
       expect(offset).toBeLessThanOrEqual(8)
       expect(offset).toBeGreaterThanOrEqual(0)
     }
@@ -697,42 +508,8 @@ test.describe('Prime Work desktop smoke', () => {
 
     await expect(page.getByRole('heading', { name: 'Startup & background' })).toBeVisible()
   })
-  test('switches to OMP Work and lists the OMP session catalog, then returns to Prime', async () => {
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /OMP Work/ }).click()
-    const ompBrand = page.getByRole('button', { name: 'OMP Work — switch harness' })
-    await expect(ompBrand).toBeVisible()
-    await expect(page.locator('.sidebar__brand .omp-mark')).toBeVisible()
-    await expect(page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' })).toBeVisible()
-    await expect(page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Capabilities' })).toBeVisible()
-    await page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' }).click()
-    await expect(page.getByRole('main').getByText('OMP fixture reply.')).toBeVisible()
-    await ompBrand.click()
-    await page.getByRole('menuitemradio', { name: /Prime Work/ }).click()
-    await expect(page.getByRole('button', { name: 'Prime Work — switch harness' })).toBeVisible()
-    await expect(page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' })).toBeVisible()
-  })
 
-  test('switches to Pi Work and lists the pi session catalog, then returns to Prime', async () => {
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /Pi Work/ }).click()
-    const piBrand = page.getByRole('button', { name: 'Pi Work — switch harness' })
-    await expect(piBrand).toBeVisible()
-    await expect(page.locator('.sidebar__brand .pi-mark')).toBeVisible()
-    await expect(page.locator('.session-row__title').filter({ hasText: 'Pi hermetic fixture' })).toBeVisible()
-    await expect(page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Capabilities' })).toBeVisible()
-    await page.locator('.session-row__title').filter({ hasText: 'Pi hermetic fixture' }).click()
-    await expect(page.getByRole('main').getByText('Pi fixture reply.')).toBeVisible()
-    await piBrand.click()
-    await page.getByRole('menuitemradio', { name: /Prime Work/ }).click()
-    await expect(page.getByRole('button', { name: 'Prime Work — switch harness' })).toBeVisible()
-    await expect(page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' })).toBeVisible()
-  })
   test('persists a desktop-only OMP provider toggle and removes its models from the picker', async () => {
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /OMP Work/ }).click()
     await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
     await page.getByRole('button', { name: 'Providers', exact: true }).click()
     const anthropic = page.getByRole('checkbox', { name: 'Show anthropic provider' })
@@ -741,15 +518,14 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(anthropic).not.toBeChecked()
     await expect.poll(() => JSON.parse(readFileSync(join(fixtureRoot, 'user-data', CURRENT_DESKTOP_STATE_FILENAME), 'utf8')).settings.ompDisabledProviders).toEqual(['anthropic'])
 
-    await page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' }).click()
-    const modelPicker = page.getByRole('combobox', { name: 'Model' })
-    await expect(modelPicker.locator('option', { hasText: 'GPT Fixture' })).toHaveCount(1)
-    await expect(modelPicker.locator('option', { hasText: 'Claude Fixture' })).toHaveCount(0)
+    await page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' }).click()
+    await page.getByRole('button', { name: 'Model' }).click()
+    const modelMenu = page.getByRole('menu', { name: 'Model' })
+    await expect(modelMenu.getByRole('menuitemradio', { name: 'GPT Fixture' })).toHaveCount(1)
+    await expect(modelMenu.getByRole('menuitemradio', { name: 'Claude Fixture' })).toHaveCount(0)
   })
 
   test('persists an OMP model toggle and removes only that model from every picker', async () => {
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /OMP Work/ }).click()
     await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
     await page.getByRole('button', { name: 'Providers', exact: true }).click()
     await page.getByRole('tab', { name: /Models/ }).click()
@@ -775,10 +551,12 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(groups.nth(0)).toContainText('Claude Fixture')
     await expect(groups.nth(1)).toContainText('GPT Fixture')
 
-    await page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' }).click()
-    const modelPicker = page.getByRole('combobox', { name: 'Model' })
-    await expect(modelPicker.locator('option', { hasText: 'GPT Fixture' })).toHaveCount(0)
-    await expect(modelPicker.locator('option', { hasText: 'Claude Fixture' })).toHaveCount(1)
+    await page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' }).click()
+    await page.getByRole('button', { name: 'Model' }).click()
+    const modelMenu = page.getByRole('menu', { name: 'Model' })
+    await expect(modelMenu.getByRole('menuitemradio', { name: 'GPT Fixture' })).toHaveCount(0)
+    await expect(modelMenu.getByRole('menuitemradio', { name: 'Claude Fixture' })).toHaveCount(1)
+    await page.keyboard.press('Escape')
 
     await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
     await page.getByRole('button', { name: 'Providers', exact: true }).click()
@@ -792,23 +570,6 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.getByRole('checkbox', { name: 'Show openai-codex provider' })).toBeChecked()
   })
 
-  test('keeps Harness settings shared when changing the default while providers follow the active harness', async () => {
-    await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
-    await page.getByRole('button', { name: 'Harness', exact: true }).click()
-    await expect(page.getByText('OMP approval mode', { exact: true })).toBeVisible()
-    await expect(page.getByLabel('Prime Agent executable override')).toBeVisible()
-    await expect(page.getByLabel('OMP executable override')).toBeVisible()
-    await expect(page.getByLabel('Pi executable override')).toBeVisible()
-
-    const selects = page.locator('.settings-content select')
-    await selects.nth(0).selectOption('pi')
-    await expect(page.getByRole('button', { name: 'Pi Work — switch harness' })).toBeVisible()
-    await expect(page.getByText('OMP approval mode', { exact: true })).toBeVisible()
-
-    await page.getByRole('button', { name: 'Providers', exact: true }).click()
-    await expect(page.getByText('Pi catalogue', { exact: true })).toBeVisible()
-  })
-
   test('refreshes harness discovery through the live settings and preload path', async () => {
     await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
     await page.getByRole('button', { name: 'Harness', exact: true }).click()
@@ -817,33 +578,28 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(refresh).toBeVisible()
     await refresh.click()
     await expect(refresh).toBeEnabled()
-    await expect(page.getByText('Prime Agent is ready', { exact: true })).toBeVisible()
     await expect(page.getByText('OMP is ready', { exact: true })).toBeVisible()
-    await expect(page.getByText('Pi is ready', { exact: true })).toBeVisible()
 
     const result = await page.evaluate(() => window.prime.app.refreshHarnesses())
     expect(result.meta.harnesses.omp.path).toBeTruthy()
 
-    await page.getByRole('button', { name: /Work — switch harness/ }).click()
-    await expect(page.getByRole('menuitemradio')).toHaveCount(3)
+    const defaultHarness = page.locator('.settings-content select').first()
+    await expect(defaultHarness.locator('option')).toHaveCount(1)
+    await expect(defaultHarness).toHaveValue('omp')
   })
 
   test('adds and connects to a harness installed while the app is open', async () => {
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await expect(page.getByRole('menuitemradio', { name: /OMP Work/ })).toHaveCount(0)
-    await page.keyboard.press('Escape')
+    await expect(page.getByRole('heading', { name: 'OMP not detected' })).toBeVisible()
+    await page.getByRole('button', { name: 'Take me there' }).click()
+    await expect(page.getByRole('heading', { name: 'Harness', exact: true, level: 1 })).toBeVisible()
+    await expect(page.getByText('OMP not detected', { exact: true })).toBeVisible()
 
     const ompExecutable = join(fixtureRoot, 'omp-fixture.cjs')
     renameSync(`${ompExecutable}.pending`, ompExecutable)
-    await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
-    await page.getByRole('button', { name: 'Harness', exact: true }).click()
-    await expect(page.getByText('OMP not detected', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Refresh harnesses' }).click()
     await expect(page.getByText('OMP is ready', { exact: true })).toBeVisible()
 
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /OMP Work/ }).click()
-    await page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' }).click()
+    await page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' }).click()
     const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('Connect to the newly installed harness')
     await composer.press('Enter')
@@ -851,13 +607,13 @@ test.describe('Prime Work desktop smoke', () => {
   })
 
   test('opens Harness settings from the no-harness recovery prompt', async () => {
-    await expect(page.getByRole('heading', { name: 'No Pi family harness detected' })).toBeVisible()
-    await expect(page.getByText('Install one to get started.', { exact: false })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'OMP not detected' })).toBeVisible()
+    await expect(page.getByText("AncoderWork couldn't find OMP (oh-my-pi). Install it to get started.", { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Take me there' }).click()
     await expect(page.getByRole('heading', { name: 'Harness', exact: true, level: 1 })).toBeVisible()
     const refresh = page.getByRole('button', { name: 'Refresh harnesses' })
     await expect(refresh).toBeVisible()
-    await expect(page.getByLabel('Pi executable override')).toBeVisible()
+    await expect(page.getByLabel('OMP executable override')).toBeVisible()
     await refresh.click()
     await expect(refresh).toBeEnabled()
     await expect(page.getByRole('alert')).toHaveCount(0)
@@ -922,7 +678,7 @@ test.describe('Prime Work desktop smoke', () => {
     await page.getByRole('button', { name: 'Activity', exact: true }).click()
     await expect(page.locator('.activity-row').filter({ hasText: 'Primary workspace fixture' })).toHaveCount(0)
     await page.getByRole('button', { name: 'Clear all' }).click()
-    await expect(page.getByRole('heading', { name: 'You’re all caught up' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: "You're all caught up" })).toBeVisible()
   })
 
   test('removes archived chats from Activity and clears their notifications', async () => {
@@ -1051,24 +807,6 @@ test.describe('Prime Work desktop smoke', () => {
     expect(deniedAccess.result).toMatch(/IPC sender is not authorized/i)
   })
 
-  test('defers a reply to a session that is active outside Prime Work', async () => {
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
-    await composer.fill('Queue this follow-up from Prime Work')
-    await composer.press('Enter')
-
-    const queuedMessages = page.getByRole('region', { name: 'Queued messages' })
-    await expect(queuedMessages.locator('.composer-queue__item')).toHaveCount(1)
-    await expect(queuedMessages).toContainText('Queue this follow-up from Prime Work')
-    expect(existsSync(join(fixtureRoot, 'follow-up-args.json'))).toBe(false)
-    expect(existsSync(join(fixtureRoot, 'follow-up-ack.json'))).toBe(false)
-    await expect(page.locator('.transcript').getByText('The external Prime Agent received the queued reply.')).toHaveCount(0)
-    await expect(page.getByText(/Prime Agent RPC exited|Request failed/)).toHaveCount(0)
-
-    await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
-    await page.locator('.session-row-wrap').filter({ hasText: 'Hermetic desktop fixture' }).locator('.session-row').click()
-    await expect(page.getByRole('region', { name: 'Queued messages' })).toContainText('Queue this follow-up from Prime Work')
-  })
-
   test('reflects an external JSONL append without reselecting the live session', async () => {
     await expect(page.locator('.transcript').getByText('Hermetic desktop fixture', { exact: true })).toBeVisible()
     const selectedSession = page.locator('.session-row-wrap.is-selected')
@@ -1095,10 +833,13 @@ test.describe('Prime Work desktop smoke', () => {
     })}
 `)
 
-    await expect(page.locator('.transcript').getByText(reasoning, { exact: true })).toHaveCount(1)
     await expect(page.locator('.transcript').getByText(answer, { exact: true })).toHaveCount(1)
+    const worked = page.locator('.work-disclosure__button')
+    await expect(worked).toBeVisible()
+    await expect(page.locator('.activity-line--reasoning')).toHaveCount(0)
+    await worked.click()
+    await expect(page.locator('.transcript').getByText(reasoning, { exact: true })).toHaveCount(1)
     await expect(page.locator('.activity-line--tool')).toContainText('fixture_external_tool')
-    await expect(page.locator('.work-disclosure__button')).toHaveCount(0)
     await expect(selectedSession).toHaveCount(1)
   })
 
@@ -1118,11 +859,11 @@ test.describe('Prime Work desktop smoke', () => {
 
     await expect(projectRow).toHaveClass(/is-selected/)
     await expect(page.locator('.session-row-wrap.is-selected')).toHaveCount(0)
-    await expect(page.getByRole('combobox', { name: 'Message Prime' })).toHaveValue('')
+    await expect(page.getByRole('combobox', { name: 'Message OMP' })).toHaveValue('')
   })
 
   test('keeps wrapped editing native and aligned through classic scrollbar overflow', async () => {
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await page.addStyleTag({ content: `
       .composer-input > textarea { overflow-y: scroll !important; }
       .composer-input > textarea::-webkit-scrollbar { width: 28px; }
@@ -1193,7 +934,7 @@ test.describe('Prime Work desktop smoke', () => {
     await sessionMenu.getByRole('button', { name: 'Copy session UUID' }).click()
     await expect.poll(() => page.evaluate(() => (window as Window & { __copiedSessionId?: string }).__copiedSessionId)).toBe('fixture-session')
 
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('Coordinate with @Ownership')
     const reference = page.getByRole('option', { name: /@Ownership peer fixture/ })
     await expect(reference).toBeVisible()
@@ -1212,7 +953,7 @@ test.describe('Prime Work desktop smoke', () => {
     await expect.poll(() => existsSync(marker)).toBe(true)
     const sent = JSON.parse(readFileSync(marker, 'utf8')) as { message: string }
     expect(sent.message).toContain('Coordinate with @Ownership peer fixture about ownership')
-    expect(sent.message).toContain('prime session UUID 019fdf24-cccc-7000-8000-000000000003')
+    expect(sent.message).toContain('omp session UUID 019fdf24-cccc-7000-8000-000000000003')
     expect(sent.message).toContain('===== BEGIN GOOEYPI SESSION REFERENCES =====')
     appendFileSync(fixtureSessionFile, `${JSON.stringify({
       type: 'message', id: 'fixture-session-reference', parentId: 'fixture-goal-summary', timestamp: new Date().toISOString(),
@@ -1321,16 +1062,13 @@ test.describe('Prime Work desktop smoke', () => {
         await browserConfirmation.getByRole('button', { name: 'Cancel' }).click()
         await expect(page.getByRole('button', { name: 'Disable Browser' })).toHaveAttribute('aria-pressed', 'true')
         await page.getByRole('button', { name: 'Add', exact: true }).click()
-        const addDialog = page.getByRole('dialog', { name: 'Add a Prime capability' })
+        const addDialog = page.getByRole('dialog', { name: 'Add a OMP capability' })
         await expect(addDialog.getByText('Add MCP', { exact: true })).toBeVisible()
-        await expect(addDialog.getByText('Add Package', { exact: true })).toBeVisible()
+        await expect(addDialog.getByText('Add Plugin', { exact: true })).toBeVisible()
         await expect(addDialog.getByText('Add Extension', { exact: true })).toBeVisible()
         await expect(addDialog.getByText(/Not every third-party package, plugin, or extension will work in AncoderWork/)).toBeVisible()
         const addMcp = addDialog.getByRole('button', { name: /Add MCP/ })
-        await expect(addMcp).toBeDisabled()
-        await expect(addMcp).toContainText('Prime MCP setup is managed outside AncoderWork')
-        await expect(addDialog.getByText('Server URL', { exact: true })).toHaveCount(0)
-        await expect(addDialog.getByText('Authentication', { exact: true })).toHaveCount(0)
+        await expect(addMcp).toBeEnabled()
         await addDialog.getByRole('button', { name: 'Close' }).click()
       }
     }
@@ -1339,9 +1077,9 @@ test.describe('Prime Work desktop smoke', () => {
     await page.getByRole('button', { name: 'Providers', exact: true }).click()
     await expect(page.getByLabel('Search providers')).toBeVisible()
     await expect(page.locator('.provider-row')).not.toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Disable all', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: 'Disable all', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Enable all', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Hide all', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Hide all', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Show all', exact: true })).toBeVisible()
     await expect(page.locator('.provider-row input[type="checkbox"]:checked')).toHaveCount(0)
     await page.getByRole('tab', { name: /Models/ }).click()
     await expect(page.getByLabel('Search models')).toBeVisible()
@@ -1354,51 +1092,32 @@ test.describe('Prime Work desktop smoke', () => {
     await page.keyboard.press('Escape')
   })
 
-  test('installs, disables, and restores Pi MCP support from its directory toggle', async () => {
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /Pi Work/ }).click()
+  test('adds a local MCP server and toggles it from the capabilities directory', async () => {
     await page.getByRole('button', { name: 'Capabilities', exact: true }).click()
-
-    const enable = page.getByRole('button', { name: 'Enable Pi MCP Adapter' })
-    await expect(enable).toHaveAttribute('aria-pressed', 'false')
-    await enable.click()
-    await expect(page.getByRole('button', { name: 'Disable Pi MCP Adapter' })).toHaveAttribute('aria-pressed', 'true')
-    const settingsPath = join(fixtureRoot, 'home', '.pi', 'agent', 'settings.json')
-    await expect.poll(() => JSON.parse(readFileSync(settingsPath, 'utf8')).packages).toContain('npm:pi-mcp-adapter')
-    await expect(page.getByRole('status').filter({ hasText: 'Pi MCP Adapter installed.' })).toBeVisible()
-
-    await page.getByRole('button', { name: 'Pi Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /Prime Work/ }).click()
-    await expect(page.getByText('Pi MCP Adapter installed.')).toHaveCount(0)
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /Pi Work/ }).click()
-    await expect(page.getByRole('heading', { name: 'Extend Pi' })).toBeVisible()
-
     await page.getByRole('button', { name: 'Add', exact: true }).click()
-    const chooser = page.getByRole('dialog', { name: 'Add a Pi capability' })
+    const chooser = page.getByRole('dialog', { name: 'Add a OMP capability' })
     await chooser.getByRole('button', { name: /Add MCP/ }).click()
     const addDialog = page.getByRole('dialog', { name: 'Add MCP server' })
     await addDialog.getByLabel('Server name').fill('docs')
     await addDialog.getByLabel('Executable').fill('mcp-docs')
     await addDialog.getByLabel(/Arguments/).fill('--local')
     await addDialog.getByRole('button', { name: 'Save local server' }).click()
-    const mcpPath = join(fixtureRoot, 'home', '.pi', 'agent', 'mcp.json')
-    await expect.poll(() => existsSync(mcpPath) ? JSON.parse(readFileSync(mcpPath, 'utf8')).mcpServers.docs : null).toEqual({ command: 'mcp-docs', args: ['--local'], enabled: true })
-
+    const mcpPath = join(fixtureRoot, 'home', '.omp', 'agent', 'mcp.json')
+    await expect.poll(() => existsSync(mcpPath) ? JSON.parse(readFileSync(mcpPath, 'utf8')).mcpServers.docs : null).toEqual({ type: 'stdio', command: 'mcp-docs', args: ['--local'], enabled: true })
     await addDialog.getByRole('button', { name: 'Close' }).click()
 
-    await page.getByRole('button', { name: 'Disable Pi MCP Adapter' }).click()
-    const confirmation = page.getByRole('dialog', { name: 'Disable Pi MCP Adapter?' })
+    const disableToggle = page.getByRole('button', { name: 'Disable docs' })
+    await expect(disableToggle).toHaveAttribute('aria-pressed', 'true')
+    await disableToggle.click()
+    const confirmation = page.getByRole('dialog', { name: 'Disable docs?' })
     await expect(confirmation).toContainText('Are you sure?')
     await confirmation.getByRole('button', { name: 'Yes, disable' }).click()
-    await expect(page.getByRole('button', { name: 'Enable Pi MCP Adapter' })).toHaveAttribute('aria-pressed', 'false')
-    await expect.poll(() => JSON.parse(readFileSync(settingsPath, 'utf8')).packages).toEqual([
-      { source: 'npm:pi-mcp-adapter', extensions: [], skills: [], prompts: [], themes: [] },
-    ])
+    await expect(page.getByRole('button', { name: 'Enable docs' })).toHaveAttribute('aria-pressed', 'false')
+    await expect.poll(() => JSON.parse(readFileSync(mcpPath, 'utf8')).mcpServers.docs.enabled).toBe(false)
 
-    await page.getByRole('button', { name: 'Enable Pi MCP Adapter' }).click()
-    await expect(page.getByRole('button', { name: 'Disable Pi MCP Adapter' })).toHaveAttribute('aria-pressed', 'true')
-    await expect.poll(() => JSON.parse(readFileSync(settingsPath, 'utf8')).packages).toContain('npm:pi-mcp-adapter')
+    await page.getByRole('button', { name: 'Enable docs' }).click()
+    await expect(page.getByRole('button', { name: 'Disable docs' })).toHaveAttribute('aria-pressed', 'true')
+    await expect.poll(() => JSON.parse(readFileSync(mcpPath, 'utf8')).mcpServers.docs.enabled).toBe(true)
   })
 
   test('keeps transcript text from showing through the composer disclaimer', async () => {
@@ -1451,10 +1170,10 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
     expect(await nativeSelectTheme()).toMatchObject({
       scheme: 'dark',
-      optionColor: 'rgb(241, 241, 238)',
-      optionBackground: 'rgb(34, 34, 32)',
-      themeColor: '#f1f1ee',
-      themeBackground: '#222220',
+      optionColor: 'rgb(249, 250, 251)',
+      optionBackground: 'rgb(44, 44, 46)',
+      themeColor: '#f9fafb',
+      themeBackground: '#2c2c2e',
     })
     await page.getByRole('button', { name: /System/ }).click()
   })
@@ -1494,10 +1213,10 @@ test.describe('Prime Work desktop smoke', () => {
 
   test('supports keyboard navigation for composer suggestions', async () => {
     await page.getByRole('button', { name: /^New session/ }).first().click()
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('/')
     const options = page.locator('.composer-menu').getByRole('option')
-    await expect(options).toHaveCount(5)
+    await expect(options).toHaveCount(4)
     await expect(composer).toHaveAttribute('aria-expanded', 'true')
     await page.keyboard.press('ArrowDown')
     await expect(options.nth(1)).toHaveAttribute('aria-selected', 'true')
@@ -1505,41 +1224,12 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(composer).toHaveValue('/plan ')
     await expect(composer).toHaveAttribute('aria-expanded', 'false')
     await page.getByRole('button', { name: /^New session/ }).first().click()
-    await expect(page.getByRole('combobox', { name: 'Message Prime' })).toHaveValue('')
+    await expect(page.getByRole('combobox', { name: 'Message OMP' })).toHaveValue('')
   })
 
-  test('routes the Prime MCP slash command to Capabilities without starting an agent turn', async () => {
-    await page.getByRole('button', { name: /^New session/ }).first().click()
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
-    await composer.fill('/mcp')
-    await expect(page.locator('.composer-menu').getByRole('option', { name: /\/mcp View MCP integrations/ })).toBeVisible()
-    await page.getByRole('button', { name: 'Send message' }).click()
-
-    await expect(page.getByRole('heading', { name: /Extend/ })).toBeVisible()
-    await expect(page.getByText('Manage packages, extensions, MCP servers, and reusable skills for this harness.')).toBeVisible()
-    expect(existsSync(join(fixtureRoot, 'prompt-args.json'))).toBe(false)
-  })
-
-  test('shows built-in Prime MCPs without inspecting or changing authorization', async () => {
-    await page.getByRole('button', { name: 'Capabilities', exact: true }).click()
-    const notion = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Notion', exact: true }) })
-    await expect(notion).toContainText('Configuration and authorization are managed directly in Prime Agent')
-    await expect(notion.getByLabel('Externally managed Notion')).toBeVisible()
-    await expect(notion.getByRole('button', { name: 'Disable Notion' })).toHaveCount(0)
-    await expect(notion.getByRole('button', { name: 'Forget authorization for Notion' })).toHaveCount(0)
-    const notionBox = await notion.boundingBox()
-    const controlBox = await notion.getByLabel('Externally managed Notion').boundingBox()
-    if (!notionBox || !controlBox) throw new Error('Notion capability controls did not render')
-    expect(Math.abs(notionBox.x + notionBox.width - controlBox.x - controlBox.width)).toBeLessThanOrEqual(6)
-    await expect(notion.getByRole('button', { name: 'Remove Notion' })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Remove Ask user' })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Remove Browser' })).toHaveCount(0)
-    expect(JSON.parse(readFileSync(join(fixtureRoot, 'home', '.prime', 'agent', 'auth.json'), 'utf8'))['mcp:notion'].access).toBe('fixture-token')
-  })
-
-  test('round-trips a grouped Prime ask_user questionnaire', async () => {
+  test('round-trips a grouped OMP ask_user questionnaire', async () => {
     await page.evaluate(() => window.prime.settings.update({ askUserEnabled: true }))
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('Ask me two questions')
     await composer.press('Enter')
 
@@ -1571,10 +1261,7 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(dialog.getByRole('textbox', { name: 'Additional context' })).toHaveValue('For the pilot')
     await page.keyboard.press('Control+ArrowRight')
     await expect(dialog).toContainText('Question 2 of 2')
-
-    await dialog.getByRole('option', { name: 'Other (type your own answer)' }).click()
-    await dialog.getByRole('textbox', { name: 'Additional context' }).fill('A custom priority')
-    await page.keyboard.press('Enter')
+    await page.keyboard.press('Control+ArrowRight')
     await expect(dialog).toContainText('Submit answers')
     await dialog.getByRole('button', { name: 'Submit answers', exact: true }).click()
     await expect(dialog).toHaveCount(0)
@@ -1583,8 +1270,14 @@ test.describe('Prime Work desktop smoke', () => {
       type: 'prompt',
       message: 'Ask me two questions',
     })
-    const runtimeArgs = JSON.parse(readFileSync(join(fixtureRoot, 'prime-runtime-args.json'), 'utf8')) as string[]
+    const runtimeArgs = JSON.parse(readFileSync(join(fixtureRoot, 'omp-runtime-args.json'), 'utf8')) as string[]
     expect(runtimeArgs).toContain(join(process.cwd(), 'assets', 'extensions', 'omp-work-ask-user.ts'))
+    const valuesPath = join(fixtureRoot, 'questionnaire-values.json')
+    await expect.poll(() => existsSync(valuesPath)).toBe(true)
+    expect(JSON.parse(readFileSync(valuesPath, 'utf8'))).toEqual({
+      'omp-fixture-question-1': JSON.stringify({ answer: 'Beta', answerSource: 'option', context: 'For the pilot' }),
+      'omp-fixture-question-2': JSON.stringify({ answer: 'Safety', answerSource: 'option' }),
+    })
     const worked = page.locator('.work-disclosure__button')
     await expect(worked).toContainText(/^Worked for /)
     await expect(worked).toHaveAttribute('aria-expanded', 'false')
@@ -1592,82 +1285,11 @@ test.describe('Prime Work desktop smoke', () => {
     await worked.click()
     await expect(page.locator('.activity-line--question')).toContainText('What should I optimize for?')
 
-    const completedRow = page.locator('.session-row-wrap').filter({ hasText: 'Post-completion catalog refresh' })
-    await expect(completedRow).toHaveCount(1)
-    await expect(completedRow).toHaveClass(/session-row-wrap--complete/)
-    await expect(completedRow).toHaveClass(/is-selected/)
-    await expect(completedRow).not.toHaveClass(/has-attention/)
+    const fixtureRow = page.locator('.session-row-wrap').filter({ hasText: 'Hermetic desktop fixture' })
+    await expect(fixtureRow).toHaveClass(/session-row-wrap--complete/)
+    await expect(fixtureRow).toHaveClass(/is-selected/)
+    await expect(fixtureRow).not.toHaveClass(/has-attention/)
     await expect(page.getByRole('status', { name: 'A session turn ended or needs attention' })).toHaveCount(0)
-    await completedRow.locator('.session-row').click()
-  })
-
-  test('injects ask_user into OMP and answers its grouped questionnaire in the app', async () => {
-    await page.evaluate(() => window.prime.settings.update({ askUserEnabled: true }))
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /OMP Work/ }).click()
-    await page.locator('.session-row__title').filter({ hasText: 'OMP hermetic fixture' }).click()
-
-    const composer = page.getByRole('combobox', { name: 'Message OMP' })
-    await composer.fill('Ask me two OMP questions')
-    await composer.press('Enter')
-
-    const dialog = page.getByRole('dialog', { name: 'Answer 2 questions' })
-    await expect(dialog).toBeVisible()
-    await expect(dialog).toContainText('Which OMP release channel?')
-    await dialog.getByRole('textbox', { name: 'Additional context' }).fill('OMP app verification')
-    await dialog.getByRole('option', { name: 'Beta' }).click()
-    await expect(dialog).toContainText('What should OMP optimize for?')
-    await dialog.getByRole('option', { name: 'Safety' }).click()
-    await dialog.getByRole('button', { name: 'Submit answers', exact: true }).click()
-    await expect(dialog).toHaveCount(0)
-
-    const valuesPath = join(fixtureRoot, 'omp-questionnaire-values.json')
-    await expect.poll(() => existsSync(valuesPath)).toBe(true)
-    expect(JSON.parse(readFileSync(valuesPath, 'utf8'))).toEqual({
-      'omp-fixture-question-1': JSON.stringify({ answer: 'Beta', answerSource: 'option', context: 'OMP app verification' }),
-      'omp-fixture-question-2': JSON.stringify({ answer: 'Safety', answerSource: 'option' }),
-    })
-    const runtimeArgs = JSON.parse(readFileSync(join(fixtureRoot, 'omp-runtime-args.json'), 'utf8')) as string[]
-    const injectedExtensions = runtimeArgs.flatMap((value, index) => value === '--extension' ? [runtimeArgs[index + 1]] : [])
-    expect(injectedExtensions).toContain(join(process.cwd(), 'assets', 'extensions', 'omp-work-ask-user.ts'))
-    await expect(page.locator('.app-shell')).toHaveAttribute('data-ready', 'true')
-    await expect(page.getByText(/OMP RPC exited|Request failed/)).toHaveCount(0)
-  })
-
-  test('injects ask_user into Pi and answers its grouped questionnaire in the app', async () => {
-    await page.evaluate(() => window.prime.settings.update({ askUserEnabled: true }))
-    await page.getByRole('button', { name: 'Prime Work — switch harness' }).click()
-    await page.getByRole('menuitemradio', { name: /Pi Work/ }).click()
-    await page.locator('.session-row__title').filter({ hasText: 'Pi hermetic fixture' }).click()
-
-    const composer = page.getByRole('combobox', { name: 'Message Pi' })
-    await composer.fill('Ask me two Pi questions')
-    await composer.press('Enter')
-
-    const dialog = page.getByRole('dialog', { name: 'Answer 2 questions' })
-    await expect(dialog).toBeVisible()
-    await expect(dialog).toContainText('Which Pi release channel?')
-    await dialog.getByRole('option', { name: 'Beta' }).click()
-    await expect(dialog).toContainText('What should Pi optimize for?')
-    await dialog.getByRole('textbox', { name: 'Additional context' }).fill('Pi app verification')
-    await dialog.getByRole('option', { name: 'Safety' }).click()
-    await dialog.getByRole('button', { name: 'Submit answers', exact: true }).click()
-    await expect(dialog).toHaveCount(0)
-
-    const valuesPath = join(fixtureRoot, 'pi-questionnaire-values.json')
-    await expect.poll(() => existsSync(valuesPath)).toBe(true)
-    expect(JSON.parse(readFileSync(valuesPath, 'utf8'))).toEqual({
-      'pi-fixture-question-1': JSON.stringify({ answer: 'Beta', answerSource: 'option' }),
-      'pi-fixture-question-2': JSON.stringify({ answer: 'Safety', answerSource: 'option', context: 'Pi app verification' }),
-    })
-    const runtime = JSON.parse(readFileSync(join(fixtureRoot, 'pi-runtime-args.json'), 'utf8')) as { args: string[]; cwd: string }
-    const injectedExtensions = runtime.args.flatMap((value, index) => value === '--extension' ? [runtime.args[index + 1]] : [])
-    expect(injectedExtensions).toContain(join(process.cwd(), 'assets', 'extensions', 'omp-work-ask-user.ts'))
-    expect(runtime.args).not.toContain('--cwd')
-    if (!currentFixture) throw new Error('Missing hermetic fixture')
-    expect(runtime.cwd).toBe(realpathSync(currentFixture.project))
-    await expect(page.locator('.app-shell')).toHaveAttribute('data-ready', 'true')
-    await expect(page.getByText(/Pi RPC exited|Request failed/)).toHaveCount(0)
   })
 
   test('preserves a rejected shell draft while rolling back the committed setting', async () => {
@@ -2005,7 +1627,7 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.getByLabel(/Inspect selected text from/)).toHaveCount(0)
     await selectOutput()
 
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('Explain the terminal output')
     await composer.press('Enter')
     await expect.poll(() => existsSync(join(fixtureRoot, 'prompt-args.json'))).toBe(true)
@@ -2099,7 +1721,7 @@ test.describe('Prime Work desktop smoke', () => {
 
   test('asks before closing and quits after confirmation while an agent runs', async () => {
     await page.locator('.session-row-wrap').filter({ hasText: 'Hermetic desktop fixture' }).locator('.session-row').click()
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('stay busy while I close the window')
     await composer.press('Enter')
     await expect(page.getByRole('button', { name: 'Stop Prime' })).toBeVisible()
@@ -2147,11 +1769,11 @@ test.describe('Prime Work desktop smoke', () => {
     await expect.poll(() => app!.evaluate(() => typeof (globalThis as { __trayQuit?: unknown }).__trayQuit)).toBe('function')
 
     await page.locator('.session-row-wrap').filter({ hasText: 'Hermetic desktop fixture' }).locator('.session-row').click()
-    const composer = page.getByRole('combobox', { name: 'Message Prime' })
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('stay busy while I background the window')
     await composer.press('Enter')
     await expect(page.getByRole('button', { name: 'Stop Prime' })).toBeVisible()
-    const runtimePidPath = join(fixtureRoot, 'prime-runtime.pid')
+    const runtimePidPath = join(fixtureRoot, 'runtime.pid')
     await expect.poll(() => existsSync(runtimePidPath)).toBe(true)
     const runtimePid = Number(readFileSync(runtimePidPath, 'utf8'))
     expect(runtimePid).toBeGreaterThan(0)

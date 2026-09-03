@@ -377,6 +377,12 @@ Electron 窗口），已通过 8 个 omp-installer 单元测试（真实 GitHub 
   的首启向导没有在 hermetic fixture 里被账（`onboardingCompleted` 未预置），弹窗挡住了
   所有后续交互。这套 e2e 从未被本地 `npm test`（只跑 vitest）覆盖到，只有跑
   `release:verify`/CI 才会触发，因此从改名那天起一直没被发现。
+  **更新（已修复）**：`onboardingCompleted` 已预置到 hermetic fixture；`tests/e2e/app.spec.ts`
+  已整体重写以匹配收敛到单一 `omp` harness 后的现状——hermetic fixture 的会话数据改写为
+  真实的 OMP JSONL v3 格式（写入 `~/.omp/agent/sessions/`，而不是从未被读取的
+  `~/.prime/agent/sessions/`），伪造的 `prime`/`pi` RPC 可执行文件与外部 daemon 脚本已删除
+  并整合进单一 `omp-fixture.cjs`，依赖 harness 切换器 UI（已不存在）的用例已删除或改写。
+  全部 48 个用例本地 `npx playwright test` 验证通过。
 
 ---
 
