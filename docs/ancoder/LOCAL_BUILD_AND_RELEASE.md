@@ -52,6 +52,10 @@ App Store Connect API Key 无法代签发（哪怕是 Admin 角色的 key 也不
 证书 + 私钥导出成一个 p12 文件（fastlane 的 `get_certificates` action 只给证书和裸私钥，
 要自己用 `openssl pkcs12 -export` 把两者合并，`RELEASE_SETUP.md` 里有完整命令）。
 
+**这个 p12 只需要导入本机登录钥匙串一次**（Finder 双击文件 → 输入导出密码 → 完成安装）。
+构建时不会再用到这个文件或它的密码——见 2.2 为什么，以及为什么不要按直觉把它转成
+`CSC_LINK`/`CSC_KEY_PASSWORD` 两个环境变量。
+
 ### 2.2 跑构建
 
 `package:mac` 就是 `node scripts/release/package.mjs --public --platform mac`。它默认走
@@ -74,33 +78,45 @@ npm run typecheck && npm run check && npm test   # 自己确认门禁，替代�
 npm run package:mac -- --arch arm64 --skip-verify
 ```
 
-需要的环境变量（`RELEASE_SIGNING_TEAM_ID`/`APPLE_TEAM_ID` 就是团队 ID；`CSC_LINK` 是 p12 转
-base64；公证走 Apple ID + App 专用密码这条链路，`APPLE_API_KEY*` 那条链路当前在这条本地脚本里
-没有被 CI workflow 实际接线，仍建议走 Apple ID 方式）：
+需要的环境变量（`RELEASE_SIGNING_TEAM_ID`/`APPLE_TEAM_ID` 就是团队 ID；`CSC_NAME` 决定用哪张
+已安装证书签名；公证走 Apple ID + App 专用密码这条链路，`APPLE_API_KEY*` 那条链路当前在这条
+本地脚本里没有被 CI workflow 实际接线，仍建议走 Apple ID 方式）：
 
 ```
-CSC_LINK
-CSC_KEY_PASSWORD
+CSC_NAME
 RELEASE_SIGNING_TEAM_ID
 APPLE_TEAM_ID
 APPLE_ID
 APPLE_APP_SPECIFIC_PASSWORD
 ```
 
-**密码不要以字面量出现在你会保存/分享的命令里**——它们会留在 shell 历史文件里。推荐用临时文件
-+ 一次性读取的模式：
+**不要设置 `CSC_LINK`/`CSC_KEY_PASSWORD`**（p12 导入签名路径）——electron-builder 26.15.7 这条
+路径是坏的：`createKeychain()` 用随机密码建一个临时钥匙串，`importCerts()` 却拿 p12 密码去
+`security set-key-partition-list` 解锁它，两个密码对不上，必然报 `SecKeychainUnlock` 失败
+（源码见 `node_modules/app-builder-lib/out/codeSign/macCodeSign.js` 的 `createKeychain`/
+`importCerts`）。`CSC_NAME` 走的是另一条路径：electron-builder 拿它当子串去匹配
+`security find-identity -v -p codesigning` 里已安装的证书（`macPackager.js` 在 `CSC_LINK`
+为空时会直接跳过那段坏代码，不会意外触发），设成团队 ID（如 `R9G6NSM985`）就能唯一命中
+`Developer ID Application: <公司名> (<TEAM_ID>)` 这一条。前提是 2.1 节末尾那个 p12 已经
+导入本机登录钥匙串——运行下面这行能看到输出就说明装对了：
+
+```bash
+security find-identity -v -p codesigning | grep "Developer ID Application"
+```
+
+**密码不要以字面量出现在你会保存/分享的命令里**——它会留在 shell 历史文件里。App 专用密码
+推荐用临时文件 + 一次性读取的模式（p12 导出密码不会进入这条构建路径，见上，不需要再处理它）：
 
 ```bash
 # 密码单独写入仅当前用户可读的临时文件（不要用 echo "密码" > file，那样密码还是会进历史）
-chmod 600 /tmp/.mac_pw /tmp/.apple_asp   # 文件内容自己填，第一行就是密码，不带引号不带换行以外的字符
+chmod 600 /tmp/.apple_asp   # 文件内容自己填，第一行就是密码，不带引号不带换行以外的字符
 
-export CSC_LINK=$(base64 -i /path/to/DeveloperID.p12)
-export CSC_KEY_PASSWORD=$(cat /tmp/.mac_pw)
+export CSC_NAME=<TEAM_ID>
 export APPLE_APP_SPECIFIC_PASSWORD=$(cat /tmp/.apple_asp)
 export RELEASE_SIGNING_TEAM_ID=<TEAM_ID>
 export APPLE_TEAM_ID=<TEAM_ID>
 export APPLE_ID=<APPLE_ID_EMAIL>
-rm -f /tmp/.mac_pw /tmp/.apple_asp   # 读进环境变量后立刻销毁临时文件
+rm -f /tmp/.apple_asp   # 读进环境变量后立刻销毁临时文件
 
 npm run package:mac -- --arch arm64 --skip-verify
 ```
@@ -125,10 +141,12 @@ xcrun stapler validate release/mac/arm64/mac-arm64/AncoderWork.app
 
 ### 2.4 用完立刻做的事
 
-- p12 密码、App 专用密码：如果它们在任何时候被打字到过不该看到的地方（贴进聊天、写进日志），
-  构建完立刻轮换，不要留着"下次再说"。
-- 私钥文件（`.p12`、导出中间产物 `cert.pem`/`intermediate.pem`）：不需要了就删，不要留在磁盘上
-  也不要提交进仓库。
+- App 专用密码：如果它在任何时候被打字到过不该看到的地方（贴进聊天、写进日志），构建完立刻
+  轮换，不要留着"下次再说"。
+- p12 密码：这条本地构建路径不会用到它（签名走的是已导入钥匙串的证书，见 2.2），但如果你在
+  别处输入过明文（比如导入钥匙串那一次，或走 CI 的 `CSC_LINK` 路径），同样的原则适用。
+- 私钥文件（`.p12`、导出中间产物 `cert.pem`/`intermediate.pem`）：一次性导入钥匙串之后就不
+  再需要了，删掉，不要留在磁盘上也不要提交进仓库。
 
 ---
 
