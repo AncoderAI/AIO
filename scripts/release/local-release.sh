@@ -4,14 +4,14 @@
 # 那条 tag-push 自动发布的路。
 #
 # 用法：
-#   scripts/release/local-release.sh                 # 版本号 patch +1，构建 mac + win，确认后发布
+#   scripts/release/local-release.sh                 # 版本号 patch +1，构建 mac + win，直接发布
 #   scripts/release/local-release.sh --minor          # 版本号 minor +1（0.2.3 -> 0.3.0）
 #   scripts/release/local-release.sh --major          # 版本号 major +1（0.2.3 -> 1.0.0）
 #   scripts/release/local-release.sh --no-bump        # 不自动升版本号，用 package.json 里现有的
 #   scripts/release/local-release.sh --mac-only
 #   scripts/release/local-release.sh --win-only
 #   scripts/release/local-release.sh --dry-run        # 只构建，不升版本号 / 不 tag / 不 push / 不 publish
-#   scripts/release/local-release.sh --yes            # 跳过发布前的确认提示
+#   scripts/release/local-release.sh --yes            # 空操作，仅为兼容旧调用保留——本脚本从不确认
 #
 # 默认每次跑都会自动把版本号 patch +1（改 package.json + package-lock.json，提交一个
 # "chore(release): 版本号提升到 x.y.z" commit）。已经手动定好版本号、不想被脚本改动时用
@@ -31,7 +31,6 @@ KEYCHAIN_ACCOUNT="ancoderwork-release"
 
 PLATFORMS="mac,win"
 DRY_RUN=0
-ASSUME_YES=1
 BUMP_LEVEL="patch"
 
 for arg in "$@"; do
@@ -39,7 +38,8 @@ for arg in "$@"; do
     --mac-only) PLATFORMS="mac" ;;
     --win-only) PLATFORMS="win" ;;
     --dry-run) DRY_RUN=1 ;;
-    --yes|-y) ASSUME_YES=1 ;;
+    # 发布从不提示确认，所以 --yes 无事可做；仍然接受它，免得照旧文档传参的人撞上「未知参数」。
+    --yes|-y) ;;
     --minor) BUMP_LEVEL="minor" ;;
     --major) BUMP_LEVEL="major" ;;
     --no-bump) BUMP_LEVEL="" ;;
@@ -248,16 +248,6 @@ ${MAC_LINE}${WIN_LINE}- **macOS (Intel / x64)**：未产出——需要 Intel Ma
 - **Linux**：未产出——需要 Linux 机器（或恢复 CI）原生构建。${MISSING_NOTE}
 
 所有产物的 SHA-256 见 \`SHA256SUMS.txt\`。"
-
-if [ "$ASSUME_YES" != "1" ]; then
-  echo
-  echo "即将："
-  echo "  1. 打 tag $TAG 并推送到 origin"
-  echo "  2. 创建 GitHub Release AncoderWork ${VERSION}，上传上面列出的产物"
-  echo
-  read -rp "确认发布？(y/N): " confirm
-  [[ "$confirm" =~ ^[Yy]$ ]] || { echo "已取消，产物留在 $RELEASE_STAGE"; trap - EXIT; exit 0; }
-fi
 
 log "打 tag 并推送"
 git tag -a "$TAG" -m "AncoderWork $VERSION"

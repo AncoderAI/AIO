@@ -9,8 +9,9 @@
 
 > **想直接跑，不想看这堆背景**：`npm run release:local`（等价于
 > `scripts/release/local-release.sh`）把下面第 1–5 节全部自动化了——版本号 patch +1、质量门禁、
-> mac 签名公证、win 交叉构建、改名、算 SHA256SUMS、打 tag、发布 Release，一条命令走完，中间只
-> 在没有缓存密码时问你两个密码。`--minor`/`--major`/`--no-bump`/`--mac-only`/`--win-only`/
+> mac 签名公证、win 交叉构建、改名、算 SHA256SUMS、打 tag、发布 Release，一条命令走完，全程不会
+> 停下来要你确认；只在 App 专用密码没缓存进钥匙串时问你一次（签名走登录钥匙串里的证书，不再
+> 需要 p12 导出密码）。`--minor`/`--major`/`--no-bump`/`--mac-only`/`--win-only`/
 > `--dry-run`/`--yes` 看 `--help`。本文档剩下的部分是这个脚本背后的原理和排错参考——脚本
 > 报错时回来查对应章节。
 
