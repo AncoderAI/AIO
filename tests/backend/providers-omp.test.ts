@@ -167,17 +167,22 @@ describe('OMP model catalog service', () => {
   it('kills a hung CLI at the timeout', async () => {
     const pidFile = join(tempDir(), 'omp.pid')
     const executable = fakeOmp(`require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`)
-    const service = new OmpModelCatalogService(executable, { timeoutMs: 3_000 })
+    // The child races the service clock: it must finish a full node startup and
+    // write the pid file before the timeout kills it, or the file never appears
+    // and the waits below can only spin until their own deadlines. Node startup
+    // costs milliseconds idle but stretches to seconds once the whole suite runs
+    // in parallel, which is what makes a tight budget here flaky. The test waits
+    // out this timeout, so it also needs a per-test budget above vitest's 5s
+    // default — that default is what previously capped the margin at 3s.
+    const service = new OmpModelCatalogService(executable, { timeoutMs: 10_000 })
 
     const pending = expect(service.catalog(true)).rejects.toThrow(/timed out/)
-    // The pid file must exist before the timeout fires, or a slow test host
-    // could kill the child before it ever wrote the file.
-    await waitUntil(() => existsSync(pidFile))
+    await waitUntil(() => existsSync(pidFile), 10_000)
     await pending
     const pid = Number(readFileSync(pidFile, 'utf8'))
     expect(Number.isInteger(pid) && pid > 0).toBe(true)
     await waitUntil(() => !processExists(pid))
-  })
+  }, 30_000)
 
   it('caches within the TTL and single-flights concurrent refreshes', async () => {
     const counterFile = join(tempDir(), 'runs')
