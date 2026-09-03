@@ -2,7 +2,7 @@ import { watch, type Dirent, type Stats } from 'node:fs'
 import { readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import type { HarnessId, SessionChangeEvent, SessionRecord, TranscriptMessage } from '../../src/types/api'
+import type { HarnessId, LongRunSessionSnapshot, SessionChangeEvent, SessionRecord, TranscriptMessage } from '../../src/types/api'
 import { comparePaths, createAdmissionQueue, createSingleFlight, type AdmissionQueue } from './lib/async'
 import { resolveExecutable, runProcess, type ExecutableSource } from './process-utils'
 import { SessionMetadataCatalog, type SessionCatalogIo, type SessionNameTimestamp } from './sessions/catalog'
@@ -74,6 +74,7 @@ export class SessionService {
   private listRuntimeSessions: (() => readonly RuntimeSessionSnapshot[]) | null = null
   private stopRuntimeForSession: (filePath: string) => Promise<void> = async () => undefined
   private renameRuntimeSession: (filePath: string, title: string) => Promise<boolean> = async () => false
+  private longRunForSession: (filePath: string) => LongRunSessionSnapshot | undefined = () => undefined
   private readonly catalog: SessionMetadataCatalog
   private readonly metadataReader: SessionMetadataReader
   private readonly transcriptReads = createSingleFlight<string, TranscriptMessage[]>()
@@ -136,6 +137,10 @@ export class SessionService {
     this.renameRuntimeSession = hooks.rename
   }
 
+  bindLongRunHooks(hooks: { get(filePath: string): LongRunSessionSnapshot | undefined }): void {
+    this.longRunForSession = hooks.get
+  }
+
   onDidChange(listener: (event: SessionChangeEvent) => void): () => void {
     this.changeListeners.add(listener)
     this.startWatcher()
@@ -170,8 +175,9 @@ export class SessionService {
         ? runtimeBySession.get(resolve(metadata.filePath))
         : this.runtimeForSession(metadata.filePath)
       if (runtime) metadata.status = runtime.isStreaming || runtime.isCompacting ? 'running' : 'idle'
+      const longRun = this.longRunForSession(metadata.filePath)
       const { sessionName: _sessionName, ...record } = metadata
-      records.push({ ...record, harness: this.harness, archived: isArchived })
+      records.push({ ...record, harness: this.harness, archived: isArchived, ...(longRun ? { longRun } : {}) })
     }
     return records.sort((a, b) => Date.parse(b.lastUserMessageAt ?? b.createdAt) - Date.parse(a.lastUserMessageAt ?? a.createdAt) || comparePaths(a.filePath, b.filePath))
   }

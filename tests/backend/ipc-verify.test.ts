@@ -33,6 +33,7 @@ function services(): Record<string, unknown> {
     catalog: serviceStub(),
     settings: serviceStub(),
     browser: { ...serviceStub(), onDidChange: vi.fn(() => vi.fn()), onPointer: vi.fn(() => vi.fn()), onActivity: vi.fn(() => vi.fn()) },
+    longRun: { ...serviceStub(), onDidChange: vi.fn(() => () => undefined) },
     applyInterfaceZoom: vi.fn(),
   }
 }

@@ -66,12 +66,19 @@ export class AgentRpcManager {
     return this.startWithMode(raw, true)
   }
 
-  /** Internal scheduler entrypoint: unattended children must never expose UI-blocking tools. */
-  async startUnattended(raw: unknown): Promise<RuntimeInfo> {
-    return this.startWithMode(raw, false)
+  /**
+   * Internal scheduler entrypoint: unattended children must never expose
+   * UI-blocking tools. `approvalModeOverride` is a plain TS parameter, never a
+   * field inside the validated `raw` options object, so it can only be
+   * supplied by a trusted same-process caller (the long-run loop) — it is not
+   * reachable through the renderer-facing `agent:start` IPC channel, which
+   * calls `start()` without a third argument.
+   */
+  async startUnattended(raw: unknown, approvalModeOverride?: 'write' | 'yolo'): Promise<RuntimeInfo> {
+    return this.startWithMode(raw, false, approvalModeOverride)
   }
 
-  private async startWithMode(raw: unknown, interactive: boolean): Promise<RuntimeInfo> {
+  private async startWithMode(raw: unknown, interactive: boolean, approvalModeOverride?: 'write' | 'yolo'): Promise<RuntimeInfo> {
     this.requireOpen()
     const executable = resolveExecutable(this.executable)
     if (!executable) throw new Error(`${this.adapter.agentName} executable was not found`)
@@ -114,7 +121,7 @@ export class AgentRpcManager {
         providerId: selectedModel?.provider,
         modelId,
         thinking,
-        approvalMode: this.approvalMode(),
+        approvalMode: approvalModeOverride ?? this.approvalMode(),
         environment: runtimeEnvironment,
       })
       runtime = await this.admitRuntime(() => {

@@ -4,11 +4,13 @@ import type { CSSProperties } from 'react'
 import type {
   BrowserAnnotation,
   GitWorktree,
+  LongRunStartOptions,
   MessageEnterAction,
   PrimeContextUsage,
   PrimeModelDescriptor,
   PrimeProviderDescriptor,
   PrimeThinkingLevel,
+  ProjectRecord,
   PromptDeliveryIntent,
   PromptImage,
   QueuedPrompt,
@@ -25,6 +27,7 @@ import { takeComposerDraft } from '@/lib/composer-draft'
 import { messageActionForKey } from '@/lib/message-shortcuts'
 import { useComposerImages } from '@/hooks/useComposerImages'
 import { useI18n, type MessageKey } from '@/lib/i18n'
+import { LongRunPanel } from './LongRunPanel'
 import { IconButton, MenuSelect, type MenuSelectGroup } from './ui'
 
 interface ComposerProps {
@@ -73,6 +76,10 @@ interface ComposerProps {
   worktreesLoading?: boolean
   onOpenWorktree?(worktree: GitWorktree): Promise<void> | void
   onCreateWorktree?(branch: string): Promise<void> | void
+  /** A long-run task is already running (anywhere); only one may run at a time. */
+  longRunActive?: boolean
+  onCreateLongRunWorktree?(branch: string): Promise<ProjectRecord | null>
+  onStartLongRun?(input: LongRunStartOptions): Promise<void>
   onSend(prompt: string, images: PromptImage[], intent: PromptDeliveryIntent): Promise<void> | void
   onStop(): Promise<void> | void
   onRemoveAnnotation?(id: string): void
@@ -139,6 +146,9 @@ export const Composer = memo(function Composer({
   worktreesLoading = false,
   onOpenWorktree,
   onCreateWorktree,
+  longRunActive = false,
+  onCreateLongRunWorktree,
+  onStartLongRun,
   onSend,
   onStop,
   onRemoveAnnotation = noop,
@@ -814,6 +824,15 @@ export const Composer = memo(function Composer({
                 </div>
               ) : null}
             </div>
+            {onCreateLongRunWorktree && onStartLongRun ? (
+              <LongRunPanel
+                prompt={value}
+                disabled={disabled}
+                active={longRunActive}
+                onCreateWorktree={onCreateLongRunWorktree}
+                onStart={onStartLongRun}
+              />
+            ) : null}
           </div>
           <div className="composer__actions">
             <span

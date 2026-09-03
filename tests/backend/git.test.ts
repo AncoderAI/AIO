@@ -346,4 +346,36 @@ printf 'mutated by filter\n'
     expect(status.files).toEqual([])
     expect(status.error).toContain('not inside an added Prime Work project')
   })
+
+  it('reads the current HEAD commit and undefined for a repository with no commits', async () => {
+    const cwd = repository('prime-work-git-head-')
+    const service = new GitService(async () => cwd)
+    const head = await service.headCommit(cwd)
+    expect(head).toMatch(/^[0-9a-f]{40}$/)
+
+    const empty = mkdtempSync(join(tmpdir(), 'prime-work-git-head-empty-')); dirs.push(empty)
+    git(empty, 'init', '-q')
+    const emptyService = new GitService(async () => empty)
+    expect(await emptyService.headCommit(empty)).toBeUndefined()
+  })
+
+  it('counts commits and lists changed paths since a baseline, for the long-run loop\'s progress signal', async () => {
+    const cwd = repository('prime-work-git-progress-')
+    const service = new GitService(async () => cwd)
+    const baseline = await service.headCommit(cwd)
+    expect(baseline).toBeDefined()
+
+    expect(await service.commitsSince(cwd, baseline!)).toBe(0)
+    expect(await service.changedFilesSince(cwd, baseline!)).toEqual([])
+
+    writeFileSync(join(cwd, 'file.txt'), 'base\nchanged\n')
+    writeFileSync(join(cwd, 'new-file.txt'), 'new\n')
+    git(cwd, 'add', '-A')
+    git(cwd, 'commit', '-qm', 'progress')
+
+    expect(await service.commitsSince(cwd, baseline!)).toBe(1)
+    expect(await service.changedFilesSince(cwd, baseline!)).toEqual(expect.arrayContaining(['file.txt', 'new-file.txt']))
+
+    await expect(service.commitsSince(cwd, 'not-a-commit')).rejects.toThrow(/commit hex id/)
+  })
 })

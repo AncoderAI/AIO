@@ -410,6 +410,49 @@ export class GitService {
     } catch { return undefined }
   }
 
+  /** Current HEAD commit, or undefined for a repository with no commits yet. Used by the long-run loop as a per-task progress baseline. */
+  async headCommit(cwdValue: unknown): Promise<string | undefined> {
+    const cwd = await this.repositoryCwd(requireString(cwdValue, 'cwd', { min: 1, max: 4096 }))
+    const result = await runGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'], { timeoutMs: 5_000, maxBytes: 64 * 1024 })
+    if (result.code === 1 && !result.timedOut && !result.outputExceeded) return undefined
+    requireProcessSuccess('Git HEAD inspection', result)
+    const head = result.stdout.trim()
+    return /^[0-9a-fA-F]{4,64}$/.test(head) ? head : undefined
+  }
+
+  private static requireCommitish(value: unknown, label: string): string {
+    const commitish = requireString(value, label, { min: 4, max: 64, trim: true })
+    if (!/^[0-9a-fA-F]{4,64}$/.test(commitish)) throw new TypeError(`${label} must be a commit hex id`)
+    return commitish
+  }
+
+  /** Commits reachable from HEAD but not from baseline; the long-run loop's per-iteration progress counter. */
+  async commitsSince(cwdValue: unknown, baselineValue: unknown): Promise<number> {
+    const baseline = GitService.requireCommitish(baselineValue, 'baseline')
+    const { cwd } = await this.withRepositoryGuards(cwdValue)
+    const result = await runGit(cwd, ['rev-list', '--count', `${baseline}..HEAD`], { timeoutMs: 10_000, maxBytes: 64 * 1024 })
+    requireProcessSuccess('Git commit count', result)
+    const count = Number.parseInt(result.stdout.trim(), 10)
+    return Number.isFinite(count) && count >= 0 ? count : 0
+  }
+
+  /** Paths touched by commits since baseline; the long-run loop's test-only-iteration detector. */
+  async changedFilesSince(cwdValue: unknown, baselineValue: unknown): Promise<string[]> {
+    const baseline = GitService.requireCommitish(baselineValue, 'baseline')
+    const { cwd } = await this.withRepositoryGuards(cwdValue)
+    const result = await runGit(cwd, ['diff', '--no-ext-diff', '--ignore-submodules=all', '--name-only', '-z', `${baseline}..HEAD`], { timeoutMs: 15_000, maxBytes: GIT_STATUS_OUTPUT_LIMIT })
+    requireProcessSuccess('Git changed-files inspection', result)
+    const paths: string[] = []
+    let cursor = 0
+    while (cursor < result.stdout.length) {
+      const field = nextNulField(result.stdout, cursor)
+      cursor = field.cursor
+      if (field.value) paths.push(field.value)
+      if (paths.length >= GIT_STATUS_ENTRY_LIMIT) break
+    }
+    return paths
+  }
+
   async status(cwdValue: unknown): Promise<GitStatus> {
     try {
       const { cwd, overrides } = await this.withRepositoryGuards(cwdValue)

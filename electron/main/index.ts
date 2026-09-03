@@ -13,6 +13,7 @@ import { installCrashGuards } from './crash-guard'
 import { GitService } from './git'
 import { isTrustedRendererUrl, registerIpc, type IpcRegistration } from './ipc'
 import { HarnessDiscoveryService, reconcileActiveHarness } from './harness-discovery'
+import { LongRunService } from './long-run/service'
 import { installOmp, managedOmpExecutablePath } from './omp-installer'
 import { beginProcessShutdown, stopChildProcesses } from './process-utils'
 import { PluginService, beginPluginDiscoveryShutdown } from './plugins'
@@ -32,6 +33,7 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'prime-work', privileges: { stan
 let mainWindow: BrowserWindow | null = null
 let ipc: IpcRegistration | null = null
 let ompAgents: AgentRpcManager | null = null
+let longRunService: LongRunService | null = null
 let terminals: TerminalService | null = null
 let downloads: BrowserDownloadGuard | null = null
 let updateService: UpdateService | null = null
@@ -53,6 +55,7 @@ installCrashGuards({
   },
   cleanup: async () => {
     ompAgents?.beginShutdown()
+    longRunService?.dispose()
     beginProcessShutdown()
     await Promise.allSettled([ompAgents?.stopAll() ?? Promise.resolve(), stopChildProcesses()])
   },
@@ -594,6 +597,9 @@ async function bootstrap(): Promise<void> {
     stop: async (path) => { await ompAgents?.stopForSession(path) },
     rename: async (path, title) => ompAgents?.renameForSession(path, title) ?? false,
   })
+  const longRun = new LongRunService(ompManager, git)
+  longRunService = longRun
+  ompSessions.bindLongRunHooks({ get: (path) => longRun.getForSession(path) })
   terminals = new TerminalService(
     (cwd) => ompProjects.authorizeCwd(cwd),
     () => stateStore.getSettings().terminalShell,
@@ -706,6 +712,7 @@ async function bootstrap(): Promise<void> {
   trustedRendererUrl = resolveRendererUrl()
   ipc = registerIpc({
     meta, refreshHarnesses, projects: ompProjects, sessions: ompSessions, agents: ompManager, terminals, git, plugins: ompPlugins, catalog: ompCatalog, settings, updates, browser: browserService,
+    longRun,
     popupApplicationMenu, setTitleBarTheme,
     applyInterfaceZoom,
     installOmp: (onProgress) => installOmp(userDataPath, { onProgress }),
@@ -815,6 +822,7 @@ app.on('before-quit', (event) => {
   backgroundMode?.dispose()
   updateService?.dispose()
   ompAgents?.beginShutdown()
+  longRunService?.dispose()
   beginProcessShutdown()
   beginPluginDiscoveryShutdown()
   downloads?.cancelAll()

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, LongRunSessionSnapshot, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
 function subscribe<T>(channel: string, callback: (payload: T) => void): () => void {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
@@ -60,6 +60,12 @@ const api: PrimeWorkApi = {
     stop: (runtimeId) => ipcRenderer.invoke('agent:stop', runtimeId),
     list: () => ipcRenderer.invoke('agent:list'),
     onEvent: (callback) => subscribe<PrimeEventEnvelope>('agent:event', callback),
+  },
+  longRun: {
+    start: (options) => ipcRenderer.invoke('long-run:start', options),
+    stop: () => ipcRenderer.invoke('long-run:stop'),
+    get: () => ipcRenderer.invoke('long-run:get'),
+    onChanged: (callback) => subscribe<LongRunSessionSnapshot>('long-run:changed', callback),
   },
   providers: {
     catalog: (force, harness) => ipcRenderer.invoke('providers:catalog', force, harness),

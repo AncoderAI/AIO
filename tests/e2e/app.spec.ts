@@ -464,7 +464,7 @@ test.describe('Prime Work desktop smoke', () => {
       return { type: typeof prime, groups: prime ? Object.keys(prime).sort() : [] }
     })
     expect(bridge.type).toBe('object')
-    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'git', 'plugins', 'projects', 'providers', 'sessions', 'settings', 'terminal', 'updates'])
+    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'git', 'longRun', 'plugins', 'projects', 'providers', 'sessions', 'settings', 'terminal', 'updates'])
     const updateMenu = await app!.evaluate(({ Menu }) => {
       const parents = Menu.getApplicationMenu()?.items ?? []
       const parent = parents.find((item) => item.submenu?.items.some((child) => child.label === 'Check for Updates…'))
@@ -604,6 +604,51 @@ test.describe('Prime Work desktop smoke', () => {
     await composer.fill('Connect to the newly installed harness')
     await composer.press('Enter')
     await expect.poll(() => existsSync(join(fixtureRoot, 'omp-runtime-args.json'))).toBe(true)
+  })
+
+  test('opens the long-run task panel from the OMP composer with working form validation', async () => {
+    // _electron.launch() does not honor the app's own 1440x920 default (see
+    // mainWindowChromeOptions), and with the sidebar and inspector both open
+    // the conversation column can still fall under the responsive breakpoint
+    // that hides secondary composer chips (.permissions-chip, shared with the
+    // fast-mode toggle) even at 1440 wide. page.setViewportSize is a no-op
+    // for Electron windows (no separate viewport concept) — resize the real
+    // native window instead, generously, so this isn't a recurring flake.
+    await app!.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0]?.setSize(1800, 1000) })
+    await page.locator('.session-row__title').filter({ hasText: 'Hermetic desktop fixture' }).click()
+    const composer = page.getByRole('combobox', { name: 'Message OMP' })
+    await composer.fill('Add a CSV export button to the dashboard')
+
+    // Playwright's Electron accessibility-tree bridge does not reliably
+    // resolve the accessible name for this button (aria-label plus visible
+    // text content) even though the DOM attributes are correct — confirmed
+    // by inspecting innerHTML directly. CSS locators sidestep that and are
+    // just as much a real assertion that the panel opens end-to-end.
+    const trigger = page.locator('.long-run-panel__trigger')
+    await expect(trigger).toBeEnabled({ timeout: 15_000 })
+    await expect(trigger).toHaveAttribute('aria-label', 'Configure a long-running task')
+    await trigger.click()
+
+    const panel = page.locator('.long-run-panel__menu')
+    await expect(panel).toBeVisible()
+    await expect(panel).toHaveAttribute('aria-label', 'Long-running task')
+    await expect(panel.getByText('Verify command', { exact: true })).toBeVisible()
+    await expect(panel.getByText('Duration', { exact: true })).toBeVisible()
+    await expect(panel.getByText('Max iterations', { exact: true })).toBeVisible()
+    await expect(panel.getByText('Where to run', { exact: true })).toBeVisible()
+    await expect(panel.getByText(/no &&, \|, ;/)).toBeVisible()
+
+    const startButton = panel.locator('.long-run-panel__submit')
+    await expect(startButton).toHaveText('Start long-run task')
+    await expect(startButton).toBeDisabled()
+
+    await panel.getByPlaceholder('npm test').fill('npm test')
+    await expect(startButton).toBeEnabled()
+
+    // Closing and reopening must not leave a second popover mounted underneath.
+    await trigger.click()
+    await expect(panel).not.toBeVisible()
+    await expect(page.locator('.long-run-panel__menu')).toHaveCount(0)
   })
 
   test('opens Harness settings from the no-harness recovery prompt', async () => {

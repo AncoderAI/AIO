@@ -1,7 +1,8 @@
 import { ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from 'electron'
-import type { ApplicationMenuName, AppMeta, HarnessId, InstalledOmp, OmpInstallPhase, SessionChangeEvent, ThemeMode } from '../../src/types/api'
+import type { ApplicationMenuName, AppMeta, HarnessId, InstalledOmp, LongRunSessionSnapshot, OmpInstallPhase, SessionChangeEvent, ThemeMode } from '../../src/types/api'
 import type { AgentRpcManager } from './agent-rpc'
 import type { GitService } from './git'
+import type { LongRunService } from './long-run/service'
 import type { ModelCatalogProvider } from './model-catalog'
 import type { PluginService } from './plugins'
 import type { ProjectService } from './projects'
@@ -27,6 +28,7 @@ interface Services {
   settings: SettingsService
   updates: UpdateService
   browser: AgentBrowserService
+  longRun: LongRunService
   /** Applies the persisted interface scale to every live app renderer. */
   applyInterfaceZoom?(scale: number): void
   installOmp(onProgress: (phase: OmpInstallPhase) => void): Promise<InstalledOmp>
@@ -182,6 +184,10 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('agent:stop', (_event, runtimeId) => services.agents.stop(runtimeId))
   handle('agent:list', () => services.agents.list())
 
+  handle('long-run:start', (_event, options) => services.longRun.start(options))
+  handle('long-run:stop', () => services.longRun.stop())
+  handle('long-run:get', () => services.longRun.get())
+
   const providerCatalog = (force = false) => services.catalog.catalog(force, new Set(services.settings.get().ompDisabledProviders), new Set(services.settings.get().ompDisabledModels))
   handle('providers:catalog', (_event, force, harness) => { requireHarness(harness); return providerCatalog(force === true) })
   handle('providers:set-enabled', async (_event, providerId, enabled, harness) => {
@@ -295,6 +301,14 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
     }
   }
   const unsubscribeSessionChanges = services.sessions.onDidChange(forwardSessionChange)
+  const forwardLongRunChange = (snapshot: LongRunSessionSnapshot): void => {
+    for (const [id, contents] of authorized) {
+      if (contents.isDestroyed()) { authorized.delete(id); continue }
+      if (isTrustedRendererUrl(contents.getURL(), expectedRendererUrl)
+        && isTrustedRendererUrl(contents.mainFrame.url, expectedRendererUrl)) contents.send('long-run:changed', snapshot)
+    }
+  }
+  const unsubscribeLongRunChanges = services.longRun.onDidChange(forwardLongRunChange)
   const browserSubscription = services.browser.onDidChange((state) => {
     for (const [id, contents] of authorized) {
       if (contents.isDestroyed()) { authorized.delete(id); continue }
@@ -329,6 +343,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
       if (activeIpcRegistration === registration) activeIpcRegistration = null
       authorized.clear()
       unsubscribeSessionChanges()
+      unsubscribeLongRunChanges()
       if (typeof unsubscribeBrowserChanges === 'function') unsubscribeBrowserChanges()
       if (typeof unsubscribeBrowserPointer === 'function') unsubscribeBrowserPointer()
       if (typeof unsubscribeBrowserActivity === 'function') unsubscribeBrowserActivity()

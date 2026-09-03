@@ -108,6 +108,7 @@ function buildServices() {
       update: vi.fn(async (patch: Partial<typeof settingsState>) => { Object.assign(settingsState, patch); return settingsState }),
     },
     browser: { ...serviceStub(), closeForSession: vi.fn(() => true), onDidChange: vi.fn(() => vi.fn()), onPointer: vi.fn(() => vi.fn()), onActivity: vi.fn(() => vi.fn()) },
+    longRun: { ...serviceStub(), onDidChange: vi.fn(() => () => undefined) },
     installOmp: vi.fn(async (onProgress: (phase: string) => void) => {
       onProgress('checking')
       onProgress('downloading')

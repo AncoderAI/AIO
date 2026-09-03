@@ -87,6 +87,8 @@ export interface SessionRecord {
   preview?: string
   archived?: boolean
   syncRevision?: number
+  /** Present while this session is being driven by an unattended long-run task; absent for ordinary interactive sessions. */
+  longRun?: LongRunSessionSnapshot
 }
 
 export interface PromptImage {
@@ -403,6 +405,36 @@ export interface SessionActionSnapshot {
   }
 }
 
+/** Why a long-run task's loop stopped iterating. */
+export const LONG_RUN_STOP_REASONS = ['completed', 'budget', 'no-progress', 'same-error', 'test-only-loop', 'runtime-failure', 'user-stopped'] as const
+export type LongRunStopReason = (typeof LONG_RUN_STOP_REASONS)[number]
+
+/** Main-process-owned progress snapshot for the single active long-run task, if any. */
+export interface LongRunSessionSnapshot {
+  runId: string
+  iteration: number
+  maxIterations: number
+  startedAt: string
+  budgetMs: number
+  elapsedMs: number
+  verifyCommand: string
+  worktreePath: string
+  branch: string
+  commits: number
+  lastVerifyPassed?: boolean
+  /** Absent while still running; set once the loop stops. */
+  stopReason?: LongRunStopReason
+}
+
+export interface LongRunStartOptions {
+  cwd: string
+  prompt: string
+  verifyCommand: string
+  budgetMs: number
+  maxIterations: number
+  harness?: HarnessId
+}
+
 export const INTERFACE_FONT_SCALES = [105, 110, 115] as const
 export type InterfaceFontScale = typeof INTERFACE_FONT_SCALES[number]
 export const LOCALE_PREFERENCES = ['system', 'en', 'zh-CN'] as const
@@ -524,6 +556,12 @@ export interface PrimeWorkApi {
     stop(runtimeId: string): Promise<boolean>
     list(): Promise<RuntimeInfo[]>
     onEvent(callback: (envelope: PrimeEventEnvelope) => void): () => void
+  }
+  longRun: {
+    start(options: LongRunStartOptions): Promise<LongRunSessionSnapshot>
+    stop(): Promise<boolean>
+    get(): Promise<LongRunSessionSnapshot | undefined>
+    onChanged(callback: (snapshot: LongRunSessionSnapshot) => void): () => void
   }
   providers: {
     catalog(force?: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
