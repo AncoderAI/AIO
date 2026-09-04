@@ -239,8 +239,26 @@ L1 之外的都不做：多任务队列、cron 重复、定时启动。
 | [Claude-Code-Usage-Monitor](https://github.com/Maciek-roboblog/Claude-Code-Usage-Monitor) | burn rate 与剩余时间预测算法 | 面板底部预估直接需要 |
 | [anthropics/claude-code](https://github.com/anthropics/claude-code) ralph-wiggum 插件 | Stop hook 在**同一 session 内**循环 | **反面参考**：复用同一 context，放弃了省 token 的核心机制 |
 | `hev/ralph` | 自称「insane defaults」：无限迭代、无限时长、跳过全部权限 | **反面教材**，用来解释「不设护栏会怎样」 |
+| [cursor/plugins](https://github.com/cursor/plugins)：`cursor-sdk`、`ralph-loop`、`orchestrate`、`cursor-team-kit` | 四个插件对应三层——无头调用参考 skill、同 session 回灌循环、**PTC**（AI 只写 plan.json，脚本拥有 spawn/wait/handoff 循环）、每轮迭代里的验收/发布小 skill | 见下方「Skill 套件路线图」，`ralph-loop` 是反面参考（同 §7 上面 anthropics/claude-code 那条同款问题） |
 
 > ⚠️ 生态避坑：vibe-kanban 母公司 Bloop 已于 2026-04 宣布关停。
+
+### 7.1 Skill 套件路线图
+
+对齐 `cursor/plugins` 的分层，四批次顺序不能颠倒——`orchestrate` 自己写着
+"Required reading: the cursor-sdk skill"，扇出脚本、迭代剧本、验收 skill 全部建立在
+「无头调用契约」这块地基上：
+
+| 批次 | 对应 cursor 插件 | 内容 | 状态 |
+| --- | --- | --- | --- |
+| 1 | `cursor-sdk` | `omp-headless` 参考 skill（无头 print/JSON 模式、模型角色路由、task 子代理、Bun SDK、skill/extension 打包），随应用分发 | ✅ 已交付，`assets/omp-skills/skills/omp-headless/` |
+| 2 | — | 把 L1 每轮硬编码在 `service.ts` 里的固定 prompt 外置成剧本 skill；顺带把「所有迭代复用同一 runtime」改成「每轮 `new_session`」——这是最直接对着 token 顾虑的改动，`new_session` 已在 OMP 命令白名单里 | 未开始 |
+| 3 | `orchestrate` | PTC 扇出脚本 + skill：AI 只写 `plan.json`，脚本拥有 spawn/wait/handoff 循环，中间过程不回流给模型 | 未开始 |
+| 4 | `cursor-team-kit` | 每轮迭代里被调用的验收/发布小 skill（对标 `verify-this`/`fix-ci`/`review-and-ship`） | 未开始 |
+
+批次 1 顺带打通的分发通道（`--extension <包根目录>` 触发 OMP 的 sibling 发现，见
+`docs/omp-integration.md`「Bundled reference skill」一节）后续三批直接复用，不需要
+重新设计。
 
 ---
 

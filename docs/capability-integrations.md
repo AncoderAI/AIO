@@ -73,6 +73,14 @@ managed directly in OMP. Bounded exact-definition removal remains available.
 OMP marketplace targets use `name@marketplace`. Repository and local targets
 remain accepted where the OMP CLI accepts them.
 
+GooeyPi also injects one app-bundled reference skill (`omp-headless`, see
+`docs/omp-integration.md`) into every OMP session it starts, via the same
+`--extension` mechanism used for its capability extensions — passed a package
+directory instead of a single file, so OMP's own sibling-discovery picks up its
+`skills/` subtree. It is visible only inside AncoderWork-started sessions, never
+written to `~/.omp/skills` or the user's `config.yml`, and a user's own same-named
+skill always takes precedence.
+
 ### Pi
 
 Pi core has no MCP client. GooeyPi shows **Pi MCP Adapter** as a real

@@ -1111,5 +1111,34 @@ describe('PluginService skill documents', () => {
 
     await expect(service.readSkillDocument(outsideFile)).rejects.toThrow('plugin path was not discovered')
   })
+
+  it('surfaces a builtInSkills record (the app-bundled omp-headless skill) as a readable system skill', async () => {
+    const root = temp()
+    const agentDir = join(root, 'agent')
+    const bundledSkillDir = join(root, 'bundled', 'omp-skills', 'skills', 'omp-headless')
+    mkdirSync(agentDir)
+    mkdirSync(bundledSkillDir, { recursive: true })
+    // Written path must already be canonical: builtInSkills.path is stored in
+    // knownPathsByOwner as-is (see electron/main/plugins.ts), and authorizeReveal
+    // compares against realpathSync(requested) — mirrors how index.ts derives its
+    // real bundled-skill path from app.getAppPath()/process.resourcesPath, both
+    // already canonical, unlike macOS's symlinked os.tmpdir().
+    const bundledSkillPath = join(realpathSync(bundledSkillDir), 'SKILL.md')
+    writeFileSync(bundledSkillPath, '---\nname: omp-headless\ndescription: Reference for driving omp unattended.\n---\nBody.')
+    const service = new PluginService(null, async (path) => realpathSync(path), {
+      agentDir,
+      builtInSkills: () => [{
+        id: 'ancoder-omp-headless', name: 'omp-headless', description: 'Reference for driving omp unattended.',
+        kind: 'skill', location: 'system', path: bundledSkillPath, enabled: true,
+      }],
+    })
+
+    const catalog = await service.list()
+    const skill = catalog.skills.find((item) => item.id === 'ancoder-omp-headless')
+    expect(skill).toMatchObject({ location: 'system', kind: 'skill', enabled: true })
+
+    const document = await service.readSkillDocument(skill!.path)
+    expect(document.body.trim()).toBe('Body.')
+  })
 })
 

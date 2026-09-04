@@ -25,6 +25,7 @@ import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc'
 const extensionPaths: CapabilityExtensionPaths = {
   browser: '/app/extensions/omp-work-browser.ts',
   askUser: '/app/extensions/omp-work-ask-user.ts',
+  skillsPackage: '/app/omp-skills',
 }
 
 const extensionPathsWithVault: CapabilityExtensionPaths = {
@@ -44,6 +45,7 @@ describe('capability extension environment (OMP)', () => {
 
     expect(environment.PRIME_WORK_BROWSER_EXTENSION_PATH).toBe('/app/extensions/omp-work-browser.ts')
     expect(environment.PRIME_WORK_ASK_USER_EXTENSION_PATH).toBe('/app/extensions/omp-work-ask-user.ts')
+    expect(environment.ANCODER_SKILLS_PACKAGE_PATH).toBe('/app/omp-skills')
     expect(environment.GOOEYPI_MANAGES_ASK_USER).toBe('1')
     // The loopback-broker contract from the bridge is preserved untouched.
     expect(environment.PRIME_WORK_BROWSER_URL).toBe('http://127.0.0.1:45002')
@@ -61,6 +63,7 @@ describe('capability extension environment (OMP)', () => {
     expect(injected).toEqual([
       '/app/extensions/omp-work-browser.ts',
       '/app/extensions/omp-work-ask-user.ts',
+      '/app/omp-skills',
     ])
     // OMP has no --skill flag; capabilities are extension-injected only.
     expect(args).not.toContain('--skill')
@@ -81,6 +84,12 @@ describe('capability extension environment (OMP)', () => {
     expect(environment.PRIME_WORK_BROWSER_URL).toBeUndefined()
     expect(environment.PRIME_WORK_BROWSER_TOKEN).toBeUndefined()
     expect(OMP_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })).not.toContain(extensionPaths.browser)
+  })
+
+  it('always injects the skills package, independent of the ask_user/browser toggles', () => {
+    const environment = extensionRuntimeEnvironment(() => browserBridgeEnvironment, extensionPaths, false, false)
+    expect(environment.ANCODER_SKILLS_PACKAGE_PATH).toBe('/app/omp-skills')
+    expect(OMP_RPC_ADAPTER.buildStartArgs({ cwd: '/work', environment })).toContain(extensionPaths.skillsPackage)
   })
 
   it('omits the vault extension and key/root when no vault config is provided', () => {

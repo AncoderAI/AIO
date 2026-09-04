@@ -451,6 +451,8 @@ export interface CapabilityExtensionPaths {
   askUser: string
   /** Absent when the vault PoC extension has not been wired up for this runtime. */
   vault?: string
+  /** Package root (not a single file) bundling app-authored reference skills; OMP discovers its `skills/` sibling directory when passed to `--extension`. */
+  skillsPackage: string
 }
 
 /**
@@ -484,6 +486,7 @@ export function extensionRuntimeEnvironment(
     PRIME_WORK_BROWSER_EXTENSION_PATH: browserEnabled ? extensionPaths.browser : undefined,
     PRIME_WORK_ASK_USER_EXTENSION_PATH: askUserEnabled ? extensionPaths.askUser : undefined,
     PRIME_WORK_VAULT_EXTENSION_PATH: vault ? extensionPaths.vault : undefined,
+    ANCODER_SKILLS_PACKAGE_PATH: extensionPaths.skillsPackage,
     ANCODER_VAULT_KEY: vault?.key,
     ANCODER_VAULT_ROOT: vault?.root,
     GOOEYPI_MANAGES_ASK_USER: '1',
@@ -631,6 +634,12 @@ async function bootstrap(): Promise<void> {
   const ompVaultExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'omp-work-vault.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-vault.ts')
+  // Package root (not a single file): OMP's --extension sibling-discovery picks up
+  // its skills/ subdirectory. See assets/omp-skills/skills/omp-headless/SKILL.md.
+  const ompSkillsPackagePath = app.isPackaged
+    ? join(process.resourcesPath, 'omp-skills')
+    : join(app.getAppPath(), 'assets', 'omp-skills')
+  const ompHeadlessSkillPath = join(ompSkillsPackagePath, 'skills', 'omp-headless', 'SKILL.md')
   // PoC-only fixture: a code-review skill body pre-encrypted with the key
   // below via a vault.py tool that lives outside this repo (see
   // assets/vault-samples/code-review/README.md). Real distribution needs a
@@ -651,6 +660,10 @@ async function bootstrap(): Promise<void> {
       id: 'gooeypi-ask-user', name: 'Ask user',
       description: 'OMP extension for asking focused multiple-choice questions in the AncoderWork app.',
       kind: 'extension', location: 'system', path: ompAskUserExtensionPath, enabled: stateStore.getSettings().askUserEnabled,
+    }, {
+      id: 'ancoder-omp-headless', name: 'omp-headless',
+      description: 'Reference skill for driving omp unattended: headless print/JSON mode, model-role routing, task subagents, the Bun SDK, and skill packaging.',
+      kind: 'skill', location: 'system', path: ompHeadlessSkillPath, enabled: true,
     }],
   })
   const browserService = new AgentBrowserService({
@@ -680,6 +693,7 @@ async function bootstrap(): Promise<void> {
     browser: ompBrowserExtensionPath,
     askUser: ompAskUserExtensionPath,
     vault: ompVaultExtensionPath,
+    skillsPackage: ompSkillsPackagePath,
   }
   ompManager.setRuntimeEnvironmentProvider((scope) => (
     extensionRuntimeEnvironment(

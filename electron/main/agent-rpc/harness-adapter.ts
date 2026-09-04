@@ -94,10 +94,14 @@ export const OMP_RPC_ADAPTER: HarnessRpcAdapter = {
     }
     // OMP has no --skill flag: app capabilities are injected as explicit,
     // self-contained extensions while normal OMP skills remain discovery-based.
+    // The skills-package path is the one exception: it's a package *directory*,
+    // not a single-file extension, so OMP's --extension sibling discovery picks
+    // up its skills/ subtree (see assets/omp-skills and docs/omp-integration.md).
     for (const extensionPath of [
       input.environment.PRIME_WORK_BROWSER_EXTENSION_PATH,
       input.environment.PRIME_WORK_ASK_USER_EXTENSION_PATH,
       input.environment.PRIME_WORK_VAULT_EXTENSION_PATH,
+      input.environment.ANCODER_SKILLS_PACKAGE_PATH,
     ]) {
       if (extensionPath && !unsafeArgValue(extensionPath)) args.push('--extension', extensionPath)
     }

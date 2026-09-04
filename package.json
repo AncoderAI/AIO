@@ -172,6 +172,10 @@
       {
         "from": "assets/vault-samples",
         "to": "vault-samples"
+      },
+      {
+        "from": "assets/omp-skills",
+        "to": "omp-skills"
       }
     ],
     "electronLanguages": [

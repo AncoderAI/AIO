@@ -110,6 +110,41 @@ Same rules as `docs/security.md`, applied to the second harness: argv arrays onl
 10. OMP plugin, skill, and MCP catalog/install parity.
 11. Live validation against omp 17.2.11 with `openai-codex/gpt-5.6-luna`; fixes.
 
+## Bundled reference skill (verified on this machine, omp 18.1.3)
+
+The argv contract above (`--mode rpc`, `--cwd`, `--resume`, `--model`, `--thinking`,
+`--approval-mode`, `--extension`) was verified against omp 17.2.11 and has not been
+re-verified end-to-end since; treat any flag not covered by this section as unconfirmed
+against the currently installed 18.1.3 until the consistency smoke in
+`docs/ancoder/ITERATION_PLAN.md` §5 exists (tracked as a risk in
+`docs/ancoder/long-run-plan.md` §9, L-R4).
+
+What *was* re-verified at 18.1.3, specifically for shipping an app-bundled skill:
+
+- `--extension`/`-e` accepts a **directory**, not just a single file. When it does, OMP
+  wires in that directory's standard package sub-trees (`skills/`, `hooks/`, `tools/`,
+  `commands/`, `rules/`, `prompts/`, `.mcp.json`) through the `omp-plugins` discovery
+  provider (priority 90 — below the user's own native `.omp` skills at priority 100, so
+  a user's same-named skill always wins). A path that names a **file** is used only as
+  that one extension module entry point; it has no sibling tree.
+- `harness-adapter.ts`'s `buildStartArgs` already passed three single-file extension
+  paths this way (`omp-work-browser.ts`, `omp-work-ask-user.ts`, `omp-work-vault.ts`).
+  It now also passes `ANCODER_SKILLS_PACKAGE_PATH`, a **directory**
+  (`assets/omp-skills` in dev, `<resources>/omp-skills` when packaged — see
+  `package.json`'s `build.extraResources` and `electron/main/index.ts`'s
+  `ompSkillsPackagePath`), so its `skills/omp-headless/SKILL.md` reference skill is
+  discovered in every AncoderWork-started OMP session without touching
+  `~/.omp/skills`, the user's `config.yml`, or requiring `omp plugin install`.
+- The resulting skill is scoped to sessions AncoderWork itself starts. A user running
+  bare `omp` in a terminal, with no `-e` pointed at that package root, does not see it.
+  See `docs/capability-integrations.md` for the product-level statement of that scope.
+- The skill's own content (headless print/JSON mode, model-role routing, task
+  subagents, the Bun SDK, and this discovery mechanism itself) lives at
+  `assets/omp-skills/skills/omp-headless/`, is content-contract-tested by
+  `tests/backend/bundled-skills.test.ts`, and is intended as the shared reference other
+  in-app skills and future automation scripts read before driving `omp` unattended —
+  see `docs/ancoder/long-run-plan.md`'s skill-suite roadmap.
+
 ## Non-goals (v1)
 
 - A GooeyPi-owned OMP credential store or app-driven MCP OAuth. HTTP/SSE
