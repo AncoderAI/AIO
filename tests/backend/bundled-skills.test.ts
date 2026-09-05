@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -8,7 +8,8 @@ import { readSkillDocument } from '../../electron/main/plugins/catalog'
 // OMP's `--extension` sibling discovery (electron/main/agent-rpc/harness-adapter.ts).
 // A directory root pulls in every standard package sub-tree OMP recognizes
 // (skills/, hooks/, tools/, commands/, rules/, prompts/, .mcp.json) — this test
-// keeps the injected surface limited to exactly the skill content we authored.
+// keeps the injected surface limited to the skill content we authored, plus
+// the long-run playbook which is a system-prompt file (not an OMP skill).
 
 const packageRoot = fileURLToPath(new URL('../../assets/omp-skills', import.meta.url))
 const skillDir = join(packageRoot, 'skills', 'omp-headless')
@@ -28,9 +29,10 @@ function listFilesRecursive(dir: string): string[] {
 }
 
 describe('bundled omp-headless skill package', () => {
-  it('exposes only skills/ at the package root (no hooks/tools/commands/rules/prompts/.mcp.json/index.*/package.json)', () => {
+  it('exposes skills/ plus the long-run playbook sibling (no hooks/tools/commands/rules/prompts/.mcp.json)', () => {
     const topLevel = readdirSync(packageRoot)
-    expect(topLevel).toEqual(['skills'])
+    expect([...topLevel].sort()).toEqual(['long-run', 'skills'])
+    expect(existsSync(join(packageRoot, 'long-run', 'iteration-playbook.md'))).toBe(true)
   })
 
   it('has SKILL.md with both name and description in frontmatter', async () => {

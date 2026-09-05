@@ -600,9 +600,18 @@ async function bootstrap(): Promise<void> {
     stop: async (path) => { await ompAgents?.stopForSession(path) },
     rename: async (path, title) => ompAgents?.renameForSession(path, title) ?? false,
   })
-  const longRun = new LongRunService(ompManager, git)
+  const ompSkillsPackagePath = app.isPackaged
+    ? join(process.resourcesPath, 'omp-skills')
+    : join(app.getAppPath(), 'assets', 'omp-skills')
+  const longRun = new LongRunService(ompManager, git, {
+    playbookPath: join(ompSkillsPackagePath, 'long-run', 'iteration-playbook.md'),
+    pointerPath: join(userDataPath, 'long-run-active.json'),
+    renameSession: (path, title) => ompManager.renameForSession(path, title),
+    onTray: (label) => backgroundMode?.setToolTip(label ?? 'AncoderWork'),
+  })
   longRunService = longRun
   ompSessions.bindLongRunHooks({ get: (path) => longRun.getForSession(path) })
+  await longRun.restore()
   terminals = new TerminalService(
     (cwd) => ompProjects.authorizeCwd(cwd),
     () => stateStore.getSettings().terminalShell,
@@ -634,11 +643,6 @@ async function bootstrap(): Promise<void> {
   const ompVaultExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'omp-work-vault.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-vault.ts')
-  // Package root (not a single file): OMP's --extension sibling-discovery picks up
-  // its skills/ subdirectory. See assets/omp-skills/skills/omp-headless/SKILL.md.
-  const ompSkillsPackagePath = app.isPackaged
-    ? join(process.resourcesPath, 'omp-skills')
-    : join(app.getAppPath(), 'assets', 'omp-skills')
   const ompHeadlessSkillPath = join(ompSkillsPackagePath, 'skills', 'omp-headless', 'SKILL.md')
   // PoC-only fixture: a code-review skill body pre-encrypted with the key
   // below via a vault.py tool that lives outside this repo (see

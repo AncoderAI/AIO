@@ -29,6 +29,7 @@ export interface MacBackgroundControllerOptions {
 export class MacBackgroundController {
   private tray: Tray | null = null
   private backgrounded = false
+  private tooltip = 'AncoderWork'
   private readonly platform: NodeJS.Platform
   private readonly packaged: boolean
 
@@ -91,6 +92,11 @@ export class MacBackgroundController {
     if (!this.options.getSettings().keepRunningInBackground) this.destroyTray()
   }
 
+  setToolTip(text: string): void {
+    this.tooltip = text
+    this.tray?.setToolTip(text)
+  }
+
   applySettings(previous: AppSettings, next: AppSettings): void {
     if (!this.isMac()) return
     if (previous.launchAtLogin !== next.launchAtLogin) this.syncLoginItem(next.launchAtLogin)
@@ -117,7 +123,7 @@ export class MacBackgroundController {
     const icon = nativeImage.createFromPath(this.options.iconPath).resize({ width: 18, height: 18 })
     icon.setTemplateImage(true)
     const tray = new Tray(icon)
-    tray.setToolTip('AncoderWork')
+    tray.setToolTip(this.tooltip)
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Open AncoderWork', icon: menuIcon('<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>'), click: () => this.open() },
       { type: 'separator' },

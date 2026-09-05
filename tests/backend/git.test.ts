@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createGitWorktree, GIT_DIFF_LINE_LIMIT, GIT_STATUS_ENTRY_LIMIT, GitService, listGitWorktrees } from '../../electron/main/git'
+import { createGitWorktree, GIT_DIFF_LINE_LIMIT, GIT_STATUS_ENTRY_LIMIT, GitService, listGitWorktrees, removeGitWorktree } from '../../electron/main/git'
 import { restrictedGitEnvironment } from '../../electron/main/process-utils'
 
 const dirs: string[] = []
@@ -329,6 +329,27 @@ printf 'mutated by filter\n'
     ]))
     await expect(createGitWorktree(cwd, `${cwd}-invalid`, '../unsafe')).rejects.toThrow(/branch validation/i)
   })
+
+  it('removes a longrun/ worktree and its branch, and refuses any other prefix', async () => {
+    const cwd = repository('prime-work-git-longrun-remove-')
+    const allowed = `${cwd}-longrun`; dirs.push(allowed)
+    const denied = `${cwd}-feature`; dirs.push(denied)
+
+    await createGitWorktree(cwd, allowed, 'longrun/test-task')
+    await createGitWorktree(cwd, denied, 'feature/keep')
+    const allowedReal = realpathSync(allowed)
+
+    const dropped = await removeGitWorktree(cwd, allowed)
+    expect(dropped.branch).toBe('longrun/test-task')
+    expect(dropped.path).toBe(allowedReal)
+    expect(existsSync(allowed)).toBe(false)
+    const remaining = await listGitWorktrees(cwd)
+    expect(remaining.some((worktree) => worktree.branch === 'longrun/test-task')).toBe(false)
+    expect(remaining.some((worktree) => worktree.branch === 'feature/keep')).toBe(true)
+
+    await expect(removeGitWorktree(cwd, denied)).rejects.toThrow(/longrun\//)
+    expect(existsSync(denied)).toBe(true)
+  }, 15_000)
 
   it('reports isRepo false only for a genuine not-a-repository failure', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'prime-work-git-norepo-')); dirs.push(cwd)

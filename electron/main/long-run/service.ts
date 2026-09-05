@@ -1,35 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Notification, powerSaveBlocker } from 'electron'
-import type { LongRunSessionSnapshot, LongRunStopReason } from '../../../src/types/api'
-import type { AgentRpcManager } from '../agent-rpc'
+import type { LongRunBudgetKind, LongRunDiscardResult, LongRunSessionSnapshot, LongRunStopReason } from '../../../src/types/api'
+import type { AgentRpcManager, UnattendedStartExtras } from '../agent-rpc'
 import type { GitService } from '../git'
 import { canonicalSessionPath } from '../session-paths'
-import { requireRecord, requireString } from '../validation'
+import { isRecord, requireRecord, requireString } from '../validation'
+import { addUsage, emptyUsage, projectCostUsd, readSessionUsage, type IterationUsage } from './budget'
 import { detectVerifyCommand } from './detect-verify'
 import { readPlanProgress } from './plan-file'
 import { parseVerifyCommand, runVerifyCommand } from './verify'
-
-/**
- * True Ralph-Wiggum fidelity: the exact same prompt goes out every iteration,
- * with the user's task folded in rather than sent once and left to fall out
- * of context after compaction. State (what's done, what's left) lives in
- * .ancoder/plan.md and git history, never in the model's memory of earlier turns.
- */
-function buildIterationPrompt(task: string): string {
-  return `You are running as one iteration of an unattended long-run task. The task is:
-
-${task}
-
-Read .ancoder/plan.md relative to the repository root.
-
-If .ancoder/plan.md does not exist yet: break the task above into a checklist of small, independently verifiable steps and write it to .ancoder/plan.md using "- [ ] " items. Do nothing else this turn.
-
-If .ancoder/plan.md exists: pick the first unchecked item, implement it, then run the project's own verification and commit your change with git if it passes. If it does not pass, record what failed as a note under that item in .ancoder/plan.md and leave it unchecked — do not mark it done.
-
-Work on exactly one item this turn, then stop. Do not ask questions; you are unattended.`
-}
 
 const ITERATION_TIMEOUT_MS = 15 * 60_000
 const VERIFY_TIMEOUT_MS = 10 * 60_000
@@ -42,23 +24,37 @@ const MAX_BUDGET_MS = 12 * 60 * 60_000
 const MIN_ITERATIONS = 1
 const MAX_ITERATIONS = 200
 const MAX_TRACKED_RUNS = 32
+const DEFAULT_MAX_COST_USD = 10
+const MAX_COST_USD = 10_000
+const UNATTENDED_EXTRAS: UnattendedStartExtras = { noTitle: true, evictIdle: false }
 
 const TEST_PATH_PATTERN = /(^|\/)(tests?|__tests__|spec)(\/|$)|\.(test|spec)\.[a-z0-9]+$/i
 
-type LongRunGitService = Pick<GitService, 'status' | 'branch' | 'headCommit' | 'commitsSince' | 'changedFilesSince'>
+type LongRunGitService = Pick<GitService, 'status' | 'branch' | 'headCommit' | 'commitsSince' | 'changedFilesSince' | 'removeWorktree'>
 type LongRunAgentManager = Pick<AgentRpcManager, 'startUnattended' | 'runPromptToCompletion' | 'stop' | 'has'>
+
+export interface LongRunServiceOptions {
+  playbookPath?: string
+  pointerPath?: string
+  renameSession?: (filePath: string, title: string) => Promise<boolean>
+  onTray?: (label: string | null) => void
+}
 
 interface ActiveRun {
   runId: string
-  runtimeId: string
-  sessionFile: string
+  runtimeId?: string
+  sessionFile?: string
+  sessionFiles: string[]
   cwd: string
   branch: string
-  /** Null once the run has no usable verification — nothing detected, or the detected command could not execute. */
+  prompt: string
+  model?: string
+  executionModel?: string
   verifyArgv: string[] | null
   verifyCommand: string | null
   budgetMs: number
   maxIterations: number
+  maxCostUsd?: number
   startedAt: number
   baselineHead: string
   iteration: number
@@ -70,30 +66,47 @@ interface ActiveRun {
   lastVerifyOutputHash: string | null
   lastVerifyPassed?: boolean
   stopReason?: LongRunStopReason
+  budgetKind?: LongRunBudgetKind
+  usage: IterationUsage
+  planChecked?: number
+  planTotal?: number
+  planExists?: boolean
   powerSaveBlockerId: number | null
   stopRequested: boolean
 }
 
+interface PointerFile {
+  worktreePath: string
+  runId: string
+}
+
+interface PersistedStatus extends LongRunSessionSnapshot {
+  prompt: string
+  sessionFiles: string[]
+  model?: string
+  executionModel?: string
+}
+
 /**
- * Owns the single unattended long-run task loop: one OMP runtime, repeated
- * fixed-prompt turns, main-process-evaluated stop conditions. State lives
- * only in memory plus `.ancoder/status.json` inside the task's own worktree —
- * nothing is added to the app's persisted DesktopState. See
- * docs/ancoder/long-run-plan.md for the product rationale and
- * /Users/mccree/.claude/plans/recursive-snacking-corbato.md for the design
- * decisions behind this shape.
+ * Owns the single unattended long-run task loop: a fresh OMP runtime per
+ * iteration, main-process-evaluated stop conditions, cost read from each
+ * session JSONL. Durable state lives in `.ancoder/status.json` plus a
+ * userData pointer so an App restart can surface an interrupted run.
  */
 export class LongRunService {
   private active: ActiveRun | null = null
+  private latest: ActiveRun | null = null
+  private readonly runs = new Map<string, ActiveRun>()
   private readonly bySessionFile = new Map<string, ActiveRun>()
   private readonly changeListeners = new Set<(snapshot: LongRunSessionSnapshot) => void>()
+  private playbookPath: string | undefined
 
   constructor(
     private readonly manager: LongRunAgentManager,
     private readonly git: LongRunGitService,
+    private readonly options: LongRunServiceOptions = {},
   ) {}
 
-  /** Mirrors SessionService.onDidChange: ipc.ts subscribes/unsubscribes around its own webContents-authorization lifecycle. */
   onDidChange(listener: (snapshot: LongRunSessionSnapshot) => void): () => void {
     this.changeListeners.add(listener)
     return () => { this.changeListeners.delete(listener) }
@@ -104,9 +117,6 @@ export class LongRunService {
     const options = requireRecord(raw, 'options')
     const cwd = requireString(options.cwd, 'cwd', { min: 1, max: 4_096 })
     const prompt = requireString(options.prompt, 'prompt', { min: 1, max: 1024 * 1024 })
-    // Nobody types this any more: the app infers it from the project's own
-    // manifests. An explicit value is still honoured so tests and any future
-    // advanced entry point can pin one.
     const requested = options.verifyCommand === undefined || options.verifyCommand === null
       ? null
       : requireString(options.verifyCommand, 'verifyCommand', { min: 1, max: 2_000 })
@@ -114,30 +124,28 @@ export class LongRunService {
     const verifyArgv = verifyCommand === null ? null : parseVerifyCommand(verifyCommand)
     const budgetMs = requireBoundedInt(options.budgetMs, 'budgetMs', MIN_BUDGET_MS, MAX_BUDGET_MS)
     const maxIterations = requireBoundedInt(options.maxIterations, 'maxIterations', MIN_ITERATIONS, MAX_ITERATIONS)
+    const model = optionalModel(options.model)
+    const executionModel = optionalModel(options.executionModel)
+    const maxCostUsd = optionalCostCap(options.maxCostUsd)
 
     const baselineHead = await this.git.headCommit(cwd)
     if (!baselineHead) throw new Error('The selected worktree has no commits yet; commit at least once before starting a long-run task')
     const branch = (await this.git.branch(cwd)) ?? 'HEAD'
-
-    // 'yolo' only ever reaches this unattended child through this direct TS
-    // parameter, never through the renderer-facing agent:start IPC schema —
-    // see the approvalModeOverride comment on AgentRpcManager.startUnattended.
-    const runtime = await this.manager.startUnattended({ cwd }, 'yolo')
-    if (!runtime.sessionFile) {
-      await this.manager.stop(runtime.runtimeId).catch(() => false)
-      throw new Error('Long-run runtime did not report a session file')
-    }
+    this.playbookPath = await resolvePlaybookPath(this.options.playbookPath)
 
     const run: ActiveRun = {
       runId: randomUUID(),
-      runtimeId: runtime.runtimeId,
-      sessionFile: canonicalSessionPath(runtime.sessionFile),
+      sessionFiles: [],
       cwd,
       branch,
+      prompt,
+      model,
+      executionModel,
       verifyArgv,
       verifyCommand,
       budgetMs,
       maxIterations,
+      maxCostUsd,
       startedAt: Date.now(),
       baselineHead,
       iteration: 0,
@@ -147,35 +155,77 @@ export class LongRunService {
       testOnlyStreak: 0,
       runtimeFailureStreak: 0,
       lastVerifyOutputHash: null,
+      usage: emptyUsage(),
       powerSaveBlockerId: startPowerSaveBlocker(),
       stopRequested: false,
     }
     this.active = run
-    this.trackSessionFile(run)
-    void this.runLoop(run, buildIterationPrompt(prompt)).catch((error) => {
+    this.latest = run
+    this.runs.set(run.runId, run)
+    this.evictIfNeeded()
+    await this.writePointer(run)
+    void this.runLoop(run).catch((error) => {
       console.error(`Long-run task ${run.runId} loop crashed:`, error instanceof Error ? error.message : error)
       this.finish(run, 'runtime-failure')
     })
     return snapshot(run)
   }
 
+  async continue(rawRunId: unknown): Promise<LongRunSessionSnapshot> {
+    const runId = requireString(rawRunId, 'runId', { min: 1, max: 128 })
+    const previous = this.runs.get(runId) ?? this.latest
+    if (!previous || previous.runId !== runId) throw new Error('No long-run task was found to continue')
+    if (!previous.stopReason) throw new Error('The long-run task is still running')
+    if (previous.stopReason === 'completed') throw new Error('A completed long-run task cannot be continued')
+    const persisted = await readPersistedStatus(previous.cwd)
+    const prompt = persisted?.prompt ?? previous.prompt
+    const remaining = previous.stopReason === 'interrupted'
+    const elapsedMs = Math.max(0, Date.now() - previous.startedAt)
+    const budgetMs = remaining
+      ? Math.max(MIN_BUDGET_MS, previous.budgetMs - elapsedMs)
+      : previous.budgetMs
+    const maxIterations = remaining ? Math.max(MIN_ITERATIONS, previous.maxIterations - previous.iteration) : previous.maxIterations
+    const maxCostUsd = remaining && previous.maxCostUsd !== undefined
+      ? Math.max(0, previous.maxCostUsd - previous.usage.costUsd)
+      : previous.maxCostUsd ?? null
+    return this.start({
+      cwd: previous.cwd,
+      prompt,
+      verifyCommand: previous.verifyCommand ?? undefined,
+      budgetMs,
+      maxIterations,
+      model: previous.model,
+      executionModel: previous.executionModel,
+      maxCostUsd,
+    })
+  }
+
+  async discard(rawRunId: unknown): Promise<LongRunDiscardResult> {
+    const runId = requireString(rawRunId, 'runId', { min: 1, max: 128 })
+    const run = this.runs.get(runId) ?? (this.latest?.runId === runId ? this.latest : undefined)
+    if (!run) throw new Error('No long-run task was found to discard')
+    if (!run.stopReason) throw new Error('Stop the task before discarding its worktree')
+    if (!run.branch.startsWith('longrun/')) throw new Error('Only longrun/ worktrees can be discarded this way')
+    await this.git.removeWorktree(run.cwd, run.cwd)
+    this.forget(run)
+    await this.clearPointer()
+    this.options.onTray?.(null)
+    return { worktreePath: run.cwd }
+  }
+
   async stop(): Promise<boolean> {
     const run = this.active
     if (!run) return false
     run.stopRequested = true
-    await this.manager.stop(run.runtimeId).catch(() => false)
+    if (run.runtimeId) await this.manager.stop(run.runtimeId).catch(() => false)
     return true
   }
 
   async get(): Promise<LongRunSessionSnapshot | undefined> {
-    return this.active ? snapshot(this.active) : undefined
+    if (this.active) return snapshot(this.active)
+    return this.latest ? snapshot(this.latest) : undefined
   }
 
-  /**
-   * The same inference `start` performs, exposed so the panel can tell the user
-   * what will be checked before they commit to an unattended run. Undefined
-   * means the run would have no verification at all.
-   */
   async detectVerify(rawCwd: unknown): Promise<string | undefined> {
     const cwd = requireString(rawCwd, 'cwd', { min: 1, max: 4_096 })
     return (await detectVerifyCommand(cwd))?.command
@@ -186,29 +236,76 @@ export class LongRunService {
     return run ? snapshot(run) : undefined
   }
 
-  /** Releases the power-save blocker on app shutdown; the runtime itself is stopped by the owning AgentRpcManager's own shutdown path. */
-  dispose(): void {
-    if (this.active) stopPowerSaveBlocker(this.active)
+  async restore(): Promise<LongRunSessionSnapshot | undefined> {
+    const pointer = await this.readPointer()
+    if (!pointer) return undefined
+    const persisted = await readPersistedStatus(pointer.worktreePath)
+    if (!persisted || persisted.runId !== pointer.runId) {
+      await this.clearPointer()
+      return undefined
+    }
+    const run = hydrate(persisted)
+    if (!run.stopReason) run.stopReason = 'interrupted'
+    this.latest = run
+    this.runs.set(run.runId, run)
+    for (const file of run.sessionFiles) this.bySessionFile.set(file, run)
+    this.evictIfNeeded()
+    await this.persist(run)
+    return snapshot(run)
   }
 
-  private async runLoop(run: ActiveRun, prompt: string): Promise<void> {
+  dispose(): void {
+    const run = this.active
+    if (run && !run.stopReason) {
+      run.stopReason = 'interrupted'
+      stopPowerSaveBlocker(run)
+      try {
+        writeFileSync(join(run.cwd, '.ancoder', 'status.json'), `${JSON.stringify(persisted(run), null, 2)}\n`, 'utf8')
+      } catch { /* shutdown persist is best-effort */ }
+    }
+    this.options.onTray?.(null)
+  }
+
+  private async runLoop(run: ActiveRun): Promise<void> {
     for (;;) {
       run.iteration += 1
+      let runtimeId: string | undefined
       try {
-        await this.manager.runPromptToCompletion(run.runtimeId, prompt, ITERATION_TIMEOUT_MS)
+        const runtime = await this.manager.startUnattended(iterationStartOptions(run), 'yolo', {
+          ...UNATTENDED_EXTRAS,
+          appendSystemPromptPath: this.playbookPath,
+        })
+        runtimeId = runtime.runtimeId
+        run.runtimeId = runtimeId
+        if (!runtime.sessionFile) throw new Error('Long-run runtime did not report a session file')
+        this.trackSessionFile(run, runtime.sessionFile)
+        await this.manager.runPromptToCompletion(runtimeId, iterationPrompt(run), ITERATION_TIMEOUT_MS)
+        if (this.options.renameSession) {
+          await this.options.renameSession(runtime.sessionFile, sessionTitle(run.prompt, run.iteration)).catch(() => false)
+        }
         run.runtimeFailureStreak = 0
       } catch (error) {
         if (run.stopRequested) { await this.finish(run, 'user-stopped'); return }
         run.runtimeFailureStreak += 1
         console.error(`Long-run task ${run.runId} iteration ${run.iteration} failed:`, error instanceof Error ? error.message : error)
-        if (run.runtimeFailureStreak >= RUNTIME_FAILURE_LIMIT || !this.manager.has(run.runtimeId)) {
+        if (run.sessionFile) {
+          run.usage = addUsage(run.usage, await readSessionUsage(run.sessionFile).catch(() => emptyUsage()))
+        }
+        if (run.runtimeFailureStreak >= RUNTIME_FAILURE_LIMIT) {
           await this.finish(run, 'runtime-failure')
           return
         }
         await this.persist(run)
         continue
+      } finally {
+        if (runtimeId) await this.manager.stop(runtimeId).catch(() => false)
+        run.runtimeId = undefined
       }
       if (run.stopRequested) { await this.finish(run, 'user-stopped'); return }
+
+      if (run.sessionFile) {
+        run.usage = addUsage(run.usage, await readSessionUsage(run.sessionFile).catch(() => emptyUsage()))
+      }
 
       const verifyArgv = run.verifyArgv
       const [commitsTotal, status, verify, changedPaths, plan] = await Promise.all([
@@ -219,10 +316,6 @@ export class LongRunService {
         readPlanProgress(run.cwd),
       ])
 
-      // A command the app inferred but that cannot execute would otherwise fail
-      // identically forever and land on 'same-error' after burning five
-      // iterations — a stall the user never caused and cannot fix, since there
-      // is no longer a field to correct. Drop to a budget-only run instead.
       if (verify?.spawnFailed && run.iteration === 1) {
         console.error(`Long-run task ${run.runId} cannot execute its verify command (${run.verifyCommand}); continuing without verification:`, verify.output)
         run.verifyArgv = null
@@ -233,6 +326,9 @@ export class LongRunService {
       const madeNewCommits = commitsTotal > run.commits
       run.commits = commitsTotal
       run.lastVerifyPassed = verified?.ok
+      run.planExists = plan.exists
+      run.planChecked = plan.checked
+      run.planTotal = plan.total
 
       run.noProgressStreak = !madeNewCommits && status.files.length === 0 ? run.noProgressStreak + 1 : 0
 
@@ -248,11 +344,13 @@ export class LongRunService {
 
       await this.persist(run)
 
-      // Without verification the checklist is the only completion signal there
-      // is; the double gate collapses to a single one rather than to "never
-      // finishes".
       if (planComplete && (verified === null || verified.ok)) { await this.finish(run, 'completed'); return }
-      if (elapsedMs >= run.budgetMs || run.iteration >= run.maxIterations) { await this.finish(run, 'budget'); return }
+      if (elapsedMs >= run.budgetMs) { run.budgetKind = 'time'; await this.finish(run, 'budget'); return }
+      if (run.iteration >= run.maxIterations) { run.budgetKind = 'iterations'; await this.finish(run, 'budget'); return }
+      if (run.maxCostUsd !== undefined && run.usage.unpricedRequests === 0 && run.usage.costUsd >= run.maxCostUsd) {
+        await this.finish(run, 'cost-budget')
+        return
+      }
       if (run.noProgressStreak >= NO_PROGRESS_LIMIT) { await this.finish(run, 'no-progress'); return }
       if (run.sameErrorStreak >= SAME_ERROR_LIMIT) { await this.finish(run, 'same-error'); return }
       if (run.testOnlyStreak >= TEST_ONLY_LIMIT) { await this.finish(run, 'test-only-loop'); return }
@@ -263,7 +361,8 @@ export class LongRunService {
     if (run.stopReason) return
     run.stopReason = reason
     stopPowerSaveBlocker(run)
-    await this.manager.stop(run.runtimeId).catch(() => false)
+    if (run.runtimeId) await this.manager.stop(run.runtimeId).catch(() => false)
+    run.runtimeId = undefined
     await this.persist(run)
     if (this.active === run) this.active = null
     notify(run)
@@ -272,9 +371,10 @@ export class LongRunService {
   private async persist(run: ActiveRun): Promise<void> {
     const current = snapshot(run)
     this.emitChange(current)
+    this.options.onTray?.(run.stopReason ? null : trayLabel(run))
     try {
       await mkdir(join(run.cwd, '.ancoder'), { recursive: true })
-      await writeFile(join(run.cwd, '.ancoder', 'status.json'), `${JSON.stringify(current, null, 2)}\n`, 'utf8')
+      await writeFile(join(run.cwd, '.ancoder', 'status.json'), `${JSON.stringify(persisted(run), null, 2)}\n`, 'utf8')
     } catch (error) {
       console.error(`Long-run task ${run.runId} could not persist status.json:`, error instanceof Error ? error.message : error)
     }
@@ -286,15 +386,84 @@ export class LongRunService {
     }
   }
 
-  private trackSessionFile(run: ActiveRun): void {
-    this.bySessionFile.delete(run.sessionFile)
-    this.bySessionFile.set(run.sessionFile, run)
-    while (this.bySessionFile.size > MAX_TRACKED_RUNS) {
-      const oldest = this.bySessionFile.keys().next().value
-      if (oldest === undefined) break
-      this.bySessionFile.delete(oldest)
+  private trackSessionFile(run: ActiveRun, sessionFile: string): void {
+    const path = canonicalSessionPath(sessionFile)
+    run.sessionFile = path
+    if (!run.sessionFiles.includes(path)) run.sessionFiles.push(path)
+    this.bySessionFile.set(path, run)
+  }
+
+  private evictIfNeeded(): void {
+    while (this.runs.size > MAX_TRACKED_RUNS) {
+      const oldest = [...this.runs.values()].find((candidate) => candidate !== this.active && candidate.stopReason)
+      if (!oldest) break
+      this.forget(oldest)
     }
   }
+
+  private forget(run: ActiveRun): void {
+    this.runs.delete(run.runId)
+    for (const file of run.sessionFiles) this.bySessionFile.delete(file)
+    if (this.latest === run) this.latest = [...this.runs.values()].at(-1) ?? null
+  }
+
+  private async writePointer(run: ActiveRun): Promise<void> {
+    if (!this.options.pointerPath) return
+    try {
+      await writeFile(this.options.pointerPath, `${JSON.stringify({ worktreePath: run.cwd, runId: run.runId } satisfies PointerFile)}\n`, 'utf8')
+    } catch (error) {
+      console.error(`Long-run task ${run.runId} could not persist its pointer:`, error instanceof Error ? error.message : error)
+    }
+  }
+
+  private async readPointer(): Promise<PointerFile | undefined> {
+    if (!this.options.pointerPath) return undefined
+    try {
+      const raw: unknown = JSON.parse(await readFile(this.options.pointerPath, 'utf8'))
+      if (!isRecord(raw) || typeof raw.worktreePath !== 'string' || typeof raw.runId !== 'string') return undefined
+      return { worktreePath: raw.worktreePath, runId: raw.runId }
+    } catch {
+      return undefined
+    }
+  }
+
+  private async clearPointer(): Promise<void> {
+    if (!this.options.pointerPath) return
+    await unlink(this.options.pointerPath).catch(() => undefined)
+  }
+}
+
+function iterationStartOptions(run: ActiveRun): { cwd: string; model?: string } {
+  const wanted = run.iteration <= 1 ? run.model : (run.executionModel ?? run.model)
+  return wanted ? { cwd: run.cwd, model: wanted } : { cwd: run.cwd }
+}
+
+function iterationPrompt(run: ActiveRun): string {
+  return `The task is:
+
+${run.prompt}
+
+This is iteration ${run.iteration} of an unattended long-run. Follow the iteration playbook.`
+}
+
+function sessionTitle(prompt: string, iteration: number): string {
+  const slug = prompt.trim().split(/\s+/).slice(0, 6).join(' ').slice(0, 40) || 'task'
+  return `${slug} · 第 ${iteration} 轮`
+}
+
+function optionalModel(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined
+  const model = requireString(value, 'model', { min: 1, max: 256, trim: true })
+  return model === 'auto' ? undefined : model
+}
+
+function optionalCostCap(value: unknown): number | undefined {
+  if (value === undefined) return DEFAULT_MAX_COST_USD
+  if (value === null) return undefined
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_COST_USD) {
+    throw new TypeError(`maxCostUsd must be a number between 0 and ${MAX_COST_USD}`)
+  }
+  return value
 }
 
 function requireBoundedInt(value: unknown, label: string, min: number, max: number): number {
@@ -309,19 +478,109 @@ function hashOutput(output: string): string {
 }
 
 function snapshot(run: ActiveRun): LongRunSessionSnapshot {
+  const elapsedMs = Date.now() - run.startedAt
   return {
     runId: run.runId,
     iteration: run.iteration,
     maxIterations: run.maxIterations,
     startedAt: new Date(run.startedAt).toISOString(),
     budgetMs: run.budgetMs,
-    elapsedMs: Date.now() - run.startedAt,
+    elapsedMs,
     verifyCommand: run.verifyCommand ?? undefined,
     worktreePath: run.cwd,
     branch: run.branch,
     commits: run.commits,
     lastVerifyPassed: run.lastVerifyPassed,
     stopReason: run.stopReason,
+    budgetKind: run.budgetKind,
+    costUsd: run.usage.costUsd,
+    inputTokens: run.usage.inputTokens,
+    outputTokens: run.usage.outputTokens,
+    cacheReadTokens: run.usage.cacheReadTokens,
+    cacheWriteTokens: run.usage.cacheWriteTokens,
+    unpricedRequests: run.usage.unpricedRequests,
+    maxCostUsd: run.maxCostUsd,
+    projectedCostUsd: projectCostUsd(run.usage, elapsedMs, run.budgetMs),
+    planChecked: run.planChecked,
+    planTotal: run.planTotal,
+    planExists: run.planExists,
+    currentSessionFile: run.sessionFile,
+    executionModel: run.executionModel,
+    model: run.model,
+  }
+}
+
+function persisted(run: ActiveRun): PersistedStatus {
+  return {
+    ...snapshot(run),
+    prompt: run.prompt,
+    sessionFiles: run.sessionFiles,
+    model: run.model,
+    executionModel: run.executionModel,
+  }
+}
+
+function hydrate(status: PersistedStatus): ActiveRun {
+  return {
+    runId: status.runId,
+    sessionFile: status.currentSessionFile,
+    sessionFiles: status.sessionFiles.map((file) => canonicalSessionPath(file)),
+    cwd: status.worktreePath,
+    branch: status.branch,
+    prompt: status.prompt,
+    model: status.model,
+    executionModel: status.executionModel,
+    verifyArgv: status.verifyCommand ? parseVerifyCommand(status.verifyCommand) : null,
+    verifyCommand: status.verifyCommand ?? null,
+    budgetMs: status.budgetMs,
+    maxIterations: status.maxIterations,
+    maxCostUsd: status.maxCostUsd,
+    startedAt: Date.now() - Math.max(0, status.elapsedMs),
+    baselineHead: '',
+    iteration: status.iteration,
+    commits: status.commits,
+    noProgressStreak: 0,
+    sameErrorStreak: 0,
+    testOnlyStreak: 0,
+    runtimeFailureStreak: 0,
+    lastVerifyOutputHash: null,
+    lastVerifyPassed: status.lastVerifyPassed,
+    stopReason: status.stopReason,
+    budgetKind: status.budgetKind,
+    usage: {
+      costUsd: status.costUsd,
+      inputTokens: status.inputTokens,
+      outputTokens: status.outputTokens,
+      cacheReadTokens: status.cacheReadTokens,
+      cacheWriteTokens: status.cacheWriteTokens,
+      unpricedRequests: status.unpricedRequests,
+    },
+    planChecked: status.planChecked,
+    planTotal: status.planTotal,
+    planExists: status.planExists,
+    powerSaveBlockerId: null,
+    stopRequested: false,
+  }
+}
+
+async function readPersistedStatus(cwd: string): Promise<PersistedStatus | undefined> {
+  try {
+    const raw: unknown = JSON.parse(await readFile(join(cwd, '.ancoder', 'status.json'), 'utf8'))
+    if (!isRecord(raw) || typeof raw.runId !== 'string' || typeof raw.prompt !== 'string') return undefined
+    if (!Array.isArray(raw.sessionFiles) || typeof raw.worktreePath !== 'string') return undefined
+    return raw as unknown as PersistedStatus
+  } catch {
+    return undefined
+  }
+}
+
+async function resolvePlaybookPath(path: string | undefined): Promise<string | undefined> {
+  if (!path) return undefined
+  try {
+    await access(path)
+    return path
+  } catch {
+    return undefined
   }
 }
 
@@ -340,7 +599,23 @@ function notify(run: ActiveRun): void {
     if (!Notification.isSupported()) return
     new Notification({
       title: run.stopReason === 'completed' ? 'AncoderWork: long-run task finished' : 'AncoderWork: long-run task stopped',
-      body: `${run.iteration} iterations · ${run.commits} commits · ${run.stopReason}`,
+      body: `${run.iteration} iterations · ${run.commits} commits · ${formatCost(run.usage.costUsd)} · ${run.stopReason}`,
     }).show()
   } catch { /* a notification failure must never fail the task */ }
+}
+
+function trayLabel(run: ActiveRun): string {
+  return `Long-run · round ${run.iteration} · ${formatElapsed(Date.now() - run.startedAt)} · ${formatCost(run.usage.costUsd)}`
+}
+
+function formatElapsed(ms: number): string {
+  const totalMinutes = Math.max(0, Math.round(ms / 60_000))
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  if (hours === 0) return `${minutes}m`
+  return `${hours}h${minutes ? `${minutes}m` : ''}`
+}
+
+function formatCost(usd: number): string {
+  return `$${usd.toFixed(2)}`
 }

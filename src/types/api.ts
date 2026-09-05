@@ -406,8 +406,12 @@ export interface SessionActionSnapshot {
 }
 
 /** Why a long-run task's loop stopped iterating. */
-export const LONG_RUN_STOP_REASONS = ['completed', 'budget', 'no-progress', 'same-error', 'test-only-loop', 'runtime-failure', 'user-stopped'] as const
+export const LONG_RUN_STOP_REASONS = [
+  'completed', 'budget', 'cost-budget', 'no-progress', 'same-error', 'test-only-loop',
+  'runtime-failure', 'user-stopped', 'interrupted',
+] as const
 export type LongRunStopReason = (typeof LONG_RUN_STOP_REASONS)[number]
+export type LongRunBudgetKind = 'time' | 'iterations'
 
 /** Main-process-owned progress snapshot for the single active long-run task, if any. */
 export interface LongRunSessionSnapshot {
@@ -425,6 +429,25 @@ export interface LongRunSessionSnapshot {
   lastVerifyPassed?: boolean
   /** Absent while still running; set once the loop stops. */
   stopReason?: LongRunStopReason
+  /** Set when stopReason is `budget` so the card can say time vs. rounds. */
+  budgetKind?: LongRunBudgetKind
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  unpricedRequests: number
+  /** Absent when the user cleared the spend cap. */
+  maxCostUsd?: number
+  /** Linear projection of spend to the wall-clock budget; absent until something has been spent. */
+  projectedCostUsd?: number
+  planChecked?: number
+  planTotal?: number
+  planExists?: boolean
+  /** Session file of the most recent iteration, so the card can jump to it. */
+  currentSessionFile?: string
+  executionModel?: string
+  model?: string
 }
 
 export interface LongRunStartOptions {
@@ -434,7 +457,21 @@ export interface LongRunStartOptions {
   verifyCommand?: string
   budgetMs: number
   maxIterations: number
+  /** Planner/first-iteration model; omitted or `auto` leaves OMP's default in charge. */
+  model?: string
+  /** Model for iteration 2+; omitted means the same as `model`. */
+  executionModel?: string
+  /**
+   * Spend cap in USD. `null` means no cap; omitted by the UI is treated as the
+   * default ($10). A model with no pricing (`unpricedRequests > 0`) cannot be
+   * stopped on this cap.
+   */
+  maxCostUsd?: number | null
   harness?: HarnessId
+}
+
+export interface LongRunDiscardResult {
+  worktreePath: string
 }
 
 export const INTERFACE_FONT_SCALES = [105, 110, 115] as const
@@ -565,6 +602,8 @@ export interface PrimeWorkApi {
     get(): Promise<LongRunSessionSnapshot | undefined>
     /** What `start` would verify with for this folder, so the panel can show it before committing to a run. */
     detectVerify(cwd: string): Promise<string | undefined>
+    continue(runId: string): Promise<LongRunSessionSnapshot>
+    discard(runId: string): Promise<LongRunDiscardResult>
     onChanged(callback: (snapshot: LongRunSessionSnapshot) => void): () => void
   }
   providers: {

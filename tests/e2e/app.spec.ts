@@ -634,6 +634,9 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(panel).toHaveAttribute('aria-label', 'Long-running task')
     await expect(panel.getByText('Duration', { exact: true })).toBeVisible()
     await expect(panel.getByText('Max iterations', { exact: true })).toBeVisible()
+    await expect(panel.getByText('Spend cap (USD)', { exact: true })).toBeVisible()
+    await expect(panel.getByText('Execution model', { exact: true })).toBeVisible()
+    await expect(panel.getByText(/Stops by /)).toBeVisible()
     await expect(panel.getByText('Where to run', { exact: true })).toBeVisible()
 
     // Verification is inferred by the main process, never typed: the panel only

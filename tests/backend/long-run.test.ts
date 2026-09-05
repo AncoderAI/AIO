@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { LongRunSessionSnapshot, RuntimeInfo } from '../../src/types/api'
+import { addUsage, cacheHitRate, emptyUsage, projectCostUsd, readSessionUsage } from '../../electron/main/long-run/budget'
 import { LongRunService } from '../../electron/main/long-run/service'
 import { detectVerifyCommand } from '../../electron/main/long-run/detect-verify'
 import { readPlanProgress } from '../../electron/main/long-run/plan-file'
@@ -125,10 +126,45 @@ function fakeRuntime(cwd: string, overrides: Partial<RuntimeInfo> = {}): Runtime
 }
 
 interface FakeManager {
-  startUnattended(raw: unknown, approvalModeOverride?: 'write' | 'yolo'): Promise<RuntimeInfo>
+  startUnattended(raw: unknown, approvalModeOverride?: 'write' | 'yolo', extras?: unknown): Promise<RuntimeInfo>
   runPromptToCompletion(runtimeId: unknown, message: unknown, timeoutMs?: number): Promise<RuntimeInfo>
   stop(runtimeId: unknown): Promise<boolean>
   has(runtimeId: string): boolean
+}
+
+function fakeGit(overrides: Partial<{
+  status: () => Promise<{ isRepo: boolean; files: unknown[] }>
+  branch: () => Promise<string>
+  headCommit: () => Promise<string | undefined>
+  commitsSince: () => Promise<number>
+  changedFilesSince: () => Promise<string[]>
+  removeWorktree: (cwd: unknown, path: unknown) => Promise<{ path: string; branch: string }>
+}> = {}) {
+  return {
+    status: async () => ({ isRepo: true, files: [] }),
+    branch: async () => 'longrun/test',
+    headCommit: async () => 'a'.repeat(40),
+    commitsSince: async () => 1,
+    changedFilesSince: async () => ['src/index.ts'],
+    removeWorktree: async (cwd: unknown) => ({ path: String(cwd), branch: 'longrun/test' }),
+    ...overrides,
+  }
+}
+
+async function waitForFinished(service: LongRunService): Promise<LongRunSessionSnapshot> {
+  let latest: LongRunSessionSnapshot | undefined
+  const unsubscribe = service.onDidChange((snapshot) => { latest = snapshot })
+  try {
+    const deadline = Date.now() + 10_000
+    latest = await service.get() ?? latest
+    while (latest?.stopReason === undefined) {
+      if (Date.now() >= deadline) throw new Error('Timed out waiting for condition')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    return latest
+  } finally {
+    unsubscribe()
+  }
 }
 
 // Polls the durable by-session-file lookup rather than the onDidChange push
@@ -359,23 +395,22 @@ describe('LongRunService stop conditions', () => {
     const cwd = tempDir('prime-work-longrun-lookup-')
     const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
     const sessionFile = join(cwd, 'omp-session.jsonl')
+    let releasePrompt: (() => void) | undefined
     const manager: FakeManager = {
       startUnattended: async () => fakeRuntime(cwd, { sessionFile }),
-      runPromptToCompletion: async () => fakeRuntime(cwd),
+      runPromptToCompletion: () => new Promise((resolve) => {
+        releasePrompt = () => resolve(fakeRuntime(cwd, { sessionFile }))
+      }),
       stop: async () => true,
       has: () => true,
     }
-    const git = {
-      status: async () => ({ isRepo: true, files: [] }),
-      branch: async () => 'longrun/test',
-      headCommit: async () => 'a'.repeat(40),
-      commitsSince: async () => 0,
-      changedFilesSince: async () => [],
-    }
+    const git = fakeGit({ commitsSince: async () => 0, changedFilesSince: async () => [] })
     const service = new LongRunService(manager as never, git as never)
     expect(service.getForSession(sessionFile)).toBeUndefined()
     await service.start({ cwd, prompt: 'do the thing', verifyCommand: pass, budgetMs: 5 * 60_000, maxIterations: 1 })
+    await waitUntil(() => service.getForSession(sessionFile) !== undefined)
     expect(service.getForSession(sessionFile)?.stopReason).toBeUndefined()
+    releasePrompt?.()
     await waitForStop(service, sessionFile)
     expect(service.getForSession(sessionFile)?.stopReason).toBe('budget')
   })
@@ -440,5 +475,282 @@ describe('LongRunService without a caller-supplied verify command', () => {
     expect(finished.iteration).toBe(1)
     expect(finished.verifyCommand).toBeUndefined()
     expect(finished.lastVerifyPassed).toBeUndefined()
+  })
+})
+
+describe('readSessionUsage', () => {
+  it('sums assistant usage from both flat and nested OMP JSONL shapes', async () => {
+    const dir = tempDir('prime-work-budget-jsonl-')
+    const sessionFile = join(dir, 'session.jsonl')
+    writeFileSync(sessionFile, [
+      '{"type":"message","role":"user","usage":{"input":9,"output":0,"cost":{"total":1}}}',
+      '{"type":"message","role":"assistant","usage":{"input":100,"output":40,"cacheRead":20,"cacheWrite":5,"cost":{"total":1.25}}}',
+      'not json',
+      JSON.stringify({
+        type: 'message',
+        message: {
+          role: 'assistant',
+          usage: { input: 10, output: 5, cacheRead: 80, cacheWrite: 0, cost: { total: 0.5 } },
+        },
+      }),
+      '',
+    ].join('\n'))
+
+    const usage = await readSessionUsage(sessionFile)
+    expect(usage).toEqual({
+      costUsd: 1.75,
+      inputTokens: 110,
+      outputTokens: 45,
+      cacheReadTokens: 100,
+      cacheWriteTokens: 5,
+      unpricedRequests: 0,
+    })
+    expect(cacheHitRate(usage)).toBeCloseTo(100 / 210)
+    expect(addUsage(usage, emptyUsage())).toEqual(usage)
+    expect(projectCostUsd(usage, 1_000, 2_000)).toBeCloseTo(3.5)
+  })
+
+  it('counts requests without a cost object as unpriced and treats a missing file as zero', async () => {
+    const dir = tempDir('prime-work-budget-unpriced-')
+    const sessionFile = join(dir, 'session.jsonl')
+    writeFileSync(sessionFile, `${JSON.stringify({
+      type: 'message',
+      role: 'assistant',
+      usage: { input: 12, output: 3, cacheRead: 0, cacheWrite: 0 },
+    })}\n`)
+    expect(await readSessionUsage(sessionFile)).toEqual({
+      costUsd: 0,
+      inputTokens: 12,
+      outputTokens: 3,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      unpricedRequests: 1,
+    })
+    expect(await readSessionUsage(join(dir, 'missing.jsonl'))).toEqual(emptyUsage())
+    expect(cacheHitRate(emptyUsage())).toBeUndefined()
+    expect(projectCostUsd(emptyUsage(), 1_000, 2_000)).toBeUndefined()
+  })
+})
+
+describe('LongRunService fresh runtime loop', () => {
+  it('starts and stops a new runtime each iteration, passing extras and the execution model from round 2', async () => {
+    const cwd = tempDir('prime-work-longrun-fresh-')
+    const playbook = join(cwd, 'playbook.md')
+    writeFileSync(playbook, 'follow the playbook\n')
+    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const starts: Array<{ raw: { cwd?: string; model?: string }; extras: { noTitle?: boolean; evictIdle?: boolean; appendSystemPromptPath?: string } | undefined }> = []
+    const stops: string[] = []
+    let n = 0
+    const titles: string[] = []
+    const manager: FakeManager = {
+      startUnattended: async (raw, _mode, extras) => {
+        n += 1
+        starts.push({ raw: raw as { cwd?: string; model?: string }, extras: extras as typeof starts[number]['extras'] })
+        return fakeRuntime(cwd, { runtimeId: `rt-${n}`, sessionFile: join(cwd, `session-${n}.jsonl`) })
+      },
+      runPromptToCompletion: async (runtimeId) => fakeRuntime(cwd, { runtimeId: String(runtimeId) }),
+      stop: async (runtimeId) => { stops.push(String(runtimeId)); return true },
+      has: () => true,
+    }
+    const service = new LongRunService(manager as never, fakeGit() as never, {
+      playbookPath: playbook,
+      renameSession: async (_path, title) => { titles.push(title); return true },
+    })
+    await service.start({
+      cwd, prompt: 'ship the feature', verifyCommand: pass, budgetMs: 5 * 60_000, maxIterations: 2,
+      model: 'planner-model', executionModel: 'cheap-model',
+    })
+    const finished = await waitForFinished(service)
+    expect(finished.stopReason).toBe('budget')
+    expect(finished.budgetKind).toBe('iterations')
+    expect(finished.maxCostUsd).toBe(10)
+    expect(starts).toHaveLength(2)
+    expect(stops).toEqual(['rt-1', 'rt-2'])
+    expect(starts[0].raw.model).toBe('planner-model')
+    expect(starts[1].raw.model).toBe('cheap-model')
+    expect(starts[0].extras).toMatchObject({ noTitle: true, evictIdle: false, appendSystemPromptPath: playbook })
+    expect(titles).toEqual(['ship the feature · 第 1 轮', 'ship the feature · 第 2 轮'])
+    expect(service.getForSession(join(cwd, 'session-1.jsonl'))?.runId).toBe(finished.runId)
+    expect(service.getForSession(join(cwd, 'session-2.jsonl'))?.runId).toBe(finished.runId)
+  })
+
+  it('heals a single runtime crash and stops after two consecutive failures', async () => {
+    const cwd = tempDir('prime-work-longrun-heal-')
+    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    let startCalls = 0
+    const manager: FakeManager = {
+      startUnattended: async () => {
+        startCalls += 1
+        if (startCalls === 1) throw new Error('spawn failed')
+        return fakeRuntime(cwd, { runtimeId: `rt-${startCalls}`, sessionFile: join(cwd, `session-${startCalls}.jsonl`) })
+      },
+      runPromptToCompletion: async () => fakeRuntime(cwd),
+      stop: async () => true,
+      has: () => true,
+    }
+    const healed = new LongRunService(manager as never, fakeGit({
+      commitsSince: async () => 0,
+      changedFilesSince: async () => [],
+    }) as never)
+    await healed.start({ cwd, prompt: 'heal', verifyCommand: pass, budgetMs: 5 * 60_000, maxIterations: 20 })
+    const recovered = await waitForFinished(healed)
+    expect(recovered.stopReason).toBe('no-progress')
+    expect(recovered.iteration).toBeGreaterThanOrEqual(3)
+    expect(startCalls).toBeGreaterThan(1)
+
+    const cwd2 = tempDir('prime-work-longrun-doublefail-')
+    const pass2 = scriptFile(cwd2, 'verify.sh', 'exit 0\n')
+    const failing: FakeManager = {
+      startUnattended: async () => { throw new Error('spawn failed') },
+      runPromptToCompletion: async () => fakeRuntime(cwd2),
+      stop: async () => true,
+      has: () => true,
+    }
+    const doomed = new LongRunService(failing as never, fakeGit() as never)
+    await doomed.start({ cwd: cwd2, prompt: 'fail', verifyCommand: pass2, budgetMs: 5 * 60_000, maxIterations: 20 })
+    const stopped = await waitForFinished(doomed)
+    expect(stopped.stopReason).toBe('runtime-failure')
+    expect(stopped.iteration).toBe(2)
+  })
+
+  it('stops on the spend cap after summing the iteration session file', async () => {
+    const cwd = tempDir('prime-work-longrun-cost-')
+    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const sessionFile = join(cwd, 'session.jsonl')
+    const manager: FakeManager = {
+      startUnattended: async () => {
+        writeFileSync(sessionFile, `${JSON.stringify({
+          type: 'message',
+          role: 'assistant',
+          usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: { total: 2.5 } },
+        })}\n`)
+        return fakeRuntime(cwd, { sessionFile })
+      },
+      runPromptToCompletion: async () => fakeRuntime(cwd, { sessionFile }),
+      stop: async () => true,
+      has: () => true,
+    }
+    const service = new LongRunService(manager as never, fakeGit() as never)
+    await service.start({ cwd, prompt: 'spend', verifyCommand: pass, budgetMs: 5 * 60_000, maxIterations: 20, maxCostUsd: 1 })
+    const finished = await waitForFinished(service)
+    expect(finished.stopReason).toBe('cost-budget')
+    expect(finished.costUsd).toBe(2.5)
+    expect(finished.iteration).toBe(1)
+
+    const persisted = JSON.parse(await readFile(join(cwd, '.ancoder', 'status.json'), 'utf8')) as { prompt: string; costUsd: number }
+    expect(persisted.prompt).toBe('spend')
+    expect(persisted.costUsd).toBe(2.5)
+  })
+
+  it('does not stop on spend when the model has no pricing', async () => {
+    const cwd = tempDir('prime-work-longrun-unpriced-cap-')
+    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const sessionFile = join(cwd, 'session.jsonl')
+    const manager: FakeManager = {
+      startUnattended: async () => {
+        writeFileSync(sessionFile, `${JSON.stringify({
+          type: 'message',
+          role: 'assistant',
+          usage: { input: 100, output: 20 },
+        })}\n`)
+        return fakeRuntime(cwd, { sessionFile })
+      },
+      runPromptToCompletion: async () => fakeRuntime(cwd, { sessionFile }),
+      stop: async () => true,
+      has: () => true,
+    }
+    const service = new LongRunService(manager as never, fakeGit() as never)
+    await service.start({ cwd, prompt: 'unpriced', verifyCommand: pass, budgetMs: 5 * 60_000, maxIterations: 1, maxCostUsd: 0.01 })
+    const finished = await waitForFinished(service)
+    expect(finished.stopReason).toBe('budget')
+    expect(finished.unpricedRequests).toBeGreaterThan(0)
+  })
+
+  it('restores an unfinished status.json as interrupted and continues from disk settings', async () => {
+    const cwd = tempDir('prime-work-longrun-restore-')
+    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const pointerPath = join(cwd, 'long-run-active.json')
+    const sessionFile = join(cwd, 'session.jsonl')
+    mkdirSync(join(cwd, '.ancoder'))
+    const runId = '11111111-1111-1111-1111-111111111111'
+    writeFileSync(join(cwd, '.ancoder', 'status.json'), `${JSON.stringify({
+      runId,
+      iteration: 3,
+      maxIterations: 20,
+      startedAt: new Date().toISOString(),
+      budgetMs: 5 * 60_000,
+      elapsedMs: 60_000,
+      worktreePath: cwd,
+      branch: 'longrun/test',
+      commits: 1,
+      costUsd: 1.25,
+      inputTokens: 10,
+      outputTokens: 4,
+      cacheReadTokens: 2,
+      cacheWriteTokens: 1,
+      unpricedRequests: 0,
+      maxCostUsd: 10,
+      prompt: 'keep going',
+      sessionFiles: [sessionFile],
+      currentSessionFile: sessionFile,
+      verifyCommand: pass,
+      executionModel: 'cheap-model',
+      model: 'planner-model',
+    }, null, 2)}\n`)
+    writeFileSync(pointerPath, `${JSON.stringify({ worktreePath: cwd, runId })}\n`)
+
+    const manager: FakeManager = {
+      startUnattended: async () => fakeRuntime(cwd),
+      runPromptToCompletion: async () => fakeRuntime(cwd),
+      stop: async () => true,
+      has: () => true,
+    }
+    const restoredService = new LongRunService(manager as never, fakeGit() as never, { pointerPath })
+    const restored = await restoredService.restore()
+    expect(restored?.stopReason).toBe('interrupted')
+    expect(restored?.costUsd).toBe(1.25)
+    expect(JSON.parse(await readFile(join(cwd, '.ancoder', 'status.json'), 'utf8')).stopReason).toBe('interrupted')
+
+    await restoredService.continue(runId)
+    const continued = await waitForFinished(restoredService)
+    expect(continued.stopReason).toBeDefined()
+    expect(continued.stopReason).not.toBe('interrupted')
+  })
+
+  it('discards a longrun/ worktree and refuses any other branch', async () => {
+    const cwd = tempDir('prime-work-longrun-discard-')
+    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const removed: Array<{ cwd: unknown; path: unknown }> = []
+    const manager: FakeManager = {
+      startUnattended: async () => fakeRuntime(cwd),
+      runPromptToCompletion: async () => fakeRuntime(cwd),
+      stop: async () => true,
+      has: () => true,
+    }
+    const git = fakeGit({
+      removeWorktree: async (worktreeCwd, path) => {
+        removed.push({ cwd: worktreeCwd, path })
+        return { path: String(path), branch: 'longrun/test' }
+      },
+    })
+    const service = new LongRunService(manager as never, git as never)
+    const started = await service.start({ cwd, prompt: 'discard me', verifyCommand: pass, budgetMs: 5 * 60_000, maxIterations: 1 })
+    const finished = await waitForFinished(service)
+    expect(finished.stopReason).toBe('budget')
+    await expect(service.discard(started.runId)).resolves.toEqual({ worktreePath: cwd })
+    expect(removed).toEqual([{ cwd, path: cwd }])
+
+    const other = tempDir('prime-work-longrun-discard-main-')
+    const blockedManager: FakeManager = {
+      startUnattended: async () => fakeRuntime(other),
+      runPromptToCompletion: async () => fakeRuntime(other),
+      stop: async () => true,
+      has: () => true,
+    }
+    const blockedGit = fakeGit({ branch: async () => 'main' })
+    const blocked = new LongRunService(blockedManager as never, blockedGit as never)
+    await blocked.start({ cwd: other, prompt: 'stay', verifyCommand: scriptFile(other, 'verify.sh', 'exit 0\n'), budgetMs: 5 * 60_000, maxIterations: 1 })
+    const stayed = await waitForFinished(blocked)
+    await expect(blocked.discard(stayed.runId)).rejects.toThrow(/longrun\//)
   })
 })

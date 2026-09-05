@@ -196,4 +196,15 @@ describe('MacBackgroundController', () => {
     controller.applySettings(enabled, previous)
     expect(electron.trays[0].destroy).toHaveBeenCalledOnce()
   })
+
+  it('applies a remembered tooltip when the tray is created later', () => {
+    const { controller, setSettings } = makeController()
+    controller.setToolTip('Long-run · round 2 · 3m · $0.10')
+    const previous = defaultSettings()
+    const enabled = { ...previous, keepRunningInBackground: true }
+    setSettings(enabled)
+    controller.applySettings(previous, enabled)
+    expect(electron.trays).toHaveLength(1)
+    expect(electron.trays[0].setToolTip).toHaveBeenCalledWith('Long-run · round 2 · 3m · $0.10')
+  })
 })

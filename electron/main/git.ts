@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import type { GitDiff, GitFileChange, GitStatus, GitWorktree, ProcessOutcome } from '../../src/types/api'
 import { restrictedGitEnvironment, runProcess, type ProcessResult } from './process-utils'
@@ -381,6 +382,27 @@ export async function createGitWorktree(cwd: string, targetPath: string, branchV
   requireProcessSuccess('Git worktree creation', result)
 }
 
+function canonicalPath(path: string): string {
+  try { return realpathSync(path) } catch { return resolve(path) }
+}
+
+/** Caller must authorize cwd. Only longrun/ branches may be discarded this way. */
+export async function removeGitWorktree(cwd: string, worktreePathValue: unknown): Promise<{ path: string; branch: string }> {
+  const repositoryRoot = await inspectRepositoryRoot(cwd)
+  const worktreePath = canonicalPath(requireString(worktreePathValue, 'worktree path', { min: 1, max: 4096 }))
+  const worktrees = await listGitWorktrees(repositoryRoot)
+  const target = worktrees.find((worktree) => canonicalPath(worktree.path) === worktreePath)
+  if (!target) throw new Error('Worktree is not linked to this Git repository')
+  if (!target.branch?.startsWith('longrun/')) throw new Error('Only longrun/ worktrees can be discarded this way')
+  const other = worktrees.find((worktree) => worktree.path !== target.path)
+  if (!other) throw new Error('The only worktree of a repository cannot be discarded')
+  const remove = await runGit(other.path, ['worktree', 'remove', '--force', '--', target.path], { timeoutMs: 60_000, maxBytes: GIT_WORKTREE_OUTPUT_LIMIT })
+  requireProcessSuccess('Git worktree removal', remove)
+  const dropped = await runGit(other.path, ['branch', '-D', '--', target.branch], { timeoutMs: 15_000, maxBytes: 64 * 1024 })
+  requireProcessSuccess('Git branch deletion', dropped)
+  return { path: target.path, branch: target.branch }
+}
+
 export class GitService {
   constructor(private readonly authorizeCwd: (cwd: string) => Promise<string>) {}
 
@@ -451,6 +473,14 @@ export class GitService {
       if (paths.length >= GIT_STATUS_ENTRY_LIMIT) break
     }
     return paths
+  }
+
+  /** Drops a longrun/ worktree and its branch. The worktree path must already be authorized. */
+  async removeWorktree(cwdValue: unknown, worktreePathValue: unknown): Promise<{ path: string; branch: string }> {
+    const cwd = await this.repositoryCwd(requireString(cwdValue, 'cwd', { min: 1, max: 4096 }))
+    const worktreePath = resolve(requireString(worktreePathValue, 'worktree path', { min: 1, max: 4096 }))
+    await this.authorizeCwd(worktreePath)
+    return removeGitWorktree(cwd, worktreePath)
   }
 
   async status(cwdValue: unknown): Promise<GitStatus> {

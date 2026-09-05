@@ -230,10 +230,19 @@ L1 必须全部实现。前四条是我们自己推导的，后三条来自 `fra
 | 阶段 | 内容 | 退出条件 |
 | --- | --- | --- |
 | **L1** | 循环引擎 + 七个停止条件 + worktree 隔离 + 预算面板 + 摘要卡 + `powerSaveBlocker` + 审批单次覆盖 | 能安全跑满 2 小时不烧穿；跑歪了能一键丢弃回到起点 |
-| **L2** | 接 `--plan-yolo-into` / `--prewalk` 做规划-执行模型分离；接 `omp stats --json` 做成本硬上限 | 同一任务的 token 成本相对 L1 有可测量的下降 |
+| **L2** | 规划/执行模型按轮分离 + 花费硬上限（部分完成：用现有 `--model` 与会话 JSONL，不接 `--plan-yolo-into` / `omp stats`） | 同一任务的 token 成本相对 L1 有可测量的下降 |
 | **L3** | `--advisor` 或 `reviewer` agent 做每轮复核；摘要卡升级为可读的工作报告 | 停滞类停止的占比下降 |
 
-L1 之外的都不做：多任务队列、cron 重复、定时启动。
+L1 之外的都不做：多任务队列、cron 重复、定时启动。合盖 2 小时不中断、以及用便宜模型跑满 5 小时 / 40 轮对照摘要卡花费，仍须人工实测。
+
+### 6.1 已落地决策（D1–D6）
+
+- **D1** 每轮全新 runtime（`startUnattended → runPromptToCompletion → stop`），不是同一 runtime 内 `new_session`。进程崩溃可自愈；可按轮改 argv。
+- **D2** 第 1 轮用 Composer 当前模型写 plan；第 ≥2 轮用面板「执行模型」（默认与当前相同）。不接 `--smol` / `--plan-yolo-into`。
+- **D3** 成本来自各轮会话 JSONL 的 assistant `usage`/`cost`，不是 `omp stats`。
+- **D4** 花费硬上限默认 $10，命中 → `stopReason: 'cost-budget'`；清空字段则不封顶。无定价模型计入 `unpricedRequests`，不按花费停。
+- **D5** 剧本走 `--append-system-prompt` 指向 `assets/omp-skills/long-run/iteration-playbook.md`，不是 discovery skill。user prompt 只带任务 + 轮次。
+- **D6** 恢复 = 接着跑：`status.json` + `userData/long-run-active.json` 指针；App 启动 `restore()` 标为 `interrupted`，摘要卡「接着跑」用盘上设置重新 `start()`。不做后台守护进程。
 
 ---
 
@@ -261,7 +270,7 @@ L1 之外的都不做：多任务队列、cron 重复、定时启动。
 | 批次 | 对应 cursor 插件 | 内容 | 状态 |
 | --- | --- | --- | --- |
 | 1 | `cursor-sdk` | `omp-headless` 参考 skill（无头 print/JSON 模式、模型角色路由、task 子代理、Bun SDK、skill/extension 打包），随应用分发 | ✅ 已交付，`assets/omp-skills/skills/omp-headless/` |
-| 2 | — | 把 L1 每轮硬编码在 `service.ts` 里的固定 prompt 外置成剧本 skill；顺带把「所有迭代复用同一 runtime」改成「每轮 `new_session`」——这是最直接对着 token 顾虑的改动，`new_session` 已在 OMP 命令白名单里 | 未开始 |
+| 2 | — | 把 L1 每轮硬编码在 `service.ts` 里的固定 prompt 外置成剧本（`--append-system-prompt`，不是 discovery skill）；顺带把「所有迭代复用同一 runtime」改成「每轮全新 runtime」（D1，不是 `new_session`） | ✅ 已交付：`assets/omp-skills/long-run/iteration-playbook.md`，`LongRunService.runLoop` 每轮 spawn/stop |
 | 3 | `orchestrate` | PTC 扇出脚本 + skill：AI 只写 `plan.json`，脚本拥有 spawn/wait/handoff 循环，中间过程不回流给模型 | 未开始 |
 | 4 | `cursor-team-kit` | 每轮迭代里被调用的验收/发布小 skill（对标 `verify-this`/`fix-ci`/`review-and-ship`） | 未开始 |
 

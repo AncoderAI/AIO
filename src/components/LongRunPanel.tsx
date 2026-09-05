@@ -1,6 +1,6 @@
 import { Hourglass } from 'lucide-react'
-import { useEffect, useId, useRef, useState } from 'react'
-import type { LongRunStartOptions, ProjectRecord } from '@/types/api'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import type { LongRunStartOptions, PrimeModelDescriptor, PrimeProviderDescriptor, ProjectRecord } from '@/types/api'
 import { useI18n } from '@/lib/i18n'
 import { IconButton, Modal } from './ui'
 
@@ -15,6 +15,7 @@ const MIN_CUSTOM_MINUTES = 5
 const MAX_CUSTOM_MINUTES = 720
 const MIN_ITERATIONS = 1
 const MAX_ITERATIONS = 200
+const DEFAULT_MAX_COST = '10'
 
 function suggestBranchName(prompt: string): string {
   const now = new Date()
@@ -24,28 +25,31 @@ function suggestBranchName(prompt: string): string {
 }
 
 interface LongRunPanelProps {
-  /** The composer's current draft text; becomes the task prompt. */
   prompt: string
-  /** Active project folder, used only to preview which verification the task will run. */
   cwd?: string
-  /** No project selected, or otherwise unable to start a task right now. */
   disabled?: boolean
-  /** A long-run task is already running (anywhere); only one may run at a time. */
   active?: boolean
+  model?: string
+  modelsByProvider?: ReadonlyMap<string, PrimeModelDescriptor[]>
+  providers?: readonly PrimeProviderDescriptor[]
   onCreateWorktree(branch: string): Promise<ProjectRecord | null>
   onStart(input: LongRunStartOptions): Promise<void>
 }
 
-/** Undefined while the probe is still running; null once it has come back empty. */
 type DetectedVerify = string | null | undefined
 
-export function LongRunPanel({ prompt, cwd, disabled, active, onCreateWorktree, onStart }: LongRunPanelProps) {
+export function LongRunPanel({
+  prompt, cwd, disabled, active, model, modelsByProvider, providers = [],
+  onCreateWorktree, onStart,
+}: LongRunPanelProps) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const [detectedVerify, setDetectedVerify] = useState<DetectedVerify>(undefined)
   const [duration, setDuration] = useState<DurationPreset>('2h')
   const [customMinutes, setCustomMinutes] = useState('120')
   const [maxIterations, setMaxIterations] = useState('20')
+  const [executionModel, setExecutionModel] = useState('')
+  const [maxCost, setMaxCost] = useState(DEFAULT_MAX_COST)
   const [branch, setBranch] = useState(() => suggestBranchName(prompt))
   const [pendingWorktree, setPendingWorktree] = useState<ProjectRecord | null>(null)
   const [phase, setPhase] = useState<'idle' | 'creatingWorktree' | 'starting'>('idle')
@@ -59,9 +63,6 @@ export function LongRunPanel({ prompt, cwd, disabled, active, onCreateWorktree, 
     setError('')
   }, [open, prompt])
 
-  // The user no longer supplies a verify command, so the panel's job is to say
-  // what the main process inferred — including when it found nothing, which
-  // changes how the task can stop.
   useEffect(() => {
     if (!open) return
     const bridge = window.prime
@@ -90,6 +91,12 @@ export function LongRunPanel({ prompt, cwd, disabled, active, onCreateWorktree, 
     : PRESET_BUDGET_MS[duration]
   const iterations = Math.min(MAX_ITERATIONS, Math.max(MIN_ITERATIONS, Number.parseInt(maxIterations, 10) || 0))
   const canSubmit = prompt.trim().length > 0 && !disabled && !active && phase === 'idle'
+  const stopAt = useMemo(() => {
+    const at = new Date(Date.now() + budgetMs)
+    return at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  }, [budgetMs, open])
+  const parsedCost = maxCost.trim() === '' ? null : Number.parseFloat(maxCost)
+  const costValid = parsedCost === null || (Number.isFinite(parsedCost) && parsedCost >= 0 && parsedCost <= 10_000)
 
   const beginSetup = async (): Promise<void> => {
     setError('')
@@ -109,7 +116,15 @@ export function LongRunPanel({ prompt, cwd, disabled, active, onCreateWorktree, 
     if (!pendingWorktree) return
     setPhase('starting')
     try {
-      await onStart({ cwd: pendingWorktree.primaryFolder, prompt, budgetMs, maxIterations: iterations })
+      await onStart({
+        cwd: pendingWorktree.primaryFolder,
+        prompt,
+        budgetMs,
+        maxIterations: iterations,
+        model,
+        executionModel: executionModel || undefined,
+        maxCostUsd: parsedCost,
+      })
       setOpen(false)
       setPendingWorktree(null)
       setPhase('idle')
@@ -120,6 +135,7 @@ export function LongRunPanel({ prompt, cwd, disabled, active, onCreateWorktree, 
   }
 
   const triggerTitle = active ? t('composer.longRun.disabledAlreadyRunning') : t('composer.longRun.triggerAria')
+  const modelOptions = providers.filter((provider) => provider.enabled && (modelsByProvider?.get(provider.id)?.length ?? 0) > 0)
 
   return (
     <div className="long-run-panel" ref={rootRef}>
@@ -154,6 +170,7 @@ export function LongRunPanel({ prompt, cwd, disabled, active, onCreateWorktree, 
                 <option value="5h">{t('composer.longRun.duration5h')}</option>
                 <option value="custom">{t('composer.longRun.durationCustomLabel')}</option>
               </select>
+              <small className="field-help">{t('composer.longRun.stopAt', { time: stopAt })}</small>
             </label>
             {duration === 'custom' ? (
               <label className="field">
@@ -166,12 +183,31 @@ export function LongRunPanel({ prompt, cwd, disabled, active, onCreateWorktree, 
               <input type="number" min={MIN_ITERATIONS} max={MAX_ITERATIONS} value={maxIterations} onChange={(event) => setMaxIterations(event.target.value)} />
             </label>
             <label className="field">
+              <span>{t('composer.longRun.costLabel')}</span>
+              <input type="number" min={0} max={10_000} step={1} value={maxCost} placeholder={t('composer.longRun.costUnlimited')} onChange={(event) => setMaxCost(event.target.value)} />
+              <small className="field-help">{t('composer.longRun.costHint')}</small>
+            </label>
+            <label className="field">
+              <span>{t('composer.longRun.executionModelLabel')}</span>
+              <select value={executionModel} onChange={(event) => setExecutionModel(event.target.value)}>
+                <option value="">{t('composer.longRun.executionModelSame')}</option>
+                {modelOptions.map((provider) => (
+                  <optgroup key={provider.id} label={provider.name}>
+                    {(modelsByProvider?.get(provider.id) ?? []).map((candidate) => (
+                      <option key={candidate.key} value={candidate.key} disabled={!candidate.available}>{candidate.name}</option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+              <small className="field-help">{t('composer.longRun.executionModelHint')}</small>
+            </label>
+            <label className="field">
               <span>{t('composer.longRun.worktreeLabel')}</span>
               <input type="text" value={branch} placeholder={t('composer.longRun.branchPlaceholder')} onChange={(event) => setBranch(event.target.value)} />
               <small className="field-help">{t('composer.longRun.worktreeHint')}</small>
             </label>
             {error ? <p className="long-run-panel__error">{error}</p> : null}
-            <button type="submit" className="button button--primary long-run-panel__submit" disabled={!canSubmit || phase !== 'idle'}>
+            <button type="submit" className="button button--primary long-run-panel__submit" disabled={!canSubmit || !costValid || phase !== 'idle'}>
               {phase === 'creatingWorktree' ? t('composer.longRun.worktreeCreating') : t('composer.longRun.start')}
             </button>
           </form>

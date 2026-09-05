@@ -830,6 +830,9 @@ export const Composer = memo(function Composer({
                 cwd={activeWorktreePath}
                 disabled={disabled}
                 active={longRunActive}
+                model={model}
+                modelsByProvider={modelsByProvider}
+                providers={providers}
                 onCreateWorktree={onCreateLongRunWorktree}
                 onStart={onStartLongRun}
               />

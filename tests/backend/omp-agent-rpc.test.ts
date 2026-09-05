@@ -233,6 +233,21 @@ describe('OMP RPC adapter argv', () => {
     expect(() => OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, approvalMode: 'sometimes' })).toThrow('Invalid approval mode')
   })
 
+  it('adds --no-title and --append-system-prompt only when extras are set', () => {
+    expect(OMP_RPC_ADAPTER.buildStartArgs(baseInput)).not.toContain('--no-title')
+    expect(OMP_RPC_ADAPTER.buildStartArgs(baseInput)).not.toContain('--append-system-prompt')
+    const args = OMP_RPC_ADAPTER.buildStartArgs({
+      ...baseInput,
+      approvalMode: 'yolo',
+      noTitle: true,
+      appendSystemPromptPath: '/app/omp-skills/long-run/iteration-playbook.md',
+    })
+    expect(args).toContain('--no-title')
+    expect(args[args.indexOf('--append-system-prompt') + 1]).toBe('/app/omp-skills/long-run/iteration-playbook.md')
+    expect(args.slice(-2)).not.toEqual(['--approval-mode', 'yolo'])
+    expect(() => OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, appendSystemPromptPath: '--evil' })).toThrow('Invalid append-system-prompt path')
+  })
+
   it('forwards the scoped app extensions', () => {
     const environment = {
       PRIME_WORK_BROWSER_SKILL_PATH: '/skills/browser.md',
@@ -331,6 +346,22 @@ describe('OMP RPC handshake', () => {
     await waitUntil(() => events.some((event) => event.type === 'fake_argv'))
     const argv = (events.find((event) => event.type === 'fake_argv') as { argv: string[] }).argv
     expect(argv).not.toContain('--approval-mode')
+  })
+
+  it('passes long-run extras through startUnattended without exposing them on start()', async () => {
+    const fake = fakeOmpAgent()
+    const manager = ompManager(fake.executable)
+    const events: Array<Record<string, unknown>> = []
+    manager.setEventSink(({ event }) => events.push(event))
+    const playbook = join(fake.cwd, 'playbook.md')
+    writeFileSync(playbook, 'playbook\n')
+
+    await manager.startUnattended({ cwd: fake.cwd }, 'yolo', { noTitle: true, appendSystemPromptPath: playbook, evictIdle: false })
+    await waitUntil(() => events.some((event) => event.type === 'fake_argv'))
+    const argv = (events.find((event) => event.type === 'fake_argv') as { argv: string[] }).argv
+    expect(argv).toContain('--no-title')
+    expect(argv[argv.indexOf('--append-system-prompt') + 1]).toBe(playbook)
+    expect(argv).toContain('--approval-mode')
   })
 
   it('uses the real capped catalog for scheduled validation, launch, and set_model', async () => {

@@ -14,6 +14,10 @@ export interface HarnessStartArgsInput {
   thinking?: string
   /** OMP-only approval override; ignored by harnesses without the flag. */
   approvalMode?: string
+  /** Skip OMP's extra title-generation call. Long-run iterations set this so the caller can name the session itself. */
+  noTitle?: boolean
+  /** Absolute path whose contents are appended to the system prompt (omp `--append-system-prompt`). */
+  appendSystemPromptPath?: string
   environment: NodeJS.ProcessEnv
 }
 
@@ -91,6 +95,11 @@ export const OMP_RPC_ADAPTER: HarnessRpcAdapter = {
     if (input.approvalMode !== undefined) {
       if (!OMP_APPROVAL_MODES.has(input.approvalMode)) throw new TypeError('Invalid approval mode')
       args.push('--approval-mode', input.approvalMode)
+    }
+    if (input.noTitle) args.push('--no-title')
+    if (input.appendSystemPromptPath) {
+      if (unsafeArgValue(input.appendSystemPromptPath)) throw new TypeError('Invalid append-system-prompt path')
+      args.push('--append-system-prompt', input.appendSystemPromptPath)
     }
     // OMP has no --skill flag: app capabilities are injected as explicit,
     // self-contained extensions while normal OMP skills remain discovery-based.

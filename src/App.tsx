@@ -114,6 +114,7 @@ export default function App() {
   const { toast, setToast } = useToast()
   const [changesCardDismissed, setChangesCardDismissed] = useState(false)
   const [liveLongRun, setLiveLongRun] = useState<LongRunSessionSnapshot | null>(null)
+  const [dismissedLongRunId, setDismissedLongRunId] = useState<string | null>(null)
   const submissionAdmissionRef = useRef(createSingleFlightAdmission())
   const queuedFlushRef = useRef(false)
   const gitRequestRef = useRef(0)
@@ -138,7 +139,10 @@ export default function App() {
     if (!bridge) return
     let cancelled = false
     void bridge.longRun.get().then((snapshot) => { if (!cancelled) setLiveLongRun(snapshot ?? null) })
-    const unsubscribe = bridge.longRun.onChanged((snapshot) => setLiveLongRun(snapshot))
+    const unsubscribe = bridge.longRun.onChanged((snapshot) => {
+      setLiveLongRun(snapshot)
+      setDismissedLongRunId((current) => current && current !== snapshot.runId ? null : current)
+    })
     return () => { cancelled = true; unsubscribe() }
   }, [bridge])
   useEffect(() => {
@@ -207,7 +211,11 @@ export default function App() {
   // sessions:list only refreshes on session-file writes, which pause between
   // a long-run task's turns; the live long-run push fills that gap while it
   // names the session currently being viewed.
-  const activeLongRun = activeSession?.longRun && liveLongRun?.runId === activeSession.longRun.runId ? liveLongRun : activeSession?.longRun
+  const activeLongRun = (() => {
+    const candidate = liveLongRun ?? activeSession?.longRun
+    if (!candidate || candidate.runId === dismissedLongRunId) return undefined
+    return candidate
+  })()
   const longRunActive = Boolean(liveLongRun && !liveLongRun.stopReason)
   const terminalSessionKey = workspace.activeSessionId
     ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}`
@@ -401,12 +409,35 @@ export default function App() {
   const startLongRun = useCallback(async (input: LongRunStartOptions) => {
     if (!bridge) return
     const snapshot = await bridge.longRun.start(input)
+    setDismissedLongRunId(null)
     setLiveLongRun(snapshot)
   }, [bridge])
   const stopLongRun = useCallback(async () => {
     if (!bridge) return
     await bridge.longRun.stop()
   }, [bridge])
+  const continueLongRun = useCallback(async (runId: string) => {
+    if (!bridge) return
+    try {
+      const snapshot = await bridge.longRun.continue(runId)
+      setDismissedLongRunId(null)
+      setLiveLongRun(snapshot)
+    } catch (error) { reportError(error) }
+  }, [bridge, reportError])
+  const discardLongRun = useCallback(async (runId: string, worktreeHint?: string) => {
+    if (!bridge) return
+    try {
+      const result = await bridge.longRun.discard(runId)
+      const project = projects.find((item) => item.primaryFolder === result.worktreePath || item.primaryFolder === worktreeHint)
+      if (project) await removeProject(project)
+      setLiveLongRun(null)
+      setDismissedLongRunId(runId)
+    } catch (error) { reportError(error) }
+  }, [bridge, projects, removeProject, reportError])
+  const openLongRunIteration = useCallback((filePath: string) => {
+    const session = sessions.find((candidate) => candidate.filePath === filePath)
+    if (session) void selectSession(session)
+  }, [selectSession, sessions])
   const closeTerminal = useCallback((id: string) => {
     terminalDrawerRefs.current.delete(id)
     setTerminalSessions((current) => current.filter((terminal) => terminal.id !== id))
@@ -505,7 +536,18 @@ export default function App() {
           <main className="conversation-pane">
             <Suspense fallback={<LoadingPanel label="conversation" />}><Transcript key={workspace.activeSessionId ?? 'new-session'} messages={workspace.messages} git={git} harness={activeHarness} loading={workspace.loadingSession} active={busy || activeSession?.status === 'running'} showReasoning={settingsState.settings.showReasoningSummaries} showTools={settingsState.settings.showToolCalls} onOpenChanges={openChanges} onSuggestion={(prompt) => { void sendPrompt(prompt).catch(() => undefined) }} suggestionsDisabled={!activeProject || workspace.loadingSession || submitting} showPinnedChanges={false} bottomDockHasChanges={Boolean(git.files.length && settingsState.settings.showFileChangesPopup && !changesCardDismissed)} queuedMessageCount={queuedMessages.length} onOpenSessionReference={(sessionId, harness) => { const session = sessions.find((candidate) => candidate.id === sessionId && candidate.harness === harness && !candidate.archived && candidate.depth === 0); if (session) void selectSession(session); else setToast(t('app.toast.referencedSessionUnavailable')) }} skills={pluginSkills.skills} /></Suspense>
             <div className="conversation-bottom-dock">
-              {activeLongRun ? <LongRunSummary snapshot={activeLongRun} onOpenChanges={openChanges} onStop={stopLongRun} onDismiss={activeLongRun.stopReason ? () => setChangesCardDismissed(true) : undefined} /> : null}
+              {activeLongRun ? <LongRunSummary
+                snapshot={activeLongRun}
+                onOpenChanges={openChanges}
+                onStop={stopLongRun}
+                onDismiss={activeLongRun.stopReason ? () => { setLiveLongRun(null); setDismissedLongRunId(activeLongRun.runId) } : undefined}
+                onContinue={activeLongRun.stopReason && activeLongRun.stopReason !== 'completed' ? () => continueLongRun(activeLongRun.runId) : undefined}
+                onDiscard={activeLongRun.stopReason && activeLongRun.branch.startsWith('longrun/') ? () => discardLongRun(activeLongRun.runId, activeLongRun.worktreePath) : undefined}
+                onOpenIteration={activeLongRun.currentSessionFile ? () => {
+                  const file = activeLongRun.currentSessionFile
+                  if (file) openLongRunIteration(file)
+                } : undefined}
+              /> : null}
               {!activeLongRun && git.files.length && settingsState.settings.showFileChangesPopup && !changesCardDismissed ? <ChangesCard git={git} onOpenChanges={openChanges} onClose={() => setChangesCardDismissed(true)} /> : null}
               <Composer key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy} submitting={submitting} loading={workspace.loadingSession} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} onCreateLongRunWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createLongRunWorktree : undefined} onStartLongRun={bridge ? startLongRun : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={terminalSelection} getTerminalContext={() => activeTerminalSession ? terminalDrawerRefs.current.get(activeTerminalSession.id)?.readSelectionContext() : undefined} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendPrompt} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={() => { if (activeTerminalSession) terminalDrawerRefs.current.get(activeTerminalSession.id)?.clearSelection() }} />
             </div>

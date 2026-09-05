@@ -18,6 +18,18 @@ export interface ProviderCatalog {
   capabilities(provider: string | undefined, modelId: string | undefined): Promise<PrimeModelDescriptor | undefined>
 }
 
+/** Same-process-only spawn flags for unattended children. Not part of the renderer `agent:start` schema. */
+export interface UnattendedStartExtras {
+  noTitle?: boolean
+  appendSystemPromptPath?: string
+  /**
+   * When false, a new unattended runtime will not stop an existing idle
+   * interactive session. Defaults to true for ordinary `start()` so the
+   * resident-process cap stays in force.
+   */
+  evictIdle?: boolean
+}
+
 export class AgentRpcManager {
   private readonly runtimes = new Map<string, RpcRuntime>()
   private readonly startingRuntimes = new Set<string>()
@@ -67,18 +79,23 @@ export class AgentRpcManager {
   }
 
   /**
-   * Internal scheduler entrypoint: unattended children must never expose
-   * UI-blocking tools. `approvalModeOverride` is a plain TS parameter, never a
-   * field inside the validated `raw` options object, so it can only be
-   * supplied by a trusted same-process caller (the long-run loop) — it is not
-   * reachable through the renderer-facing `agent:start` IPC channel, which
-   * calls `start()` without a third argument.
+   * Same-process-only flags for an unattended spawn. Never accepted on the
+   * renderer-facing `agent:start` IPC path, which calls `start()` without them.
    */
-  async startUnattended(raw: unknown, approvalModeOverride?: 'write' | 'yolo'): Promise<RuntimeInfo> {
-    return this.startWithMode(raw, false, approvalModeOverride)
+  async startUnattended(
+    raw: unknown,
+    approvalModeOverride?: 'write' | 'yolo',
+    extras?: UnattendedStartExtras,
+  ): Promise<RuntimeInfo> {
+    return this.startWithMode(raw, false, approvalModeOverride, extras)
   }
 
-  private async startWithMode(raw: unknown, interactive: boolean, approvalModeOverride?: 'write' | 'yolo'): Promise<RuntimeInfo> {
+  private async startWithMode(
+    raw: unknown,
+    interactive: boolean,
+    approvalModeOverride?: 'write' | 'yolo',
+    extras?: UnattendedStartExtras,
+  ): Promise<RuntimeInfo> {
     this.requireOpen()
     const executable = resolveExecutable(this.executable)
     if (!executable) throw new Error(`${this.adapter.agentName} executable was not found`)
@@ -122,6 +139,8 @@ export class AgentRpcManager {
         modelId,
         thinking,
         approvalMode: approvalModeOverride ?? this.approvalMode(),
+        noTitle: extras?.noTitle,
+        appendSystemPromptPath: extras?.appendSystemPromptPath,
         environment: runtimeEnvironment,
       })
       runtime = await this.admitRuntime(() => {
@@ -144,7 +163,7 @@ export class AgentRpcManager {
         // concurrent settings refresh cannot mistake this child for a new one.
         this.runtimeEnvironmentRevisions.set(created.runtimeId, runtimeEnvironmentRevision)
         return created
-      })
+      }, extras?.evictIdle !== false)
       if (runtimeEnvironmentRevision < this.runtimeEnvironmentRevision) void this.retireWhenIdle(runtime)
       await runtime.handshake()
       await this.decorate(runtime)
@@ -336,7 +355,7 @@ export class AgentRpcManager {
     if (this.closed) throw new Error(`${this.adapter.agentName} manager is shutting down`)
   }
 
-  private async admitRuntime(createRuntime: () => RpcRuntime): Promise<RpcRuntime> {
+  private async admitRuntime(createRuntime: () => RpcRuntime, evictIdle = true): Promise<RpcRuntime> {
     let releaseAdmission!: () => void
     const previousAdmission = this.runtimeAdmission
     this.runtimeAdmission = new Promise<void>((resolveAdmission) => { releaseAdmission = resolveAdmission })
@@ -346,10 +365,14 @@ export class AgentRpcManager {
       // A new session replaces the oldest safely idle child instead of
       // accumulating resident processes. Busy, queued, compacting, and
       // still-starting runtimes remain alive, with no numeric concurrency cap.
-      const idle = [...this.runtimes.values()].find((runtime) => this.isIdle(runtime))
-      if (idle) {
-        const stopped = await idle.stop()
-        if (stopped && this.runtimes.get(idle.runtimeId) === idle) this.runtimes.delete(idle.runtimeId)
+      // Long-run iterations pass evictIdle=false so a daytime idle chat is not
+      // killed every round.
+      if (evictIdle) {
+        const idle = [...this.runtimes.values()].find((runtime) => this.isIdle(runtime))
+        if (idle) {
+          const stopped = await idle.stop()
+          if (stopped && this.runtimes.get(idle.runtimeId) === idle) this.runtimes.delete(idle.runtimeId)
+        }
       }
       this.requireOpen()
       const runtime = createRuntime()

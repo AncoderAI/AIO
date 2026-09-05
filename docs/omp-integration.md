@@ -18,6 +18,8 @@ This document is the working spec for adding OMP (`omp`, [omp.sh](https://omp.sh
   - model: `--model <provider>/<modelId>` (single flag, unlike Prime's `--provider X --model Y`)
   - thinking: `--thinking <off|minimal|low|medium|high|xhigh|max>`
   - approvals: `--approval-mode <always-ask|write|yolo>` — only passed when the user overrides the default in settings; otherwise OMP's own `~/.omp/agent/config.yml` governs.
+  - title: `--no-title` — long-run iterations skip OMP's extra title-generation call so AncoderWork can name the session itself. Not passed on interactive `agent:start`.
+  - system prompt: `--append-system-prompt <file>` — long-run iterations append `assets/omp-skills/long-run/iteration-playbook.md`. Same-process only; not reachable from renderer `agent:start`.
   - extensions: `-e <path>` for each injected capability extension. Prime Work injects scheduled-task, browser, and session-collaboration extensions, plus the ask-user extension when the universal **Ask user** capability is enabled. No `--skill <path>` flag exists; skills are discovery-based, so Prime Work's browser *skill* is not injected — the OMP browser *extension* carries the tool surface.
 - Paths: agent dir `~/.omp/agent/`; sessions `~/.omp/agent/sessions/<bucket>/<ISO-timestamp>_<uuid>.jsonl` (bucket = scope-basename-hash of cwd); settings `~/.omp/agent/config.yml`; extensions `~/.omp/agent/extensions/`; auth in `~/.omp/agent/agent.db` (SQLite — never touched by Prime Work).
 - Plugins: `omp plugin install <target> --json` installs user-scoped packages under `~/.omp/plugins` by default; project packages live under `<project>/.omp/plugins`. Native skills are discovered from `~/.omp/skills`, project `.omp/skills`, and shared `.agents/skills`. Native MCP files are `~/.omp/agent/mcp.json` and project `.omp/mcp.json`.
@@ -50,7 +52,7 @@ The renderer sends the same command objects it sends today; the OMP command sche
 
 Prime-only commands (`send_message`, heartbeat family, `clone`) are rejected by the OMP schema with a clear error. OMP scheduled tasks do not use heartbeat RPC commands: the injected extension calls a harness-scoped loopback broker, and due work is executed through OMP's normal prompt lifecycle. `prompt` responses may carry `data.agentInvoked === false` (local slash command, no agent turn) and OMP may later push a standalone `prompt_result` frame. No dedicated renderer handling exists or is needed: interactive Prime Work prompts never block on per-prompt turn completion, so a local-only prompt simply completes its request/response cycle, and `prompt_result` frames are forwarded as unknown events the reducer ignores.
 
-The OMP argv contract (`--mode rpc`, `--cwd`, `--resume`, `--model`, `--thinking`, `--approval-mode`, `--extension`) was verified live against omp 17.2.11: `omp --help` lists every long form, and the in-app validation run spawned a runtime with all of them accepted.
+The OMP argv contract (`--mode rpc`, `--cwd`, `--resume`, `--model`, `--thinking`, `--approval-mode`, `--no-title`, `--append-system-prompt`, `--extension`) was verified live against omp 17.2.11: `omp --help` lists every long form, and the in-app validation run spawned a runtime with all of them accepted. `--no-title` and `--append-system-prompt` are used by long-run iterations (omp 18.1.3); they are not passed on interactive `agent:start`.
 
 ### Event normalization (main process, before forwarding)
 
@@ -113,7 +115,7 @@ Same rules as `docs/security.md`, applied to the second harness: argv arrays onl
 ## Bundled reference skill (verified on this machine, omp 18.1.3)
 
 The argv contract above (`--mode rpc`, `--cwd`, `--resume`, `--model`, `--thinking`,
-`--approval-mode`, `--extension`) was verified against omp 17.2.11 and has not been
+`--approval-mode`, `--no-title`, `--append-system-prompt`, `--extension`) was verified against omp 17.2.11 and has not been
 re-verified end-to-end since; treat any flag not covered by this section as unconfirmed
 against the currently installed 18.1.3 until the consistency smoke in
 `docs/ancoder/ITERATION_PLAN.md` §5 exists (tracked as a risk in
