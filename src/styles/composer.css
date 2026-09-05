@@ -126,12 +126,22 @@
 .worktree-picker__create button { height: 29px; padding: 0 9px; border-radius: 6px; color: var(--canvas); background: var(--text); font-size: 10.5px; font-weight: 600; }
 .worktree-picker__create button:disabled { opacity: .45; }
 .worktree-picker__create > span { color: var(--danger); font-size: 9.5px; }
-.long-run-panel { position: relative; min-width: 0; flex: 0 1 auto; }
+/* Deliberately not a positioning context: the menu below is a full form panel
+   that must size and anchor against `.composer__footer`, not against the few
+   dozen pixels of the trigger chip. Same arrangement as `.worktree-picker`. */
+.long-run-panel { min-width: 0; flex: 0 1 auto; }
 .long-run-panel__trigger { cursor: pointer; }
 .long-run-panel__trigger:disabled { opacity: .5; cursor: not-allowed; }
 .long-run-panel__trigger-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.long-run-panel__menu { position: absolute; z-index: 70; right: 0; bottom: calc(100% + 7px); width: min(320px, 100%); padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
+/* Tallest of the composer popovers, and it grows upward into a pane that clips
+   its overflow, so the height is capped against the space above the composer
+   (toolbar + composer + offsets) rather than letting the heading scroll out of
+   the top of the window. */
+.long-run-panel__menu { position: absolute; z-index: 70; right: 0; bottom: calc(100% + 7px); width: min(320px, 100%); max-height: calc(100vh - 200px); padding: 10px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
 .long-run-panel__heading { padding: 0 2px 8px; color: var(--text-tertiary); font-size: 10px; font-weight: 650; letter-spacing: .03em; text-transform: uppercase; }
+.long-run-panel__verify { padding: 7px 8px; border: 1px solid var(--border-subtle); border-radius: 7px; color: var(--text-secondary); background: var(--surface-subtle); font-size: 10.5px; line-height: 1.45; }
+.long-run-panel__verify code { color: var(--text); font-family: "SFMono-Regular", Menlo, monospace; font-size: 10px; overflow-wrap: anywhere; }
+.long-run-panel__verify.is-absent { color: var(--text-tertiary); }
 .long-run-panel__submit { width: 100%; margin-top: 10px; }
 .long-run-panel__error { margin: 8px 0 0; color: var(--danger); font-size: 10.5px; }
 .fast-mode-toggle { height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); background: var(--surface-subtle); font-size: 10.5px; }

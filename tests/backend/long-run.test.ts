@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { LongRunSessionSnapshot, RuntimeInfo } from '../../src/types/api'
 import { LongRunService } from '../../electron/main/long-run/service'
+import { detectVerifyCommand } from '../../electron/main/long-run/detect-verify'
 import { readPlanProgress } from '../../electron/main/long-run/plan-file'
 import { parseVerifyCommand, runVerifyCommand } from '../../electron/main/long-run/verify'
 import { waitUntil } from '../helpers/wait'
@@ -47,6 +48,54 @@ describe('runVerifyCommand', () => {
     const failed = await runVerifyCommand(dir, [fail], 5_000)
     expect(failed.ok).toBe(false)
     expect(failed.output).toContain('boom')
+  })
+})
+
+describe('detectVerifyCommand', () => {
+  it('prefers a test script and runs it through the project\'s own package manager', async () => {
+    const dir = tempDir('prime-work-detect-npm-')
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { lint: 'biome check', test: 'vitest run' } }))
+    expect(await detectVerifyCommand(dir)).toEqual({ command: 'npm run test', source: 'package.json' })
+    writeFileSync(join(dir, 'pnpm-lock.yaml'), '')
+    expect((await detectVerifyCommand(dir))?.command).toBe('pnpm run test')
+  })
+
+  it('walks down the script priority list when there is no test script', async () => {
+    const dir = tempDir('prime-work-detect-fallback-')
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { lint: 'biome check', build: 'tsc' } }))
+    expect((await detectVerifyCommand(dir))?.command).toBe('npm run build')
+  })
+
+  it('recognises project shapes outside npm', async () => {
+    const cargo = tempDir('prime-work-detect-cargo-')
+    writeFileSync(join(cargo, 'Cargo.toml'), '[package]\nname = "x"\n')
+    expect(await detectVerifyCommand(cargo)).toEqual({ command: 'cargo test', source: 'cargo' })
+
+    const go = tempDir('prime-work-detect-go-')
+    writeFileSync(join(go, 'go.mod'), 'module example.com/x\n')
+    expect(await detectVerifyCommand(go)).toEqual({ command: 'go test ./...', source: 'go' })
+
+    const make = tempDir('prime-work-detect-make-')
+    writeFileSync(join(make, 'Makefile'), 'build:\n\tcc main.c\n\ntest:\n\t./run-tests\n')
+    expect(await detectVerifyCommand(make)).toEqual({ command: 'make test', source: 'make' })
+  })
+
+  it('returns null rather than guessing at an unrecognised project', async () => {
+    expect(await detectVerifyCommand(tempDir('prime-work-detect-empty-'))).toBeNull()
+    const brokenManifest = tempDir('prime-work-detect-broken-')
+    writeFileSync(join(brokenManifest, 'package.json'), '{ not json')
+    expect(await detectVerifyCommand(brokenManifest)).toBeNull()
+  })
+
+  // The script *body* is arbitrary shell the project owns; only its *name* ever
+  // reaches the command, so a hostile package.json cannot smuggle operators
+  // past the argv parser that guards every verify run.
+  it('proposes only commands the argv parser accepts, never the script body', async () => {
+    const dir = tempDir('prime-work-detect-parse-')
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'vitest && rm -rf / # $(whoami)' } }))
+    const detected = await detectVerifyCommand(dir)
+    expect(detected?.command).toBe('npm run test')
+    expect(parseVerifyCommand(detected!.command)).toEqual(['npm', 'run', 'test'])
   })
 })
 
@@ -329,5 +378,67 @@ describe('LongRunService stop conditions', () => {
     expect(service.getForSession(sessionFile)?.stopReason).toBeUndefined()
     await waitForStop(service, sessionFile)
     expect(service.getForSession(sessionFile)?.stopReason).toBe('budget')
+  })
+})
+
+describe('LongRunService without a caller-supplied verify command', () => {
+  const fakes = (cwd: string) => ({
+    manager: {
+      startUnattended: async () => fakeRuntime(cwd),
+      runPromptToCompletion: async () => fakeRuntime(cwd),
+      stop: async () => true,
+      has: () => true,
+    } satisfies FakeManager,
+    git: {
+      status: async () => ({ isRepo: true, files: [] }),
+      branch: async () => 'longrun/test',
+      headCommit: async () => 'a'.repeat(40),
+      commitsSince: async () => 1,
+      changedFilesSince: async () => ['src/index.ts'],
+    },
+  })
+
+  it('exposes the same inference the start path uses, for the panel to preview', async () => {
+    const cwd = tempDir('prime-work-longrun-preview-')
+    const { manager, git } = fakes(cwd)
+    const service = new LongRunService(manager as never, git as never)
+    expect(await service.detectVerify(cwd)).toBeUndefined()
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }))
+    expect(await service.detectVerify(cwd)).toBe('npm run test')
+  })
+
+  // The checklist is the only completion signal left, so it has to be enough on
+  // its own — otherwise an unrecognised project could never finish, only time out.
+  it('completes on a fully checked plan alone when nothing could be detected', async () => {
+    const cwd = tempDir('prime-work-longrun-noverify-')
+    mkdirSync(join(cwd, '.ancoder'))
+    writeFileSync(join(cwd, '.ancoder', 'plan.md'), '- [x] only item\n')
+    const { manager, git } = fakes(cwd)
+    const service = new LongRunService(manager as never, git as never)
+    const started = await service.start({ cwd, prompt: 'do the thing', budgetMs: 5 * 60_000, maxIterations: 10 })
+    expect(started.verifyCommand).toBeUndefined()
+
+    const finished = await waitForStop(service, join(cwd, 'session.jsonl'))
+    expect(finished.stopReason).toBe('completed')
+    expect(finished.iteration).toBe(1)
+    expect(finished.lastVerifyPassed).toBeUndefined()
+  })
+
+  // Without this the app's own bad guess would fail identically every round and
+  // land on 'same-error' five iterations later — a stall the user never caused
+  // and, with the field gone, cannot correct.
+  it('drops verification that cannot execute instead of spinning to same-error', async () => {
+    const cwd = tempDir('prime-work-longrun-unrunnable-')
+    mkdirSync(join(cwd, '.ancoder'))
+    writeFileSync(join(cwd, '.ancoder', 'plan.md'), '- [x] only item\n')
+    const { manager, git } = fakes(cwd)
+    const service = new LongRunService(manager as never, git as never)
+    await service.start({ cwd, prompt: 'do the thing', verifyCommand: join(cwd, 'not-installed.sh'), budgetMs: 5 * 60_000, maxIterations: 10 })
+
+    const finished = await waitForStop(service, join(cwd, 'session.jsonl'))
+    expect(finished.stopReason).toBe('completed')
+    expect(finished.iteration).toBe(1)
+    expect(finished.verifyCommand).toBeUndefined()
+    expect(finished.lastVerifyPassed).toBeUndefined()
   })
 })

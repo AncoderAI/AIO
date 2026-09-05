@@ -26,6 +26,8 @@ function suggestBranchName(prompt: string): string {
 interface LongRunPanelProps {
   /** The composer's current draft text; becomes the task prompt. */
   prompt: string
+  /** Active project folder, used only to preview which verification the task will run. */
+  cwd?: string
   /** No project selected, or otherwise unable to start a task right now. */
   disabled?: boolean
   /** A long-run task is already running (anywhere); only one may run at a time. */
@@ -34,10 +36,13 @@ interface LongRunPanelProps {
   onStart(input: LongRunStartOptions): Promise<void>
 }
 
-export function LongRunPanel({ prompt, disabled, active, onCreateWorktree, onStart }: LongRunPanelProps) {
+/** Undefined while the probe is still running; null once it has come back empty. */
+type DetectedVerify = string | null | undefined
+
+export function LongRunPanel({ prompt, cwd, disabled, active, onCreateWorktree, onStart }: LongRunPanelProps) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
-  const [verifyCommand, setVerifyCommand] = useState('')
+  const [detectedVerify, setDetectedVerify] = useState<DetectedVerify>(undefined)
   const [duration, setDuration] = useState<DurationPreset>('2h')
   const [customMinutes, setCustomMinutes] = useState('120')
   const [maxIterations, setMaxIterations] = useState('20')
@@ -54,6 +59,21 @@ export function LongRunPanel({ prompt, disabled, active, onCreateWorktree, onSta
     setError('')
   }, [open, prompt])
 
+  // The user no longer supplies a verify command, so the panel's job is to say
+  // what the main process inferred — including when it found nothing, which
+  // changes how the task can stop.
+  useEffect(() => {
+    if (!open) return
+    const bridge = window.prime
+    if (!bridge || !cwd) { setDetectedVerify(null); return }
+    let cancelled = false
+    setDetectedVerify(undefined)
+    void bridge.longRun.detectVerify(cwd)
+      .then((command) => { if (!cancelled) setDetectedVerify(command ?? null) })
+      .catch(() => { if (!cancelled) setDetectedVerify(null) })
+    return () => { cancelled = true }
+  }, [open, cwd])
+
   useEffect(() => {
     if (!open) return
     const onPointerDown = (event: PointerEvent) => {
@@ -69,7 +89,7 @@ export function LongRunPanel({ prompt, disabled, active, onCreateWorktree, onSta
     ? Math.min(MAX_CUSTOM_MINUTES, Math.max(MIN_CUSTOM_MINUTES, Number.parseInt(customMinutes, 10) || 0)) * 60_000
     : PRESET_BUDGET_MS[duration]
   const iterations = Math.min(MAX_ITERATIONS, Math.max(MIN_ITERATIONS, Number.parseInt(maxIterations, 10) || 0))
-  const canSubmit = verifyCommand.trim().length > 0 && prompt.trim().length > 0 && !disabled && !active && phase === 'idle'
+  const canSubmit = prompt.trim().length > 0 && !disabled && !active && phase === 'idle'
 
   const beginSetup = async (): Promise<void> => {
     setError('')
@@ -89,10 +109,9 @@ export function LongRunPanel({ prompt, disabled, active, onCreateWorktree, onSta
     if (!pendingWorktree) return
     setPhase('starting')
     try {
-      await onStart({ cwd: pendingWorktree.primaryFolder, prompt, verifyCommand: verifyCommand.trim(), budgetMs, maxIterations: iterations })
+      await onStart({ cwd: pendingWorktree.primaryFolder, prompt, budgetMs, maxIterations: iterations })
       setOpen(false)
       setPendingWorktree(null)
-      setVerifyCommand('')
       setPhase('idle')
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : t('composer.longRun.startError'))
@@ -118,20 +137,18 @@ export function LongRunPanel({ prompt, disabled, active, onCreateWorktree, onSta
         <div className="long-run-panel__menu" id={menuId} role="dialog" aria-label={t('composer.longRun.heading')}>
           <div className="long-run-panel__heading">{t('composer.longRun.heading')}</div>
           <form onSubmit={(event) => { event.preventDefault(); void beginSetup() }}>
-            <label className="field">
-              <span>{t('composer.longRun.verifyLabel')}</span>
-              <input
-                type="text"
-                value={verifyCommand}
-                placeholder={t('composer.longRun.verifyPlaceholder')}
-                onChange={(event) => setVerifyCommand(event.target.value)}
-                autoFocus
-              />
-              <small className="field-help">{t('composer.longRun.verifyHint')}</small>
-            </label>
+            <div className={`long-run-panel__verify ${detectedVerify === null ? 'is-absent' : ''}`}>
+              {detectedVerify === undefined ? (
+                <span>{t('composer.longRun.verifyDetecting')}</span>
+              ) : detectedVerify === null ? (
+                <span>{t('composer.longRun.verifyNone')}</span>
+              ) : (
+                <span>{t('composer.longRun.verifyDetected')} <code>{detectedVerify}</code></span>
+              )}
+            </div>
             <label className="field">
               <span>{t('composer.longRun.durationLabel')}</span>
-              <select value={duration} onChange={(event) => setDuration(event.target.value as DurationPreset)}>
+              <select value={duration} autoFocus onChange={(event) => setDuration(event.target.value as DurationPreset)}>
                 <option value="30m">{t('composer.longRun.duration30m')}</option>
                 <option value="2h">{t('composer.longRun.duration2h')}</option>
                 <option value="5h">{t('composer.longRun.duration5h')}</option>

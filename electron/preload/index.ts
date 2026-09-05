@@ -65,6 +65,7 @@ const api: PrimeWorkApi = {
     start: (options) => ipcRenderer.invoke('long-run:start', options),
     stop: () => ipcRenderer.invoke('long-run:stop'),
     get: () => ipcRenderer.invoke('long-run:get'),
+    detectVerify: (cwd) => ipcRenderer.invoke('long-run:detect-verify', cwd),
     onChanged: (callback) => subscribe<LongRunSessionSnapshot>('long-run:changed', callback),
   },
   providers: {

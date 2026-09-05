@@ -632,17 +632,19 @@ test.describe('Prime Work desktop smoke', () => {
     const panel = page.locator('.long-run-panel__menu')
     await expect(panel).toBeVisible()
     await expect(panel).toHaveAttribute('aria-label', 'Long-running task')
-    await expect(panel.getByText('Verify command', { exact: true })).toBeVisible()
     await expect(panel.getByText('Duration', { exact: true })).toBeVisible()
     await expect(panel.getByText('Max iterations', { exact: true })).toBeVisible()
     await expect(panel.getByText('Where to run', { exact: true })).toBeVisible()
-    await expect(panel.getByText(/no &&, \|, ;/)).toBeVisible()
+
+    // Verification is inferred by the main process, never typed: the panel only
+    // reports what the probe settled on, and the task starts on the composer's
+    // prompt alone.
+    const verify = panel.locator('.long-run-panel__verify')
+    await expect(verify).toBeVisible()
+    await expect(verify).not.toHaveText(/Checking how this project/)
 
     const startButton = panel.locator('.long-run-panel__submit')
     await expect(startButton).toHaveText('Start long-run task')
-    await expect(startButton).toBeDisabled()
-
-    await panel.getByPlaceholder('npm test').fill('npm test')
     await expect(startButton).toBeEnabled()
 
     // Closing and reopening must not leave a second popover mounted underneath.

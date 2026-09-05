@@ -66,6 +66,13 @@ export interface VerifyResult {
   ok: boolean
   output: string
   timedOut: boolean
+  /**
+   * The command never ran at all — missing binary, not executable. Distinct
+   * from a command that ran and reported failure, which is the normal state of
+   * a task that still has work left. Nobody types this command any more, so a
+   * command that cannot execute is the app's own bad guess to recover from.
+   */
+  spawnFailed: boolean
 }
 
 const VERIFY_OUTPUT_LIMIT = 1024 * 1024
@@ -73,8 +80,13 @@ const VERIFY_OUTPUT_LIMIT = 1024 * 1024
 const VERIFY_OUTPUT_TAIL = 8_000
 
 export async function runVerifyCommand(cwd: string, argv: readonly string[], timeoutMs: number): Promise<VerifyResult> {
-  const result = await runProcess(argv[0], argv.slice(1), { cwd, timeoutMs, maxBytes: VERIFY_OUTPUT_LIMIT })
+  let result: Awaited<ReturnType<typeof runProcess>>
+  try {
+    result = await runProcess(argv[0], argv.slice(1), { cwd, timeoutMs, maxBytes: VERIFY_OUTPUT_LIMIT })
+  } catch (error) {
+    return { ok: false, output: error instanceof Error ? error.message : String(error), timedOut: false, spawnFailed: true }
+  }
   const ok = result.code === 0 && !result.timedOut && !result.outputExceeded
   const output = `${result.stdout}${result.stderr}`.slice(-VERIFY_OUTPUT_TAIL)
-  return { ok, output, timedOut: result.timedOut }
+  return { ok, output, timedOut: result.timedOut, spawnFailed: false }
 }

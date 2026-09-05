@@ -417,7 +417,8 @@ export interface LongRunSessionSnapshot {
   startedAt: string
   budgetMs: number
   elapsedMs: number
-  verifyCommand: string
+  /** Absent when the run has no verification: nothing was detected, or what was detected could not execute. */
+  verifyCommand?: string
   worktreePath: string
   branch: string
   commits: number
@@ -429,7 +430,8 @@ export interface LongRunSessionSnapshot {
 export interface LongRunStartOptions {
   cwd: string
   prompt: string
-  verifyCommand: string
+  /** Omitted by the UI — the main process infers it from the project. Only set to pin an explicit command. */
+  verifyCommand?: string
   budgetMs: number
   maxIterations: number
   harness?: HarnessId
@@ -561,6 +563,8 @@ export interface PrimeWorkApi {
     start(options: LongRunStartOptions): Promise<LongRunSessionSnapshot>
     stop(): Promise<boolean>
     get(): Promise<LongRunSessionSnapshot | undefined>
+    /** What `start` would verify with for this folder, so the panel can show it before committing to a run. */
+    detectVerify(cwd: string): Promise<string | undefined>
     onChanged(callback: (snapshot: LongRunSessionSnapshot) => void): () => void
   }
   providers: {

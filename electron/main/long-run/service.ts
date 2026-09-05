@@ -7,6 +7,7 @@ import type { AgentRpcManager } from '../agent-rpc'
 import type { GitService } from '../git'
 import { canonicalSessionPath } from '../session-paths'
 import { requireRecord, requireString } from '../validation'
+import { detectVerifyCommand } from './detect-verify'
 import { readPlanProgress } from './plan-file'
 import { parseVerifyCommand, runVerifyCommand } from './verify'
 
@@ -53,8 +54,9 @@ interface ActiveRun {
   sessionFile: string
   cwd: string
   branch: string
-  verifyArgv: string[]
-  verifyCommand: string
+  /** Null once the run has no usable verification — nothing detected, or the detected command could not execute. */
+  verifyArgv: string[] | null
+  verifyCommand: string | null
   budgetMs: number
   maxIterations: number
   startedAt: number
@@ -102,8 +104,14 @@ export class LongRunService {
     const options = requireRecord(raw, 'options')
     const cwd = requireString(options.cwd, 'cwd', { min: 1, max: 4_096 })
     const prompt = requireString(options.prompt, 'prompt', { min: 1, max: 1024 * 1024 })
-    const verifyCommand = requireString(options.verifyCommand, 'verifyCommand', { min: 1, max: 2_000 })
-    const verifyArgv = parseVerifyCommand(verifyCommand)
+    // Nobody types this any more: the app infers it from the project's own
+    // manifests. An explicit value is still honoured so tests and any future
+    // advanced entry point can pin one.
+    const requested = options.verifyCommand === undefined || options.verifyCommand === null
+      ? null
+      : requireString(options.verifyCommand, 'verifyCommand', { min: 1, max: 2_000 })
+    const verifyCommand = requested ?? (await detectVerifyCommand(cwd))?.command ?? null
+    const verifyArgv = verifyCommand === null ? null : parseVerifyCommand(verifyCommand)
     const budgetMs = requireBoundedInt(options.budgetMs, 'budgetMs', MIN_BUDGET_MS, MAX_BUDGET_MS)
     const maxIterations = requireBoundedInt(options.maxIterations, 'maxIterations', MIN_ITERATIONS, MAX_ITERATIONS)
 
@@ -163,6 +171,16 @@ export class LongRunService {
     return this.active ? snapshot(this.active) : undefined
   }
 
+  /**
+   * The same inference `start` performs, exposed so the panel can tell the user
+   * what will be checked before they commit to an unattended run. Undefined
+   * means the run would have no verification at all.
+   */
+  async detectVerify(rawCwd: unknown): Promise<string | undefined> {
+    const cwd = requireString(rawCwd, 'cwd', { min: 1, max: 4_096 })
+    return (await detectVerifyCommand(cwd))?.command
+  }
+
   getForSession(filePath: string): LongRunSessionSnapshot | undefined {
     const run = this.bySessionFile.get(canonicalSessionPath(filePath))
     return run ? snapshot(run) : undefined
@@ -192,22 +210,34 @@ export class LongRunService {
       }
       if (run.stopRequested) { await this.finish(run, 'user-stopped'); return }
 
+      const verifyArgv = run.verifyArgv
       const [commitsTotal, status, verify, changedPaths, plan] = await Promise.all([
         this.git.commitsSince(run.cwd, run.baselineHead).catch(() => run.commits),
         this.git.status(run.cwd).catch(() => ({ isRepo: true, files: [] })),
-        runVerifyCommand(run.cwd, run.verifyArgv, VERIFY_TIMEOUT_MS).catch((error) => ({ ok: false, output: error instanceof Error ? error.message : String(error), timedOut: false })),
+        verifyArgv === null ? Promise.resolve(null) : runVerifyCommand(run.cwd, verifyArgv, VERIFY_TIMEOUT_MS).catch((error) => ({ ok: false, output: error instanceof Error ? error.message : String(error), timedOut: false, spawnFailed: false })),
         this.git.changedFilesSince(run.cwd, run.baselineHead).catch(() => [] as string[]),
         readPlanProgress(run.cwd),
       ])
 
+      // A command the app inferred but that cannot execute would otherwise fail
+      // identically forever and land on 'same-error' after burning five
+      // iterations — a stall the user never caused and cannot fix, since there
+      // is no longer a field to correct. Drop to a budget-only run instead.
+      if (verify?.spawnFailed && run.iteration === 1) {
+        console.error(`Long-run task ${run.runId} cannot execute its verify command (${run.verifyCommand}); continuing without verification:`, verify.output)
+        run.verifyArgv = null
+        run.verifyCommand = null
+      }
+      const verified = run.verifyArgv === null ? null : verify
+
       const madeNewCommits = commitsTotal > run.commits
       run.commits = commitsTotal
-      run.lastVerifyPassed = verify.ok
+      run.lastVerifyPassed = verified?.ok
 
       run.noProgressStreak = !madeNewCommits && status.files.length === 0 ? run.noProgressStreak + 1 : 0
 
-      const outputHash = verify.ok ? null : hashOutput(verify.output)
-      run.sameErrorStreak = !verify.ok && outputHash !== null && outputHash === run.lastVerifyOutputHash ? run.sameErrorStreak + 1 : verify.ok ? 0 : 1
+      const outputHash = verified === null || verified.ok ? null : hashOutput(verified.output)
+      run.sameErrorStreak = outputHash === null ? 0 : outputHash === run.lastVerifyOutputHash ? run.sameErrorStreak + 1 : 1
       run.lastVerifyOutputHash = outputHash
 
       const touchedOnlyTests = changedPaths.length > 0 && changedPaths.every((path) => TEST_PATH_PATTERN.test(path))
@@ -218,7 +248,10 @@ export class LongRunService {
 
       await this.persist(run)
 
-      if (planComplete && verify.ok) { await this.finish(run, 'completed'); return }
+      // Without verification the checklist is the only completion signal there
+      // is; the double gate collapses to a single one rather than to "never
+      // finishes".
+      if (planComplete && (verified === null || verified.ok)) { await this.finish(run, 'completed'); return }
       if (elapsedMs >= run.budgetMs || run.iteration >= run.maxIterations) { await this.finish(run, 'budget'); return }
       if (run.noProgressStreak >= NO_PROGRESS_LIMIT) { await this.finish(run, 'no-progress'); return }
       if (run.sameErrorStreak >= SAME_ERROR_LIMIT) { await this.finish(run, 'same-error'); return }
@@ -283,7 +316,7 @@ function snapshot(run: ActiveRun): LongRunSessionSnapshot {
     startedAt: new Date(run.startedAt).toISOString(),
     budgetMs: run.budgetMs,
     elapsedMs: Date.now() - run.startedAt,
-    verifyCommand: run.verifyCommand,
+    verifyCommand: run.verifyCommand ?? undefined,
     worktreePath: run.cwd,
     branch: run.branch,
     commits: run.commits,

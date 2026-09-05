@@ -827,6 +827,7 @@ export const Composer = memo(function Composer({
             {onCreateLongRunWorktree && onStartLongRun ? (
               <LongRunPanel
                 prompt={value}
+                cwd={activeWorktreePath}
                 disabled={disabled}
                 active={longRunActive}
                 onCreateWorktree={onCreateLongRunWorktree}
