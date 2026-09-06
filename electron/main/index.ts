@@ -14,6 +14,7 @@ import { GitService } from './git'
 import { isTrustedRendererUrl, registerIpc, type IpcRegistration } from './ipc'
 import { HarnessDiscoveryService, reconcileActiveHarness } from './harness-discovery'
 import { LongRunService } from './long-run/service'
+import { SkillRunService } from './skill-run/service'
 import { installOmp, managedOmpExecutablePath } from './omp-installer'
 import { beginProcessShutdown, stopChildProcesses } from './process-utils'
 import { PluginService, beginPluginDiscoveryShutdown } from './plugins'
@@ -580,9 +581,16 @@ async function bootstrap(): Promise<void> {
   const ompCatalog = new OmpModelCatalogService(ompExecutable)
   // The OMP manager exists whether or not the omp CLI is installed; starting a
   // runtime without it fails with the adapter's per-harness not-found error.
+  let skillRuns: SkillRunService | null = null
   const ompManager = new AgentRpcManager(
     ompExecutable,
-    (cwd) => ompProjects.authorizeCwd(cwd),
+    async (cwd) => {
+      try { return await ompProjects.authorizeCwd(cwd) }
+      catch (error) {
+        if (skillRuns) return skillRuns.authorizeCwd(cwd)
+        throw error
+      }
+    },
     (path) => ompSessions.requireSessionPath(path),
     ompCatalog,
     ompDisabledProviders,
@@ -670,6 +678,13 @@ async function bootstrap(): Promise<void> {
       kind: 'skill', location: 'system', path: ompHeadlessSkillPath, enabled: true,
     }],
   })
+  skillRuns = new SkillRunService(ompManager, {
+    rootPath: join(userDataPath, 'skill-runs'),
+    pointerPath: join(userDataPath, 'skill-run-active.json'),
+    personalSkillsPath: join(homedir(), '.omp', 'skills'),
+    authorizeSource: (path) => ompPlugins.authorizeReveal(path),
+  })
+  await skillRuns.restore()
   const browserService = new AgentBrowserService({
     getGuest: (webContentsId) => {
       const contents = webContents.fromId(webContentsId)
@@ -730,7 +745,7 @@ async function bootstrap(): Promise<void> {
   trustedRendererUrl = resolveRendererUrl()
   ipc = registerIpc({
     meta, refreshHarnesses, projects: ompProjects, sessions: ompSessions, agents: ompManager, terminals, git, plugins: ompPlugins, catalog: ompCatalog, settings, updates, browser: browserService,
-    longRun,
+    longRun, skillRuns,
     popupApplicationMenu, setTitleBarTheme,
     applyInterfaceZoom,
     installOmp: (onProgress) => installOmp(userDataPath, { onProgress }),
@@ -744,6 +759,12 @@ async function bootstrap(): Promise<void> {
     }
   }
   ompManager.setEventSink(forwardAgentEvent)
+  skillRuns.onDidChange((snapshot) => {
+    const renderer = mainWindow?.webContents
+    if (!shutdownStarted && renderer && !renderer.isDestroyed()
+      && isTrustedRendererUrl(renderer.getURL(), trustedRendererUrl)
+      && isTrustedRendererUrl(renderer.mainFrame.url, trustedRendererUrl)) renderer.send('skill-runs:changed', snapshot)
+  })
   updates.setEventSink((state: AppUpdateState) => {
     const renderer = mainWindow?.webContents
     if (!shutdownStarted && renderer && !renderer.isDestroyed()

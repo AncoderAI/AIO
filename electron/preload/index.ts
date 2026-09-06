@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, LongRunSessionSnapshot, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, LongRunSessionSnapshot, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, SkillRunSnapshot, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
 function subscribe<T>(channel: string, callback: (payload: T) => void): () => void {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
@@ -69,6 +69,15 @@ const api: PrimeWorkApi = {
     continue: (runId) => ipcRenderer.invoke('long-run:continue', runId),
     discard: (runId) => ipcRenderer.invoke('long-run:discard', runId),
     onChanged: (callback) => subscribe<LongRunSessionSnapshot>('long-run:changed', callback),
+  },
+  skillRuns: {
+    start: (options) => ipcRenderer.invoke('skill-runs:start', options),
+    get: () => ipcRenderer.invoke('skill-runs:get'),
+    stop: () => ipcRenderer.invoke('skill-runs:stop'),
+    continue: (runId, extraBudgetMs) => ipcRenderer.invoke('skill-runs:continue', runId, extraBudgetMs),
+    report: (runId) => ipcRenderer.invoke('skill-runs:report', runId),
+    install: (runId, name) => ipcRenderer.invoke('skill-runs:install', runId, name),
+    onChanged: (callback) => subscribe<SkillRunSnapshot>('skill-runs:changed', callback),
   },
   providers: {
     catalog: (force, harness) => ipcRenderer.invoke('providers:catalog', force, harness),

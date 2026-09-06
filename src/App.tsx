@@ -33,7 +33,7 @@ import { useStableCallback } from '@/hooks/useStableCallback'
 import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
-import { HARNESS_IDS, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type LongRunStartOptions, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import { HARNESS_IDS, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type LongRunStartOptions, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -114,6 +114,7 @@ export default function App() {
   const { toast, setToast } = useToast()
   const [changesCardDismissed, setChangesCardDismissed] = useState(false)
   const [liveLongRun, setLiveLongRun] = useState<LongRunSessionSnapshot | null>(null)
+  const [liveSkillRun, setLiveSkillRun] = useState<SkillRunSnapshot | null>(null)
   const [dismissedLongRunId, setDismissedLongRunId] = useState<string | null>(null)
   const submissionAdmissionRef = useRef(createSingleFlightAdmission())
   const queuedFlushRef = useRef(false)
@@ -143,6 +144,13 @@ export default function App() {
       setLiveLongRun(snapshot)
       setDismissedLongRunId((current) => current && current !== snapshot.runId ? null : current)
     })
+    return () => { cancelled = true; unsubscribe() }
+  }, [bridge])
+  useEffect(() => {
+    if (!bridge) return
+    let cancelled = false
+    void bridge.skillRuns.get().then((snapshot) => { if (!cancelled) setLiveSkillRun(snapshot ?? null) })
+    const unsubscribe = bridge.skillRuns.onChanged((snapshot) => setLiveSkillRun(snapshot))
     return () => { cancelled = true; unsubscribe() }
   }, [bridge])
   useEffect(() => {
@@ -519,7 +527,7 @@ export default function App() {
   const page = view === 'projects' ? <ProjectsPage projects={projects} onAdd={() => void addProject()} onOpen={selectProject} onRemove={(project) => void removeProject(project)} />
     : view === 'activity' ? <ActivityPage sessions={sessions} projects={projects} clearedActivity={clearedActivity} onOpen={selectSession} onClear={clearActivity} />
     : view === 'plugins' ? <PluginsPage harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} activeProjectPath={activeProject?.primaryFolder} askUserEnabled={settingsState.settings.askUserEnabled} onSetAskUserEnabled={(enabled) => settingsState.updateSettings({ askUserEnabled: enabled })} browserEnabled={settingsState.settings.browserEnabled} onSetBrowserEnabled={(enabled) => settingsState.updateSettings({ browserEnabled: enabled })} onOpenExternal={openExternal} onRefresh={pluginSkills.refresh} onInstall={installSkill} onInstallExtension={installExtension} onConnectMcp={connectMcp} onSetMcpEnabled={setMcpEnabled} onMutateCapability={mutateCapability} />
-    : view === 'skills' ? <SkillsPage harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} onRefresh={pluginSkills.refresh} onReveal={revealInFileManager} onReadDocument={(path) => bridge ? bridge.plugins.readSkillDocument(path, activeHarness) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} />
+    : view === 'skills' ? <SkillsPage harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} onRefresh={pluginSkills.refresh} onReveal={revealInFileManager} onReadDocument={(path) => bridge ? bridge.plugins.readSkillDocument(path, activeHarness) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} skillRun={liveSkillRun ?? undefined} onStartSkillRun={async (options: SkillRunStartOptions) => { if (!bridge) throw new Error(t('app.error.skillsDesktopOnly')); setLiveSkillRun(await bridge.skillRuns.start(options)) }} onStopSkillRun={async () => { if (!bridge) return; await bridge.skillRuns.stop() }} onContinueSkillRun={async (runId) => { if (!bridge) return; setLiveSkillRun(await bridge.skillRuns.continue(runId, 30 * 60_000)) }} onInstallSkillRun={async (runId, name) => { if (!bridge) return; await bridge.skillRuns.install(runId, name); await pluginSkills.refresh(); setToast('Skill installed to your personal library.') }} onReportSkillRun={(runId) => bridge ? bridge.skillRuns.report(runId) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} />
     : view === 'settings' ? <SettingsPage initialSection={settingsSectionRequest.section} initialSectionRequestId={settingsSectionRequest.id} settings={settingsState.settings} meta={meta} providerCatalog={provider.catalog} onUpdate={settingsState.updateSettings} onRefreshHarnesses={refreshDetectedHarnesses} onRefreshProviders={() => provider.refresh(true)} onSetProviderEnabled={provider.setEnabled} onSetAllProvidersEnabled={provider.setAllEnabled} onSetAllProvidersDisabled={provider.setAllDisabled} onSetModelEnabled={provider.setModelEnabled} onResetBrowser={async () => {
         if (!bridge) throw new Error(t('app.error.browserDataDesktopOnly'))
         if (!await bridge.settings.resetBrowserData()) { const error = new Error(t('app.error.browserDataClearFailed')); reportError(error); throw error }

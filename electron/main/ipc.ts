@@ -3,6 +3,7 @@ import type { ApplicationMenuName, AppMeta, HarnessId, InstalledOmp, LongRunSess
 import type { AgentRpcManager } from './agent-rpc'
 import type { GitService } from './git'
 import type { LongRunService } from './long-run/service'
+import type { SkillRunService } from './skill-run/service'
 import type { ModelCatalogProvider } from './model-catalog'
 import type { PluginService } from './plugins'
 import type { ProjectService } from './projects'
@@ -29,6 +30,7 @@ interface Services {
   updates: UpdateService
   browser: AgentBrowserService
   longRun: LongRunService
+  skillRuns: SkillRunService
   /** Applies the persisted interface scale to every live app renderer. */
   applyInterfaceZoom?(scale: number): void
   installOmp(onProgress: (phase: OmpInstallPhase) => void): Promise<InstalledOmp>
@@ -190,6 +192,13 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('long-run:detect-verify', (_event, cwd) => services.longRun.detectVerify(cwd))
   handle('long-run:continue', (_event, runId) => services.longRun.continue(runId))
   handle('long-run:discard', (_event, runId) => services.longRun.discard(runId))
+
+  handle('skill-runs:start', (_event, options) => services.skillRuns.start(options))
+  handle('skill-runs:get', () => services.skillRuns.get())
+  handle('skill-runs:stop', () => services.skillRuns.stop())
+  handle('skill-runs:continue', (_event, runId, extraBudgetMs) => services.skillRuns.continue(runId, extraBudgetMs))
+  handle('skill-runs:report', (_event, runId) => services.skillRuns.report(runId))
+  handle('skill-runs:install', (_event, runId, name) => services.skillRuns.install(runId, name))
 
   const providerCatalog = (force = false) => services.catalog.catalog(force, new Set(services.settings.get().ompDisabledProviders), new Set(services.settings.get().ompDisabledModels))
   handle('providers:catalog', (_event, force, harness) => { requireHarness(harness); return providerCatalog(force === true) })

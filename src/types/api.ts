@@ -297,6 +297,77 @@ export interface SkillDocument {
   files: SkillDocumentFile[]
 }
 
+export type SkillRunPhase = 'planning' | 'generating' | 'static-check' | 'executing' | 'reviewing' | 'completed' | 'stopped'
+export type SkillRunStopReason = 'completed' | 'budget' | 'cost-budget' | 'no-improvement' | 'runtime-failure' | 'user-stopped' | 'interrupted'
+
+export interface SkillRunSample {
+  id: string
+  title: string
+  input: string
+  expected?: string
+  generated: boolean
+}
+
+export interface SkillRunEvidence {
+  sampleId: string
+  status: 'passed' | 'failed' | 'pending' | 'unavailable'
+  summary: string
+  outputPath?: string
+  reviewerPath?: string
+}
+
+export interface SkillRunReport {
+  runId: string
+  objective: string
+  draftPath: string
+  candidate: number
+  staticCheck: { passed: boolean; issues: string[] }
+  samples: SkillRunSample[]
+  evidence: SkillRunEvidence[]
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  unpricedRequests: number
+  completedAt?: string
+}
+
+export interface SkillRunSnapshot {
+  runId: string
+  phase: SkillRunPhase
+  objective: string
+  worktreePath: string
+  draftPath?: string
+  candidate: number
+  maxCandidates: number
+  startedAt: string
+  elapsedMs: number
+  budgetMs: number
+  maxCostUsd?: number
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  unpricedRequests: number
+  samplesPassed: number
+  samplesTotal: number
+  stopReason?: SkillRunStopReason
+  message?: string
+}
+
+export interface SkillRunStartOptions {
+  objective: string
+  examples?: Array<{ input: string; expected?: string }>
+  referencePaths?: string[]
+  sourceSkillPath?: string
+  model?: string
+  budgetMs?: number
+  maxCandidates?: number
+  maxCostUsd?: number | null
+}
+
 export interface PluginCatalog {
   skills: SkillRecord[]
   warnings: PluginWarning[]
@@ -605,6 +676,15 @@ export interface PrimeWorkApi {
     continue(runId: string): Promise<LongRunSessionSnapshot>
     discard(runId: string): Promise<LongRunDiscardResult>
     onChanged(callback: (snapshot: LongRunSessionSnapshot) => void): () => void
+  }
+  skillRuns: {
+    start(options: SkillRunStartOptions): Promise<SkillRunSnapshot>
+    get(): Promise<SkillRunSnapshot | undefined>
+    stop(): Promise<boolean>
+    continue(runId: string, extraBudgetMs?: number): Promise<SkillRunSnapshot>
+    report(runId: string): Promise<SkillRunReport>
+    install(runId: string, name?: string): Promise<SkillRecord>
+    onChanged(callback: (snapshot: SkillRunSnapshot) => void): () => void
   }
   providers: {
     catalog(force?: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>

@@ -95,6 +95,7 @@ describe('SkillsPage', () => {
   it('shows an empty state when there are no skills', async () => {
     await render({ skills: [] })
     expect(container.textContent).toContain('No skills found')
+    expect(container.textContent).toContain('Generate skill')
   })
 
   it('opens a skill detail with frontmatter, body, nested-skill warning, and reveal action', async () => {

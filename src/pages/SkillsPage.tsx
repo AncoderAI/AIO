@@ -1,9 +1,10 @@
 import { AlertTriangle, ChevronRight, File, FileText, Folder, FolderOpen, RefreshCw, Search, WandSparkles } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import type { HarnessId, PluginWarning, SkillDocument, SkillRecord } from '@/types/api'
+import type { HarnessId, PluginWarning, SkillDocument, SkillRecord, SkillRunReport, SkillRunSnapshot, SkillRunStartOptions } from '@/types/api'
 import { HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { EmptyState, Modal } from '@/components/ui'
 import { MarkdownText } from '@/components/MarkdownText'
+import { SkillRunPanel } from '@/components/SkillRunPanel'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 
 type LocationFilter = 'all' | SkillRecord['location']
@@ -23,9 +24,15 @@ interface SkillsPageProps {
   onRefresh(): Promise<void>
   onReveal(path: string): void
   onReadDocument(path: string): Promise<SkillDocument>
+  skillRun?: SkillRunSnapshot
+  onStartSkillRun?(options: SkillRunStartOptions): Promise<void>
+  onStopSkillRun?(): Promise<void>
+  onContinueSkillRun?(runId: string): Promise<void>
+  onInstallSkillRun?(runId: string, name?: string): Promise<void>
+  onReportSkillRun?(runId: string): Promise<SkillRunReport>
 }
 
-export function SkillsPage({ harness, skills, warnings, loading, onRefresh, onReveal, onReadDocument }: SkillsPageProps) {
+export function SkillsPage({ harness, skills, warnings, loading, onRefresh, onReveal, onReadDocument, skillRun, onStartSkillRun = async () => undefined, onStopSkillRun = async () => undefined, onContinueSkillRun = async () => undefined, onInstallSkillRun = async () => undefined, onReportSkillRun = async () => ({ runId: '', objective: '', draftPath: '', candidate: 0, staticCheck: { passed: false, issues: [] }, samples: [], evidence: [], costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, unpricedRequests: 0 }) }: SkillsPageProps) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [locationFilter, setLocationFilter] = useState<LocationFilter>('all')
@@ -52,7 +59,7 @@ export function SkillsPage({ harness, skills, warnings, loading, onRefresh, onRe
       <div className="page-container">
         <header className="page-header">
           <div><span className="eyebrow">{t('page.skills.eyebrow', { name: HARNESS_SHORT_NAMES[harness] })}</span><h1>{t('nav.skills')}</h1><p>{t('page.skills.subtitle', { name: HARNESS_SHORT_NAMES[harness] })}</p></div>
-          <button type="button" className="button" onClick={() => void onRefresh()}><RefreshCw className={loading ? 'spin' : ''} size={13}/> {t('page.skills.refresh')}</button>
+          <div className="page-header__actions"><SkillRunPanel snapshot={skillRun} onStart={onStartSkillRun} onStop={onStopSkillRun} onContinue={onContinueSkillRun} onInstall={onInstallSkillRun} onReport={onReportSkillRun}/><button type="button" className="button" onClick={() => void onRefresh()}><RefreshCw className={loading ? 'spin' : ''} size={13}/> {t('page.skills.refresh')}</button></div>
         </header>
         <div className="page-tools">
           <label className="page-search"><Search size={14}/><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('page.skills.searchPlaceholder')}/></label>
@@ -85,12 +92,12 @@ export function SkillsPage({ harness, skills, warnings, loading, onRefresh, onRe
           </section>
         )) : <EmptyState icon={<WandSparkles size={23}/>} title={t('page.skills.emptyTitle')}>{normalizedQuery || locationFilter !== 'all' ? t('page.skills.emptyBody.filtered') : t('page.skills.emptyBody.default')}</EmptyState>}
       </div>
-      {selected ? <SkillDetailModal skill={selected} onClose={() => setSelected(null)} onReveal={onReveal} onReadDocument={onReadDocument} /> : null}
+      {selected ? <SkillDetailModal skill={selected} onClose={() => setSelected(null)} onReveal={onReveal} onReadDocument={onReadDocument} onImprove={async () => onStartSkillRun({ objective: `Improve the ${selected.name} skill. Preserve what works and address any weaknesses found by the generated acceptance samples.`, sourceSkillPath: selected.path })} /> : null}
     </div>
   )
 }
 
-function SkillDetailModal({ skill, onClose, onReveal, onReadDocument }: { skill: SkillRecord; onClose(): void; onReveal(path: string): void; onReadDocument(path: string): Promise<SkillDocument> }) {
+function SkillDetailModal({ skill, onClose, onReveal, onReadDocument, onImprove }: { skill: SkillRecord; onClose(): void; onReveal(path: string): void; onReadDocument(path: string): Promise<SkillDocument>; onImprove(): Promise<void> }) {
   const { t } = useI18n()
   const [document, setDocument] = useState<SkillDocument | null>(null)
   const [error, setError] = useState('')
@@ -112,7 +119,7 @@ function SkillDetailModal({ skill, onClose, onReveal, onReadDocument }: { skill:
   const nestedWarnings = document?.files.filter((file) => file.hasNestedSkill) ?? []
 
   return (
-    <Modal title={skill.name} onClose={onClose} footer={skill.path ? <button type="button" className="button" onClick={() => onReveal(skill.path!)}><FolderOpen size={13}/> {t('page.skills.detail.reveal')}</button> : undefined}>
+    <Modal title={skill.name} onClose={onClose} footer={<>{skill.path ? <button type="button" className="button" onClick={() => onReveal(skill.path!)}><FolderOpen size={13}/> {t('page.skills.detail.reveal')}</button> : null}<button type="button" className="button button--primary" onClick={() => { void onImprove().then(onClose).catch((thrown) => setError(thrown instanceof Error ? thrown.message : t('page.skills.detail.readError'))) }}>Improve this skill</button></>}>
       {loading ? <p className="settings-empty">{t('common.loading')}</p>
         : error ? <p className="page-inline-error" role="alert"><AlertTriangle size={13}/> {error}</p>
         : document ? (
