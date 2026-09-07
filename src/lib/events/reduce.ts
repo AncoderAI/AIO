@@ -1,7 +1,10 @@
 import type { MessagePart, QueuedPrompt, TranscriptMessage } from '@/types/api'
+import { EMPTY_TURN_FALLBACK, RETRY_EXHAUSTED_FALLBACK } from '@/lib/transcript-fallbacks'
 import { applyCompactionEvent, isCompactionEvent } from './compaction'
 import { nextTranscriptId, withPartId } from './ids'
-import { agentMessagePart, record, resultText, string } from './parse'
+import { agentMessagePart, lastAssistantPartsFromMessages, partsFromAssistantMessage, readableErrorText, record, resultText, string } from './parse'
+
+export { EMPTY_TURN_FALLBACK } from '@/lib/transcript-fallbacks'
 
 export interface PrimeEventReplayStats {
   messageScans: number
@@ -33,7 +36,6 @@ function effectiveToolId(id: string | undefined, name: string): string {
   return id ?? `tool-fallback:${name}`
 }
 
-const EMPTY_TURN_FALLBACK = 'Completed without a text response.'
 const LOCAL_STEER_PICKUP = Symbol('gooeypi-steer-pickup')
 const LOCAL_STEER_ACCEPTED = Symbol('gooeypi-steer-accepted')
 
@@ -155,6 +157,7 @@ export function replayPrimeEvents(
     if (call.next?.part.type === 'toolResult') call.next.part = { ...result, partId: call.next.part.partId }
     else insertAfter(draft, call, withPartId(result))
   }
+  let lastRetryError: string | undefined
   const finalizeStreaming = (completedAt: number, addFallback: boolean) => {
     for (const index of streaming) {
       const message = draftMessage(index)
@@ -162,7 +165,7 @@ export function replayPrimeEvents(
       message.completedAt = completedAt
       const parts = partDrafts.get(index)
       if (addFallback && (parts?.length ?? message.parts.length) === 0) {
-        appendNode(draftParts(index), withPartId({ type: 'text', text: EMPTY_TURN_FALLBACK }))
+        appendNode(draftParts(index), withPartId({ type: 'text', text: lastRetryError ?? EMPTY_TURN_FALLBACK }))
       }
     }
     streaming.clear()
@@ -176,6 +179,28 @@ export function replayPrimeEvents(
     if (draft.tail) draft.tail.next = undefined
     else draft.head = undefined
     draft.length -= 1
+  }
+  const draftIsEmptyOrFallback = (draft: PartDraft): boolean => {
+    if (draft.length === 0) return true
+    return draft.length === 1 && draft.head?.part.type === 'text' && draft.head.part.text === EMPTY_TURN_FALLBACK
+  }
+  const writeAssistantError = (text: string) => {
+    const index = lastStreamingAssistant >= 0 ? lastStreamingAssistant : resumeTailAssistant() ?? appendAssistant('stream')
+    const draft = draftParts(index)
+    if (!draftIsEmptyOrFallback(draft)) return
+    if (draft.head?.part.type === 'text' && draft.head.part.text === EMPTY_TURN_FALLBACK) {
+      draft.head.part = { ...draft.head.part, text }
+      return
+    }
+    appendNode(draft, withPartId({ type: 'text', text }))
+  }
+  const fillEmptyAssistant = (parts: MessagePart[]) => {
+    if (!parts.length) return
+    const index = lastStreamingAssistant >= 0 ? lastStreamingAssistant : resumeTailAssistant() ?? appendAssistant('stream')
+    const draft = draftParts(index)
+    if (!draftIsEmptyOrFallback(draft)) return
+    if (draft.head?.part.type === 'text' && draft.head.part.text === EMPTY_TURN_FALLBACK) dropTailFallback(index)
+    for (const part of parts) appendNode(draftParts(index), withPartId(part))
   }
   const materializeDrafts = () => {
     for (const [index, draft] of partDrafts) {
@@ -267,11 +292,35 @@ export function replayPrimeEvents(
       // finalized: reopen the tail assistant so the transcript keeps showing
       // work in progress through the backoff, and drop the empty-turn fallback
       // the finalize added so retried content does not stream in after it.
+      lastRetryError = readableErrorText(raw.errorMessage) ?? lastRetryError
       if (lastStreamingAssistant < 0) {
         const resumed = resumeTailAssistant()
         if (resumed === undefined) appendAssistant('assistant')
         else dropTailFallback(resumed)
       }
+      continue
+    }
+    if (type === 'auto_retry_end') {
+      if (raw.success === true) {
+        lastRetryError = undefined
+        continue
+      }
+      lastRetryError = readableErrorText(raw.finalError) ?? readableErrorText(raw.retryErrors) ?? lastRetryError ?? RETRY_EXHAUSTED_FALLBACK
+      writeAssistantError(lastRetryError)
+      finalizeStreaming(Date.now(), false)
+      continue
+    }
+    if (type === 'notice') {
+      const level = string(raw.level)
+      const message = string(raw.message)?.trim()
+      if (message && (level === 'error' || level === 'warning')) {
+        lastRetryError = lastRetryError ?? message
+        writeAssistantError(message)
+      }
+      continue
+    }
+    if (type === 'message_end') {
+      fillEmptyAssistant(partsFromAssistantMessage(record(raw.message)))
       continue
     }
     if (type === 'message_update') {
@@ -283,10 +332,24 @@ export function replayPrimeEvents(
         const partType = deltaType === 'text_delta' ? 'text' : 'thinking'
         if (draft.tail?.part.type === partType) draft.tail.part = { ...draft.tail.part, text: draft.tail.part.text + text }
         else appendNode(draft, withPartId({ type: partType, text }))
+      } else if (deltaType === 'text_end' || deltaType === 'thinking_end') {
+        const content = string(delta?.content)
+        if (content) {
+          const index = assistantIndex()
+          const draft = draftParts(index)
+          if (draftIsEmptyOrFallback(draft)) {
+            if (draft.head?.part.type === 'text' && draft.head.part.text === EMPTY_TURN_FALLBACK) dropTailFallback(index)
+            appendNode(draftParts(index), withPartId({ type: deltaType === 'text_end' ? 'text' : 'thinking', text: content }))
+          }
+        }
       } else if (deltaType === 'toolcall_end') {
         const tool = record(delta?.toolCall)
         const name = string(tool?.name) ?? 'Tool'
         upsertToolDraft(assistantIndex(), effectiveToolId(string(tool?.id), name), name, tool?.arguments ?? tool?.args)
+      } else if (deltaType === 'error') {
+        const error = readableErrorText(delta?.error) ?? string(delta?.reason) ?? RETRY_EXHAUSTED_FALLBACK
+        lastRetryError = error
+        writeAssistantError(error)
       }
       continue
     }
@@ -325,6 +388,7 @@ export function replayPrimeEvents(
       continue
     }
     if (type === 'agent_end') {
+      fillEmptyAssistant(lastAssistantPartsFromMessages(raw.messages))
       finalizeStreaming(Date.now(), true)
       continue
     }

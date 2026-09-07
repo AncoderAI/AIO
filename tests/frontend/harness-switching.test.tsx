@@ -311,6 +311,8 @@ describe('sidebar brand', () => {
     expect(brand!.tagName).toBe('DIV')
     expect(brand!.textContent).toContain('OMP')
     expect(brand!.querySelector('button')).toBeNull()
+    expect(brand!.querySelector('.brand-mark__dev')?.textContent).toBe('DEV')
+    expect(brand!.getAttribute('title')).toContain('Development build')
   })
 })
 

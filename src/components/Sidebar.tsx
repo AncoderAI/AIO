@@ -29,7 +29,7 @@ import { HARNESS_PRODUCT_NAMES, HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/platform-shortcuts'
 import { sessionAttentionSignature } from '@/app/session-attention'
-import { IconButton, Modal, OmpMark, useFocusTrap } from './ui'
+import { DevCorner, IconButton, Modal, OmpMark, useFocusTrap } from './ui'
 
 export interface SidebarProps {
   projects: ProjectRecord[]
@@ -244,8 +244,10 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
     <aside ref={sidebarRef} className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
       <div className="sidebar__titlebar drag-region">
         <div className="traffic-light-clearance" aria-hidden="true" />
-        <div className="sidebar__brand no-drag" title={HARNESS_PRODUCT_NAMES[activeHarness]}>
-          <HarnessMark harness={activeHarness} size={24} />
+        <div className="sidebar__brand no-drag" title={import.meta.env.DEV ? `${HARNESS_PRODUCT_NAMES[activeHarness]} · ${t('sidebar.brand.devTitle')}` : HARNESS_PRODUCT_NAMES[activeHarness]}>
+          <DevCorner>
+            <HarnessMark harness={activeHarness} size={24} />
+          </DevCorner>
           <span className="brand-switcher__name"><strong>{HARNESS_SHORT_NAMES[activeHarness]}</strong><small>Work</small></span>
         </div>
         <div className="sidebar__title-actions no-drag">

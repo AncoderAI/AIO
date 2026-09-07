@@ -3,6 +3,7 @@ import { lstat, readdir, realpath, stat } from 'node:fs/promises'
 import { basename, join, relative, sep } from 'node:path'
 import { mapLimit } from '../lib/async'
 import { isPathWithin, isRecord } from '../validation'
+import { DISCARDED_RETRY_FALLBACK } from '../../../src/lib/transcript-fallbacks'
 import type { SessionCatalogEntry, SessionCatalogIo } from './catalog'
 import {
   ingestMessageActivity,
@@ -190,7 +191,11 @@ export function createBranchSummaryTranscriptReader(): TranscriptFileReader {
     renderEntry: (entry, safeId) => {
       if (entry.type !== 'branch_summary') return undefined
       const timestamp = typeof entry.timestamp === 'string' ? boundedString(entry.timestamp, 128) : undefined
-      const text = typeof entry.summary === 'string' ? entry.summary : textFromContent(entry.content, MAX_PART_TEXT_CHARS)
+      const details = isRecord(entry.details) ? entry.details : undefined
+      const summary = typeof entry.summary === 'string' ? entry.summary.trim() : ''
+      const text = summary
+        || (details?.kind === 'discarded-entry-branch' ? DISCARDED_RETRY_FALLBACK : textFromContent(entry.content, MAX_PART_TEXT_CHARS).trim())
+      if (!text) return undefined
       return {
         id: safeId,
         role: 'system',

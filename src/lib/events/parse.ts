@@ -29,3 +29,72 @@ export function agentMessagePart(raw: Record<string, unknown>): Extract<MessageP
   const text = string(details?.message) ?? string(raw.content) ?? ''
   return { type: 'agentMessage', text, agentName: string(from?.sessionName) }
 }
+
+/** Best-effort error string from provider retry/notice/assistant error payloads. */
+export function readableErrorText(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed || undefined
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const nested = readableErrorText(item)
+      if (nested) return nested
+    }
+    return undefined
+  }
+  const rec = record(value)
+  if (!rec) return undefined
+  for (const key of ['error', 'message', 'errorMessage', 'finalError', 'text'] as const) {
+    const candidate = string(rec[key])?.trim()
+    if (candidate) return candidate
+  }
+  const fromContent = resultText(rec.content).trim()
+  if (fromContent) return fromContent
+  if (Array.isArray(rec.retryErrors)) {
+    for (const item of rec.retryErrors) {
+      const nested = readableErrorText(item)
+      if (nested) return nested
+    }
+  }
+  return undefined
+}
+
+export function partsFromAssistantMessage(message: UnknownRecord | undefined): MessagePart[] {
+  if (!message) return []
+  const parts: MessagePart[] = []
+  const content = message.content
+  if (typeof content === 'string' && content.trim()) parts.push({ type: 'text', text: content })
+  else if (Array.isArray(content)) {
+    for (const raw of content) {
+      const item = record(raw)
+      if (!item || typeof item.type !== 'string') continue
+      if (item.type === 'text' && typeof item.text === 'string' && item.text) parts.push({ type: 'text', text: item.text })
+      else if (item.type === 'thinking') {
+        const text = string(item.thinking) ?? string(item.text)
+        if (text) parts.push({ type: 'thinking', text })
+      } else if ((item.type === 'toolCall' || item.type === 'tool_call') && typeof item.name === 'string') {
+        parts.push({
+          type: 'toolCall',
+          id: typeof item.id === 'string' ? item.id : undefined,
+          name: item.name,
+          args: item.arguments ?? item.args,
+        })
+      }
+    }
+  }
+  const error = readableErrorText(message.error)
+  if (error && !parts.some((part) => part.type === 'text')) parts.push({ type: 'text', text: error })
+  return parts
+}
+
+export function lastAssistantPartsFromMessages(messages: unknown): MessagePart[] {
+  if (!Array.isArray(messages)) return []
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = record(messages[index])
+    if (string(message?.role) !== 'assistant') continue
+    const parts = partsFromAssistantMessage(message)
+    if (parts.length) return parts
+  }
+  return []
+}

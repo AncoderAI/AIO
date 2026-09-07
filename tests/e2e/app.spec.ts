@@ -477,6 +477,7 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.locator('.sidebar__brand')).toBeVisible()
     await expect(page.locator('.sidebar__brand small')).toHaveText('Work')
     await expect(page.locator('.sidebar__brand .omp-mark svg path')).toHaveCount(4)
+    await expect(page.locator('.brand-mark__dev')).toHaveCount(0)
     await expect(page.locator('.omp-mark img')).toHaveCount(0)
     await expect(page.locator('.sidebar__footer .sidebar-update')).toHaveCount(0)
     await expect(page.locator('.sidebar__footer button[title="Settings"]')).toBeVisible()

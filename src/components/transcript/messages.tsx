@@ -9,6 +9,7 @@ import { writeClipboardText } from '@/lib/clipboard'
 import { boundText } from '@/lib/render-bounds'
 import { HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { detectSkillHits } from '@/lib/skill-hits'
+import { DISCARDED_RETRY_FALLBACK, EMPTY_TURN_FALLBACK, RETRY_EXHAUSTED_FALLBACK } from '@/lib/transcript-fallbacks'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { MarkdownText } from '../MarkdownText'
 import { OmpMark } from '../ui'
@@ -34,9 +35,16 @@ function renderImage(part: Extract<MessagePart, { type: 'image' }>, key: string,
   )
 }
 
+function localizedFallbackText(text: string, t: TFunction): string {
+  if (text === EMPTY_TURN_FALLBACK) return t('transcript.emptyTurn')
+  if (text === DISCARDED_RETRY_FALLBACK) return t('transcript.discardedRetry')
+  if (text === RETRY_EXHAUSTED_FALLBACK) return t('transcript.retryExhausted')
+  return text
+}
+
 function renderNarrative(parts: MessagePart[], keyPrefix: string, t: TFunction, streaming = false) {
   return parts.map((part, index) => {
-    if (part.type === 'text') return <MarkdownText key={`${keyPrefix}-${index}`} text={part.text} streaming={streaming} />
+    if (part.type === 'text') return <MarkdownText key={`${keyPrefix}-${index}`} text={localizedFallbackText(part.text, t)} streaming={streaming} />
     if (part.type === 'image') return renderImage(part, `${keyPrefix}-${index}`, t)
     return null
   })
@@ -152,7 +160,7 @@ export const AssistantMessage = memo(
     )
     const hiddenMiddleNarrative = !hasVisibleActivity ? work.filter((part) => part.type === 'text' || part.type === 'image') : []
     const copyableNarrative = hasVisibleActivity ? [...before, ...after] : [...before, ...hiddenMiddleNarrative, ...after]
-    const copyableText = copyableNarrative.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n')
+    const copyableText = copyableNarrative.flatMap((part) => (part.type === 'text' ? [localizedFallbackText(part.text, t)] : [])).join('\n')
     return (
       <article className="message message--assistant">
         <div className="assistant-mark">
@@ -279,7 +287,7 @@ export const ActivityMessage = memo(function ActivityMessage({ message, harness 
     message.role === 'system' && !message.parts.some((part) => part.type === 'compaction')
       ? [
           { type: 'toolCall', id: message.id, name: activityLabel },
-          { type: 'toolResult', name: activityLabel, text: messageText(message), isError: true },
+          { type: 'toolResult', name: activityLabel, text: localizedFallbackText(messageText(message), t), isError: true },
         ]
       : message.parts
   const parts = sourceParts.flatMap((part, index) =>

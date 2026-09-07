@@ -24,6 +24,7 @@ import { appendCapabilityRouting } from '@/lib/capability-mentions'
 import { appendTerminalContextToPrompt } from '@/lib/terminal-context'
 import { appendSessionRouting, findSessionMentions } from '@/lib/session-mentions'
 import { takeComposerDraft } from '@/lib/composer-draft'
+import { isLongRunStartRequest } from '@/lib/long-run-intent'
 import { messageActionForKey } from '@/lib/message-shortcuts'
 import { useComposerImages } from '@/hooks/useComposerImages'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -168,6 +169,7 @@ export const Composer = memo(function Composer({
   const [creatingWorktree, setCreatingWorktree] = useState(false)
   const [worktreeBranch, setWorktreeBranch] = useState('')
   const [worktreeError, setWorktreeError] = useState('')
+  const [longRunOpenRequestId, setLongRunOpenRequestId] = useState(0)
   const menuId = useId()
   const worktreeMenuId = useId()
   const menuRef = useRef<HTMLDivElement>(null)
@@ -306,6 +308,18 @@ export const Composer = memo(function Composer({
     }
     if (currentImages.length > 0 && !imageInputSupported) {
       setAttachmentError(t('composer.attachment.imagesNotSupported'))
+      return
+    }
+    if (
+      intent !== 'steer'
+      && onCreateLongRunWorktree
+      && onStartLongRun
+      && !longRunActive
+      && currentImages.length === 0
+      && currentUnsupportedFiles.length === 0
+      && isLongRunStartRequest(draftValue)
+    ) {
+      setLongRunOpenRequestId((id) => id + 1)
       return
     }
     const submittedImages = currentImages.map(({ type, data, mimeType }) => ({ type, data, mimeType }))
@@ -835,6 +849,7 @@ export const Composer = memo(function Composer({
                 providers={providers}
                 onCreateWorktree={onCreateLongRunWorktree}
                 onStart={onStartLongRun}
+                openRequestId={longRunOpenRequestId}
               />
             ) : null}
           </div>
@@ -872,7 +887,11 @@ export const Composer = memo(function Composer({
           </div>
         </div>
       </div>
-      <p className="composer-note">{t('composer.note', { shortName })}</p>
+      <p className="composer-note">
+        {onCreateLongRunWorktree && onStartLongRun && isLongRunStartRequest(value)
+          ? t('composer.longRun.sendHint')
+          : t('composer.note', { shortName })}
+      </p>
     </div>
   )
 })

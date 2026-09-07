@@ -243,6 +243,18 @@ export function Modal({ title, children, onClose, footer }: { title: string; chi
   )
 }
 
+/** Overlay a DEV corner badge on the product mark during `npm run dev`. */
+export function DevCorner({ children }: { children: ReactNode }) {
+  const { t } = useI18n()
+  if (!import.meta.env.DEV) return children
+  return (
+    <span className="brand-mark">
+      {children}
+      <span className="brand-mark__dev" title={t('sidebar.brand.devTitle')} aria-hidden="true">{t('sidebar.brand.dev')}</span>
+    </span>
+  )
+}
+
 export function OmpMark({ size = 24 }: { size?: number }) {
   // "Precision geometric" mark: an A built on a 24-unit grid with a detached
   // closing stroke. Below 20px the gap closes and the stroke thickens so the

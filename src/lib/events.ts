@@ -9,6 +9,7 @@ export {
   createSteerAcceptedEvent,
   createSteerPickupEvent,
   createPrimeEventBuffer,
+  EMPTY_TURN_FALLBACK,
   replayPrimeEvents,
   type PrimeEventBuffer,
   type PrimeEventReplayStats,

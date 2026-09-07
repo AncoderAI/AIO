@@ -99,6 +99,27 @@ describe('OMP transcript system entries', () => {
     })
   })
 
+  it('renders discarded-entry-branch summaries even when the stored summary is empty', async () => {
+    const file = ompSessionFile([
+      userEntry('aa000001', null, '我想跑长程任务'),
+      JSON.stringify({
+        type: 'branch_summary',
+        id: 'aa000002',
+        parentId: 'aa000001',
+        timestamp: '2026-08-08T02:14:00.000Z',
+        summary: '',
+        details: { kind: 'discarded-entry-branch', discardedEntryId: 'deadbeef' },
+      }),
+    ])
+
+    const transcript = await readOmpTranscript(file, false)
+    expect(transcript.map((message) => message.role)).toEqual(['user', 'system'])
+    expect(transcript[1]?.parts).toEqual([{
+      type: 'text',
+      text: 'The model discarded a failed attempt before finishing this turn.',
+    }])
+  })
+
   it('renders compaction entries and displayed custom messages, skipping undisplayed ones', async () => {
     const file = ompSessionFile([
       userEntry('aa000001', null, 'long conversation'),

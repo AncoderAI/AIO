@@ -34,13 +34,15 @@ interface LongRunPanelProps {
   providers?: readonly PrimeProviderDescriptor[]
   onCreateWorktree(branch: string): Promise<ProjectRecord | null>
   onStart(input: LongRunStartOptions): Promise<void>
+  /** Increment to open the panel (for example when Send is used as a long-run request). */
+  openRequestId?: number
 }
 
 type DetectedVerify = string | null | undefined
 
 export function LongRunPanel({
   prompt, cwd, disabled, active, model, modelsByProvider, providers = [],
-  onCreateWorktree, onStart,
+  onCreateWorktree, onStart, openRequestId = 0,
 }: LongRunPanelProps) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
@@ -56,6 +58,11 @@ export function LongRunPanel({
   const [error, setError] = useState('')
   const menuId = useId()
   const rootRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!openRequestId) return
+    setOpen(true)
+  }, [openRequestId])
 
   useEffect(() => {
     if (!open) return

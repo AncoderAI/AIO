@@ -82,6 +82,34 @@ describe('provider auto-retry transcript continuity', () => {
       { type: 'auto_retry_end', success: false, attempt: 3, finalError: 'overloaded' },
     ]
     const result = replayPrimeEvents(streamingAssistant('partial answer'), events)
-    expect(result[0]).toMatchObject({ streaming: false })
+    expect(result[0]).toMatchObject({ streaming: false, parts: [{ type: 'text', text: 'partial answer' }] })
+  })
+
+  it('replaces the empty-turn fallback with the retry error when retries are exhausted', () => {
+    const events: Record<string, unknown>[] = [
+      { type: 'agent_end' },
+      { type: 'auto_retry_end', success: false, attempt: 3, finalError: 'overloaded' },
+    ]
+    const result = replayPrimeEvents(streamingAssistant(), events)
+    expect(result[0]).toMatchObject({ streaming: false, parts: [{ type: 'text', text: 'overloaded' }] })
+  })
+
+  it('surfaces a streamed assistant error instead of the empty-turn fallback', () => {
+    const result = replayPrimeEvents(streamingAssistant(), [
+      { type: 'message_update', assistantMessageEvent: { type: 'error', error: { role: 'assistant', error: 'No model credentials are configured' } } },
+      { type: 'agent_end' },
+    ])
+    expect(result[0]).toMatchObject({
+      streaming: false,
+      parts: [{ type: 'text', text: 'No model credentials are configured' }],
+    })
+  })
+
+  it('keeps a retry error from auto_retry_start when the terminal end has no text', () => {
+    const result = replayPrimeEvents(streamingAssistant(), [
+      { type: 'auto_retry_start', attempt: 1, delayMs: 1000, errorMessage: 'rate limited' },
+      { type: 'agent_end' },
+    ])
+    expect(result[0]).toMatchObject({ streaming: false, parts: [{ type: 'text', text: 'rate limited' }] })
   })
 })

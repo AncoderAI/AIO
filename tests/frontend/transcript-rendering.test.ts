@@ -391,4 +391,16 @@ describe('transcript rendering', () => {
     }], false, false, skills)
     expect(noMatch).not.toContain('skill-hit-card')
   })
+
+  it('explains an empty completed turn instead of showing the raw fallback string only', () => {
+    const html = render([{
+      id: 'empty',
+      role: 'assistant',
+      timestamp: 1_000,
+      completedAt: 2_000,
+      parts: [{ type: 'text', text: 'Completed without a text response.' }],
+    }])
+    expect(html).toContain('This turn finished without a reply')
+    expect(html).not.toContain('Completed without a text response.')
+  })
 })
