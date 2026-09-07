@@ -464,7 +464,7 @@ test.describe('Prime Work desktop smoke', () => {
       return { type: typeof prime, groups: prime ? Object.keys(prime).sort() : [] }
     })
     expect(bridge.type).toBe('object')
-    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'git', 'longRun', 'plugins', 'projects', 'providers', 'sessions', 'settings', 'terminal', 'updates'])
+    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'git', 'longRun', 'plugins', 'projects', 'providers', 'sessions', 'settings', 'skillRuns', 'terminal', 'updates'])
     const updateMenu = await app!.evaluate(({ Menu }) => {
       const parents = Menu.getApplicationMenu()?.items ?? []
       const parent = parents.find((item) => item.submenu?.items.some((child) => child.label === 'Check for Updates…'))
