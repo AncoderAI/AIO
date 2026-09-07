@@ -123,6 +123,19 @@ npm run package:mac -- --arch arm64 --skip-verify
 
 公证是在等 Apple 服务器排队处理，实测单次十几分钟是正常的，别看着卡住就以为挂了。
 
+如果报 `NSURLErrorDomain Code=-1202` / `The certificate for this server is invalid`，
+这是连接 Apple 公证服务器时的 TLS 校验失败。先检查代理/VPN 路由、系统时间，或稍后重试，
+不要关闭 TLS 校验，也不需要因此重建 Developer ID 签名证书。
+本地发布脚本现在会在质量门禁、升号和推送之前，用 `notarytool history` 只读验证连接与账号
+（最多等待 45 秒），失败就停止；预检通过后，后续上传仍可能因网络变化而失败。
+
+如果上次已经升了版本号，但还没有创建对应 tag 或 GitHub Release，修复后用以下命令重试同一版本，
+避免默认行为再次升号。运行前先提交修复，保持工作区干净：
+
+```bash
+npm run release:local -- --no-bump
+```
+
 ### 2.3 验证产物
 
 `package.mjs` 自带的 `verify-package.mjs` 已经会校验签名、公证票据、Gatekeeper——但那是同一条

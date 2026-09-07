@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, test } from 'vitest'
 import { bootstrapNpm, parsePinnedNpmArtifact, persistNpmShimDirectory, readPinnedNpmArtifact, resolveNpmGlobalLayout, verifyPinnedNpmArtifact } from '../scripts/release/bootstrap-npm.mjs'
 import { installAppDependencies } from '../scripts/release/install-app-deps.mjs'
+import { checkNotarization } from '../scripts/release/check-notarization.mjs'
 import {
   artifactArchitectures,
   assertArchitectureCoverage,
@@ -149,6 +150,48 @@ function createPinnedNpmArtifactFixture(contents = Buffer.from('verified npm arc
 }
 
 describe('release preflight', () => {
+  test.each([
+    { status: 0, output: 'history', error: undefined },
+    { status: 1, output: 'NSURLErrorDomain Code=-1202 certificate invalid', error: 'TLS 证书校验失败' },
+    { status: 1, output: 'HTTP status code: 401', error: '公证认证失败' },
+    { status: 1, output: 'Connection reset', error: '公证连接预检失败或超时' },
+  ])('checks native notarization before building: $output', ({ status, output, error }) => {
+    if (process.platform === 'win32') return
+    const directory = mkdtempSync(join(tmpdir(), 'ancoderwork-notary-preflight-'))
+    const calls = join(directory, 'calls')
+    try {
+      writeFileSync(join(directory, 'xcrun'), `#!/bin/sh\nprintf '%s\\n' "$1" "$2" > "$TEST_NOTARY_CALLS"\nprintf '%s\\n' "$TEST_NOTARY_OUTPUT" 'app-password' >&2\nexit "$TEST_NOTARY_STATUS"\n`, {
+        mode: 0o755,
+      })
+      const env = {
+        ...baseEnvironment,
+        PATH: directory,
+        TEST_NOTARY_CALLS: calls,
+        TEST_NOTARY_OUTPUT: output,
+        TEST_NOTARY_STATUS: String(status),
+      }
+      if (error) {
+        expect(() => checkNotarization(env)).toThrow(error)
+        expect(() => checkNotarization(env)).not.toThrow('app-password')
+      } else {
+        expect(() => checkNotarization(env)).not.toThrow()
+      }
+      expect(readFileSync(calls, 'utf8')).toBe('notarytool\nhistory\n')
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('runs notarization preflight before version changes, pushes and packaging', () => {
+    const script = readFileSync('scripts/release/local-release.sh', 'utf8')
+    const preflight = script.indexOf('node scripts/release/check-notarization.mjs')
+    expect(preflight).toBeGreaterThan(0)
+    for (const action of ['npm run typecheck', 'npm version "$BUMP_LEVEL"', 'git push origin main', 'npm run package:mac']) {
+      expect(script.indexOf(action)).toBeGreaterThan(preflight)
+    }
+    expect(() => checkNotarization({})).toThrow('缺少 APPLE_ID')
+  })
+
   test('package.mjs --dry-run says nothing executed instead of claiming success', () => {
     const platform = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux'
     const result = spawnSync(process.execPath, ['scripts/release/package.mjs', '--qa', '--platform', platform, '--dry-run'], { encoding: 'utf8' })

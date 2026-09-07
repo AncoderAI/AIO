@@ -88,7 +88,39 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 1. 质量门禁（必须在升版本号 / 推送 main 之前跑：门禁没过就不能让半发布状态的
+# 1. 公证预检：密码优先读 macOS 钥匙串，没有就现场问，可选存起来下次不用再问
+# ---------------------------------------------------------------------------
+
+get_secret() {
+  local service="$1" prompt="$2" value
+  value="$(security find-generic-password -a "$KEYCHAIN_ACCOUNT" -s "$service" -w 2>/dev/null || true)"
+  if [ -n "$value" ]; then
+    printf '%s' "$value"
+    return
+  fi
+  read -rsp "$prompt: " value >&2
+  echo >&2
+  [ -n "$value" ] || die "密码不能为空"
+  local save
+  read -rp "存进 macOS 钥匙串，下次不用再输入？(y/N): " save >&2
+  if [[ "$save" =~ ^[Yy]$ ]]; then
+    security add-generic-password -a "$KEYCHAIN_ACCOUNT" -s "$service" -w "$value" -U
+  fi
+  printf '%s' "$value"
+}
+
+# 在质量门禁、升号和推送之前确认 Apple 原生公证连接与账号可用。
+# 密码仅给预检子进程；不会导出给后面的质量门禁。
+if [[ "$PLATFORMS" == *mac* ]]; then
+  log "预检 Apple 公证连接与账号（只读）"
+  LOCAL_NOTARIZATION_PASSWORD="$(get_secret ancoderwork-apple-asp 'App 专用密码 (xxxx-xxxx-xxxx-xxxx)')"
+  APPLE_ID="$APPLE_ID" APPLE_TEAM_ID="$TEAM_ID" APPLE_APP_SPECIFIC_PASSWORD="$LOCAL_NOTARIZATION_PASSWORD" \
+    node scripts/release/check-notarization.mjs \
+    || die "公证预检失败，尚未升版本号或推送。修复连接后重跑即可。"
+fi
+
+# ---------------------------------------------------------------------------
+# 2. 质量门禁（必须在升版本号 / 推送 main 之前跑：门禁没过就不能让半发布状态的
 #    "chore(release)" commit 出现在 origin/main 上，那样每次重试都会白白再升
 #    一次版本号、留下一堆没有 tag 的空跑 commit）。
 #    testTimeout 放宽到 20s：这条路本来就是给本机（常年跑着一堆别的 App）用的
@@ -138,28 +170,6 @@ if [ "$DRY_RUN" != "1" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 2. 密码：优先读 macOS 钥匙串，没有就现场问，可选存起来下次不用再问
-# ---------------------------------------------------------------------------
-
-get_secret() {
-  local service="$1" prompt="$2" value
-  value="$(security find-generic-password -a "$KEYCHAIN_ACCOUNT" -s "$service" -w 2>/dev/null || true)"
-  if [ -n "$value" ]; then
-    printf '%s' "$value"
-    return
-  fi
-  read -rsp "$prompt: " value >&2
-  echo >&2
-  [ -n "$value" ] || die "密码不能为空"
-  local save
-  read -rp "存进 macOS 钥匙串，下次不用再输入？(y/N): " save >&2
-  if [[ "$save" =~ ^[Yy]$ ]]; then
-    security add-generic-password -a "$KEYCHAIN_ACCOUNT" -s "$service" -w "$value" -U
-  fi
-  printf '%s' "$value"
-}
-
-# ---------------------------------------------------------------------------
 # 3. 构建
 # ---------------------------------------------------------------------------
 
@@ -169,8 +179,6 @@ trap 'rm -rf "$RELEASE_STAGE"' EXIT
 if [[ "$PLATFORMS" == *mac* ]]; then
   log "构建 macOS arm64（签名 + 公证，Apple 服务器排队处理可能要十几分钟）"
 
-  APPLE_APP_SPECIFIC_PASSWORD="$(get_secret ancoderwork-apple-asp 'App 专用密码 (xxxx-xxxx-xxxx-xxxx)')"
-
   # 用登录钥匙串里已安装的证书签名，不走 CSC_LINK 的 p12 导入路径。
   # 后者在 electron-builder 26.15.7 上是坏的：createKeychain 用随机密码建临时钥匙串，
   # importCerts 却拿 p12 密码去 set-key-partition-list 解锁它，必然 SecKeychainUnlock
@@ -179,7 +187,8 @@ if [[ "$PLATFORMS" == *mac* ]]; then
   # electron-builder 打进失败日志。
   # CSC_NAME 作为子串匹配签名身份，用 team ID 就能唯一锁定本团队的 Developer ID 证书。
   export CSC_NAME="$TEAM_ID"
-  export APPLE_APP_SPECIFIC_PASSWORD
+  export APPLE_APP_SPECIFIC_PASSWORD="$LOCAL_NOTARIZATION_PASSWORD"
+  unset LOCAL_NOTARIZATION_PASSWORD
   export RELEASE_SIGNING_TEAM_ID="$TEAM_ID"
   export APPLE_TEAM_ID="$TEAM_ID"
   export APPLE_ID="$APPLE_ID"
