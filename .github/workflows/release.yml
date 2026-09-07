@@ -248,7 +248,7 @@ jobs:
           ANCODERWORK_WINDOWS_CERT_THUMBPRINT: ${{ vars.ANCODERWORK_WINDOWS_CERT_THUMBPRINT }}
       - name: Build unsigned Windows packages for beta distribution
         if: (github.event_name == 'workflow_dispatch' && inputs.include_windows_unsigned && !inputs.include_windows) || (github.event_name == 'push' && vars.RELEASE_WINDOWS_UNSIGNED_ENABLED == 'true' && vars.RELEASE_WINDOWS_ENABLED != 'true')
-        run: npm run package:win:local-qa -- --skip-verify
+        run: npm run package:win:local-qa
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ancoderwork-public-windows
