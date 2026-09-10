@@ -331,6 +331,31 @@ async function buildCandidateRecords(candidates: Candidate[], safeProjectPath?: 
   })
 }
 
+/**
+ * Records for the skill package the app ships and injects through OMP's
+ * `--extension` sibling discovery (see `harness-adapter.ts`'s `buildStartArgs`).
+ *
+ * This walks exactly one level, mirroring what OMP's `omp-plugins` provider
+ * actually loads: `<packageRoot>/skills/<name>/SKILL.md`. `collectDirectory`
+ * deliberately recurses six levels for user and project roots, so reusing it
+ * here would list nested SKILL.md files that OMP silently ignores — the
+ * library would claim skills the agent can never invoke.
+ */
+export async function discoverBundledSkills(packageRoot: string): Promise<SkillRecord[]> {
+  const skillsRoot = join(packageRoot, 'skills')
+  let directory: Dir
+  try { directory = await opendir(skillsRoot) } catch { return [] }
+  const candidates: Candidate[] = []
+  try {
+    for await (const entry of directory) {
+      if (candidates.length >= MAX_DISCOVERY_RECORDS) break
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+      candidates.push({ path: join(skillsRoot, entry.name, 'SKILL.md'), kind: 'skill', location: 'bundled' })
+    }
+  } catch { /* package changed while it was being traversed */ }
+  return buildCandidateRecords(candidates)
+}
+
 async function addPackageSettingsMetadata(
   settings: Record<string, unknown>,
   settingsPath: string,

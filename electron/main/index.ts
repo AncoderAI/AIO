@@ -18,6 +18,7 @@ import { SkillRunService } from './skill-run/service'
 import { installOmp, managedOmpExecutablePath } from './omp-installer'
 import { beginProcessShutdown, stopChildProcesses } from './process-utils'
 import { PluginService, beginPluginDiscoveryShutdown } from './plugins'
+import { discoverBundledSkills } from './plugins/catalog'
 import { OmpModelCatalogService } from './providers-omp'
 import { ProjectService } from './projects'
 import { SettingsService } from './settings-schedules'
@@ -651,7 +652,11 @@ async function bootstrap(): Promise<void> {
   const ompVaultExtensionPath = app.isPackaged
     ? join(process.resourcesPath, 'extensions', 'omp-work-vault.ts')
     : join(app.getAppPath(), 'assets', 'extensions', 'omp-work-vault.ts')
-  const ompHeadlessSkillPath = join(ompSkillsPackagePath, 'skills', 'omp-headless', 'SKILL.md')
+  // Every skill under the bundled package root is injected via `--extension`
+  // (see harness-adapter.ts) and is therefore live in AncoderWork-started
+  // sessions. Discovering them instead of listing them keeps the library and
+  // the injected set from drifting apart as the package gains skills.
+  const bundledSkills = () => discoverBundledSkills(ompSkillsPackagePath)
   // PoC-only fixture: a code-review skill body pre-encrypted with the key
   // below via a vault.py tool that lives outside this repo (see
   // assets/vault-samples/code-review/README.md). Real distribution needs a
@@ -672,11 +677,7 @@ async function bootstrap(): Promise<void> {
       id: 'gooeypi-ask-user', name: 'Ask user',
       description: 'OMP extension for asking focused multiple-choice questions in the AncoderWork app.',
       kind: 'extension', location: 'system', path: ompAskUserExtensionPath, enabled: stateStore.getSettings().askUserEnabled,
-    }, {
-      id: 'ancoder-omp-headless', name: 'omp-headless',
-      description: 'Reference skill for driving omp unattended: headless print/JSON mode, model-role routing, task subagents, the Bun SDK, and skill packaging.',
-      kind: 'skill', location: 'system', path: ompHeadlessSkillPath, enabled: true,
-    }],
+    }, ...await bundledSkills()],
   })
   skillRuns = new SkillRunService(ompManager, {
     rootPath: join(userDataPath, 'skill-runs'),
