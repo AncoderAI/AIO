@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, Menu, nativeTheme, protocol, session, webContents } from 'electron'
+import { app, BrowserWindow, dialog, Menu, nativeTheme, powerMonitor, protocol, session, webContents } from 'electron'
 import type { BrowserWindowConstructorOptions, Input, WebContents } from 'electron'
 import { extname, isAbsolute, join, relative, resolve, win32 as win32Path } from 'node:path'
 import { readFile } from 'node:fs/promises'
@@ -14,6 +14,8 @@ import { GitService } from './git'
 import { isTrustedRendererUrl, registerIpc, type IpcRegistration } from './ipc'
 import { HarnessDiscoveryService, reconcileActiveHarness } from './harness-discovery'
 import { LongRunService } from './long-run/service'
+import { NightTaskService } from './long-run/night-tasks'
+import { OmpQuotaService } from './long-run/quota'
 import { SkillRunService } from './skill-run/service'
 import { installOmp, managedOmpExecutablePath } from './omp-installer'
 import { beginProcessShutdown, stopChildProcesses } from './process-utils'
@@ -36,6 +38,7 @@ let mainWindow: BrowserWindow | null = null
 let ipc: IpcRegistration | null = null
 let ompAgents: AgentRpcManager | null = null
 let longRunService: LongRunService | null = null
+let nightTaskService: NightTaskService | null = null
 let terminals: TerminalService | null = null
 let downloads: BrowserDownloadGuard | null = null
 let updateService: UpdateService | null = null
@@ -58,6 +61,7 @@ installCrashGuards({
   cleanup: async () => {
     ompAgents?.beginShutdown()
     longRunService?.dispose()
+    await nightTaskService?.dispose()
     beginProcessShutdown()
     await Promise.allSettled([ompAgents?.stopAll() ?? Promise.resolve(), stopChildProcesses()])
   },
@@ -621,6 +625,15 @@ async function bootstrap(): Promise<void> {
   longRunService = longRun
   ompSessions.bindLongRunHooks({ get: (path) => longRun.getForSession(path) })
   await longRun.restore()
+  const nightTasks = new NightTaskService(ompManager, git, {
+    storagePath: join(userDataPath, 'night-tasks-v1.json'),
+    playbookPath: join(ompSkillsPackagePath, 'long-run', 'iteration-playbook.md'),
+    auditPlaybookPath: join(ompSkillsPackagePath, 'long-run', 'audit-playbook.md'),
+    quota: new OmpQuotaService(ompExecutable),
+    renameSession: (path, title) => ompManager.renameForSession(path, title),
+    onTray: (label) => backgroundMode?.setToolTip(label ?? 'AncoderWork'),
+  })
+  nightTaskService = nightTasks
   terminals = new TerminalService(
     (cwd) => ompProjects.authorizeCwd(cwd),
     () => stateStore.getSettings().terminalShell,
@@ -728,6 +741,13 @@ async function bootstrap(): Promise<void> {
     browserBridge.bindSession(environment.PRIME_WORK_BROWSER_TOKEN, _info.sessionFile)
   })
   ompManager.setRuntimeEndListener((environment) => revokeRuntimeCapabilities(environment))
+  // Restore only after capability extensions and their lifecycle handlers are
+  // installed. A due task can begin pumping immediately after restore.
+  await nightTasks.restore()
+  // Sleep itself is deliberately not a scheduler tick. When the OS wakes, the
+  // durable due times are re-evaluated and interval work is merged by the
+  // scheduler instead of trying to replay every missed occurrence.
+  powerMonitor.on('resume', () => nightTaskService?.wake())
   if (shutdownStarted) return
   const meta: AppMeta = {
     version: app.getVersion(),
@@ -746,7 +766,7 @@ async function bootstrap(): Promise<void> {
   trustedRendererUrl = resolveRendererUrl()
   ipc = registerIpc({
     meta, refreshHarnesses, projects: ompProjects, sessions: ompSessions, agents: ompManager, terminals, git, plugins: ompPlugins, catalog: ompCatalog, settings, updates, browser: browserService,
-    longRun, skillRuns,
+    longRun, nightTasks, skillRuns,
     popupApplicationMenu, setTitleBarTheme,
     applyInterfaceZoom,
     installOmp: (onProgress) => installOmp(userDataPath, { onProgress }),
@@ -863,6 +883,7 @@ app.on('before-quit', (event) => {
   updateService?.dispose()
   ompAgents?.beginShutdown()
   longRunService?.dispose()
+  const nightTaskShutdown = nightTaskService?.dispose() ?? Promise.resolve()
   beginProcessShutdown()
   beginPluginDiscoveryShutdown()
   downloads?.cancelAll()
@@ -871,6 +892,7 @@ app.on('before-quit', (event) => {
     agentBrowserBridge?.stop() ?? Promise.resolve(),
     terminals?.killAll() ?? Promise.resolve(),
     ompAgents?.stopAll() ?? Promise.resolve(),
+    nightTaskShutdown,
     stopChildProcesses(),
   ]).then(async () => {
     // Await the drain so the final persist lands before the process exits.

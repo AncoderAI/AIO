@@ -14,7 +14,7 @@ export function GeneralSettings({ settings, onUpdate, platform }: SettingsSectio
         <SettingsToggle checked={settings.inspectorOpen} onChange={(inspectorOpen) => { void onUpdate({ inspectorOpen }) }} label={t('settings.generalPage.inspector.label')} description={t('settings.generalPage.inspector.description')} />
         <SettingsToggle checked={settings.showFileChangesPopup} onChange={(showFileChangesPopup) => { void onUpdate({ showFileChangesPopup }) }} label={t('settings.generalPage.fileChangesPopup.label')} description={t('settings.generalPage.fileChangesPopup.description')} />
       </section>
-      {platform === 'darwin' ? (
+      {platform === 'darwin' || platform === 'win32' ? (
         <section className="settings-group">
           <h2>{t('settings.generalPage.startup.title')}</h2>
           <SettingsToggle checked={settings.keepRunningInBackground} onChange={(keepRunningInBackground) => { void onUpdate({ keepRunningInBackground }) }} label={t('settings.generalPage.keepRunning.label')} description={t('settings.generalPage.keepRunning.description')} />

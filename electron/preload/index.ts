@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, LongRunSessionSnapshot, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, SkillRunSnapshot, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, LongRunSessionSnapshot, NightTaskSnapshot, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, SkillRunSnapshot, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
 function subscribe<T>(channel: string, callback: (payload: T) => void): () => void {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
@@ -69,6 +69,13 @@ const api: PrimeWorkApi = {
     continue: (runId) => ipcRenderer.invoke('long-run:continue', runId),
     discard: (runId) => ipcRenderer.invoke('long-run:discard', runId),
     onChanged: (callback) => subscribe<LongRunSessionSnapshot>('long-run:changed', callback),
+    createTask: (options) => ipcRenderer.invoke('long-run:create-task', options),
+    listTasks: () => ipcRenderer.invoke('long-run:list-tasks'),
+    pauseTask: (taskId) => ipcRenderer.invoke('long-run:pause-task', taskId),
+    resumeTask: (taskId) => ipcRenderer.invoke('long-run:resume-task', taskId),
+    cancelTask: (taskId) => ipcRenderer.invoke('long-run:cancel-task', taskId),
+    recheckTaskQuota: (taskId) => ipcRenderer.invoke('long-run:recheck-task-quota', taskId),
+    onTasksChanged: (callback) => subscribe<NightTaskSnapshot[]>('long-run:tasks-changed', callback),
   },
   skillRuns: {
     start: (options) => ipcRenderer.invoke('skill-runs:start', options),

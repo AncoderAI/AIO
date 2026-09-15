@@ -5,6 +5,7 @@ import { TitleToolbar } from '@/components/TitleToolbar'
 import { ChangesCard } from '@/components/ChangesCard'
 import { Composer } from '@/components/Composer'
 import { LongRunSummary } from '@/components/LongRunSummary'
+import { NightTaskList } from '@/components/NightTaskList'
 import type { TerminalDrawerHandle } from '@/components/TerminalDrawer'
 import { ResizeHandle } from '@/components/ResizeHandle'
 import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
@@ -33,7 +34,7 @@ import { useStableCallback } from '@/hooks/useStableCallback'
 import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
-import { HARNESS_IDS, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type LongRunStartOptions, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import { HARNESS_IDS, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type LongRunStartOptions, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -114,6 +115,7 @@ export default function App() {
   const { toast, setToast } = useToast()
   const [changesCardDismissed, setChangesCardDismissed] = useState(false)
   const [liveLongRun, setLiveLongRun] = useState<LongRunSessionSnapshot | null>(null)
+  const [nightTasks, setNightTasks] = useState<NightTaskSnapshot[]>([])
   const [liveSkillRun, setLiveSkillRun] = useState<SkillRunSnapshot | null>(null)
   const [dismissedLongRunId, setDismissedLongRunId] = useState<string | null>(null)
   const submissionAdmissionRef = useRef(createSingleFlightAdmission())
@@ -146,6 +148,22 @@ export default function App() {
     })
     return () => { cancelled = true; unsubscribe() }
   }, [bridge])
+  const replaceNightTask = useCallback((snapshot: NightTaskSnapshot) => {
+    setNightTasks((current) => {
+      const index = current.findIndex((task) => task.taskId === snapshot.taskId)
+      if (index < 0) return [...current, snapshot].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      const next = [...current]
+      next[index] = snapshot
+      return next
+    })
+  }, [])
+  useEffect(() => {
+    if (!bridge) return
+    let cancelled = false
+    void bridge.longRun.listTasks().then((tasks) => { if (!cancelled) setNightTasks(tasks) }).catch(reportError)
+    const unsubscribe = bridge.longRun.onTasksChanged((tasks) => setNightTasks(tasks))
+    return () => { cancelled = true; unsubscribe() }
+  }, [bridge, reportError])
   useEffect(() => {
     if (!bridge) return
     let cancelled = false
@@ -420,6 +438,27 @@ export default function App() {
     setDismissedLongRunId(null)
     setLiveLongRun(snapshot)
   }, [bridge])
+  const createNightTask = useCallback(async (input: NightTaskCreateOptions) => {
+    if (!bridge) return
+    const snapshot = await bridge.longRun.createTask(input)
+    replaceNightTask(snapshot)
+  }, [bridge, replaceNightTask])
+  const pauseNightTask = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try { replaceNightTask(await bridge.longRun.pauseTask(taskId)) } catch (error) { reportError(error) }
+  }, [bridge, replaceNightTask, reportError])
+  const resumeNightTask = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try { replaceNightTask(await bridge.longRun.resumeTask(taskId)) } catch (error) { reportError(error) }
+  }, [bridge, replaceNightTask, reportError])
+  const cancelNightTask = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try { replaceNightTask(await bridge.longRun.cancelTask(taskId)) } catch (error) { reportError(error) }
+  }, [bridge, replaceNightTask, reportError])
+  const recheckNightTaskQuota = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try { replaceNightTask(await bridge.longRun.recheckTaskQuota(taskId)) } catch (error) { reportError(error) }
+  }, [bridge, replaceNightTask, reportError])
   const stopLongRun = useCallback(async () => {
     if (!bridge) return
     await bridge.longRun.stop()
@@ -539,6 +578,17 @@ export default function App() {
     {sidebarVisible && initialized ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     <div className="workbench" inert={layout.compactLayout && sidebarVisible ? true : undefined}>
       <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} terminalOpen={terminalOpen} onToggleSidebar={toggleSidebar} onToggleInspector={toggleInspector} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} platform={platform} />
+      <div className="night-task-global-entry">
+        <NightTaskList
+          tasks={nightTasks}
+          onPause={pauseNightTask}
+          onResume={resumeNightTask}
+          onCancel={cancelNightTask}
+          onRecheckQuota={recheckNightTaskQuota}
+          onRevealWorktree={bridge ? revealInFileManager : undefined}
+          onRevealLog={bridge ? revealInFileManager : undefined}
+        />
+      </div>
       <div className="workbench__content">{view === 'session' ? <div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
         <div ref={layout.sessionWorkspaceRef} className="conversation-column">
           <main className="conversation-pane">
@@ -557,7 +607,7 @@ export default function App() {
                 } : undefined}
               /> : null}
               {!activeLongRun && git.files.length && settingsState.settings.showFileChangesPopup && !changesCardDismissed ? <ChangesCard git={git} onOpenChanges={openChanges} onClose={() => setChangesCardDismissed(true)} /> : null}
-              <Composer key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy} submitting={submitting} loading={workspace.loadingSession} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} onCreateLongRunWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createLongRunWorktree : undefined} onStartLongRun={bridge ? startLongRun : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={terminalSelection} getTerminalContext={() => activeTerminalSession ? terminalDrawerRefs.current.get(activeTerminalSession.id)?.readSelectionContext() : undefined} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendPrompt} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={() => { if (activeTerminalSession) terminalDrawerRefs.current.get(activeTerminalSession.id)?.clearSelection() }} />
+              <Composer key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy} submitting={submitting} loading={workspace.loadingSession} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} onCreateLongRunWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createLongRunWorktree : undefined} onCreateNightTask={bridge ? createNightTask : undefined} onStartLongRun={bridge ? startLongRun : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={terminalSelection} getTerminalContext={() => activeTerminalSession ? activeTerminalSession ? terminalDrawerRefs.current.get(activeTerminalSession.id)?.readSelectionContext() : undefined : undefined} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendPrompt} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={() => { if (activeTerminalSession) terminalDrawerRefs.current.get(activeTerminalSession.id)?.clearSelection() }} />
             </div>
           </main>
           {terminalSessions.map((terminal) => <Suspense key={terminal.id} fallback={terminal.id === activeTerminalSession?.id ? <TerminalLoadingPanel /> : null}><TerminalDrawer ref={(handle) => { if (handle) terminalDrawerRefs.current.set(terminal.id, handle); else terminalDrawerRefs.current.delete(terminal.id) }} visible={terminal.id === activeTerminalSession?.id} cwd={terminal.cwd} sessionPath={terminal.sessionPath} shell={settingsState.settings.terminalShell} height={layout.terminalHeight} minHeight={TERMINAL_MIN} maxHeight={layout.terminalMax} defaultHeight={TERMINAL_DEFAULT} onHeightChange={layout.setTerminalHeight} onClose={() => closeTerminal(terminal.id)} onError={reportError} onSelectionChange={(selection) => { if (terminal.id === activeTerminalSession?.id) setTerminalSelection(selection) }} /></Suspense>)}

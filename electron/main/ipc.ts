@@ -3,6 +3,7 @@ import type { ApplicationMenuName, AppMeta, HarnessId, InstalledOmp, LongRunSess
 import type { AgentRpcManager } from './agent-rpc'
 import type { GitService } from './git'
 import type { LongRunService } from './long-run/service'
+import type { NightTaskService } from './long-run/night-tasks'
 import type { SkillRunService } from './skill-run/service'
 import type { ModelCatalogProvider } from './model-catalog'
 import type { PluginService } from './plugins'
@@ -30,6 +31,7 @@ interface Services {
   updates: UpdateService
   browser: AgentBrowserService
   longRun: LongRunService
+  nightTasks: NightTaskService
   skillRuns: SkillRunService
   /** Applies the persisted interface scale to every live app renderer. */
   applyInterfaceZoom?(scale: number): void
@@ -192,6 +194,17 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('long-run:detect-verify', (_event, cwd) => services.longRun.detectVerify(cwd))
   handle('long-run:continue', (_event, runId) => services.longRun.continue(runId))
   handle('long-run:discard', (_event, runId) => services.longRun.discard(runId))
+  handle('long-run:create-task', (_event, rawOptions) => {
+    const options = requireRecord(rawOptions, 'options')
+    requireHarness(options.harness)
+    const { harness: _harness, ...taskOptions } = options
+    return services.nightTasks.create(taskOptions)
+  })
+  handle('long-run:list-tasks', () => services.nightTasks.list())
+  handle('long-run:pause-task', (_event, taskId) => services.nightTasks.pause(taskId))
+  handle('long-run:resume-task', (_event, taskId) => services.nightTasks.resume(taskId))
+  handle('long-run:cancel-task', (_event, taskId) => services.nightTasks.cancel(taskId))
+  handle('long-run:recheck-task-quota', (_event, taskId) => services.nightTasks.recheckQuota(taskId))
 
   handle('skill-runs:start', (_event, options) => services.skillRuns.start(options))
   handle('skill-runs:get', () => services.skillRuns.get())
@@ -321,6 +334,14 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
     }
   }
   const unsubscribeLongRunChanges = services.longRun.onDidChange(forwardLongRunChange)
+  const forwardNightTaskChange = (tasks: import('../../src/types/api').NightTaskSnapshot[]): void => {
+    for (const [id, contents] of authorized) {
+      if (contents.isDestroyed()) { authorized.delete(id); continue }
+      if (isTrustedRendererUrl(contents.getURL(), expectedRendererUrl)
+        && isTrustedRendererUrl(contents.mainFrame.url, expectedRendererUrl)) contents.send('long-run:tasks-changed', tasks)
+    }
+  }
+  const unsubscribeNightTaskChanges = services.nightTasks.onDidChange(forwardNightTaskChange)
   const browserSubscription = services.browser.onDidChange((state) => {
     for (const [id, contents] of authorized) {
       if (contents.isDestroyed()) { authorized.delete(id); continue }
@@ -356,6 +377,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
       authorized.clear()
       unsubscribeSessionChanges()
       unsubscribeLongRunChanges()
+      unsubscribeNightTaskChanges()
       if (typeof unsubscribeBrowserChanges === 'function') unsubscribeBrowserChanges()
       if (typeof unsubscribeBrowserPointer === 'function') unsubscribeBrowserPointer()
       if (typeof unsubscribeBrowserActivity === 'function') unsubscribeBrowserActivity()

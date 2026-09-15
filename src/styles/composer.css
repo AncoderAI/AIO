@@ -142,6 +142,9 @@
 .long-run-panel__verify { padding: 7px 8px; border: 1px solid var(--border-subtle); border-radius: 7px; color: var(--text-secondary); background: var(--surface-subtle); font-size: 10.5px; line-height: 1.45; }
 .long-run-panel__verify code { color: var(--text); font-family: "SFMono-Regular", Menlo, monospace; font-size: 10px; overflow-wrap: anywhere; }
 .long-run-panel__verify.is-absent { color: var(--text-tertiary); }
+.long-run-panel__description { width: 100%; min-height: 72px; resize: vertical; }
+.long-run-panel__interval { display: grid; grid-template-columns: minmax(0, 1fr) minmax(98px, .8fr); gap: 6px; }
+.field-help.is-error { color: var(--danger); }
 .long-run-panel__submit { width: 100%; margin-top: 10px; }
 .long-run-panel__error { margin: 8px 0 0; color: var(--danger); font-size: 10.5px; }
 .fast-mode-toggle { height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); background: var(--surface-subtle); font-size: 10.5px; }

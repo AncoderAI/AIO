@@ -1,5 +1,5 @@
 import { app, Menu, nativeImage, Tray } from 'electron'
-import type { BrowserWindow, NativeImage } from 'electron'
+import type { BrowserWindow, MenuItemConstructorOptions, NativeImage } from 'electron'
 import type { AppSettings } from '../../src/types/api'
 
 export const BACKGROUND_START_ARG = '--background'
@@ -11,7 +11,11 @@ export function shouldStartInBackground(
   wasOpenedAtLogin: boolean,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  return platform === 'darwin' && (wasOpenedAtLogin || argv.includes(BACKGROUND_START_ARG))
+  if (platform === 'darwin') return wasOpenedAtLogin || argv.includes(BACKGROUND_START_ARG)
+  // Windows login items are configured with this argument below. Unlike macOS,
+  // Electron does not reliably report `wasOpenedAtLogin` for every installer,
+  // so the argument is the portable source of truth on Windows.
+  return platform === 'win32' && argv.includes(BACKGROUND_START_ARG)
 }
 
 export interface MacBackgroundControllerOptions {
@@ -25,7 +29,11 @@ export interface MacBackgroundControllerOptions {
   packaged?: boolean
 }
 
-/** Owns the macOS menu-bar lifetime without changing other platforms. */
+/**
+ * Owns the desktop background lifetime. The historical name is retained for
+ * callers and persisted integration points, although the controller now also
+ * supports Windows.
+ */
 export class MacBackgroundController {
   private tray: Tray | null = null
   private backgrounded = false
@@ -39,7 +47,7 @@ export class MacBackgroundController {
   }
 
   start(): void {
-    if (!this.isMac()) return
+    if (!this.supportsBackgroundMode()) return
     const settings = this.options.getSettings()
     this.syncLoginItem(settings.launchAtLogin)
     if (this.options.startInBackground) {
@@ -56,7 +64,7 @@ export class MacBackgroundController {
   }
 
   handleWindowClose(window: BrowserWindow): boolean {
-    if (!this.isMac() || !this.options.getSettings().keepRunningInBackground) return false
+    if (!this.supportsBackgroundMode() || !this.options.getSettings().keepRunningInBackground) return false
     this.backgrounded = true
     this.ensureTray()
     window.hide()
@@ -65,7 +73,7 @@ export class MacBackgroundController {
   }
 
   handleAllWindowsClosed(): boolean {
-    if (!this.isMac() || (!this.backgrounded && !this.options.getSettings().keepRunningInBackground)) return false
+    if (!this.supportsBackgroundMode() || (!this.backgrounded && !this.options.getSettings().keepRunningInBackground)) return false
     this.backgrounded = true
     this.ensureTray()
     this.enterBackgroundPresentation()
@@ -80,16 +88,14 @@ export class MacBackgroundController {
     this.reveal(this.options.onSettings)
   }
 
-  private reveal(action: () => void): void {
-    if (!this.isMac()) {
-      action()
-      return
-    }
+  private reveal(action: () => void, keepTray = this.options.getSettings().keepRunningInBackground): void {
     this.backgrounded = false
-    app.setActivationPolicy('regular')
-    app.show()
+    if (this.isMac()) {
+      app.setActivationPolicy('regular')
+      app.show()
+    }
     action()
-    if (!this.options.getSettings().keepRunningInBackground) this.destroyTray()
+    if (!keepTray) this.destroyTray()
   }
 
   setToolTip(text: string): void {
@@ -98,13 +104,13 @@ export class MacBackgroundController {
   }
 
   applySettings(previous: AppSettings, next: AppSettings): void {
-    if (!this.isMac()) return
+    if (!this.supportsBackgroundMode()) return
     if (previous.launchAtLogin !== next.launchAtLogin) this.syncLoginItem(next.launchAtLogin)
     if (previous.keepRunningInBackground === next.keepRunningInBackground) return
     if (next.keepRunningInBackground) {
       this.ensureTray()
     } else if (this.backgrounded) {
-      this.open()
+      this.reveal(this.options.onOpen, false)
     } else {
       this.destroyTray()
     }
@@ -118,32 +124,66 @@ export class MacBackgroundController {
     return this.platform === 'darwin'
   }
 
+  private isWindows(): boolean {
+    return this.platform === 'win32'
+  }
+
+  private supportsBackgroundMode(): boolean {
+    return this.isMac() || this.isWindows()
+  }
+
   private ensureTray(): void {
     if (this.tray) return
-    const icon = nativeImage.createFromPath(this.options.iconPath).resize({ width: 18, height: 18 })
-    icon.setTemplateImage(true)
+    const iconSize = this.isMac() ? 18 : 16
+    const icon = nativeImage.createFromPath(this.options.iconPath).resize({ width: iconSize, height: iconSize })
+    // Template rendering is a macOS menu-bar feature. Marking a Windows tray
+    // icon as a template causes it to lose its normal packaged artwork.
+    if (this.isMac()) icon.setTemplateImage(true)
     const tray = new Tray(icon)
     tray.setToolTip(this.tooltip)
-    tray.setContextMenu(Menu.buildFromTemplate([
-      { label: 'Open AncoderWork', icon: menuIcon('<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>'), click: () => this.open() },
+    const template: MenuItemConstructorOptions[] = [
+      this.menuItem('Open AncoderWork', '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>', () => this.open()),
       { type: 'separator' },
-      { label: 'Settings...', icon: menuIcon('<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.74v-.51a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>'), click: () => this.openSettings() },
-      { label: 'Quit', icon: menuIcon('<path d="m18 6-12 12M6 6l12 12"/>'), click: () => this.options.onQuit() },
-    ]))
+      this.menuItem('Settings...', '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.74v-.51a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>', () => this.openSettings()),
+      this.menuItem('Quit', '<path d="m18 6-12 12M6 6l12 12"/>', () => this.options.onQuit()),
+    ]
+    tray.setContextMenu(Menu.buildFromTemplate(template))
+    // The optional form keeps lightweight Electron mocks usable while real
+    // trays on macOS and Windows restore the window on a primary click.
+    const eventfulTray = tray as unknown as { on?: (event: string, listener: () => void) => void }
+    eventfulTray.on?.('click', () => this.open())
     this.tray = tray
   }
 
   private enterBackgroundPresentation(): void {
-    app.setActivationPolicy('accessory')
+    if (this.isMac()) app.setActivationPolicy('accessory')
   }
 
   private syncLoginItem(openAtLogin: boolean): void {
-    if (!this.packaged) return
+    if (!this.packaged || !this.supportsBackgroundMode()) return
     try {
-      if (app.getLoginItemSettings().openAtLogin === openAtLogin) return
+      const current = app.getLoginItemSettings()
+      if (this.isWindows()) {
+        // Windows has no dependable `wasOpenedAtLogin` signal. Always persist
+        // the explicit flag while enabled so its login item starts hidden.
+        if (!openAtLogin && !current.openAtLogin) return
+        app.setLoginItemSettings(openAtLogin
+          ? { openAtLogin: true, args: [BACKGROUND_START_ARG] }
+          : { openAtLogin: false })
+        return
+      }
+      if (current.openAtLogin === openAtLogin) return
       app.setLoginItemSettings({ openAtLogin })
     } catch (error) {
       console.error(`AncoderWork could not update its login item: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private menuItem(label: string, iconBody: string, click: () => void): MenuItemConstructorOptions {
+    return {
+      label,
+      ...(this.isMac() ? { icon: menuIcon(iconBody) } : {}),
+      click,
     }
   }
 

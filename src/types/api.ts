@@ -545,6 +545,91 @@ export interface LongRunDiscardResult {
   worktreePath: string
 }
 
+/** How an unattended task decides whether to schedule another work cycle. */
+export const NIGHT_TASK_MODES = ['goal', 'loop', 'interval-loop'] as const
+export type NightTaskMode = (typeof NIGHT_TASK_MODES)[number]
+
+/** The per-cycle playbook used by an unattended task. */
+export const NIGHT_TASK_WORKFLOWS = ['general', 'skill-audit'] as const
+export type NightTaskWorkflow = (typeof NIGHT_TASK_WORKFLOWS)[number]
+
+/** Main-process-owned lifecycle state for a scheduled unattended task. */
+export const NIGHT_TASK_STATUSES = [
+  'scheduled', 'queued', 'running', 'waiting_interval', 'waiting_quota',
+  'waiting_retry', 'paused', 'interrupted', 'needs_attention', 'completed',
+  'budget_exhausted', 'cancelled',
+] as const
+export type NightTaskStatus = (typeof NIGHT_TASK_STATUSES)[number]
+
+/**
+ * Creates one durable, scheduled long-run task. `startAt` is an absolute ISO
+ * timestamp so a task does not accidentally gain another delay after restart.
+ */
+export interface NightTaskCreateOptions {
+  /** The isolated worktree prepared by the renderer before queuing the task. */
+  cwd: string
+  prompt: string
+  mode: NightTaskMode
+  workflow: NightTaskWorkflow
+  startAt: string
+  /** Required for `interval-loop`; ignored for the other modes. */
+  repeatIntervalMs?: number
+  /** Project-relative audit target used by the skill-audit workflow. */
+  auditTargetPath?: string
+  budgetMs: number
+  maxIterations: number
+  model?: string
+  executionModel?: string
+  maxCostUsd?: number | null
+  harness?: HarnessId
+}
+
+/**
+ * Durable task projection sent to every renderer. The task scheduler owns
+ * these values; the renderer never derives or persists task state itself.
+ */
+export interface NightTaskSnapshot {
+  taskId: string
+  prompt: string
+  mode: NightTaskMode
+  workflow: NightTaskWorkflow
+  status: NightTaskStatus
+  cwd: string
+  worktreePath: string
+  branch: string
+  createdAt: string
+  startedAt?: string
+  /** The next eligible execution time for scheduled and waiting tasks. */
+  nextRunAt?: string
+  repeatIntervalMs?: number
+  budgetMs: number
+  /** Time actually spent executing agent work; queued and wait time is excluded. */
+  executionElapsedMs: number
+  waitingQuotaMs: number
+  waitingIntervalMs: number
+  iteration: number
+  maxIterations: number
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  unpricedRequests: number
+  maxCostUsd?: number
+  model?: string
+  executionModel?: string
+  currentSessionFile?: string
+  /** The scheduler's current phase, such as the skill-audit verification step. */
+  currentPhase?: string
+  latestError?: string
+  auditTargetPath?: string
+  auditIssueCount?: number
+  auditConfirmedCount?: number
+  auditRejectedCount?: number
+  auditInconclusiveCount?: number
+  stopReason?: LongRunStopReason
+}
+
 export const INTERFACE_FONT_SCALES = [105, 110, 115] as const
 export type InterfaceFontScale = typeof INTERFACE_FONT_SCALES[number]
 export const LOCALE_PREFERENCES = ['system', 'en', 'zh-CN'] as const
@@ -676,6 +761,16 @@ export interface PrimeWorkApi {
     continue(runId: string): Promise<LongRunSessionSnapshot>
     discard(runId: string): Promise<LongRunDiscardResult>
     onChanged(callback: (snapshot: LongRunSessionSnapshot) => void): () => void
+    /** Queue a durable goal or loop task without displacing an active task. */
+    createTask(options: NightTaskCreateOptions): Promise<NightTaskSnapshot>
+    /** All durable scheduled tasks, including tasks from other projects. */
+    listTasks(): Promise<NightTaskSnapshot[]>
+    pauseTask(taskId: string): Promise<NightTaskSnapshot>
+    resumeTask(taskId: string): Promise<NightTaskSnapshot>
+    cancelTask(taskId: string): Promise<NightTaskSnapshot>
+    /** Re-query OMP quota immediately for a task waiting on quota. */
+    recheckTaskQuota(taskId: string): Promise<NightTaskSnapshot>
+    onTasksChanged(callback: (tasks: NightTaskSnapshot[]) => void): () => void
   }
   skillRuns: {
     start(options: SkillRunStartOptions): Promise<SkillRunSnapshot>

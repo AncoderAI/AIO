@@ -6,6 +6,7 @@ import type {
   GitWorktree,
   LongRunStartOptions,
   MessageEnterAction,
+  NightTaskCreateOptions,
   PrimeContextUsage,
   PrimeModelDescriptor,
   PrimeProviderDescriptor,
@@ -24,7 +25,7 @@ import { appendCapabilityRouting } from '@/lib/capability-mentions'
 import { appendTerminalContextToPrompt } from '@/lib/terminal-context'
 import { appendSessionRouting, findSessionMentions } from '@/lib/session-mentions'
 import { takeComposerDraft } from '@/lib/composer-draft'
-import { isLongRunStartRequest } from '@/lib/long-run-intent'
+import { isLongRunStartRequest, isNightTaskCommand, parseNightTaskCommand, type NightTaskCommandIntent } from '@/lib/long-run-intent'
 import { messageActionForKey } from '@/lib/message-shortcuts'
 import { useComposerImages } from '@/hooks/useComposerImages'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -77,9 +78,11 @@ interface ComposerProps {
   worktreesLoading?: boolean
   onOpenWorktree?(worktree: GitWorktree): Promise<void> | void
   onCreateWorktree?(branch: string): Promise<void> | void
-  /** A long-run task is already running (anywhere); only one may run at a time. */
+  /** A legacy long-run task is active; scheduled tasks can still be queued. */
   longRunActive?: boolean
   onCreateLongRunWorktree?(branch: string): Promise<ProjectRecord | null>
+  /** Queues a durable `/goal` or `/loop` task through the night-task scheduler. */
+  onCreateNightTask?(input: NightTaskCreateOptions): Promise<void>
   onStartLongRun?(input: LongRunStartOptions): Promise<void>
   onSend(prompt: string, images: PromptImage[], intent: PromptDeliveryIntent): Promise<void> | void
   onStop(): Promise<void> | void
@@ -90,6 +93,8 @@ interface ComposerProps {
 }
 
 const commands: { command: string; detailKey: MessageKey }[] = [
+  { command: '/goal', detailKey: 'composer.commands.goal' },
+  { command: '/loop', detailKey: 'composer.commands.loop' },
   { command: '/review', detailKey: 'composer.commands.review' },
   { command: '/plan', detailKey: 'composer.commands.plan' },
   { command: '/compact', detailKey: 'composer.commands.compact' },
@@ -149,6 +154,7 @@ export const Composer = memo(function Composer({
   onCreateWorktree,
   longRunActive = false,
   onCreateLongRunWorktree,
+  onCreateNightTask,
   onStartLongRun,
   onSend,
   onStop,
@@ -170,6 +176,7 @@ export const Composer = memo(function Composer({
   const [worktreeBranch, setWorktreeBranch] = useState('')
   const [worktreeError, setWorktreeError] = useState('')
   const [longRunOpenRequestId, setLongRunOpenRequestId] = useState(0)
+  const [nightTaskCommandIntent, setNightTaskCommandIntent] = useState<NightTaskCommandIntent | null>(null)
   const menuId = useId()
   const worktreeMenuId = useId()
   const menuRef = useRef<HTMLDivElement>(null)
@@ -310,15 +317,31 @@ export const Composer = memo(function Composer({
       setAttachmentError(t('composer.attachment.imagesNotSupported'))
       return
     }
+    const nightTaskIntent = intent === 'steer' ? null : parseNightTaskCommand(draftValue)
+    if (nightTaskIntent) {
+      // Dedicated commands never fall through to a normal chat message. A
+      // task description is captured by the panel, including for bare forms.
+      if (currentImages.length || currentUnsupportedFiles.length || currentAnnotations.length || hasTerminalSelection) {
+        setAttachmentError(t('composer.nightTask.attachmentsUnsupported'))
+        return
+      }
+      if (onCreateLongRunWorktree && (onCreateNightTask || onStartLongRun)) {
+        setNightTaskCommandIntent(nightTaskIntent)
+        setLongRunOpenRequestId((id) => id + 1)
+      } else {
+        setAttachmentError(t('composer.nightTask.unavailable'))
+      }
+      return
+    }
     if (
       intent !== 'steer'
       && onCreateLongRunWorktree
-      && onStartLongRun
-      && !longRunActive
+      && (onCreateNightTask || onStartLongRun)
       && currentImages.length === 0
       && currentUnsupportedFiles.length === 0
       && isLongRunStartRequest(draftValue)
     ) {
+      setNightTaskCommandIntent(null)
       setLongRunOpenRequestId((id) => id + 1)
       return
     }
@@ -838,7 +861,7 @@ export const Composer = memo(function Composer({
                 </div>
               ) : null}
             </div>
-            {onCreateLongRunWorktree && onStartLongRun ? (
+            {onCreateLongRunWorktree && (onCreateNightTask || onStartLongRun) ? (
               <LongRunPanel
                 prompt={value}
                 cwd={activeWorktreePath}
@@ -848,8 +871,11 @@ export const Composer = memo(function Composer({
                 modelsByProvider={modelsByProvider}
                 providers={providers}
                 onCreateWorktree={onCreateLongRunWorktree}
+                onCreateTask={onCreateNightTask}
+                onQueued={() => { setValue(''); setNightTaskCommandIntent(null); setMenu(null) }}
                 onStart={onStartLongRun}
                 openRequestId={longRunOpenRequestId}
+                commandIntent={nightTaskCommandIntent}
               />
             ) : null}
           </div>
@@ -888,8 +914,10 @@ export const Composer = memo(function Composer({
         </div>
       </div>
       <p className="composer-note">
-        {onCreateLongRunWorktree && onStartLongRun && isLongRunStartRequest(value)
-          ? t('composer.longRun.sendHint')
+        {isNightTaskCommand(value)
+          ? t('composer.nightTask.sendHint')
+          : onCreateLongRunWorktree && (onCreateNightTask || onStartLongRun) && isLongRunStartRequest(value)
+            ? t('composer.longRun.sendHint')
           : t('composer.note', { shortName })}
       </p>
     </div>
