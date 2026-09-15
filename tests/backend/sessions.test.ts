@@ -473,7 +473,7 @@ process.stdout.write(JSON.stringify({ sessions: [{ sessionFile: ${JSON.stringify
     const refreshed = await catalog.liveSessions()
     expect(refreshed.has(realpathSync(firstFile))).toBe(false)
     expect(refreshed.has(realpathSync(secondFile))).toBe(true)
-  }, 10_000)
+  }, 20_000)
 
   it('canonicalizes daemon session paths and never regresses the JSONL update time', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'prime-work-live-catalog-')); dirs.push(dir)

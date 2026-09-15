@@ -7,7 +7,7 @@ import { GeneralSettings } from '../../src/pages/settings/GeneralSettings'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
-describe('GeneralSettings macOS background controls', () => {
+describe('GeneralSettings background controls', () => {
   let container: HTMLDivElement
   let root: Root
 
@@ -28,9 +28,9 @@ describe('GeneralSettings macOS background controls', () => {
 
     expect(container.textContent).toContain('Startup & background')
     expect(container.textContent).toContain('Keep running after closing the app window')
-    expect(container.textContent).toContain('Keep scheduled work running from the menu bar until you quit the app.')
+    expect(container.textContent).toContain('Keep scheduled work running from the menu bar or system tray until you quit the app.')
     expect(container.textContent).toContain('Launch at login')
-    expect(container.textContent).toContain('Start the app in the background when you log in to this Mac.')
+    expect(container.textContent).toContain('Start the app in the background when you sign in to this computer.')
 
     const toggles = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
     expect(toggles.slice(-2).map((toggle) => toggle.checked)).toEqual([false, false])
@@ -40,9 +40,9 @@ describe('GeneralSettings macOS background controls', () => {
     expect(update).toHaveBeenNthCalledWith(2, { launchAtLogin: true })
   })
 
-  it('keeps the unfinished cross-platform behavior out of other builds', () => {
+  it('shows the background controls on Windows as well', () => {
     act(() => root.render(<GeneralSettings settings={DEFAULT_SETTINGS} onUpdate={vi.fn()} platform="win32" />))
-    expect(container.textContent).not.toContain('Startup & background')
-    expect(container.textContent).not.toContain('Launch at login')
+    expect(container.textContent).toContain('Startup & background')
+    expect(container.textContent).toContain('Launch at login')
   })
 })

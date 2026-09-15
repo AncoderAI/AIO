@@ -745,7 +745,7 @@ export class NightTaskService {
     if (manual) task.latestError = result.message ?? task.latestError
   }
 
-  private async probeQuota(task: TaskRecord, force = false, model?: string): Promise<QuotaProbeResult | undefined> {
+  private async probeQuota(_task: TaskRecord, force = false, model?: string): Promise<QuotaProbeResult | undefined> {
     if (!this.options.quota) return undefined
     try { return await this.options.quota.probe(model, { force }) }
     catch (error) { return { exhausted: false, unknown: true, message: error instanceof Error ? error.message : String(error) } }
@@ -1394,7 +1394,7 @@ function parseRepairPaths(value: unknown): string[] | undefined {
 }
 
 function normalizeRepairPath(value: string): string | undefined {
-  if (value.includes('\0') || /[*?\[\]]/.test(value) || /[\\/]$/.test(value)) return undefined
+  if (value.includes('\0') || ['*', '?', '[', ']'].some((character) => value.includes(character)) || /[\\/]$/.test(value)) return undefined
   try { return normalizeAuditTarget(value) } catch { return undefined }
 }
 

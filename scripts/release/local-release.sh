@@ -131,7 +131,11 @@ fi
 log "质量门禁：typecheck + lint + test"
 npm run typecheck
 npm run check
-npm test -- --testTimeout=20000
+# Several backend checks launch short-lived helper executables and create then
+# remove independent state directories. Keep the local release gate below the
+# host's default parallelism so those processes retain scheduling headroom;
+# CI still runs its normal isolated parallel suite.
+npm test -- --testTimeout=20000 --maxWorkers=2
 
 if [ "${DRY_RUN:-0}" != "1" ] && [ -n "${BUMP_LEVEL:-}" ]; then
   log "版本号自动 +1（${BUMP_LEVEL}）"

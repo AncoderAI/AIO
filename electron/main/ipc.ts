@@ -31,7 +31,8 @@ interface Services {
   updates: UpdateService
   browser: AgentBrowserService
   longRun: LongRunService
-  nightTasks: NightTaskService
+  /** Optional only for compatibility with focused IPC harnesses; the desktop always provides it. */
+  nightTasks?: NightTaskService
   skillRuns: SkillRunService
   /** Applies the persisted interface scale to every live app renderer. */
   applyInterfaceZoom?(scale: number): void
@@ -109,6 +110,10 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
     ipcMain.removeAllListeners(channel)
     ipcMain.on(channel, wrapped)
     eventChannels.push(channel)
+  }
+  const nightTasks = (): NightTaskService => {
+    if (!services.nightTasks) throw new Error('Night-task scheduling is unavailable in this application context')
+    return services.nightTasks
   }
 
   handle('app:get-meta', () => services.meta)
@@ -198,13 +203,13 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
     const options = requireRecord(rawOptions, 'options')
     requireHarness(options.harness)
     const { harness: _harness, ...taskOptions } = options
-    return services.nightTasks.create(taskOptions)
+    return nightTasks().create(taskOptions)
   })
-  handle('long-run:list-tasks', () => services.nightTasks.list())
-  handle('long-run:pause-task', (_event, taskId) => services.nightTasks.pause(taskId))
-  handle('long-run:resume-task', (_event, taskId) => services.nightTasks.resume(taskId))
-  handle('long-run:cancel-task', (_event, taskId) => services.nightTasks.cancel(taskId))
-  handle('long-run:recheck-task-quota', (_event, taskId) => services.nightTasks.recheckQuota(taskId))
+  handle('long-run:list-tasks', () => nightTasks().list())
+  handle('long-run:pause-task', (_event, taskId) => nightTasks().pause(taskId))
+  handle('long-run:resume-task', (_event, taskId) => nightTasks().resume(taskId))
+  handle('long-run:cancel-task', (_event, taskId) => nightTasks().cancel(taskId))
+  handle('long-run:recheck-task-quota', (_event, taskId) => nightTasks().recheckQuota(taskId))
 
   handle('skill-runs:start', (_event, options) => services.skillRuns.start(options))
   handle('skill-runs:get', () => services.skillRuns.get())
@@ -341,7 +346,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
         && isTrustedRendererUrl(contents.mainFrame.url, expectedRendererUrl)) contents.send('long-run:tasks-changed', tasks)
     }
   }
-  const unsubscribeNightTaskChanges = services.nightTasks.onDidChange(forwardNightTaskChange)
+  const unsubscribeNightTaskChanges = services.nightTasks?.onDidChange(forwardNightTaskChange) ?? (() => undefined)
   const browserSubscription = services.browser.onDidChange((state) => {
     for (const [id, contents] of authorized) {
       if (contents.isDestroyed()) { authorized.delete(id); continue }

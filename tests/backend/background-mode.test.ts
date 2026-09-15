@@ -87,12 +87,13 @@ beforeEach(() => {
   electron.trayImage.resize.mockReturnValue(electron.trayImage)
 })
 
-describe('macOS background startup', () => {
-  it('recognizes login launches and the explicit flag only on macOS', () => {
+describe('background startup', () => {
+  it('recognizes macOS login launches and the explicit flag on supported platforms', () => {
     expect(shouldStartInBackground(['/Applications/AncoderWork', '--background'], false, 'darwin')).toBe(true)
     expect(shouldStartInBackground(['/Applications/AncoderWork'], true, 'darwin')).toBe(true)
     expect(shouldStartInBackground(['/Applications/AncoderWork'], false, 'darwin')).toBe(false)
-    expect(shouldStartInBackground(['AncoderWork.exe', '--background'], true, 'win32')).toBe(false)
+    expect(shouldStartInBackground(['AncoderWork.exe', '--background'], true, 'win32')).toBe(true)
+    expect(shouldStartInBackground(['AncoderWork.exe'], true, 'win32')).toBe(false)
   })
 
   it('starts normally without a tray or login-item mutation by default in development', () => {

@@ -2,7 +2,7 @@
 name: night-audit-reviewer
 description: Independently reproduce one bounded night-audit finding without changing files.
 model: "@review"
-tools: read, grep, bash
+tools: read, grep
 output:
   type: object
   additionalProperties: false
@@ -28,8 +28,8 @@ output:
 ---
 
 Independently inspect and reproduce only the finding supplied in the task.
-Read the relevant project files and use safe, read-only shell commands when a
-reproduction needs them. Do not edit, create, stage, commit, or delete files.
+Read the relevant project files. Do not edit, create, stage, commit, or delete
+files.
 
 Return only the declared structured result. Set `issueId` to the exact
 `AUDIT_ISSUE_ID` marker in the task. `repairPaths` must contain only concrete,

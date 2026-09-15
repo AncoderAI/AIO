@@ -159,7 +159,7 @@ describe('bundled skill pack', () => {
 
   it('ships each bundled subagent with the frontmatter OMP requires', () => {
     const agents = readdirSync(join(packageRoot, 'agents'))
-    expect(agents.sort()).toEqual(['comment-sicko.md', 'poteto-agent.md'])
+    expect(agents.sort()).toEqual(['comment-sicko.md', 'night-audit-reviewer.md', 'poteto-agent.md'])
     for (const agent of agents) {
       const body = readFileSync(join(packageRoot, 'agents', agent), 'utf8')
       expect(body.startsWith('---\n'), agent).toBe(true)

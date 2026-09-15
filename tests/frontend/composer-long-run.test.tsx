@@ -74,7 +74,7 @@ describe('composer long-run send intercept', () => {
     })
 
     expect(onSend).not.toHaveBeenCalled()
-    expect(container.querySelector('[aria-label="Long-running task"]')).not.toBeNull()
+    expect(container.querySelector('[aria-label="Scheduled task"]')).not.toBeNull()
     expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toContain('我想跑长程任务')
   })
 
