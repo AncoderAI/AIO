@@ -60,8 +60,15 @@ export function readableErrorText(value: unknown): string | undefined {
   return undefined
 }
 
+/**
+ * Only an assistant message may fill an assistant row. The harness emits
+ * `message_end` for the `user` and `toolResult` messages of a turn as well, and
+ * filling from one of those echoes the user's own prompt back at them — and,
+ * because the row is then no longer empty, suppresses the provider error that
+ * explains why the turn produced nothing.
+ */
 export function partsFromAssistantMessage(message: UnknownRecord | undefined): MessagePart[] {
-  if (!message) return []
+  if (!message || string(message.role) !== 'assistant') return []
   const parts: MessagePart[] = []
   const content = message.content
   if (typeof content === 'string' && content.trim()) parts.push({ type: 'text', text: content })
@@ -83,7 +90,10 @@ export function partsFromAssistantMessage(message: UnknownRecord | undefined): M
       }
     }
   }
-  const error = readableErrorText(message.error)
+  // OMP reports a failed turn as an empty-content assistant message carrying
+  // `errorMessage`/`errorStatus`; without it the turn renders as a bare
+  // "completed with no response" instead of the provider's refusal.
+  const error = readableErrorText(message.error) ?? readableErrorText(message.errorMessage)
   if (error && !parts.some((part) => part.type === 'text')) parts.push({ type: 'text', text: error })
   return parts
 }

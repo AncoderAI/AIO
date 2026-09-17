@@ -112,4 +112,28 @@ describe('provider auto-retry transcript continuity', () => {
     ])
     expect(result[0]).toMatchObject({ streaming: false, parts: [{ type: 'text', text: 'rate limited' }] })
   })
+
+  it('never fills an assistant row from the user and toolResult message_end events of the same turn', () => {
+    const events: Record<string, unknown>[] = [
+      { type: 'message_end', message: { role: 'user', content: 'good morning' } },
+      { type: 'message_end', message: { role: 'toolResult', content: 'tool output' } },
+      { type: 'agent_end' },
+    ]
+    const sequential = events.reduce((current, event) => applyPrimeEvent(current, event), streamingAssistant())
+    const batched = replayPrimeEvents(streamingAssistant(), events)
+    for (const result of [sequential, batched]) {
+      expect(result).toHaveLength(1)
+      expect(result[0]).toMatchObject({ streaming: false, parts: [{ type: 'text', text: 'Completed without a text response.' }] })
+    }
+  })
+
+  it('surfaces the provider error from a failed OMP turn instead of echoing the prompt', () => {
+    const errorMessage = '403 {"error":{"message":"This group does not allow /v1/messages dispatch","type":"permission_error"}}'
+    const result = replayPrimeEvents(streamingAssistant(), [
+      { type: 'message_end', message: { role: 'user', content: 'good morning' } },
+      { type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorStatus: 403, errorMessage } },
+      { type: 'agent_end' },
+    ])
+    expect(result[0]).toMatchObject({ streaming: false, parts: [{ type: 'text', text: errorMessage }] })
+  })
 })
