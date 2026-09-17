@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, test } from 'vitest'
 import { bootstrapNpm, parsePinnedNpmArtifact, persistNpmShimDirectory, readPinnedNpmArtifact, resolveNpmGlobalLayout, verifyPinnedNpmArtifact } from '../scripts/release/bootstrap-npm.mjs'
@@ -41,6 +41,18 @@ import {
   releaseAssetNames,
 } from '../scripts/release/prepare-github-release.mjs'
 import { parseDraftAssetNames, staleDraftReleaseAssets } from '../scripts/release/prune-draft-release-assets.mjs'
+import {
+  assertReleaseAssetsComplete,
+  createGhRunner,
+  describeUploadEndpoint,
+  formatBytes,
+  ghEnvironment,
+  isFakeUploadAddress,
+  parseReleaseState,
+  planAssetUploads,
+  publishGitHubRelease,
+  retryDelaySeconds,
+} from '../scripts/release/publish-github-release.mjs'
 import { assertBundleSizeBudgets, assertPackageSizeBudgets, BUNDLE_SIZE_BUDGETS, collectBundleSizeMetrics, collectPackageSizeMetrics, PACKAGE_SIZE_BUDGETS } from '../scripts/release/size-budgets.mjs'
 import { assertReleaseTag } from '../scripts/release/validate-release-tag.mjs'
 // after-pack.cjs is CommonJS; the interop layer exposes module.exports properties as named exports.
@@ -1101,6 +1113,416 @@ describe('GitHub Release publication', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
+  })
+})
+
+describe('local GitHub Release publishing', () => {
+  const RELEASE_URL = 'https://github.com/AncoderAI/AncoderWork/releases/tag/v0.2.0'
+
+  type RemoteAsset = { name: string; size: number; state?: string }
+  type ReleaseState = { exists: boolean; isDraft: boolean; assets: RemoteAsset[] }
+
+  /**
+   * Models the parts of the release API the publisher depends on: the release
+   * exists or not, whether it is a draft, and which assets have landed with which
+   * size. Uploads can be told to fail a number of times, optionally after the
+   * bytes have actually landed - the failure mode that makes a naive "trust the
+   * exit code" publisher either re-upload 150 MB or give up on a complete asset.
+   */
+  function createGitHubFake(options: { release?: ReleaseState; uploadFailures?: Record<string, number>; uploadTimeouts?: Record<string, number>; landOnFailedUpload?: boolean } = {}) {
+    const calls: Array<{ args: string[]; inheritOutput?: boolean; timeoutMs?: number }> = []
+    const attempts = new Map<string, number>()
+    let release: ReleaseState = options.release ?? { exists: false, isDraft: false, assets: [] }
+    const run = (args: string[], callOptions: { inheritOutput?: boolean; timeoutMs?: number } = {}) => {
+      calls.push({ args, inheritOutput: callOptions.inheritOutput, timeoutMs: callOptions.timeoutMs })
+      const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' })
+      const failed = (stderr: string) => ({ status: 1, stdout: '', stderr })
+      if (args[0] !== 'release') return failed(`unexpected command: ${args.join(' ')}`)
+      if (args[1] === 'view') {
+        if (!release.exists) return failed('release not found')
+        if (args[args.indexOf('--json') + 1] === 'url') return ok(JSON.stringify({ url: RELEASE_URL }))
+        return ok(JSON.stringify({ isDraft: release.isDraft, assets: release.assets }))
+      }
+      if (args[1] === 'create') {
+        release = { exists: true, isDraft: true, assets: [] }
+        return ok(RELEASE_URL)
+      }
+      if (args[1] === 'edit') {
+        if (args.includes('--draft=false')) release.isDraft = false
+        return ok(RELEASE_URL)
+      }
+      if (args[1] === 'upload') {
+        const path = args[3]
+        const name = basename(path)
+        const attempt = (attempts.get(name) ?? 0) + 1
+        attempts.set(name, attempt)
+        const landed = { name, size: statSync(path).size, state: 'uploaded' }
+        if (attempt <= (options.uploadTimeouts?.[name] ?? 0)) {
+          if (options.landOnFailedUpload) release.assets = [...release.assets.filter((asset) => asset.name !== name), landed]
+          // spawnSync reports a killed child as an ETIMEDOUT error and a non-zero status.
+          return { status: 1, stdout: '', stderr: 'ETIMEDOUT', timedOut: true }
+        }
+        if (attempt <= (options.uploadFailures?.[name] ?? 0)) {
+          if (options.landOnFailedUpload) release.assets = [...release.assets.filter((asset) => asset.name !== name), landed]
+          return failed('Post "https://uploads.github.com/repos/AncoderAI/AncoderWork/releases/1/assets": http2: client connection force closed via ClientConn.Close')
+        }
+        release.assets = [...release.assets.filter((asset) => asset.name !== name), landed]
+        return ok()
+      }
+      if (args[1] === 'delete-asset') {
+        release.assets = release.assets.filter((asset) => asset.name !== args[3])
+        return ok()
+      }
+      return failed(`unexpected command: ${args.join(' ')}`)
+    }
+    return { run, calls, release: () => release }
+  }
+
+  function writeReleaseAssets(files: Record<string, string>) {
+    const directory = mkdtempSync(join(tmpdir(), 'ancoderwork-publish-'))
+    for (const [name, contents] of Object.entries(files)) writeFileSync(join(directory, name), contents)
+    return directory
+  }
+
+  const publishOptions = (assetsDirectory: string, overrides: Record<string, unknown> = {}) => ({
+    tag: 'v0.2.0',
+    assetsDirectory,
+    repo: 'AncoderAI/AncoderWork',
+    title: 'AncoderWork 0.2.0',
+    notes: 'release notes',
+    maxAttempts: 3,
+    baseRetryDelaySeconds: 0,
+    env: {},
+    sleep: async () => {},
+    log: () => {},
+    ...overrides,
+  })
+
+  test('defaults gh to HTTP/1.1 for large uploads and lets an operator opt out', () => {
+    // Go's HTTP/2 client is what "http2: client connection force closed" comes
+    // from; asset uploads are one big POST, so HTTP/1.1 is the stable transport.
+    expect(ghEnvironment({}).GODEBUG).toBe('http2client=0')
+    expect(ghEnvironment({ GODEBUG: 'gctrace=1' }).GODEBUG).toBe('gctrace=1,http2client=0')
+    expect(ghEnvironment({ GODEBUG: 'http2client=1' }).GODEBUG).toBe('http2client=1')
+    expect(ghEnvironment({ ANCODERWORK_GH_KEEP_HTTP2: '1', GODEBUG: 'gctrace=1' })).toEqual({ ANCODERWORK_GH_KEEP_HTTP2: '1', GODEBUG: 'gctrace=1' })
+    expect(retryDelaySeconds(1, 5)).toBe(5)
+    expect(retryDelaySeconds(3, 5)).toBe(20)
+    expect(formatBytes(120951749)).toBe('115 MiB')
+    expect(formatBytes(0)).toBe('0 B')
+  })
+
+  test('reads release state and refuses to guess at an unreadable release', () => {
+    expect(parseReleaseState('')).toEqual({ exists: false, isDraft: false, assets: [] })
+    expect(parseReleaseState('{"isDraft":true,"assets":[{"name":"a.zip","size":12,"state":"uploaded"},{"name":"b.zip","size":0,"state":"starter"}]}')).toEqual({
+      exists: true,
+      isDraft: true,
+      assets: [
+        { name: 'a.zip', size: 12, state: 'uploaded' },
+        { name: 'b.zip', size: 0, state: 'starter' },
+      ],
+    })
+    expect(() => parseReleaseState('{"isDraft":true}')).toThrow(/asset list/)
+    expect(() => parseReleaseState('{"assets":[]}')).toThrow(/isDraft/)
+    expect(() => parseReleaseState('{"isDraft":false,"assets":[{"size":1}]}')).toThrow(/without a name/)
+  })
+
+  test('plans uploads by comparing GitHub-reported sizes instead of trusting the last run', () => {
+    const local = [
+      { name: 'a.zip', path: '/tmp/a.zip', size: 100 },
+      { name: 'b.zip', path: '/tmp/b.zip', size: 200 },
+      { name: 'c.zip', path: '/tmp/c.zip', size: 300 },
+      { name: 'd.zip', path: '/tmp/d.zip', size: 400 },
+    ]
+    const plan = planAssetUploads(local, [
+      { name: 'a.zip', size: 100, state: 'uploaded' },
+      { name: 'b.zip', size: 99, state: 'uploaded' },
+      { name: 'c.zip', size: 300, state: 'starter' },
+    ])
+    expect(plan.current.map((asset) => asset.name)).toEqual(['a.zip'])
+    expect(plan.uploads.map((asset) => [asset.name, asset.reason])).toEqual([
+      ['b.zip', 'GitHub reports 99 bytes, local file has 200'],
+      ['c.zip', 'upload state is starter'],
+      ['d.zip', 'missing from the release'],
+    ])
+    expect(() => assertReleaseAssetsComplete(local, [{ name: 'a.zip', size: 100, state: 'uploaded' }])).toThrow(/b\.zip \(missing from the release\).*d\.zip/m)
+    expect(assertReleaseAssetsComplete([local[0]], [{ name: 'a.zip', size: 100, state: 'uploaded' }])).toBe(1)
+  })
+
+  test('flags the fake-IP upload address that makes large uploads stall', async () => {
+    // A DNS-injecting router answers github.com with a fake address that handles
+    // small requests and then stops draining a large POST. The failure is
+    // otherwise indistinguishable from a GitHub outage, so the resolved address
+    // is reported and flagged before the first byte is sent.
+    expect(isFakeUploadAddress('28.0.1.141')).toBe(true)
+    expect(isFakeUploadAddress('198.18.0.5')).toBe(true)
+    expect(isFakeUploadAddress('::ffff:28.0.1.141')).toBe(true)
+    expect(isFakeUploadAddress('10.0.0.7')).toBe(true)
+    expect(isFakeUploadAddress('192.168.31.76')).toBe(true)
+    expect(isFakeUploadAddress('172.16.4.4')).toBe(true)
+    expect(isFakeUploadAddress('20.205.243.161')).toBe(false)
+    expect(isFakeUploadAddress('140.82.112.10')).toBe(false)
+    expect(isFakeUploadAddress(undefined)).toBe(false)
+    const lookup =
+      (address: string | Error) =>
+      (_host: string, callback: (error: Error | null, address?: string) => void): void => {
+        if (address instanceof Error) callback(address)
+        else callback(null, address)
+      }
+    expect(await describeUploadEndpoint(lookup('28.0.1.141'))).toMatchObject({ address: '28.0.1.141', warning: expect.stringContaining('fake-IP range') })
+    expect(await describeUploadEndpoint(lookup('20.205.243.161'))).toEqual({ address: '20.205.243.161', warning: undefined })
+    expect(await describeUploadEndpoint(lookup(new Error('ENOTFOUND')))).toBeUndefined()
+  })
+
+  test('creates the release as a draft and publishes it only after every asset is verified', async () => {
+    const directory = writeReleaseAssets({ 'app-m-chip.dmg': 'a'.repeat(64), 'SHA256SUMS.txt': 'sums' })
+    try {
+      const fake = createGitHubFake()
+      const result = await publishGitHubRelease(publishOptions(directory, { run: fake.run }))
+
+      const commands = fake.calls.map((call) => `${call.args[0]} ${call.args[1]}`)
+      expect(commands[0]).toBe('release view')
+      // The release is created without assets and as a draft: a failed upload can
+      // therefore never leave a published release with nothing to download.
+      expect(commands[1]).toBe('release create')
+      expect(fake.calls[1].args).toContain('--draft')
+      expect(fake.calls[1].args).toContain('--verify-tag')
+      expect(fake.calls[1]).not.toContain('--latest')
+      expect(commands.filter((command) => command === 'release upload')).toHaveLength(2)
+      expect(fake.calls.filter((call) => call.args[1] === 'upload').every((call) => call.inheritOutput)).toBe(true)
+      expect(fake.calls.filter((call) => call.args[1] === 'upload').every((call) => call.args.includes('--clobber'))).toBe(true)
+      // Publish comes last, after both assets were confirmed by size.
+      const publish = fake.calls.filter((call) => call.args[1] === 'edit' && call.args.includes('--draft=false'))
+      expect(publish).toHaveLength(1)
+      expect(publish[0].args).toContain('--latest')
+      expect(commands.indexOf('release edit')).toBeGreaterThan(commands.lastIndexOf('release upload'))
+      expect(fake.release().isDraft).toBe(false)
+      expect(result).toMatchObject({ tag: 'v0.2.0', url: RELEASE_URL, uploaded: ['SHA256SUMS.txt', 'app-m-chip.dmg'], skipped: [], published: true })
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('retries a dropped upload with exponential backoff', async () => {
+    const directory = writeReleaseAssets({ 'app.dmg': 'a'.repeat(32) })
+    try {
+      const waits: number[] = []
+      const fake = createGitHubFake({ uploadFailures: { 'app.dmg': 2 } })
+      const result = await publishGitHubRelease(
+        publishOptions(directory, {
+          run: fake.run,
+          baseRetryDelaySeconds: 5,
+          sleep: async (milliseconds: number) => {
+            waits.push(milliseconds)
+          },
+        }),
+      )
+      expect(waits).toEqual([5000, 10000])
+      expect(result.uploaded).toEqual(['app.dmg'])
+      expect(fake.release().isDraft).toBe(false)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('abandons a stalled upload and doubles the budget for the next attempt', async () => {
+    // gh sets no write timeout: when the connection stops draining, the upload
+    // never returns and nothing is ever retried. Each attempt therefore gets a
+    // wall-clock budget, doubled on retry so a slow-but-working uplink gets a
+    // window long enough to finish.
+    const directory = writeReleaseAssets({ 'app.dmg': 'a'.repeat(32) })
+    try {
+      const waits: number[] = []
+      const fake = createGitHubFake({ uploadTimeouts: { 'app.dmg': 1 } })
+      const result = await publishGitHubRelease(
+        publishOptions(directory, {
+          run: fake.run,
+          baseRetryDelaySeconds: 5,
+          uploadTimeoutSeconds: 900,
+          sleep: async (milliseconds: number) => {
+            waits.push(milliseconds)
+          },
+        }),
+      )
+      expect(fake.calls.filter((call) => call.args[1] === 'upload').map((call) => call.timeoutMs)).toEqual([900000, 1800000])
+      expect(waits).toEqual([5000])
+      expect(result.uploaded).toEqual(['app.dmg'])
+      expect(fake.release().isDraft).toBe(false)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('reports an exhausted stalled upload with the knob that raises the budget', async () => {
+    const directory = writeReleaseAssets({ 'app.dmg': 'a'.repeat(32) })
+    try {
+      const fake = createGitHubFake({ uploadTimeouts: { 'app.dmg': 3 } })
+      await expect(publishGitHubRelease(publishOptions(directory, { run: fake.run, uploadTimeoutSeconds: 60 }))).rejects.toThrow(/exceeded its 240s budget.*raise --upload-timeout \(currently 60s\)/)
+      expect(fake.release().isDraft).toBe(true)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('leaves uploads unbounded when the timeout is disabled', async () => {
+    const directory = writeReleaseAssets({ 'app.dmg': 'a'.repeat(32) })
+    try {
+      const fake = createGitHubFake()
+      await publishGitHubRelease(publishOptions(directory, { run: fake.run, uploadTimeoutSeconds: 0 }))
+      expect(fake.calls.filter((call) => call.args[1] === 'upload').every((call) => call.timeoutMs === undefined)).toBe(true)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('kills a gh that never returns instead of hanging the release forever', () => {
+    if (process.platform === 'win32') return
+    const bin = mkdtempSync(join(tmpdir(), 'ancoderwork-hanging-gh-'))
+    try {
+      writeFileSync(join(bin, 'gh'), '#!/bin/sh\nsleep 30\n', { mode: 0o755 })
+      const run = createGhRunner({ ...process.env, PATH: `${bin}:${process.env.PATH}` })
+      const started = Date.now()
+      const result = run(['release', 'upload', 'v0.2.0', 'app.dmg'], { timeoutMs: 500 })
+      expect(result.timedOut).toBe(true)
+      expect(result.status).not.toBe(0)
+      expect(Date.now() - started).toBeLessThan(15000)
+    } finally {
+      rmSync(bin, { recursive: true, force: true })
+    }
+  })
+
+  test('accepts an upload whose bytes landed even though gh reported a transport error', async () => {
+    // This is the failure that started all of this: the POST dies, gh exits
+    // non-zero, but GitHub already has the complete asset. Re-uploading 115 MiB
+    // because of a missing exit code is exactly what makes a release impossible
+    // to finish on a flaky uplink.
+    const directory = writeReleaseAssets({ 'app.dmg': 'a'.repeat(32) })
+    try {
+      const waits: number[] = []
+      const fake = createGitHubFake({ uploadFailures: { 'app.dmg': 1 }, landOnFailedUpload: true })
+      const result = await publishGitHubRelease(
+        publishOptions(directory, {
+          run: fake.run,
+          sleep: async (milliseconds: number) => {
+            waits.push(milliseconds)
+          },
+        }),
+      )
+      expect(fake.calls.filter((call) => call.args[1] === 'upload')).toHaveLength(1)
+      expect(waits).toEqual([])
+      expect(result.uploaded).toEqual(['app.dmg'])
+      expect(fake.release().isDraft).toBe(false)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('resumes a draft, skipping assets that are already uploaded and deleting stale ones', async () => {
+    const directory = writeReleaseAssets({ 'app.zip': 'a'.repeat(16), 'app.dmg': 'b'.repeat(32) })
+    try {
+      const fake = createGitHubFake({
+        release: {
+          exists: true,
+          isDraft: true,
+          assets: [
+            { name: 'app.zip', size: 16, state: 'uploaded' },
+            { name: 'app-0.1.0-old.zip', size: 8, state: 'uploaded' },
+          ],
+        },
+      })
+      const result = await publishGitHubRelease(publishOptions(directory, { run: fake.run }))
+
+      expect(fake.calls.some((call) => call.args[1] === 'create')).toBe(false)
+      expect(fake.calls.filter((call) => call.args[1] === 'upload').map((call) => basename(call.args[3]))).toEqual(['app.dmg'])
+      expect(fake.calls.filter((call) => call.args[1] === 'delete-asset').map((call) => call.args[3])).toEqual(['app-0.1.0-old.zip'])
+      expect(result.skipped).toEqual(['app.zip'])
+      expect(result.uploaded).toEqual(['app.dmg'])
+      expect(
+        fake
+          .release()
+          .assets.map((asset) => asset.name)
+          .sort(),
+      ).toEqual(['app.dmg', 'app.zip'])
+      expect(fake.release().isDraft).toBe(false)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('never replaces an already published release', async () => {
+    const directory = writeReleaseAssets({ 'app.dmg': 'a'.repeat(32) })
+    try {
+      const fake = createGitHubFake({ release: { exists: true, isDraft: false, assets: [{ name: 'app.dmg', size: 32, state: 'uploaded' }] } })
+      await expect(publishGitHubRelease(publishOptions(directory, { run: fake.run }))).rejects.toThrow(/already published and will not be replaced/)
+      expect(fake.calls).toHaveLength(1)
+      // A dry run reports the same refusal without touching anything.
+      const dryRun = await publishGitHubRelease(publishOptions(directory, { run: fake.run, dryRun: true }))
+      expect(dryRun.dryRun).toBe(true)
+      expect(fake.calls).toHaveLength(2)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('leaves the release as a resumable draft when an asset cannot be uploaded', async () => {
+    const directory = writeReleaseAssets({ 'app.dmg': 'a'.repeat(32), 'app.zip': 'b'.repeat(16) })
+    try {
+      const fake = createGitHubFake({ uploadFailures: { 'app.dmg': 3 } })
+      await expect(publishGitHubRelease(publishOptions(directory, { run: fake.run }))).rejects.toThrow(/Uploading app\.dmg failed after 3 attempts/)
+      expect(fake.calls.filter((call) => call.args.includes('--draft=false'))).toHaveLength(0)
+      expect(fake.release().isDraft).toBe(true)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('fails loudly instead of creating a release over an unreadable one', async () => {
+    const directory = writeReleaseAssets({ 'app.dmg': 'a'.repeat(32) })
+    try {
+      const fake = createGitHubFake()
+      const failing = { ...fake, run: () => ({ status: 1, stdout: '', stderr: 'HTTP 401: Bad credentials' }) }
+      await expect(publishGitHubRelease(publishOptions(directory, { run: failing.run }))).rejects.toThrow(/Bad credentials/)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('publishes through the CLI with HTTP/1.1 forced for gh', () => {
+    if (process.platform === 'win32') return
+    const directory = writeReleaseAssets({ 'app.dmg': 'a'.repeat(32) })
+    const bin = mkdtempSync(join(tmpdir(), 'ancoderwork-fake-gh-'))
+    const log = join(bin, 'gh-calls.txt')
+    try {
+      writeFileSync(join(bin, 'gh'), `#!/bin/sh\nprintf 'godebug=%s args=%s\\n' "$GODEBUG" "$*" >> "$TEST_GH_LOG"\nprintf '{"isDraft":false,"assets":[]}'\n`, { mode: 0o755 })
+      const result = spawnSync(process.execPath, ['scripts/release/publish-github-release.mjs', '--tag', 'v0.2.0', '--assets', directory, '--repo', 'AncoderAI/AncoderWork', '--dry-run'], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TEST_GH_LOG: log },
+      })
+      expect(result.status, result.stderr).toBe(0)
+      expect(result.stdout).toContain('Dry run: v0.2.0 was not modified.')
+      const calls = readFileSync(log, 'utf8')
+      expect(calls).toContain('godebug=http2client=0')
+      expect(calls).toContain('args=release view v0.2.0 --json isDraft,assets --repo AncoderAI/AncoderWork')
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+      rmSync(bin, { recursive: true, force: true })
+    }
+  })
+
+  test('keeps local artifacts and offers a publish-only retry after a failed upload', () => {
+    const script = readFileSync('scripts/release/local-release.sh', 'utf8')
+    // Artifacts survive the failed run: rebuilding 500 MB to retry an upload is
+    // what made a transient network error cost a whole release cycle.
+    expect(script).toContain('RELEASE_STAGE="release/stage/$TAG"')
+    expect(script).not.toContain('trap \'rm -rf "$RELEASE_STAGE"\' EXIT')
+    expect(script).toContain('--publish-only|--resume) PUBLISH_ONLY=1')
+    expect(script).toContain('npm run release:local -- --publish-only')
+    // The publish step itself is the retrying, per-asset-verified publisher.
+    expect(script).toContain('node scripts/release/publish-github-release.mjs \\')
+    expect(script).toContain('shasum -a 256 -c SHA256SUMS.txt')
+    expect(script).not.toContain('gh release create "$TAG" "$RELEASE_STAGE"/*')
+    // A draft left by an interrupted run is resumed instead of forcing a new version.
+    expect(script).toContain('--json isDraft --jq .isDraft')
+    expect(script.indexOf('gh auth status')).toBeLessThan(script.indexOf('npm run typecheck'))
   })
 })
 
