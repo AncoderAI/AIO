@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
-import { writeFileSync } from 'node:fs'
+import { access, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Notification, powerSaveBlocker } from 'electron'
 import type { LongRunBudgetKind, LongRunDiscardResult, LongRunSessionSnapshot, LongRunStopReason } from '../../../src/types/api'
@@ -265,7 +265,10 @@ export class LongRunService {
       run.stopReason = 'interrupted'
       stopPowerSaveBlocker(run)
       try {
-        writeFileSync(join(run.cwd, '.ancoder', 'status.json'), `${JSON.stringify(persisted(run), null, 2)}\n`, 'utf8')
+        const target = join(run.cwd, '.ancoder', 'status.json')
+        const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`
+        writeFileSync(temporary, `${JSON.stringify(persisted(run), null, 2)}\n`, 'utf8')
+        renameSync(temporary, target)
       } catch { /* shutdown persist is best-effort */ }
     }
     this.options.onTray?.(null)
@@ -364,23 +367,44 @@ export class LongRunService {
 
   private async finish(run: ActiveRun, reason: LongRunStopReason): Promise<void> {
     if (run.stopReason) return
-    run.stopReason = reason
-    stopPowerSaveBlocker(run)
     if (run.runtimeId) await this.manager.stop(run.runtimeId).catch(() => false)
     run.runtimeId = undefined
-    await this.persist(run)
+    // Durability first: while run.stopReason is still unset the run keeps looking
+    // unfinished to every reader — the change feed, get(), getForSession() — so no
+    // observer can see a terminal snapshot that status.json does not carry yet.
+    await this.writeStatus(run, reason)
+    run.stopReason = reason
+    stopPowerSaveBlocker(run)
+    this.emitChange(snapshot(run))
+    this.options.onTray?.(null)
     if (this.active === run) this.active = null
     notify(run)
   }
 
   private async persist(run: ActiveRun): Promise<void> {
-    const current = snapshot(run)
-    this.emitChange(current)
+    await this.writeStatus(run, run.stopReason)
+    // Publish only after the durable write settled: a listener reacting to a
+    // terminal snapshot must be able to read the matching status.json.
+    this.emitChange(snapshot(run))
     this.options.onTray?.(run.stopReason ? null : trayLabel(run))
+  }
+
+  /**
+   * Replaces status.json in a single atomic step. The terminal reason is passed
+   * in rather than read off the run, so `finish()` can make the record durable
+   * before the live object exposes it. writeFile would truncate the target in
+   * place, so the write goes through a temporary file plus rename — the same
+   * convention the night-task store uses.
+   */
+  private async writeStatus(run: ActiveRun, stopReason?: LongRunStopReason): Promise<void> {
+    const target = join(run.cwd, '.ancoder', 'status.json')
+    const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`
     try {
       await mkdir(join(run.cwd, '.ancoder'), { recursive: true })
-      await writeFile(join(run.cwd, '.ancoder', 'status.json'), `${JSON.stringify(persisted(run), null, 2)}\n`, 'utf8')
+      await writeFile(temporary, `${JSON.stringify(persisted({ ...run, stopReason }), null, 2)}\n`, 'utf8')
+      await rename(temporary, target)
     } catch (error) {
+      await unlink(temporary).catch(() => undefined)
       this.logger.error('long-run task could not persist status.json', { runId: run.runId, reason: error instanceof Error ? error.message : String(error) })
     }
   }

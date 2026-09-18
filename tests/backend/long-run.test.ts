@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -640,6 +640,58 @@ describe('LongRunService fresh runtime loop', () => {
     const persisted = JSON.parse(await readFile(join(cwd, '.ancoder', 'status.json'), 'utf8')) as { prompt: string; costUsd: number }
     expect(persisted.prompt).toBe('spend')
     expect(persisted.costUsd).toBe(2.5)
+  })
+
+  // The change feed is the app's "this is now true" signal, so a listener that
+  // sees a terminal snapshot must find that same snapshot on disk. Publishing
+  // before the write — or truncating status.json in place instead of replacing
+  // it — let the read above race a half-written or stale file.
+  it('publishes a terminal snapshot only once its durable status landed', async () => {
+    const cwd = tempDir('prime-work-longrun-durable-order-')
+    const pass = scriptFile(cwd, 'verify.sh', 'exit 0\n')
+    const sessionFile = join(cwd, 'session.jsonl')
+    const readStatus = (): { stopReason?: string; costUsd?: number } => JSON.parse(readFileSync(join(cwd, '.ancoder', 'status.json'), 'utf8'))
+    const manager: FakeManager = {
+      startUnattended: async () => {
+        writeFileSync(sessionFile, `${JSON.stringify({
+          type: 'message',
+          role: 'assistant',
+          usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, cost: { total: 2.5 } },
+        })}\n`)
+        return fakeRuntime(cwd, { sessionFile })
+      },
+      runPromptToCompletion: async () => fakeRuntime(cwd, { sessionFile }),
+      stop: async () => true,
+      has: () => true,
+    }
+    const service = new LongRunService(manager as never, fakeGit() as never)
+    const published: Array<{ stopReason?: string; onDisk: { stopReason?: string; costUsd?: number } }> = []
+    service.onDidChange((snapshot) => {
+      if (!snapshot.stopReason) return
+      published.push({ stopReason: snapshot.stopReason, onDisk: readStatus() })
+    })
+
+    await service.start({ cwd, prompt: 'spend', verifyCommand: pass, budgetMs: 5 * 60_000, maxIterations: 20, maxCostUsd: 1 })
+    // Poll the by-session lookup exactly the way the panel does, and read
+    // status.json the moment it reports a terminal reason.
+    const polled = (async () => {
+      const deadline = Date.now() + 10_000
+      for (;;) {
+        const terminal = service.getForSession(sessionFile)?.stopReason
+        if (terminal) return { stopReason: terminal, onDisk: readStatus() }
+        if (Date.now() >= deadline) throw new Error('Timed out waiting for the run to stop')
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
+    })()
+
+    expect((await waitForFinished(service)).stopReason).toBe('cost-budget')
+    const observed = await polled
+
+    expect(published).toHaveLength(1)
+    expect(published[0].onDisk.stopReason).toBe(published[0].stopReason)
+    expect(published[0].onDisk.costUsd).toBe(2.5)
+    expect(observed.onDisk.stopReason).toBe(observed.stopReason)
+    expect(readdirSync(join(cwd, '.ancoder')).filter((name) => name.endsWith('.tmp'))).toEqual([])
   })
 
   it('does not stop on spend when the model has no pricing', async () => {
