@@ -1,6 +1,7 @@
 import { supportsFastMode } from 'prime-agent-ai'
 import type { PrimeModelCatalog, PrimeModelDescriptor, PrimeProviderDescriptor } from '../../src/types/api'
 import { catalogLimitWarnings, limitCatalogRelations, type ModelCatalogProvider } from './model-catalog'
+import { noopLogger, type Logger } from './logging'
 import { withModelVisibility } from './model-visibility'
 import { resolveExecutable, runProcess, type ExecutableSource } from './process-utils'
 import { requireString } from './validation'
@@ -104,7 +105,7 @@ export abstract class CliModelCatalogService implements ModelCatalogProvider {
   private catalogRefresh: { executable: string; promise: Promise<PrimeModelCatalog> } | null = null
   private cachedVersion: { executable: string; value: string } | null = null
 
-  constructor(private readonly executable: ExecutableSource, options: CliModelCatalogOptions = {}) {
+  constructor(private readonly executable: ExecutableSource, options: CliModelCatalogOptions = {}, private readonly logger: Logger = noopLogger) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS
     this.maxOutputBytes = options.maxOutputBytes ?? DEFAULT_CATALOG_MAX_OUTPUT_BYTES
   }
@@ -146,8 +147,9 @@ export abstract class CliModelCatalogService implements ModelCatalogProvider {
     } catch (error) {
       // A failed refresh degrades to the last good catalog instead of an
       // error; first-ever loads still surface the failure.
-      if (!this.cachedCatalog) throw error
       const reason = error instanceof Error ? error.message : String(error)
+      this.logger.warn('model catalog refresh failed', { harness: this.harnessLabel, reason, hadCachedCatalog: Boolean(this.cachedCatalog) })
+      if (!this.cachedCatalog) throw error
       const staleWarning = `The ${this.harnessLabel} model catalog could not be refreshed (${reason}); showing the last loaded catalog.`
       return withModelVisibility({
         ...this.cachedCatalog,
@@ -228,6 +230,16 @@ export abstract class CliModelCatalogService implements ModelCatalogProvider {
       this.cachedCatalog = catalog
       this.cachedAt = Date.now()
     }
+    this.logger.info('model catalog refreshed', {
+      harness: this.harnessLabel,
+      providers: relation.providers.length,
+      // Which providers, not just how many: a missing or unexpected provider id
+      // is the first thing to check when a user reports a model they cannot select.
+      providerIds: relation.providers.slice(0, 20).map((provider) => provider.id),
+      models: relation.models.length,
+      invalidEntries,
+      version,
+    })
     return catalog
   }
 

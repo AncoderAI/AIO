@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, LongRunSessionSnapshot, NightTaskSnapshot, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, SkillRunSnapshot, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, DiagnosticsExportResult, DiagnosticsLogLevel, DiagnosticsSummary, LongRunSessionSnapshot, NightTaskSnapshot, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, SkillRunSnapshot, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
 function subscribe<T>(channel: string, callback: (payload: T) => void): () => void {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
@@ -136,6 +136,15 @@ const api: PrimeWorkApi = {
     onChanged: (callback) => subscribe<AgentBrowserState>('browser:changed', callback),
     onPointer: (callback) => subscribe<AgentBrowserPointerEvent>('browser:pointer', callback),
     onActivity: (callback) => subscribe<AgentBrowserActivityEvent>('browser:activity', callback),
+  },
+  diagnostics: {
+    summary: (): Promise<DiagnosticsSummary> => ipcRenderer.invoke('diagnostics:summary'),
+    export: (): Promise<DiagnosticsExportResult> => ipcRenderer.invoke('diagnostics:export'),
+    reveal: () => ipcRenderer.invoke('diagnostics:reveal'),
+    log: (level: DiagnosticsLogLevel, message: string, detail?: Record<string, unknown>) => {
+      // Logging must never throw for the caller (e.g. a window.onerror handler).
+      try { ipcRenderer.send('diagnostics:log', level, message, detail) } catch { /* best effort */ }
+    },
   },
 }
 

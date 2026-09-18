@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
+import { rendererLog } from '@/lib/log'
 
 interface ErrorBoundaryProps {
   /** Static fallback, or a factory receiving a reset callback that re-attempts rendering. */
@@ -17,6 +18,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: unknown, info: ErrorInfo): void {
     console.error('AncoderWork rendering failed:', error, info.componentStack)
+    rendererLog.error(error instanceof Error ? (error.stack ?? error.message) : String(error), { componentStack: info.componentStack ?? undefined })
     this.props.onCatch?.(error, info)
   }
 

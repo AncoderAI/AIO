@@ -1,6 +1,7 @@
 import type { PrimeEventEnvelope, PrimeModelDescriptor, RuntimeInfo } from '../../../src/types/api'
 import { assertNoMcpAuthenticationCommand } from '../../../src/lib/mcp-policy'
 import { parseSessionActionSnapshot } from '../../../src/lib/session-actions'
+import { noopLogger, type Logger } from '../logging'
 import { resolveExecutable, type ExecutableSource } from '../process-utils'
 import { canonicalSessionPath } from '../session-paths'
 import { isPathWithin, isRecord, rejectUnknownKeys, requireId, requireRecord, requireString } from '../validation'
@@ -103,6 +104,8 @@ const MAX_SUBAGENT_TRACE_VALUE_DEPTH = 6
 const MAX_SUBAGENT_TRACE_VALUE_NODES = 96
 const MAX_SUBAGENT_TRACE_VALUE_TEXT = 8_000
 const MAX_SUBAGENT_TRACE_COLLECTION_ITEMS = 32
+/** Commands a user action produces directly; their dispatch is worth a log line, unlike polling traffic. */
+const USER_VISIBLE_COMMANDS = new Set(['prompt', 'steer', 'follow_up', 'abort', 'compact'])
 
 type PromptExecutionTerminalOutcome = Omit<PromptExecutionOutcome, 'subagentTraces'>
 
@@ -137,6 +140,7 @@ export class AgentRpcManager {
     private readonly adapter: HarnessRpcAdapter = OMP_RPC_ADAPTER,
     /** Approval-mode override consumed only by harness arg builders that support it (OMP). */
     private readonly approvalMode: () => string | undefined = () => undefined,
+    private readonly logger: Logger = noopLogger,
   ) {}
 
   setEventSink(sink: (envelope: PrimeEventEnvelope) => void): void { this.eventSink = sink }
@@ -243,6 +247,8 @@ export class AgentRpcManager {
           runtimeEnvironment,
           {},
           this.adapter,
+          undefined,
+          this.logger,
         )
         // Record the environment generation before admission resolves so a
         // concurrent settings refresh cannot mistake this child for a new one.
@@ -255,8 +261,27 @@ export class AgentRpcManager {
       if (runtime.snapshot().fastModeSupported && options.fast === true) await runtime.setServiceTier('priority', true)
       try { this.runtimeStartListener(runtimeEnvironment, runtime.snapshot()) } catch { /* capability binding must never fail a start */ }
       this.startingRuntimes.delete(runtime.runtimeId)
+      // The model/provider actually in force for this runtime; the spawn
+      // record only carries argv length, which hides exactly this.
+      this.logger.info('runtime ready', {
+        runtimeId: runtime.runtimeId,
+        provider: selectedModel?.provider ?? null,
+        model: modelId ?? null,
+        thinking: thinking ?? null,
+        fast: options.fast === true,
+        serviceTier: runtime.snapshot().serviceTier ?? null,
+        interactive,
+        resumedSession: sessionPath !== undefined,
+      })
       return runtime.snapshot()
     } catch (error) {
+      this.logger.error('runtime start failed', {
+        runtimeId: runtime?.runtimeId,
+        provider: selectedModel?.provider ?? null,
+        model: modelId ?? null,
+        interactive,
+        reason: error instanceof Error ? error.message : String(error),
+      })
       if (runtime) {
         // Release the runtime slot explicitly: the close-event cleanup may never
         // fire if the child cannot be reaped, and a failed start must not remain
@@ -283,6 +308,15 @@ export class AgentRpcManager {
   }
 
   async command(runtimeId: unknown, rawCommand: unknown): Promise<RpcObject> {
+    // Message length only, never the message: enough to see that a turn was
+    // dispatched at all, and to pair it with the turn lifecycle that follows.
+    if (isRecord(rawCommand) && USER_VISIBLE_COMMANDS.has(String(rawCommand.type))) {
+      this.logger.info('command dispatched', {
+        type: String(rawCommand.type),
+        runtimeId: typeof runtimeId === 'string' ? runtimeId : undefined,
+        messageChars: typeof rawCommand.message === 'string' ? rawCommand.message.length : 0,
+      })
+    }
     try {
       return await this.dispatchCommand(runtimeId, rawCommand)
     } catch (error) {
@@ -290,7 +324,7 @@ export class AgentRpcManager {
       // are otherwise only surfaced as a transient renderer toast; keep a
       // durable trace in the main-process log for diagnosis.
       const type = isRecord(rawCommand) && typeof rawCommand.type === 'string' ? rawCommand.type : 'invalid'
-      console.error(`[agent-rpc] ${new Date().toISOString()} command ${type} failed:`, error instanceof Error ? error.message : error)
+      this.logger.error('command failed', { type, runtimeId: typeof runtimeId === 'string' ? runtimeId : undefined, reason: error instanceof Error ? error.message : String(error) })
       throw error
     }
   }

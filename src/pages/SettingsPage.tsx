@@ -4,7 +4,7 @@ import { errorMessage } from '@/lib/errors'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { detectRendererPlatform } from '@/lib/platform-shortcuts'
 import { BrowserGlobe, Modal } from '@/components/ui'
-import type { AppMeta, AppSettings, PrimeModelCatalog } from '@/types/api'
+import type { AppMeta, AppSettings, DiagnosticsExportResult, DiagnosticsSummary, PrimeModelCatalog } from '@/types/api'
 import { AboutSettings } from './settings/AboutSettings'
 import { AgentSettings } from './settings/AgentSettings'
 import { AppearanceSettings } from './settings/AppearanceSettings'
@@ -33,6 +33,9 @@ interface SettingsPageProps {
   onUpdate: SettingsUpdate
   onResetBrowser(): Promise<void> | void
   onOpenDocs(): void
+  onDiagnosticsSummary(): Promise<DiagnosticsSummary>
+  onExportDiagnostics(): Promise<DiagnosticsExportResult>
+  onRevealDiagnostics(): Promise<boolean>
   onRefreshProviders(): Promise<void>
   onRefreshHarnesses(): Promise<void>
   onSetProviderEnabled(providerId: string, enabled: boolean): Promise<void>
@@ -44,7 +47,7 @@ interface SettingsPageProps {
   initialSectionRequestId?: number
 }
 
-export function SettingsPage({ settings, meta, providerCatalog, onUpdate, onResetBrowser, onOpenDocs, onRefreshProviders, onRefreshHarnesses, onSetProviderEnabled, onSetAllProvidersEnabled, onSetAllProvidersDisabled, onSetModelEnabled, initialSection = 'general', initialSectionRequestId = 0 }: SettingsPageProps) {
+export function SettingsPage({ settings, meta, providerCatalog, onUpdate, onResetBrowser, onOpenDocs, onRefreshProviders, onRefreshHarnesses, onSetProviderEnabled, onSetAllProvidersEnabled, onSetAllProvidersDisabled, onSetModelEnabled, onDiagnosticsSummary, onExportDiagnostics, onRevealDiagnostics, initialSection = 'general', initialSectionRequestId = 0 }: SettingsPageProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection)
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetting, setResetting] = useState(false)
@@ -76,7 +79,7 @@ export function SettingsPage({ settings, meta, providerCatalog, onUpdate, onRese
       case 'browser': return <BrowserSettings settings={settings} onUpdate={onUpdate} onRequestReset={() => { setResetError(''); setConfirmReset(true) }} />
       case 'terminal': return <TerminalSettings settings={settings} onUpdate={onUpdate} platform={platform} />
       case 'privacy': return <PrivacySettings settings={settings} onUpdate={onUpdate} />
-      case 'about': return <AboutSettings meta={meta} onOpenDocs={onOpenDocs} />
+      case 'about': return <AboutSettings meta={meta} onOpenDocs={onOpenDocs} onDiagnosticsSummary={onDiagnosticsSummary} onExportDiagnostics={onExportDiagnostics} onRevealDiagnostics={onRevealDiagnostics} />
     }
   })()
 

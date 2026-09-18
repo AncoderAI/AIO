@@ -10,10 +10,12 @@ import { installApplicationMenu } from './application-menu'
 import { MacBackgroundController, shouldStartInBackground } from './background'
 import { BrowserDownloadGuard } from './browser-downloads'
 import { installCrashGuards } from './crash-guard'
+import { DiagnosticsService, type DiagnosticsEnvironment } from './diagnostics'
 import { GitService } from './git'
 import { isTrustedRendererUrl, registerIpc, type IpcRegistration } from './ipc'
 import { HarnessDiscoveryService, reconcileActiveHarness } from './harness-discovery'
 import { LongRunService } from './long-run/service'
+import { bridgeConsole, openLogger, type AppLogger } from './logging'
 import { NightTaskService } from './long-run/night-tasks'
 import { OmpQuotaService } from './long-run/quota'
 import { SkillRunService } from './skill-run/service'
@@ -52,13 +54,42 @@ let confirmingShutdown = false
 let trustedRendererUrl = ''
 let windowCreation: Promise<BrowserWindow | null> | null = null
 let startInBackground = false
+let mainLogger: AppLogger | null = null
+let diagnostics: DiagnosticsService | null = null
 const keepTestWindowsHidden = process.env.PRIME_WORK_E2E_HIDE_WINDOWS === '1'
+
+function logsDirectory(): string | null {
+  try { return join(app.getPath('userData'), 'logs') } catch { return null }
+}
+
+/**
+ * The one disk sink for the main process. Lazily created (and safe to call
+ * before app.whenReady()) so the crash guard below can flush whatever was
+ * captured even if a crash happens during bootstrap.
+ */
+function ensureLogger(): AppLogger | null {
+  if (mainLogger) return mainLogger
+  const directory = logsDirectory()
+  if (!directory) return null
+  mainLogger = openLogger({ directory })
+  bridgeConsole(mainLogger)
+  return mainLogger
+}
+
+/** Structured logging with a console fallback for the rare case the logger cannot be created (e.g. userData is unavailable). */
+function logMain(level: 'warn' | 'error', message: string, detail?: Record<string, unknown>): void {
+  const logger = ensureLogger()
+  if (logger) { logger[level](message, detail); return }
+  if (level === 'error') console.error(message, detail ?? '')
+  else console.warn(message, detail ?? '')
+}
 
 installCrashGuards({
   logPath: () => {
-    try { return join(app.getPath('userData'), 'crash.log') } catch { return null }
+    try { return join(app.getPath('userData'), 'logs', 'crash.log') } catch { return null }
   },
   cleanup: async () => {
+    mainLogger?.flushSync()
     ompAgents?.beginShutdown()
     longRunService?.dispose()
     await nightTaskService?.dispose()
@@ -251,7 +282,7 @@ function requestShutdown(window: BrowserWindow | null, prompt: ShutdownPrompt): 
     shutdownApproved = true
     app.quit()
   }).catch((error: unknown) => {
-    console.error(`AncoderWork close confirmation failed: ${boundedErrorMessage(error)}`)
+    logMain('error', 'close confirmation failed', { reason: boundedErrorMessage(error) })
   }).finally(() => { confirmingShutdown = false })
 }
 
@@ -503,7 +534,7 @@ export async function settleShutdown(
   steps: ReadonlyArray<PromiseLike<unknown>>,
   options: { watchdogMs?: number; log?: (message: string) => void } = {},
 ): Promise<void> {
-  const log = options.log ?? ((message: string) => console.error(message))
+  const log = options.log ?? ((message: string) => logMain('error', message))
   const watchdogMs = options.watchdogMs ?? 10_000
   const settled = Promise.allSettled(steps).then((results) => {
     for (const result of results) {
@@ -535,7 +566,7 @@ function requestWindow(reason: 'activation' | 'second instance' | 'menu bar' | '
     }
     afterOpen?.(window)
   }).catch((error: unknown) => {
-    if (!shutdownStarted) console.error(`AncoderWork failed to open a window after ${reason}: ${boundedErrorMessage(error)}`)
+    if (!shutdownStarted) logMain('error', 'failed to open a window', { reason, cause: boundedErrorMessage(error) })
   })
 }
 
@@ -554,8 +585,19 @@ export function routeAllWindowsClosed(
 }
 
 async function bootstrap(): Promise<void> {
+  const log = ensureLogger()
+  log?.info('session start', {
+    version: app.getVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    packaged: app.isPackaged,
+    electron: process.versions.electron,
+    node: process.versions.node,
+    chrome: process.versions.chrome,
+    locale: app.getLocale(),
+  })
   const userDataPath = app.getPath('userData')
-  const stateStore = await openDesktopStateStore(userDataPath)
+  const stateStore = await openDesktopStateStore(userDataPath, log?.child('store'))
   store = stateStore
   backgroundMode = new MacBackgroundController({
     iconPath: appIconPath(),
@@ -566,6 +608,7 @@ async function bootstrap(): Promise<void> {
     }),
     onQuit: () => app.quit(),
     startInBackground,
+    logger: log?.child('background'),
   })
   const discovery = new HarnessDiscoveryService(() => {
     const runtimePaths = stateStore.getSettings().runtimePaths
@@ -573,6 +616,7 @@ async function bootstrap(): Promise<void> {
   })
   const initialHarnesses = await discovery.refresh()
   await reconcileActiveHarness(stateStore, initialHarnesses)
+  log?.info('harness discovery', { omp: initialHarnesses.omp.path, ompVersion: initialHarnesses.omp.version })
   if (shutdownStarted) return
   const ompExecutable = () => discovery.executable('omp')
   // OMP has no live-CLI overlay (`omp list --json` does not exist), so the OMP
@@ -583,7 +627,7 @@ async function bootstrap(): Promise<void> {
 
   const ompDisabledProviders = () => new Set(stateStore.getSettings().ompDisabledProviders)
   const ompDisabledModels = () => new Set(stateStore.getSettings().ompDisabledModels)
-  const ompCatalog = new OmpModelCatalogService(ompExecutable)
+  const ompCatalog = new OmpModelCatalogService(ompExecutable, {}, log?.child('providers'))
   // The OMP manager exists whether or not the omp CLI is installed; starting a
   // runtime without it fails with the adapter's per-harness not-found error.
   let skillRuns: SkillRunService | null = null
@@ -604,6 +648,7 @@ async function bootstrap(): Promise<void> {
       const mode = stateStore.getSettings().ompApprovalMode
       return mode === 'inherit' ? undefined : mode
     },
+    log?.child('agent-rpc'),
   )
   ompManager.setDisabledModelsProvider(ompDisabledModels)
   ompAgents = ompManager
@@ -621,6 +666,7 @@ async function bootstrap(): Promise<void> {
     pointerPath: join(userDataPath, 'long-run-active.json'),
     renameSession: (path, title) => ompManager.renameForSession(path, title),
     onTray: (label) => backgroundMode?.setToolTip(label ?? 'AncoderWork'),
+    logger: log?.child('long-run'),
   })
   longRunService = longRun
   ompSessions.bindLongRunHooks({ get: (path) => longRun.getForSession(path) })
@@ -653,6 +699,7 @@ async function bootstrap(): Promise<void> {
     (shell) => terminals!.validateShell(shell),
     () => downloads?.cancelAll(true),
     (previous, next) => backgroundMode?.applySettings(previous, next),
+    log?.child('settings'),
   )
   const browserProfile = session.fromPartition(BROWSER_PARTITION)
   browserProfile.on('will-download', (event, item, owner) => downloads?.handle(event, item, owner, settings.get().browserAskForDownloads))
@@ -704,6 +751,7 @@ async function bootstrap(): Promise<void> {
       const contents = webContents.fromId(webContentsId)
       return contents && !contents.isDestroyed() ? contents : undefined
     },
+    logger: log?.child('browser'),
   })
   agentBrowser = browserService
   const browserBridge = new AgentBrowserBridge({ service: browserService, terminals, extensionPath: ompBrowserExtensionPath })
@@ -715,7 +763,7 @@ async function bootstrap(): Promise<void> {
     ]
     for (const [name, bridge, token] of claims) {
       try { bridge.revoke(token) } catch (error) {
-        console.error(`AncoderWork failed to revoke ${name} runtime capability: ${boundedErrorMessage(error)}`)
+        logMain('error', 'failed to revoke runtime capability', { capability: name, reason: boundedErrorMessage(error) })
       }
     }
   }
@@ -763,6 +811,25 @@ async function bootstrap(): Promise<void> {
     meta.harnesses = harnesses
     return { meta: structuredClone(meta), settings: currentSettings }
   }
+  if (log) {
+    diagnostics = new DiagnosticsService(
+      log,
+      logsDirectory() ?? join(userDataPath, 'logs'),
+      (): DiagnosticsEnvironment => ({
+        appVersion: app.getVersion(),
+        platform: process.platform,
+        arch: process.arch,
+        electronVersion: process.versions.electron,
+        nodeVersion: process.versions.node,
+        chromeVersion: process.versions.chrome,
+        isPackaged: app.isPackaged,
+        locale: app.getLocale(),
+        ompExecutablePath: discovery.executable('omp') ?? '',
+      }),
+      () => mainWindow,
+      () => app.getPath('desktop'),
+    )
+  }
   trustedRendererUrl = resolveRendererUrl()
   ipc = registerIpc({
     meta, refreshHarnesses, projects: ompProjects, sessions: ompSessions, agents: ompManager, terminals, git, plugins: ompPlugins, catalog: ompCatalog, settings, updates, browser: browserService,
@@ -770,6 +837,9 @@ async function bootstrap(): Promise<void> {
     popupApplicationMenu, setTitleBarTheme,
     applyInterfaceZoom,
     installOmp: (onProgress) => installOmp(userDataPath, { onProgress }),
+    diagnostics: diagnostics ?? undefined,
+    logger: log?.child('ipc'),
+    logRendererEvent: (level, message, detail) => log?.child('renderer')[level](message, detail),
   }, trustedRendererUrl)
   const forwardAgentEvent = (envelope: PrimeEventEnvelope): void => {
     const renderer = mainWindow?.webContents
@@ -855,7 +925,7 @@ else void app.whenReady().then(async () => {
 }).catch((error: unknown) => {
   const failureDialog = startupFailureDialog(error)
   if (failureDialog) dialog.showErrorBox(failureDialog.title, failureDialog.detail)
-  if (!shutdownStarted) console.error(`AncoderWork failed to start: ${boundedErrorMessage(error)}`)
+  if (!shutdownStarted) logMain('error', 'failed to start', { reason: boundedErrorMessage(error) })
   app.quit()
 })
 
@@ -896,6 +966,6 @@ app.on('before-quit', (event) => {
     stopChildProcesses(),
   ]).then(async () => {
     // Await the drain so the final persist lands before the process exits.
-    try { await store?.beginShutdown() } catch (error) { console.error(`AncoderWork store shutdown failed: ${boundedErrorMessage(error)}`) }
-  }).finally(() => app.quit())
+    try { await store?.beginShutdown() } catch (error) { logMain('error', 'store shutdown failed', { reason: boundedErrorMessage(error) }) }
+  }).finally(() => { mainLogger?.flushSync(); app.quit() })
 })

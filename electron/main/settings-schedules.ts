@@ -1,6 +1,7 @@
 import { session } from 'electron'
 import { isAbsolute } from 'node:path'
 import { BROWSER_PARTITION, HARNESS_IDS, INTERFACE_FONT_SCALES, type AppSettings } from '../../src/types/api'
+import { noopLogger, type Logger } from './logging'
 import type { JsonStateStore } from './store'
 import { isRecord, rejectUnknownKeys, requireBoolean, requireString, requireWebUrl } from './validation'
 
@@ -10,6 +11,7 @@ export class SettingsService {
     private readonly validateShell: (shell: unknown) => string,
     private readonly cancelBrowserDownloads: () => void = () => undefined,
     private readonly onDidUpdate: (previous: AppSettings, next: AppSettings) => void | Promise<void> = () => undefined,
+    private readonly logger: Logger = noopLogger,
   ) {}
 
   get(): AppSettings { return this.store.getSettings() }
@@ -131,7 +133,7 @@ export class SettingsService {
       ])
       return true
     } catch (error) {
-      console.warn('Browser data reset failed:', error instanceof Error ? error.message : error)
+      this.logger.warn('browser data reset failed', { reason: error instanceof Error ? error.message : String(error) })
       return false
     }
   }

@@ -32,10 +32,28 @@ function harnessStub(): Record<string, unknown> {
   }
 }
 
+interface FakeLoggerCall { message: string; detail?: Record<string, unknown> }
+
+/** Records calls instead of writing to disk; `child()` returns itself so nested scopes still land in the same log. */
+function fakeLogger(): { debug: FakeLoggerCall[]; info: FakeLoggerCall[]; warn: FakeLoggerCall[]; error: FakeLoggerCall[]; logger: Record<string, unknown> } {
+  const debug: FakeLoggerCall[] = []
+  const info: FakeLoggerCall[] = []
+  const warn: FakeLoggerCall[] = []
+  const error: FakeLoggerCall[] = []
+  const logger = {
+    debug: (message: string, detail?: Record<string, unknown>) => debug.push({ message, detail }),
+    info: (message: string, detail?: Record<string, unknown>) => info.push({ message, detail }),
+    warn: (message: string, detail?: Record<string, unknown>) => warn.push({ message, detail }),
+    error: (message: string, detail?: Record<string, unknown>) => error.push({ message, detail }),
+    child: () => logger,
+  }
+  return { debug, info, warn, error, logger }
+}
+
 describe('app:reveal-path authorization', () => {
   const expectedUrl = 'prime-work://app/'
 
-  function revealHarness(overrides: { projects?: unknown; sessions?: unknown; plugins?: unknown }) {
+  function revealHarness(overrides: { projects?: unknown; sessions?: unknown; plugins?: unknown; logger?: unknown }) {
     const services = {
       meta: {},
       projects: overrides.projects ?? serviceStub(),
@@ -44,6 +62,7 @@ describe('app:reveal-path authorization', () => {
       terminals: serviceStub(),
       git: serviceStub(),
       plugins: overrides.plugins ?? serviceStub(),
+      logger: overrides.logger,
       settings: serviceStub(),
       heartbeats: serviceStub(),
       schedules: { ...serviceStub(), onDidChange: vi.fn(() => vi.fn()) },
@@ -98,19 +117,19 @@ describe('app:reveal-path authorization', () => {
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 
-  it('warns instead of swallowing an unexpected reveal failure', async () => {
+  it('logs instead of swallowing an unexpected reveal failure', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'prime-work-reveal-error-'))
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { warn, logger } = fakeLogger()
     try {
       const { invoke, registration } = revealHarness({
         projects: { ...serviceStub(), authorizePath: vi.fn(async () => dir) },
+        logger,
       })
       electronMocks.shell.showItemInFolder.mockImplementationOnce(() => { throw new Error('shell unavailable') })
       await expect(invoke(dir)).resolves.toBe(false)
-      expect(warn).toHaveBeenCalledWith('Rejected app:reveal-path:', 'shell unavailable')
+      expect(warn).toContainEqual({ message: 'rejected app:reveal-path', detail: { reason: 'shell unavailable' } })
       registration.dispose()
     } finally {
-      warn.mockRestore()
       rmSync(dir, { recursive: true, force: true })
     }
   })
@@ -316,7 +335,7 @@ describe('shell-facing app handlers', () => {
 })
 
 describe('IPC registration lifecycle', () => {
-  function servicesWithUnsubscribe(unsubscribe: () => void): Record<string, unknown> {
+  function servicesWithUnsubscribe(unsubscribe: () => void, logger?: unknown): Record<string, unknown> {
     return {
       meta: {},
       projects: serviceStub(),
@@ -325,6 +344,7 @@ describe('IPC registration lifecycle', () => {
       terminals: serviceStub(),
       git: serviceStub(),
       plugins: serviceStub(),
+      logger,
       settings: serviceStub(),
       schedules: { ...serviceStub(), onDidChange: vi.fn(() => vi.fn()) },
       browser: { ...serviceStub(), onDidChange: vi.fn(() => vi.fn()), onPointer: vi.fn(() => vi.fn()), onActivity: vi.fn(() => vi.fn()) },
@@ -348,19 +368,131 @@ describe('IPC registration lifecycle', () => {
   })
 
   it('warns and disposes a previous registration when registerIpc is called again', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { warn, logger } = fakeLogger()
     const firstUnsubscribe = vi.fn()
-    const first = registerIpc(servicesWithUnsubscribe(firstUnsubscribe) as never, 'prime-work://app/')
+    const first = registerIpc(servicesWithUnsubscribe(firstUnsubscribe, logger) as never, 'prime-work://app/')
     expect(firstUnsubscribe).not.toHaveBeenCalled()
 
-    const second = registerIpc(servicesWithUnsubscribe(vi.fn()) as never, 'prime-work://app/')
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('previous registration'))
+    const second = registerIpc(servicesWithUnsubscribe(vi.fn(), logger) as never, 'prime-work://app/')
+    expect(warn.some((call) => call.message.includes('previous registration'))).toBe(true)
     expect(firstUnsubscribe).toHaveBeenCalledTimes(1)
 
     // Disposing the stale handle again is a no-op.
     first.dispose()
     expect(firstUnsubscribe).toHaveBeenCalledTimes(1)
     second.dispose()
-    warn.mockRestore()
+  })
+})
+
+describe('diagnostics IPC', () => {
+  const expectedUrl = 'prime-work://app/'
+
+  function baseServices(overrides: { diagnostics?: unknown; logRendererEvent?: unknown } = {}): Record<string, unknown> {
+    return {
+      meta: {},
+      projects: serviceStub(),
+      sessions: { ...serviceStub(), onDidChange: vi.fn(() => () => undefined) },
+      agents: serviceStub(),
+      terminals: serviceStub(),
+      git: serviceStub(),
+      plugins: serviceStub(),
+      settings: serviceStub(),
+      schedules: { ...serviceStub(), onDidChange: vi.fn(() => vi.fn()) },
+      browser: { ...serviceStub(), onDidChange: vi.fn(() => vi.fn()), onPointer: vi.fn(() => vi.fn()), onActivity: vi.fn(() => vi.fn()) },
+      longRun: { ...serviceStub(), onDidChange: vi.fn(() => vi.fn()) },
+      omp: harnessStub(),
+      pi: harnessStub(),
+      ...overrides,
+    }
+  }
+
+  function register(overrides: { diagnostics?: unknown; logRendererEvent?: unknown } = {}) {
+    const handleHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>()
+    const onHandlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>()
+    electronMocks.ipcMain.handle.mockImplementation((channel: string, listener: (event: unknown, ...args: unknown[]) => unknown) => { handleHandlers.set(channel, listener) })
+    electronMocks.ipcMain.on.mockImplementation((channel: string, listener: (event: unknown, ...args: unknown[]) => unknown) => { onHandlers.set(channel, listener) })
+    const registration = registerIpc(baseServices(overrides) as never, expectedUrl)
+    const sender = { id: 21, isDestroyed: () => false, getURL: () => expectedUrl, mainFrame: { url: expectedUrl } }
+    registration.authorize(sender as never)
+    const event = { sender, senderFrame: sender.mainFrame }
+    return { registration, handleHandlers, onHandlers, event }
+  }
+
+  beforeEach(() => {
+    electronMocks.ipcMain.handle.mockReset()
+    electronMocks.ipcMain.on.mockReset()
+  })
+
+  it('throws a friendly error when diagnostics was not wired up for this application context', () => {
+    const { registration, handleHandlers, event } = register()
+    expect(() => handleHandlers.get('diagnostics:summary')!(event)).toThrow('Diagnostics logging is unavailable')
+    registration.dispose()
+  })
+
+  it('routes summary/export/reveal to the injected diagnostics service for an authorized sender', async () => {
+    const summary = vi.fn(async () => ({ directory: '/logs', files: [], totalBytes: 0 }))
+    const exportLog = vi.fn(async () => ({ ok: true, path: '/logs/out.log' }))
+    const reveal = vi.fn(async () => true)
+    const { registration, handleHandlers, event } = register({ diagnostics: { summary, export: exportLog, reveal } })
+
+    await expect(handleHandlers.get('diagnostics:summary')!(event)).resolves.toEqual({ directory: '/logs', files: [], totalBytes: 0 })
+    await expect(handleHandlers.get('diagnostics:export')!(event)).resolves.toEqual({ ok: true, path: '/logs/out.log' })
+    await expect(handleHandlers.get('diagnostics:reveal')!(event)).resolves.toBe(true)
+    expect(summary).toHaveBeenCalledTimes(1)
+    expect(exportLog).toHaveBeenCalledTimes(1)
+    expect(reveal).toHaveBeenCalledTimes(1)
+    registration.dispose()
+  })
+
+  it('rejects diagnostics:summary from a sender that was never authorized', () => {
+    const summary = vi.fn(async () => ({ directory: '/logs', files: [], totalBytes: 0 }))
+    const { registration, handleHandlers } = register({ diagnostics: { summary, export: vi.fn(), reveal: vi.fn() } })
+    const unauthorizedSender = { id: 999, isDestroyed: () => false, getURL: () => expectedUrl, mainFrame: { url: expectedUrl } }
+    const unauthorizedEvent = { sender: unauthorizedSender, senderFrame: unauthorizedSender.mainFrame }
+
+    expect(() => handleHandlers.get('diagnostics:summary')!(unauthorizedEvent)).toThrow('not authorized')
+    expect(summary).not.toHaveBeenCalled()
+    registration.dispose()
+  })
+
+  it('forwards a well-formed renderer log record and silently drops an invalid level', () => {
+    const logRendererEvent = vi.fn()
+    const { registration, onHandlers, event } = register({ logRendererEvent })
+
+    onHandlers.get('diagnostics:log')!(event, 'warn', 'renderer message', { componentStack: 'x' })
+    expect(logRendererEvent).toHaveBeenCalledWith('warn', 'renderer message', { componentStack: 'x' })
+
+    onHandlers.get('diagnostics:log')!(event, 'not-a-level', 'renderer message')
+    expect(logRendererEvent).toHaveBeenCalledTimes(1)
+    registration.dispose()
+  })
+
+  it('rejects an oversized renderer log message instead of forwarding it', () => {
+    const logRendererEvent = vi.fn()
+    const { registration, onHandlers, event } = register({ logRendererEvent })
+
+    onHandlers.get('diagnostics:log')!(event, 'info', 'x'.repeat(5_000))
+    expect(logRendererEvent).not.toHaveBeenCalled()
+    registration.dispose()
+  })
+
+  it('rate-limits a runaway renderer logger instead of writing unbounded events', () => {
+    const logRendererEvent = vi.fn()
+    const { registration, onHandlers, event } = register({ logRendererEvent })
+
+    for (let i = 0; i < 250; i += 1) onHandlers.get('diagnostics:log')!(event, 'info', `line ${i}`)
+    expect(logRendererEvent.mock.calls.length).toBeLessThanOrEqual(200)
+    registration.dispose()
+  })
+
+  it('ignores diagnostics:log events from a sender that was never authorized', () => {
+    const logRendererEvent = vi.fn()
+    const { registration, onHandlers } = register({ logRendererEvent })
+    const unauthorizedSender = { id: 998, isDestroyed: () => false, getURL: () => expectedUrl, mainFrame: { url: expectedUrl } }
+    const unauthorizedEvent = { sender: unauthorizedSender, senderFrame: unauthorizedSender.mainFrame }
+
+    onHandlers.get('diagnostics:log')!(unauthorizedEvent, 'info', 'should not land')
+    expect(logRendererEvent).not.toHaveBeenCalled()
+    registration.dispose()
   })
 })

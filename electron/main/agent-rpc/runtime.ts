@@ -4,6 +4,7 @@ import { performance } from 'node:perf_hooks'
 import type { PrimeContextUsage, PrimeEventEnvelope, PrimeModelDescriptor, PrimeServiceTier, RuntimeInfo } from '../../../src/types/api'
 import { emptySessionActionSnapshot, parseSessionActionSnapshot } from '../../../src/lib/session-actions'
 import { RPC_READ_FRAME_LIMIT_BYTES } from '../jsonl-limits'
+import { noopLogger, type Logger } from '../logging'
 import { killProcessTree, prepareExecutableSpawn, safeChildEnvironment, waitForProcessExit } from '../process-utils'
 import { canonicalSessionPath } from '../session-paths'
 import { errorMessage, isRecord } from '../validation'
@@ -61,6 +62,21 @@ interface ContextUsageRefreshRequest {
   activityTokens?: number
 }
 
+/** Bounds the per-runtime stderr tail kept for the abnormal-exit diagnostic dump. */
+const STDERR_TAIL_MAX_LINES = 200
+const STDERR_TAIL_MAX_BYTES = 64 * 1024
+/** Distinct tool ids counted per turn for diagnostics; a runaway turn must not grow this set without bound. */
+const TURN_TOOL_ID_LIMIT = 200
+
+/** Per-turn diagnostic counters. Sizes only — turn content never enters the log. */
+interface TurnDiagnostics {
+  startedAt: number
+  textChars: number
+  thinkingChars: number
+  tools: Set<string>
+  errors: number
+}
+
 const MAX_RPC_CHUNK_COUNT = 4096
 const MAX_CONCURRENT_RPC_CHUNK_IDS = 4
 export const RPC_CHUNK_ASSEMBLY_INACTIVITY_MS = 30_000
@@ -116,6 +132,13 @@ export class RpcRuntime {
   private readonly chunkAssemblies = new Map<string, ChunkAssembly>()
   private chunkAssemblySweepTimer: RpcChunkAssemblyTimer | null = null
   private acceptingChunkFrames = true
+  // Bounded tail of this runtime's stderr, kept only in main-process memory.
+  // Never forwarded to the renderer or event sink; dumped to the local
+  // diagnostics log (redacted there) only when the child exits unexpectedly.
+  private readonly stderrTail: string[] = []
+  private stderrTailBytes = 0
+  private readonly spawnedAt = Date.now()
+  private turn: TurnDiagnostics | null = null
 
   constructor(
     executable: string,
@@ -127,6 +150,7 @@ export class RpcRuntime {
     watchdogTimings: Partial<CompactionWatchdogTimings> = {},
     private readonly adapter: HarnessRpcAdapter = OMP_RPC_ADAPTER,
     private readonly chunkAssemblyTiming: RpcChunkAssemblyTiming = DEFAULT_RPC_CHUNK_ASSEMBLY_TIMING,
+    private readonly logger: Logger = noopLogger,
   ) {
     this.watchdogTimings = { ...DEFAULT_COMPACTION_WATCHDOG_TIMINGS, ...watchdogTimings }
     this.info = { runtimeId: this.runtimeId, harness: this.adapter.id, cwd, isStreaming: false, isCompacting: false, sessionActions: emptySessionActionSnapshot() }
@@ -135,20 +159,35 @@ export class RpcRuntime {
     // directory. Adapters that declare spawnsInCwd (pi has no --cwd flag and
     // buckets its sessions by the process working directory) depend on this.
     const invocation = prepareExecutableSpawn(executable, args, safeChildEnvironment(extraEnvironment))
+    this.logger.info('runtime spawn', { runtimeId: this.runtimeId, harness: this.adapter.id, cwd, executable: invocation.file, argv: invocation.args.length })
     this.child = spawn(invocation.file, invocation.args, { cwd, env: invocation.env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' })
     this.transport = new FramedRpcTransport(
       this.child,
       (line) => this.handleLine(line),
       (error) => this.failTransport(error),
       () => !this.stopped,
+      undefined,
+      (line) => this.captureStderrLine(line),
     )
     this.child.stdin.on('error', (error) => this.fail(error))
     this.child.once('error', (error) => this.fail(error))
     this.child.once('close', (code, signal) => {
       this.disposeCompactionWatchdog()
       this.disposeContextUsage()
+      const expected = this.stopped
+      // Every exit is recorded, so an exported log can distinguish "still
+      // running", "stopped cleanly", and "died" instead of leaving a gap.
+      const exitDetail = {
+        runtimeId: this.runtimeId, harness: this.adapter.id, code: code ?? null, signal: signal ?? null,
+        expected, uptimeMs: Date.now() - this.spawnedAt, stderrLines: this.stderrTail.length,
+      }
+      if (expected) this.logger.info('runtime exit', exitDetail)
+      else {
+        this.logger.error('runtime exited unexpectedly', exitDetail)
+        for (const line of this.stderrTail) this.logger.error(line, { runtimeId: this.runtimeId, stderrTail: true })
+      }
       this.fail(new Error(`${this.adapter.agentName} RPC exited (${code ?? signal ?? 'unknown'})`))
-      this.emit({ type: 'runtime_exit', code, signal, expected: this.stopped })
+      this.emit({ type: 'runtime_exit', code, signal, expected })
       this.onExit(this)
     })
     this.scheduleCompactionPoll()
@@ -287,10 +326,79 @@ export class RpcRuntime {
     return waitForProcessExit(this.child, timeoutMs)
   }
 
+  /**
+   * Turn-level diagnostics: enough to answer "did this turn actually produce
+   * anything?" from an exported log without ever recording turn content. Only
+   * character counts, tool identity, and timings are kept — a turn that ends
+   * with no text and no tool activity is the signature of a silently empty
+   * provider response, so it is recorded at warn to stand out.
+   */
+  private trackTurnDiagnostics(value: RpcObject): void {
+    const type = String(value.type)
+    if (type === 'agent_start') {
+      this.turn = { startedAt: Date.now(), textChars: 0, thinkingChars: 0, tools: new Set(), errors: 0 }
+      this.logger.info('turn start', { runtimeId: this.runtimeId })
+      return
+    }
+    const turn = this.turn
+    if (type === 'agent_end') {
+      this.turn = null
+      if (!turn) return
+      const detail = {
+        runtimeId: this.runtimeId,
+        durationMs: Date.now() - turn.startedAt,
+        textChars: turn.textChars,
+        thinkingChars: turn.thinkingChars,
+        toolCalls: turn.tools.size,
+        errors: turn.errors,
+      }
+      if (turn.textChars === 0 && turn.tools.size === 0) this.logger.warn('turn ended with no assistant output', detail)
+      else this.logger.info('turn end', detail)
+      return
+    }
+    if (!turn) return
+    const addTool = (id: string): void => { if (turn.tools.size < TURN_TOOL_ID_LIMIT) turn.tools.add(id) }
+    if (type === 'message_update') {
+      const delta = isRecord(value.assistantMessageEvent) ? value.assistantMessageEvent : isRecord(value.delta) ? value.delta : undefined
+      const deltaType = delta ? String(delta.type) : ''
+      const text = typeof delta?.delta === 'string' ? delta.delta : ''
+      if (deltaType === 'text_delta') turn.textChars += text.length
+      else if (deltaType === 'thinking_delta') turn.thinkingChars += text.length
+      else if (deltaType === 'text_end' && typeof delta?.content === 'string') turn.textChars = Math.max(turn.textChars, delta.content.length)
+      else if (deltaType === 'toolcall_end') {
+        const tool = isRecord(delta?.toolCall) ? delta.toolCall : undefined
+        addTool(String(tool?.id ?? tool?.name ?? 'tool'))
+      } else if (deltaType === 'error') {
+        turn.errors += 1
+        const reason = typeof delta?.error === 'string' ? delta.error : typeof delta?.reason === 'string' ? delta.reason : 'unknown'
+        this.logger.warn('turn error event', { runtimeId: this.runtimeId, reason })
+      }
+    } else if (type === 'tool_execution_start') {
+      addTool(String(value.toolCallId ?? value.toolName ?? 'tool'))
+      this.logger.debug('tool execution start', { runtimeId: this.runtimeId, tool: String(value.toolName ?? 'unknown') })
+    } else if (type === 'message_end') {
+      const message = isRecord(value.message) ? value.message : undefined
+      if (message?.role === 'assistant' && typeof message.content === 'string') turn.textChars = Math.max(turn.textChars, message.content.length)
+    }
+  }
+
+  /** Logged at debug (dropped at the default info level) and kept in a bounded tail for the abnormal-exit dump. */
+  private captureStderrLine(line: string): void {
+    this.stderrTail.push(line)
+    this.stderrTailBytes += Buffer.byteLength(line, 'utf8') + 1
+    while (this.stderrTail.length > STDERR_TAIL_MAX_LINES || this.stderrTailBytes > STDERR_TAIL_MAX_BYTES) {
+      const dropped = this.stderrTail.shift()
+      if (dropped === undefined) break
+      this.stderrTailBytes -= Buffer.byteLength(dropped, 'utf8') + 1
+    }
+    this.logger.debug(line, { runtimeId: this.runtimeId })
+  }
+
   private failTransport(reason: unknown): void {
     if (this.transportFailed) return
     this.transportFailed = true
     const error = reason instanceof Error ? reason : new Error(errorMessage(reason))
+    this.logger.warn('transport failed', { runtimeId: this.runtimeId, reason: error.message, uptimeMs: Date.now() - this.spawnedAt })
     this.emit({ type: 'transport_error', error: errorMessage(error) })
     this.transport.pauseOutput()
     this.fail(error)
@@ -390,6 +498,9 @@ export class RpcRuntime {
         if (!pending) return
         this.pendingBytes -= pending.bytes
         this.pending.delete(id)
+        // Every timeout is recorded here rather than only at the caller, so
+        // internal requests (handshake, get_state, context usage) are visible too.
+        this.logger.warn('RPC command timed out', { runtimeId: this.runtimeId, command: commandType, timeoutMs })
         if (write?.cancel() !== 'flushed') {
           // The line never reached the child: the command cannot execute, so
           // a retry is safe.
@@ -507,6 +618,7 @@ export class RpcRuntime {
       this.compactionEpisode = 'none'
     } else if (value.type === 'auto_retry_start') this.retryPending = true
     else if (value.type === 'auto_retry_end') this.retryPending = false
+    this.trackTurnDiagnostics(value)
     this.emit(value)
     if (liveUsageUpdate.changed || liveUsageUpdate.reset) this.publishLiveContextUsage(value.type === 'message_end')
     if (value.type === 'message_end'

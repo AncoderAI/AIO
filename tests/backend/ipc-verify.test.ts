@@ -21,7 +21,21 @@ function serviceStub(): Record<string, unknown> {
   return new Proxy({}, { get: () => vi.fn(async () => undefined) })
 }
 
-function services(): Record<string, unknown> {
+interface FakeLoggerCall { message: string; detail?: unknown }
+
+/** Records calls instead of writing to disk; `child()` returns itself so nested scopes still land in the same log. */
+function fakeLogger(): { warn: FakeLoggerCall[]; logger: Record<string, unknown> } {
+  const warn: FakeLoggerCall[] = []
+  const logger = {
+    debug: vi.fn(), info: vi.fn(),
+    warn: (message: string, detail?: unknown) => warn.push({ message, detail }),
+    error: vi.fn(),
+    child: () => logger,
+  }
+  return { warn, logger }
+}
+
+function services(logger?: unknown): Record<string, unknown> {
   return {
     meta: { version: '0.0.0-test' },
     projects: serviceStub(),
@@ -35,6 +49,7 @@ function services(): Record<string, unknown> {
     browser: { ...serviceStub(), onDidChange: vi.fn(() => vi.fn()), onPointer: vi.fn(() => vi.fn()), onActivity: vi.fn(() => vi.fn()) },
     longRun: { ...serviceStub(), onDidChange: vi.fn(() => () => undefined) },
     applyInterfaceZoom: vi.fn(),
+    logger,
   }
 }
 
@@ -194,13 +209,16 @@ describe('registerIpc verify gate', () => {
   })
 
   it('drops unauthorized fire-and-forget events without invoking the service', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    // A fresh registration with an injected logger, since the shared beforeEach one has none.
+    registration.dispose()
+    const { warn, logger } = fakeLogger()
+    stubs = services(logger)
+    registration = registerIpc(stubs as never, EXPECTED_URL)
     const input = (stubs.terminals as { input: ReturnType<typeof vi.fn> }).input
     const event = fakeEvent({ id: 7 })
     listeners.get('terminal:input')!(event, 'terminal-1', 'ls\r')
     expect(input).not.toHaveBeenCalled()
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('terminal:input'), 'IPC sender is not authorized')
-    warn.mockRestore()
+    expect(warn).toContainEqual({ message: expect.stringContaining('terminal:input'), detail: { reason: 'IPC sender is not authorized' } })
     registration.dispose()
   })
 })

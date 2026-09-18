@@ -718,6 +718,25 @@ export interface AgentBrowserPointerEvent {
   durationMs: number
 }
 
+export type DiagnosticsLogLevel = 'debug' | 'info' | 'warn' | 'error'
+
+/** One log file on disk (the live file or a rotated one), oldest first. */
+export interface DiagnosticsLogFile {
+  name: string
+  bytes: number
+}
+
+export interface DiagnosticsSummary {
+  directory: string
+  files: DiagnosticsLogFile[]
+  totalBytes: number
+}
+
+export type DiagnosticsExportResult =
+  | { ok: true; path: string }
+  | { ok: false; canceled: true }
+  | { ok: false; reason: string }
+
 export interface PrimeWorkApi {
   app: { getMeta(): Promise<AppMeta>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void }
   updates: {
@@ -820,6 +839,13 @@ export interface PrimeWorkApi {
     onChanged(callback: (state: AgentBrowserState) => void): () => void
     onPointer(callback: (event: AgentBrowserPointerEvent) => void): () => void
     onActivity(callback: (event: AgentBrowserActivityEvent) => void): () => void
+  }
+  diagnostics: {
+    summary(): Promise<DiagnosticsSummary>
+    export(): Promise<DiagnosticsExportResult>
+    reveal(): Promise<boolean>
+    /** Fire-and-forget: forwards a renderer-originated record into the local diagnostics log. Never rejects. */
+    log(level: DiagnosticsLogLevel, message: string, detail?: Record<string, unknown>): void
   }
 }
 

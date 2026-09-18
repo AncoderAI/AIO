@@ -6,6 +6,7 @@ import { Notification, powerSaveBlocker } from 'electron'
 import type { LongRunBudgetKind, LongRunDiscardResult, LongRunSessionSnapshot, LongRunStopReason } from '../../../src/types/api'
 import type { AgentRpcManager, UnattendedStartExtras } from '../agent-rpc'
 import type { GitService } from '../git'
+import { noopLogger, type Logger } from '../logging'
 import { canonicalSessionPath } from '../session-paths'
 import { isRecord, requireRecord, requireString } from '../validation'
 import { addUsage, emptyUsage, projectCostUsd, readSessionUsage, type IterationUsage } from './budget'
@@ -38,6 +39,7 @@ export interface LongRunServiceOptions {
   pointerPath?: string
   renameSession?: (filePath: string, title: string) => Promise<boolean>
   onTray?: (label: string | null) => void
+  logger?: Logger
 }
 
 interface ActiveRun {
@@ -100,12 +102,15 @@ export class LongRunService {
   private readonly bySessionFile = new Map<string, ActiveRun>()
   private readonly changeListeners = new Set<(snapshot: LongRunSessionSnapshot) => void>()
   private playbookPath: string | undefined
+  private readonly logger: Logger
 
   constructor(
     private readonly manager: LongRunAgentManager,
     private readonly git: LongRunGitService,
     private readonly options: LongRunServiceOptions = {},
-  ) {}
+  ) {
+    this.logger = options.logger ?? noopLogger
+  }
 
   onDidChange(listener: (snapshot: LongRunSessionSnapshot) => void): () => void {
     this.changeListeners.add(listener)
@@ -165,7 +170,7 @@ export class LongRunService {
     this.evictIfNeeded()
     await this.writePointer(run)
     void this.runLoop(run).catch((error) => {
-      console.error(`Long-run task ${run.runId} loop crashed:`, error instanceof Error ? error.message : error)
+      this.logger.error('long-run task loop crashed', { runId: run.runId, reason: error instanceof Error ? error.message : String(error) })
       this.finish(run, 'runtime-failure')
     })
     return snapshot(run)
@@ -287,7 +292,7 @@ export class LongRunService {
       } catch (error) {
         if (run.stopRequested) { await this.finish(run, 'user-stopped'); return }
         run.runtimeFailureStreak += 1
-        console.error(`Long-run task ${run.runId} iteration ${run.iteration} failed:`, error instanceof Error ? error.message : error)
+        this.logger.error('long-run task iteration failed', { runId: run.runId, iteration: run.iteration, reason: error instanceof Error ? error.message : String(error) })
         if (run.sessionFile) {
           run.usage = addUsage(run.usage, await readSessionUsage(run.sessionFile).catch(() => emptyUsage()))
         }
@@ -317,7 +322,7 @@ export class LongRunService {
       ])
 
       if (verify?.spawnFailed && run.iteration === 1) {
-        console.error(`Long-run task ${run.runId} cannot execute its verify command (${run.verifyCommand}); continuing without verification:`, verify.output)
+        this.logger.error('long-run task cannot execute its verify command; continuing without verification', { runId: run.runId, verifyCommand: run.verifyCommand, output: verify.output })
         run.verifyArgv = null
         run.verifyCommand = null
       }
@@ -376,7 +381,7 @@ export class LongRunService {
       await mkdir(join(run.cwd, '.ancoder'), { recursive: true })
       await writeFile(join(run.cwd, '.ancoder', 'status.json'), `${JSON.stringify(persisted(run), null, 2)}\n`, 'utf8')
     } catch (error) {
-      console.error(`Long-run task ${run.runId} could not persist status.json:`, error instanceof Error ? error.message : error)
+      this.logger.error('long-run task could not persist status.json', { runId: run.runId, reason: error instanceof Error ? error.message : String(error) })
     }
   }
 
@@ -412,7 +417,7 @@ export class LongRunService {
     try {
       await writeFile(this.options.pointerPath, `${JSON.stringify({ worktreePath: run.cwd, runId: run.runId } satisfies PointerFile)}\n`, 'utf8')
     } catch (error) {
-      console.error(`Long-run task ${run.runId} could not persist its pointer:`, error instanceof Error ? error.message : error)
+      this.logger.error('long-run task could not persist its pointer', { runId: run.runId, reason: error instanceof Error ? error.message : String(error) })
     }
   }
 

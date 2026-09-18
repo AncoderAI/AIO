@@ -1,6 +1,7 @@
 import type { WebContents } from 'electron'
 import { randomBytes } from 'node:crypto'
 import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AgentBrowserTabRecord } from '../../../src/types/api'
+import { noopLogger, type Logger } from '../logging'
 import { canonicalSessionPath } from '../session-paths'
 import { requireRecord, requireString } from '../validation'
 
@@ -14,10 +15,10 @@ import { cursorMarkerScript, elementAtPointScript, evaluateScript, pageInfoScrip
  * reject into; a replaced navigation (ERR_ABORTED) is normal, anything else is
  * a real load failure worth a trace.
  */
-function logNavigationFailure(url: string, error: unknown): void {
+function logNavigationFailure(logger: Logger, url: string, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error)
   if (message.includes('ERR_ABORTED')) return
-  console.warn(`AncoderWork browser could not load ${url}: ${message}`)
+  logger.warn('browser could not load page', { url, reason: message })
 }
 
 const MAX_TABS_PER_SESSION = 6
@@ -101,6 +102,7 @@ export interface AgentBrowserServiceOptions {
   getGuest(webContentsId: number): WebContents | undefined
   attachTimeoutMs?: number
   loadTimeoutMs?: number
+  logger?: Logger
 }
 
 function isAllowedTabUrl(raw: string): boolean {
@@ -144,11 +146,13 @@ export class AgentBrowserService {
   private readonly activityListeners = new Set<(event: AgentBrowserActivityEvent) => void>()
   private readonly attachTimeoutMs: number
   private readonly loadTimeoutMs: number
+  private readonly logger: Logger
   private closed = false
 
   constructor(private readonly options: AgentBrowserServiceOptions) {
     this.attachTimeoutMs = options.attachTimeoutMs ?? ATTACH_TIMEOUT_MS
     this.loadTimeoutMs = options.loadTimeoutMs ?? LOAD_TIMEOUT_MS
+    this.logger = options.logger ?? noopLogger
   }
 
   // ---- lifecycle -----------------------------------------------------------
@@ -228,7 +232,7 @@ export class AgentBrowserService {
     else if (action === 'url') {
       const url = requireString(urlValue, 'url', { min: 1, max: 2048, trim: true })
       if (!isAllowedTabUrl(url)) throw new Error('Only credential-free http(s) URLs can be opened in the AncoderWork browser')
-      guest.loadURL(url).catch((error: unknown) => logNavigationFailure(url, error))
+      guest.loadURL(url).catch((error: unknown) => logNavigationFailure(this.logger, url, error))
     } else throw new TypeError('action must be back, forward, reload, or url')
     return true
   }
@@ -251,7 +255,7 @@ export class AgentBrowserService {
     // A recreated webview (renderer reload) starts at about:blank; restore the
     // tab's last known location so the registry stays authoritative.
     if (tab.url && tab.url !== 'about:blank' && guest.getURL() !== tab.url) {
-      guest.loadURL(tab.url).catch((error: unknown) => logNavigationFailure(tab.url, error))
+      guest.loadURL(tab.url).catch((error: unknown) => logNavigationFailure(this.logger, tab.url, error))
     }
     for (const waiter of tab.attachWaiters.splice(0)) {
       clearTimeout(waiter.timer)

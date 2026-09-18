@@ -4,6 +4,7 @@ import { annotationMarkersScript, annotationPickerScript, annotationTakeScript }
 import { MAX_BROWSER_ANNOTATIONS, sanitizeCapturedElement } from '@/lib/browser-annotations'
 import { detectRendererPlatform, shortcutLabel } from '@/lib/platform-shortcuts'
 import { useI18n, type MessageKey } from '@/lib/i18n'
+import { rendererLog } from '@/lib/log'
 import type { BrowserAnnotationsApi } from '@/hooks/useBrowserAnnotations'
 import type { StampedPointerEvent } from '@/hooks/useAgentBrowserTabs'
 import { AgentCursorOverlay, type AgentSlotRect } from '../AgentBrowserLayer'
@@ -293,7 +294,9 @@ export function BrowserPanel({ home, onOpenExternal, annotations, agentTabs = []
     setAddress(url)
     setCurrentUrl(url)
     void webviewRef.current?.loadURL(url).catch((error: unknown) => {
-      if (!String(error).includes('ERR_ABORTED')) console.error('Browser navigation failed', error)
+      if (String(error).includes('ERR_ABORTED')) return
+      console.error('Browser navigation failed', error)
+      rendererLog.warn('browser navigation failed', { url, reason: String(error) })
     })
   }
 

@@ -381,6 +381,9 @@ describe('harness settings surfaces', () => {
         onSetAllProvidersEnabled={noopAsync}
         onSetAllProvidersDisabled={noopAsync}
         onSetModelEnabled={noopAsync}
+        onDiagnosticsSummary={async () => ({ directory: '', files: [], totalBytes: 0 })}
+        onExportDiagnostics={async () => ({ ok: false, canceled: true }) as const}
+        onRevealDiagnostics={async () => true}
       />
     )
 

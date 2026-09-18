@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ErrorBoundary } from '../../src/components/ErrorBoundary'
 import { Transcript } from '../../src/components/Transcript'
 import { saveComposerDraftFromDom, takeComposerDraft } from '../../src/lib/composer-draft'
-import type { TranscriptMessage } from '../../src/types/api'
+import type { PrimeWorkApi, TranscriptMessage } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -36,6 +36,8 @@ function Bomb({ armed }: { armed: boolean }) {
 describe('ErrorBoundary', () => {
   it('renders the fallback, reports the error, and can reset', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const diagnosticsLog = vi.fn()
+    window.prime = { diagnostics: { log: diagnosticsLog } } as unknown as PrimeWorkApi
     const onCatch = vi.fn()
     let setArmed!: (value: boolean) => void
     function Harness() {
@@ -50,6 +52,9 @@ describe('ErrorBoundary', () => {
     await act(async () => { root.render(<Harness />) })
     expect(container.textContent).toBe('retry')
     expect(onCatch).toHaveBeenCalledTimes(1)
+    expect(diagnosticsLog).toHaveBeenCalledWith('error', expect.stringContaining('render failed'), expect.any(Object))
+    // @ts-expect-error test-only cleanup of the preload bridge
+    delete window.prime
 
     await act(async () => { setArmed(false) })
     act(() => { container.querySelector('button')!.click() })

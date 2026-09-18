@@ -4,6 +4,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { openExternalUrl } from '@/lib/desktop-actions'
 import { useI18n } from '@/lib/i18n'
+import { rendererLog } from '@/lib/log'
 
 interface MarkdownTextProps {
   text: string
@@ -23,7 +24,7 @@ function openMarkdownLink(event: MouseEvent<HTMLAnchorElement>, href?: string): 
     void openExternalUrl(window.prime.app, href).then((failure) => {
       // Transcript links have no toast surface of their own; the refusal still
       // has to leave a trace instead of looking like a dead link.
-      if (failure) console.error('Opening a transcript link failed:', failure)
+      if (failure) { console.error('Opening a transcript link failed:', failure); rendererLog.warn('opening a transcript link failed', { reason: failure }) }
     })
     return
   }

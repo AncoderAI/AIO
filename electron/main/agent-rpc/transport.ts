@@ -1,8 +1,45 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import { StringDecoder } from 'node:string_decoder'
 import { RPC_READ_FRAME_LIMIT_BYTES } from '../jsonl-limits'
 import { StrictJsonlDecoder } from '../jsonl'
 import { errorMessage } from '../validation'
 import { MAX_RPC_WRITE_FRAME_BYTES } from './limits'
+
+/** Above this many unframed bytes without a newline, flush what we have so stderr splitting cannot grow without bound. */
+const STDERR_MAX_FRAGMENT_BYTES = 8 * 1024
+
+/** Best-effort line splitter for a child's stderr: not JSONL-framed, so a fragment is flushed once it grows too large instead of erroring. */
+class StderrLineSplitter {
+  private readonly decoder = new StringDecoder('utf8')
+  private buffer = ''
+
+  constructor(private readonly onLine: (line: string) => void) {}
+
+  push(chunk: Buffer): void {
+    this.buffer += this.decoder.write(chunk)
+    let index = this.buffer.indexOf('\n')
+    while (index >= 0) {
+      this.emit(this.buffer.slice(0, index))
+      this.buffer = this.buffer.slice(index + 1)
+      index = this.buffer.indexOf('\n')
+    }
+    if (Buffer.byteLength(this.buffer, 'utf8') > STDERR_MAX_FRAGMENT_BYTES) {
+      this.emit(this.buffer)
+      this.buffer = ''
+    }
+  }
+
+  end(): void {
+    this.buffer += this.decoder.end()
+    if (this.buffer) this.emit(this.buffer)
+    this.buffer = ''
+  }
+
+  private emit(line: string): void {
+    const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line
+    if (trimmed) this.onLine(trimmed)
+  }
+}
 
 export interface QueuedRpcWrite {
   /** Settles when the line has been flushed to the child (or failed). */
@@ -29,6 +66,8 @@ export class FramedRpcTransport {
     private readonly onFatalTransportError: (error: unknown) => void,
     private readonly isAvailable: () => boolean,
     private readonly writeDeadlineMs = 30_000,
+    /** stderr can contain secrets; this reaches only the local diagnostics log, never the renderer or event sink. */
+    onStderrLine?: (line: string) => void,
   ) {
     this.decoder = new StrictJsonlDecoder(onLine, RPC_READ_FRAME_LIMIT_BYTES)
     this.child.stdout.on('data', (chunk: Buffer) => {
@@ -41,7 +80,13 @@ export class FramedRpcTransport {
       if (this.frameFailed) return
       try { this.decoder.end() } catch (error) { onFatalTransportError(error) }
     })
-    this.child.stderr.on('data', () => { /* stderr can contain secrets; never forward it to the renderer */ })
+    if (onStderrLine) {
+      const splitter = new StderrLineSplitter(onStderrLine)
+      this.child.stderr.on('data', (chunk: Buffer) => { try { splitter.push(chunk) } catch { /* stderr capture is best-effort */ } })
+      this.child.stderr.on('end', () => { try { splitter.end() } catch { /* stderr capture is best-effort */ } })
+    } else {
+      this.child.stderr.on('data', () => undefined)
+    }
     // A SIGKILLed child surfaces EPIPE/ECONNRESET on its pipes; without listeners that error crashes the whole app.
     const failPipe = (error: unknown): void => {
       if (this.frameFailed) return

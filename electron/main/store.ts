@@ -4,6 +4,7 @@ import { open, rename, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { INTERFACE_FONT_SCALES, type AppSettings, type HarnessId, type ProjectRecord } from '../../src/types/api'
+import { noopLogger, type Logger } from './logging'
 import { isRecord } from './validation'
 
 export interface FolderIdentity {
@@ -302,6 +303,7 @@ export class JsonStateStore {
     private readonly fileSystem: JsonStateStoreFileSystem = nodeFileSystem,
     private readonly legacyFilePath?: string,
     private readonly platform: NodeJS.Platform = process.platform,
+    private readonly logger: Logger = noopLogger,
   ) {
     mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
     let sourcePath = filePath
@@ -373,7 +375,7 @@ export class JsonStateStore {
       let preservationFailure: unknown
       try {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-          console.error(`AncoderWork desktop state was reset and backed up: ${error instanceof Error ? error.message : String(error)}`)
+          this.logger.error('desktop state was reset and backed up', { reason: error instanceof Error ? error.message : String(error) })
           recoveryPath = `${sourcePath}.corrupt-${Date.now()}`
           renameSync(sourcePath, recoveryPath)
         }
@@ -556,7 +558,7 @@ export class JsonStateStore {
     this.readyPromise = initialization
     this.queue = initialization.catch((failure: unknown) => {
       this.initializationFailure = failure instanceof Error ? failure : new Error(String(failure))
-      console.error(`${failurePrefix}: ${failure instanceof Error ? failure.message : String(failure)}`)
+      this.logger.error(failurePrefix, { reason: failure instanceof Error ? failure.message : String(failure) })
     })
   }
 
@@ -818,11 +820,13 @@ export class JsonStateStore {
 }
 
 /** Opens the versioned authority file and durably completes any one-way legacy migration. */
-export async function openDesktopStateStore(userDataPath: string): Promise<JsonStateStore> {
+export async function openDesktopStateStore(userDataPath: string, logger: Logger = noopLogger): Promise<JsonStateStore> {
   const store = new JsonStateStore(
     join(userDataPath, CURRENT_DESKTOP_STATE_FILENAME),
     nodeFileSystem,
     join(userDataPath, LEGACY_DESKTOP_STATE_FILENAME),
+    process.platform,
+    logger,
   )
   await store.ready()
   return store

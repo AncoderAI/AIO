@@ -1,8 +1,10 @@
 import { ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import type { ApplicationMenuName, AppMeta, HarnessId, InstalledOmp, LongRunSessionSnapshot, OmpInstallPhase, SessionChangeEvent, ThemeMode } from '../../src/types/api'
 import type { AgentRpcManager } from './agent-rpc'
+import type { DiagnosticsService } from './diagnostics'
 import type { GitService } from './git'
 import type { LongRunService } from './long-run/service'
+import { noopLogger, type Logger, type LogLevel } from './logging'
 import type { NightTaskService } from './long-run/night-tasks'
 import type { SkillRunService } from './skill-run/service'
 import type { ModelCatalogProvider } from './model-catalog'
@@ -14,6 +16,14 @@ import type { TerminalService } from './terminal'
 import type { UpdateService } from './updates'
 import type { AgentBrowserService } from './browser/agent-service'
 import { requireExistingPath, requireRecord, requireString, requireWebUrl } from './validation'
+
+const RENDERER_LOG_WINDOW_MS = 10_000
+const RENDERER_LOG_MAX_PER_WINDOW = 200
+
+function requireLogLevel(value: unknown): LogLevel {
+  if (value === 'debug' || value === 'info' || value === 'warn' || value === 'error') return value
+  throw new TypeError('Invalid log level')
+}
 
 interface Services {
   meta: AppMeta
@@ -37,6 +47,12 @@ interface Services {
   /** Applies the persisted interface scale to every live app renderer. */
   applyInterfaceZoom?(scale: number): void
   installOmp(onProgress: (phase: OmpInstallPhase) => void): Promise<InstalledOmp>
+  /** Optional only for compatibility with focused IPC harnesses; the desktop always provides it once the local disk logger is up. */
+  diagnostics?: DiagnosticsService
+  /** Scoped logger for this module's own diagnostics (rejected IPC calls, registration churn). */
+  logger?: Logger
+  /** Forwards a renderer-originated log record (window.onerror, ErrorBoundary, explicit calls) into the local diagnostics log. */
+  logRendererEvent?(level: LogLevel, message: string, detail?: Record<string, unknown>): void
 }
 
 /** Strict enum gate for the untrusted optional harness argument; absence means 'omp'. */
@@ -82,13 +98,15 @@ export interface IpcRegistration {
 let activeIpcRegistration: IpcRegistration | null = null
 
 export function registerIpc(services: Services, expectedRendererUrl: string): IpcRegistration {
+  const log = services.logger ?? noopLogger
   if (activeIpcRegistration) {
-    console.warn('registerIpc called while a previous registration was still active; disposing the previous registration')
+    log.warn('registerIpc called while a previous registration was still active; disposing the previous registration')
     activeIpcRegistration.dispose()
   }
   const authorized = new Map<number, WebContents>()
   const invokeChannels: string[] = []
   const eventChannels: string[] = []
+  const rendererLogLimiter = new Map<number, { windowStart: number; count: number }>()
   let closed = false
 
   const verify = (event: IpcEvent): void => {
@@ -104,7 +122,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   }
   const on = (channel: string, listener: (event: IpcMainEvent, ...args: unknown[]) => void): void => {
     const wrapped = (event: IpcMainEvent, ...args: unknown[]) => {
-      try { verify(event); listener(event, ...args) } catch (error) { console.warn(`Rejected ${channel}:`, error instanceof Error ? error.message : error) }
+      try { verify(event); listener(event, ...args) } catch (error) { log.warn(`rejected ${channel}`, { reason: error instanceof Error ? error.message : String(error) }) }
     }
     // Symmetric with handle(): these are private fixed channels, so any prior listener is stale.
     ipcMain.removeAllListeners(channel)
@@ -115,6 +133,21 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
     if (!services.nightTasks) throw new Error('Night-task scheduling is unavailable in this application context')
     return services.nightTasks
   }
+  const diagnostics = (): DiagnosticsService => {
+    if (!services.diagnostics) throw new Error('Diagnostics logging is unavailable in this application context')
+    return services.diagnostics
+  }
+  /** 10s/200-event budget per renderer, so a runaway forwarding loop cannot flood the disk log. */
+  const allowRendererLog = (senderId: number): boolean => {
+    const now = Date.now()
+    const state = rendererLogLimiter.get(senderId)
+    if (!state || now - state.windowStart >= RENDERER_LOG_WINDOW_MS) {
+      rendererLogLimiter.set(senderId, { windowStart: now, count: 1 })
+      return true
+    }
+    state.count += 1
+    return state.count <= RENDERER_LOG_MAX_PER_WINDOW
+  }
 
   handle('app:get-meta', () => services.meta)
   handle('app:refresh-harnesses', () => services.refreshHarnesses())
@@ -122,14 +155,14 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('app:set-title-bar-theme', (event, theme) => services.setTitleBarTheme(event.sender, requireResolvedTheme(theme)))
   handle('app:open-external', async (_event, url) => {
     try { await shell.openExternal(requireWebUrl(url, { mailto: true }), { activate: true }); return true } catch (error) {
-      console.warn('Rejected app:open-external:', error instanceof Error ? error.message : error)
+      log.warn('rejected app:open-external', { reason: error instanceof Error ? error.message : String(error) })
       return false
     }
   })
   handle('app:reveal-path', async (_event, path) => {
     let requested: string
     try { requested = await requireExistingPath(path) } catch (error) {
-      console.warn('Rejected app:reveal-path:', error instanceof Error ? error.message : error)
+      log.warn('rejected app:reveal-path', { reason: error instanceof Error ? error.message : String(error) })
       return false
     }
     const authorizations: Array<() => Promise<string> | string> = [
@@ -144,11 +177,11 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
         shell.showItemInFolder(authorized)
         return true
       } catch (error) {
-        console.warn('Rejected app:reveal-path:', error instanceof Error ? error.message : error)
+        log.warn('rejected app:reveal-path', { reason: error instanceof Error ? error.message : String(error) })
         return false
       }
     }
-    console.warn('Rejected app:reveal-path: no authorization domain covers the path')
+    log.warn('rejected app:reveal-path: no authorization domain covers the path')
     return false
   })
   handle('app:install-omp', (event) => services.installOmp((phase) => {
@@ -316,6 +349,17 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   })
   handle('settings:reset-browser-data', () => services.settings.resetBrowserData())
 
+  handle('diagnostics:summary', () => diagnostics().summary())
+  handle('diagnostics:export', () => diagnostics().export())
+  handle('diagnostics:reveal', () => diagnostics().reveal())
+  on('diagnostics:log', (event, rawLevel, rawMessage, rawDetail) => {
+    const level = requireLogLevel(rawLevel)
+    const message = requireString(rawMessage, 'message', { min: 1, max: 4_000 })
+    const detail = rawDetail === undefined ? undefined : requireRecord(rawDetail, 'detail')
+    if (!allowRendererLog(event.sender.id)) return
+    services.logRendererEvent?.(level, message, detail)
+  })
+
   handle('browser:state', () => services.browser.state())
   handle('browser:attach-tab', (_event, tabId, webContentsId) => services.browser.attachTab(tabId, webContentsId))
   handle('browser:select-tab', (_event, tabId) => services.browser.selectTab(tabId))
@@ -374,12 +418,13 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
 
   const registration: IpcRegistration = {
     authorize(webContents) { if (!closed) authorized.set(webContents.id, webContents) },
-    revoke(webContentsId) { authorized.delete(webContentsId); void services.terminals.killOwner(webContentsId) },
+    revoke(webContentsId) { authorized.delete(webContentsId); rendererLogLimiter.delete(webContentsId); void services.terminals.killOwner(webContentsId) },
     dispose() {
       if (closed) return
       closed = true
       if (activeIpcRegistration === registration) activeIpcRegistration = null
       authorized.clear()
+      rendererLogLimiter.clear()
       unsubscribeSessionChanges()
       unsubscribeLongRunChanges()
       unsubscribeNightTaskChanges()

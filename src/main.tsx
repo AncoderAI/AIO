@@ -4,7 +4,20 @@ import App from './App'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { saveComposerDraftFromDom } from './lib/composer-draft'
 import { resolveLocale, translate } from './lib/i18n'
+import { rendererLog } from './lib/log'
 import './styles.css'
+
+// Last-resort capture for errors React's own boundary never sees (script
+// parse errors, event-handler throws outside render, raw promise rejections).
+window.addEventListener('error', (event) => {
+  rendererLog.error(event.error instanceof Error ? (event.error.stack ?? event.error.message) : String(event.message), {
+    source: event.filename, line: event.lineno, column: event.colno,
+  })
+})
+window.addEventListener('unhandledrejection', (event) => {
+  const reason = event.reason
+  rendererLog.error(reason instanceof Error ? (reason.stack ?? reason.message) : String(reason), { kind: 'unhandledrejection' })
+})
 
 const root = document.getElementById('root')
 if (!root) throw new Error('AncoderWork root element was not found')

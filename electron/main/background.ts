@@ -1,6 +1,7 @@
 import { app, Menu, nativeImage, Tray } from 'electron'
 import type { BrowserWindow, MenuItemConstructorOptions, NativeImage } from 'electron'
 import type { AppSettings } from '../../src/types/api'
+import { noopLogger, type Logger } from './logging'
 
 export const BACKGROUND_START_ARG = '--background'
 
@@ -27,6 +28,7 @@ export interface MacBackgroundControllerOptions {
   startInBackground?: boolean
   platform?: NodeJS.Platform
   packaged?: boolean
+  logger?: Logger
 }
 
 /**
@@ -40,10 +42,12 @@ export class MacBackgroundController {
   private tooltip = 'AncoderWork'
   private readonly platform: NodeJS.Platform
   private readonly packaged: boolean
+  private readonly logger: Logger
 
   constructor(private readonly options: MacBackgroundControllerOptions) {
     this.platform = options.platform ?? process.platform
     this.packaged = options.packaged ?? app.isPackaged
+    this.logger = options.logger ?? noopLogger
   }
 
   start(): void {
@@ -175,7 +179,7 @@ export class MacBackgroundController {
       if (current.openAtLogin === openAtLogin) return
       app.setLoginItemSettings({ openAtLogin })
     } catch (error) {
-      console.error(`AncoderWork could not update its login item: ${error instanceof Error ? error.message : String(error)}`)
+      this.logger.error('could not update login item', { reason: error instanceof Error ? error.message : String(error) })
     }
   }
 
