@@ -1,0 +1,445 @@
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('electron', () => ({
+  Notification: { isSupported: () => false },
+  powerSaveBlocker: { start: () => 1, stop: () => undefined, isStarted: () => true },
+}))
+
+import { GitService } from '../../electron/main/git'
+import { NightTaskService, type PromptExecutionOutcome, type QuotaProbeResult } from '../../electron/main/long-run/night-tasks'
+import type { NightTaskSnapshot } from '../../src/types/api'
+
+const realSetTimeout = globalThis.setTimeout
+const sleep = (ms: number) => new Promise<void>((resolve) => { realSetTimeout(resolve, ms) })
+const dirs: string[] = []
+const services: NightTaskService[] = []
+
+afterEach(async () => {
+  vi.useRealTimers()
+  for (const service of services.splice(0)) await service.dispose()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+function run(cwd: string, ...args: string[]): string {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8' })
+  if (result.status !== 0) throw new Error(`git ${args.join(' ')}: ${result.stderr}`)
+  return result.stdout.trim()
+}
+
+/** A checkout on `main` tracking a bare `origin`, with one pushed commit. */
+function repository(): { cwd: string; remote: string } {
+  const root = mkdtempSync(join(tmpdir(), 'night-task-')); dirs.push(root)
+  const remote = join(root, 'remote.git')
+  const cwd = join(root, 'work')
+  run(root, 'init', '-q', '--bare', '-b', 'main', remote)
+  run(root, 'init', '-q', '-b', 'main', cwd)
+  run(cwd, 'config', 'user.name', 'Night Test')
+  run(cwd, 'config', 'user.email', 'night@example.com')
+  writeFileSync(join(cwd, 'README.md'), 'base\n')
+  writeFileSync(join(cwd, 'notes.txt'), 'notes\n')
+  writeFileSync(join(cwd, 'staged.txt'), 'staged\n')
+  run(cwd, 'add', '.')
+  run(cwd, 'commit', '-qm', 'base')
+  run(cwd, 'remote', 'add', 'origin', remote)
+  run(cwd, 'push', '-q', '-u', 'origin', 'main')
+  return { cwd, remote }
+}
+
+interface Round {
+  /** Counted rounds so far plus one, as the scheduler numbers the attempt. */
+  round: number
+  prompt: string
+  cwd: string
+}
+
+type Script = (round: Round) => PromptExecutionOutcome | Promise<PromptExecutionOutcome>
+
+function harness(cwd: string, script: Script, quota?: (model?: string) => QuotaProbeResult) {
+  const prompts: string[] = []
+  let attempts = 0
+  const manager = {
+    startUnattended: vi.fn(async () => ({ runtimeId: `runtime-${attempts}`, sessionFile: join(cwd, '.ancoder', `session-${attempts}.jsonl`) })),
+    runPromptToCompletion: vi.fn(),
+    runPromptWithOutcome: vi.fn(async (_runtimeId: unknown, message: unknown) => {
+      attempts += 1
+      const prompt = String(message)
+      prompts.push(prompt)
+      const round = Number(/round (\d+) of at most/.exec(prompt)?.[1] ?? 0)
+      return script({ round, prompt, cwd })
+    }),
+    stop: vi.fn(async () => true),
+  }
+  const storage = mkdtempSync(join(tmpdir(), 'night-task-store-')); dirs.push(storage)
+  const service = new NightTaskService(manager as never, new GitService(async (candidate) => candidate), {
+    storagePath: join(storage, 'tasks.json'),
+    quota: { probe: vi.fn(async (model?: string) => quota?.(model) ?? { exhausted: false, unknown: true, message: 'no usage report' }) },
+  })
+  services.push(service)
+  return { service, manager, prompts, attempts: () => attempts }
+}
+
+async function waitFor(service: NightTaskService, predicate: (task: NightTaskSnapshot) => boolean, timeoutMs = 20_000): Promise<NightTaskSnapshot> {
+  // performance.now keeps real time even while a test fakes Date.
+  const deadline = performance.now() + timeoutMs
+  for (;;) {
+    const [task] = await service.list()
+    if (task && predicate(task)) return task
+    if (performance.now() > deadline) throw new Error(`Timed out; last state: ${JSON.stringify(task && { status: task.status, iteration: task.iteration, latestError: task.latestError })}`)
+    await sleep(20)
+  }
+}
+
+const settled = (task: NightTaskSnapshot) => ['completed', 'budget_exhausted', 'needs_attention', 'cancelled', 'paused'].includes(task.status)
+
+/** Round 1 writes a plan; each later round does one item, as the general playbook asks. */
+function planScript(items: number, work: (round: Round) => void): Script {
+  return (context) => {
+    const plan = join(context.cwd, '.ancoder', 'plan.md')
+    if (!existsSync(plan)) {
+      mkdirSync(join(context.cwd, '.ancoder'), { recursive: true })
+      writeFileSync(plan, Array.from({ length: items }, (_, index) => `- [ ] step ${index + 1}\n`).join(''))
+      return { kind: 'success' }
+    }
+    work(context)
+    const text = readFileSync(plan, 'utf8')
+    writeFileSync(plan, text.replace('- [ ]', '- [x]'))
+    return { kind: 'success' }
+  }
+}
+
+describe('NightTaskService on the current branch', () => {
+  it('commits only the files the task changed, with its message, and pushes them', async () => {
+    const { cwd, remote } = repository()
+    // The user's own work in progress: one edited file, one staged file.
+    writeFileSync(join(cwd, 'notes.txt'), 'notes\nuser edit\n')
+    writeFileSync(join(cwd, 'staged.txt'), 'staged\nuser staged\n')
+    run(cwd, 'add', 'staged.txt')
+    const { service, prompts } = harness(cwd, planScript(1, (context) => {
+      writeFileSync(join(context.cwd, 'README.md'), 'base\nfixed\n')
+      mkdirSync(join(context.cwd, 'tests'), { recursive: true })
+      writeFileSync(join(context.cwd, 'tests', 'test_fix.py'), 'def test_fix():\n    assert True\n')
+      writeFileSync(join(context.cwd, '.ancoder', 'commit-message.txt'), 'fix: repair README\n\nResolves ISSUE-1.\n')
+    }))
+
+    await service.create({ cwd, prompt: 'review this skill', mode: 'goal', autoPush: true, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('completed')
+    expect(task.iteration).toBe(2)
+    expect(task.commits).toBe(1)
+    expect(task.pushState).toBe('pushed')
+    expect(run(cwd, 'log', '-1', '--format=%B')).toBe('fix: repair README\n\nResolves ISSUE-1.')
+    expect(run(cwd, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort()).toEqual(['README.md', 'tests/test_fix.py'])
+    expect(run(remote, 'rev-parse', 'main')).toBe(run(cwd, 'rev-parse', 'HEAD'))
+    // The user's changes are untouched: still dirty, still staged, never committed.
+    expect(run(cwd, 'diff', '--name-only')).toBe('notes.txt')
+    expect(run(cwd, 'diff', '--cached', '--name-only')).toBe('staged.txt')
+    expect(existsSync(join(cwd, '.ancoder', 'commit-message.txt'))).toBe(false)
+    expect(prompts[1]).toContain('Do not edit them: notes.txt, staged.txt')
+    expect(prompts[1]).toContain('Do not stage, commit, push')
+  }, 30_000)
+
+  it('keeps a user-dirty file the agent edited out of the commit and reports it', async () => {
+    const { cwd } = repository()
+    writeFileSync(join(cwd, 'notes.txt'), 'notes\nuser edit\n')
+    const { service } = harness(cwd, planScript(1, (context) => {
+      writeFileSync(join(context.cwd, 'notes.txt'), 'notes\nuser edit\nagent edit\n')
+      writeFileSync(join(context.cwd, 'README.md'), 'base\nfixed\n')
+    }))
+
+    await service.create({ cwd, prompt: 'tidy up', mode: 'goal', autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('completed')
+    expect(run(cwd, 'show', '--name-only', '--format=', 'HEAD')).toBe('README.md')
+    expect(task.skippedPaths).toEqual(['notes.txt'])
+    expect(task.pushState).toBe('off')
+  }, 30_000)
+
+  it('does not commit or push while verification fails, and hands the failure to the next round', async () => {
+    const { cwd, remote } = repository()
+    const remoteHead = run(remote, 'rev-parse', 'main')
+    writeFileSync(join(cwd, 'check.js'), "process.exit(require('fs').readFileSync('README.md', 'utf8').includes('broken') ? 1 : 0)\n")
+    run(cwd, 'add', 'check.js'); run(cwd, 'commit', '-qm', 'add check'); run(cwd, 'push', '-q')
+    let rounds = 0
+    const { service, prompts } = harness(cwd, planScript(1, (context) => {
+      rounds += 1
+      writeFileSync(join(context.cwd, 'README.md'), rounds === 1 ? 'broken\n' : 'fixed\n')
+      if (rounds === 1) {
+        const plan = join(context.cwd, '.ancoder', 'plan.md')
+        // Claim the item done even though the change breaks verification.
+        writeFileSync(plan, readFileSync(plan, 'utf8').replace('- [ ]', '- [x]'))
+      }
+    }))
+
+    await service.create({ cwd, prompt: 'fix README', mode: 'goal', autoPush: true, verifyCommand: `${process.execPath} check.js` })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('completed')
+    expect(task.commits).toBe(1)
+    expect(prompts[2]).toContain('failed after the previous round')
+    expect(readFileSync(join(cwd, 'README.md'), 'utf8')).toBe('fixed\n')
+    expect(run(cwd, 'show', 'HEAD:README.md')).toBe('fixed')
+    expect(run(remote, 'rev-parse', 'main')).not.toBe(remoteHead)
+    expect(run(remote, 'rev-parse', 'main')).toBe(run(cwd, 'rev-parse', 'HEAD'))
+  }, 30_000)
+
+  it('accepts a fast-forward commit the agent made itself and pushes it', async () => {
+    const { cwd, remote } = repository()
+    const { service } = harness(cwd, planScript(1, (context) => {
+      writeFileSync(join(context.cwd, 'README.md'), 'base\nagent commit\n')
+      run(context.cwd, 'commit', '-qam', 'agent committed anyway')
+    }))
+
+    await service.create({ cwd, prompt: 'commit it', mode: 'goal', autoPush: true, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('completed')
+    expect(task.commits).toBe(1)
+    expect(task.pushState).toBe('pushed')
+    expect(run(remote, 'log', '-1', '--format=%s', 'main')).toBe('agent committed anyway')
+  }, 30_000)
+
+  it('stops for a person when a round switches branches, without committing or pushing', async () => {
+    const { cwd, remote } = repository()
+    const remoteHead = run(remote, 'rev-parse', 'main')
+    const { service } = harness(cwd, planScript(1, (context) => {
+      run(context.cwd, 'checkout', '-q', '-b', 'side')
+      writeFileSync(join(context.cwd, 'README.md'), 'base\nside\n')
+    }))
+
+    await service.create({ cwd, prompt: 'stay put', mode: 'goal', autoPush: true, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('needs_attention')
+    expect(task.latestError).toContain('instead of main')
+    expect(task.commits).toBe(0)
+    expect(run(remote, 'rev-parse', 'main')).toBe(remoteHead)
+  }, 30_000)
+
+  it('keeps going when the remote rejects the push, leaving the commits local', async () => {
+    const { cwd, remote } = repository()
+    // Someone else pushed to main in the meantime.
+    const other = join(cwd, '..', 'other')
+    run(join(cwd, '..'), 'clone', '-q', remote, other)
+    run(other, 'config', 'user.name', 'Other'); run(other, 'config', 'user.email', 'other@example.com')
+    writeFileSync(join(other, 'other.txt'), 'other\n'); run(other, 'add', 'other.txt'); run(other, 'commit', '-qm', 'other'); run(other, 'push', '-q')
+    const { service } = harness(cwd, planScript(2, (context) => {
+      writeFileSync(join(context.cwd, 'README.md'), `${readFileSync(join(context.cwd, 'README.md'), 'utf8')}more\n`)
+    }))
+
+    await service.create({ cwd, prompt: 'two steps', mode: 'goal', autoPush: true, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('completed')
+    expect(task.commits).toBe(2)
+    expect(task.pushState).toBe('failed')
+    expect(task.pushError).toMatch(/rejected|fetch first|non-fast-forward/i)
+  }, 30_000)
+
+  it('stops at the round cap when the goal is not met', async () => {
+    const { cwd } = repository()
+    const { service } = harness(cwd, planScript(10, (context) => {
+      writeFileSync(join(context.cwd, 'README.md'), `${readFileSync(join(context.cwd, 'README.md'), 'utf8')}step\n`)
+    }))
+
+    await service.create({ cwd, prompt: 'long goal', mode: 'goal', maxIterations: 3, autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('budget_exhausted')
+    expect(task.stopReason).toBe('budget')
+    expect(task.iteration).toBe(3)
+    expect(task.commits).toBe(2)
+    // New tasks carry no hidden time or spend cap.
+    expect(task.budgetMs).toBeUndefined()
+    expect(task.maxCostUsd).toBeUndefined()
+  }, 30_000)
+
+  it('counts a timed-out round but leaves its unfinished edits for the next round to commit', async () => {
+    const { cwd } = repository()
+    let calls = 0
+    const { service, prompts } = harness(cwd, (context) => {
+      calls += 1
+      const plan = join(context.cwd, '.ancoder', 'plan.md')
+      if (calls === 1) {
+        mkdirSync(join(context.cwd, '.ancoder'), { recursive: true })
+        writeFileSync(plan, '- [ ] step\n')
+        return { kind: 'success' }
+      }
+      writeFileSync(join(context.cwd, 'README.md'), calls === 2 ? 'half\n' : 'done\n')
+      if (calls === 2) return { kind: 'timeout', message: 'Scheduled run timed out' }
+      writeFileSync(plan, '- [x] step\n')
+      return { kind: 'success' }
+    })
+
+    await service.create({ cwd, prompt: 'slow step', mode: 'goal', autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('completed')
+    expect(task.iteration).toBe(3)
+    expect(task.commits).toBe(1)
+    expect(prompts[2]).toContain('minute limit')
+    expect(run(cwd, 'show', 'HEAD:README.md')).toBe('done')
+  }, 30_000)
+
+  it('recognizes a round cut short by an app exit as the task\'s own work after resume', async () => {
+    const { cwd } = repository()
+    writeFileSync(join(cwd, 'notes.txt'), 'notes\nuser edit\n')
+    const storage = mkdtempSync(join(tmpdir(), 'night-task-store-')); dirs.push(storage)
+    let calls = 0
+    const script: Script = async (context) => {
+      calls += 1
+      if (calls === 2) {
+        writeFileSync(join(context.cwd, 'half.txt'), 'half\n')
+        return new Promise<PromptExecutionOutcome>(() => undefined)
+      }
+      return planScript(1, (round) => writeFileSync(join(round.cwd, 'half.txt'), 'done\n'))(context)
+    }
+    const make = () => {
+      const manager = {
+        startUnattended: vi.fn(async () => ({ runtimeId: 'runtime', sessionFile: join(cwd, '.ancoder', 'session.jsonl') })),
+        runPromptToCompletion: vi.fn(),
+        runPromptWithOutcome: vi.fn(async (_id: unknown, message: unknown) => script({ round: 0, prompt: String(message), cwd })),
+        stop: vi.fn(async () => true),
+      }
+      const service = new NightTaskService(manager as never, new GitService(async (candidate) => candidate), { storagePath: join(storage, 'tasks.json') })
+      services.push(service)
+      return service
+    }
+
+    const first = make()
+    await first.create({ cwd, prompt: 'interrupted work', mode: 'goal', autoPush: false, verifyCommand: null })
+    await waitFor(first, () => calls === 2 && existsSync(join(cwd, 'half.txt')))
+    await first.dispose()
+
+    const second = make()
+    const [restored] = await second.restore()
+    expect(restored.status).toBe('interrupted')
+    await second.resume(restored.taskId)
+    const task = await waitFor(second, settled)
+
+    expect(task.status).toBe('completed')
+    expect(run(cwd, 'show', '--name-only', '--format=', 'HEAD')).toBe('half.txt')
+    expect(run(cwd, 'diff', '--name-only')).toBe('notes.txt')
+    expect(run(cwd, 'status', '--porcelain', '--ignored')).toContain('!! .ancoder/')
+  }, 30_000)
+
+  it('rejects a detached HEAD because there is no branch to commit to', async () => {
+    const { cwd } = repository()
+    run(cwd, 'checkout', '-q', '--detach')
+    const { service } = harness(cwd, () => ({ kind: 'success' }))
+    await expect(service.create({ cwd, prompt: 'x', mode: 'goal' })).rejects.toThrow(/Check out a branch/)
+  }, 30_000)
+})
+
+describe('NightTaskService quota and failure handling', () => {
+  /**
+   * Drive fake time forward one minute at a time, but never while a round is
+   * running: its real Git and file I/O must finish before the clock moves on.
+   */
+  async function advance(minutes: number, service?: NightTaskService): Promise<void> {
+    for (let minute = 0; minute < minutes; minute += 1) {
+      if (service) {
+        const deadline = performance.now() + 10_000
+        while ((await service.list()).some((task) => task.status === 'running') && performance.now() < deadline) await sleep(5)
+      }
+      await vi.advanceTimersByTimeAsync(60_000)
+      await sleep(5)
+    }
+  }
+
+  it('waits out a five-hour quota window without spending rounds, then finishes the goal', async () => {
+    const { cwd } = repository()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    let quotaUntil = 0
+    let rounds = 0
+    const work = planScript(3, (context) => {
+      writeFileSync(join(context.cwd, 'README.md'), `${readFileSync(join(context.cwd, 'README.md'), 'utf8')}step\n`)
+    })
+    const { service, attempts } = harness(cwd, (context) => {
+      if (Date.now() < quotaUntil) return { kind: 'quota', message: 'usage limit reached for your plan' }
+      rounds += 1
+      // The relay's five-hour window runs out right after the second round.
+      if (rounds === 2) quotaUntil = Date.now() + 5 * 60 * 60_000
+      return work(context)
+    })
+
+    await service.create({ cwd, prompt: 'overnight goal', mode: 'goal', maxIterations: 20, autoPush: false, verifyCommand: null })
+    await waitFor(service, (task) => task.status === 'waiting_quota')
+    const waiting = (await service.list())[0]
+    expect(waiting.iteration).toBe(2)
+
+    await advance(4 * 60, service)
+    const stillWaiting = await waitFor(service, (task) => task.status !== 'running')
+    expect(stillWaiting.status).toBe('waiting_quota')
+    expect(stillWaiting.iteration).toBe(2)
+    // Rechecks back off to every 30 minutes instead of hammering every minute.
+    expect(attempts()).toBeLessThan(20)
+
+    await advance(90, service)
+    const task = await waitFor(service, settled)
+    expect(task.status).toBe('completed')
+    expect(task.iteration).toBe(4)
+    expect(task.commits).toBe(3)
+    expect(task.waitingQuotaMs).toBeGreaterThan(4.5 * 60 * 60_000)
+  }, 60_000)
+
+  it('treats a 429 that survived OMP retries as a quota wait, not a failure', async () => {
+    const { cwd } = repository()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const { service } = harness(cwd, () => ({ kind: 'retry', message: '429 Too Many Requests' }))
+
+    await service.create({ cwd, prompt: 'throttled', mode: 'goal', autoPush: false, verifyCommand: null })
+    await waitFor(service, (task) => task.status === 'waiting_quota')
+    await advance(120, service)
+    const task = await waitFor(service, (current) => current.status !== 'running')
+    expect(task.status).toBe('waiting_quota')
+    expect(task.iteration).toBe(0)
+  }, 60_000)
+
+  it('asks for a person only after about two hours of consecutive non-quota failures', async () => {
+    const { cwd } = repository()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const { service, attempts } = harness(cwd, () => ({ kind: 'runtime-failure', message: 'socket hang up' }))
+
+    await service.create({ cwd, prompt: 'flaky network', mode: 'goal', autoPush: false, verifyCommand: null })
+    await advance(90, service)
+    expect((await waitFor(service, (task) => task.status !== 'running')).status).toBe('waiting_retry')
+    await advance(60, service)
+    const task = await waitFor(service, settled)
+    expect(task.status).toBe('needs_attention')
+    expect(task.iteration).toBe(0)
+    expect(attempts()).toBe(8)
+  }, 60_000)
+
+  it('runs tasks one at a time: a later task waits while the first waits for quota', async () => {
+    const { cwd } = repository()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    let quotaUntil = Number.POSITIVE_INFINITY
+    const seen: string[] = []
+    const { service } = harness(cwd, (context) => {
+      seen.push(/The task is:\n\n(\w+)/.exec(context.prompt)?.[1] ?? '?')
+      if (Date.now() < quotaUntil) return { kind: 'quota', message: 'usage limit reached' }
+      return planScript(1, () => undefined)(context)
+    })
+
+    await service.create({ cwd, prompt: 'first', mode: 'goal', autoPush: false, verifyCommand: null })
+    await waitFor(service, (task) => task.status === 'waiting_quota')
+    await service.create({ cwd, prompt: 'second', mode: 'goal', autoPush: false, verifyCommand: null })
+    await advance(60, service)
+    expect(new Set(seen)).toEqual(new Set(['first']))
+
+    quotaUntil = 0
+    await advance(60, service)
+    const deadline = performance.now() + 20_000
+    let tasks = await service.list()
+    while (!tasks.every(settled) && performance.now() < deadline) { await advance(1, service); tasks = await service.list() }
+    expect(tasks.map((task) => task.status)).toEqual(['completed', 'completed'])
+    const firstSecond = seen.indexOf('second')
+    expect(seen.slice(firstSecond).every((name) => name === 'second')).toBe(true)
+  }, 60_000)
+})

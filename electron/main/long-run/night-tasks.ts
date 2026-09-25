@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { Notification, powerSaveBlocker } from 'electron'
 import type {
   GitStatus,
   LongRunStopReason,
   NightTaskMode,
+  NightTaskPushState,
   NightTaskSnapshot,
   NightTaskStatus,
   NightTaskWorkflow,
@@ -23,23 +24,37 @@ const MIN_BUDGET_MS = 5 * 60_000
 const MAX_BUDGET_MS = 12 * 60 * 60_000
 const MIN_ITERATIONS = 1
 const MAX_ITERATIONS = 200
-const DEFAULT_BUDGET_MS = 2 * 60 * 60_000
 const DEFAULT_MAX_ITERATIONS = 20
-const DEFAULT_MAX_COST_USD = 10
 const MAX_COST_USD = 10_000
-const ITERATION_TIMEOUT_MS = 15 * 60_000
+/** One round may write tests, run them, and spawn a reviewer subagent per finding. */
+const ITERATION_TIMEOUT_MS = 30 * 60_000
 const VERIFY_TIMEOUT_MS = 10 * 60_000
 const MAX_TASKS = 256
 const MAX_TASK_PROMPT_CHARS = 1024 * 1024
 const MAX_TASK_PATH_CHARS = 4_096
+const MAX_TRACKED_PATHS = 1_000
+const MAX_COMMIT_PATHS = 500
+const MAX_SESSION_FILES = 512
+const MAX_FEEDBACK_CHARS = 4_000
+const MAX_COMMIT_MESSAGE_CHARS = 4_000
+const MAX_PROTECTED_PATHS_IN_PROMPT = 20
 const MAX_AUDIT_LEDGER_BYTES = 1024 * 1024
 const MAX_AUDIT_FINDINGS = 512
 const MAX_AUDIT_EVIDENCE_CHARS = 8_000
 const MAX_AUDIT_REPAIR_PATHS = 64
-const MAX_RETRY_ATTEMPTS = 5
+/** Consecutive non-quota failures (network, 5xx, crashed runtime) tolerated before asking a person: about two hours of backoff. */
+const MAX_RETRY_ATTEMPTS = 8
 const RETRY_DELAYS_MS = [60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 30 * 60_000] as const
-const QUOTA_RECHECK_FALLBACK_MS = 30 * 60_000
+/**
+ * Rechecks used while the provider does not say when its quota resets. A
+ * quota wait never gives up on its own: the provider window (e.g. five hours)
+ * decides when work resumes, and the round cap is untouched while waiting.
+ */
+const QUOTA_RECHECK_DELAYS_MS = [5 * 60_000, 10 * 60_000, 15 * 60_000, 30 * 60_000] as const
+const MAX_QUOTA_HINT_MS = 12 * 60 * 60_000
 const NO_PROGRESS_LIMIT = 3
+/** OMP retries a throttled request itself; a 429 that survives that is a quota window, not a blip. */
+const PERSISTENT_RATE_LIMIT = /\b429\b|rate[ _-]?limit|too many requests/i
 const UNATTENDED_EXTRAS: UnattendedStartExtras = { noTitle: true, evictIdle: false }
 
 export type PromptExecutionKind = 'success' | 'quota' | 'retry' | 'attention' | 'cancelled' | 'timeout' | 'runtime-failure'
@@ -69,7 +84,7 @@ type NightTaskAgentManager = Pick<AgentRpcManager, 'startUnattended' | 'runPromp
   runPromptWithOutcome?: (runtimeId: unknown, messageValue: unknown, timeoutMs?: number) => Promise<PromptExecutionOutcome>
 }
 
-type NightTaskGitService = Pick<GitService, 'status' | 'branch' | 'headCommit' | 'commitsSince' | 'stage' | 'commit'>
+type NightTaskGitService = Pick<GitService, 'status' | 'branch' | 'headCommit' | 'commitsSince' | 'changedFilesSince' | 'isAncestor' | 'stage' | 'commit' | 'pushBranch' | 'excludeLocally'>
 
 interface ParsedCreateOptions {
   cwd: string
@@ -79,29 +94,29 @@ interface ParsedCreateOptions {
   auditTargetPath?: string
   startAt: number
   repeatIntervalMs?: number
-  budgetMs: number
+  budgetMs?: number
   maxIterations: number
   maxCostUsd?: number
   model?: string
   executionModel?: string
-  verifyCommand?: string
+  /** `null` explicitly disables verification; `undefined` infers it from the project. */
+  verifyCommand?: string | null
+  autoPush: boolean
 }
 
 interface AuditProgress {
   issueCount: number
   confirmedCount: number
-  /** Confirmed findings with explicit, passing verification evidence. */
-  verifiedConfirmedCount: number
   rejectedCount: number
   inconclusiveCount: number
   complete: boolean
-  /** Ledger-only progress heuristic; never authorizes an audit repair. */
+  /** Ledger-only progress heuristic. */
   marker: string
 }
 
 type AuditVerdict = 'confirmed' | 'rejected' | 'inconclusive'
 
-/** Main-process authority for a reviewed finding; the editable ledger mirrors it. */
+/** Main-process record of an independently reviewed finding; the editable ledger mirrors it. */
 interface AuditFindingRecord {
   issueId: string
   verdict: AuditVerdict
@@ -112,7 +127,7 @@ interface AuditFindingRecord {
   impact?: string
   reproduction?: string
   evidence: string
-  /** Exact worktree-relative paths the independent reviewer approved to repair. */
+  /** Files the reviewer expected a repair to touch; informational only. */
   repairPaths: string[]
   verification?: string
   commit?: string
@@ -127,27 +142,46 @@ interface TaskRecord {
   auditTargetPath?: string
   startAt: number
   repeatIntervalMs?: number
-  budgetMs: number
+  /** Legacy execution-time cap. New tasks stop only on completion or the round cap. */
+  budgetMs?: number
+  /** Counted rounds. Quota rechecks and failed attempts never consume one. */
   maxIterations: number
+  /** Legacy spend cap, honored only for tasks that were created with one. */
   maxCostUsd?: number
   model?: string
   executionModel?: string
   verifyCommand?: string
   verifyArgv?: string[]
-  /** A configured or inferred command could not be started; never treat that as a passing verification. */
+  /** A configured or inferred command could not be started; it is dropped rather than blocking every commit. */
   verificationUnavailable: boolean
+  autoPush: boolean
   createdAt: number
   startedAt?: number
   nextRunAt?: number
   status: NightTaskStatus
   stopReason?: LongRunStopReason
+  /** The branch the task commits (and pushes) to: the checkout's branch at creation. */
   branch: string
   baselineHead: string
-  /** Git HEAD observed at the last successfully persisted safe boundary. */
+  /** Git HEAD at the last safe boundary; every later HEAD must fast-forward from it. */
   lastKnownHead: string
-  /** Dirty paths that existed before the unattended audit was allowed to stage files. */
-  initialChangedPaths: string[]
-  initialStatusUncertain: boolean
+  /** The task HEAD most recently pushed, if any. */
+  pushedHead?: string
+  /** The task has committed since its last successful push. */
+  unpushedCommits: boolean
+  pushError?: string
+  /** Paths changed by this task and not committed yet. Everything else dirty belongs to the user. */
+  ownedPaths: string[]
+  /** User-dirty paths this task edited anyway; never committed by the task. */
+  skippedPaths: string[]
+  /**
+   * Dirty paths when the current attempt began, persisted until the attempt
+   * is reconciled. If the app dies mid-round, whatever became dirty since is
+   * still recognized as the task's own work on resume.
+   */
+  attemptDirtyPaths?: string[]
+  /** Set by an explicit Resume after a history check failed: adopt the current HEAD once. */
+  acknowledgeHead: boolean
   iteration: number
   commits: number
   usage: IterationUsage
@@ -158,6 +192,8 @@ interface TaskRecord {
   currentSessionFile?: string
   sessionFiles: string[]
   latestError?: string
+  /** Carried into the next counted round: failed verification, a timeout, or a stall nudge. */
+  feedback?: string
   retryAttempts: number
   quotaRecheckAttempts: number
   /** Model whose provider quota blocked the current wait, if known. */
@@ -165,6 +201,7 @@ interface TaskRecord {
   noProgressStreak: number
   pauseRequested: boolean
   cancelRequested: boolean
+  planMarker?: string
   auditIssueCount: number
   auditConfirmedCount: number
   auditRejectedCount: number
@@ -179,6 +216,14 @@ interface PersistedTaskStore {
   tasks: TaskRecord[]
 }
 
+/** Checkout state captured just before one attempt, used to attribute its changes. */
+interface AttemptBaseline {
+  /** Dirty path → change fingerprint, before the attempt. */
+  dirty: Map<string, string>
+  /** Paths the task already owned before the attempt. */
+  owned: Set<string>
+}
+
 export interface NightTaskServiceOptions {
   storagePath: string
   playbookPath?: string
@@ -189,15 +234,18 @@ export interface NightTaskServiceOptions {
 }
 
 /**
- * Durable serial scheduler for unattended tasks. The service deliberately owns
- * only when a task may run; every model iteration still gets a fresh OMP
- * runtime and persists its durable progress in the task worktree.
+ * Durable serial scheduler for unattended tasks. Tasks run one at a time
+ * directly in the user's checkout and commit to its current branch; a goal or
+ * loop keeps the single execution slot through its quota and retry waits, so a
+ * later task starts only after the earlier one has finished or needs a person.
+ * Every model round gets a fresh OMP runtime and keeps its durable progress in
+ * the checkout.
  */
 export class NightTaskService {
   private readonly tasks = new Map<string, TaskRecord>()
   private readonly listeners = new Set<(tasks: NightTaskSnapshot[]) => void>()
   private activeTaskId: string | undefined
-  /** A goal/continuous loop owns the serial slot between its successful cycles. */
+  /** A goal/continuous loop owns the serial slot between its rounds, including quota and retry waits. */
   private heldTaskId: string | undefined
   private wakeTimer: NodeJS.Timeout | undefined
   private persistQueue: Promise<void> = Promise.resolve()
@@ -220,12 +268,12 @@ export class NightTaskService {
     const input = parseCreateOptions(raw)
     if (this.tasks.size >= MAX_TASKS) throw new Error(`At most ${MAX_TASKS} night tasks can be retained`)
     const baselineHead = await this.git.headCommit(input.cwd)
-    if (!baselineHead) throw new Error('The selected worktree has no commits yet; commit at least once before scheduling a night task')
-    const branch = (await this.git.branch(input.cwd)) ?? 'HEAD'
-    const initialStatus = await this.git.status(input.cwd)
-      .catch(() => ({ isRepo: false, files: [], error: 'Git status could not be read' } satisfies GitStatus))
-    const inferred = input.verifyCommand === undefined ? await detectVerifyCommand(input.cwd) : undefined
-    const verifyCommand = input.verifyCommand ?? inferred?.command
+    if (!baselineHead) throw new Error('The selected project has no commits yet; commit at least once before scheduling a night task')
+    const branch = await this.git.branch(input.cwd)
+    if (!branch || branch.startsWith('HEAD')) throw new Error('Check out a branch before scheduling a night task: its fixes are committed to the current branch')
+    const verifyCommand = input.verifyCommand === null
+      ? undefined
+      : input.verifyCommand ?? (await detectVerifyCommand(input.cwd))?.command
     const now = Date.now()
     const status: NightTaskStatus = input.startAt <= now ? 'queued' : 'scheduled'
     const record: TaskRecord = {
@@ -235,17 +283,19 @@ export class NightTaskService {
       mode: input.mode,
       workflow: input.workflow,
       startAt: input.startAt,
-      budgetMs: input.budgetMs,
       maxIterations: input.maxIterations,
       verificationUnavailable: false,
+      autoPush: input.autoPush,
       createdAt: now,
       nextRunAt: input.startAt,
       status,
       branch,
       baselineHead,
       lastKnownHead: baselineHead,
-      initialChangedPaths: [...new Set(initialStatus.files.map((file) => file.path).filter((path) => typeof path === 'string' && path.length <= MAX_TASK_PATH_CHARS))],
-      initialStatusUncertain: !initialStatus.isRepo || initialStatus.truncated === true || Boolean(initialStatus.error),
+      unpushedCommits: false,
+      ownedPaths: [],
+      skippedPaths: [],
+      acknowledgeHead: false,
       iteration: 0,
       commits: 0,
       usage: emptyUsage(),
@@ -266,6 +316,7 @@ export class NightTaskService {
     }
     if (input.auditTargetPath) record.auditTargetPath = input.auditTargetPath
     if (input.repeatIntervalMs !== undefined) record.repeatIntervalMs = input.repeatIntervalMs
+    if (input.budgetMs !== undefined) record.budgetMs = input.budgetMs
     if (input.maxCostUsd !== undefined) record.maxCostUsd = input.maxCostUsd
     if (input.model) record.model = input.model
     if (input.executionModel) record.executionModel = input.executionModel
@@ -300,19 +351,19 @@ export class NightTaskService {
     return snapshot(task)
   }
 
+  /**
+   * Resuming is the user's acknowledgement of whatever made the task stop: the
+   * next round re-checks the branch, and adopts the current HEAD once even if
+   * the recorded history was rewritten in the meantime.
+   */
   async resume(taskIdValue: unknown): Promise<NightTaskSnapshot> {
     const task = this.requireTask(taskIdValue)
-    if (task.status === 'completed' || task.status === 'budget_exhausted' || task.status === 'cancelled') {
-      throw new Error('This night task has already reached a terminal state')
-    }
-    await this.verifyRecoveryState(task)
-    // A cancellation may have raced the asynchronous Git recovery checks.
-    // Never revive a task after the user has already stopped it.
-    if (task.cancelRequested) return snapshot(task)
+    if (isTerminal(task.status)) throw new Error('This night task has already reached a terminal state')
+    if (task.status === 'running') return snapshot(task)
     task.pauseRequested = false
     task.cancelRequested = false
+    task.acknowledgeHead = task.startedAt !== undefined
     task.retryAttempts = 0
-    task.quotaRecheckAttempts = 0
     task.latestError = undefined
     task.stopReason = undefined
     task.nextRunAt = Date.now()
@@ -335,7 +386,7 @@ export class NightTaskService {
 
   async recheckQuota(taskIdValue: unknown): Promise<NightTaskSnapshot> {
     const task = this.requireTask(taskIdValue)
-    if (task.status === 'completed' || task.status === 'budget_exhausted' || task.status === 'cancelled') return snapshot(task)
+    if (isTerminal(task.status)) return snapshot(task)
     if (task.status !== 'waiting_quota') throw new Error('This task is not waiting for provider quota')
     await this.applyQuotaProbe(task, true)
     await this.persistAndPublish()
@@ -392,17 +443,19 @@ export class NightTaskService {
       for (;;) {
         if (this.disposed || this.activeTaskId) break
         const now = Date.now()
-        const held = this.heldTaskId ? this.tasks.get(this.heldTaskId) : undefined
-        const next = held && runnable(held, now)
-          ? held
+        const held = this.heldTask()
+        // One task at a time: while a goal/loop is between rounds (even when
+        // it is waiting hours for quota), no other task may start.
+        const next = held
+          ? (runnable(held, now) ? held : undefined)
           : [...this.tasks.values()]
             .filter((task) => runnable(task, now))
             .sort((left, right) => (left.nextRunAt ?? left.startAt) - (right.nextRunAt ?? right.startAt) || left.createdAt - right.createdAt)[0]
-        if (held && next !== held) this.heldTaskId = undefined
         if (!next) break
         if (next.status === 'waiting_quota') {
           await this.applyQuotaProbe(next, false)
           await this.persistAndPublish()
+          this.heldTaskId = holdsExecutionSlot(next) ? next.taskId : undefined
           continue
         }
         try {
@@ -425,15 +478,24 @@ export class NightTaskService {
     }
   }
 
+  private heldTask(): TaskRecord | undefined {
+    const held = this.heldTaskId ? this.tasks.get(this.heldTaskId) : undefined
+    if (held && holdsExecutionSlot(held)) return held
+    this.heldTaskId = undefined
+    return undefined
+  }
+
   private async runTaskCycle(task: TaskRecord): Promise<void> {
     if (task.pauseRequested) { this.setStatus(task, 'paused'); await this.persistAndPublish(); return }
     if (task.cancelRequested) { this.finish(task, 'cancelled', 'user-stopped'); await this.persistAndPublish(); return }
     if (budgetExhausted(task)) { this.finish(task, 'budget_exhausted', budgetStopReason(task)); await this.persistAndPublish(); return }
 
     this.activeTaskId = task.taskId
+    const round = task.iteration + 1
     let runtimeId: string | undefined
     let cycleStartedAt: number | undefined
     let usageRecorded = false
+    let baseline: AttemptBaseline | undefined
     const chargeExecution = (): void => {
       if (cycleStartedAt === undefined) return
       const now = Date.now()
@@ -441,28 +503,29 @@ export class NightTaskService {
       cycleStartedAt = now
     }
     try {
+      const firstStart = task.startedAt === undefined
       this.setStatus(task, 'running')
       task.startedAt ??= Date.now()
       task.waitStartedAt = undefined
-      task.latestError = undefined
       // A task must be durable before it can own an OMP runtime. Keeping this
       // write inside the try/finally also guarantees a failed write releases
       // the serial slot rather than permanently wedging the scheduler.
       await this.persistAndPublish()
       if (this.applyControlRequest(task)) return
-      if (task.workflow === 'skill-audit' && !await this.assertExpectedAuditHead(task, 'before the unattended cycle')) return
-      if (this.applyControlRequest(task)) return
+      baseline = await this.prepareCheckout(task, firstStart)
+      if (!baseline || this.applyControlRequest(task)) return
+      await this.persistAndPublish()
 
-      const pendingModel = modelForIteration(task, task.iteration + 1)
-      const startProbe = await this.probeQuota(task, false, pendingModel)
+      const model = modelForIteration(task, round)
+      const startProbe = await this.probeQuota(false, model)
       if (this.applyControlRequest(task)) return
       if (startProbe?.exhausted) {
-        this.enterQuotaWait(task, startProbe, pendingModel)
+        this.enterQuotaWait(task, { message: startProbe.message, resumeAt: startProbe.resumeAt }, model)
         return
       }
-      task.iteration += 1
+      task.latestError = undefined
       cycleStartedAt = Date.now()
-      const runtime = await this.manager.startUnattended(iterationStartOptions(task), 'yolo', {
+      const runtime = await this.manager.startUnattended(model ? { cwd: task.cwd, model } : { cwd: task.cwd }, 'yolo', {
         ...UNATTENDED_EXTRAS,
         appendSystemPromptPath: task.workflow === 'skill-audit' ? this.options.auditPlaybookPath ?? this.options.playbookPath : this.options.playbookPath,
       })
@@ -471,26 +534,22 @@ export class NightTaskService {
       if (this.applyControlRequest(task)) return
       if (!runtime.sessionFile) throw new Error('Long-run runtime did not report a session file')
       task.currentSessionFile = runtime.sessionFile
-      if (!task.sessionFiles.includes(runtime.sessionFile)) task.sessionFiles.push(runtime.sessionFile)
-      // A long iteration must not run beyond the task's accumulated execution
-      // budget. The manager also has its normal per-iteration cap; use the
-      // tighter deadline and let the outcome handling classify a budget hit.
-      const remainingBudgetMs = Math.max(1_000, task.budgetMs - task.executionElapsedMs)
-      const outcome = await this.executePrompt(runtimeId, task, Math.min(ITERATION_TIMEOUT_MS, remainingBudgetMs))
-      if (this.options.renameSession) await this.options.renameSession(runtime.sessionFile, title(task)).catch(() => false)
+      if (!task.sessionFiles.includes(runtime.sessionFile)) task.sessionFiles = [...task.sessionFiles, runtime.sessionFile].slice(-MAX_SESSION_FILES)
+      const outcome = await this.executePrompt(runtimeId, iterationPrompt(task, round, baseline), this.roundTimeoutMs(task))
+      if (this.options.renameSession) await this.options.renameSession(runtime.sessionFile, sessionTitle(task, round, outcome.kind)).catch(() => false)
       if (task.currentSessionFile) {
         task.usage = addUsage(task.usage, await readSessionUsage(task.currentSessionFile).catch(() => emptyUsage()))
         usageRecorded = true
       }
       chargeExecution()
-      await this.handleOutcome(task, outcome, chargeExecution)
+      await this.handleOutcome(task, outcome, round, baseline)
     } catch (error) {
       chargeExecution()
-      if (task.currentSessionFile && !usageRecorded) task.usage = addUsage(task.usage, await readSessionUsage(task.currentSessionFile).catch(() => emptyUsage()))
+      if (task.currentSessionFile && !usageRecorded && runtimeId) task.usage = addUsage(task.usage, await readSessionUsage(task.currentSessionFile).catch(() => emptyUsage()))
       // persistAndPublish marks every unsafely persisted task as needing
       // attention. Do not overwrite that state with a retry that would run
       // without a durable record.
-      if (task.status !== 'needs_attention') await this.handleOutcome(task, classifyThrownError(error), chargeExecution)
+      if (task.status !== 'needs_attention' && !isTerminal(task.status)) await this.handleOutcome(task, classifyThrownError(error), round, baseline)
     } finally {
       chargeExecution()
       if (runtimeId) await this.manager.stop(runtimeId).catch(() => false)
@@ -500,145 +559,251 @@ export class NightTaskService {
     }
   }
 
-  private async executePrompt(runtimeId: string, task: TaskRecord, timeoutMs: number): Promise<PromptExecutionOutcome> {
-    if (this.manager.runPromptWithOutcome) return this.manager.runPromptWithOutcome(runtimeId, iterationPrompt(task), timeoutMs)
-    await this.manager.runPromptToCompletion(runtimeId, iterationPrompt(task), timeoutMs)
+  private roundTimeoutMs(task: TaskRecord): number {
+    if (task.budgetMs === undefined) return ITERATION_TIMEOUT_MS
+    return Math.min(ITERATION_TIMEOUT_MS, Math.max(1_000, task.budgetMs - task.executionElapsedMs))
+  }
+
+  private async executePrompt(runtimeId: string, prompt: string, timeoutMs: number): Promise<PromptExecutionOutcome> {
+    if (this.manager.runPromptWithOutcome) return this.manager.runPromptWithOutcome(runtimeId, prompt, timeoutMs)
+    await this.manager.runPromptToCompletion(runtimeId, prompt, timeoutMs)
     return { kind: 'success' }
   }
 
-  private async handleOutcome(task: TaskRecord, outcome: PromptExecutionOutcome, chargeExecution: () => void): Promise<void> {
+  /**
+   * Fails closed before any model work if the checkout is not where this task
+   * left it, then records which dirty paths already exist. Anything dirty
+   * that the task did not create is the user's and is never committed.
+   */
+  private async prepareCheckout(task: TaskRecord, firstStart: boolean): Promise<AttemptBaseline | undefined> {
+    const [branch, head, status] = await Promise.all([
+      this.git.branch(task.cwd).catch(() => undefined),
+      this.git.headCommit(task.cwd).catch(() => undefined),
+      this.git.status(task.cwd).catch((): GitStatus => ({ isRepo: true, files: [], error: 'Git status could not be read' })),
+    ])
+    const current = branch ?? 'HEAD'
+    if (current !== task.branch) {
+      this.attention(task, `The checkout is on ${current}, but this task commits to ${task.branch}. Switch back to ${task.branch}, then resume.`)
+      return undefined
+    }
+    if (!head) { this.attention(task, 'Git HEAD could not be read before the round.'); return undefined }
+    if (!usableStatus(status)) {
+      this.attention(task, 'Git status could not be read completely, so the task cannot tell your uncommitted files from its own. Inspect the checkout, then resume.')
+      return undefined
+    }
+    if (firstStart) {
+      await this.git.excludeLocally(task.cwd, '.ancoder/').catch(() => undefined)
+      // The task may have been scheduled hours ago: measure its own work from now.
+      task.baselineHead = head
+      task.lastKnownHead = head
+      task.commits = 0
+      task.pushedHead = undefined
+      task.unpushedCommits = false
+      task.pushError = undefined
+      task.ownedPaths = []
+      task.skippedPaths = []
+    } else if (head !== task.lastKnownHead) {
+      const fastForward = await this.git.isAncestor(task.cwd, task.lastKnownHead, head).catch(() => false)
+      if (!fastForward && !task.acknowledgeHead) {
+        this.attention(task, `The history of ${task.branch} changed since the last round (it no longer contains ${task.lastKnownHead.slice(0, 12)}). Nothing was pushed. Inspect the history, then resume to continue from the current HEAD.`)
+        return undefined
+      }
+      // Commits made by someone else between rounds are adopted, never pushed on their own.
+      task.lastKnownHead = head
+    }
+    task.acknowledgeHead = false
+    const dirty = dirtyFingerprints(status)
+    const owned = new Set(task.ownedPaths.filter((path) => dirty.has(path)))
+    if (task.attemptDirtyPaths) {
+      // The previous attempt never finished (the app exited mid-round): what
+      // became dirty during it is the task's unfinished work, not the user's.
+      const before = new Set(task.attemptDirtyPaths)
+      for (const path of dirty.keys()) if (!before.has(path)) owned.add(path)
+    }
+    task.ownedPaths = [...owned].slice(0, MAX_TRACKED_PATHS)
+    task.skippedPaths = task.skippedPaths.filter((path) => dirty.has(path))
+    task.attemptDirtyPaths = [...dirty.keys()].slice(0, MAX_TRACKED_PATHS)
+    return { dirty, owned }
+  }
+
+  /**
+   * Attributes the attempt's file changes: a path that became dirty during the
+   * attempt is the task's; a path that was already dirty stays the user's,
+   * and if the attempt changed it anyway it is reported instead of committed.
+   */
+  private async reconcileOwnership(task: TaskRecord, baseline: AttemptBaseline): Promise<boolean> {
+    const status = await this.git.status(task.cwd)
+      .catch((): GitStatus => ({ isRepo: true, files: [], error: 'Git status could not be read' }))
+    if (!usableStatus(status)) return false
+    const now = dirtyFingerprints(status)
+    const owned = new Set(task.ownedPaths.filter((path) => now.has(path)))
+    const skipped = new Set(task.skippedPaths.filter((path) => now.has(path)))
+    for (const [path, print] of now) {
+      if (owned.has(path)) continue
+      const before = baseline.dirty.get(path)
+      if (before === undefined) owned.add(path)
+      else if (before !== print) skipped.add(path)
+    }
+    task.ownedPaths = [...owned].slice(0, MAX_TRACKED_PATHS)
+    task.skippedPaths = [...skipped].slice(0, MAX_TRACKED_PATHS)
+    task.attemptDirtyPaths = undefined
+    return true
+  }
+
+  private async handleOutcome(task: TaskRecord, outcome: PromptExecutionOutcome, round: number, baseline: AttemptBaseline | undefined): Promise<void> {
     if (this.disposed) { this.finish(task, 'interrupted', 'interrupted'); return }
+    // Whatever the outcome — even a pause mid-round — attribute the files this
+    // attempt touched now, before the user can edit anything in the meantime.
+    const reconciled = baseline ? await this.reconcileOwnership(task, baseline) : true
     if (task.cancelRequested || outcome.kind === 'cancelled') {
       if (task.cancelRequested) this.finish(task, 'cancelled', 'user-stopped')
       else this.setStatus(task, 'paused')
       return
     }
     if (task.pauseRequested) { this.setStatus(task, 'paused'); return }
-    // Runtime timeout is expected when the remaining task budget is shorter
-    // than an iteration. Do not requeue it as a transient failure.
-    if (budgetExhausted(task)) { this.finish(task, 'budget_exhausted', budgetStopReason(task)); return }
-    if (outcome.kind === 'quota') {
-      chargeExecution()
-      const currentModel = modelForIteration(task, Math.max(1, task.iteration))
-      const probe = await this.probeQuota(task, true, currentModel)
+    if (!reconciled) {
+      this.attention(task, 'Git status could not be read after the round, so its changes cannot be attributed safely. Inspect the checkout, then resume.')
+      return
+    }
+    if (outcome.kind === 'quota' || (outcome.kind === 'retry' && PERSISTENT_RATE_LIMIT.test(outcome.message ?? ''))) {
+      const model = modelForIteration(task, round)
+      const probe = await this.probeQuota(true, model)
       // Quota calls can be slow. A user pause/cancel during it is authoritative
       // and must never be overwritten by this stale completion callback.
       if (this.applyControlRequest(task) || isTerminal(task.status)) return
-      this.enterQuotaWait(task, probe ?? { exhausted: true, message: outcome.message, resumeAt: retryAt(outcome.retryAfterMs) }, currentModel)
+      this.enterQuotaWait(task, {
+        message: outcome.message ?? probe?.message,
+        resumeAt: probe?.exhausted ? probe.resumeAt : undefined,
+        hintMs: outcome.retryAfterMs,
+      }, model)
       return
     }
     if (outcome.kind === 'attention') {
-      task.latestError = outcome.message ?? 'Task requires attention before it can continue.'
-      this.setStatus(task, 'needs_attention')
+      this.attention(task, outcome.message ?? 'Task requires attention before it can continue.')
       return
     }
-    if (outcome.kind === 'retry' || outcome.kind === 'timeout' || outcome.kind === 'runtime-failure') {
+    if (outcome.kind === 'retry' || outcome.kind === 'runtime-failure') {
       task.retryAttempts += 1
-      task.latestError = outcome.message ?? 'The task runtime failed before the cycle completed.'
+      task.latestError = outcome.message ?? 'The task runtime failed before the round completed.'
       if (task.retryAttempts >= MAX_RETRY_ATTEMPTS) {
-        this.setStatus(task, 'needs_attention')
+        this.attention(task, `${task.latestError} (failed ${task.retryAttempts} times in a row)`)
         return
       }
       task.nextRunAt = retryAt(outcome.retryAfterMs ?? retryDelay(task.retryAttempts))
       this.setStatus(task, 'waiting_retry')
       return
     }
+
+    // `success` or `timeout`: the model worked through a round, so it counts.
+    task.iteration = round
     task.retryAttempts = 0
-    const previousAudit = task.workflow === 'skill-audit' ? auditFindingFingerprint(task) : undefined
-    if (task.workflow === 'skill-audit' && !this.recordAuditReviewTraces(task, outcome.subagentTraces ?? [])) return
-    chargeExecution()
-    if (budgetExhausted(task)) { this.finish(task, 'budget_exhausted', budgetStopReason(task)); return }
-    await this.afterSuccessfulCycle(task, chargeExecution, previousAudit)
+    task.quotaRecheckAttempts = 0
+    task.quotaModel = undefined
+    task.feedback = undefined
+    if (outcome.kind === 'timeout') {
+      addFeedback(task, `The previous round hit the ${Math.round(this.roundTimeoutMs(task) / 60_000)}-minute limit before it finished. Its unfinished edits are still in the checkout and were not committed; complete or revert them first, and keep each round smaller.`)
+    }
+    if (task.workflow === 'skill-audit') this.recordAuditReviewTraces(task, outcome.subagentTraces ?? [])
+    await this.afterRound(task, round, baseline ?? { dirty: new Map(), owned: new Set() }, outcome.kind === 'success')
   }
 
-  private async afterSuccessfulCycle(task: TaskRecord, chargeExecution: () => void, previousAudit = auditFindingFingerprint(task)): Promise<void> {
-    const [commits, head, verify, plan, audit] = await Promise.all([
-      this.git.commitsSince(task.cwd, task.baselineHead).catch(() => task.commits),
+  private async afterRound(task: TaskRecord, round: number, baseline: AttemptBaseline, allowCommit: boolean): Promise<void> {
+    if (this.applyControlRequest(task)) return
+    const previousAudit = auditFindingFingerprint(task)
+    const [branch, head] = await Promise.all([
+      this.git.branch(task.cwd).catch(() => undefined),
       this.git.headCommit(task.cwd).catch(() => undefined),
-      task.verifyArgv ? runVerifyCommand(task.cwd, task.verifyArgv, VERIFY_TIMEOUT_MS).catch((error) => ({ ok: false, output: error instanceof Error ? error.message : String(error), timedOut: false, spawnFailed: true })) : Promise.resolve(null),
+    ])
+    if ((branch ?? 'HEAD') !== task.branch) {
+      this.attention(task, `Round ${round} left the checkout on ${branch ?? 'a detached HEAD'} instead of ${task.branch}; nothing was committed or pushed. Switch back to ${task.branch}, then resume.`)
+      return
+    }
+    if (!head) { this.attention(task, 'Git HEAD could not be read after the round.'); return }
+    let madeNewCommits = false
+    if (head !== task.lastKnownHead) {
+      // The agent committed on its own despite the instructions. Accept that
+      // only as a plain fast-forward that leaves the user's files alone.
+      if (!await this.git.isAncestor(task.cwd, task.lastKnownHead, head).catch(() => false)) {
+        this.attention(task, `Round ${round} rewrote the history of ${task.branch}; nothing was pushed. Inspect the history, then resume to continue from the current HEAD.`)
+        return
+      }
+      const touched = await this.git.changedFilesSince(task.cwd, task.lastKnownHead).catch(() => undefined)
+      if (!touched) { this.attention(task, 'The files in the agent-made commit could not be inspected; nothing was pushed.'); return }
+      const userFiles = touched.filter((path) => baseline.dirty.has(path) && !baseline.owned.has(path))
+      if (userFiles.length) {
+        this.attention(task, `Round ${round} committed files that already had your uncommitted changes (${summarizePaths(userFiles)}); nothing was pushed. Inspect the commit, then resume.`)
+        return
+      }
+      task.commits += await this.git.commitsSince(task.cwd, task.lastKnownHead).catch(() => 1)
+      task.lastKnownHead = head
+      task.unpushedCommits = true
+      madeNewCommits = true
+    }
+
+    const [plan, audit] = await Promise.all([
       readPlanProgress(task.cwd),
       task.workflow === 'skill-audit' ? readAuditProgress(task.cwd) : Promise.resolve(undefined),
     ])
-    chargeExecution()
-    if (budgetExhausted(task)) { this.finish(task, 'budget_exhausted', budgetStopReason(task)); return }
-    if (task.workflow === 'skill-audit' && (!head || head !== task.lastKnownHead)) {
-      task.latestError = 'Audit paused because Git HEAD changed outside the main-process audit commit. Inspect the history before manually resuming.'
-      this.setStatus(task, 'needs_attention')
-      return
-    }
-    let madeNewCommits = commits > task.commits
-    task.commits = commits
-    if (head && task.workflow !== 'skill-audit') task.lastKnownHead = head
-    if (this.applyControlRequest(task)) return
-
-    let verificationPassed = verify === null && !task.verificationUnavailable && everyConfirmedFindingIsVerified(task)
-    if (verify?.spawnFailed) {
-      task.latestError = `Automatic verification was not executed: ${verify.output}`
-      task.verifyArgv = undefined
-      task.verifyCommand = undefined
-      task.verificationUnavailable = true
-      verificationPassed = false
-    } else if (verify) {
-      verificationPassed = verify.ok
-      if (!verify.ok) task.latestError = `Verification did not pass: ${verify.output.slice(-1_000)}`
-      else recordFindingVerification(task, verify.output)
-    }
-
-    // A skill audit may legitimately have no conventional build/test command.
-    // In that case, only explicit verification evidence for every confirmed
-    // finding is sufficient for an unattended repair commit or goal result.
-    if (task.workflow === 'skill-audit' && verify === null) {
-      verificationPassed = !task.verificationUnavailable && everyConfirmedFindingIsVerified(task)
-      if (!verificationPassed && task.auditConfirmedCount) {
-        task.latestError = 'Automatic verification was not configured; confirmed findings cannot be committed until a configured verification command succeeds.'
-      }
-    }
-
-    if (this.applyControlRequest(task)) return
-    const status: GitStatus = await this.git.status(task.cwd)
-      .catch(() => ({ isRepo: false, files: [], error: 'Git status could not be read' }))
-    chargeExecution()
-    if (budgetExhausted(task)) { this.finish(task, 'budget_exhausted', budgetStopReason(task)); return }
-    if (this.applyControlRequest(task)) return
-    if (task.workflow === 'skill-audit' && verificationPassed) {
-      const committed = await this.commitAuditChanges(task, status, chargeExecution)
-      if (task.status === 'needs_attention') return
-      if (isTerminal(task.status)) return
-      if (this.applyControlRequest(task)) return
-      if (committed) {
-        const committedCount = await this.git.commitsSince(task.cwd, task.baselineHead).catch(() => task.commits)
-        madeNewCommits = madeNewCommits || committedCount > task.commits
-        task.commits = committedCount
-      }
-    }
-
-    const meaningfulChanges = status.files.some((file) => !file.path.startsWith('.ancoder/'))
-    const auditCoverageChanged = task.workflow === 'skill-audit' && audit !== undefined && audit.marker !== task.auditCoverageMarker
-    if (task.workflow === 'skill-audit' && audit) task.auditCoverageMarker = audit.marker
-    const auditProgressChanged = task.workflow === 'skill-audit' && (auditFindingFingerprint(task) !== previousAudit || auditCoverageChanged)
-    // Audit work can make progress without a code commit: a durable
-    // independently classified finding is a valid progress signal.
-    task.noProgressStreak = madeNewCommits || (task.workflow !== 'skill-audit' && meaningfulChanges) || auditProgressChanged ? 0 : task.noProgressStreak + 1
-
-    if (budgetExhausted(task)) { this.finish(task, 'budget_exhausted', budgetStopReason(task)); return }
     const planComplete = plan.exists && plan.total > 0 && plan.checked === plan.total
     const workflowComplete = task.workflow === 'skill-audit' ? audit?.complete === true : planComplete
-    if (task.mode === 'goal' && workflowComplete && verificationPassed) {
+
+    // Main-process verification gates every commit and push. Without a
+    // command, the agent's own testing (required by the playbook) is all there is.
+    let verificationPassed = true
+    const pendingWork = task.ownedPaths.length > 0 || madeNewCommits || this.hasUnpushedCommits(task)
+    if (task.verifyArgv && (pendingWork || workflowComplete)) {
+      const verify = await runVerifyCommand(task.cwd, task.verifyArgv, VERIFY_TIMEOUT_MS)
+        .catch((error) => ({ ok: false, output: error instanceof Error ? error.message : String(error), timedOut: false, spawnFailed: true }))
+      if (verify.spawnFailed) {
+        task.latestError = `The verification command \`${task.verifyCommand}\` could not be started and was turned off for this task: ${verify.output.slice(-500)}`
+        task.verifyArgv = undefined
+        task.verifyCommand = undefined
+        task.verificationUnavailable = true
+      } else if (!verify.ok) {
+        verificationPassed = false
+        task.latestError = `Verification did not pass after round ${round}; nothing was committed or pushed.`
+        addFeedback(task, `The verification command \`${task.verifyCommand}\` failed after the previous round, so its changes were not committed. Fix the failure first. Output tail:\n${verify.output.slice(-1_500)}`)
+      } else {
+        recordFindingVerification(task, verify.output)
+      }
+    }
+    if (this.applyControlRequest(task)) return
+
+    if (verificationPassed && allowCommit && task.ownedPaths.length) {
+      if (!await this.commitOwnedChanges(task, round)) return
+      madeNewCommits = true
+    }
+    if (verificationPassed) await this.pushIfNeeded(task)
+    if (this.applyControlRequest(task)) return
+
+    if (task.skippedPaths.length) {
+      addFeedback(task, `These files had the user's uncommitted changes before this task, so your edits to them were not committed: ${summarizePaths(task.skippedPaths)}. Leave them alone.`)
+    }
+
+    const planMarker = plan.exists ? `${plan.checked}/${plan.total}` : undefined
+    const planChanged = planMarker !== task.planMarker
+    task.planMarker = planMarker
+    const auditCoverageChanged = audit !== undefined && audit.marker !== task.auditCoverageMarker
+    if (audit) task.auditCoverageMarker = audit.marker
+    const auditProgressChanged = auditFindingFingerprint(task) !== previousAudit || auditCoverageChanged
+    const progressed = madeNewCommits || task.ownedPaths.length > 0 || planChanged || auditProgressChanged
+    task.noProgressStreak = progressed ? 0 : task.noProgressStreak + 1
+
+    if (task.mode === 'goal' && workflowComplete && verificationPassed && task.ownedPaths.length === 0) {
       this.finish(task, 'completed', 'completed')
       return
     }
-    if (task.mode === 'goal' && task.noProgressStreak >= NO_PROGRESS_LIMIT) {
-      task.latestError ??= 'The goal made no durable progress for three cycles.'
-      // Lack of progress is not evidence that the requested acceptance
-      // checklist is complete. Leave a concrete manual-recovery state.
-      this.setStatus(task, 'needs_attention')
-      return
+    if (task.noProgressStreak >= NO_PROGRESS_LIMIT) {
+      if (task.mode === 'goal') {
+        // A goal stops only when it is met or out of rounds. A stall is a nudge, not a stop.
+        addFeedback(task, `The last ${task.noProgressStreak} rounds made no durable progress. If the goal is already met, ${task.workflow === 'skill-audit' ? 'write `Audit complete: yes` in .ancoder/night-audit.md' : 'check off the remaining items in .ancoder/plan.md'} now; otherwise take a different approach.`)
+      } else if (task.workflow === 'skill-audit') {
+        task.latestError ??= 'The audit made no new coverage or finding-state progress for three complete rounds.'
+        this.finish(task, 'completed', 'no-progress')
+        return
+      }
     }
-    if (task.workflow === 'skill-audit' && task.noProgressStreak >= NO_PROGRESS_LIMIT) {
-      task.latestError ??= 'The audit made no new coverage or finding-state progress for three complete cycles.'
-      this.finish(task, 'completed', 'no-progress')
-      return
-    }
+    if (budgetExhausted(task)) { this.finish(task, 'budget_exhausted', budgetStopReason(task)); return }
     if (task.mode === 'interval-loop') {
       const interval = task.repeatIntervalMs ?? 60 * 60_000
       task.nextRunAt = nextIntervalAt(task.startAt, interval, Date.now())
@@ -650,113 +815,89 @@ export class NightTaskService {
   }
 
   /**
-   * The model must not control Git staging for a durable audit task. Only
-   * files that were clean at creation and remain unstaged can be committed.
-   * We deliberately do not unstage anything when an invariant fails: that
-   * could discard or alter a user's work in a shared worktree.
+   * The agent never stages or commits: the main process commits exactly the
+   * paths this task changed (`git commit --only`), so neither the user's
+   * dirty files nor anything they staged can ride along.
    */
-  private async commitAuditChanges(task: TaskRecord, status: GitStatus, chargeExecution: () => void): Promise<boolean> {
-    if (this.applyControlRequest(task)) return false
-    const changed = status.files.filter((file) => !isRuntimePath(file.path))
-    if (task.initialStatusUncertain || !status.isRepo || status.truncated === true || status.error) {
-      task.latestError = 'Git status could not establish a complete clean baseline for this audit; inspect the worktree before committing.'
-      this.setStatus(task, 'needs_attention')
-      return false
+  private async commitOwnedChanges(task: TaskRecord, round: number): Promise<boolean> {
+    const paths = task.ownedPaths.filter((path) => !isRuntimePath(path))
+    if (!paths.length) return true
+    if (paths.length > MAX_COMMIT_PATHS) {
+      return this.attention(task, `Round ${round} changed ${paths.length} files, more than the ${MAX_COMMIT_PATHS} an unattended commit may include. Inspect the checkout, then resume.`)
     }
-    const initialPaths = new Set(task.initialChangedPaths)
-    // A commit includes the whole index. Refuse *all* pre-staged files,
-    // including .ancoder runtime records, before staging controlled changes.
-    const unsafe = status.files.filter((file) => file.staged || (!isRuntimePath(file.path) && initialPaths.has(file.path)))
-    if (unsafe.length) {
-      task.latestError = `Audit commit paused because staged or pre-existing changes were found: ${summarizePaths(unsafe.map((file) => file.path))}`
-      this.setStatus(task, 'needs_attention')
-      return false
-    }
-    if (!changed.length) return false
-    const verifiedFindings = task.auditFindings.filter((finding) => finding.verdict === 'confirmed' && Boolean(finding.verification))
-    if (!verifiedFindings.length) {
-      task.latestError = 'Audit commit paused because no independently confirmed finding has main-process verification evidence.'
-      this.setStatus(task, 'needs_attention')
-      return false
-    }
-    const approvedPaths = new Set(verifiedFindings.flatMap((finding) => finding.repairPaths))
-    const unexpected = changed.filter((file) => !approvedPaths.has(file.path))
-    if (unexpected.length) {
-      task.latestError = `Audit commit paused because changed paths were not approved by the independent reviewer: ${summarizePaths(unexpected.map((file) => file.path))}`
-      this.setStatus(task, 'needs_attention')
-      return false
-    }
-    const paths = [...new Set(changed.map((file) => file.path))]
+    const message = (await takeCommitMessage(task.cwd)) ?? defaultCommitMessage(task, round)
     try {
-      if (this.applyControlRequest(task)) return false
-      chargeExecution()
-      if (budgetExhausted(task)) { this.finish(task, 'budget_exhausted', budgetStopReason(task)); return false }
-      if (!await this.git.stage(task.cwd, paths)) throw new Error('Git did not confirm staging the audit changes')
-      const stagedStatus = await this.git.status(task.cwd)
-      chargeExecution()
-      if (budgetExhausted(task)) { this.finish(task, 'budget_exhausted', budgetStopReason(task)); return false }
-      if (!isOwnedStagingState(stagedStatus, paths)) {
-        task.latestError = 'Audit commit paused because the Git index changed unexpectedly after staging; inspect the worktree before continuing.'
-        this.setStatus(task, 'needs_attention')
-        return false
-      }
-      if (this.applyControlRequest(task)) return false
-      const result = await this.git.commit(task.cwd, `audit: resolve confirmed findings (cycle ${task.iteration})`)
-      chargeExecution()
-      if (!result.ok) {
-        task.latestError = `Audit commit result is not conclusive: ${result.output.slice(-1_000)}`
-        this.setStatus(task, 'needs_attention')
-        return false
-      }
+      if (!await this.git.stage(task.cwd, paths)) throw new Error('Git did not confirm staging the task changes')
+      const result = await this.git.commit(task.cwd, message, paths)
+      if (!result.ok) return this.attention(task, `Committing round ${round} failed: ${result.output.slice(-1_000)}`)
       const commit = await this.git.headCommit(task.cwd)
-      if (!commit) {
-        task.latestError = 'Audit commit was created but its final HEAD could not be recorded; inspect Git before continuing.'
-        this.setStatus(task, 'needs_attention')
-        return false
-      }
+      if (!commit) return this.attention(task, 'The round was committed, but its HEAD could not be recorded; inspect Git before resuming.')
       task.lastKnownHead = commit
-      const committedPaths = new Set(paths)
-      for (const finding of task.auditFindings) {
-        if (finding.verdict === 'confirmed' && finding.repairPaths.some((path) => committedPaths.has(path))) finding.commit = commit
+      task.commits += 1
+      task.unpushedCommits = true
+      task.ownedPaths = []
+      await rm(join(task.cwd, '.ancoder', 'commit-message.txt'), { force: true }).catch(() => undefined)
+      if (task.workflow === 'skill-audit') {
+        for (const finding of task.auditFindings) {
+          if (finding.verdict === 'confirmed' && !finding.commit) finding.commit = commit
+        }
+        await appendAuditCommit(task.cwd, round, commit).catch(() => undefined)
       }
-      await appendAuditCommit(task.cwd, task.iteration, commit)
       return true
     } catch (error) {
-      task.latestError = `Audit commit paused: ${error instanceof Error ? error.message : String(error)}`
-      this.setStatus(task, 'needs_attention')
-      return false
+      return this.attention(task, `Committing round ${round} failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /** Task commits that a push has not delivered yet. Commits adopted from someone else never start a push. */
+  private hasUnpushedCommits(task: TaskRecord): boolean {
+    return task.autoPush && task.unpushedCommits
+  }
+
+  /** Push failures never stop the task: the commits stay local and every later round tries again. */
+  private async pushIfNeeded(task: TaskRecord): Promise<void> {
+    if (!this.hasUnpushedCommits(task)) return
+    const result = await this.git.pushBranch(task.cwd, task.branch)
+      .catch((error) => ({ ok: false, output: error instanceof Error ? error.message : String(error) }))
+    if (result.ok) {
+      task.pushedHead = task.lastKnownHead
+      task.unpushedCommits = false
+      task.pushError = undefined
+    } else {
+      task.pushError = result.output.slice(-1_000) || 'Git push failed.'
     }
   }
 
   private async applyQuotaProbe(task: TaskRecord, manual: boolean): Promise<void> {
-    const result = await this.probeQuota(task, manual || task.status === 'waiting_quota', task.quotaModel ?? modelForIteration(task, task.iteration + 1))
+    const result = await this.probeQuota(true, task.quotaModel ?? modelForIteration(task, task.iteration + 1))
     // A stale probe must not revive a task the user paused or cancelled while
     // the provider command was still running.
     if (this.applyControlRequest(task) || isTerminal(task.status)) return
-    if (!result?.exhausted) {
-      task.quotaRecheckAttempts = 0
-      task.quotaModel = undefined
-      task.latestError = result?.unknown ? result.message ?? 'Quota availability is unknown; the task will make one controlled attempt.' : undefined
-      task.nextRunAt = Date.now()
-      this.setStatus(task, 'queued')
+    if (result?.exhausted) {
+      this.enterQuotaWait(task, { message: result.message, resumeAt: result.resumeAt }, task.quotaModel)
+      if (manual) task.latestError = result.message ?? task.latestError
       return
     }
-    this.enterQuotaWait(task, result)
-    if (manual) task.latestError = result.message ?? task.latestError
+    // "Unknown" (e.g. a relay with no usage report) is not "available": make
+    // one real attempt, but keep the backoff until a round actually runs.
+    if (result && !result.unknown) task.quotaRecheckAttempts = 0
+    task.nextRunAt = Date.now()
+    this.setStatus(task, 'queued')
   }
 
-  private async probeQuota(_task: TaskRecord, force = false, model?: string): Promise<QuotaProbeResult | undefined> {
+  private async probeQuota(force: boolean, model?: string): Promise<QuotaProbeResult | undefined> {
     if (!this.options.quota) return undefined
     try { return await this.options.quota.probe(model, { force }) }
     catch (error) { return { exhausted: false, unknown: true, message: error instanceof Error ? error.message : String(error) } }
   }
 
-  private enterQuotaWait(task: TaskRecord, result: QuotaProbeResult, model?: string): void {
-    task.latestError = result.message ?? 'The model provider reported that its quota is exhausted.'
+  private enterQuotaWait(task: TaskRecord, wait: { message?: string; resumeAt?: number; hintMs?: number }, model?: string): void {
+    task.latestError = wait.message ?? 'The model provider reported that its quota is exhausted.'
     task.quotaModel = model
-    if (validEpoch(result.resumeAt)) {
-      task.quotaRecheckAttempts = 0
-      task.nextRunAt = result.resumeAt
+    if (validEpoch(wait.resumeAt)) {
+      task.nextRunAt = wait.resumeAt
+    } else if (wait.hintMs !== undefined && Number.isFinite(wait.hintMs) && wait.hintMs >= 1_000 && wait.hintMs <= MAX_QUOTA_HINT_MS) {
+      task.nextRunAt = Date.now() + wait.hintMs
     } else {
       task.quotaRecheckAttempts += 1
       task.nextRunAt = Date.now() + quotaRecheckDelay(task.quotaRecheckAttempts)
@@ -765,31 +906,20 @@ export class NightTaskService {
   }
 
   /**
-   * The editable audit ledger is useful for humans, but it is not evidence
-   * for an unattended repair: the parent model can edit it. A finding becomes
-   * authoritative only when the scoped RPC collector observed a completed,
-   * named native reviewer call whose structured result matches its request.
+   * Records completed reviewer subagent calls as the evidence behind the
+   * finding counts. A malformed review never stops the night; it is noted for
+   * the next round to redo.
    */
-  private recordAuditReviewTraces(task: TaskRecord, traces: readonly PromptSubagentTrace[]): boolean {
+  private recordAuditReviewTraces(task: TaskRecord, traces: readonly PromptSubagentTrace[]): void {
     const findings = new Map(task.auditFindings.map((finding) => [finding.issueId, finding]))
+    const unreviewed: string[] = []
     for (const trace of traces) {
-      const invocation = auditReviewerInvocation(trace.args)
-      if (!invocation) continue
-      if (!invocation.usesNamedReviewer) {
-        task.latestError = `Audit paused because ${invocation.issueId} was reviewed without the required night-audit-reviewer agent.`
-        this.setStatus(task, 'needs_attention')
-        return false
-      }
-      if (trace.isError) {
-        task.latestError = `Audit paused because the independent reviewer for ${invocation.issueId} did not complete successfully.`
-        this.setStatus(task, 'needs_attention')
-        return false
-      }
-      const review = parseAuditReviewResult(trace.result)
-      if (!review || review.issueId !== invocation.issueId) {
-        task.latestError = `Audit paused because the independent reviewer result for ${invocation.issueId} was missing or did not match its structured request.`
-        this.setStatus(task, 'needs_attention')
-        return false
+      const issueId = auditReviewerIssueId(trace.args)
+      if (!issueId) continue
+      const review = trace.isError ? undefined : parseAuditReviewResult(trace.result)
+      if (!review || review.issueId !== issueId) {
+        unreviewed.push(issueId)
+        continue
       }
       const previous = findings.get(review.issueId)
       const finding: AuditFindingRecord = {
@@ -804,10 +934,7 @@ export class NightTaskService {
       if (review.location) finding.location = review.location
       if (review.impact) finding.impact = review.impact
       if (review.reproduction) finding.reproduction = review.reproduction
-      // Repeated identical reviews keep the already observed build evidence
-      // and commit link. A changed verdict or approved scope requires fresh
-      // verification before it can be committed again.
-      if (previous && previous.verdict === finding.verdict && samePaths(previous.repairPaths, finding.repairPaths)) {
+      if (previous && previous.verdict === finding.verdict) {
         if (previous.verification) finding.verification = previous.verification
         if (previous.commit) finding.commit = previous.commit
       }
@@ -817,12 +944,20 @@ export class NightTaskService {
       .sort((left, right) => left.issueId.localeCompare(right.issueId))
       .slice(0, MAX_AUDIT_FINDINGS)
     refreshAuditFindingCounts(task)
-    return true
+    if (unreviewed.length) {
+      addFeedback(task, `The independent review for ${[...new Set(unreviewed)].join(', ')} did not return the reviewer's structured result. Review ${unreviewed.length === 1 ? 'it' : 'them'} again with the night-audit-reviewer agent before repairing.`)
+    }
   }
 
   private finish(task: TaskRecord, status: NightTaskStatus, reason: LongRunStopReason): void {
     task.stopReason = reason
     this.setStatus(task, status)
+  }
+
+  private attention(task: TaskRecord, message: string): false {
+    task.latestError = message
+    this.setStatus(task, 'needs_attention')
+    return false
   }
 
   /** Applies a user action at every async boundary before more unattended work. */
@@ -838,58 +973,9 @@ export class NightTaskService {
     return false
   }
 
-  /**
-   * An interrupted task is deliberately not resumed blind. Its worktree and
-   * branch must still be the recorded one, Git must have an unambiguous HEAD,
-   * and an existing staged change requires the user to resolve it first.
-   */
-  private async verifyRecoveryState(task: TaskRecord): Promise<void> {
-    try {
-      const [branch, head, status, commits] = await Promise.all([
-        this.git.branch(task.cwd),
-        this.git.headCommit(task.cwd),
-        this.git.status(task.cwd),
-        this.git.commitsSince(task.cwd, task.baselineHead),
-      ])
-      if (!status.isRepo || status.truncated === true || status.error || !head) throw new Error('Git status or HEAD could not be read')
-      if ((branch ?? 'HEAD') !== task.branch) throw new Error(`The task branch changed from ${task.branch} to ${branch ?? 'HEAD'}`)
-      if (commits < task.commits) throw new Error('Git history no longer contains every commit recorded by this task')
-      const staged = status.files.filter((file) => file.staged)
-      if (staged.length) throw new Error(`Resolve staged changes before resuming: ${summarizePaths(staged.map((file) => file.path))}`)
-      if (head !== task.lastKnownHead) {
-        // A durable task must never silently take ownership of a commit made
-        // while it was interrupted. Persist this observed checkpoint, then
-        // require one explicit follow-up Resume after the user has inspected
-        // history, rather than immediately repeating or committing work.
-        if (!task.latestError?.startsWith('Recovery check requires acknowledgement:')) {
-          task.lastKnownHead = head
-          task.commits = commits
-          throw new Error('Recovery check requires acknowledgement: Git HEAD changed since the saved checkpoint. Inspect the history, then select Resume again to continue.')
-        }
-      }
-      task.commits = commits
-    } catch (error) {
-      task.latestError = `Recovery check failed: ${error instanceof Error ? error.message : String(error)}`
-      this.setStatus(task, 'needs_attention')
-      await this.persistAndPublish().catch(() => undefined)
-      throw new Error(task.latestError)
-    }
-  }
-
-  /** Fail closed if an audit worktree gained a commit outside this service. */
-  private async assertExpectedAuditHead(task: TaskRecord, context: string): Promise<boolean> {
-    const head = await this.git.headCommit(task.cwd).catch(() => undefined)
-    if (head && head === task.lastKnownHead) return true
-    task.latestError = !head
-      ? `Audit paused because Git HEAD could not be read ${context}.`
-      : `Audit paused because Git HEAD changed outside the main-process audit commit ${context}. Inspect history before manually resuming.`
-    this.setStatus(task, 'needs_attention')
-    return false
-  }
-
   private setStatus(task: TaskRecord, status: NightTaskStatus): void {
     const was = task.status
-    if (this.heldTaskId === task.taskId && status !== 'queued') this.heldTaskId = undefined
+    if (this.heldTaskId === task.taskId && !SLOT_HOLDING_STATUSES.has(status) && status !== 'running') this.heldTaskId = undefined
     if (task.waitStartedAt !== undefined && was !== status) {
       const elapsed = Math.max(0, Date.now() - task.waitStartedAt)
       if (was === 'waiting_quota') task.waitingQuotaMs += elapsed
@@ -906,7 +992,10 @@ export class NightTaskService {
     if (this.disposed) return
     if (this.wakeTimer) clearTimeout(this.wakeTimer)
     const now = Date.now()
-    const due = [...this.tasks.values()]
+    // While a task holds the slot, only its own next run matters; waking for
+    // another task's due time would just spin.
+    const held = this.heldTask()
+    const due = (held ? [held] : [...this.tasks.values()])
       .filter((task) => (task.status === 'scheduled' || task.status === 'queued' || task.status === 'waiting_quota' || task.status === 'waiting_retry' || task.status === 'waiting_interval') && task.nextRunAt !== undefined)
       .map((task) => task.nextRunAt!)
       .sort((left, right) => left - right)[0]
@@ -950,11 +1039,11 @@ export class NightTaskService {
       const label = task.status === 'completed'
         ? 'completed'
         : task.status === 'budget_exhausted'
-          ? 'reached its budget'
+          ? 'used all its rounds'
           : 'needs attention'
       new Notification({
         title: `AncoderWork: night task ${label}`,
-        body: `${task.prompt.slice(0, 180)} · cycle ${task.iteration}/${task.maxIterations}`,
+        body: `${task.prompt.slice(0, 180)} · round ${task.iteration}/${task.maxIterations}`,
       }).show()
     } catch { /* A desktop notification must not affect scheduling. */ }
   }
@@ -1000,6 +1089,7 @@ export class NightTaskService {
 }
 
 const activeRuntime = new Map<string, string>()
+const SLOT_HOLDING_STATUSES = new Set<NightTaskStatus>(['queued', 'waiting_quota', 'waiting_retry'])
 
 function parseCreateOptions(raw: unknown): ParsedCreateOptions {
   const options = requireRecord(raw, 'options')
@@ -1010,14 +1100,16 @@ function parseCreateOptions(raw: unknown): ParsedCreateOptions {
   const startAt = parseStartAt(options.startAt)
   const repeatIntervalMs = options.repeatIntervalMs === undefined || options.repeatIntervalMs === null ? undefined : boundedInteger(options.repeatIntervalMs, 'repeatIntervalMs', 60_000, 365 * 24 * 60 * 60_000)
   if (mode === 'interval-loop' && repeatIntervalMs === undefined) throw new TypeError('repeatIntervalMs is required for interval-loop tasks')
-  const budgetMs = options.budgetMs === undefined ? DEFAULT_BUDGET_MS : boundedInteger(options.budgetMs, 'budgetMs', MIN_BUDGET_MS, MAX_BUDGET_MS)
+  const budgetMs = options.budgetMs === undefined || options.budgetMs === null ? undefined : boundedInteger(options.budgetMs, 'budgetMs', MIN_BUDGET_MS, MAX_BUDGET_MS)
   const maxIterations = options.maxIterations === undefined ? DEFAULT_MAX_ITERATIONS : boundedInteger(options.maxIterations, 'maxIterations', MIN_ITERATIONS, MAX_ITERATIONS)
   const maxCostUsd = optionalCost(options.maxCostUsd)
   const model = optionalString(options.model, 'model', 256)
   const executionModel = optionalString(options.executionModel, 'executionModel', 256)
-  const verifyCommand = optionalString(options.verifyCommand, 'verifyCommand', 2_000)
+  const verifyCommand = options.verifyCommand === null ? null : optionalString(options.verifyCommand, 'verifyCommand', 2_000)
+  if (verifyCommand) parseVerifyCommand(verifyCommand)
+  if (options.autoPush !== undefined && typeof options.autoPush !== 'boolean') throw new TypeError('autoPush must be a boolean')
   const auditTargetPath = normalizeAuditTarget(optionalString(options.auditTargetPath, 'auditTargetPath', MAX_TASK_PATH_CHARS))
-  return { cwd, prompt, mode, workflow, startAt, repeatIntervalMs, budgetMs, maxIterations, maxCostUsd, model, executionModel, verifyCommand, auditTargetPath }
+  return { cwd, prompt, mode, workflow, startAt, repeatIntervalMs, budgetMs, maxIterations, maxCostUsd, model, executionModel, verifyCommand, auditTargetPath, autoPush: options.autoPush === true }
 }
 
 function parseStoredTask(value: unknown): TaskRecord | undefined {
@@ -1032,28 +1124,30 @@ function parseStoredTask(value: unknown): TaskRecord | undefined {
     const startAt = finiteNumber(value.startAt) ?? Date.now()
     const verifyCommand = optionalString(value.verifyCommand, 'verifyCommand', 2_000)
     const baselineHead = optionalString(value.baselineHead, 'baselineHead', 512) ?? ''
+    const lastKnownHead = optionalString(value.lastKnownHead, 'lastKnownHead', 512) ?? baselineHead
     const task: TaskRecord = {
       taskId, cwd, prompt, mode, workflow,
       startAt,
-      budgetMs: boundedInteger(value.budgetMs, 'budgetMs', MIN_BUDGET_MS, MAX_BUDGET_MS),
       maxIterations: boundedInteger(value.maxIterations, 'maxIterations', MIN_ITERATIONS, MAX_ITERATIONS),
       verificationUnavailable: value.verificationUnavailable === true,
+      autoPush: value.autoPush === true,
       createdAt: finiteNumber(value.createdAt) ?? Date.now(),
       status,
       branch: optionalString(value.branch, 'branch', 512) ?? 'HEAD',
       baselineHead,
-      lastKnownHead: optionalString(value.lastKnownHead, 'lastKnownHead', 512) ?? baselineHead,
-      initialChangedPaths: Array.isArray(value.initialChangedPaths)
-        ? [...new Set(value.initialChangedPaths.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0 && entry.length <= MAX_TASK_PATH_CHARS))]
-        : [],
-      initialStatusUncertain: value.initialStatusUncertain === true,
+      lastKnownHead,
+      unpushedCommits: value.unpushedCommits === true,
+      ownedPaths: parsePathList(value.ownedPaths),
+      skippedPaths: parsePathList(value.skippedPaths),
+      acknowledgeHead: value.acknowledgeHead === true,
+      ...(Array.isArray(value.attemptDirtyPaths) ? { attemptDirtyPaths: parsePathList(value.attemptDirtyPaths) } : {}),
       iteration: nonNegativeInteger(value.iteration),
       commits: nonNegativeInteger(value.commits),
       usage: parseUsage(value.usage),
       executionElapsedMs: nonNegativeInteger(value.executionElapsedMs),
       waitingQuotaMs: nonNegativeInteger(value.waitingQuotaMs),
       waitingIntervalMs: nonNegativeInteger(value.waitingIntervalMs),
-      sessionFiles: Array.isArray(value.sessionFiles) ? value.sessionFiles.filter((entry): entry is string => typeof entry === 'string' && entry.length <= MAX_TASK_PATH_CHARS).slice(0, MAX_ITERATIONS * 2) : [],
+      sessionFiles: Array.isArray(value.sessionFiles) ? value.sessionFiles.filter((entry): entry is string => typeof entry === 'string' && entry.length <= MAX_TASK_PATH_CHARS).slice(-MAX_SESSION_FILES) : [],
       retryAttempts: nonNegativeInteger(value.retryAttempts),
       quotaRecheckAttempts: nonNegativeInteger(value.quotaRecheckAttempts),
       noProgressStreak: nonNegativeInteger(value.noProgressStreak),
@@ -1067,6 +1161,7 @@ function parseStoredTask(value: unknown): TaskRecord | undefined {
     }
     const auditTargetPath = normalizeAuditTarget(optionalString(value.auditTargetPath, 'auditTargetPath', MAX_TASK_PATH_CHARS))
     const repeatIntervalMs = finiteNumber(value.repeatIntervalMs)
+    const budgetMs = value.budgetMs === undefined || value.budgetMs === null ? undefined : boundedInteger(value.budgetMs, 'budgetMs', MIN_BUDGET_MS, MAX_BUDGET_MS)
     const maxCostUsd = optionalCost(value.maxCostUsd)
     const model = optionalString(value.model, 'model', 256)
     const executionModel = optionalString(value.executionModel, 'executionModel', 256)
@@ -1076,10 +1171,15 @@ function parseStoredTask(value: unknown): TaskRecord | undefined {
     const waitStartedAt = finiteNumber(value.waitStartedAt)
     const currentSessionFile = optionalString(value.currentSessionFile, 'currentSessionFile', MAX_TASK_PATH_CHARS)
     const latestError = optionalString(value.latestError, 'latestError', 4_000)
+    const feedback = optionalString(value.feedback, 'feedback', MAX_FEEDBACK_CHARS * 2)
+    const pushedHead = optionalString(value.pushedHead, 'pushedHead', 512)
+    const pushError = optionalString(value.pushError, 'pushError', 4_000)
     const quotaModel = optionalString(value.quotaModel, 'quotaModel', 256)
+    const planMarker = optionalString(value.planMarker, 'planMarker', 64)
     const auditCoverageMarker = optionalString(value.auditCoverageMarker, 'auditCoverageMarker', 4_000)
     if (auditTargetPath) task.auditTargetPath = auditTargetPath
     if (repeatIntervalMs !== undefined) task.repeatIntervalMs = repeatIntervalMs
+    if (budgetMs !== undefined) task.budgetMs = budgetMs
     if (maxCostUsd !== undefined) task.maxCostUsd = maxCostUsd
     if (model) task.model = model
     if (executionModel) task.executionModel = executionModel
@@ -1093,7 +1193,11 @@ function parseStoredTask(value: unknown): TaskRecord | undefined {
     if (waitStartedAt !== undefined) task.waitStartedAt = waitStartedAt
     if (currentSessionFile) task.currentSessionFile = currentSessionFile
     if (latestError) task.latestError = latestError
+    if (feedback) task.feedback = feedback
+    if (pushedHead) task.pushedHead = pushedHead
+    if (pushError) task.pushError = pushError
     if (quotaModel) task.quotaModel = quotaModel
+    if (planMarker) task.planMarker = planMarker
     if (auditCoverageMarker) task.auditCoverageMarker = auditCoverageMarker
     refreshAuditFindingCounts(task)
     return task
@@ -1123,6 +1227,12 @@ function snapshot(task: TaskRecord): NightTaskSnapshot {
     waitingIntervalMs,
     iteration: task.iteration,
     maxIterations: task.maxIterations,
+    commits: task.commits,
+    autoPush: task.autoPush,
+    pushState: pushState(task),
+    pushError: task.pushError,
+    skippedPaths: task.skippedPaths.slice(0, MAX_PROTECTED_PATHS_IN_PROMPT),
+    verifyCommand: task.verifyCommand,
     costUsd: task.usage.costUsd,
     inputTokens: task.usage.inputTokens,
     outputTokens: task.usage.outputTokens,
@@ -1141,7 +1251,14 @@ function snapshot(task: TaskRecord): NightTaskSnapshot {
     auditRejectedCount: task.auditRejectedCount,
     auditInconclusiveCount: task.auditInconclusiveCount,
     stopReason: task.stopReason,
-  } as NightTaskSnapshot
+  }
+}
+
+function pushState(task: TaskRecord): NightTaskPushState {
+  if (!task.autoPush) return 'off'
+  if (task.commits === 0) return 'idle'
+  if (!task.unpushedCommits) return 'pushed'
+  return task.pushError ? 'failed' : 'pending'
 }
 
 function cloneForStorage(task: TaskRecord): TaskRecord {
@@ -1158,38 +1275,64 @@ async function writeTaskArtifact(task: TaskRecord): Promise<void> {
   await writeFile(path, `${JSON.stringify(snapshot(task), null, 2)}\n`, 'utf8')
 }
 
-/** Main-process record for a commit that was deliberately excluded from staging. */
-async function appendAuditCommit(cwd: string, iteration: number, commit: string): Promise<void> {
+/** Main-process record of a commit, appended to the (never committed) audit ledger. */
+async function appendAuditCommit(cwd: string, round: number, commit: string): Promise<void> {
   if (!/^[0-9a-f]{4,64}$/i.test(commit)) throw new Error('Git returned an invalid commit id')
-  const line = `\nCommit: ${commit}\nCommit cycle: ${iteration}\n`
+  const line = `\nCommit: ${commit}\nCommit round: ${round}\n`
   await mkdir(join(cwd, '.ancoder'), { recursive: true })
   await appendFile(join(cwd, '.ancoder', 'night-audit.md'), line, 'utf8')
 }
 
-function iterationStartOptions(task: TaskRecord): { cwd: string; model?: string } {
-  const model = modelForIteration(task, task.iteration)
-  return model ? { cwd: task.cwd, model } : { cwd: task.cwd }
+/** The agent's message for this round's commit, if it left one; runtime state is never committed. */
+async function takeCommitMessage(cwd: string): Promise<string | undefined> {
+  let text: string
+  try { text = await readFile(join(cwd, '.ancoder', 'commit-message.txt'), 'utf8') } catch { return undefined }
+  const cleaned = text.replace(/\0/g, '').replace(/\r\n?/g, '\n').trim().slice(0, MAX_COMMIT_MESSAGE_CHARS)
+  const [subject = '', ...body] = cleaned.split('\n')
+  const line = subject.trim().slice(0, 200)
+  if (!line) return undefined
+  const rest = body.join('\n').trim()
+  return rest ? `${line}\n\n${rest}` : line
 }
 
-/** The first cycle uses the planner model; later cycles use the execution model. */
-function modelForIteration(task: Pick<TaskRecord, 'model' | 'executionModel'>, iteration: number): string | undefined {
-  return iteration <= 1 ? task.model : task.executionModel ?? task.model
+function defaultCommitMessage(task: TaskRecord, round: number): string {
+  const short = task.prompt.replace(/\s+/g, ' ').trim().slice(0, 60)
+  return task.workflow === 'skill-audit'
+    ? `audit: 修复第 ${round} 轮确认的问题`
+    : `夜间任务第 ${round} 轮：${short}`
 }
 
-function iterationPrompt(task: TaskRecord): string {
+/** The first round uses the planner model; later rounds use the execution model. */
+function modelForIteration(task: Pick<TaskRecord, 'model' | 'executionModel'>, round: number): string | undefined {
+  return round <= 1 ? task.model : task.executionModel ?? task.model
+}
+
+function iterationPrompt(task: TaskRecord, round: number, baseline: AttemptBaseline): string {
   const scheduling = task.mode === 'interval-loop'
-    ? `This is scheduled interval ${task.iteration}; finish exactly one safe audit or implementation cycle, then stop.`
-    : `This is unattended cycle ${task.iteration}; make one safe, durable unit of progress, then stop.`
+    ? `This is scheduled round ${round} of at most ${task.maxIterations}; finish exactly one safe audit or implementation unit, then stop.`
+    : `This is unattended round ${round} of at most ${task.maxIterations}; make one safe, durable unit of progress, then stop.`
+  const userFiles = [...baseline.dirty.keys()].filter((path) => !baseline.owned.has(path) && !isRuntimePath(path))
+  const protectedFiles = userFiles.length
+    ? `\n\nThese files already had the user's own uncommitted changes before this task. Do not edit them: ${userFiles.slice(0, MAX_PROTECTED_PATHS_IN_PROMPT).join(', ')}${userFiles.length > MAX_PROTECTED_PATHS_IN_PROMPT ? ` and ${userFiles.length - MAX_PROTECTED_PATHS_IN_PROMPT} more` : ''}.`
+    : ''
+  const verification = task.verifyCommand ? `runs \`${task.verifyCommand}\` and, if it passes, ` : ''
+  const git = `You are working directly in the user's checkout at ${task.cwd}, on branch ${task.branch}. Do not stage, commit, push, switch branches, or rewrite Git history, even if the task description asks you to commit: after this round AncoderWork ${verification}commits your changes to ${task.branch}${task.autoPush ? ' and pushes them' : ''}. Write a concise commit message for this round's change to .ancoder/commit-message.txt (a subject line under 72 characters, optionally a blank line and a short body). Files under .ancoder/ are task state and are never committed.${protectedFiles}`
+  const feedback = task.feedback ? `\n\nNotes from the previous round:\n${task.feedback}` : ''
   if (task.workflow === 'skill-audit') {
-    const target = task.auditTargetPath ? `Audit target (relative to this worktree): ${task.auditTargetPath}` : 'Audit the task target described by the user.'
-    return `The persistent task objective is:\n\n${task.prompt}\n\n${target}\n\n${scheduling}\n\nUse .ancoder/night-audit.md as the durable audit ledger. For every suspected issue, use an Issue ID in the form ISSUE-<number>. Call a separate native OMP task subagent using the named night-audit-reviewer agent. Its task text must contain the exact marker AUDIT_ISSUE_ID: ISSUE-<number>, and it must return the agent's declared structured result. The reviewer must independently reproduce and classify the finding without modifying files. Do not repair a suspected issue until that independent confirmed result is recorded. For confirmed issues, change only concrete repair paths approved by that reviewer and run applicable verification. Record the command and concise output summary in the issue section, but leave every repair file unstaged: the main process checks file scope and creates the local commit. Never stage .ancoder runtime files. Record evidence and the resulting commit hash in the ledger. When this is a /goal task and the stated audit scope is covered, write Audit complete: yes. Do not claim broad standards compliance; report the evidence you actually collected.`
+    const target = task.auditTargetPath ? `Audit target (relative to the checkout): ${task.auditTargetPath}` : 'Audit the target described in the task.'
+    return `The persistent task objective is:\n\n${task.prompt}\n\n${target}\n\n${scheduling}\n\n${git}\n\nUse .ancoder/night-audit.md as the durable audit ledger. Record every suspected issue in its own section headed \`Issue ID: ISSUE-<number>\`. Where practical, write a test case that demonstrates the issue. For every suspected issue, call a separate native OMP task subagent using the named night-audit-reviewer agent; its task text must contain the exact marker AUDIT_ISSUE_ID: ISSUE-<number> and it must return the agent's declared structured result. The reviewer independently reproduces and classifies the finding (it may run tests, but does not edit files). Repair only issues the reviewer confirmed, keep each repair minimal, and run the relevant tests. Record the reviewer's verdict and your test evidence in the issue section. When the stated audit scope is fully covered, write \`Audit complete: yes\` in the ledger. Do not claim broad standards compliance; report only the evidence you actually collected.${feedback}`
   }
-  return `The task is:\n\n${task.prompt}\n\n${scheduling}\n\nRead .ancoder/plan.md. If it does not exist, create a small verifiable checklist and stop. Otherwise implement only one unchecked item, use the project verification where applicable, commit verified work without staging .ancoder runtime files, update the checklist, and stop. Do not ask questions; this task is unattended.`
+  return `The task is:\n\n${task.prompt}\n\n${scheduling}\n\n${git}\n\nRead .ancoder/plan.md. If it does not exist, write a checklist of small, independently verifiable steps that together reach the goal (\`- [ ] \` items) and stop. Otherwise complete only the first unchecked item, run the relevant tests, check the item off only when it is actually done, and stop. When every item is checked, the goal is complete. Do not ask questions; this task is unattended.${feedback}`
 }
 
-function title(task: TaskRecord): string {
+function sessionTitle(task: TaskRecord, round: number, outcome: PromptExecutionKind): string {
   const short = task.prompt.trim().split(/\s+/).slice(0, 6).join(' ').slice(0, 40) || 'night task'
-  return `${short} · 夜间第 ${task.iteration} 轮`
+  const suffix = outcome === 'quota' ? ' · 等待额度' : outcome === 'retry' || outcome === 'runtime-failure' ? ' · 重试' : ''
+  return `${short} · 夜间第 ${round} 轮${suffix}`
+}
+
+function addFeedback(task: TaskRecord, note: string): void {
+  task.feedback = (task.feedback ? `${task.feedback}\n\n${note}` : note).slice(-MAX_FEEDBACK_CHARS)
 }
 
 function isTerminal(status: NightTaskStatus): boolean {
@@ -1202,7 +1345,7 @@ function runnable(task: TaskRecord, now: number): boolean {
 }
 
 function holdsExecutionSlot(task: TaskRecord): boolean {
-  return task.mode !== 'interval-loop' && task.status === 'queued'
+  return task.mode !== 'interval-loop' && task.startedAt !== undefined && SLOT_HOLDING_STATUSES.has(task.status)
 }
 
 function budgetStopReason(task: TaskRecord): LongRunStopReason {
@@ -1218,15 +1361,17 @@ function phaseForTask(task: TaskRecord): string | undefined {
   if (task.status === 'scheduled') return 'Waiting for the scheduled start time'
   if (task.status === 'queued') return 'Queued for the serial night-task slot'
   if (task.status === 'paused') return 'Paused by the user'
-  if (task.status === 'interrupted') return 'Interrupted; resume manually after checking the worktree'
+  if (task.status === 'interrupted') return 'Interrupted; resume manually after checking the checkout'
   if (task.status === 'needs_attention') return 'Needs manual attention before it can continue'
-  if (task.workflow === 'skill-audit' && task.status === 'running') return 'Auditing, independently reviewing findings, and recording evidence'
-  if (task.status === 'running') return 'Executing the next task cycle'
+  if (task.workflow === 'skill-audit' && task.status === 'running') return 'Auditing, independently reviewing findings, and repairing'
+  if (task.status === 'running') return 'Executing the next round'
   return undefined
 }
 
+/** Rounds are the budget. Legacy time/spend caps apply only to tasks that were created with one. */
 function budgetExhausted(task: TaskRecord): boolean {
-  if (task.executionElapsedMs >= task.budgetMs || task.iteration >= task.maxIterations) return true
+  if (task.iteration >= task.maxIterations) return true
+  if (task.budgetMs !== undefined && task.executionElapsedMs >= task.budgetMs) return true
   return task.maxCostUsd !== undefined && task.usage.unpricedRequests === 0 && task.usage.costUsd >= task.maxCostUsd
 }
 
@@ -1235,34 +1380,52 @@ function nextIntervalAt(anchor: number, interval: number, now: number): number {
   return anchor + (Math.floor(elapsed / interval) + 1) * interval
 }
 
+function usableStatus(status: GitStatus): boolean {
+  return status.isRepo && status.truncated !== true && !status.error
+}
+
+/** Dirty path → a cheap change fingerprint, so a later edit to an already-dirty file is noticed. */
+function dirtyFingerprints(status: GitStatus): Map<string, string> {
+  const prints = new Map<string, string>()
+  for (const file of status.files) {
+    if (isRuntimePath(file.path) || file.path.length > MAX_TASK_PATH_CHARS) continue
+    const part = `${file.staged ? 'I' : 'W'}${file.status}:${file.additions}:${file.deletions}`
+    prints.set(file.path, prints.has(file.path) ? `${prints.get(file.path)}|${part}` : part)
+  }
+  return prints
+}
+
 function retryDelay(attempt: number): number { return RETRY_DELAYS_MS[Math.min(Math.max(0, attempt - 1), RETRY_DELAYS_MS.length - 1)] }
-function quotaRecheckDelay(attempt: number): number { return RETRY_DELAYS_MS[Math.min(Math.max(0, attempt - 1), RETRY_DELAYS_MS.length - 1)] }
-function retryAt(delayMs: number | undefined): number { return Date.now() + Math.max(1_000, Math.min(delayMs ?? QUOTA_RECHECK_FALLBACK_MS, QUOTA_RECHECK_FALLBACK_MS)) }
+function quotaRecheckDelay(attempt: number): number { return QUOTA_RECHECK_DELAYS_MS[Math.min(Math.max(0, attempt - 1), QUOTA_RECHECK_DELAYS_MS.length - 1)] }
+function retryAt(delayMs: number): number { return Date.now() + Math.max(1_000, Math.min(delayMs, 30 * 60_000)) }
 function validEpoch(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) && value > Date.now() + 1_000 && value < Date.now() + 400 * 24 * 60 * 60_000 }
 function finiteNumber(value: unknown): number | undefined { return typeof value === 'number' && Number.isFinite(value) ? value : undefined }
 function nonNegativeInteger(value: unknown): number { return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0 }
 function boundedInteger(value: unknown, label: string, min: number, max: number): number { if (!Number.isSafeInteger(value) || Number(value) < min || Number(value) > max) throw new TypeError(`${label} must be an integer between ${min} and ${max}`); return Number(value) }
 function optionalString(value: unknown, label: string, max: number): string | undefined { if (value === undefined || value === null || value === '') return undefined; return requireString(value, label, { min: 1, max, trim: true }) }
+function parsePathList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0 && entry.length <= MAX_TASK_PATH_CHARS))].slice(0, MAX_TRACKED_PATHS)
+}
 function normalizeAuditTarget(value: string | undefined): string | undefined {
   if (!value) return undefined
   const normalized = value.replace(/\\/g, '/')
-  if (/^(?:\/|[A-Za-z]:\/)/.test(normalized)) throw new TypeError('auditTargetPath must be relative to the scheduled worktree')
+  if (/^(?:\/|[A-Za-z]:\/)/.test(normalized)) throw new TypeError('auditTargetPath must be relative to the project')
   const segments = normalized.split('/').filter((segment) => segment && segment !== '.')
-  if (segments.some((segment) => segment === '..')) throw new TypeError('auditTargetPath must not leave the scheduled worktree')
+  if (segments.some((segment) => segment === '..')) throw new TypeError('auditTargetPath must not leave the project')
   return segments.join('/') || undefined
 }
-function optionalCost(value: unknown): number | undefined { if (value === undefined) return DEFAULT_MAX_COST_USD; if (value === null) return undefined; if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_COST_USD) throw new TypeError(`maxCostUsd must be a number between 0 and ${MAX_COST_USD}`); return value }
+function optionalCost(value: unknown): number | undefined { if (value === undefined || value === null) return undefined; if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_COST_USD) throw new TypeError(`maxCostUsd must be a number between 0 and ${MAX_COST_USD}`); return value }
 function parseStartAt(value: unknown): number { if (value === undefined || value === null) return Date.now(); if (typeof value === 'number' && Number.isFinite(value)) return Math.max(Date.now(), value); if (typeof value === 'string') { const parsed = Date.parse(value); if (Number.isFinite(parsed)) return Math.max(Date.now(), parsed) } throw new TypeError('startAt must be a valid ISO timestamp or epoch milliseconds') }
 function validStatus(value: unknown): value is NightTaskStatus { return value === 'scheduled' || value === 'queued' || value === 'running' || value === 'waiting_interval' || value === 'waiting_quota' || value === 'waiting_retry' || value === 'paused' || value === 'interrupted' || value === 'needs_attention' || value === 'completed' || value === 'budget_exhausted' || value === 'cancelled' }
 function validStopReason(value: unknown): value is LongRunStopReason { return value === 'completed' || value === 'budget' || value === 'cost-budget' || value === 'no-progress' || value === 'same-error' || value === 'test-only-loop' || value === 'runtime-failure' || value === 'user-stopped' || value === 'interrupted' }
 function parseUsage(value: unknown): IterationUsage { const raw = isRecord(value) ? value : {}; return { costUsd: nonNegativeNumber(raw.costUsd), inputTokens: nonNegativeNumber(raw.inputTokens), outputTokens: nonNegativeNumber(raw.outputTokens), cacheReadTokens: nonNegativeNumber(raw.cacheReadTokens), cacheWriteTokens: nonNegativeNumber(raw.cacheWriteTokens), unpricedRequests: nonNegativeInteger(raw.unpricedRequests) } }
 function nonNegativeNumber(value: unknown): number { return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0 }
-function classifyThrownError(error: unknown): PromptExecutionOutcome { const message = error instanceof Error ? error.message : String(error); const normalized = message.toLowerCase(); if (/(rate.?limit|quota|usage limit|too many requests|429)/.test(normalized)) return { kind: 'quota', message }; if (/(auth|login|permission|forbidden|unauthori[sz]ed|billing)/.test(normalized)) return { kind: 'attention', message }; if (/timed out/.test(normalized)) return { kind: 'timeout', message }; return { kind: 'runtime-failure', message } }
+function classifyThrownError(error: unknown): PromptExecutionOutcome { const message = error instanceof Error ? error.message : String(error); const normalized = message.toLowerCase(); if (/(rate.?limit|quota|usage limit|too many requests|429)/.test(normalized)) return { kind: 'quota', message }; if (/(auth|login|permission|forbidden|unauthori[sz]ed|billing)/.test(normalized)) return { kind: 'attention', message }; return { kind: 'runtime-failure', message } }
 
-/** Runtime bookkeeping is deliberately never staged by the audit committer. */
+/** Task bookkeeping (`.ancoder/`, at any depth) is never attributed to or committed by a task. */
 function isRuntimePath(path: string): boolean {
-  const normalized = path.replace(/\\/g, '/')
-  return normalized === '.ancoder' || normalized.startsWith('.ancoder/')
+  return /(?:^|\/)\.ancoder(?:\/|$)/.test(path.replace(/\\/g, '/'))
 }
 
 function summarizePaths(paths: readonly string[]): string {
@@ -1271,25 +1434,9 @@ function summarizePaths(paths: readonly string[]): string {
   return `${unique.join(', ')}${suffix}`.slice(0, 1_000)
 }
 
-/** Verify that staging left exactly the controlled, non-runtime paths in the index. */
-function isOwnedStagingState(status: GitStatus, paths: readonly string[]): boolean {
-  if (!status.isRepo || status.truncated === true || status.error) return false
-  const expected = new Set(paths)
-  // `git commit` consumes every staged path. Runtime records must therefore
-  // be part of this check even though they are excluded from `paths`.
-  const staged = status.files.filter((file) => file.staged)
-  if (staged.some((file) => !expected.has(file.path))) return false
-  return expected.size > 0 && [...expected].every((path) => staged.some((file) => file.path === path))
-}
-
 function keepsAppAwake(status: NightTaskStatus): boolean {
   return status === 'scheduled' || status === 'queued' || status === 'running'
     || status === 'waiting_interval' || status === 'waiting_quota' || status === 'waiting_retry'
-}
-
-interface AuditReviewerInvocation {
-  issueId: string
-  usesNamedReviewer: boolean
 }
 
 interface ParsedAuditReview {
@@ -1303,13 +1450,10 @@ interface ParsedAuditReview {
 }
 
 /** Extract the request marker from the actual native task-tool arguments. */
-function auditReviewerInvocation(value: PromptSubagentTrace['args']): AuditReviewerInvocation | undefined {
-  const strings = traceStrings(value)
-  const marked = strings.map((text) => /\bAUDIT_ISSUE_ID\s*:\s*(ISSUE-[A-Za-z0-9_-]{1,96})\b/i.exec(text)?.[1]).find(Boolean)
+function auditReviewerIssueId(value: PromptSubagentTrace['args']): string | undefined {
+  const marked = traceStrings(value).map((text) => /\bAUDIT_ISSUE_ID\s*:\s*(ISSUE-[A-Za-z0-9_-]{1,96})\b/i.exec(text)?.[1]).find(Boolean)
   const direct = isRecord(value) ? normalizedAuditIssueId(value.issueId) : undefined
-  const issueId = normalizedAuditIssueId(marked) ?? direct
-  if (!issueId) return undefined
-  return { issueId, usesNamedReviewer: strings.some((text) => /\bnight-audit-reviewer\b/i.test(text)) }
+  return normalizedAuditIssueId(marked) ?? direct
 }
 
 /** Only accept a whole JSON value or an explicit structured-output object. */
@@ -1320,8 +1464,7 @@ function parseAuditReviewResult(value: PromptSubagentTrace['result']): ParsedAud
   const verdict = record.verdict === 'confirmed' || record.verdict === 'rejected' || record.verdict === 'inconclusive' ? record.verdict : undefined
   const evidence = boundedAuditText(record.evidence, MAX_AUDIT_EVIDENCE_CHARS)
   if (!issueId || !verdict || !evidence) return undefined
-  const repairPaths = parseRepairPaths(record.repairPaths)
-  if (!repairPaths) return undefined
+  const repairPaths = parseRepairPaths(record.repairPaths ?? []) ?? []
   const review: ParsedAuditReview = { issueId, verdict, evidence, repairPaths }
   const location = boundedAuditText(record.location, MAX_TASK_PATH_CHARS)
   const impact = boundedAuditText(record.impact, 4_000)
@@ -1398,10 +1541,6 @@ function normalizeRepairPath(value: string): string | undefined {
   try { return normalizeAuditTarget(value) } catch { return undefined }
 }
 
-function samePaths(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && [...left].sort().every((path, index) => path === [...right].sort()[index])
-}
-
 function refreshAuditFindingCounts(task: Pick<TaskRecord, 'auditFindings' | 'auditIssueCount' | 'auditConfirmedCount' | 'auditRejectedCount' | 'auditInconclusiveCount'>): void {
   task.auditIssueCount = task.auditFindings.length
   task.auditConfirmedCount = task.auditFindings.filter((finding) => finding.verdict === 'confirmed').length
@@ -1409,21 +1548,17 @@ function refreshAuditFindingCounts(task: Pick<TaskRecord, 'auditFindings' | 'aud
   task.auditInconclusiveCount = task.auditFindings.filter((finding) => finding.verdict === 'inconclusive').length
 }
 
-function everyConfirmedFindingIsVerified(task: Pick<TaskRecord, 'auditFindings'>): boolean {
-  return task.auditFindings.every((finding) => finding.verdict !== 'confirmed' || Boolean(finding.verification))
-}
-
 function recordFindingVerification(task: Pick<TaskRecord, 'auditFindings' | 'verifyCommand'>, output: string): void {
   const summary = boundedAuditText(output, 4_000) ?? 'Verification command completed successfully.'
   const evidence = `${task.verifyCommand ?? 'Automatic verification'}: ${summary}`.slice(0, MAX_AUDIT_EVIDENCE_CHARS)
   for (const finding of task.auditFindings) {
-    if (finding.verdict === 'confirmed') finding.verification = evidence
+    if (finding.verdict === 'confirmed' && !finding.verification) finding.verification = evidence
   }
 }
 
 function auditFindingFingerprint(task: Pick<TaskRecord, 'auditFindings'>): string {
   return task.auditFindings
-    .map((finding) => `${finding.issueId}:${finding.verdict}:${finding.reviewToolCallId}:${finding.verification ?? ''}:${finding.commit ?? ''}:${finding.repairPaths.join(',')}`)
+    .map((finding) => `${finding.issueId}:${finding.verdict}:${finding.reviewToolCallId}:${finding.verification ?? ''}:${finding.commit ?? ''}`)
     .sort()
     .join('|')
     .slice(0, MAX_AUDIT_EVIDENCE_CHARS)
@@ -1440,8 +1575,8 @@ function parseAuditFindingRecords(value: unknown): AuditFindingRecord[] {
     const reviewToolName = boundedAuditText(raw.reviewToolName, 256)
     const reviewCycle = nonNegativeInteger(raw.reviewCycle)
     const evidence = boundedAuditText(raw.evidence, MAX_AUDIT_EVIDENCE_CHARS)
-    const repairPaths = parseRepairPaths(raw.repairPaths)
-    if (!issueId || !verdict || !reviewToolCallId || !reviewToolName || !evidence || !repairPaths) continue
+    const repairPaths = parseRepairPaths(raw.repairPaths ?? []) ?? []
+    if (!issueId || !verdict || !reviewToolCallId || !reviewToolName || !evidence) continue
     const finding: AuditFindingRecord = { issueId, verdict, reviewToolCallId, reviewToolName, reviewCycle, evidence, repairPaths }
     const location = boundedAuditText(raw.location, MAX_TASK_PATH_CHARS)
     const impact = boundedAuditText(raw.impact, 4_000)
@@ -1466,12 +1601,12 @@ function parseAuditFindingRecords(value: unknown): AuditFindingRecord[] {
 async function readAuditProgress(cwd: string): Promise<AuditProgress> {
   let text: string
   try { text = await readFile(join(cwd, '.ancoder', 'night-audit.md'), 'utf8') }
-  catch { return { issueCount: 0, confirmedCount: 0, verifiedConfirmedCount: 0, rejectedCount: 0, inconclusiveCount: 0, complete: false, marker: 'missing' } }
+  catch { return { issueCount: 0, confirmedCount: 0, rejectedCount: 0, inconclusiveCount: 0, complete: false, marker: 'missing' } }
   if (Buffer.byteLength(text) > MAX_AUDIT_LEDGER_BYTES) text = text.slice(0, MAX_AUDIT_LEDGER_BYTES)
 
   const issueMarker = /^(?:\s*#{1,6}\s*)?(?:issue\s*(?:id)?\s*[:#-]\s*|)((?:ISSUE|FINDING|BUG)-[A-Za-z0-9_-]{1,96})\b.*$/gim
   const matches = [...text.matchAll(issueMarker)]
-  const issues = new Map<string, { status: 'confirmed' | 'rejected' | 'inconclusive' | undefined; verified: boolean }>()
+  const issues = new Map<string, 'confirmed' | 'rejected' | 'inconclusive' | undefined>()
   for (let index = 0; index < matches.length; index += 1) {
     const match = matches[index]
     const id = match[1].toUpperCase()
@@ -1480,25 +1615,20 @@ async function readAuditProgress(cwd: string): Promise<AuditProgress> {
     const end = index + 1 < matches.length ? (matches[index + 1].index ?? text.length) : text.length
     const section = text.slice(start, end)
     const status = /\b(?:status|verdict|conclusion)\s*:\s*(confirmed|rejected|inconclusive)\b/i.exec(section)?.[1]?.toLowerCase()
-    const classified = status === 'confirmed' || status === 'rejected' || status === 'inconclusive' ? status : undefined
-    const verified = /\b(?:verification|build|compile|test)\s*(?:result|status)?\s*:\s*(?:pass(?:ed)?|ok|successful)\b/i.test(section)
-    issues.set(id, { status: classified, verified })
+    issues.set(id, status === 'confirmed' || status === 'rejected' || status === 'inconclusive' ? status : undefined)
   }
   let confirmedCount = 0
-  let verifiedConfirmedCount = 0
   let rejectedCount = 0
   let inconclusiveCount = 0
-  for (const issue of issues.values()) {
-    if (issue.status === 'confirmed') {
-      confirmedCount += 1
-      if (issue.verified) verifiedConfirmedCount += 1
-    } else if (issue.status === 'rejected') rejectedCount += 1
-    else if (issue.status === 'inconclusive') inconclusiveCount += 1
+  for (const status of issues.values()) {
+    if (status === 'confirmed') confirmedCount += 1
+    else if (status === 'rejected') rejectedCount += 1
+    else if (status === 'inconclusive') inconclusiveCount += 1
   }
   const complete = /^\s*audit\s+complete\s*:\s*(?:yes|true|complete)\b/im.test(text)
   // This marker only prevents genuine coverage work from being mistaken for a
-  // stalled audit. Findings and commit authorization still come exclusively
-  // from the main-process native-task records above.
+  // stalled audit; the finding counts shown to the user come from the
+  // main-process reviewer records above.
   const marker = `${text.length}:${issues.size}:${confirmedCount}:${rejectedCount}:${inconclusiveCount}:${complete ? 'complete' : 'open'}`
-  return { issueCount: issues.size, confirmedCount, verifiedConfirmedCount, rejectedCount, inconclusiveCount, complete, marker }
+  return { issueCount: issues.size, confirmedCount, rejectedCount, inconclusiveCount, complete, marker }
 }

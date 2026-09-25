@@ -4,14 +4,12 @@ import type { CSSProperties } from 'react'
 import type {
   BrowserAnnotation,
   GitWorktree,
-  LongRunStartOptions,
   MessageEnterAction,
   NightTaskCreateOptions,
   PrimeContextUsage,
   PrimeModelDescriptor,
   PrimeProviderDescriptor,
   PrimeThinkingLevel,
-  ProjectRecord,
   PromptDeliveryIntent,
   PromptImage,
   QueuedPrompt,
@@ -80,10 +78,10 @@ interface ComposerProps {
   onCreateWorktree?(branch: string): Promise<void> | void
   /** A legacy long-run task is active; scheduled tasks can still be queued. */
   longRunActive?: boolean
-  onCreateLongRunWorktree?(branch: string): Promise<ProjectRecord | null>
+  /** The active project is a Git checkout that night tasks can work in (on its current branch). */
+  nightTasksAvailable?: boolean
   /** Queues a durable `/goal` or `/loop` task through the night-task scheduler. */
   onCreateNightTask?(input: NightTaskCreateOptions): Promise<void>
-  onStartLongRun?(input: LongRunStartOptions): Promise<void>
   onSend(prompt: string, images: PromptImage[], intent: PromptDeliveryIntent): Promise<void> | void
   onStop(): Promise<void> | void
   onRemoveAnnotation?(id: string): void
@@ -153,9 +151,8 @@ export const Composer = memo(function Composer({
   onOpenWorktree,
   onCreateWorktree,
   longRunActive = false,
-  onCreateLongRunWorktree,
+  nightTasksAvailable = false,
   onCreateNightTask,
-  onStartLongRun,
   onSend,
   onStop,
   onRemoveAnnotation = noop,
@@ -262,6 +259,7 @@ export const Composer = memo(function Composer({
   const activeWorktree = worktrees.find((worktree) => worktree.path === activeWorktreePath)
     ?? worktrees.find((worktree) => worktree.current)
   const worktreeLabel = activeWorktree?.branch ?? activeWorktree?.name ?? checkoutLabel ?? t('composer.worktree.checkoutFallback')
+  const canScheduleNightTasks = nightTasksAvailable && Boolean(onCreateNightTask)
   const createWorktree = async () => {
     const branch = worktreeBranch.trim()
     if (!branch || !onCreateWorktree || creatingWorktree) return
@@ -325,7 +323,7 @@ export const Composer = memo(function Composer({
         setAttachmentError(t('composer.nightTask.attachmentsUnsupported'))
         return
       }
-      if (onCreateLongRunWorktree && (onCreateNightTask || onStartLongRun)) {
+      if (canScheduleNightTasks) {
         setNightTaskCommandIntent(nightTaskIntent)
         setLongRunOpenRequestId((id) => id + 1)
       } else {
@@ -335,8 +333,7 @@ export const Composer = memo(function Composer({
     }
     if (
       intent !== 'steer'
-      && onCreateLongRunWorktree
-      && (onCreateNightTask || onStartLongRun)
+      && canScheduleNightTasks
       && currentImages.length === 0
       && currentUnsupportedFiles.length === 0
       && isLongRunStartRequest(draftValue)
@@ -861,19 +858,18 @@ export const Composer = memo(function Composer({
                 </div>
               ) : null}
             </div>
-            {onCreateLongRunWorktree && (onCreateNightTask || onStartLongRun) ? (
+            {canScheduleNightTasks ? (
               <LongRunPanel
                 prompt={value}
                 cwd={activeWorktreePath}
+                branch={activeWorktree?.branch ?? checkoutLabel}
                 disabled={disabled}
                 active={longRunActive}
                 model={model}
                 modelsByProvider={modelsByProvider}
                 providers={providers}
-                onCreateWorktree={onCreateLongRunWorktree}
                 onCreateTask={onCreateNightTask}
                 onQueued={() => { setValue(''); setNightTaskCommandIntent(null); setMenu(null) }}
-                onStart={onStartLongRun}
                 openRequestId={longRunOpenRequestId}
                 commandIntent={nightTaskCommandIntent}
               />
@@ -916,7 +912,7 @@ export const Composer = memo(function Composer({
       <p className="composer-note">
         {isNightTaskCommand(value)
           ? t('composer.nightTask.sendHint')
-          : onCreateLongRunWorktree && (onCreateNightTask || onStartLongRun) && isLongRunStartRequest(value)
+          : canScheduleNightTasks && isLongRunStartRequest(value)
             ? t('composer.longRun.sendHint')
           : t('composer.note', { shortName })}
       </p>

@@ -566,7 +566,7 @@ export type NightTaskStatus = (typeof NIGHT_TASK_STATUSES)[number]
  * timestamp so a task does not accidentally gain another delay after restart.
  */
 export interface NightTaskCreateOptions {
-  /** The isolated worktree prepared by the renderer before queuing the task. */
+  /** The project checkout the task works in; its fixes are committed to the branch checked out there. */
   cwd: string
   prompt: string
   mode: NightTaskMode
@@ -576,13 +576,22 @@ export interface NightTaskCreateOptions {
   repeatIntervalMs?: number
   /** Project-relative audit target used by the skill-audit workflow. */
   auditTargetPath?: string
-  budgetMs: number
+  /** The task's only budget: counted model rounds. Quota waits and failed attempts never consume one. */
   maxIterations: number
+  /** Push each round's commits to the branch's remote. */
+  autoPush?: boolean
+  /** Command that must pass before a round is committed. `null` disables it; omitted infers one from the project. */
+  verifyCommand?: string | null
   model?: string
   executionModel?: string
+  /** Legacy caps, kept for API compatibility; the UI no longer sets them. */
+  budgetMs?: number
   maxCostUsd?: number | null
   harness?: HarnessId
 }
+
+/** Whether a task's commits have reached the remote. */
+export type NightTaskPushState = 'off' | 'idle' | 'pending' | 'pushed' | 'failed'
 
 /**
  * Durable task projection sent to every renderer. The task scheduler owns
@@ -602,13 +611,23 @@ export interface NightTaskSnapshot {
   /** The next eligible execution time for scheduled and waiting tasks. */
   nextRunAt?: string
   repeatIntervalMs?: number
-  budgetMs: number
+  /** Legacy execution-time cap; absent for tasks bounded only by rounds. */
+  budgetMs?: number
   /** Time actually spent executing agent work; queued and wait time is excluded. */
   executionElapsedMs: number
   waitingQuotaMs: number
   waitingIntervalMs: number
+  /** Counted rounds so far. */
   iteration: number
   maxIterations: number
+  /** Commits the task has made on its branch. */
+  commits: number
+  autoPush: boolean
+  pushState: NightTaskPushState
+  pushError?: string
+  /** Files that already had the user's uncommitted changes, which the task edited but did not commit. */
+  skippedPaths: string[]
+  verifyCommand?: string
   costUsd: number
   inputTokens: number
   outputTokens: number

@@ -27,8 +27,8 @@ function props(overrides: Record<string, unknown> = {}) {
     skills: [],
     worktrees,
     activeWorktreePath: '/repo',
-    onCreateLongRunWorktree: vi.fn(),
-    onStartLongRun: vi.fn(),
+    nightTasksAvailable: true,
+    onCreateNightTask: vi.fn().mockResolvedValue(undefined),
     onModelChange: vi.fn(),
     onEffortChange: vi.fn(),
     onFastChange: vi.fn(),
@@ -76,6 +76,46 @@ describe('composer long-run send intercept', () => {
     expect(onSend).not.toHaveBeenCalled()
     expect(container.querySelector('[aria-label="Scheduled task"]')).not.toBeNull()
     expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toContain('我想跑长程任务')
+  })
+
+  it('turns the bedtime brief into a skill audit on the current branch, starting in two hours', async () => {
+    const onCreateNightTask = vi.fn().mockResolvedValue(undefined)
+    const project = 'D:\\Gitee\\ISO26262\\Ancoder_swFTA'
+    act(() => root.render(<Composer {...props({
+      onCreateNightTask,
+      activeWorktreePath: project,
+      worktrees: [{ path: project, name: 'Ancoder_swFTA', branch: 'master', head: 'abc123', current: true, detached: false }],
+    })} />))
+    await setDraft(container, `创建一个定时任务，两个小时后运行，任务描述：/goal 审核这个skill：${project}\\sw-fta_Task2Project，有哪些问题，将发现的问题修复，然后提交到git，然后继续审核。`)
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="Send message"]')?.click()
+    })
+
+    const panel = container.querySelector('[aria-label="Scheduled task"]')!
+    expect(panel).not.toBeNull()
+    expect(panel.textContent).toContain('Audits sw-fta_Task2Project in this project.')
+    expect(panel.textContent).toContain('on the current branch master')
+    expect(panel.textContent).not.toContain('Spend cap')
+    await act(async () => {
+      panel.querySelector<HTMLButtonElement>('.long-run-panel__submit')?.click()
+    })
+
+    expect(onCreateNightTask).toHaveBeenCalledTimes(1)
+    const options = onCreateNightTask.mock.calls[0][0]
+    expect(options).toMatchObject({
+      cwd: project,
+      mode: 'goal',
+      workflow: 'skill-audit',
+      auditTargetPath: 'sw-fta_Task2Project',
+      maxIterations: 20,
+      autoPush: true,
+      verifyCommand: null,
+    })
+    expect(options).not.toHaveProperty('budgetMs')
+    expect(options).not.toHaveProperty('maxCostUsd')
+    const delayMs = Date.parse(options.startAt) - Date.now()
+    expect(delayMs).toBeGreaterThan(119 * 60_000)
+    expect(delayMs).toBeLessThanOrEqual(120 * 60_000)
   })
 
   it('still sends ordinary prompts', async () => {

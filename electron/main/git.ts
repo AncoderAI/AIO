@@ -1,7 +1,8 @@
 import { realpathSync } from 'node:fs'
-import { basename, resolve } from 'node:path'
+import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { basename, dirname, resolve } from 'node:path'
 import type { GitDiff, GitFileChange, GitStatus, GitWorktree, ProcessOutcome } from '../../src/types/api'
-import { restrictedGitEnvironment, runProcess, type ProcessResult } from './process-utils'
+import { restrictedGitEnvironment, runProcess, userGitPushEnvironment, type ProcessResult } from './process-utils'
 import { errorMessage, requireGitPath, requireString, stripAnsi } from './validation'
 
 interface Numstat { additions: number; deletions: number }
@@ -310,6 +311,37 @@ async function rejectFilteredPaths(cwd: string, paths: readonly string[], overri
   throw new Error(`Git operation blocked because clean/smudge filters cannot run safely for: ${suffix}. Use a trusted Git client with the required filter (for example Git LFS).`)
 }
 
+export interface GitPushOutcome {
+  ok: boolean
+  /** `no-remote` and `rejected` are expected overnight outcomes, not faults. */
+  reason?: 'no-remote' | 'rejected' | 'timeout' | 'error'
+  output: string
+  remote?: string
+  ref?: string
+}
+
+const SAFE_REMOTE_NAME = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/
+
+/**
+ * Resolves where a branch is pushed from repository-scope configuration only:
+ * its configured upstream, else `origin`, else the single remote. A URL or
+ * local (`.`) upstream is not an unattended push target.
+ */
+function pushTarget(config: ReadonlyMap<string, string>, branch: string): { remote: string; ref: string } | undefined {
+  const remotes = new Set<string>()
+  for (const key of config.keys()) {
+    const name = /^remote\.(.+)\.url$/.exec(key)?.[1]
+    if (name) remotes.add(name)
+  }
+  const configured = config.get(`branch.${branch}.remote`)
+  const merge = config.get(`branch.${branch}.merge`)
+  const upstream = configured && remotes.has(configured) ? configured : undefined
+  const remote = upstream ?? (remotes.has('origin') ? 'origin' : remotes.size === 1 ? [...remotes][0] : undefined)
+  if (!remote || !SAFE_REMOTE_NAME.test(remote) || remote.includes('..')) return undefined
+  const ref = upstream && merge?.startsWith('refs/heads/') && !merge.includes('..') ? merge : `refs/heads/${branch}`
+  return { remote, ref }
+}
+
 interface RepositoryContext {
   /** Canonical, authorized repository toplevel; every follow-up command runs here. */
   cwd: string
@@ -578,19 +610,88 @@ export class GitService {
     return true
   }
 
-  async commit(cwdValue: unknown, messageValue: unknown): Promise<ProcessOutcome> {
+  /**
+   * Commits the index, or — when `pathsValue` is given — only those paths
+   * (`git commit --only`), leaving every other staged entry untouched. The
+   * unattended night-task committer uses the path form so a user's own staged
+   * work in the same checkout never rides along in a task commit.
+   */
+  async commit(cwdValue: unknown, messageValue: unknown, pathsValue?: unknown): Promise<ProcessOutcome> {
     const message = requireString(messageValue, 'commit message', { min: 1, max: 20_000, trim: true })
+    const paths = pathsValue === undefined ? undefined : this.validPaths(pathsValue)
     // No rejectFilteredPaths here on purpose: commit records already-staged
     // index content and never runs clean/smudge filters — the mutations that
     // feed the index (stage/restore/unstage) are the filter-guarded surface.
     const context = await this.withRepositoryGuards(cwdValue)
     const overrides = [...context.overrides, ...await commitIdentityOverrides(context.cwd, context.config)]
-    const result = await runGit(context.cwd, ['commit', '--no-verify', '--no-gpg-sign', '--no-status', '-m', message], { timeoutMs: 2 * 60_000, maxBytes: 64 * 1024 }, overrides)
+    const args = ['commit', '--no-verify', '--no-gpg-sign', '--no-status', '-m', message]
+    if (paths) args.push('--only', '--', ...paths)
+    const result = await runGit(context.cwd, args, { timeoutMs: 2 * 60_000, maxBytes: 64 * 1024 }, overrides)
     if (result.outputExceeded) return { ok: false, reason: 'overflow', output: 'Git commit output exceeded the safety limit; the commit result is unknown. Refresh status before retrying.' }
     if (result.timedOut) return { ok: false, reason: 'timeout', output: 'Git commit timed out; the commit result is unknown. Refresh status before retrying.' }
     const output = stripAnsi(`${result.stdout}${result.stderr}`).trim()
     if (result.code !== 0) return { ok: false, reason: 'exit', output: output || processError('Git commit', result).message }
     return { ok: true, output: output || 'Commit created.' }
+  }
+
+  /**
+   * Adds a pattern to the repository's local exclude file (`info/exclude`),
+   * which Git never commits, so task bookkeeping in a user's checkout stays
+   * out of their own `git add -A`.
+   */
+  async excludeLocally(cwdValue: unknown, pattern: string): Promise<void> {
+    if (!/^[\w.-]+\/?$/.test(pattern)) throw new TypeError('Invalid exclude pattern')
+    const { cwd } = await this.withRepositoryGuards(cwdValue)
+    const result = await runGit(cwd, ['rev-parse', '--git-path', 'info/exclude'], { timeoutMs: 5_000, maxBytes: 64 * 1024 })
+    requireProcessSuccess('Git exclude path inspection', result)
+    const path = resolve(cwd, result.stdout.trim())
+    let text = ''
+    try { text = await readFile(path, 'utf8') } catch { /* created below */ }
+    if (text.split(/\r?\n/).some((line) => line.trim() === pattern)) return
+    await mkdir(dirname(path), { recursive: true })
+    await appendFile(path, `${text && !text.endsWith('\n') ? '\n' : ''}${pattern}\n`, 'utf8')
+  }
+
+  /** True when `ancestorValue` is reachable from `descendantValue` (a fast-forward, never a rewrite). */
+  async isAncestor(cwdValue: unknown, ancestorValue: unknown, descendantValue: unknown): Promise<boolean> {
+    const ancestor = GitService.requireCommitish(ancestorValue, 'ancestor')
+    const descendant = GitService.requireCommitish(descendantValue, 'descendant')
+    const { cwd } = await this.withRepositoryGuards(cwdValue)
+    const result = await runGit(cwd, ['merge-base', '--is-ancestor', ancestor, descendant], { timeoutMs: 10_000, maxBytes: 64 * 1024 })
+    if (result.code === 1 && !result.timedOut && !result.outputExceeded) return false
+    requireProcessSuccess('Git ancestry check', result)
+    return true
+  }
+
+  /**
+   * Pushes a local branch to its upstream (or to `origin`/the only remote
+   * under the same branch name). Never forces: a diverged remote is reported
+   * as a rejection and the commits simply stay local. This is the only Git
+   * call that authenticates as the user, so it alone uses the user's Git
+   * configuration and SSH agent; prompts stay disabled and hooks stay off.
+   */
+  async pushBranch(cwdValue: unknown, branchValue: unknown): Promise<GitPushOutcome> {
+    const branch = requireString(branchValue, 'branch', { min: 1, max: 255, trim: true })
+    const { cwd, config } = await this.withRepositoryGuards(cwdValue)
+    const check = await runGit(cwd, ['check-ref-format', '--branch', branch], { timeoutMs: 5_000, maxBytes: 64 * 1024 })
+    if (check.code !== 0 || check.timedOut || branch.startsWith('-')) throw new TypeError('Invalid branch name')
+    const target = pushTarget(config, branch)
+    if (!target) return { ok: false, reason: 'no-remote', output: 'No Git remote is configured for this branch; the commits stay local.' }
+    const result = await runProcess('git', hardenedGitArgs(['push', '--no-verify', '--porcelain', target.remote, `refs/heads/${branch}:${target.ref}`]), {
+      cwd,
+      timeoutMs: 2 * 60_000,
+      maxBytes: 256 * 1024,
+      env: userGitPushEnvironment(),
+    })
+    const output = stripAnsi(`${result.stdout}\n${result.stderr}`).trim().slice(-GIT_ERROR_LIMIT)
+    const destination = `${target.remote} ${target.ref.replace(/^refs\/heads\//, '')}`
+    if (result.timedOut) return { ok: false, reason: 'timeout', output: `Git push to ${destination} timed out; the commits stay local.`, remote: target.remote, ref: target.ref }
+    if (result.outputExceeded) return { ok: false, reason: 'error', output: `Git push to ${destination} produced too much output; its result is unknown.`, remote: target.remote, ref: target.ref }
+    if (result.code !== 0) {
+      const rejected = /\[rejected\]|non-fast-forward|fetch first|\[remote rejected\]/i.test(output)
+      return { ok: false, reason: rejected ? 'rejected' : 'error', output: output || `Git push to ${destination} failed (exit ${result.code})`, remote: target.remote, ref: target.ref }
+    }
+    return { ok: true, output: output || `Pushed to ${destination}.`, remote: target.remote, ref: target.ref }
   }
 
   private async repositoryCwd(value: string): Promise<string> {

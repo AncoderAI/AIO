@@ -673,7 +673,7 @@ async function bootstrap(): Promise<void> {
   await longRun.restore()
   const nightTasks = new NightTaskService(ompManager, git, {
     storagePath: join(userDataPath, 'night-tasks-v1.json'),
-    playbookPath: join(ompSkillsPackagePath, 'long-run', 'iteration-playbook.md'),
+    playbookPath: join(ompSkillsPackagePath, 'long-run', 'night-goal-playbook.md'),
     auditPlaybookPath: join(ompSkillsPackagePath, 'long-run', 'audit-playbook.md'),
     quota: new OmpQuotaService(ompExecutable),
     renameSession: (path, title) => ompManager.renameForSession(path, title),

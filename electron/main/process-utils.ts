@@ -303,6 +303,38 @@ export function restrictedGitEnvironment(): NodeJS.ProcessEnv {
   return env
 }
 
+/**
+ * Environment for the one Git operation that must authenticate as the user:
+ * an unattended task's push of its own branch. Unlike
+ * `restrictedGitEnvironment`, the user's global/system Git configuration
+ * (credential helper, proxy, SSH command) and SSH agent stay visible, because
+ * that is exactly what `git push` in the user's own terminal would use. Provider
+ * tokens and every other unlisted variable are still dropped, and prompts stay
+ * disabled so a missing credential fails instead of hanging overnight.
+ */
+export function userGitPushEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    LANG: 'C',
+    LC_ALL: 'C',
+    NO_COLOR: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GCM_INTERACTIVE: 'never',
+    GIT_PAGER: 'cat',
+    PAGER: 'cat',
+  }
+  const shared = ['PATH', 'HOME', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID', 'GIT_SSH', 'GIT_SSH_COMMAND',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy']
+  const platform = process.platform === 'win32'
+    ? ['Path', 'SystemRoot', 'WINDIR', 'ComSpec', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+      'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME']
+    : ['TMPDIR', 'USER', 'LOGNAME', 'XDG_CONFIG_HOME']
+  for (const key of [...shared, ...platform]) {
+    const value = process.env[key]
+    if (value !== undefined) env[key] = value
+  }
+  return env
+}
+
 export function isAbsolutePathForPlatform(value: string, platform = process.platform): boolean {
   return platform === 'win32' ? win32.isAbsolute(value) : posix.isAbsolute(value)
 }

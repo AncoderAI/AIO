@@ -1,6 +1,6 @@
 import { ChevronDown, CirclePause, FileText, FolderOpen, Hourglass, Play, RefreshCw, X } from 'lucide-react'
 import { useState } from 'react'
-import type { NightTaskSnapshot, NightTaskStatus } from '@/types/api'
+import type { NightTaskPushState, NightTaskSnapshot, NightTaskStatus } from '@/types/api'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 
 interface NightTaskListProps {
@@ -26,6 +26,13 @@ const STATUS_KEYS: Record<NightTaskStatus, MessageKey> = {
   completed: 'nightTasks.status.completed',
   budget_exhausted: 'nightTasks.status.budgetExhausted',
   cancelled: 'nightTasks.status.cancelled',
+}
+
+const PUSH_KEYS: Record<Exclude<NightTaskPushState, 'idle'>, MessageKey> = {
+  off: 'nightTasks.push.off',
+  pending: 'nightTasks.push.pending',
+  pushed: 'nightTasks.push.pushed',
+  failed: 'nightTasks.push.failed',
 }
 
 const TERMINAL = new Set<NightTaskStatus>(['completed', 'budget_exhausted', 'cancelled'])
@@ -75,6 +82,8 @@ export function NightTaskList({ tasks, onPause, onResume, onCancel, onRecheckQuo
               <div className="night-task-card__meta">
                 <span>{task.mode === 'goal' ? t('nightTasks.modeGoal') : task.mode === 'loop' ? t('nightTasks.modeLoop') : t('nightTasks.modeIntervalLoop')}</span>
                 <span>{task.workflow === 'skill-audit' ? t('nightTasks.workflowSkillAudit') : t('nightTasks.workflowGeneral')}</span>
+                <span>{t('nightTasks.rounds', { iteration: task.iteration, max: task.maxIterations })}</span>
+                {task.commits > 0 ? <span>{t('nightTasks.commits', { count: task.commits, branch: task.branch })}{task.pushState !== 'idle' ? ` · ${t(PUSH_KEYS[task.pushState])}` : ''}</span> : null}
                 <span>{t('nightTasks.execution', { time: formatDuration(task.executionElapsedMs) })}</span>
                 {nextRun ? <span>{t('nightTasks.nextRun', { time: nextRun })}</span> : null}
                 {task.status === 'waiting_quota' && task.waitingQuotaMs > 0 ? <span>{t('nightTasks.waitingQuota', { time: formatDuration(task.waitingQuotaMs) })}</span> : null}
@@ -82,6 +91,8 @@ export function NightTaskList({ tasks, onPause, onResume, onCancel, onRecheckQuo
               </div>
               {task.currentPhase ? <small className="night-task-card__phase">{task.currentPhase}</small> : null}
               {task.latestError ? <small className="night-task-card__error" title={task.latestError}>{task.latestError}</small> : null}
+              {task.pushState === 'failed' && task.pushError ? <small className="night-task-card__error" title={task.pushError}>{t('nightTasks.pushError', { error: task.pushError })}</small> : null}
+              {task.skippedPaths.length ? <small className="night-task-card__error" title={task.skippedPaths.join('\n')}>{t('nightTasks.skipped', { paths: task.skippedPaths.slice(0, 3).join(', ') + (task.skippedPaths.length > 3 ? ' …' : '') })}</small> : null}
             </div>
             <div className="night-task-card__actions">
               {onRevealWorktree ? <button type="button" title={t('nightTasks.openWorktree')} aria-label={t('nightTasks.openWorktree')} onClick={() => onRevealWorktree(task.worktreePath || task.cwd)}><FolderOpen size={13} /></button> : null}

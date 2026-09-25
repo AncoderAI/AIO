@@ -464,7 +464,7 @@ test.describe('Prime Work desktop smoke', () => {
       return { type: typeof prime, groups: prime ? Object.keys(prime).sort() : [] }
     })
     expect(bridge.type).toBe('object')
-    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'git', 'longRun', 'plugins', 'projects', 'providers', 'sessions', 'settings', 'skillRuns', 'terminal', 'updates'])
+    expect(bridge.groups).toEqual(['agent', 'app', 'browser', 'diagnostics', 'git', 'longRun', 'plugins', 'projects', 'providers', 'sessions', 'settings', 'skillRuns', 'terminal', 'updates'])
     const updateMenu = await app!.evaluate(({ Menu }) => {
       const parents = Menu.getApplicationMenu()?.items ?? []
       const parent = parents.find((item) => item.submenu?.items.some((child) => child.label === 'Check for Updates…'))
@@ -607,7 +607,7 @@ test.describe('Prime Work desktop smoke', () => {
     await expect.poll(() => existsSync(join(fixtureRoot, 'omp-runtime-args.json'))).toBe(true)
   })
 
-  test('opens the long-run task panel from the OMP composer with working form validation', async () => {
+  test('opens the night-task panel from the OMP composer with working form validation', async () => {
     // _electron.launch() does not honor the app's own 1440x920 default (see
     // mainWindowChromeOptions), and with the sidebar and inspector both open
     // the conversation column can still fall under the responsive breakpoint
@@ -627,28 +627,23 @@ test.describe('Prime Work desktop smoke', () => {
     // just as much a real assertion that the panel opens end-to-end.
     const trigger = page.locator('.long-run-panel__trigger')
     await expect(trigger).toBeEnabled({ timeout: 15_000 })
-    await expect(trigger).toHaveAttribute('aria-label', 'Configure a long-running task')
+    await expect(trigger).toHaveAttribute('aria-label', 'Configure a scheduled unattended task')
     await trigger.click()
 
     const panel = page.locator('.long-run-panel__menu')
     await expect(panel).toBeVisible()
-    await expect(panel).toHaveAttribute('aria-label', 'Long-running task')
-    await expect(panel.getByText('Duration', { exact: true })).toBeVisible()
-    await expect(panel.getByText('Max iterations', { exact: true })).toBeVisible()
-    await expect(panel.getByText('Spend cap (USD)', { exact: true })).toBeVisible()
+    await expect(panel).toHaveAttribute('aria-label', 'Scheduled task')
+    // Rounds are the only budget: no duration or spend cap, and no worktree.
+    await expect(panel.getByText('Max rounds', { exact: true })).toBeVisible()
+    await expect(panel.getByText('Check before each commit', { exact: true })).toBeVisible()
     await expect(panel.getByText('Execution model', { exact: true })).toBeVisible()
-    await expect(panel.getByText(/Stops by /)).toBeVisible()
-    await expect(panel.getByText('Where to run', { exact: true })).toBeVisible()
-
-    // Verification is inferred by the main process, never typed: the panel only
-    // reports what the probe settled on, and the task starts on the composer's
-    // prompt alone.
-    const verify = panel.locator('.long-run-panel__verify')
-    await expect(verify).toBeVisible()
-    await expect(verify).not.toHaveText(/Checking how this project/)
+    await expect(panel.getByText('Push each commit to the remote', { exact: true })).toBeVisible()
+    await expect(panel.getByText('Duration', { exact: true })).toHaveCount(0)
+    await expect(panel.getByText('Spend cap (USD)', { exact: true })).toHaveCount(0)
+    await expect(panel.locator('.long-run-panel__where')).toContainText('on the current branch')
 
     const startButton = panel.locator('.long-run-panel__submit')
-    await expect(startButton).toHaveText('Start long-run task')
+    await expect(startButton).toHaveText('Queue task')
     await expect(startButton).toBeEnabled()
 
     // Closing and reopening must not leave a second popover mounted underneath.
@@ -1267,10 +1262,13 @@ test.describe('Prime Work desktop smoke', () => {
     const composer = page.getByRole('combobox', { name: 'Message OMP' })
     await composer.fill('/')
     const options = page.locator('.composer-menu').getByRole('option')
-    await expect(options).toHaveCount(4)
+    // /goal, /loop, /review, /plan, /compact, /status
+    await expect(options).toHaveCount(6)
     await expect(composer).toHaveAttribute('aria-expanded', 'true')
     await page.keyboard.press('ArrowDown')
-    await expect(options.nth(1)).toHaveAttribute('aria-selected', 'true')
+    await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('ArrowDown')
+    await expect(options.nth(3)).toHaveAttribute('aria-selected', 'true')
     await page.keyboard.press('Enter')
     await expect(composer).toHaveValue('/plan ')
     await expect(composer).toHaveAttribute('aria-expanded', 'false')

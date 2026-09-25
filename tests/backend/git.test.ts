@@ -400,3 +400,39 @@ printf 'mutated by filter\n'
     await expect(service.commitsSince(cwd, 'not-a-commit')).rejects.toThrow(/commit hex id/)
   })
 })
+
+describe('GitService unattended commit and push', () => {
+  it('commits only the named paths, leaving other staged work in the index', async () => {
+    const cwd = repository('prime-work-git-only-')
+    const service = new GitService(async (candidate) => candidate)
+    writeFileSync(join(cwd, 'user.txt'), 'user\n'); git(cwd, 'add', 'user.txt')
+    writeFileSync(join(cwd, 'task.txt'), 'task\n')
+    await service.stage(cwd, ['task.txt'])
+    expect((await service.commit(cwd, 'task only', ['task.txt'])).ok).toBe(true)
+    expect(spawnSync('git', ['show', '--name-only', '--format=', 'HEAD'], { cwd, encoding: 'utf8' }).stdout.trim()).toBe('task.txt')
+    expect(spawnSync('git', ['diff', '--cached', '--name-only'], { cwd, encoding: 'utf8' }).stdout.trim()).toBe('user.txt')
+  }, 15_000)
+
+  it('pushes to the upstream branch, reports a missing remote, and never forces', async () => {
+    const cwd = repository('prime-work-git-push-')
+    const service = new GitService(async (candidate) => candidate)
+    const branch = spawnSync('git', ['symbolic-ref', '--short', 'HEAD'], { cwd, encoding: 'utf8' }).stdout.trim()
+    expect(await service.pushBranch(cwd, branch)).toMatchObject({ ok: false, reason: 'no-remote' })
+
+    const remote = mkdtempSync(join(tmpdir(), 'prime-work-git-remote-')); dirs.push(remote)
+    git(remote, 'init', '-q', '--bare')
+    git(cwd, 'remote', 'add', 'upstream', remote)
+    git(cwd, 'push', '-q', '-u', 'upstream', `${branch}:published`)
+    writeFileSync(join(cwd, 'file.txt'), 'base\nnext\n'); git(cwd, 'commit', '-qam', 'next')
+    const pushed = await service.pushBranch(cwd, branch)
+    expect(pushed).toMatchObject({ ok: true, remote: 'upstream', ref: 'refs/heads/published' })
+    const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).stdout.trim()
+    expect(spawnSync('git', ['rev-parse', 'published'], { cwd: remote, encoding: 'utf8' }).stdout.trim()).toBe(head)
+
+    git(cwd, 'reset', '-q', '--hard', 'HEAD~1')
+    writeFileSync(join(cwd, 'file.txt'), 'base\ndiverged\n'); git(cwd, 'commit', '-qam', 'diverged')
+    expect(await service.pushBranch(cwd, branch)).toMatchObject({ ok: false, reason: 'rejected' })
+    expect(spawnSync('git', ['rev-parse', 'published'], { cwd: remote, encoding: 'utf8' }).stdout.trim()).toBe(head)
+    expect(await service.isAncestor(cwd, head, spawnSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).stdout.trim())).toBe(false)
+  }, 30_000)
+})
