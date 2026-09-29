@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import type { Dirent } from 'node:fs'
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { Notification, powerSaveBlocker } from 'electron'
 import type {
@@ -26,8 +27,13 @@ const MIN_ITERATIONS = 1
 const MAX_ITERATIONS = 200
 const DEFAULT_MAX_ITERATIONS = 20
 const MAX_COST_USD = 10_000
-/** One round may write tests, run them, and spawn a reviewer subagent per finding. */
-const ITERATION_TIMEOUT_MS = 30 * 60_000
+/**
+ * One round may run a whole skill or procedure end to end, write tests, run
+ * them, and spawn a reviewer subagent per finding. A full skill run alone can
+ * take close to half an hour, and a round cut short invites the next one to
+ * skip steps, so this is a hang guard rather than a work budget.
+ */
+const ITERATION_TIMEOUT_MS = 60 * 60_000
 const VERIFY_TIMEOUT_MS = 10 * 60_000
 const MAX_TASKS = 256
 const MAX_TASK_PROMPT_CHARS = 1024 * 1024
@@ -42,6 +48,11 @@ const MAX_AUDIT_LEDGER_BYTES = 1024 * 1024
 const MAX_AUDIT_FINDINGS = 512
 const MAX_AUDIT_EVIDENCE_CHARS = 8_000
 const MAX_AUDIT_REPAIR_PATHS = 64
+const ROUND_REPORT_FILE = 'round-report.md'
+const MAX_ROUND_REPORT_BYTES = 256 * 1024
+const MAX_ROUND_REPORT_STEPS_IN_FEEDBACK = 5
+/** Beyond this many files the earlier-round write check is skipped rather than slowing every round. */
+const MAX_ROUND_HISTORY_FILES = 20_000
 /** Consecutive non-quota failures (network, 5xx, crashed runtime) tolerated before asking a person: about two hours of backoff. */
 const MAX_RETRY_ATTEMPTS = 8
 const RETRY_DELAYS_MS = [60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 30 * 60_000] as const
@@ -222,6 +233,21 @@ interface AttemptBaseline {
   dirty: Map<string, string>
   /** Paths the task already owned before the attempt. */
   owned: Set<string>
+  /** Earlier rounds' output files → size and mtime, to catch a round writing into them. */
+  roundHistory?: Map<string, string>
+}
+
+/** Where one round keeps its outputs, and whether an interrupted attempt of it left some behind. */
+interface RoundContext {
+  directory: string
+  resumingAttempt: boolean
+}
+
+interface RoundReport {
+  exists: boolean
+  checked: number
+  /** Unchecked step titles, in report order. */
+  open: string[]
 }
 
 export interface NightTaskServiceOptions {
@@ -524,6 +550,12 @@ export class NightTaskService {
         return
       }
       task.latestError = undefined
+      // A retry of the same round keeps its directory and continues that
+      // attempt; a new round always starts from an empty one.
+      const roundDir = roundDirectory(task, round)
+      await mkdir(roundDir, { recursive: true })
+      const roundContext: RoundContext = { directory: roundDir, resumingAttempt: (await readdir(roundDir)).length > 0 }
+      baseline.roundHistory = await fingerprintRoundHistory(roundsRoot(task), roundDirectoryName(round))
       cycleStartedAt = Date.now()
       const runtime = await this.manager.startUnattended(model ? { cwd: task.cwd, model } : { cwd: task.cwd }, 'yolo', {
         ...UNATTENDED_EXTRAS,
@@ -535,7 +567,7 @@ export class NightTaskService {
       if (!runtime.sessionFile) throw new Error('Long-run runtime did not report a session file')
       task.currentSessionFile = runtime.sessionFile
       if (!task.sessionFiles.includes(runtime.sessionFile)) task.sessionFiles = [...task.sessionFiles, runtime.sessionFile].slice(-MAX_SESSION_FILES)
-      const outcome = await this.executePrompt(runtimeId, iterationPrompt(task, round, baseline), this.roundTimeoutMs(task))
+      const outcome = await this.executePrompt(runtimeId, iterationPrompt(task, round, baseline, roundContext), this.roundTimeoutMs(task))
       if (this.options.renameSession) await this.options.renameSession(runtime.sessionFile, sessionTitle(task, round, outcome.kind)).catch(() => false)
       if (task.currentSessionFile) {
         task.usage = addUsage(task.usage, await readSessionUsage(task.currentSessionFile).catch(() => emptyUsage()))
@@ -701,7 +733,7 @@ export class NightTaskService {
     task.quotaModel = undefined
     task.feedback = undefined
     if (outcome.kind === 'timeout') {
-      addFeedback(task, `The previous round hit the ${Math.round(this.roundTimeoutMs(task) / 60_000)}-minute limit before it finished. Its unfinished edits are still in the checkout and were not committed; complete or revert them first, and keep each round smaller.`)
+      addFeedback(task, `The previous round hit the ${Math.round(this.roundTimeoutMs(task) / 60_000)}-minute limit before it finished. Its unfinished edits are still in the checkout and were not committed; complete or revert them first. If the work does not fit in one round, narrow what a round covers (for example, fewer targets), never the steps performed on it.`)
     }
     if (task.workflow === 'skill-audit') this.recordAuditReviewTraces(task, outcome.subagentTraces ?? [])
     await this.afterRound(task, round, baseline ?? { dirty: new Map(), owned: new Set() }, outcome.kind === 'success')
@@ -740,9 +772,11 @@ export class NightTaskService {
       madeNewCommits = true
     }
 
-    const [plan, audit] = await Promise.all([
+    const [plan, audit, report, history] = await Promise.all([
       readPlanProgress(task.cwd),
       task.workflow === 'skill-audit' ? readAuditProgress(task.cwd) : Promise.resolve(undefined),
+      readRoundReport(roundDirectory(task, round)),
+      baseline.roundHistory ? fingerprintRoundHistory(roundsRoot(task), roundDirectoryName(round)) : Promise.resolve(undefined),
     ])
     const planComplete = plan.exists && plan.total > 0 && plan.checked === plan.total
     const workflowComplete = task.workflow === 'skill-audit' ? audit?.complete === true : planComplete
@@ -779,6 +813,18 @@ export class NightTaskService {
     if (task.skippedPaths.length) {
       addFeedback(task, `These files had the user's uncommitted changes before this task, so your edits to them were not committed: ${summarizePaths(task.skippedPaths)}. Leave them alone.`)
     }
+    const touchedRounds = baseline.roundHistory && history ? changedRoundDirectories(baseline.roundHistory, history) : []
+    if (touchedRounds.length) {
+      addFeedback(task, `Round ${round} changed files in earlier rounds' directories (${summarizePaths(touchedRounds)}). Earlier rounds' outputs are read-only history: write only to your own round directory, and never resume from another round's progress or state files.`)
+    }
+    const reportPath = join(roundDirectory(task, round), ROUND_REPORT_FILE)
+    if (!report.exists) {
+      addFeedback(task, `Round ${round} did not write ${reportPath}, so nothing records which steps it actually performed.${task.mode === 'goal' ? ' The goal cannot complete until a round reports every one of its steps done.' : ''}`)
+    } else if (report.open.length) {
+      const steps = report.open.slice(0, MAX_ROUND_REPORT_STEPS_IN_FEEDBACK).join('; ')
+      const more = report.open.length > MAX_ROUND_REPORT_STEPS_IN_FEEDBACK ? ` and ${report.open.length - MAX_ROUND_REPORT_STEPS_IN_FEEDBACK} more` : ''
+      addFeedback(task, `Round ${round} ended with steps its report leaves unfinished: ${steps}${more}. ${task.mode === 'goal' ? 'The work they belong to is not done: finish those steps in full, reopening the item in the plan or ledger if it was checked off.' : 'Treat that round\'s results as incomplete; this round runs its own cycle in full.'}`)
+    }
 
     const planMarker = plan.exists ? `${plan.checked}/${plan.total}` : undefined
     const planChanged = planMarker !== task.planMarker
@@ -789,14 +835,16 @@ export class NightTaskService {
     const progressed = madeNewCommits || task.ownedPaths.length > 0 || planChanged || auditProgressChanged
     task.noProgressStreak = progressed ? 0 : task.noProgressStreak + 1
 
-    if (task.mode === 'goal' && workflowComplete && verificationPassed && task.ownedPaths.length === 0) {
+    // A checked-off plan is the agent's own claim; the round that closes the
+    // goal must also account for every step it set out to do.
+    if (task.mode === 'goal' && workflowComplete && roundReportComplete(report) && verificationPassed && task.ownedPaths.length === 0) {
       this.finish(task, 'completed', 'completed')
       return
     }
     if (task.noProgressStreak >= NO_PROGRESS_LIMIT) {
       if (task.mode === 'goal') {
         // A goal stops only when it is met or out of rounds. A stall is a nudge, not a stop.
-        addFeedback(task, `The last ${task.noProgressStreak} rounds made no durable progress. If the goal is already met, ${task.workflow === 'skill-audit' ? 'write `Audit complete: yes` in .ancoder/night-audit.md' : 'check off the remaining items in .ancoder/plan.md'} now; otherwise take a different approach.`)
+        addFeedback(task, `The last ${task.noProgressStreak} rounds made no durable progress. If the remaining work is genuinely done and you can cite its evidence, ${task.workflow === 'skill-audit' ? 'write `Audit complete: yes` in .ancoder/night-audit.md' : 'check off the remaining items in .ancoder/plan.md'}; otherwise take a different approach. Never mark work done that no round actually performed.`)
       } else if (task.workflow === 'skill-audit') {
         task.latestError ??= 'The audit made no new coverage or finding-state progress for three complete rounds.'
         this.finish(task, 'completed', 'no-progress')
@@ -1243,6 +1291,7 @@ function snapshot(task: TaskRecord): NightTaskSnapshot {
     model: task.model,
     executionModel: task.executionModel,
     currentSessionFile: task.currentSessionFile,
+    roundDirectory: latestRoundDirectory(task),
     currentPhase: phaseForTask(task),
     latestError: task.latestError,
     auditTargetPath: task.auditTargetPath,
@@ -1307,22 +1356,44 @@ function modelForIteration(task: Pick<TaskRecord, 'model' | 'executionModel'>, r
   return round <= 1 ? task.model : task.executionModel ?? task.model
 }
 
-function iterationPrompt(task: TaskRecord, round: number, baseline: AttemptBaseline): string {
-  const scheduling = task.mode === 'interval-loop'
-    ? `This is scheduled round ${round} of at most ${task.maxIterations}; finish exactly one safe audit or implementation unit, then stop.`
-    : `This is unattended round ${round} of at most ${task.maxIterations}; make one safe, durable unit of progress, then stop.`
+/**
+ * The per-round instructions. Every round is a fresh runtime that knows only
+ * this text and the checkout, so it carries no round cap or "do as little as
+ * possible" framing: the scope of a round is set here, and the steps within
+ * it are never negotiable.
+ */
+function iterationPrompt(task: TaskRecord, round: number, baseline: AttemptBaseline, context: RoundContext): string {
   const userFiles = [...baseline.dirty.keys()].filter((path) => !baseline.owned.has(path) && !isRuntimePath(path))
   const protectedFiles = userFiles.length
     ? `\n\nThese files already had the user's own uncommitted changes before this task. Do not edit them: ${userFiles.slice(0, MAX_PROTECTED_PATHS_IN_PROMPT).join(', ')}${userFiles.length > MAX_PROTECTED_PATHS_IN_PROMPT ? ` and ${userFiles.length - MAX_PROTECTED_PATHS_IN_PROMPT} more` : ''}.`
     : ''
   const verification = task.verifyCommand ? `runs \`${task.verifyCommand}\` and, if it passes, ` : ''
   const git = `You are working directly in the user's checkout at ${task.cwd}, on branch ${task.branch}. Do not stage, commit, push, switch branches, or rewrite Git history, even if the task description asks you to commit: after this round AncoderWork ${verification}commits your changes to ${task.branch}${task.autoPush ? ' and pushes them' : ''}. Write a concise commit message for this round's change to .ancoder/commit-message.txt (a subject line under 72 characters, optionally a blank line and a short body). Files under .ancoder/ are task state and are never committed.${protectedFiles}`
+  const rules = roundRules(context)
   const feedback = task.feedback ? `\n\nNotes from the previous round:\n${task.feedback}` : ''
   if (task.workflow === 'skill-audit') {
     const target = task.auditTargetPath ? `Audit target (relative to the checkout): ${task.auditTargetPath}` : 'Audit the target described in the task.'
-    return `The persistent task objective is:\n\n${task.prompt}\n\n${target}\n\n${scheduling}\n\n${git}\n\nUse .ancoder/night-audit.md as the durable audit ledger. Record every suspected issue in its own section headed \`Issue ID: ISSUE-<number>\`. Where practical, write a test case that demonstrates the issue. For every suspected issue, call a separate native OMP task subagent using the named night-audit-reviewer agent; its task text must contain the exact marker AUDIT_ISSUE_ID: ISSUE-<number> and it must return the agent's declared structured result. The reviewer independently reproduces and classifies the finding (it may run tests, but does not edit files). Repair only issues the reviewer confirmed, keep each repair minimal, and run the relevant tests. Record the reviewer's verdict and your test evidence in the issue section. When the stated audit scope is fully covered, write \`Audit complete: yes\` in the ledger. Do not claim broad standards compliance; report only the evidence you actually collected.${feedback}`
+    return `The persistent task objective is:\n\n${task.prompt}\n\n${target}\n\nThis is round ${round} of an unattended skill audit. Cover one audit area, or repair one confirmed issue, completely, then stop.\n\n${git}\n\n${rules}\n\nUse .ancoder/night-audit.md as the durable audit ledger. Record every suspected issue in its own section headed \`Issue ID: ISSUE-<number>\`. Where practical, write a test case that demonstrates the issue. For every suspected issue, call a separate native OMP task subagent using the named night-audit-reviewer agent; its task text must contain the exact marker AUDIT_ISSUE_ID: ISSUE-<number> and it must return the agent's declared structured result. The reviewer independently reproduces and classifies the finding (it may run tests, but does not edit files). Repair only issues the reviewer confirmed, keep each repair minimal, and run the relevant tests. Record the reviewer's verdict and your test evidence in the issue section. When the stated audit scope is fully covered, write \`Audit complete: yes\` in the ledger. Do not claim broad standards compliance; report only the evidence you actually collected.${feedback}`
   }
-  return `The task is:\n\n${task.prompt}\n\n${scheduling}\n\n${git}\n\nRead .ancoder/plan.md. If it does not exist, write a checklist of small, independently verifiable steps that together reach the goal (\`- [ ] \` items) and stop. Otherwise complete only the first unchecked item, run the relevant tests, check the item off only when it is actually done, and stop. When every item is checked, the goal is complete. Do not ask questions; this task is unattended.${feedback}`
+  if (task.mode === 'goal') {
+    return `The task is:\n\n${task.prompt}\n\nThis is round ${round} of an unattended goal task. Complete one item of the plan in full, then stop.\n\n${git}\n\n${rules}\n\nRead .ancoder/plan.md. If it does not exist, write a checklist of independently verifiable items that together reach the goal (\`- [ ] \` items) and stop. Size each item so one round can finish it: one run of a skill or other multi-step procedure is a single item, from its first step to its last, and is never split across items or rounds. Otherwise complete the first unchecked item in full, run the relevant tests, check it off only when it is actually done, and stop. When every item is checked, the goal is complete. Do not ask questions; this task is unattended.${feedback}`
+  }
+  const scheduled = task.mode === 'interval-loop' ? 'scheduled ' : ''
+  return `The task is:\n\n${task.prompt}\n\nThis is ${scheduled}round ${round} of an unattended loop task. Run one complete cycle of the task, then stop.\n\n${git}\n\n${rules}\n\nEach round is one complete, independent cycle: carry out the whole task, from its first step to its last. Earlier cycles are history, not progress. Run every step again in this round, including any skill the task uses, and write its outputs to this round's directory. Fixes that earlier rounds committed are already in the checkout. Do not use .ancoder/plan.md. Do not ask questions; this task is unattended.${feedback}`
+}
+
+/** Output isolation, step completeness, and the round report: the same for every workflow. */
+function roundRules(context: RoundContext): string {
+  const resuming = context.resumingAttempt
+    ? '\n\nThis directory already holds files from an interrupted attempt of this same round. Continue that attempt, re-checking which of its steps are really finished.'
+    : ''
+  return `Round directory: ${context.directory}
+
+This directory belongs to this round alone. Everything the round produces as output goes under it: generated reports and files, logs, intermediate results, and any progress or state files a skill or tool keeps. When a skill or tool takes an output directory, give it this directory or a subdirectory of it, never a fixed or shared location. Changes to the project itself (source, skills, tests) still go where they belong in the checkout. The other round-* folders beside it belong to earlier rounds and are read-only history. You may read them to compare results, but never write into them, and never resume from, continue, or copy their progress or state files. A step is done only if this round did it.${resuming}
+
+Carry out every step the task defines, and every step of any skill, playbook, or procedure it tells you to use, completely and in order. Do not skip, merge, sample, or shorten steps. Do not substitute an earlier result or an estimate for a step's actual work, and do not mark a step done without its evidence. If the work is too large for one round, narrow what the round covers (for example, fewer targets), never the steps performed on it. If your context is compacted or you lose track, re-read the task, the skill's instructions, and your round report before continuing.
+
+Keep ${join(context.directory, ROUND_REPORT_FILE)} current while you work. Before starting, list the steps this round will perform (the task's steps and the stages of any skill it runs) as \`- [ ] \` items, in order. Change an item to \`- [x] \` only once it is done, and add its evidence: files written, commands run, and what they showed. If a step cannot be finished, leave it unchecked and say why. AncoderWork reads this report after the round, and a goal cannot complete while the latest round's report is missing or has unchecked steps.`
 }
 
 function sessionTitle(task: TaskRecord, round: number, outcome: PromptExecutionKind): string {
@@ -1426,6 +1497,78 @@ function classifyThrownError(error: unknown): PromptExecutionOutcome { const mes
 /** Task bookkeeping (`.ancoder/`, at any depth) is never attributed to or committed by a task. */
 function isRuntimePath(path: string): boolean {
   return /(?:^|\/)\.ancoder(?:\/|$)/.test(path.replace(/\\/g, '/'))
+}
+
+/**
+ * Each counted round writes its outputs to its own directory under
+ * `.ancoder/` (never committed), so no round can resume, overwrite, or mix
+ * with another round's results.
+ */
+function roundsRoot(task: Pick<TaskRecord, 'cwd' | 'taskId'>): string {
+  return join(task.cwd, '.ancoder', 'rounds', task.taskId.slice(0, 8))
+}
+
+function roundDirectoryName(round: number): string {
+  return `round-${String(round).padStart(3, '0')}`
+}
+
+function roundDirectory(task: Pick<TaskRecord, 'cwd' | 'taskId'>, round: number): string {
+  return join(roundsRoot(task), roundDirectoryName(round))
+}
+
+/** The round whose outputs the task card links to: the running one, else the last counted one. */
+function latestRoundDirectory(task: TaskRecord): string | undefined {
+  const round = task.status === 'running' ? task.iteration + 1 : task.iteration
+  return round > 0 ? roundDirectory(task, round) : undefined
+}
+
+/** `round-NNN/relative/path` → size and mtime for every file outside the current round's directory. */
+async function fingerprintRoundHistory(root: string, currentRound: string): Promise<Map<string, string> | undefined> {
+  const prints = new Map<string, string>()
+  let rounds: Dirent[]
+  try { rounds = await readdir(root, { withFileTypes: true }) } catch { return prints }
+  const pending = rounds.filter((entry) => entry.isDirectory() && entry.name !== currentRound).map((entry) => entry.name)
+  while (pending.length) {
+    const relative = pending.pop()!
+    let entries: Dirent[]
+    try { entries = await readdir(join(root, relative), { withFileTypes: true }) } catch { continue }
+    for (const entry of entries) {
+      const path = `${relative}/${entry.name}`
+      if (entry.isDirectory()) { pending.push(path); continue }
+      if (!entry.isFile()) continue
+      const info = await stat(join(root, path)).catch(() => undefined)
+      if (!info) continue
+      prints.set(path, `${info.size}:${Math.trunc(info.mtimeMs)}`)
+      if (prints.size > MAX_ROUND_HISTORY_FILES) return undefined
+    }
+  }
+  return prints
+}
+
+/** Earlier round directories with a file added, removed, or rewritten. */
+function changedRoundDirectories(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string[] {
+  const changed = new Set<string>()
+  for (const [path, print] of after) if (before.get(path) !== print) changed.add(path.split('/')[0])
+  for (const path of before.keys()) if (!after.has(path)) changed.add(path.split('/')[0])
+  return [...changed].sort()
+}
+
+/** Reads the round's own step checklist; absence means the round left no record of what it did. */
+async function readRoundReport(directory: string): Promise<RoundReport> {
+  let text: string
+  try { text = await readFile(join(directory, ROUND_REPORT_FILE), 'utf8') } catch { return { exists: false, checked: 0, open: [] } }
+  if (Buffer.byteLength(text) > MAX_ROUND_REPORT_BYTES) text = text.slice(0, MAX_ROUND_REPORT_BYTES)
+  let checked = 0
+  const open: string[] = []
+  for (const match of text.matchAll(/^\s*[-*]\s*\[([ xX])\]\s*(.*)$/gm)) {
+    if (match[1] === ' ') open.push(match[2].trim().slice(0, 160) || '(untitled step)')
+    else checked += 1
+  }
+  return { exists: true, checked, open }
+}
+
+function roundReportComplete(report: RoundReport): boolean {
+  return report.exists && report.checked > 0 && report.open.length === 0
 }
 
 function summarizePaths(paths: readonly string[]): string {

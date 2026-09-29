@@ -36,7 +36,18 @@ command and a short output summary in the issue section. An inconclusive
 result stays in the ledger for a later round; do not turn it into a defect by
 assumption, and do not repair a rejected one.
 
+Every round has its own round directory, named in its instructions. Put the
+round's outputs there — including everything produced by running the audited
+skill, and any progress or state files it keeps — and give it to the skill as
+its output directory. Earlier rounds' directories are read-only history: never
+write into them or resume from their progress files. When the audit runs the
+skill or another procedure, run every one of its steps in order; do not skip,
+sample, or shorten them to save time, and narrow the area instead if the round
+cannot cover it. Keep `round-report.md` in the round directory current: list
+the round's steps as `- [ ] ` items before starting and check each one only
+when it is done, with its evidence.
+
 When the stated audit scope is fully covered for a `/goal` task, record
-`Audit complete: yes` in the ledger. Work on one bounded audit area or repair
-in this round, then stop. Do not claim standards compliance beyond the evidence
-actually recorded in the ledger.
+`Audit complete: yes` in the ledger. Cover one bounded audit area or repair
+completely in this round, then stop. Do not claim standards compliance beyond
+the evidence actually recorded in the ledger.

@@ -638,6 +638,8 @@ export interface NightTaskSnapshot {
   model?: string
   executionModel?: string
   currentSessionFile?: string
+  /** Output directory of the running round, else of the last counted one; every round has its own. */
+  roundDirectory?: string
   /** The scheduler's current phase, such as the skill-audit verification step. */
   currentPhase?: string
   latestError?: string

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -54,6 +54,20 @@ interface Round {
   round: number
   prompt: string
   cwd: string
+  /** The round's own output directory, as the prompt names it. */
+  roundDir: string
+}
+
+function roundOf(prompt: string, cwd: string): Round {
+  const round = Number(/round (\d+) of an unattended/.exec(prompt)?.[1] ?? 0)
+  const roundDir = /^Round directory: (.+)$/m.exec(prompt)?.[1] ?? ''
+  return { round, prompt, cwd, roundDir }
+}
+
+/** The round's step checklist, as the round rules ask for; `open` steps stay unchecked. */
+function report(context: Round, done: string[] = ['do the work'], open: string[] = []): void {
+  mkdirSync(context.roundDir, { recursive: true })
+  writeFileSync(join(context.roundDir, 'round-report.md'), [...done.map((step) => `- [x] ${step}: evidence`), ...open.map((step) => `- [ ] ${step}`)].join('\n'))
 }
 
 type Script = (round: Round) => PromptExecutionOutcome | Promise<PromptExecutionOutcome>
@@ -68,8 +82,7 @@ function harness(cwd: string, script: Script, quota?: (model?: string) => QuotaP
       attempts += 1
       const prompt = String(message)
       prompts.push(prompt)
-      const round = Number(/round (\d+) of at most/.exec(prompt)?.[1] ?? 0)
-      return script({ round, prompt, cwd })
+      return script(roundOf(prompt, cwd))
     }),
     stop: vi.fn(async () => true),
   }
@@ -102,11 +115,13 @@ function planScript(items: number, work: (round: Round) => void): Script {
     if (!existsSync(plan)) {
       mkdirSync(join(context.cwd, '.ancoder'), { recursive: true })
       writeFileSync(plan, Array.from({ length: items }, (_, index) => `- [ ] step ${index + 1}\n`).join(''))
+      report(context, ['write the plan'])
       return { kind: 'success' }
     }
     work(context)
     const text = readFileSync(plan, 'utf8')
     writeFileSync(plan, text.replace('- [ ]', '- [x]'))
+    report(context)
     return { kind: 'success' }
   }
 }
@@ -273,6 +288,7 @@ describe('NightTaskService on the current branch', () => {
       writeFileSync(join(context.cwd, 'README.md'), calls === 2 ? 'half\n' : 'done\n')
       if (calls === 2) return { kind: 'timeout', message: 'Scheduled run timed out' }
       writeFileSync(plan, '- [x] step\n')
+      report(context)
       return { kind: 'success' }
     })
 
@@ -282,7 +298,10 @@ describe('NightTaskService on the current branch', () => {
     expect(task.status).toBe('completed')
     expect(task.iteration).toBe(3)
     expect(task.commits).toBe(1)
-    expect(prompts[2]).toContain('minute limit')
+    expect(prompts[2]).toContain('60-minute limit')
+    // A cut-short round narrows its scope next time, never its steps.
+    expect(prompts[2]).toContain('never the steps performed on it')
+    expect(prompts[2]).not.toContain('smaller')
     expect(run(cwd, 'show', 'HEAD:README.md')).toBe('done')
   }, 30_000)
 
@@ -303,7 +322,7 @@ describe('NightTaskService on the current branch', () => {
       const manager = {
         startUnattended: vi.fn(async () => ({ runtimeId: 'runtime', sessionFile: join(cwd, '.ancoder', 'session.jsonl') })),
         runPromptToCompletion: vi.fn(),
-        runPromptWithOutcome: vi.fn(async (_id: unknown, message: unknown) => script({ round: 0, prompt: String(message), cwd })),
+        runPromptWithOutcome: vi.fn(async (_id: unknown, message: unknown) => script(roundOf(String(message), cwd))),
         stop: vi.fn(async () => true),
       }
       const service = new NightTaskService(manager as never, new GitService(async (candidate) => candidate), { storagePath: join(storage, 'tasks.json') })
@@ -333,6 +352,118 @@ describe('NightTaskService on the current branch', () => {
     run(cwd, 'checkout', '-q', '--detach')
     const { service } = harness(cwd, () => ({ kind: 'success' }))
     await expect(service.create({ cwd, prompt: 'x', mode: 'goal' })).rejects.toThrow(/Check out a branch/)
+  }, 30_000)
+})
+
+describe('NightTaskService round isolation and completeness', () => {
+  it('runs every loop round as a full cycle in its own output directory that is never committed', async () => {
+    const { cwd } = repository()
+    const { service, prompts } = harness(cwd, (context) => {
+      // A skill that resumes from whatever progress it finds in its output
+      // directory would skip every step if two rounds shared one.
+      expect(readdirSync(context.roundDir)).toEqual([])
+      writeFileSync(join(context.roundDir, 'state.json'), JSON.stringify({ round: context.round, complete: true }))
+      writeFileSync(join(context.cwd, 'SKILL.md'), `skill fixed in round ${context.round}\n`)
+      report(context, ['run the skill', 'analyze the output', 'fix the skill'])
+      return { kind: 'success' }
+    })
+
+    await service.create({ cwd, prompt: 'run the skill on one module and fix what it gets wrong', mode: 'loop', maxIterations: 3, autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('budget_exhausted')
+    expect(task.iteration).toBe(3)
+    const directories = prompts.map((prompt) => roundOf(prompt, cwd).roundDir)
+    expect(new Set(directories).size).toBe(3)
+    expect(directories.map((directory) => directory.split(/[\\/]/).pop())).toEqual(['round-001', 'round-002', 'round-003'])
+    directories.forEach((directory, index) => {
+      expect(JSON.parse(readFileSync(join(directory, 'state.json'), 'utf8')).round).toBe(index + 1)
+    })
+    expect(task.roundDirectory).toBe(directories[2])
+    for (const prompt of prompts) {
+      expect(prompt).toContain('one complete, independent cycle')
+      expect(prompt).toContain('Do not use .ancoder/plan.md')
+      // The round cap never reaches the model, and nothing asks it to do less.
+      expect(prompt).not.toMatch(/at most|unit of progress|smaller/)
+    }
+    // Only the skill fix is committed; the rounds' outputs stay out of the branch.
+    expect(task.commits).toBe(3)
+    expect(run(cwd, 'log', '--name-only', '--format=', `${run(cwd, 'rev-list', '--max-parents=0', 'HEAD')}..HEAD`).split('\n').filter(Boolean)).toEqual(['SKILL.md', 'SKILL.md', 'SKILL.md'])
+  }, 30_000)
+
+  it('tells the next round when a round wrote into an earlier round\'s directory', async () => {
+    const { cwd } = repository()
+    const { service, prompts } = harness(cwd, (context) => {
+      if (context.round === 2) {
+        // Resuming the previous round's run instead of starting its own.
+        const previous = join(context.roundDir, '..', 'round-001')
+        writeFileSync(join(previous, 'state.json'), 'resumed\n')
+      } else {
+        writeFileSync(join(context.roundDir, 'state.json'), 'fresh\n')
+      }
+      report(context)
+      return { kind: 'success' }
+    })
+
+    await service.create({ cwd, prompt: 'rerun the procedure', mode: 'loop', maxIterations: 3, autoPush: false, verifyCommand: null })
+    await waitFor(service, settled)
+
+    expect(prompts[1]).not.toContain('earlier rounds\' directories (')
+    expect(prompts[2]).toContain('changed files in earlier rounds\' directories (round-001)')
+  }, 30_000)
+
+  it('keeps a retried round in the same directory and tells it to continue that attempt', async () => {
+    const { cwd } = repository()
+    let attempts = 0
+    const { service, prompts } = harness(cwd, (context) => {
+      attempts += 1
+      if (attempts === 1) {
+        writeFileSync(join(context.roundDir, 'partial.json'), '{}')
+        return { kind: 'runtime-failure', message: 'socket hang up', retryAfterMs: 1_000 }
+      }
+      report(context)
+      return { kind: 'success' }
+    })
+
+    await service.create({ cwd, prompt: 'long procedure', mode: 'loop', maxIterations: 2, autoPush: false, verifyCommand: null })
+    await waitFor(service, settled)
+
+    expect(roundOf(prompts[0], cwd).roundDir).toBe(roundOf(prompts[1], cwd).roundDir)
+    expect(prompts[0]).not.toContain('interrupted attempt of this same round')
+    expect(prompts[1]).toContain('interrupted attempt of this same round')
+    // The next counted round starts clean.
+    expect(prompts[2]).not.toContain('interrupted attempt of this same round')
+    expect(roundOf(prompts[2], cwd).roundDir).not.toBe(roundOf(prompts[1], cwd).roundDir)
+  }, 30_000)
+
+  it('does not complete a goal while the closing round reports unfinished steps or no report', async () => {
+    const { cwd } = repository()
+    let calls = 0
+    const { service, prompts } = harness(cwd, (context) => {
+      calls += 1
+      const plan = join(context.cwd, '.ancoder', 'plan.md')
+      if (calls === 1) {
+        mkdirSync(join(context.cwd, '.ancoder'), { recursive: true })
+        writeFileSync(plan, '- [ ] run the skill and fix it\n')
+        report(context, ['write the plan'])
+        return { kind: 'success' }
+      }
+      // Round 2 checks the plan off while admitting it skipped a step; round
+      // 3 claims it again without any report; round 4 does and records it all.
+      writeFileSync(plan, '- [x] run the skill and fix it\n')
+      if (calls === 2) report(context, ['run the skill'], ['analyze every function'])
+      if (calls === 4) report(context, ['run the skill', 'analyze every function', 'fix the skill'])
+      return { kind: 'success' }
+    })
+
+    await service.create({ cwd, prompt: 'improve the skill', mode: 'goal', autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('completed')
+    expect(task.iteration).toBe(4)
+    expect(prompts[2]).toContain('steps its report leaves unfinished: analyze every function')
+    expect(prompts[2]).toContain('reopening the item')
+    expect(prompts[3]).toMatch(/Round 3 did not write .*round-report\.md/)
   }, 30_000)
 })
 

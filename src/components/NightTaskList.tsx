@@ -1,4 +1,4 @@
-import { ChevronDown, CirclePause, FileText, FolderOpen, Hourglass, Play, RefreshCw, X } from 'lucide-react'
+import { ChevronDown, CirclePause, FileText, FolderOpen, FolderOutput, Hourglass, Play, RefreshCw, X } from 'lucide-react'
 import { useState } from 'react'
 import type { NightTaskPushState, NightTaskSnapshot, NightTaskStatus } from '@/types/api'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -96,6 +96,7 @@ export function NightTaskList({ tasks, onPause, onResume, onCancel, onRecheckQuo
             </div>
             <div className="night-task-card__actions">
               {onRevealWorktree ? <button type="button" title={t('nightTasks.openWorktree')} aria-label={t('nightTasks.openWorktree')} onClick={() => onRevealWorktree(task.worktreePath || task.cwd)}><FolderOpen size={13} /></button> : null}
+              {onRevealWorktree && task.roundDirectory ? <button type="button" title={t('nightTasks.openRoundOutputs')} aria-label={t('nightTasks.openRoundOutputs')} onClick={() => onRevealWorktree(task.roundDirectory!)}><FolderOutput size={13} /></button> : null}
               {onRevealLog && task.currentSessionFile ? <button type="button" title={t('nightTasks.viewLog')} aria-label={t('nightTasks.viewLog')} onClick={() => onRevealLog(task.currentSessionFile!)}><FileText size={13} /></button> : null}
               {canPause ? <button type="button" title={t('nightTasks.pause')} aria-label={t('nightTasks.pause')} onClick={() => void onPause(task.taskId)}><CirclePause size={13} /></button> : null}
               {canResume ? <button type="button" title={t('nightTasks.resume')} aria-label={t('nightTasks.resume')} onClick={() => void onResume(task.taskId)}><Play size={13} /></button> : null}
