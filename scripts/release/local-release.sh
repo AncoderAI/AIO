@@ -396,4 +396,4 @@ fi
 rm -f "$NOTES_FILE"
 
 log "完成: https://github.com/$REPO/releases/tag/$TAG"
-echo "  产物保留在 $RELEASE_STAGE（确认发布无误后可自行删除）"
+echo "  产物保留在 ${RELEASE_STAGE}（确认发布无误后可自行删除）"
