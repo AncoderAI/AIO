@@ -256,7 +256,10 @@ type MethodAuditVerdict = 'pass' | 'fail' | 'unavailable'
 interface MethodAuditResult {
   round: number
   verdict: MethodAuditVerdict
+  /** Blocking findings: results produced by a forbidden method. Any one of them fails the audit. */
   findings: string[]
+  /** Rule breaks that left the results trustworthy; reported to the next round, never blocking. */
+  advisories: string[]
 }
 
 interface RoundReport {
@@ -642,7 +645,7 @@ export class NightTaskService {
    */
   private async runMethodAudit(task: TaskRecord, round: number, context: RoundContext, model: string | undefined, roundSessionFile: string): Promise<MethodAuditResult> {
     const verdictPath = join(context.directory, METHOD_AUDIT_FILE)
-    const unavailable = (reason: string): MethodAuditResult => ({ round, verdict: 'unavailable', findings: [reason.slice(0, 500)] })
+    const unavailable = (reason: string): MethodAuditResult => ({ round, verdict: 'unavailable', findings: [reason.slice(0, 500)], advisories: [] })
     await rm(verdictPath, { force: true }).catch(() => undefined)
     const before = await this.git.status(task.cwd).catch(() => undefined)
     let auditRuntimeId: string | undefined
@@ -897,6 +900,9 @@ export class NightTaskService {
       addFeedback(task, methodAudit.verdict === 'fail'
         ? `The independent method audit of round ${round} found steps done in a way the procedure forbids, so the round's changes were not committed: ${findings}. Redo those steps with the prescribed method; a helper script may check results but must not produce them.`
         : `The independent method audit of round ${round} could not reach a verdict (${findings}), so the round's changes were not committed. They are still in the checkout.`)
+    }
+    if (allowCommit && methodAudit?.advisories.length) {
+      addFeedback(task, `The independent method audit of round ${round} noted rules that were not followed, though the results still stand: ${methodAudit.advisories.slice(0, 5).join('; ')}. Follow them this round.`)
     }
     if (verificationPassed && allowCommit && methodPassed && task.ownedPaths.length) {
       if (!await this.commitOwnedChanges(task, round)) return
@@ -1498,7 +1504,7 @@ Round directory: ${context.directory}
 Round report: ${join(context.directory, ROUND_REPORT_FILE)}
 Round session log (JSONL of every tool call the round made): ${roundSessionFile}
 
-Check how the round carried out each step against the method rules of the task and of every skill, playbook, or procedure it names. A step fails when its result was produced in a way the procedure forbids, such as a script generating conclusions the procedure says must come from reading and reasoning; helper scripts that only check, count, search, or reformat are allowed. Trust the session log over the round's own report. Write your verdict as JSON ({"verdict": "pass" | "fail", "requirements": [...], "findings": [{"step", "requirement", "evidence"}]}) to ${join(context.directory, METHOD_AUDIT_FILE)} and change nothing else.`
+Check how the round carried out each step against the method rules of the task and of every skill, playbook, or procedure it names. A step fails when its result was produced in a way the procedure forbids, such as a script generating conclusions the procedure says must come from reading and reasoning; helper scripts that only check, count, search, or reformat are allowed. Trust the session log over the round's own report. Rate each finding: "blocking" when a result was produced by a forbidden method or its evidence cannot be trusted, "advisory" when the results were still derived as prescribed but an ordering, bookkeeping, or quality rule was not followed; only blocking findings fail the audit. Write your verdict as JSON ({"verdict": "pass" | "fail", "requirements": [...], "findings": [{"severity": "blocking" | "advisory", "step", "requirement", "evidence"}]}) to ${join(context.directory, METHOD_AUDIT_FILE)} and change nothing else.`
 }
 
 /** Output isolation, step completeness, and the round report: the same for every workflow. */
@@ -1695,14 +1701,21 @@ async function readMethodAudit(path: string, round: number): Promise<MethodAudit
     const text = await readFile(path, 'utf8')
     raw = JSON.parse(text.slice(0, MAX_METHOD_AUDIT_BYTES))
   } catch {
-    return { round, verdict: 'unavailable', findings: ['The method auditor did not write a readable verdict.'] }
+    return { round, verdict: 'unavailable', findings: ['The method auditor did not write a readable verdict.'], advisories: [] }
   }
   if (!isRecord(raw) || (raw.verdict !== 'pass' && raw.verdict !== 'fail')) {
-    return { round, verdict: 'unavailable', findings: ['The method auditor wrote a verdict without "pass" or "fail".'] }
+    return { round, verdict: 'unavailable', findings: ['The method auditor wrote a verdict without "pass" or "fail".'], advisories: [] }
   }
-  const findings = (Array.isArray(raw.findings) ? raw.findings : []).slice(0, MAX_METHOD_AUDIT_FINDINGS).map(describeMethodFinding).filter((finding): finding is string => Boolean(finding))
-  // Any concrete finding outweighs a "pass" the auditor wrote next to it.
-  return { round, verdict: raw.verdict === 'fail' || findings.length ? 'fail' : 'pass', findings }
+  const entries = (Array.isArray(raw.findings) ? raw.findings : []).slice(0, MAX_METHOD_AUDIT_FINDINGS * 2)
+  // A finding without an explicit advisory rating counts as blocking.
+  const advisory = (entry: unknown) => isRecord(entry) && entry.severity === 'advisory'
+  const describe = (list: unknown[]) => list.map(describeMethodFinding).filter((finding): finding is string => Boolean(finding)).slice(0, MAX_METHOD_AUDIT_FINDINGS)
+  const findings = describe(entries.filter((entry) => !advisory(entry)))
+  const advisories = describe(entries.filter(advisory))
+  // The verdict follows the blocking findings, whatever the auditor wrote next
+  // to them. A bare "fail" with no findings at all is taken at its word.
+  const verdict = findings.length || (raw.verdict === 'fail' && !advisories.length) ? 'fail' : 'pass'
+  return { round, verdict, findings, advisories }
 }
 
 function describeMethodFinding(value: unknown): string | undefined {
@@ -1716,8 +1729,8 @@ function parseStoredMethodAudit(value: unknown): MethodAuditResult | undefined {
   if (!isRecord(value)) return undefined
   const verdict = value.verdict === 'pass' || value.verdict === 'fail' || value.verdict === 'unavailable' ? value.verdict : undefined
   if (!verdict) return undefined
-  const findings = Array.isArray(value.findings) ? value.findings.filter((entry): entry is string => typeof entry === 'string').map((entry) => entry.slice(0, 600)).slice(0, MAX_METHOD_AUDIT_FINDINGS) : []
-  return { round: nonNegativeInteger(value.round), verdict, findings }
+  const strings = (list: unknown) => Array.isArray(list) ? list.filter((entry): entry is string => typeof entry === 'string').map((entry) => entry.slice(0, 600)).slice(0, MAX_METHOD_AUDIT_FINDINGS) : []
+  return { round: nonNegativeInteger(value.round), verdict, findings: strings(value.findings), advisories: strings(value.advisories) }
 }
 
 function sameFingerprints(left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>): boolean {

@@ -569,6 +569,24 @@ describe('NightTaskService independent method audit', () => {
     expect(task.methodAudit).toEqual({ round: 2, verdict: 'pass' })
   }, 30_000)
 
+  it('commits a round whose audit found only advisory rule breaks, and passes them on', async () => {
+    const { cwd } = repository()
+    const { service, prompts } = harness(cwd, skillFix, undefined, (context) => {
+      writeFileSync(join(context.roundDir, 'method-audit.json'), JSON.stringify({
+        verdict: context.round === 1 ? 'fail' : 'pass',
+        findings: context.round === 1 ? [{ severity: 'advisory', step: 'Phase B', requirement: 'write progress before each candidate', evidence: 'all progress files written at the end' }] : [],
+      }))
+    })
+
+    await service.create({ cwd, prompt: 'bookkeeping slip', mode: 'loop', maxIterations: 2, autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.commits).toBe(2)
+    expect(prompts[1]).toContain('the results still stand')
+    expect(prompts[1]).toContain('write progress before each candidate')
+    expect(prompts[1]).not.toContain('were not committed')
+  }, 30_000)
+
   it('ignores a verdict the round wrote for itself and never commits without the auditor\'s own', async () => {
     const { cwd } = repository()
     const { service } = harness(cwd, (context) => {

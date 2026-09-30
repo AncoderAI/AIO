@@ -30,9 +30,17 @@ need it.
    Helper scripts that only check, count, search, or reformat results the
    round derived itself are allowed. Doing more than required is not a
    violation.
-4. If the procedure states no method requirements, the verdict is `pass`.
-   If you cannot tell how a step was done, say so as a finding rather than
-   assuming either way.
+4. Rate each finding:
+   - `blocking`: a result or conclusion was produced by a method the
+     procedure forbids (for example, a script generated it), or its evidence
+     was copied, invented, or taken from somewhere the procedure excludes.
+     The result itself cannot be trusted.
+   - `advisory`: the results were still derived by the prescribed method, but
+     a rule about order, bookkeeping, or progress files was not followed, or
+     the change the round made has a quality problem worth fixing.
+5. If the procedure states no method requirements, the verdict is `pass`.
+   If you cannot tell how a step was done, report that as a `blocking`
+   finding rather than assuming either way.
 
 Write the verdict file as a single JSON object:
 
@@ -41,9 +49,9 @@ Write the verdict file as a single JSON object:
   "verdict": "pass" | "fail",
   "requirements": ["<rule> (<file>:<line>)"],
   "findings": [
-    { "step": "<step>", "requirement": "<rule it breaks>", "evidence": "<what the log or files show>" }
+    { "severity": "blocking" | "advisory", "step": "<step>", "requirement": "<rule it breaks>", "evidence": "<what the log or files show>" }
   ]
 }
 ```
 
-`verdict` is `fail` whenever `findings` is non-empty.
+`verdict` is `fail` when any finding is `blocking`, and `pass` otherwise.
