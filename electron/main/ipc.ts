@@ -243,6 +243,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('long-run:resume-task', (_event, taskId) => nightTasks().resume(taskId))
   handle('long-run:cancel-task', (_event, taskId) => nightTasks().cancel(taskId))
   handle('long-run:recheck-task-quota', (_event, taskId) => nightTasks().recheckQuota(taskId))
+  handle('long-run:delete-task', (_event, taskId) => nightTasks().delete(taskId))
 
   handle('skill-runs:start', (_event, options) => services.skillRuns.start(options))
   handle('skill-runs:get', () => services.skillRuns.get())

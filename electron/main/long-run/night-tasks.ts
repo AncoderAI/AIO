@@ -410,6 +410,23 @@ export class NightTaskService {
     return snapshot(task)
   }
 
+  /**
+   * Forgets a finished task. Only its record goes: the round outputs it left
+   * under .ancoder/rounds/ and the commits it made stay in the checkout.
+   */
+  async delete(taskIdValue: unknown): Promise<void> {
+    const task = this.requireTask(taskIdValue)
+    // A cancel requested mid-round only becomes terminal once that round has
+    // wound down; until then the record still owns a runtime.
+    if (!isTerminal(task.status) || this.activeTaskId === task.taskId) {
+      throw new Error('Only a finished night task can be deleted. Cancel it first and wait for it to stop.')
+    }
+    this.tasks.delete(task.taskId)
+    if (this.heldTaskId === task.taskId) this.heldTaskId = undefined
+    await this.persistAndPublish()
+    await rm(join(task.cwd, '.ancoder', `night-task-${task.taskId}.json`), { force: true }).catch(() => undefined)
+  }
+
   async recheckQuota(taskIdValue: unknown): Promise<NightTaskSnapshot> {
     const task = this.requireTask(taskIdValue)
     if (isTerminal(task.status)) return snapshot(task)

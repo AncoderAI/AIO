@@ -443,6 +443,13 @@ export default function App() {
     if (!bridge) return
     try { replaceNightTask(await bridge.longRun.cancelTask(taskId)) } catch (error) { reportError(error) }
   }, [bridge, replaceNightTask, reportError])
+  const deleteNightTask = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try {
+      await bridge.longRun.deleteTask(taskId)
+      setNightTasks((current) => current.filter((task) => task.taskId !== taskId))
+    } catch (error) { reportError(error) }
+  }, [bridge, reportError])
   const recheckNightTaskQuota = useCallback(async (taskId: string) => {
     if (!bridge) return
     try { replaceNightTask(await bridge.longRun.recheckTaskQuota(taskId)) } catch (error) { reportError(error) }
@@ -573,6 +580,7 @@ export default function App() {
           onResume={resumeNightTask}
           onCancel={cancelNightTask}
           onRecheckQuota={recheckNightTaskQuota}
+          onDelete={deleteNightTask}
           onRevealWorktree={bridge ? revealInFileManager : undefined}
           onRevealLog={bridge ? revealInFileManager : undefined}
         />

@@ -1,4 +1,4 @@
-import { ChevronDown, CirclePause, FileText, FolderOpen, FolderOutput, Hourglass, Play, RefreshCw, X } from 'lucide-react'
+import { ChevronDown, CirclePause, FileText, FolderOpen, FolderOutput, Hourglass, Play, RefreshCw, Trash2, X } from 'lucide-react'
 import { useState } from 'react'
 import type { NightTaskPushState, NightTaskSnapshot, NightTaskStatus } from '@/types/api'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -9,6 +9,8 @@ interface NightTaskListProps {
   onResume(taskId: string): Promise<void> | void
   onCancel(taskId: string): Promise<void> | void
   onRecheckQuota(taskId: string): Promise<void> | void
+  /** Forget a finished task's record. */
+  onDelete?(taskId: string): Promise<void> | void
   onRevealWorktree?(path: string): void
   onRevealLog?(path: string): void
 }
@@ -53,7 +55,7 @@ function formatScheduledTime(value?: string): string | undefined {
   return date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
-export function NightTaskList({ tasks, onPause, onResume, onCancel, onRecheckQuota, onRevealWorktree, onRevealLog }: NightTaskListProps) {
+export function NightTaskList({ tasks, onPause, onResume, onCancel, onRecheckQuota, onDelete, onRevealWorktree, onRevealLog }: NightTaskListProps) {
   const { t } = useI18n()
   const [open, setOpen] = useState(true)
   if (!tasks.length) return null
@@ -101,6 +103,7 @@ export function NightTaskList({ tasks, onPause, onResume, onCancel, onRecheckQuo
               {canPause ? <button type="button" title={t('nightTasks.pause')} aria-label={t('nightTasks.pause')} onClick={() => void onPause(task.taskId)}><CirclePause size={13} /></button> : null}
               {canResume ? <button type="button" title={t('nightTasks.resume')} aria-label={t('nightTasks.resume')} onClick={() => void onResume(task.taskId)}><Play size={13} /></button> : null}
               {task.status === 'waiting_quota' ? <button type="button" title={t('nightTasks.recheckQuota')} aria-label={t('nightTasks.recheckQuota')} onClick={() => void onRecheckQuota(task.taskId)}><RefreshCw size={13} /></button> : null}
+              {onDelete && TERMINAL.has(task.status) ? <button type="button" className="night-task-card__cancel" title={t('nightTasks.delete')} aria-label={t('nightTasks.delete')} onClick={() => void onDelete(task.taskId)}><Trash2 size={13} /></button> : null}
               {canCancel ? <button type="button" className="night-task-card__cancel" title={t('nightTasks.cancel')} aria-label={t('nightTasks.cancel')} onClick={() => void onCancel(task.taskId)}><X size={14} /></button> : null}
             </div>
           </article>

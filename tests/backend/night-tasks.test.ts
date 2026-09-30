@@ -359,6 +359,40 @@ describe('NightTaskService on the current branch', () => {
     for (const [options] of manager.startUnattended.mock.calls as unknown as Array<[Record<string, unknown>]>) expect(options).not.toHaveProperty('model')
   }, 30_000)
 
+  it('deletes only a finished task\'s record, keeping its round outputs, and the deletion survives a restart', async () => {
+    const { cwd } = repository()
+    const storage = mkdtempSync(join(tmpdir(), 'night-task-store-')); dirs.push(storage)
+    const make = () => {
+      const manager = {
+        startUnattended: vi.fn(async () => ({ runtimeId: 'runtime', sessionFile: join(cwd, '.ancoder', 'session.jsonl') })),
+        runPromptToCompletion: vi.fn(),
+        runPromptWithOutcome: vi.fn(async (_id: unknown, message: unknown) => planScript(1, () => undefined)(roundOf(String(message), cwd))),
+        stop: vi.fn(async () => true),
+      }
+      const service = new NightTaskService(manager as never, new GitService(async (candidate) => candidate), { storagePath: join(storage, 'tasks.json') })
+      services.push(service)
+      return service
+    }
+    const service = make()
+    const later = await service.create({ cwd, prompt: 'not yet', mode: 'goal', startAt: Date.now() + 60 * 60_000, autoPush: false, verifyCommand: null })
+    await expect(service.delete(later.taskId)).rejects.toThrow(/Cancel it first/)
+
+    const done = await service.create({ cwd, prompt: 'finish me', mode: 'goal', autoPush: false, verifyCommand: null })
+    const finished = await waitFor(service, (task) => task.taskId === done.taskId && settled(task))
+    expect(finished.status).toBe('completed')
+    const artifact = join(cwd, '.ancoder', `night-task-${done.taskId}.json`)
+    expect(existsSync(artifact)).toBe(true)
+
+    await service.delete(done.taskId)
+    expect((await service.list()).map((task) => task.taskId)).toEqual([later.taskId])
+    expect(existsSync(artifact)).toBe(false)
+    expect(existsSync(finished.roundDirectory!)).toBe(true)
+
+    await service.dispose()
+    const restored = await make().restore()
+    expect(restored.map((task) => task.taskId)).toEqual([later.taskId])
+  }, 30_000)
+
   it('rejects a detached HEAD because there is no branch to commit to', async () => {
     const { cwd } = repository()
     run(cwd, 'checkout', '-q', '--detach')

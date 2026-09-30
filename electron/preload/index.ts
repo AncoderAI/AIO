@@ -75,6 +75,7 @@ const api: PrimeWorkApi = {
     resumeTask: (taskId) => ipcRenderer.invoke('long-run:resume-task', taskId),
     cancelTask: (taskId) => ipcRenderer.invoke('long-run:cancel-task', taskId),
     recheckTaskQuota: (taskId) => ipcRenderer.invoke('long-run:recheck-task-quota', taskId),
+    deleteTask: (taskId) => ipcRenderer.invoke('long-run:delete-task', taskId),
     onTasksChanged: (callback) => subscribe<NightTaskSnapshot[]>('long-run:tasks-changed', callback),
   },
   skillRuns: {

@@ -810,6 +810,8 @@ export interface PrimeWorkApi {
     cancelTask(taskId: string): Promise<NightTaskSnapshot>
     /** Re-query OMP quota immediately for a task waiting on quota. */
     recheckTaskQuota(taskId: string): Promise<NightTaskSnapshot>
+    /** Forget a finished task's record; its round outputs and commits stay in the checkout. */
+    deleteTask(taskId: string): Promise<void>
     onTasksChanged(callback: (tasks: NightTaskSnapshot[]) => void): () => void
   }
   skillRuns: {
