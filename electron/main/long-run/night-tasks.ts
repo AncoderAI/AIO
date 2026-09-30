@@ -1151,8 +1151,8 @@ function parseCreateOptions(raw: unknown): ParsedCreateOptions {
   const budgetMs = options.budgetMs === undefined || options.budgetMs === null ? undefined : boundedInteger(options.budgetMs, 'budgetMs', MIN_BUDGET_MS, MAX_BUDGET_MS)
   const maxIterations = options.maxIterations === undefined ? DEFAULT_MAX_ITERATIONS : boundedInteger(options.maxIterations, 'maxIterations', MIN_ITERATIONS, MAX_ITERATIONS)
   const maxCostUsd = optionalCost(options.maxCostUsd)
-  const model = optionalString(options.model, 'model', 256)
-  const executionModel = optionalString(options.executionModel, 'executionModel', 256)
+  const model = concreteModel(optionalString(options.model, 'model', 256))
+  const executionModel = concreteModel(optionalString(options.executionModel, 'executionModel', 256))
   const verifyCommand = options.verifyCommand === null ? null : optionalString(options.verifyCommand, 'verifyCommand', 2_000)
   if (verifyCommand) parseVerifyCommand(verifyCommand)
   if (options.autoPush !== undefined && typeof options.autoPush !== 'boolean') throw new TypeError('autoPush must be a boolean')
@@ -1211,8 +1211,8 @@ function parseStoredTask(value: unknown): TaskRecord | undefined {
     const repeatIntervalMs = finiteNumber(value.repeatIntervalMs)
     const budgetMs = value.budgetMs === undefined || value.budgetMs === null ? undefined : boundedInteger(value.budgetMs, 'budgetMs', MIN_BUDGET_MS, MAX_BUDGET_MS)
     const maxCostUsd = optionalCost(value.maxCostUsd)
-    const model = optionalString(value.model, 'model', 256)
-    const executionModel = optionalString(value.executionModel, 'executionModel', 256)
+    const model = concreteModel(optionalString(value.model, 'model', 256))
+    const executionModel = concreteModel(optionalString(value.executionModel, 'executionModel', 256))
     const startedAt = finiteNumber(value.startedAt)
     const nextRunAt = finiteNumber(value.nextRunAt)
     const stopReason = validStopReason(value.stopReason) ? value.stopReason : undefined
@@ -1349,6 +1349,11 @@ function defaultCommitMessage(task: TaskRecord, round: number): string {
   return task.workflow === 'skill-audit'
     ? `audit: 修复第 ${round} 轮确认的问题`
     : `夜间任务第 ${round} 轮：${short}`
+}
+
+/** The composer's "Auto" choice means OMP's own default model, as it does for chat sessions. */
+function concreteModel(model: string | undefined): string | undefined {
+  return model === 'auto' ? undefined : model
 }
 
 /** The first round uses the planner model; later rounds use the execution model. */

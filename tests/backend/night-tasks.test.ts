@@ -347,6 +347,18 @@ describe('NightTaskService on the current branch', () => {
     expect(run(cwd, 'status', '--porcelain', '--ignored')).toContain('!! .ancoder/')
   }, 30_000)
 
+  it('starts rounds on OMP\'s default model when the composer model is Auto', async () => {
+    const { cwd } = repository()
+    const { service, manager } = harness(cwd, planScript(1, () => undefined))
+
+    await service.create({ cwd, prompt: 'auto model', mode: 'goal', model: 'auto', executionModel: 'auto', autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('completed')
+    expect(task.model).toBeUndefined()
+    for (const [options] of manager.startUnattended.mock.calls as unknown as Array<[Record<string, unknown>]>) expect(options).not.toHaveProperty('model')
+  }, 30_000)
+
   it('rejects a detached HEAD because there is no branch to commit to', async () => {
     const { cwd } = repository()
     run(cwd, 'checkout', '-q', '--detach')
