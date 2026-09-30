@@ -1,3 +1,7 @@
+@container (min-width: 1500px) {
+  .message__content, .user-bubble { font-size: 15px; }
+}
+
 @container (max-width: 620px) {
   .permissions-chip:not(.worktree-picker__trigger) { display: none; }
   .worktree-picker__trigger { display: inline-flex; max-width: 112px; }
