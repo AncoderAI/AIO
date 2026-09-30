@@ -71,16 +71,36 @@ function report(context: Round, done: string[] = ['do the work'], open: string[]
 }
 
 type Script = (round: Round) => PromptExecutionOutcome | Promise<PromptExecutionOutcome>
+/** Plays the separate method-audit runtime AncoderWork starts after each successful round. */
+type Auditor = (round: Round) => void
 
-function harness(cwd: string, script: Script, quota?: (model?: string) => QuotaProbeResult) {
+const isMethodAudit = (prompt: string) => prompt.startsWith('METHOD AUDIT')
+const passAudit: Auditor = (context) => writeFileSync(join(context.roundDir, 'method-audit.json'), JSON.stringify({ verdict: 'pass', requirements: [], findings: [] }))
+
+/** Routes method-audit prompts to `auditor`, everything else to the round script. */
+function withAudit(script: Script, auditor: Auditor = passAudit): Script {
+  return (context) => {
+    if (!isMethodAudit(context.prompt)) return script(context)
+    auditor(context)
+    return { kind: 'success' }
+  }
+}
+
+function harness(cwd: string, script: Script, quota?: (model?: string) => QuotaProbeResult, auditor: Auditor = passAudit) {
   const prompts: string[] = []
+  const auditPrompts: string[] = []
   let attempts = 0
   const manager = {
     startUnattended: vi.fn(async () => ({ runtimeId: `runtime-${attempts}`, sessionFile: join(cwd, '.ancoder', `session-${attempts}.jsonl`) })),
     runPromptToCompletion: vi.fn(),
     runPromptWithOutcome: vi.fn(async (_runtimeId: unknown, message: unknown) => {
-      attempts += 1
       const prompt = String(message)
+      if (isMethodAudit(prompt)) {
+        auditPrompts.push(prompt)
+        auditor(roundOf(prompt, cwd))
+        return { kind: 'success' } as PromptExecutionOutcome
+      }
+      attempts += 1
       prompts.push(prompt)
       return script(roundOf(prompt, cwd))
     }),
@@ -92,7 +112,7 @@ function harness(cwd: string, script: Script, quota?: (model?: string) => QuotaP
     quota: { probe: vi.fn(async (model?: string) => quota?.(model) ?? { exhausted: false, unknown: true, message: 'no usage report' }) },
   })
   services.push(service)
-  return { service, manager, prompts, attempts: () => attempts }
+  return { service, manager, prompts, auditPrompts, attempts: () => attempts }
 }
 
 async function waitFor(service: NightTaskService, predicate: (task: NightTaskSnapshot) => boolean, timeoutMs = 20_000): Promise<NightTaskSnapshot> {
@@ -322,7 +342,7 @@ describe('NightTaskService on the current branch', () => {
       const manager = {
         startUnattended: vi.fn(async () => ({ runtimeId: 'runtime', sessionFile: join(cwd, '.ancoder', 'session.jsonl') })),
         runPromptToCompletion: vi.fn(),
-        runPromptWithOutcome: vi.fn(async (_id: unknown, message: unknown) => script(roundOf(String(message), cwd))),
+        runPromptWithOutcome: vi.fn(async (_id: unknown, message: unknown) => withAudit(script)(roundOf(String(message), cwd))),
         stop: vi.fn(async () => true),
       }
       const service = new NightTaskService(manager as never, new GitService(async (candidate) => candidate), { storagePath: join(storage, 'tasks.json') })
@@ -366,7 +386,7 @@ describe('NightTaskService on the current branch', () => {
       const manager = {
         startUnattended: vi.fn(async () => ({ runtimeId: 'runtime', sessionFile: join(cwd, '.ancoder', 'session.jsonl') })),
         runPromptToCompletion: vi.fn(),
-        runPromptWithOutcome: vi.fn(async (_id: unknown, message: unknown) => planScript(1, () => undefined)(roundOf(String(message), cwd))),
+        runPromptWithOutcome: vi.fn(async (_id: unknown, message: unknown) => withAudit(planScript(1, () => undefined))(roundOf(String(message), cwd))),
         stop: vi.fn(async () => true),
       }
       const service = new NightTaskService(manager as never, new GitService(async (candidate) => candidate), { storagePath: join(storage, 'tasks.json') })
@@ -510,6 +530,88 @@ describe('NightTaskService round isolation and completeness', () => {
     expect(prompts[2]).toContain('steps its report leaves unfinished: analyze every function')
     expect(prompts[2]).toContain('reopening the item')
     expect(prompts[3]).toMatch(/Round 3 did not write .*round-report\.md/)
+  }, 30_000)
+})
+
+describe('NightTaskService independent method audit', () => {
+  /** Each round rewrites the skill, as a round that repairs it would. */
+  const skillFix: Script = (context) => {
+    writeFileSync(join(context.cwd, 'SKILL.md'), `skill fixed in round ${context.round}\n`)
+    report(context, ['run the skill', 'fix the skill'])
+    return { kind: 'success' }
+  }
+
+  it('commits a round only after a separate audit of how its steps were done passes', async () => {
+    const { cwd } = repository()
+    const { service, prompts, auditPrompts } = harness(cwd, skillFix, undefined, (context) => {
+      const verdict = context.round === 1
+        ? { verdict: 'fail', findings: [{ step: 'Phase B', requirement: 'conclusions come from reading and reasoning', evidence: 'work/extract.py generated interfaces.md' }] }
+        : { verdict: 'pass', findings: [] }
+      writeFileSync(join(context.roundDir, 'method-audit.json'), JSON.stringify(verdict))
+    })
+
+    await service.create({ cwd, prompt: 'run the skill and fix it', mode: 'loop', maxIterations: 2, autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    // The worker is told the method rule and that an auditor will check it.
+    expect(prompts[0]).toContain('Use the method each step prescribes')
+    expect(prompts[0]).toContain('committed only if that audit passes')
+    // The auditor runs in its own runtime after each round, pointed at the round's log.
+    expect(auditPrompts).toHaveLength(2)
+    expect(auditPrompts[0]).toContain('Round session log')
+    expect(roundOf(auditPrompts[0], cwd).roundDir).toBe(roundOf(prompts[0], cwd).roundDir)
+    // Round 1 failed the audit: nothing committed, and round 2 hears why.
+    expect(prompts[1]).toContain('found steps done in a way the procedure forbids')
+    expect(prompts[1]).toContain('work/extract.py generated interfaces.md')
+    // Round 2 passed: its (and round 1's still-owned) change is committed once.
+    expect(task.commits).toBe(1)
+    expect(run(cwd, 'show', 'HEAD:SKILL.md')).toBe('skill fixed in round 2')
+    expect(task.methodAudit).toEqual({ round: 2, verdict: 'pass' })
+  }, 30_000)
+
+  it('ignores a verdict the round wrote for itself and never commits without the auditor\'s own', async () => {
+    const { cwd } = repository()
+    const { service } = harness(cwd, (context) => {
+      writeFileSync(join(context.roundDir, 'method-audit.json'), JSON.stringify({ verdict: 'pass', findings: [] }))
+      return skillFix(context)
+    }, undefined, () => undefined)
+
+    await service.create({ cwd, prompt: 'self-certify', mode: 'loop', maxIterations: 1, autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.commits).toBe(0)
+    expect(task.methodAudit).toEqual({ round: 1, verdict: 'unavailable' })
+    expect(task.latestError).toContain('reached no verdict')
+  }, 30_000)
+
+  it('does not trust an auditor that changed the checkout', async () => {
+    const { cwd } = repository()
+    const { service } = harness(cwd, skillFix, undefined, (context) => {
+      writeFileSync(join(context.cwd, 'README.md'), 'auditor edit\n')
+      passAudit(context)
+    })
+
+    await service.create({ cwd, prompt: 'meddling auditor', mode: 'loop', maxIterations: 1, autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.commits).toBe(0)
+    expect(task.methodAudit?.verdict).toBe('unavailable')
+  }, 30_000)
+
+  it('does not complete a goal whose closing round failed the method audit', async () => {
+    const { cwd } = repository()
+    let audits = 0
+    const { service } = harness(cwd, planScript(1, () => undefined), undefined, (context) => {
+      audits += 1
+      // The plan round passes, the round that checks the item off fails, the next passes.
+      writeFileSync(join(context.roundDir, 'method-audit.json'), JSON.stringify(audits === 2 ? { verdict: 'fail', findings: ['step done by a script'] } : { verdict: 'pass', findings: [] }))
+    })
+
+    await service.create({ cwd, prompt: 'goal with audit', mode: 'goal', autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.status).toBe('completed')
+    expect(task.iteration).toBe(3)
   }, 30_000)
 })
 

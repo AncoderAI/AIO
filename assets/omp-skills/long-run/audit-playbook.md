@@ -43,7 +43,11 @@ its output directory. Earlier rounds' directories are read-only history: never
 write into them or resume from their progress files. When the audit runs the
 skill or another procedure, run every one of its steps in order; do not skip,
 sample, or shorten them to save time, and narrow the area instead if the round
-cannot cover it. Keep `round-report.md` in the round directory current: list
+cannot cover it. Use the method each step prescribes: a helper script may
+check or reformat results but must not produce results the procedure says to
+derive by reading and reasoning. A separate auditor checks the round's
+tool-call log against those rules, and the round is committed only if it
+passes. Keep `round-report.md` in the round directory current: list
 the round's steps as `- [ ] ` items before starting and check each one only
 when it is done, with its evidence.
 

@@ -179,6 +179,7 @@
 .night-task-card__meta span + span::before { margin-right: 6px; color: var(--border-strong); content: '·'; }
 .night-task-card__phase, .night-task-card__error { display: block; overflow: hidden; color: var(--text-tertiary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .night-task-card__error { color: var(--danger); }
+.night-task-card__meta .night-task-card__method-warning { color: var(--warning); }
 .night-task-card__actions { display: inline-flex; flex: 0 0 auto; gap: 1px; }
 .night-task-card__actions button { width: 25px; height: 25px; display: grid; place-items: center; padding: 0; border-radius: 5px; color: var(--text-tertiary); background: transparent; }
 .night-task-card__actions button:hover { color: var(--text); background: var(--surface-hover); }

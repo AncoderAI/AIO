@@ -49,6 +49,11 @@ const MAX_AUDIT_FINDINGS = 512
 const MAX_AUDIT_EVIDENCE_CHARS = 8_000
 const MAX_AUDIT_REPAIR_PATHS = 64
 const ROUND_REPORT_FILE = 'round-report.md'
+/** Written only by the separate method-audit runtime; removed before each audit so a round cannot pre-fill it. */
+const METHOD_AUDIT_FILE = 'method-audit.json'
+const METHOD_AUDIT_TIMEOUT_MS = 20 * 60_000
+const MAX_METHOD_AUDIT_FINDINGS = 10
+const MAX_METHOD_AUDIT_BYTES = 256 * 1024
 const MAX_ROUND_REPORT_BYTES = 256 * 1024
 const MAX_ROUND_REPORT_STEPS_IN_FEEDBACK = 5
 /** Beyond this many files the earlier-round write check is skipped rather than slowing every round. */
@@ -220,6 +225,8 @@ interface TaskRecord {
   auditFindings: AuditFindingRecord[]
   /** Last ledger coverage marker, used only for the no-progress heuristic. */
   auditCoverageMarker?: string
+  /** Independent method audit of the last round that finished its work. */
+  lastMethodAudit?: MethodAuditResult
 }
 
 interface PersistedTaskStore {
@@ -243,6 +250,15 @@ interface RoundContext {
   resumingAttempt: boolean
 }
 
+type MethodAuditVerdict = 'pass' | 'fail' | 'unavailable'
+
+/** Verdict of the independent method audit AncoderWork runs after a round, in its own runtime. */
+interface MethodAuditResult {
+  round: number
+  verdict: MethodAuditVerdict
+  findings: string[]
+}
+
 interface RoundReport {
   exists: boolean
   checked: number
@@ -254,6 +270,7 @@ export interface NightTaskServiceOptions {
   storagePath: string
   playbookPath?: string
   auditPlaybookPath?: string
+  methodAuditPlaybookPath?: string
   quota?: NightTaskQuotaService
   renameSession?: (filePath: string, title: string) => Promise<boolean>
   onTray?: (label: string | null) => void
@@ -591,7 +608,15 @@ export class NightTaskService {
         usageRecorded = true
       }
       chargeExecution()
-      await this.handleOutcome(task, outcome, round, baseline)
+      let methodAudit: MethodAuditResult | undefined
+      if (outcome.kind === 'success' && !task.pauseRequested && !task.cancelRequested) {
+        // The round's own runtime is done; the auditor gets a fresh one.
+        await this.manager.stop(runtimeId).catch(() => false)
+        runtimeId = undefined
+        methodAudit = await this.runMethodAudit(task, round, roundContext, model, runtime.sessionFile)
+        chargeExecution()
+      }
+      await this.handleOutcome(task, outcome, round, baseline, methodAudit)
     } catch (error) {
       chargeExecution()
       if (task.currentSessionFile && !usageRecorded && runtimeId) task.usage = addUsage(task.usage, await readSessionUsage(task.currentSessionFile).catch(() => emptyUsage()))
@@ -606,6 +631,46 @@ export class NightTaskService {
       if (this.activeTaskId === task.taskId) this.activeTaskId = undefined
       await this.persistAndPublish().catch(() => undefined)
     }
+  }
+
+  /**
+   * Checks how the round did its steps, not what it produced: a separate,
+   * fresh runtime compares the round's tool-call log and files against the
+   * method rules of the procedure the task names. The worker cannot skip it
+   * or write its verdict, and an auditor that changes the checkout is not
+   * trusted.
+   */
+  private async runMethodAudit(task: TaskRecord, round: number, context: RoundContext, model: string | undefined, roundSessionFile: string): Promise<MethodAuditResult> {
+    const verdictPath = join(context.directory, METHOD_AUDIT_FILE)
+    const unavailable = (reason: string): MethodAuditResult => ({ round, verdict: 'unavailable', findings: [reason.slice(0, 500)] })
+    await rm(verdictPath, { force: true }).catch(() => undefined)
+    const before = await this.git.status(task.cwd).catch(() => undefined)
+    let auditRuntimeId: string | undefined
+    try {
+      const runtime = await this.manager.startUnattended(model ? { cwd: task.cwd, model } : { cwd: task.cwd }, 'yolo', {
+        ...UNATTENDED_EXTRAS,
+        appendSystemPromptPath: this.options.methodAuditPlaybookPath,
+      })
+      auditRuntimeId = runtime.runtimeId
+      activeRuntime.set(task.taskId, auditRuntimeId)
+      if (task.pauseRequested || task.cancelRequested) return unavailable('The task was paused or cancelled before the method audit ran.')
+      const outcome = await this.executePrompt(auditRuntimeId, methodAuditPrompt(task, round, context, roundSessionFile), METHOD_AUDIT_TIMEOUT_MS)
+      if (runtime.sessionFile) {
+        task.usage = addUsage(task.usage, await readSessionUsage(runtime.sessionFile).catch(() => emptyUsage()))
+        if (!task.sessionFiles.includes(runtime.sessionFile)) task.sessionFiles = [...task.sessionFiles, runtime.sessionFile].slice(-MAX_SESSION_FILES)
+        if (this.options.renameSession) await this.options.renameSession(runtime.sessionFile, `${sessionTitle(task, round, 'success')} · 方法审核`).catch(() => false)
+      }
+      if (outcome.kind !== 'success') return unavailable(`The method audit did not finish (${outcome.kind}${outcome.message ? `: ${outcome.message}` : ''}).`)
+    } catch (error) {
+      return unavailable(`The method audit could not run: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      if (auditRuntimeId) await this.manager.stop(auditRuntimeId).catch(() => false)
+    }
+    const after = await this.git.status(task.cwd).catch(() => undefined)
+    if (!before || !after || !usableStatus(before) || !usableStatus(after) || !sameFingerprints(dirtyFingerprints(before), dirtyFingerprints(after))) {
+      return unavailable('The checkout changed while the method audit ran, so its verdict is not trusted.')
+    }
+    return readMethodAudit(verdictPath, round)
   }
 
   private roundTimeoutMs(task: TaskRecord): number {
@@ -699,7 +764,7 @@ export class NightTaskService {
     return true
   }
 
-  private async handleOutcome(task: TaskRecord, outcome: PromptExecutionOutcome, round: number, baseline: AttemptBaseline | undefined): Promise<void> {
+  private async handleOutcome(task: TaskRecord, outcome: PromptExecutionOutcome, round: number, baseline: AttemptBaseline | undefined, methodAudit?: MethodAuditResult): Promise<void> {
     if (this.disposed) { this.finish(task, 'interrupted', 'interrupted'); return }
     // Whatever the outcome — even a pause mid-round — attribute the files this
     // attempt touched now, before the user can edit anything in the meantime.
@@ -753,10 +818,11 @@ export class NightTaskService {
       addFeedback(task, `The previous round hit the ${Math.round(this.roundTimeoutMs(task) / 60_000)}-minute limit before it finished. Its unfinished edits are still in the checkout and were not committed; complete or revert them first. If the work does not fit in one round, narrow what a round covers (for example, fewer targets), never the steps performed on it.`)
     }
     if (task.workflow === 'skill-audit') this.recordAuditReviewTraces(task, outcome.subagentTraces ?? [])
-    await this.afterRound(task, round, baseline ?? { dirty: new Map(), owned: new Set() }, outcome.kind === 'success')
+    if (methodAudit) task.lastMethodAudit = methodAudit
+    await this.afterRound(task, round, baseline ?? { dirty: new Map(), owned: new Set() }, outcome.kind === 'success', methodAudit)
   }
 
-  private async afterRound(task: TaskRecord, round: number, baseline: AttemptBaseline, allowCommit: boolean): Promise<void> {
+  private async afterRound(task: TaskRecord, round: number, baseline: AttemptBaseline, allowCommit: boolean, methodAudit?: MethodAuditResult): Promise<void> {
     if (this.applyControlRequest(task)) return
     const previousAudit = auditFindingFingerprint(task)
     const [branch, head] = await Promise.all([
@@ -820,7 +886,19 @@ export class NightTaskService {
     }
     if (this.applyControlRequest(task)) return
 
-    if (verificationPassed && allowCommit && task.ownedPaths.length) {
+    // A round whose steps broke the procedure's method rules, or whose method
+    // could not be checked, keeps its changes uncommitted like a failed test run.
+    const methodPassed = methodAudit?.verdict === 'pass'
+    if (allowCommit && methodAudit && !methodPassed) {
+      const findings = methodAudit.findings.slice(0, 5).join('; ') || 'no details'
+      task.latestError = methodAudit.verdict === 'fail'
+        ? `The independent method audit found round ${round} broke the procedure's method rules; nothing was committed.`
+        : `The independent method audit of round ${round} reached no verdict; nothing was committed.`
+      addFeedback(task, methodAudit.verdict === 'fail'
+        ? `The independent method audit of round ${round} found steps done in a way the procedure forbids, so the round's changes were not committed: ${findings}. Redo those steps with the prescribed method; a helper script may check results but must not produce them.`
+        : `The independent method audit of round ${round} could not reach a verdict (${findings}), so the round's changes were not committed. They are still in the checkout.`)
+    }
+    if (verificationPassed && allowCommit && methodPassed && task.ownedPaths.length) {
       if (!await this.commitOwnedChanges(task, round)) return
       madeNewCommits = true
     }
@@ -854,7 +932,7 @@ export class NightTaskService {
 
     // A checked-off plan is the agent's own claim; the round that closes the
     // goal must also account for every step it set out to do.
-    if (task.mode === 'goal' && workflowComplete && roundReportComplete(report) && verificationPassed && task.ownedPaths.length === 0) {
+    if (task.mode === 'goal' && workflowComplete && roundReportComplete(report) && methodPassed && verificationPassed && task.ownedPaths.length === 0) {
       this.finish(task, 'completed', 'completed')
       return
     }
@@ -1242,6 +1320,8 @@ function parseStoredTask(value: unknown): TaskRecord | undefined {
     const quotaModel = optionalString(value.quotaModel, 'quotaModel', 256)
     const planMarker = optionalString(value.planMarker, 'planMarker', 64)
     const auditCoverageMarker = optionalString(value.auditCoverageMarker, 'auditCoverageMarker', 4_000)
+    const lastMethodAudit = parseStoredMethodAudit(value.lastMethodAudit)
+    if (lastMethodAudit) task.lastMethodAudit = lastMethodAudit
     if (auditTargetPath) task.auditTargetPath = auditTargetPath
     if (repeatIntervalMs !== undefined) task.repeatIntervalMs = repeatIntervalMs
     if (budgetMs !== undefined) task.budgetMs = budgetMs
@@ -1309,6 +1389,7 @@ function snapshot(task: TaskRecord): NightTaskSnapshot {
     executionModel: task.executionModel,
     currentSessionFile: task.currentSessionFile,
     roundDirectory: latestRoundDirectory(task),
+    methodAudit: task.lastMethodAudit ? { round: task.lastMethodAudit.round, verdict: task.lastMethodAudit.verdict } : undefined,
     currentPhase: phaseForTask(task),
     latestError: task.latestError,
     auditTargetPath: task.auditTargetPath,
@@ -1404,6 +1485,22 @@ function iterationPrompt(task: TaskRecord, round: number, baseline: AttemptBasel
   return `The task is:\n\n${task.prompt}\n\nThis is ${scheduled}round ${round} of an unattended loop task. Run one complete cycle of the task, then stop.\n\n${git}\n\n${rules}\n\nEach round is one complete, independent cycle: carry out the whole task, from its first step to its last. Earlier cycles are history, not progress. Run every step again in this round, including any skill the task uses, and write its outputs to this round's directory. Fixes that earlier rounds committed are already in the checkout. Do not use .ancoder/plan.md. Do not ask questions; this task is unattended.${feedback}`
 }
 
+/** Instructions for the separate method-audit runtime; its playbook carries the full procedure. */
+function methodAuditPrompt(task: TaskRecord, round: number, context: RoundContext, roundSessionFile: string): string {
+  return `METHOD AUDIT for round ${round} of an unattended night task.
+
+The task description the round was given:
+
+${task.prompt}
+
+Checkout: ${task.cwd}
+Round directory: ${context.directory}
+Round report: ${join(context.directory, ROUND_REPORT_FILE)}
+Round session log (JSONL of every tool call the round made): ${roundSessionFile}
+
+Check how the round carried out each step against the method rules of the task and of every skill, playbook, or procedure it names. A step fails when its result was produced in a way the procedure forbids, such as a script generating conclusions the procedure says must come from reading and reasoning; helper scripts that only check, count, search, or reformat are allowed. Trust the session log over the round's own report. Write your verdict as JSON ({"verdict": "pass" | "fail", "requirements": [...], "findings": [{"step", "requirement", "evidence"}]}) to ${join(context.directory, METHOD_AUDIT_FILE)} and change nothing else.`
+}
+
 /** Output isolation, step completeness, and the round report: the same for every workflow. */
 function roundRules(context: RoundContext): string {
   const resuming = context.resumingAttempt
@@ -1414,6 +1511,8 @@ function roundRules(context: RoundContext): string {
 This directory belongs to this round alone. Everything the round produces as output goes under it: generated reports and files, logs, intermediate results, and any progress or state files a skill or tool keeps. When a skill or tool takes an output directory, give it this directory or a subdirectory of it, never a fixed or shared location. Changes to the project itself (source, skills, tests) still go where they belong in the checkout. The other round-* folders beside it belong to earlier rounds and are read-only history. You may read them to compare results, but never write into them, and never resume from, continue, or copy their progress or state files. A step is done only if this round did it.${resuming}
 
 Carry out every step the task defines, and every step of any skill, playbook, or procedure it tells you to use, completely and in order. Do not skip, merge, sample, or shorten steps. Do not substitute an earlier result or an estimate for a step's actual work, and do not mark a step done without its evidence. If the work is too large for one round, narrow what the round covers (for example, fewer targets), never the steps performed on it. If your context is compacted or you lose track, re-read the task, the skill's instructions, and your round report before continuing.
+
+Use the method each step prescribes. When the task, a skill, or a playbook says how a step must be done (for example, that conclusions must come from reading the code and reasoning rather than from a script), do it that way. A helper script may check, count, search, or reformat results; it must not produce results the procedure says to derive yourself. After the round, AncoderWork runs a separate, independent auditor that compares how each step was actually done, from this round's files and its tool-call log, against the procedure's method rules. The round's changes are committed only if that audit passes.
 
 Keep ${join(context.directory, ROUND_REPORT_FILE)} current while you work. Before starting, list the steps this round will perform (the task's steps and the stages of any skill it runs) as \`- [ ] \` items, in order. Change an item to \`- [x] \` only once it is done, and add its evidence: files written, commands run, and what they showed. If a step cannot be finished, leave it unchecked and say why. AncoderWork reads this report after the round, and a goal cannot complete while the latest round's report is missing or has unchecked steps.`
 }
@@ -1587,6 +1686,44 @@ async function readRoundReport(directory: string): Promise<RoundReport> {
     else checked += 1
   }
   return { exists: true, checked, open }
+}
+
+/** A malformed or missing verdict is never a pass. */
+async function readMethodAudit(path: string, round: number): Promise<MethodAuditResult> {
+  let raw: unknown
+  try {
+    const text = await readFile(path, 'utf8')
+    raw = JSON.parse(text.slice(0, MAX_METHOD_AUDIT_BYTES))
+  } catch {
+    return { round, verdict: 'unavailable', findings: ['The method auditor did not write a readable verdict.'] }
+  }
+  if (!isRecord(raw) || (raw.verdict !== 'pass' && raw.verdict !== 'fail')) {
+    return { round, verdict: 'unavailable', findings: ['The method auditor wrote a verdict without "pass" or "fail".'] }
+  }
+  const findings = (Array.isArray(raw.findings) ? raw.findings : []).slice(0, MAX_METHOD_AUDIT_FINDINGS).map(describeMethodFinding).filter((finding): finding is string => Boolean(finding))
+  // Any concrete finding outweighs a "pass" the auditor wrote next to it.
+  return { round, verdict: raw.verdict === 'fail' || findings.length ? 'fail' : 'pass', findings }
+}
+
+function describeMethodFinding(value: unknown): string | undefined {
+  if (typeof value === 'string') return boundedAuditText(value, 400)
+  if (!isRecord(value)) return undefined
+  const parts = [value.step, value.requirement, value.evidence].map((part) => boundedAuditText(part, 200)).filter(Boolean)
+  return parts.length ? parts.join(' — ').slice(0, 600) : undefined
+}
+
+function parseStoredMethodAudit(value: unknown): MethodAuditResult | undefined {
+  if (!isRecord(value)) return undefined
+  const verdict = value.verdict === 'pass' || value.verdict === 'fail' || value.verdict === 'unavailable' ? value.verdict : undefined
+  if (!verdict) return undefined
+  const findings = Array.isArray(value.findings) ? value.findings.filter((entry): entry is string => typeof entry === 'string').map((entry) => entry.slice(0, 600)).slice(0, MAX_METHOD_AUDIT_FINDINGS) : []
+  return { round: nonNegativeInteger(value.round), verdict, findings }
+}
+
+function sameFingerprints(left: ReadonlyMap<string, string>, right: ReadonlyMap<string, string>): boolean {
+  if (left.size !== right.size) return false
+  for (const [path, print] of left) if (right.get(path) !== print) return false
+  return true
 }
 
 function roundReportComplete(report: RoundReport): boolean {

@@ -640,6 +640,8 @@ export interface NightTaskSnapshot {
   currentSessionFile?: string
   /** Output directory of the running round, else of the last counted one; every round has its own. */
   roundDirectory?: string
+  /** Independent method audit of the last round that finished its work; its changes are committed only on a pass. */
+  methodAudit?: { round: number; verdict: 'pass' | 'fail' | 'unavailable' }
   /** The scheduler's current phase, such as the skill-audit verification step. */
   currentPhase?: string
   latestError?: string

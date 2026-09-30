@@ -675,6 +675,7 @@ async function bootstrap(): Promise<void> {
     storagePath: join(userDataPath, 'night-tasks-v1.json'),
     playbookPath: join(ompSkillsPackagePath, 'long-run', 'night-goal-playbook.md'),
     auditPlaybookPath: join(ompSkillsPackagePath, 'long-run', 'audit-playbook.md'),
+    methodAuditPlaybookPath: join(ompSkillsPackagePath, 'long-run', 'method-audit-playbook.md'),
     quota: new OmpQuotaService(ompExecutable),
     renameSession: (path, title) => ompManager.renameForSession(path, title),
     onTray: (label) => backgroundMode?.setToolTip(label ?? 'AncoderWork'),

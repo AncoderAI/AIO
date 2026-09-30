@@ -37,6 +37,12 @@ const PUSH_KEYS: Record<Exclude<NightTaskPushState, 'idle'>, MessageKey> = {
   failed: 'nightTasks.push.failed',
 }
 
+const METHOD_AUDIT_KEYS: Record<NonNullable<NightTaskSnapshot['methodAudit']>['verdict'], MessageKey> = {
+  pass: 'nightTasks.methodAudit.pass',
+  fail: 'nightTasks.methodAudit.fail',
+  unavailable: 'nightTasks.methodAudit.unavailable',
+}
+
 const TERMINAL = new Set<NightTaskStatus>(['completed', 'budget_exhausted', 'cancelled'])
 const RESUMABLE = new Set<NightTaskStatus>(['paused', 'interrupted', 'needs_attention'])
 const PAUSABLE = new Set<NightTaskStatus>(['scheduled', 'queued', 'running', 'waiting_interval', 'waiting_quota', 'waiting_retry'])
@@ -90,6 +96,7 @@ export function NightTaskList({ tasks, onPause, onResume, onCancel, onRecheckQuo
                 {nextRun ? <span>{t('nightTasks.nextRun', { time: nextRun })}</span> : null}
                 {task.status === 'waiting_quota' && task.waitingQuotaMs > 0 ? <span>{t('nightTasks.waitingQuota', { time: formatDuration(task.waitingQuotaMs) })}</span> : null}
                 {auditCounts ? <span>{auditCounts}</span> : null}
+                {task.methodAudit ? <span className={task.methodAudit.verdict === 'pass' ? undefined : 'night-task-card__method-warning'}>{t(METHOD_AUDIT_KEYS[task.methodAudit.verdict], { round: task.methodAudit.round })}</span> : null}
               </div>
               {task.currentPhase ? <small className="night-task-card__phase">{task.currentPhase}</small> : null}
               {task.latestError ? <small className="night-task-card__error" title={task.latestError}>{task.latestError}</small> : null}

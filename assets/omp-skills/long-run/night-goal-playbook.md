@@ -25,6 +25,13 @@ task. Whichever it is, cover it completely:
   sample, or shorten steps, and do not stand in an earlier result or an
   estimate for a step's actual work. If the work is too large for one round,
   narrow what the round covers (fewer targets), never the steps.
+- Use the method each step prescribes. If the procedure says how a step must
+  be done (for example, conclusions come from reading the code and reasoning,
+  not from a script), do it that way. A helper script may check, count,
+  search, or reformat results; it must not produce results the procedure says
+  to derive yourself. After the round AncoderWork runs a separate auditor that
+  checks your tool-call log against these rules, and the round's changes are
+  committed only if it passes.
 - Every round has its own round directory, named in its instructions. Put the
   round's outputs there — generated files, reports, logs, and any progress or
   state files a skill keeps — and give it to any skill or tool that asks for
