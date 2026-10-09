@@ -676,6 +676,9 @@ async function bootstrap(): Promise<void> {
     playbookPath: join(ompSkillsPackagePath, 'long-run', 'night-goal-playbook.md'),
     auditPlaybookPath: join(ompSkillsPackagePath, 'long-run', 'audit-playbook.md'),
     methodAuditPlaybookPath: join(ompSkillsPackagePath, 'long-run', 'method-audit-playbook.md'),
+    // Resolved when a round starts; the plugin service is created further down.
+    listSkills: async (cwd) => (await ompPlugins.list(cwd)).skills
+      .flatMap((skill) => skill.kind === 'skill' && skill.path ? [{ name: skill.name, path: skill.path }] : []),
     quota: new OmpQuotaService(ompExecutable),
     renameSession: (path, title) => ompManager.renameForSession(path, title),
     onTray: (label) => backgroundMode?.setToolTip(label ?? 'AncoderWork'),

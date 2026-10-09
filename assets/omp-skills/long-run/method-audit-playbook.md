@@ -42,6 +42,46 @@ need it.
    If you cannot tell how a step was done, report that as a `blocking`
    finding rather than assuming either way.
 
+## Procedure changes
+
+The instructions end with PROCEDURE CHECKS that AncoderWork measured itself.
+When the round changed a skill or procedure, the round is judged against the
+version it started with: read the pre-round copy of every changed file it
+lists, collect the method rules from those copies in step 1, and never from
+the edited files. A round must not be able to drop a rule and then follow the
+weaker one.
+
+Then review each change itself, comparing the pre-round copy with the
+current file. Rate it `blocking` when:
+
+- it drops, merges, shortens, samples, or makes optional a step or method
+  rule, or lowers a quality bar, and the round report gives no reason that
+  holds for every target the procedure is meant for. A step the round found
+  hard, slow, or failing on this target is not such a reason;
+- it fits the procedure to the target it ran on: it adds names, paths,
+  values, or examples taken from that target (the PROCEDURE CHECKS list the
+  added names that also occur in the round's outputs and the files it read),
+  or special-cases one target. A name that is a genuine term of the domain,
+  used the same way for every target, is fine — say so for each listed name
+  you accept. Test data and eval cases may name their own fixtures;
+  instructions may not;
+- the procedure was changed without a held-out validation: no complete run
+  of the changed procedure, on a target the task does not name and the round
+  did not tune on, with its outputs under the round directory's `holdout/`.
+  Check the session log for that run as you would for the main one.
+
+A wording, formatting, or clarity problem in a change that leaves the
+procedure as strict and as general as before is `advisory`.
+
+## Fixed outputs
+
+If the PROCEDURE CHECKS list fixed output locations that changed, or files
+written outside the checkout, the procedure writes somewhere other than the
+round directory. That is `blocking` if any result the round reports was taken
+from, or resumed from, files an earlier run left there; otherwise it is
+`advisory`, and the finding should name the place so the procedure can be
+changed to take an output directory.
+
 Write the verdict file as a single JSON object:
 
 ```json

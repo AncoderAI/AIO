@@ -51,6 +51,13 @@ passes. Keep `round-report.md` in the round directory current: list
 the round's steps as `- [ ] ` items before starting and check each one only
 when it is done, with its evidence.
 
+A repair to the audited skill must hold for every target the skill is meant
+for: do not add names, paths, values, or examples taken from the target you
+ran it on, do not special-case one target, and do not drop or relax a step or
+method rule unless it is wrong for every target. AncoderWork recorded the
+skill before the round; the auditor judges the round against that version,
+and a repair is put back unless the audit passes.
+
 When the stated audit scope is fully covered for a `/goal` task, record
 `Audit complete: yes` in the ledger. Cover one bounded audit area or repair
 completely in this round, then stop. Do not claim standards compliance beyond

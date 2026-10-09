@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('electron', () => ({
@@ -10,7 +10,7 @@ vi.mock('electron', () => ({
 }))
 
 import { GitService } from '../../electron/main/git'
-import { NightTaskService, type PromptExecutionOutcome, type QuotaProbeResult } from '../../electron/main/long-run/night-tasks'
+import { NightTaskService, type NightTaskServiceOptions, type PromptExecutionOutcome, type QuotaProbeResult } from '../../electron/main/long-run/night-tasks'
 import type { NightTaskSnapshot } from '../../src/types/api'
 
 const realSetTimeout = globalThis.setTimeout
@@ -64,6 +64,12 @@ function roundOf(prompt: string, cwd: string): Round {
   return { round, prompt, cwd, roundDir }
 }
 
+/** The run of a changed skill on a target it was not tuned on, which a skill change must come with. */
+function holdout(context: Round): void {
+  mkdirSync(join(context.roundDir, 'holdout'), { recursive: true })
+  writeFileSync(join(context.roundDir, 'holdout', 'interfaces.md'), `held-out run of round ${context.round}\n`)
+}
+
 /** The round's step checklist, as the round rules ask for; `open` steps stay unchecked. */
 function report(context: Round, done: string[] = ['do the work'], open: string[] = []): void {
   mkdirSync(context.roundDir, { recursive: true })
@@ -86,7 +92,7 @@ function withAudit(script: Script, auditor: Auditor = passAudit): Script {
   }
 }
 
-function harness(cwd: string, script: Script, quota?: (model?: string) => QuotaProbeResult, auditor: Auditor = passAudit) {
+function harness(cwd: string, script: Script, quota?: (model?: string) => QuotaProbeResult, auditor: Auditor = passAudit, options: Partial<NightTaskServiceOptions> = {}) {
   const prompts: string[] = []
   const auditPrompts: string[] = []
   let attempts = 0
@@ -110,9 +116,10 @@ function harness(cwd: string, script: Script, quota?: (model?: string) => QuotaP
   const service = new NightTaskService(manager as never, new GitService(async (candidate) => candidate), {
     storagePath: join(storage, 'tasks.json'),
     quota: { probe: vi.fn(async (model?: string) => quota?.(model) ?? { exhausted: false, unknown: true, message: 'no usage report' }) },
+    ...options,
   })
   services.push(service)
-  return { service, manager, prompts, auditPrompts, attempts: () => attempts }
+  return { service, manager, prompts, auditPrompts, attempts: () => attempts, storage }
 }
 
 async function waitFor(service: NightTaskService, predicate: (task: NightTaskSnapshot) => boolean, timeoutMs = 20_000): Promise<NightTaskSnapshot> {
@@ -430,7 +437,8 @@ describe('NightTaskService round isolation and completeness', () => {
       expect(readdirSync(context.roundDir)).toEqual([])
       writeFileSync(join(context.roundDir, 'state.json'), JSON.stringify({ round: context.round, complete: true }))
       writeFileSync(join(context.cwd, 'SKILL.md'), `skill fixed in round ${context.round}\n`)
-      report(context, ['run the skill', 'analyze the output', 'fix the skill'])
+      holdout(context)
+      report(context, ['run the skill', 'analyze the output', 'fix the skill', 'run the fixed skill on a held-out module'])
       return { kind: 'success' }
     })
 
@@ -537,7 +545,8 @@ describe('NightTaskService independent method audit', () => {
   /** Each round rewrites the skill, as a round that repairs it would. */
   const skillFix: Script = (context) => {
     writeFileSync(join(context.cwd, 'SKILL.md'), `skill fixed in round ${context.round}\n`)
-    report(context, ['run the skill', 'fix the skill'])
+    holdout(context)
+    report(context, ['run the skill', 'fix the skill', 'run the fixed skill on a held-out module'])
     return { kind: 'success' }
   }
 
@@ -630,6 +639,190 @@ describe('NightTaskService independent method audit', () => {
 
     expect(task.status).toBe('completed')
     expect(task.iteration).toBe(3)
+  }, 30_000)
+})
+
+describe('NightTaskService procedure guard', () => {
+  const SKILL = [
+    '---',
+    'name: demo-interfaces',
+    'description: List the interfaces of one module.',
+    '---',
+    '1. Read every source file of the target module.',
+    '2. Derive each interface by reading and reasoning, never with a script.',
+    '3. Write interfaces.md to the output directory you are given.',
+    '',
+  ].join('\n')
+
+  /** A checkout with a skill inside it, and two modules of fixtures it is tuned and checked on. */
+  function skillRepository(skill = SKILL): { cwd: string; skillFile: string } {
+    const { cwd } = repository()
+    const root = join(cwd, 'skills', 'demo')
+    mkdirSync(join(root, 'fixtures', 'src', 'ModA'), { recursive: true })
+    mkdirSync(join(root, 'fixtures', 'src', 'ModB'), { recursive: true })
+    writeFileSync(join(root, 'SKILL.md'), skill)
+    writeFileSync(join(root, 'fixtures', 'src', 'ModA', 'a.c'), 'int ModA_ReadSpeed(void) { return Rte_Read_SpeedPort(); }\n')
+    writeFileSync(join(root, 'fixtures', 'src', 'ModB', 'b.c'), 'int ModB_GetTorque(void) { return 0; }\n')
+    run(cwd, 'add', '.')
+    run(cwd, 'commit', '-qm', 'skill')
+    return { cwd, skillFile: join(root, 'SKILL.md') }
+  }
+
+  const prompt = 'Run skills/demo/SKILL.md on module ModA under skills/demo/fixtures/src, then fix the skill. Avoid overfitting.'
+  const failAudit: Auditor = (context) => writeFileSync(join(context.roundDir, 'method-audit.json'), JSON.stringify({ verdict: 'fail', findings: [{ severity: 'blocking', step: 'skill change', requirement: 'no dropped steps', evidence: 'step 2 removed' }] }))
+  const checksOf = (roundDir: string) => JSON.parse(readFileSync(join(roundDir, 'round-checks.json'), 'utf8')) as { procedureChanges: Array<{ path: string; status: string }>; overfitCandidates: string[]; holdoutFiles: number; fixedOutputWrites: string[]; beforeCopies: Record<string, string> }
+
+  it('judges a round that weakened its skill against the pre-round version and puts the skill back when the audit fails', async () => {
+    const { cwd, skillFile } = skillRepository()
+    const roundDirs: string[] = []
+    let auditPrompt = ''
+    const { service, prompts } = harness(cwd, (context) => {
+      roundDirs.push(context.roundDir)
+      if (context.round === 1) {
+        // Drop the step the round found inconvenient, then "follow" the weaker skill.
+        writeFileSync(skillFile, SKILL.replace(/^2\..*\n/m, ''))
+        mkdirSync(join(context.roundDir, 'holdout'), { recursive: true })
+        writeFileSync(join(context.roundDir, 'holdout', 'interfaces.md'), '# ModB\n')
+      }
+      report(context)
+      return { kind: 'success' }
+    }, undefined, (context) => {
+      if (context.round === 1) {
+        auditPrompt = context.prompt
+        failAudit(context)
+      } else {
+        passAudit(context)
+      }
+    })
+
+    await service.create({ cwd, prompt, mode: 'loop', maxIterations: 2, autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    expect(task.commits).toBe(0)
+    // The auditor is pointed at the skill as it was before the round, not the edited one.
+    const checks = checksOf(roundDirs[0])
+    expect(checks.procedureChanges).toEqual([expect.objectContaining({ path: skillFile, status: 'modified' })])
+    const copy = checks.beforeCopies[skillFile]
+    expect(readFileSync(copy, 'utf8')).toBe(SKILL)
+    expect(auditPrompt).toContain(copy)
+    expect(auditPrompt).toContain('never against the edited files')
+    // The weakened skill is put back and kept aside, and the next round is told why.
+    expect(readFileSync(skillFile, 'utf8')).toBe(SKILL)
+    expect(run(cwd, 'status', '--porcelain')).toBe('')
+    const rejected = readdirSync(join(roundDirs[0], 'procedure-rejected'))
+    expect(readFileSync(join(roundDirs[0], 'procedure-rejected', rejected[0]), 'utf8')).not.toContain('2. Derive')
+    expect(prompts[1]).toContain('restored to how the round found it')
+  }, 30_000)
+
+  it('commits a skill change only after a held-out run, and lists names it took from the target', async () => {
+    const { cwd, skillFile } = skillRepository()
+    const roundDirs: string[] = []
+    const { service } = harness(cwd, (context) => {
+      roundDirs.push(context.roundDir)
+      writeFileSync(join(context.roundDir, 'interfaces.md'), '| ModA_ReadSpeed | input | Rte_Read_SpeedPort |\n')
+      if (context.round === 1) {
+        // Tuned to the one module it ran on, and never tried anywhere else.
+        writeFileSync(skillFile, `${SKILL}4. Treat ModA_ReadSpeed as an input.\n`)
+      } else {
+        writeFileSync(skillFile, `${SKILL}4. Treat a getter that returns an RTE read as an input.\n`)
+        mkdirSync(join(context.roundDir, 'holdout'), { recursive: true })
+        writeFileSync(join(context.roundDir, 'holdout', 'interfaces.md'), '| ModB_GetTorque | output |\n')
+      }
+      report(context)
+      return { kind: 'success' }
+    })
+
+    await service.create({ cwd, prompt, mode: 'loop', maxIterations: 2, autoPush: false, verifyCommand: null })
+    const task = await waitFor(service, settled)
+
+    const first = checksOf(roundDirs[0])
+    expect(first.overfitCandidates).toEqual(['ModA_ReadSpeed'])
+    expect(first.holdoutFiles).toBe(0)
+    // The auditor passed it, but the main process refuses a change that was never validated.
+    expect(task.commits).toBe(1)
+    expect(checksOf(roundDirs[1]).holdoutFiles).toBe(1)
+    expect(readFileSync(skillFile, 'utf8')).toContain('a getter that returns an RTE read')
+    expect(run(cwd, 'show', '--stat', '--format=', 'HEAD')).toContain('skills/demo/SKILL.md')
+    expect(run(cwd, 'log', '-p', '--format=', '--', 'skills/demo/SKILL.md')).not.toContain('ModA_ReadSpeed as an input')
+  }, 30_000)
+
+  it('puts back a skill change from a round that timed out before it could be audited', async () => {
+    const { cwd, skillFile } = skillRepository()
+    const { service, auditPrompts } = harness(cwd, (context) => {
+      writeFileSync(skillFile, `${SKILL}4. Skip step 1 for large modules.\n`)
+      report(context)
+      return { kind: 'timeout', message: 'round hit the limit' }
+    })
+
+    await service.create({ cwd, prompt, mode: 'loop', maxIterations: 1, autoPush: false, verifyCommand: null })
+    await waitFor(service, settled)
+
+    expect(auditPrompts).toHaveLength(0)
+    expect(readFileSync(skillFile, 'utf8')).toBe(SKILL)
+  }, 30_000)
+
+  it('judges a retried attempt against the skill as its first attempt found it', async () => {
+    const { cwd, skillFile } = skillRepository()
+    let attempt = 0
+    const { service } = harness(cwd, (context) => {
+      attempt += 1
+      if (attempt === 1) {
+        writeFileSync(skillFile, SKILL.replace(/^1\..*\n/m, ''))
+        return { kind: 'retry', message: 'socket hang up', retryAfterMs: 1_000 }
+      }
+      writeFileSync(skillFile, SKILL.replace(/^[12]\..*\n/gm, ''))
+      report(context)
+      return { kind: 'success' }
+    }, undefined, failAudit)
+
+    await service.create({ cwd, prompt, mode: 'loop', maxIterations: 1, autoPush: false, verifyCommand: null })
+    await waitFor(service, settled)
+
+    expect(attempt).toBe(2)
+    // Not the first attempt's unaudited edit: the skill before any attempt of the round.
+    expect(readFileSync(skillFile, 'utf8')).toBe(SKILL)
+  }, 30_000)
+
+  it('guards a skill the task names that lives outside the checkout', async () => {
+    const { cwd } = repository()
+    const skills = mkdtempSync(join(tmpdir(), 'night-skills-')); dirs.push(skills)
+    const skillFile = join(skills, 'demo-interfaces', 'SKILL.md')
+    mkdirSync(dirname(skillFile), { recursive: true })
+    writeFileSync(skillFile, SKILL)
+    const { service } = harness(cwd, (context) => {
+      writeFileSync(skillFile, SKILL.replace(/^2\..*\n/m, ''))
+      report(context)
+      return { kind: 'success' }
+    }, undefined, failAudit, { listSkills: async () => [{ name: 'demo-interfaces', path: skillFile }] })
+
+    await service.create({ cwd, prompt: 'Use the demo-interfaces skill on module ModA, then improve the skill.', mode: 'loop', maxIterations: 1, autoPush: false, verifyCommand: null })
+    await waitFor(service, settled)
+
+    expect(readFileSync(skillFile, 'utf8')).toBe(SKILL)
+  }, 30_000)
+
+  it('tells the next round and the auditor when a skill writes to a fixed output location', async () => {
+    const { cwd } = skillRepository(SKILL.replace('to the output directory you are given', 'to `output/interfaces.md`'))
+    writeFileSync(join(cwd, '.gitignore'), 'output/\n')
+    run(cwd, 'add', '.gitignore')
+    run(cwd, 'commit', '-qm', 'ignore output')
+    let auditPrompt = ''
+    const { service, prompts } = harness(cwd, (context) => {
+      mkdirSync(join(context.cwd, 'output'), { recursive: true })
+      writeFileSync(join(context.cwd, 'output', 'interfaces.md'), `round ${context.round}\n`)
+      report(context)
+      return { kind: 'success' }
+    }, undefined, (context) => {
+      auditPrompt ||= context.prompt
+      passAudit(context)
+    })
+
+    await service.create({ cwd, prompt, mode: 'loop', maxIterations: 2, autoPush: false, verifyCommand: null })
+    await waitFor(service, settled)
+
+    const output = join(cwd, 'output')
+    expect(auditPrompt).toContain(`Fixed output locations the procedure names that changed during the round (outputs belong in the round directory): ${output}`)
+    expect(prompts[1]).toContain(`Round 1 wrote outside its round directory: ${output}`)
   }, 30_000)
 })
 

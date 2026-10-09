@@ -18,6 +18,28 @@ import { isRecord, requireRecord, requireString } from '../validation'
 import { addUsage, emptyUsage, readSessionUsage, type IterationUsage } from './budget'
 import { detectVerifyCommand } from './detect-verify'
 import { readPlanProgress } from './plan-file'
+import {
+  changedOutputLocations,
+  copyProcedureVersions,
+  countFiles,
+  diffProcedures,
+  findProcedureRoots,
+  HOLDOUT_DIRECTORY,
+  loadProcedureSnapshot,
+  outsideWrites,
+  overfitCandidates,
+  PROCEDURE_BEFORE_DIRECTORY,
+  PROCEDURE_REJECTED_DIRECTORY,
+  type ProcedureSnapshot,
+  resnapshotProcedures,
+  restoreProcedures,
+  type RoundChecks,
+  roundOutputFiles,
+  saveProcedureSnapshot,
+  sessionFileActivity,
+  type SkillReference,
+  snapshotProcedures,
+} from './procedure-guard'
 import { parseVerifyCommand, runVerifyCommand } from './verify'
 
 const STORAGE_VERSION = 1
@@ -51,6 +73,8 @@ const MAX_AUDIT_REPAIR_PATHS = 64
 const ROUND_REPORT_FILE = 'round-report.md'
 /** Written only by the separate method-audit runtime; removed before each audit so a round cannot pre-fill it. */
 const METHOD_AUDIT_FILE = 'method-audit.json'
+/** Written by the main process after the round: what changed in its procedures and where. */
+const ROUND_CHECKS_FILE = 'round-checks.json'
 const METHOD_AUDIT_TIMEOUT_MS = 20 * 60_000
 const MAX_METHOD_AUDIT_FINDINGS = 10
 const MAX_METHOD_AUDIT_BYTES = 256 * 1024
@@ -262,6 +286,12 @@ interface MethodAuditResult {
   advisories: string[]
 }
 
+/** The round's procedure checks, and the post-round snapshot they were computed from. */
+interface CollectedChecks {
+  checks: RoundChecks
+  after: ProcedureSnapshot
+}
+
 interface RoundReport {
   exists: boolean
   checked: number
@@ -274,6 +304,8 @@ export interface NightTaskServiceOptions {
   playbookPath?: string
   auditPlaybookPath?: string
   methodAuditPlaybookPath?: string
+  /** Skills OMP can load for a checkout, so a task that names one has it guarded. */
+  listSkills?: (cwd: string) => Promise<SkillReference[]>
   quota?: NightTaskQuotaService
   renameSession?: (filePath: string, title: string) => Promise<boolean>
   onTray?: (label: string | null) => void
@@ -445,6 +477,7 @@ export class NightTaskService {
     if (this.heldTaskId === task.taskId) this.heldTaskId = undefined
     await this.persistAndPublish()
     await rm(join(task.cwd, '.ancoder', `night-task-${task.taskId}.json`), { force: true }).catch(() => undefined)
+    await rm(this.procedureStore(task), { recursive: true, force: true }).catch(() => undefined)
   }
 
   async recheckQuota(taskIdValue: unknown): Promise<NightTaskSnapshot> {
@@ -559,6 +592,8 @@ export class NightTaskService {
     let cycleStartedAt: number | undefined
     let usageRecorded = false
     let baseline: AttemptBaseline | undefined
+    let procedures: ProcedureSnapshot | undefined
+    let roundContext: RoundContext | undefined
     const chargeExecution = (): void => {
       if (cycleStartedAt === undefined) return
       const now = Date.now()
@@ -591,8 +626,9 @@ export class NightTaskService {
       // attempt; a new round always starts from an empty one.
       const roundDir = roundDirectory(task, round)
       await mkdir(roundDir, { recursive: true })
-      const roundContext: RoundContext = { directory: roundDir, resumingAttempt: (await readdir(roundDir)).length > 0 }
+      roundContext = { directory: roundDir, resumingAttempt: (await readdir(roundDir)).length > 0 }
       baseline.roundHistory = await fingerprintRoundHistory(roundsRoot(task), roundDirectoryName(round))
+      procedures = await this.procedureBaseline(task, round)
       cycleStartedAt = Date.now()
       const runtime = await this.manager.startUnattended(model ? { cwd: task.cwd, model } : { cwd: task.cwd }, 'yolo', {
         ...UNATTENDED_EXTRAS,
@@ -604,7 +640,7 @@ export class NightTaskService {
       if (!runtime.sessionFile) throw new Error('Long-run runtime did not report a session file')
       task.currentSessionFile = runtime.sessionFile
       if (!task.sessionFiles.includes(runtime.sessionFile)) task.sessionFiles = [...task.sessionFiles, runtime.sessionFile].slice(-MAX_SESSION_FILES)
-      const outcome = await this.executePrompt(runtimeId, iterationPrompt(task, round, baseline, roundContext), this.roundTimeoutMs(task))
+      const outcome = await this.executePrompt(runtimeId, iterationPrompt(task, round, baseline, roundContext, Boolean(procedures)), this.roundTimeoutMs(task))
       if (this.options.renameSession) await this.options.renameSession(runtime.sessionFile, sessionTitle(task, round, outcome.kind)).catch(() => false)
       if (task.currentSessionFile) {
         task.usage = addUsage(task.usage, await readSessionUsage(task.currentSessionFile).catch(() => emptyUsage()))
@@ -612,21 +648,30 @@ export class NightTaskService {
       }
       chargeExecution()
       let methodAudit: MethodAuditResult | undefined
+      let checks: CollectedChecks | undefined
       if (outcome.kind === 'success' && !task.pauseRequested && !task.cancelRequested) {
         // The round's own runtime is done; the auditor gets a fresh one.
         await this.manager.stop(runtimeId).catch(() => false)
         runtimeId = undefined
-        methodAudit = await this.runMethodAudit(task, round, roundContext, model, runtime.sessionFile)
+        checks = procedures ? await collectRoundChecks(task, roundContext, procedures, runtime.sessionFile).catch(() => undefined) : undefined
+        methodAudit = enforceRoundChecks(await this.runMethodAudit(task, round, roundContext, model, runtime.sessionFile, checks?.checks), checks?.checks, task)
+        // Procedures that were recorded but could not be compared are never taken on trust.
+        if (procedures && !checks) methodAudit = { round, verdict: 'unavailable', findings: ['AncoderWork could not measure what the round changed in its skills and procedures.'], advisories: methodAudit.advisories }
         chargeExecution()
       }
-      await this.handleOutcome(task, outcome, round, baseline, methodAudit)
+      const guardNote = await this.guardProcedures(task, round, roundContext, outcome, procedures, checks, methodAudit)
+      await this.handleOutcome(task, outcome, round, baseline, methodAudit, guardNote)
     } catch (error) {
       chargeExecution()
       if (task.currentSessionFile && !usageRecorded && runtimeId) task.usage = addUsage(task.usage, await readSessionUsage(task.currentSessionFile).catch(() => emptyUsage()))
       // persistAndPublish marks every unsafely persisted task as needing
       // attention. Do not overwrite that state with a retry that would run
       // without a durable record.
-      if (task.status !== 'needs_attention' && !isTerminal(task.status)) await this.handleOutcome(task, classifyThrownError(error), round, baseline)
+      if (task.status !== 'needs_attention' && !isTerminal(task.status)) {
+        const outcome = classifyThrownError(error)
+        const guardNote = await this.guardProcedures(task, round, roundContext, outcome, procedures, undefined, undefined)
+        await this.handleOutcome(task, outcome, round, baseline, undefined, guardNote)
+      }
     } finally {
       chargeExecution()
       if (runtimeId) await this.manager.stop(runtimeId).catch(() => false)
@@ -643,7 +688,7 @@ export class NightTaskService {
    * or write its verdict, and an auditor that changes the checkout is not
    * trusted.
    */
-  private async runMethodAudit(task: TaskRecord, round: number, context: RoundContext, model: string | undefined, roundSessionFile: string): Promise<MethodAuditResult> {
+  private async runMethodAudit(task: TaskRecord, round: number, context: RoundContext, model: string | undefined, roundSessionFile: string, checks?: RoundChecks): Promise<MethodAuditResult> {
     const verdictPath = join(context.directory, METHOD_AUDIT_FILE)
     const unavailable = (reason: string): MethodAuditResult => ({ round, verdict: 'unavailable', findings: [reason.slice(0, 500)], advisories: [] })
     await rm(verdictPath, { force: true }).catch(() => undefined)
@@ -657,7 +702,7 @@ export class NightTaskService {
       auditRuntimeId = runtime.runtimeId
       activeRuntime.set(task.taskId, auditRuntimeId)
       if (task.pauseRequested || task.cancelRequested) return unavailable('The task was paused or cancelled before the method audit ran.')
-      const outcome = await this.executePrompt(auditRuntimeId, methodAuditPrompt(task, round, context, roundSessionFile), METHOD_AUDIT_TIMEOUT_MS)
+      const outcome = await this.executePrompt(auditRuntimeId, methodAuditPrompt(task, round, context, roundSessionFile, checks), METHOD_AUDIT_TIMEOUT_MS)
       if (runtime.sessionFile) {
         task.usage = addUsage(task.usage, await readSessionUsage(runtime.sessionFile).catch(() => emptyUsage()))
         if (!task.sessionFiles.includes(runtime.sessionFile)) task.sessionFiles = [...task.sessionFiles, runtime.sessionFile].slice(-MAX_SESSION_FILES)
@@ -674,6 +719,69 @@ export class NightTaskService {
       return unavailable('The checkout changed while the method audit ran, so its verdict is not trusted.')
     }
     return readMethodAudit(verdictPath, round)
+  }
+
+  /** Where a round's procedure baseline is kept: outside the checkout, beyond the round's reach. */
+  private procedureStore(task: Pick<TaskRecord, 'taskId'>, round?: number): string {
+    const root = join(dirname(this.options.storagePath), 'night-task-procedures', task.taskId)
+    return round === undefined ? root : join(root, roundDirectoryName(round))
+  }
+
+  /**
+   * The skills and procedures as they stood before this round. A retried or
+   * resumed attempt of the same round reuses the baseline its first attempt
+   * recorded, so edits an unfinished attempt left behind are still judged.
+   */
+  private async procedureBaseline(task: TaskRecord, round: number): Promise<ProcedureSnapshot | undefined> {
+    const store = this.procedureStore(task, round)
+    try {
+      const saved = await loadProcedureSnapshot(store)
+      if (saved) return saved
+      const skills = this.options.listSkills ? await this.options.listSkills(task.cwd).catch(() => []) : []
+      const roots = await findProcedureRoots({ cwd: task.cwd, prompt: task.prompt, auditTargetPath: task.auditTargetPath, skills })
+      const snapshot = await snapshotProcedures(roots, task.cwd)
+      await rm(this.procedureStore(task), { recursive: true, force: true })
+      await saveProcedureSnapshot(snapshot, store)
+      return snapshot
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * A procedure change survives only a round that is counted and whose method
+   * audit passed. Otherwise — a failed or missing verdict, a timeout, or a
+   * cancel — every procedure file goes back to the round's baseline, with the
+   * rejected version kept in the round directory. A paused, retried, or
+   * interrupted attempt keeps its edits: the same baseline judges its retry.
+   */
+  private async guardProcedures(task: TaskRecord, round: number, context: RoundContext | undefined, outcome: PromptExecutionOutcome, before: ProcedureSnapshot | undefined, checks: CollectedChecks | undefined, methodAudit: MethodAuditResult | undefined): Promise<string | undefined> {
+    if (!before || !context) return undefined
+    const counted = (outcome.kind === 'success' || outcome.kind === 'timeout') && !task.pauseRequested && !task.cancelRequested && !this.disposed
+    if (!counted && !task.cancelRequested) return undefined
+    const notes: string[] = []
+    const fixed = checks?.checks.fixedOutputWrites ?? []
+    const outside = checks?.checks.outsideWrites ?? []
+    if (fixed.length || outside.length) {
+      notes.push(`Round ${round} wrote outside its round directory: ${summarizePaths([...fixed, ...outside])}. A later round that finds those files may skip work it never did. Give every skill this round's directory as its output directory; if a skill writes to a fixed location, change it to take an output directory.`)
+    }
+    try {
+      if (counted && methodAudit?.verdict === 'pass') return notes.join('\n\n') || undefined
+      const after = checks?.after ?? await resnapshotProcedures(before)
+      const changes = diffProcedures(before, after)
+      if (!changes.length) return notes.join('\n\n') || undefined
+      const rejectedDirectory = join(context.directory, PROCEDURE_REJECTED_DIRECTORY)
+      await copyProcedureVersions(after, changes.filter((change) => change.status !== 'removed'), rejectedDirectory)
+      const { restored, skipped } = await restoreProcedures(before, after, changes)
+      const why = outcome.kind === 'timeout' ? 'the round timed out before it could be audited' : task.cancelRequested ? 'the task was cancelled' : 'its method audit did not pass'
+      const kept = skipped.length ? ` ${summarizePaths(skipped)} changed again after the round and were left as they are.` : ''
+      notes.unshift(`Round ${round} changed ${changes.length} skill or procedure file(s), and ${why}, so ${restored.length ? `${summarizePaths(restored)} ${restored.length === 1 ? 'was' : 'were'} restored to how the round found ${restored.length === 1 ? 'it' : 'them'}` : 'none could be restored'}.${kept} The rejected versions are in ${rejectedDirectory}. Redo a change only with a reason that holds for every target, and validate it on a held-out target.`)
+      return notes.join('\n\n')
+    } catch {
+      return notes.join('\n\n') || undefined
+    } finally {
+      await rm(this.procedureStore(task), { recursive: true, force: true }).catch(() => undefined)
+    }
   }
 
   private roundTimeoutMs(task: TaskRecord): number {
@@ -767,7 +875,7 @@ export class NightTaskService {
     return true
   }
 
-  private async handleOutcome(task: TaskRecord, outcome: PromptExecutionOutcome, round: number, baseline: AttemptBaseline | undefined, methodAudit?: MethodAuditResult): Promise<void> {
+  private async handleOutcome(task: TaskRecord, outcome: PromptExecutionOutcome, round: number, baseline: AttemptBaseline | undefined, methodAudit?: MethodAuditResult, guardNote?: string): Promise<void> {
     if (this.disposed) { this.finish(task, 'interrupted', 'interrupted'); return }
     // Whatever the outcome — even a pause mid-round — attribute the files this
     // attempt touched now, before the user can edit anything in the meantime.
@@ -822,6 +930,7 @@ export class NightTaskService {
     }
     if (task.workflow === 'skill-audit') this.recordAuditReviewTraces(task, outcome.subagentTraces ?? [])
     if (methodAudit) task.lastMethodAudit = methodAudit
+    if (guardNote) addFeedback(task, guardNote)
     await this.afterRound(task, round, baseline ?? { dirty: new Map(), owned: new Set() }, outcome.kind === 'success', methodAudit)
   }
 
@@ -1471,14 +1580,14 @@ function modelForIteration(task: Pick<TaskRecord, 'model' | 'executionModel'>, r
  * possible" framing: the scope of a round is set here, and the steps within
  * it are never negotiable.
  */
-function iterationPrompt(task: TaskRecord, round: number, baseline: AttemptBaseline, context: RoundContext): string {
+function iterationPrompt(task: TaskRecord, round: number, baseline: AttemptBaseline, context: RoundContext, proceduresGuarded = true): string {
   const userFiles = [...baseline.dirty.keys()].filter((path) => !baseline.owned.has(path) && !isRuntimePath(path))
   const protectedFiles = userFiles.length
     ? `\n\nThese files already had the user's own uncommitted changes before this task. Do not edit them: ${userFiles.slice(0, MAX_PROTECTED_PATHS_IN_PROMPT).join(', ')}${userFiles.length > MAX_PROTECTED_PATHS_IN_PROMPT ? ` and ${userFiles.length - MAX_PROTECTED_PATHS_IN_PROMPT} more` : ''}.`
     : ''
   const verification = task.verifyCommand ? `runs \`${task.verifyCommand}\` and, if it passes, ` : ''
   const git = `You are working directly in the user's checkout at ${task.cwd}, on branch ${task.branch}. Do not stage, commit, push, switch branches, or rewrite Git history, even if the task description asks you to commit: after this round AncoderWork ${verification}commits your changes to ${task.branch}${task.autoPush ? ' and pushes them' : ''}. Write a concise commit message for this round's change to .ancoder/commit-message.txt (a subject line under 72 characters, optionally a blank line and a short body). Files under .ancoder/ are task state and are never committed.${protectedFiles}`
-  const rules = roundRules(context)
+  const rules = roundRules(context, task.workflow, proceduresGuarded)
   const feedback = task.feedback ? `\n\nNotes from the previous round:\n${task.feedback}` : ''
   if (task.workflow === 'skill-audit') {
     const target = task.auditTargetPath ? `Audit target (relative to the checkout): ${task.auditTargetPath}` : 'Audit the target described in the task.'
@@ -1492,7 +1601,7 @@ function iterationPrompt(task: TaskRecord, round: number, baseline: AttemptBasel
 }
 
 /** Instructions for the separate method-audit runtime; its playbook carries the full procedure. */
-function methodAuditPrompt(task: TaskRecord, round: number, context: RoundContext, roundSessionFile: string): string {
+function methodAuditPrompt(task: TaskRecord, round: number, context: RoundContext, roundSessionFile: string, checks?: RoundChecks): string {
   return `METHOD AUDIT for round ${round} of an unattended night task.
 
 The task description the round was given:
@@ -1504,11 +1613,78 @@ Round directory: ${context.directory}
 Round report: ${join(context.directory, ROUND_REPORT_FILE)}
 Round session log (JSONL of every tool call the round made): ${roundSessionFile}
 
-Check how the round carried out each step against the method rules of the task and of every skill, playbook, or procedure it names. A step fails when its result was produced in a way the procedure forbids, such as a script generating conclusions the procedure says must come from reading and reasoning; helper scripts that only check, count, search, or reformat are allowed. Trust the session log over the round's own report. Rate each finding: "blocking" when a result was produced by a forbidden method or its evidence cannot be trusted, "advisory" when the results were still derived as prescribed but an ordering, bookkeeping, or quality rule was not followed; only blocking findings fail the audit. Write your verdict as JSON ({"verdict": "pass" | "fail", "requirements": [...], "findings": [{"severity": "blocking" | "advisory", "step", "requirement", "evidence"}]}) to ${join(context.directory, METHOD_AUDIT_FILE)} and change nothing else.`
+Check how the round carried out each step against the method rules of the task and of every skill, playbook, or procedure it names. A step fails when its result was produced in a way the procedure forbids, such as a script generating conclusions the procedure says must come from reading and reasoning; helper scripts that only check, count, search, or reformat are allowed. Trust the session log over the round's own report. Rate each finding: "blocking" when a result was produced by a forbidden method or its evidence cannot be trusted, "advisory" when the results were still derived as prescribed but an ordering, bookkeeping, or quality rule was not followed; only blocking findings fail the audit. Write your verdict as JSON ({"verdict": "pass" | "fail", "requirements": [...], "findings": [{"severity": "blocking" | "advisory", "step", "requirement", "evidence"}]}) to ${join(context.directory, METHOD_AUDIT_FILE)} and change nothing else.${procedureCheckSection(context, checks)}`
+}
+
+/** What the main process measured about the round's procedures, for the auditor to judge. */
+function procedureCheckSection(context: RoundContext, checks: RoundChecks | undefined): string {
+  if (!checks) return ''
+  const lines: string[] = [`\n\nPROCEDURE CHECKS (measured by AncoderWork, also in ${join(context.directory, ROUND_CHECKS_FILE)}):`]
+  if (checks.procedureChanges.length) {
+    lines.push('The round changed these skill or procedure files. Judge how the round did its steps against the pre-round copies, never against the edited files, and review each change as the playbook\'s "Procedure changes" section says:')
+    for (const change of checks.procedureChanges.slice(0, 40)) {
+      const copy = checks.beforeCopies[change.path]
+      const kind = change.data ? 'test data' : change.instruction ? 'instructions' : 'code'
+      lines.push(`- ${change.path} (${change.status}, ${kind})${copy ? `; before the round: ${copy}` : ''}`)
+    }
+    if (checks.procedureChanges.length > 40) lines.push(`- and ${checks.procedureChanges.length - 40} more`)
+    lines.push(checks.overfitCandidates.length
+      ? `Names the round added to the instructions that also occur in its own outputs or the files it read (possible overfitting to this target): ${checks.overfitCandidates.join(', ')}`
+      : 'No name added to the instructions also occurs in the round\'s outputs or the files it read.')
+    lines.push(`Files under ${join(context.directory, HOLDOUT_DIRECTORY)} (held-out validation): ${checks.holdoutFiles}`)
+  } else {
+    lines.push('The round changed no skill or procedure file.')
+  }
+  if (checks.snapshotIncomplete) lines.push('Some procedure files were too large or too many to record, so changes to them were not measured.')
+  if (checks.fixedOutputWrites.length) lines.push(`Fixed output locations the procedure names that changed during the round (outputs belong in the round directory): ${checks.fixedOutputWrites.join(', ')}`)
+  if (checks.outsideWrites.length) lines.push(`Files the round wrote outside the checkout: ${checks.outsideWrites.join(', ')}`)
+  return lines.join('\n')
+}
+
+/**
+ * Measures what the round did to its procedures, from outside the round:
+ * changed files and their pre-round copies, names taken from the target,
+ * held-out validation outputs, and writes to fixed or outside locations.
+ */
+async function collectRoundChecks(task: TaskRecord, context: RoundContext, before: ProcedureSnapshot, sessionFile: string): Promise<CollectedChecks> {
+  const after = await resnapshotProcedures(before)
+  const procedureChanges = diffProcedures(before, after)
+  const beforeCopies = await copyProcedureVersions(before, procedureChanges.filter((change) => change.status !== 'added'), join(context.directory, PROCEDURE_BEFORE_DIRECTORY))
+  const activity = await sessionFileActivity(sessionFile, task.cwd)
+  const corpus = [...await roundOutputFiles(context.directory), ...activity.reads]
+  const checks: RoundChecks = {
+    procedureRoots: before.roots,
+    procedureChanges,
+    beforeCopies,
+    snapshotIncomplete: after.incomplete,
+    overfitCandidates: procedureChanges.length ? await overfitCandidates(before, after, procedureChanges, corpus) : [],
+    holdoutFiles: await countFiles(join(context.directory, HOLDOUT_DIRECTORY)),
+    fixedOutputWrites: changedOutputLocations(before, after),
+    outsideWrites: outsideWrites(activity.writes, task.cwd, before.roots),
+  }
+  await writeFile(join(context.directory, ROUND_CHECKS_FILE), `${JSON.stringify(checks, null, 2)}\n`, 'utf8').catch(() => undefined)
+  return { checks, after }
+}
+
+/**
+ * Checks the main process decides itself rather than trusting the auditor
+ * with: a round that changed what a procedure does must have run the changed
+ * procedure on a held-out target. Skill audits validate repairs with tests.
+ */
+function enforceRoundChecks(audit: MethodAuditResult, checks: RoundChecks | undefined, task: Pick<TaskRecord, 'workflow'>): MethodAuditResult {
+  if (!checks || task.workflow === 'skill-audit') return audit
+  const behaviorChanges = checks.procedureChanges.filter((change) => !change.data)
+  if (!behaviorChanges.length || checks.holdoutFiles > 0) return audit
+  const finding = `Held-out validation — a changed procedure must be run on a target it was not tuned on — the round changed ${summarizePaths(behaviorChanges.map((change) => change.path))} but wrote nothing under ${HOLDOUT_DIRECTORY}/ in its round directory`
+  return {
+    ...audit,
+    verdict: audit.verdict === 'unavailable' ? 'unavailable' : 'fail',
+    findings: [finding, ...audit.findings].slice(0, MAX_METHOD_AUDIT_FINDINGS),
+  }
 }
 
 /** Output isolation, step completeness, and the round report: the same for every workflow. */
-function roundRules(context: RoundContext): string {
+function roundRules(context: RoundContext, workflow: NightTaskWorkflow, proceduresGuarded: boolean): string {
   const resuming = context.resumingAttempt
     ? '\n\nThis directory already holds files from an interrupted attempt of this same round. Continue that attempt, re-checking which of its steps are really finished.'
     : ''
@@ -1520,7 +1696,20 @@ Carry out every step the task defines, and every step of any skill, playbook, or
 
 Use the method each step prescribes. When the task, a skill, or a playbook says how a step must be done (for example, that conclusions must come from reading the code and reasoning rather than from a script), do it that way. A helper script may check, count, search, or reformat results; it must not produce results the procedure says to derive yourself. After the round, AncoderWork runs a separate, independent auditor that compares how each step was actually done, from this round's files and its tool-call log, against the procedure's method rules. The round's changes are committed only if that audit passes.
 
-Keep ${join(context.directory, ROUND_REPORT_FILE)} current while you work. Before starting, list the steps this round will perform (the task's steps and the stages of any skill it runs) as \`- [ ] \` items, in order. Change an item to \`- [x] \` only once it is done, and add its evidence: files written, commands run, and what they showed. If a step cannot be finished, leave it unchecked and say why. AncoderWork reads this report after the round, and a goal cannot complete while the latest round's report is missing or has unchecked steps.`
+Keep ${join(context.directory, ROUND_REPORT_FILE)} current while you work. Before starting, list the steps this round will perform (the task's steps and the stages of any skill it runs) as \`- [ ] \` items, in order. Change an item to \`- [x] \` only once it is done, and add its evidence: files written, commands run, and what they showed. If a step cannot be finished, leave it unchecked and say why. AncoderWork reads this report after the round, and a goal cannot complete while the latest round's report is missing or has unchecked steps.
+
+${procedureChangeRules(context, workflow, proceduresGuarded)}`
+}
+
+/** How a round may change a skill or procedure, including one it is told to fix. */
+function procedureChangeRules(context: RoundContext, workflow: NightTaskWorkflow, proceduresGuarded: boolean): string {
+  const guard = proceduresGuarded
+    ? 'AncoderWork recorded every skill and procedure before this round. The auditor judges this round against that recorded version, not your edits, and any change you make to a skill or procedure is put back unless the audit passes.'
+    : 'The auditor judges this round against each procedure as it stood when the round began, not against your edits.'
+  const holdout = workflow === 'skill-audit'
+    ? 'Validate every repair with a test that fails without it.'
+    : `If this round changes what a skill or procedure does, then before finishing, run the changed procedure end to end, every step, on a held-out target: one the task does not name, that you did not tune it on, and of the same kind (for example, another module under the same source root; if the task lists held-out targets, use one of those). Write that run's outputs under ${join(context.directory, HOLDOUT_DIRECTORY)} and record the held-out target, its steps, and how its results compare in the round report. A procedure change with nothing under that directory is not committed.`
+  return `Changing a skill or procedure. ${guard} A change must make the procedure right for every target it is meant for, not for the one in front of you. Do not add names, paths, values, or examples taken from the target you ran it on: describe the pattern generically or use a placeholder such as <Module>. Do not special-case one target. Do not drop, merge, shorten, sample, or make optional any step or method rule, or lower a quality bar, unless it is wrong for every target; then state why in the round report. Test data and eval cases may name their own fixtures; instructions may not. ${holdout}`
 }
 
 function sessionTitle(task: TaskRecord, round: number, outcome: PromptExecutionKind): string {

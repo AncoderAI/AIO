@@ -43,6 +43,15 @@ task. Whichever it is, cover it completely:
   done, with its evidence. Leave a step unchecked, with the reason, if it
   could not be finished. If your context is compacted, re-read the task, the
   skill, and this report before continuing.
+- When you change a skill or procedure — including one the task tells you to
+  fix — make it right for every target it is meant for. Never add names,
+  paths, values, or examples taken from the target you ran it on, never
+  special-case one target, and never drop, merge, or relax a step or method
+  rule unless it is wrong for every target. Then run the changed procedure
+  end to end on a held-out target of the same kind, with its outputs under
+  `holdout/` in the round directory. AncoderWork recorded every procedure
+  before the round, the auditor judges the round against that version, and
+  a change is put back unless the audit passes.
 
 In a plan, check an item off only when it is actually done; if the work
 fails, leave a note under the item and leave it unchecked. When the task asks
