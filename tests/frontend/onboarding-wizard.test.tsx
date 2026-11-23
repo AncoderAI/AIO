@@ -59,7 +59,7 @@ describe('OnboardingWizard', () => {
     const onFinish = vi.fn()
     await render({ meta: meta({ path: '/usr/local/bin/omp', version: '17.3.5' }), hasProject: true, onUpdateSettings, onOpenTerminal, onFinish })
 
-    expect(document.body.textContent).toContain('Welcome to AncoderWork')
+    expect(document.body.textContent).toContain('Welcome to AIO')
     await act(async () => findButton('Get started').click())
 
     expect(document.body.textContent).toContain('omp is installed')

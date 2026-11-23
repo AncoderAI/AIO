@@ -60,7 +60,7 @@ describe('sidebar update control', () => {
 
     await press(container.querySelector('.sidebar-update')!)
     const dialog = document.body.querySelector('[role="dialog"]')
-    expect(dialog?.textContent).toContain('Restart AncoderWork to install the update?')
+    expect(dialog?.textContent).toContain('Restart AIO to install the update?')
     expect(dialog?.textContent).toContain('close and restart')
     expect(dialog?.textContent).not.toContain('download the update')
 
@@ -109,7 +109,7 @@ describe('sidebar update control', () => {
     expect(update?.getAttribute('aria-live')).toBeNull()
     const status = container.querySelector('.sidebar__footer [role="status"]')
     expect(status?.getAttribute('aria-live')).toBe('polite')
-    expect(status?.textContent).toBe('Downloading AncoderWork update 0.2.0')
+    expect(status?.textContent).toBe('Downloading AIO update 0.2.0')
   })
 
   it('stays hidden next to Settings until there is a concrete update to act on', async () => {

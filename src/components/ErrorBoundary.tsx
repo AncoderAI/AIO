@@ -17,7 +17,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   static getDerivedStateFromError(): ErrorBoundaryState { return { failed: true } }
 
   componentDidCatch(error: unknown, info: ErrorInfo): void {
-    console.error('AncoderWork rendering failed:', error, info.componentStack)
+    console.error('AIO rendering failed:', error, info.componentStack)
     rendererLog.error(error instanceof Error ? (error.stack ?? error.message) : String(error), { componentStack: info.componentStack ?? undefined })
     this.props.onCatch?.(error, info)
   }

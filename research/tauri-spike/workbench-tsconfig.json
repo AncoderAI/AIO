@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.web.json",
+  "compilerOptions": {
+    "types": ["node", "vite/client"]
+  },
+  "include": [
+    "../../src/**/*.ts",
+    "../../src/**/*.tsx",
+    "./workbench-renderer.ts",
+    "./workbench-vite.config.ts"
+  ]
+}

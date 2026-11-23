@@ -65,11 +65,11 @@ describe('sidebar project context menu', () => {
     const settings = container.querySelector('.sidebar__footer button[title="Settings"]')
     expect(update).not.toBeNull()
     expect(update?.parentElement).toBe(settings?.parentElement)
-    expect(update?.getAttribute('title')).toBe('Download and restart AncoderWork 0.2.0')
+    expect(update?.getAttribute('title')).toBe('Download and restart AIO 0.2.0')
     expect(update?.querySelector('.lucide-download')).not.toBeNull()
     await press(update!)
     expect(onUpdateAction).not.toHaveBeenCalled()
-    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain('Download and Restart AncoderWork?')
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain('Download and Restart AIO?')
 
     const yes = [...document.body.querySelectorAll<HTMLButtonElement>('.modal__footer button')].find((button) => button.textContent === 'Yes')
     expect(yes).toBeDefined()

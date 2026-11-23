@@ -1,0 +1,12 @@
+fn main() {
+    tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
+        tauri_build::AppManifest::new().commands(&[
+            "check_sidecar",
+            "set_preview",
+            "check_pty",
+            "desktop_request",
+            "desktop_ui_ready",
+        ]),
+    ))
+    .expect("build Tauri configuration");
+}

@@ -64,7 +64,7 @@ export function SkillRunPanel({ snapshot, sourceSkill, onStart, onStop, onContin
       <button type="button" className="button button--primary" disabled={busy || !objective.trim()} onClick={() => void start()}>{busy ? 'Starting…' : 'Start skill run'}</button>
     </>}>
       <div className="skill-run-form">
-        <p>AncoderWork will create a draft, test it against fixed acceptance samples, and keep the original skill unchanged.</p>
+        <p>AIO will create a draft, test it against fixed acceptance samples, and keep the original skill unchanged.</p>
         <label className="field"><span>What should this skill do?</span><textarea autoFocus value={objective} onChange={(event) => setObjective(event.target.value)} rows={5} placeholder="Describe the users, outcomes, constraints, and tools the skill needs." /></label>
         <label className="field"><span>Real examples (optional, one per line)</span><textarea value={examples} onChange={(event) => setExamples(event.target.value)} rows={3} placeholder="Add an input the skill must handle" /></label>
         <label className="field"><span>Maximum spend (USD)</span><input type="number" min="0" step="1" value={cost} onChange={(event) => setCost(event.target.value)} /><small>Default $10. Unpriced model usage is shown but does not stop the task.</small></label>

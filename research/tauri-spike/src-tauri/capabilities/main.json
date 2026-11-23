@@ -1,0 +1,5 @@
+{
+  "identifier": "main",
+  "webviews": ["main"],
+  "permissions": ["allow-desktop-request", "allow-desktop-ui-ready", "core:event:allow-listen", "core:event:allow-unlisten"]
+}

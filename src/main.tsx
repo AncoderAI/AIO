@@ -20,7 +20,7 @@ window.addEventListener('unhandledrejection', (event) => {
 })
 
 const root = document.getElementById('root')
-if (!root) throw new Error('AncoderWork root element was not found')
+if (!root) throw new Error('AIO root element was not found')
 
 // This fallback wraps <App/> itself (which renders I18nProvider internally),
 // so it cannot rely on React context if App fails before mounting it.

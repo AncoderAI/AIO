@@ -1,0 +1,279 @@
+import { randomUUID } from 'node:crypto'
+import { createInterface } from 'node:readline'
+import { lstat, mkdir, realpath } from 'node:fs/promises'
+import { basename, isAbsolute, parse, resolve } from 'node:path'
+import { homedir } from 'node:os'
+
+import type { AppSettings, ProjectRecord } from '../../src/types/api'
+import { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
+import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
+import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
+import { GitService, listGitWorktrees } from '../../electron/main/git'
+import { OmpModelCatalogService } from '../../electron/main/providers-omp'
+import { SessionService } from '../../electron/main/sessions'
+import { ompSessionServiceOptions } from '../../electron/main/sessions/omp'
+import { openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject } from '../../electron/main/store'
+import { isPathWithin, isRecord, requireString } from '../../electron/main/validation'
+
+interface WireRequest { id: string | number; channel: string; args: unknown[] }
+interface ServiceContext {
+  store: JsonStateStore
+  discovery: HarnessDiscoveryService
+  sessions: SessionService
+  catalog: OmpModelCatalogService
+  agents: AgentRpcManager
+  git: GitService
+  smoke: boolean
+}
+
+const MAX_WIRE_LINE_BYTES = 2 * 1024 * 1024
+const diagnostic = (...values: unknown[]): void => {
+  process.stderr.write(values.map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' ') + '\n')
+}
+console.log = diagnostic
+console.info = diagnostic
+console.warn = diagnostic
+console.error = diagnostic
+
+function emit(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n') }
+function errorMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).replace(/[\r\n\t]+/g, ' ').slice(0, 500) || 'Unknown service error'
+}
+function unavailable(channel: string): never { throw new Error(channel + ' is not available in the Tauri workbench yet') }
+
+function requireRequest(value: unknown): WireRequest {
+  if (!isRecord(value)) throw new TypeError('Request must be an object')
+  if ((typeof value.id !== 'string' && typeof value.id !== 'number') || String(value.id).length > 128) throw new TypeError('Invalid request id')
+  const channel = requireString(value.channel, 'channel', { min: 1, max: 128 })
+  if (!Array.isArray(value.args) || value.args.length > 16) throw new TypeError('Request args must be a bounded array')
+  return { id: value.id, channel, args: value.args }
+}
+
+async function captureFolder(pathValue: unknown): Promise<{ path: string; identity: FolderIdentity }> {
+  const requested = resolve(requireString(pathValue, 'project folder', { min: 1, max: 4096 }))
+  const requestedInfo = await lstat(requested, { bigint: true })
+  if (!requestedInfo.isDirectory() || requestedInfo.isSymbolicLink()) throw new TypeError('Project folder must be a stable directory')
+  const canonical = await realpath(requested)
+  const info = await lstat(canonical, { bigint: true })
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new TypeError('Project folder must be a stable directory')
+  const home = await realpath(homedir()).catch(() => resolve(homedir()))
+  if (canonical === parse(canonical).root || canonical === home) throw new TypeError('Broad filesystem roots cannot be added as projects')
+  return {
+    path: canonical,
+    identity: {
+      dev: info.dev.toString(),
+      ino: info.ino.toString(),
+      birthtimeNs: info.birthtimeNs > 0n ? info.birthtimeNs.toString() : undefined,
+    },
+  }
+}
+
+function projectRecord(project: PersistedProject, sessionCount = 0): ProjectRecord {
+  return { ...project, sessionCount, gitBranch: undefined }
+}
+
+async function listProjects(context: ServiceContext): Promise<ProjectRecord[]> {
+  if (context.smoke) return []
+  const sessions = await context.sessions.list(undefined, true)
+  const counts = new Map<string, number>()
+  for (const session of sessions) {
+    const path = resolve(session.projectPath)
+    counts.set(path, (counts.get(path) ?? 0) + 1)
+  }
+  return context.store.getProjects()
+    .filter((project) => project.harness === 'omp')
+    .map((project) => projectRecord(project, project.folders.reduce((total, folder) => total + (counts.get(resolve(folder)) ?? 0), 0)))
+    .sort((left, right) => Date.parse(right.lastOpenedAt) - Date.parse(left.lastOpenedAt))
+}
+
+async function addSelectedProject(context: ServiceContext, pathValue: unknown): Promise<ProjectRecord> {
+  const captured = await captureFolder(pathValue)
+  const now = new Date().toISOString()
+  const project = await context.store.update((state): PersistedProject => {
+    const existing = state.projects.find((candidate) => candidate.harness === 'omp'
+      && (resolve(candidate.path) === captured.path || candidate.folders.some((folder) => resolve(folder) === captured.path)))
+    if (existing) {
+      existing.lastOpenedAt = now
+      existing.folderIdentities = { ...existing.folderIdentities, [captured.path]: captured.identity }
+      return existing
+    }
+    const created: PersistedProject = {
+      id: randomUUID(), harness: 'omp', name: basename(captured.path) || captured.path,
+      path: captured.path, folders: [captured.path], primaryFolder: captured.path,
+      pinned: false, createdAt: now, lastOpenedAt: now,
+      folderIdentities: { [captured.path]: captured.identity },
+    }
+    state.projects.push(created)
+    return created
+  })
+  return projectRecord(project)
+}
+
+async function authorizedCwd(context: Pick<ServiceContext, 'store'>, value: string): Promise<string> {
+  const wanted = await realpath(resolve(value))
+  for (const project of context.store.getProjects().filter((candidate) => candidate.harness === 'omp')) {
+    for (const folder of project.folders) {
+      const configured = resolve(folder)
+      const root = await realpath(configured).catch(() => '')
+      if (!root || (!isPathWithin(root, wanted) && root !== wanted)) continue
+      const info = await lstat(root, { bigint: true })
+      const identity = project.folderIdentities?.[configured] ?? project.folderIdentities?.[root]
+      if (!identity || identity.dev !== info.dev.toString() || identity.ino !== info.ino.toString()) {
+        throw new TypeError('Project folder identity changed after it was granted')
+      }
+      if (identity.birthtimeNs !== undefined && identity.birthtimeNs !== info.birthtimeNs.toString()) {
+        throw new TypeError('Project folder identity changed after it was granted')
+      }
+      return wanted
+    }
+  }
+  throw new TypeError('Working directory is outside the authorized projects')
+}
+
+const enumSettings: Partial<Record<keyof AppSettings, readonly unknown[]>> = {
+  theme: ['system', 'light', 'dark'], locale: ['system', 'en', 'zh-CN'],
+  interfaceFontScale: [105, 110, 115], defaultInspectorTab: ['summary', 'changes', 'files', 'browser'],
+  messageEnterAction: ['send', 'queue'], activeHarness: ['omp'],
+  ompApprovalMode: ['inherit', 'always-ask', 'write', 'yolo'],
+}
+
+function validateSettingsPatch(current: AppSettings, raw: unknown): Partial<AppSettings> {
+  if (!isRecord(raw)) throw new TypeError('settings patch must be an object')
+  const next: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (!(key in current)) throw new TypeError('Unknown setting: ' + key)
+    const enumValues = enumSettings[key as keyof AppSettings]
+    if (enumValues && !enumValues.includes(value)) throw new TypeError('Invalid setting: ' + key)
+    const existing = current[key as keyof AppSettings]
+    if (Array.isArray(existing)) {
+      if (!Array.isArray(value) || value.length > 512 || value.some((item) => typeof item !== 'string')) throw new TypeError('Invalid setting: ' + key)
+    } else if (isRecord(existing)) {
+      if (!isRecord(value) || Object.values(value).some((item) => typeof item !== 'string')) throw new TypeError('Invalid setting: ' + key)
+    } else if (typeof value !== typeof existing) throw new TypeError('Invalid setting: ' + key)
+    next[key] = value
+  }
+  return next as Partial<AppSettings>
+}
+
+async function dispatch(context: ServiceContext, request: WireRequest): Promise<unknown> {
+  const [first, second, third, fourth] = request.args
+  switch (request.channel) {
+    case 'app:get-meta':
+      return { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: context.discovery.snapshot() }
+    case 'app:refresh-harnesses':
+      return { meta: { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: await context.discovery.refresh() }, settings: context.store.getSettings() }
+    case 'settings:get': return context.store.getSettings()
+    case 'settings:update': {
+      const patch = validateSettingsPatch(context.store.getSettings(), first)
+      return context.store.update((state) => Object.assign(state.settings, patch))
+    }
+    case 'projects:list': return listProjects(context)
+    case 'projects:add-selected': return addSelectedProject(context, first)
+    case 'projects:touch': {
+      const id = requireString(first, 'project id', { min: 1, max: 128 })
+      return context.store.update((state) => {
+        const project = state.projects.find((candidate) => candidate.harness === 'omp' && candidate.id === id)
+        if (!project) return false
+        project.lastOpenedAt = new Date().toISOString()
+        return true
+      })
+    }
+    case 'projects:remove': {
+      const id = requireString(first, 'project id', { min: 1, max: 128 })
+      const project = context.store.getProjects().find((candidate) => candidate.harness === 'omp' && candidate.id === id)
+      if (!project) return false
+      await context.agents.stopForProjectRoots(project.folders)
+      return context.store.update((state) => {
+        const previousLength = state.projects.length
+        state.projects = state.projects.filter((candidate) => candidate.id !== id)
+        return state.projects.length !== previousLength
+      })
+    }
+    case 'projects:list-worktrees': {
+      const cwd = await authorizedCwd(context, requireString(first, 'cwd', { min: 1, max: 4096 }))
+      return listGitWorktrees(cwd)
+    }
+    case 'sessions:list': return context.smoke ? [] : context.sessions.list(first ?? undefined, second, fourth)
+    case 'sessions:read': return context.sessions.read(first)
+    case 'providers:catalog':
+      if (context.smoke) return { primeVersion: 'unknown', refreshedAt: new Date().toISOString(), models: [], providers: [], warning: 'OMP discovery is disabled in UI smoke mode.' }
+      return context.catalog.catalog(first === true, new Set(context.store.getSettings().ompDisabledProviders), new Set(context.store.getSettings().ompDisabledModels))
+    case 'agent:start': {
+      if (!isRecord(first) || first.harness !== 'omp') throw new TypeError('Invalid agent harness')
+      const { harness: _harness, ...options } = first
+      return context.agents.start(options)
+    }
+    case 'agent:command': return context.agents.command(first, second)
+    case 'agent:stop': return context.agents.stop(first)
+    case 'agent:list': return context.agents.list()
+    case 'updates:get-state': return { phase: 'unsupported', message: 'Tauri updater integration is pending.' }
+    case 'long-run:get':
+    case 'skill-runs:get': return null
+    case 'browser:state': return { tabs: [], selectedTabId: null }
+    case 'plugins:list': return { skills: [], warnings: [{ scope: 'user', path: '', message: 'Plugin discovery is pending in the Tauri workbench.' }] }
+    case 'git:status': return context.git.status(first)
+    case 'git:diff': return context.git.diff(first, second, third)
+    case 'git:stage': return context.git.stage(first, second)
+    case 'git:unstage': return context.git.unstage(first, second)
+    case 'git:restore': return context.git.restore(first, second)
+    case 'git:commit': return context.git.commit(first, second)
+    default: return unavailable(request.channel)
+  }
+}
+
+async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean): Promise<ServiceContext> {
+  if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Workbench paths must be absolute')
+  await mkdir(appDataPath, { recursive: true })
+  const resourceInfo = await lstat(resourceRoot)
+  if (!resourceInfo.isDirectory() || resourceInfo.isSymbolicLink()) throw new TypeError('Workbench resource root must be a stable directory')
+  const store = await openDesktopStateStore(appDataPath)
+  const discovery = new HarnessDiscoveryService(() => ({ omp: smoke ? '' : store.getSettings().runtimePaths.omp }))
+  if (!smoke) await discovery.refresh()
+  const executable = () => discovery.executable('omp')
+  const sessions = new SessionService(store, null, undefined, ompSessionServiceOptions())
+  const catalog = new OmpModelCatalogService(executable)
+  let context!: ServiceContext
+  const agents = new AgentRpcManager(
+    executable, (cwd) => authorizedCwd(context, cwd), (path) => sessions.requireSessionPath(path),
+    catalog, () => new Set(store.getSettings().ompDisabledProviders), OMP_RPC_ADAPTER,
+    () => store.getSettings().ompApprovalMode === 'inherit' ? undefined : store.getSettings().ompApprovalMode,
+  )
+  const git = new GitService((cwd) => authorizedCwd(context, cwd))
+  context = { store, discovery, sessions, catalog, agents, git, smoke }
+  agents.setDisabledModelsProvider(() => new Set(store.getSettings().ompDisabledModels))
+  agents.setEventSink((payload) => emit({ event: 'agent:event', payload }))
+  sessions.bindRuntimeHooks({
+    get: (path) => agents.getForSession(path), all: () => agents.list(),
+    stop: (path) => agents.stopForSession(path), rename: (path, title) => agents.renameForSession(path, title),
+  })
+  if (!smoke) sessions.onDidChange((payload) => emit({ event: 'sessions:changed', payload }))
+  return context
+}
+
+async function main(): Promise<void> {
+  const [appDataPath, resourceRoot, mode, ...extra] = process.argv.slice(2)
+  if (!appDataPath || !resourceRoot || extra.length || (mode !== undefined && mode !== '--smoke')) {
+    throw new Error('Usage: workbench-service <absolute appDataPath> <absolute resourceRoot> [--smoke]')
+  }
+  const context = await createContext(appDataPath, resourceRoot, mode === '--smoke')
+  emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
+  let queue = Promise.resolve()
+  lines.on('line', (line) => {
+    queue = queue.then(async () => {
+      if (Buffer.byteLength(line) > MAX_WIRE_LINE_BYTES) throw new TypeError('Request exceeded the wire limit')
+      const request = requireRequest(JSON.parse(line))
+      try { emit({ id: request.id, result: await dispatch(context, request) }) }
+      catch (error) { emit({ id: request.id, error: errorMessage(error) }) }
+    }).catch((error) => diagnostic('[workbench-service] ' + errorMessage(error)))
+  })
+  await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
+  await queue
+  await context.agents.stopAll()
+  await context.store.beginShutdown()
+}
+
+void main().catch((error) => {
+  diagnostic('[workbench-service] ' + errorMessage(error))
+  process.exitCode = 1
+})

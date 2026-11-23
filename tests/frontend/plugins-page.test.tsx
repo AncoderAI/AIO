@@ -93,7 +93,7 @@ describe('PluginsPage bundled capability controls', () => {
     const refresh = vi.fn(async () => undefined)
     const notion: SkillRecord = {
       id: 'mcp-notion', name: 'Notion', description: 'Official MCP.', kind: 'mcp', location: 'bundled', enabled: false,
-      availability: { available: false, detail: 'Network MCP servers are managed outside AncoderWork.' },
+      availability: { available: false, detail: 'Network MCP servers are managed outside AIO.' },
     }
     const render = async (enabled: boolean) => act(async () => {
       root.render(<PluginsPage
@@ -109,7 +109,7 @@ describe('PluginsPage bundled capability controls', () => {
     })
     await render(false)
     const notionStatus = container.querySelector('[role="img"][aria-label="Externally managed Notion"]')
-    expect(container.querySelector(`#${notionStatus?.getAttribute('aria-describedby')}`)?.textContent).toContain('Network MCP servers are managed outside AncoderWork.')
+    expect(container.querySelector(`#${notionStatus?.getAttribute('aria-describedby')}`)?.textContent).toContain('Network MCP servers are managed outside AIO.')
     expect(container.querySelector('button[aria-label="Enable Notion"]')).toBeNull()
     expect(container.querySelector('button[aria-label="Forget authorization for Notion"]')).toBeNull()
     expect(mutateCapability).not.toHaveBeenCalled()
@@ -126,7 +126,7 @@ describe('PluginsPage bundled capability controls', () => {
     const setMcpEnabled = vi.fn(async () => ({ ok: true, output: '' }))
     const docs: SkillRecord = {
       id: 'mcp:user:docs', name: 'docs', description: 'HTTP MCP.', kind: 'mcp', location: 'user', enabled: true,
-      availability: { available: false, detail: 'Network MCP servers are managed outside AncoderWork.' },
+      availability: { available: false, detail: 'Network MCP servers are managed outside AIO.' },
     }
     const render = async (enabled: boolean) => act(async () => {
       root.render(<PluginsPage
@@ -141,14 +141,14 @@ describe('PluginsPage bundled capability controls', () => {
     })
     await render(true)
     const enabledStatus = container.querySelector('[role="img"][aria-label="Externally managed docs"]')
-    expect(container.querySelector(`#${enabledStatus?.getAttribute('aria-describedby')}`)?.textContent).toContain('managed outside AncoderWork')
+    expect(container.querySelector(`#${enabledStatus?.getAttribute('aria-describedby')}`)?.textContent).toContain('managed outside AIO')
     expect(container.querySelector('button[aria-label="Disable docs"]')).toBeNull()
     expect(container.querySelector('button[aria-label="Remove docs"]')).not.toBeNull()
     expect(setMcpEnabled).not.toHaveBeenCalled()
 
     await render(false)
     const disabledStatus = container.querySelector('[role="img"][aria-label="Externally managed docs"]')
-    expect(container.querySelector(`#${disabledStatus?.getAttribute('aria-describedby')}`)?.textContent).toContain('managed outside AncoderWork')
+    expect(container.querySelector(`#${disabledStatus?.getAttribute('aria-describedby')}`)?.textContent).toContain('managed outside AIO')
     expect(container.querySelector('button[aria-label="Enable docs"]')).toBeNull()
     expect(setMcpEnabled).not.toHaveBeenCalled()
   })
@@ -157,7 +157,7 @@ describe('PluginsPage bundled capability controls', () => {
     const mutateCapability = vi.fn(async () => ({ ok: true, output: '' }))
     const docs: SkillRecord = {
       id: 'mcp:user:docs', name: 'team docs', description: 'HTTP MCP.', kind: 'mcp', location: 'user', enabled: true,
-      associatedPackageSource: 'npm:omp-docs', availability: { available: false, detail: 'Network MCP servers are managed outside AncoderWork.' },
+      associatedPackageSource: 'npm:omp-docs', availability: { available: false, detail: 'Network MCP servers are managed outside AIO.' },
       definitionKey: 'team/docs',
     } as SkillRecord & { definitionKey: string }
     await act(async () => {
@@ -177,7 +177,7 @@ describe('PluginsPage bundled capability controls', () => {
     const actions = remove.closest('.capability-actions')!
     expect(actions.lastElementChild?.getAttribute('role')).toBe('img')
     expect(actions.lastElementChild?.getAttribute('aria-label')).toBe('Externally managed team docs')
-    expect(container.querySelector(`#${actions.lastElementChild?.getAttribute('aria-describedby')}`)?.textContent).toContain('Network MCP servers are managed outside AncoderWork.')
+    expect(container.querySelector(`#${actions.lastElementChild?.getAttribute('aria-describedby')}`)?.textContent).toContain('Network MCP servers are managed outside AIO.')
     await act(async () => { remove.click() })
     const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
     expect(dialog.textContent).toContain('only the server definition; harness-owned authorization is not changed.')
@@ -190,7 +190,7 @@ describe('PluginsPage bundled capability controls', () => {
     const record: SkillRecord = {
       id: 'mcp:user:oversized', name: 'oversized definition', description: 'Externally managed format.',
       kind: 'mcp', location: 'user', enabled: true, definitionRemovalAvailable: false,
-      availability: { available: false, detail: 'MCP servers are managed outside AncoderWork.' },
+      availability: { available: false, detail: 'MCP servers are managed outside AIO.' },
     }
     await act(async () => {
       root.render(<PluginsPage
@@ -276,7 +276,7 @@ describe('PluginsPage bundled capability controls', () => {
 
     const unusualStatus = container.querySelector('[role="img"][aria-label="Externally managed team/docs"]')
     expect(container.querySelector(`#${unusualStatus?.getAttribute('aria-describedby')}`)?.textContent).toContain('cannot safely enable or disable')
-    expect(container.querySelector(`#${unusualStatus?.getAttribute('aria-describedby')}`)?.textContent).toContain('managed outside AncoderWork')
+    expect(container.querySelector(`#${unusualStatus?.getAttribute('aria-describedby')}`)?.textContent).toContain('managed outside AIO')
     expect(container.querySelector('button[aria-label="Disable team/docs"]')).toBeNull()
     expect(container.querySelector('button[aria-label="Remove team/docs"]')).not.toBeNull()
     expect(container.querySelector('button[aria-label="Enable oversized local MCP"]')).toBeNull()

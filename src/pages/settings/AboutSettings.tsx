@@ -69,7 +69,7 @@ export function AboutSettings({ meta, onOpenDocs, onDiagnosticsSummary, onExport
   return (
     <>
       <header><h1>{t('settings.aboutPage.title')}</h1><p>{t('settings.aboutPage.subtitle')}</p></header>
-      <section className="about-card"><DevCorner><AppMark size={48} /></DevCorner><div><h2>AncoderWork</h2><p>{t('settings.aboutPage.versionLabel', { version: meta?.version ?? '0.1.0' })}</p></div></section>
+      <section className="about-card"><DevCorner><AppMark size={48} /></DevCorner><div><h2>AIO</h2><p>{t('settings.aboutPage.versionLabel', { version: meta?.version ?? '—' })}</p></div></section>
       <section className="settings-group">
         <div className="settings-row"><span><strong>{t('settings.aboutPage.platform')}</strong><small>{meta?.platform ?? 'macOS'}</small></span></div>
         <div className="settings-row"><span><strong>{t('settings.aboutPage.homeDirectory')}</strong><small className="mono">{meta?.homeDir ?? '—'}</small></span></div>

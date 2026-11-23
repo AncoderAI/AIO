@@ -20,7 +20,7 @@ describe('i18n', () => {
     expect(translate('zh-CN', 'appearance.language.available', { count: 2 })).toBe('支持 2 种语言')
     // common.reload is fully translated (used on the top-level fatal-error screen in main.tsx,
     // which renders outside the I18nProvider tree and calls translate() directly).
-    expect(translate('zh-CN', 'common.reload')).toBe('重新加载 AncoderWork')
-    expect(translate('en', 'common.reload')).toBe('Reload AncoderWork')
+    expect(translate('zh-CN', 'common.reload')).toBe('重新加载 AIO')
+    expect(translate('en', 'common.reload')).toBe('Reload AIO')
   })
 })

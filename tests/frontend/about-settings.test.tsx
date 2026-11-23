@@ -35,7 +35,7 @@ function render(overrides: {
   onRevealDiagnostics?(): Promise<boolean>
 } = {}) {
   const onOpenDocs = vi.fn()
-  const onDiagnosticsSummary = vi.fn(overrides.onDiagnosticsSummary ?? (async () => ({ directory: '/Users/dev/Library/AncoderWork/logs', files: [{ name: 'ancoderwork.log', bytes: 2048 }], totalBytes: 2048 })))
+  const onDiagnosticsSummary = vi.fn(overrides.onDiagnosticsSummary ?? (async () => ({ directory: '/Users/dev/Library/AIO/logs', files: [{ name: 'ancoderwork.log', bytes: 2048 }], totalBytes: 2048 })))
   const onExportDiagnostics = vi.fn(overrides.onExportDiagnostics ?? (async () => ({ ok: true, path: '/Users/dev/Desktop/out.log' }) as const))
   const onRevealDiagnostics = vi.fn(overrides.onRevealDiagnostics ?? (async () => true))
   act(() => root.render(
@@ -50,7 +50,7 @@ describe('AboutSettings', () => {
     expect(container.textContent).toContain('darwin')
     expect(container.textContent).toContain('/Users/dev')
     await act(async () => { await Promise.resolve() })
-    expect(container.textContent).toContain('/Users/dev/Library/AncoderWork/logs')
+    expect(container.textContent).toContain('/Users/dev/Library/AIO/logs')
     expect(container.textContent).toContain('2.0 KB')
   })
 
