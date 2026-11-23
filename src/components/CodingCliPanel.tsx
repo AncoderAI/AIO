@@ -1,0 +1,311 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Plus } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
+import { errorMessage } from '@/lib/errors'
+import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession } from '@/types/coding'
+import { IconButton, MenuSelect } from './ui'
+
+export type CodingChoice = 'omp' | CodingProvider
+
+interface TauriDesktop {
+  core: { invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> }
+  event: { listen<T>(event: string, callback: (event: { payload: T }) => void): Promise<() => void> }
+}
+interface DesktopEvent { event: string; payload: unknown }
+interface PendingTurn {
+  provider: CodingProvider
+  cwd: string
+  prompt: string
+  sessionId?: string
+}
+interface CodingCliPanelProps {
+  enabled?: boolean
+  cwd?: string
+  selected: CodingChoice
+  onSelect(choice: CodingChoice): void
+  renderOmp(picker: ReactNode, visible: boolean): ReactNode
+  onError(error: unknown): void
+}
+
+const labels = {
+  en: { aria: 'Coding agent', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', unavailable: 'CLI is not installed', noProject: 'Add or open a project before starting this agent.', empty: 'Start a new conversation or resume a previous one.', session: 'Conversation', newSession: 'New conversation', placeholder: 'Ask the selected coding agent…', send: 'Send', stop: 'Stop', running: 'Running', failed: 'Failed', cancelled: 'Cancelled', idle: 'Ready', refresh: 'Refresh' },
+  'zh-CN': { aria: '编程智能体', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', unavailable: '未安装该 CLI', noProject: '请先添加或打开一个项目，再启动此智能体。', empty: '开始新对话，或继续之前的对话。', session: '对话', newSession: '新对话', placeholder: '向所选编程智能体提问…', send: '发送', stop: '停止', running: '运行中', failed: '失败', cancelled: '已取消', idle: '就绪', refresh: '刷新' },
+} as const
+
+function tauriDesktop(): TauriDesktop | null {
+  return (window as typeof window & { __TAURI__?: TauriDesktop }).__TAURI__ ?? null
+}
+async function request<T>(channel: string, args: unknown[]): Promise<T> {
+  const tauri = tauriDesktop()
+  if (!tauri) throw new Error('Coding CLI selection is available in the AIO Tauri client.')
+  return tauri.core.invoke<T>('desktop_request', { channel, args })
+}
+function isCodingSession(value: unknown): value is CodingSession {
+  if (!value || typeof value !== 'object') return false
+  const session = value as Partial<CodingSession>
+  return typeof session.id === 'string' && (session.provider === 'claude' || session.provider === 'codex')
+    && typeof session.cwd === 'string' && Array.isArray(session.messages)
+}
+
+function isCodingDelta(value: unknown): value is CodingDelta {
+  if (!value || typeof value !== 'object') return false
+  const delta = value as Partial<CodingDelta>
+  return typeof delta.id === 'string' && (delta.provider === 'claude' || delta.provider === 'codex')
+    && typeof delta.cwd === 'string' && Number.isSafeInteger(delta.revision)
+    && Number.isSafeInteger(delta.messageIndex) && Number.isSafeInteger(delta.offset)
+    && typeof delta.chunk === 'string' && delta.chunk.length > 0
+}
+
+export function applyCodingDelta(current: CodingSession[], delta: CodingDelta): { sessions: CodingSession[]; needsRefresh: boolean } {
+  const index = current.findIndex((session) => session.id === delta.id)
+  if (index < 0) return { sessions: current, needsRefresh: true }
+  const session = current[index]
+  if (session.provider !== delta.provider || !sameProject(session.cwd, delta.cwd)
+    || delta.messageIndex < 0 || delta.messageIndex >= session.messages.length || delta.offset < 0) {
+    return { sessions: current, needsRefresh: false }
+  }
+  const message = session.messages[delta.messageIndex]
+  if (message.role !== 'assistant') return { sessions: current, needsRefresh: false }
+  if (delta.revision <= session.revision) {
+    return { sessions: current, needsRefresh: false }
+  }
+  if (delta.offset > message.text.length) return { sessions: current, needsRefresh: true }
+  if (delta.offset < message.text.length) {
+    if (message.text.slice(delta.offset, delta.offset + delta.chunk.length) !== delta.chunk) {
+      return { sessions: current, needsRefresh: true }
+    }
+    const sessions = [...current]
+    sessions[index] = { ...session, revision: delta.revision }
+    return { sessions, needsRefresh: false }
+  }
+  const messages = [...session.messages]
+  messages[delta.messageIndex] = { ...message, text: message.text + delta.chunk }
+  const sessions = [...current]
+  sessions[index] = { ...session, revision: delta.revision, messages, progress: undefined }
+  return { sessions, needsRefresh: false }
+}
+
+function replaceSession(current: CodingSession[], session: CodingSession): CodingSession[] {
+  const index = current.findIndex((candidate) => candidate.id === session.id)
+  if (index < 0) return [...current, session]
+  if (current[index].revision > session.revision) return current
+  const next = [...current]
+  next[index] = session
+  return next
+}
+
+function sameProject(left: string, right: string): boolean {
+  const normalize = (value: string) => {
+    const path = value.replaceAll('\\', '/').replace(/\/$/, '')
+    return /^[A-Za-z]:\//.test(path) ? path.toLowerCase() : path
+  }
+  return normalize(left) === normalize(right)
+}
+
+function matchesPendingTurn(session: CodingSession, pending: PendingTurn): boolean {
+  if (session.provider !== pending.provider || !sameProject(session.cwd, pending.cwd)) return false
+  if (pending.sessionId) return session.id === pending.sessionId
+  return session.messages.some((message) => message.role === 'user' && message.text === pending.prompt)
+}
+
+export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, renderOmp, onError }: CodingCliPanelProps) {
+  const { locale } = useI18n()
+  const copy = labels[locale]
+  const [availability, setAvailability] = useState<CodingAvailability>({ codex: { available: false }, claude: { available: false } })
+  const [availabilityReady, setAvailabilityReady] = useState(false)
+  const [sessions, setSessions] = useState<CodingSession[]>([])
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [prompt, setPrompt] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [requestError, setRequestError] = useState('')
+  const [pendingTurn, setPendingTurn] = useState<PendingTurn>()
+  const submitting = useRef(false)
+  const pendingTurnRef = useRef<PendingTurn | undefined>(undefined)
+  const sessionPaths = useRef(new Map<string, Set<string>>())
+  const messagesRef = useRef<HTMLDivElement>(null)
+  const followMessages = useRef(true)
+  const provider = enabled && selected !== 'omp' ? selected : undefined
+  const scope = JSON.stringify([provider, cwd])
+  const currentScope = useRef(scope)
+  currentScope.current = scope
+  const providerSessions = provider && cwd ? sessions.filter((session) => session.provider === provider
+    && (session.cwd === cwd || sessionPaths.current.get(session.id)?.has(cwd))) : []
+  const active = activeId ? providerSessions.find((session) => session.id === activeId) : undefined
+  const sendingText = locale === 'zh-CN' ? '发送中…' : 'Sending…'
+  const workingText = provider ? locale === 'zh-CN' ? copy[provider] + ' 正在回复…' : copy[provider] + ' is responding…' : ''
+  const providerName = provider ? copy[provider] : ''
+  const progressLabels = locale === 'zh-CN'
+    ? { connecting: '正在连接 ' + providerName + '…', waiting: providerName + ' 已接收，等待回复…', reconnecting: providerName + ' 正在重新连接…' }
+    : { connecting: 'Connecting to ' + providerName + '…', waiting: providerName + ' accepted the turn. Waiting for a reply…', reconnecting: providerName + ' is reconnecting…' }
+
+  const rememberPath = useCallback((id: string, path: string) => {
+    const paths = sessionPaths.current.get(id) ?? new Set<string>()
+    paths.add(path)
+    sessionPaths.current.set(id, paths)
+  }, [])
+
+  const refresh = useCallback(async () => {
+    const desktop = tauriDesktop()
+    if (!enabled || !desktop) return
+    try {
+      const status = await request<CodingAvailability>('coding:status', [])
+      setAvailability(status)
+      setAvailabilityReady(true)
+      if (!provider || !cwd) return
+      const existing = await request<CodingSession[]>('coding:list', [cwd])
+      for (const session of existing) rememberPath(session.id, cwd)
+      setSessions((current) => existing.reduce((items, session) => replaceSession(items, session), current))
+    } catch (error) { onError(error) }
+  }, [cwd, enabled, onError, provider, rememberPath])
+
+  useEffect(() => { void refresh() }, [refresh])
+  useEffect(() => {
+    if (!enabled || !availabilityReady || selected === 'omp' || availability[selected].available) return
+    onError(new Error(copy[selected] + ': ' + copy.unavailable))
+    onSelect('omp')
+  }, [availability, availabilityReady, copy, enabled, onError, onSelect, selected])
+  useEffect(() => {
+    const tauri = tauriDesktop()
+    if (!enabled || !tauri) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void tauri.event.listen<DesktopEvent>('coding-event', ({ payload }) => {
+      if (disposed) return
+      if (payload.event === 'coding:delta' && isCodingDelta(payload.payload)) {
+        let catchUp = false
+        setSessions((current) => {
+          const result = applyCodingDelta(current, payload.payload as CodingDelta)
+          catchUp = result.needsRefresh
+          return result.sessions
+        })
+        if (catchUp) queueMicrotask(() => { if (!disposed) void refresh() })
+        return
+      }
+      if (payload.event !== 'coding:changed' || !isCodingSession(payload.payload)) return
+      const session = payload.payload
+      const pending = pendingTurnRef.current
+      if (pending && matchesPendingTurn(session, pending)) {
+        rememberPath(session.id, pending.cwd)
+        if (currentScope.current === JSON.stringify([pending.provider, pending.cwd])) {
+          setActiveId(session.id)
+          setPendingTurn(undefined)
+        }
+        pendingTurnRef.current = undefined
+      }
+      setSessions((current) => replaceSession(current, session))
+    }).then((dispose) => { if (disposed) dispose(); else unlisten = dispose }).catch(onError)
+    return () => { disposed = true; unlisten?.() }
+  }, [cwd, enabled, onError, provider, refresh, rememberPath])
+  useEffect(() => {
+    setActiveId(null)
+    setRequestError('')
+    setPendingTurn(undefined)
+    pendingTurnRef.current = undefined
+  }, [scope])
+  useEffect(() => { followMessages.current = true }, [activeId])
+  useEffect(() => {
+    const messages = messagesRef.current
+    if (messages && followMessages.current) messages.scrollTop = messages.scrollHeight
+  }, [active?.id, active?.revision])
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (!cwd || !provider || !prompt.trim() || submitting.current || active?.status === 'running') return
+    submitting.current = true
+    const submitted: PendingTurn = { cwd, provider, sessionId: active?.id, prompt: prompt.trim() }
+    pendingTurnRef.current = submitted
+    setPendingTurn(submitted)
+    setLoading(true)
+    setRequestError('')
+    try {
+      const session = await request<CodingSession>('coding:send', [{ cwd, provider, sessionId: active?.id, prompt: prompt.trim() }])
+      rememberPath(session.id, cwd)
+      if (currentScope.current === scope) {
+        followMessages.current = true
+        setPrompt('')
+        setActiveId(session.id)
+        setPendingTurn(undefined)
+      }
+      pendingTurnRef.current = undefined
+      setSessions((current) => replaceSession(current, session))
+    } catch (error) {
+      pendingTurnRef.current = undefined
+      if (currentScope.current === scope) {
+        setPendingTurn(undefined)
+        setRequestError(errorMessage(error))
+      }
+      else onError(error)
+    } finally {
+      submitting.current = false
+      setLoading(false)
+    }
+  }
+  const cancel = async () => {
+    if (!active || active.status !== 'running') return
+    try { await request<boolean>('coding:cancel', [active.id]) } catch (error) { setRequestError(errorMessage(error)) }
+  }
+
+  const picker = enabled ? <div data-testid="coding-runtime-select" className="coding-runtime-picker">
+    <MenuSelect
+      compact
+      label={copy.aria}
+      value={selected}
+      valueLabel={copy[selected]}
+      groups={[{
+        key: 'runtime',
+        options: (['omp', 'claude', 'codex'] as const).map((choice) => {
+          const unavailable = choice !== 'omp' && !availability[choice].available
+          return { value: choice, label: copy[choice], disabled: unavailable, hint: unavailable ? copy.unavailable : undefined }
+        }),
+      }]}
+      onOpen={() => void refresh()}
+      onChange={(choice) => onSelect(choice as CodingChoice)}
+    />
+  </div> : null
+
+  return <>
+    {renderOmp(provider ? null : picker, !provider)}
+    {provider ? <section className="coding-cli-panel" aria-label={copy[provider]}>
+      <header className="coding-cli-panel__header">
+        <label><span>{copy.session}</span><select value={activeId ?? ''} onChange={(event) => setActiveId(event.target.value || null)} disabled={!cwd || providerSessions.length === 0}>
+          <option value="">{copy.newSession}</option>
+          {providerSessions.map((session, index) => <option key={session.id} value={session.id}>{copy[session.status]} · {index + 1}</option>)}
+        </select></label>
+        {active ? <span role="status" className={'coding-cli-panel__status is-' + active.status}>{active.status === 'running' ? active.progress ? progressLabels[active.progress] : workingText : copy[active.status]}</span>
+          : pendingTurn ? <span role="status" className="coding-cli-panel__status is-running">{sendingText}</span> : null}
+      </header>
+      <div className="coding-cli-panel__messages" ref={messagesRef} aria-live="polite" onScroll={(event) => {
+        const messages = event.currentTarget
+        followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
+      }}>
+        {!cwd ? null : !active?.messages.length && !pendingTurn ? <p className="coding-cli-panel__empty">{copy.empty}</p> : active?.messages.map((message, index) => <article key={active.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active.status === 'running' ? ' is-streaming' : '')}>
+          <strong>{message.role === 'user' ? 'You' : copy[selected]}</strong><p>{message.text}</p>
+        </article>)}
+        {!active && pendingTurn ? <>
+          <article className="coding-cli-message is-user is-pending"><strong>You</strong><p>{pendingTurn.prompt}</p></article>
+          <article className="coding-cli-message is-assistant is-streaming"><strong>{copy[pendingTurn.provider]}</strong><p /></article>
+        </> : null}
+        {active?.error ? <p className="coding-cli-panel__error" role="alert">{active.error}</p> : null}
+      </div>
+      <form className="coding-cli-composer" onSubmit={submit}>
+        {requestError ? <p className="coding-cli-panel__error" role="alert">{requestError}</p> : null}
+        {!cwd ? <p className="coding-cli-composer__hint">{copy.noProject}</p> : null}
+        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={copy.placeholder} disabled={!cwd || active?.status === 'running'} rows={3} onKeyDown={(event) => {
+          if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
+            || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+          event.preventDefault()
+          if (!event.repeat) event.currentTarget.form?.requestSubmit()
+        }} />
+        <div className="composer__footer">
+          <div className="composer__controls">
+            <IconButton label={copy.newSession} onClick={() => { setActiveId(null); setPrompt('') }}>
+              <Plus size={17} />
+            </IconButton>
+            {picker}
+          </div>
+          {active?.status === 'running' ? <button type="button" className="button button--danger" onClick={() => void cancel()}>{copy.stop}</button> : <button type="submit" className="button button--primary" disabled={!cwd || !prompt.trim() || loading}>{loading ? sendingText : copy.send}</button>}
+        </div>
+      </form>
+    </section> : null}
+  </>
+}

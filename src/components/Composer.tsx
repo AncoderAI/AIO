@@ -1,6 +1,6 @@
 import { ArrowUp, AtSign, Brain, Check, ChevronDown, Clock3, Command, Edit3, FolderGit2, Gauge, ImageIcon, MessageCirclePlus, Paperclip, Plus, Square, SquareTerminal, Trash2, X, Zap } from 'lucide-react'
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import type {
   BrowserAnnotation,
   GitWorktree,
@@ -31,6 +31,7 @@ import { LongRunPanel } from './LongRunPanel'
 import { IconButton, MenuSelect, type MenuSelectGroup } from './ui'
 
 interface ComposerProps {
+  runtimePicker?: ReactNode
   busy: boolean
   submitting?: boolean
   loading?: boolean
@@ -115,6 +116,7 @@ const EMPTY_ANNOTATIONS: BrowserAnnotation[] = []
 const noop = () => undefined
 
 export const Composer = memo(function Composer({
+  runtimePicker,
   busy,
   submitting = false,
   loading = false,
@@ -757,6 +759,7 @@ export const Composer = memo(function Composer({
             >
               <Plus size={17} />
             </IconButton>
+            {runtimePicker}
             <input
               ref={fileInputRef}
               className="sr-only"

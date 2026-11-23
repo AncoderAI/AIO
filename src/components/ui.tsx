@@ -61,11 +61,12 @@ interface MenuSelectProps {
   groups: readonly MenuSelectGroup[]
   disabled?: boolean
   align?: 'start' | 'end'
+  onOpen?(): void
   onChange(value: string): void
 }
 
 /** Custom-styled dropdown replacing a native `<select>` so the popup matches the app's own menu chrome. */
-export function MenuSelect({ label, icon, compact, value, valueLabel, groups, disabled, align = 'start', onChange }: MenuSelectProps) {
+export function MenuSelect({ label, icon, compact, value, valueLabel, groups, disabled, align = 'start', onOpen, onChange }: MenuSelectProps) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const menuId = useId()
@@ -98,7 +99,10 @@ export function MenuSelect({ label, icon, compact, value, valueLabel, groups, di
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
         disabled={disabled}
-        onClick={() => { setOpen((current) => !current) }}
+        onClick={() => {
+          if (!open) onOpen?.()
+          setOpen(!open)
+        }}
       >
         {icon ? <span className="menu-select__icon" aria-hidden="true">{icon}</span> : null}
         <span className="menu-select__value">{valueLabel}</span>

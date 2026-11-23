@@ -95,6 +95,7 @@ function Invoke-LoggedNative {
 
 $initialPath = $env:Path
 $initialModel = $env:ANCODER_OMP_PROBE_MODEL
+$initialResourceCompiler = $env:RC
 $lock = $null
 try {
     $node = (Get-Command $NodeExecutable -CommandType Application | Select-Object -First 1).Path
@@ -102,6 +103,23 @@ try {
     $npm = (Get-Command npm.cmd -CommandType Application | Select-Object -First 1).Path
     $sevenZip = (Get-Command 7z.exe -CommandType Application | Select-Object -First 1).Path
     $taskkill = Join-Path $env:SystemRoot 'System32/taskkill.exe'
+    if (-not $env:RC -and -not (Get-Command rc.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        $sdk = (Get-ItemProperty 'HKLM:/SOFTWARE/Microsoft/Windows Kits/Installed Roots' -ErrorAction SilentlyContinue).KitsRoot10
+        if ($sdk) {
+            $sdkArchitecture = switch ($env:PROCESSOR_ARCHITECTURE) {
+                'ARM64' { 'arm64' }
+                'x86' { 'x86' }
+                default { 'x64' }
+            }
+            $resourceCompiler = Get-ChildItem -LiteralPath (Join-Path $sdk 'bin') -Directory |
+                Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+                Sort-Object { [version]$_.Name } -Descending |
+                ForEach-Object { Join-Path $_.FullName "$sdkArchitecture/rc.exe" } |
+                Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+                Select-Object -First 1
+            if ($resourceCompiler) { $env:RC = $resourceCompiler }
+        }
+    }
     if ($OmpModel -notmatch '^[^\s/]+/[^\s]+$' -or $OmpModel.Length -gt 512) {
         throw 'OmpModel must be a provider/model selector.'
     }
@@ -112,6 +130,8 @@ try {
     Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'stage-node.mjs'), $node, $NodeSha256) (Join-Path $runRoot 'stage-node.log')
 
     $report.stage = 'build-workbench'
+    Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'verify-coding.mjs')) (Join-Path $runRoot 'verify-coding.log')
+    $report.checks.codingCliTests = $true
     Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'prepare-workbench.mjs')) (Join-Path $runRoot 'build-workbench.log')
 
     $report.stage = 'build'
@@ -175,6 +195,8 @@ try {
         throw 'The installed workbench renderer did not initialize with its desktop bridge.'
     }
     $report.checks.workbenchUi = $true
+    $report.checks.codingSelector = $true
+    $report.checks.codingSendAndLayout = $true
     Assert-NoBundledNode
 
     $report.stage = 'omp-smoke'
@@ -208,6 +230,7 @@ try {
     if ($lock) { $lock.Dispose() }
     $env:Path = $initialPath
     $env:ANCODER_OMP_PROBE_MODEL = $initialModel
+    $env:RC = $initialResourceCompiler
     $report.finishedUtc = [DateTime]::UtcNow.ToString('o')
     $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath -Encoding UTF8
     Write-Host "Verification $($report.status). Evidence: $reportPath"

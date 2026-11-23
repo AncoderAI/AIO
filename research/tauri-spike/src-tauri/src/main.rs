@@ -22,12 +22,18 @@ fn desktop_ui_ready(
     app: tauri::AppHandle,
     passed: bool,
     detail: Option<String>,
+    timings: Option<Vec<u64>>,
 ) -> Result<(), String> {
     if !app.state::<UiSmoke>().0 {
         return Err("UI verification is not enabled".into());
     }
     if passed {
         println!("AIO React workbench and desktop bridge verified");
+        if let Some(samples) = timings {
+            if samples.len() == 2 {
+                println!("AIO first visible text ms: {},{}", samples[0], samples[1]);
+            }
+        }
     } else {
         eprintln!(
             "AIO React workbench did not initialize: {}",
@@ -314,19 +320,29 @@ fn main() {
         None
     };
     let smoke = cfg!(debug_assertions) && flag == Some("--smoke");
-    let ui_profile = if cfg!(debug_assertions) && flag == Some("--smoke-ui") {
-        let Some(path) = args
-            .next()
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-        else {
-            eprintln!("Usage: --smoke-ui <absolute test profile directory>");
-            std::process::exit(2);
-        };
-        Some(path)
+    let live_provider = if cfg!(debug_assertions) {
+        match flag {
+            Some("--live-codex-ui") => Some("Codex"),
+            Some("--live-claude-ui") => Some("Claude Code"),
+            _ => None,
+        }
     } else {
         None
     };
+    let ui_profile =
+        if cfg!(debug_assertions) && (flag == Some("--smoke-ui") || live_provider.is_some()) {
+            let Some(path) = args
+                .next()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+            else {
+                eprintln!("Usage: --smoke-ui <absolute test profile directory>");
+                std::process::exit(2);
+            };
+            Some(path)
+        } else {
+            None
+        };
     let verify_ui = ui_profile.is_some();
     let desktop = !smoke && omp_probe.is_none();
     tauri::Builder::default()
@@ -334,10 +350,12 @@ fn main() {
         .manage(UiSmoke(verify_ui))
         .on_page_load(move |webview, payload| {
             if verify_ui && webview.label() == "main" && matches!(payload.event(), PageLoadEvent::Finished) {
-                let _ = webview.eval(r#"
+                let script = r#"
                     (async () => {
+                        const liveProvider = LIVE_PROVIDER_NAME;
                         let passed = false;
                         let detail;
+                        const timings = [];
                         try {
                             for (let count = 0; count < 120; count += 1) {
                                 if (document.title === 'AIO'
@@ -351,6 +369,122 @@ fn main() {
                                     ]);
                                     passed = meta.platform === 'win32' && settings.activeHarness === 'omp'
                                         && [projects, sessions, runtimes].every(Array.isArray);
+                                    const noHarnessClose = document.querySelector('.modal[role="dialog"] .modal__header button');
+                                    if (!meta.harnesses.omp.path && noHarnessClose) {
+                                        noHarnessClose.click();
+                                        await new Promise((resolve) => setTimeout(resolve, 50));
+                                    }
+                                    const picker = document.querySelector('[data-testid="coding-runtime-select"]');
+                                    const plus = picker?.previousElementSibling;
+                                    const trigger = picker?.querySelector('button');
+                                    if (!plus?.matches('[data-composer-menu-trigger]') || !trigger || trigger.textContent.trim() !== 'OMP'
+                                        || trigger.getBoundingClientRect().left < plus.getBoundingClientRect().right) {
+                                        throw new Error('The runtime menu is not immediately to the right of the composer + button');
+                                    }
+                                    const hitTest = (element, expected = element) => {
+                                        const bounds = element.getBoundingClientRect();
+                                        return bounds.width > 0 && bounds.height > 0
+                                            && expected.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+                                    };
+                                    if (!hitTest(trigger)) throw new Error('The runtime menu trigger is covered');
+                                    trigger.click();
+                                    await new Promise((resolve) => setTimeout(resolve, 100));
+                                    const menu = picker.querySelector('[role="menu"]');
+                                    const options = Array.from(picker.querySelectorAll('[role="menuitemradio"]'));
+                                    if (trigger.getAttribute('aria-expanded') !== 'true'
+                                        || !menu
+                                        || options.map((option) => option.querySelector('span').firstChild.textContent).join(',') !== 'OMP,Claude Code,Codex'
+                                        || !options.every((option) => hitTest(option, option.disabled ? menu : option))) {
+                                        throw new Error('Clicking the runtime menu did not display three visible choices');
+                                    }
+                                    options[0].click();
+                                    await new Promise((resolve) => setTimeout(resolve, 50));
+                                    if (trigger.getAttribute('aria-expanded') !== 'false' || picker.querySelector('[role="menu"]')) {
+                                        throw new Error('Selecting a runtime did not close the menu');
+                                    }
+                                    const availability = await window.__TAURI__.core.invoke('desktop_request', { channel: 'coding:status', args: [] });
+                                    passed = passed && (liveProvider ? availability[liveProvider === 'Codex' ? 'codex' : 'claude'].available : availability.codex.available && availability.claude.available);
+                                    const originalPane = document.querySelector('.conversation-pane').getBoundingClientRect();
+                                    const waitFor = async (check, description, attempts = 50) => {
+                                        for (let attempt = 0; attempt < attempts; attempt += 1) {
+                                            const result = check();
+                                            if (result) return result;
+                                            await new Promise((resolve) => setTimeout(resolve, 50));
+                                        }
+                                        throw new Error(description);
+                                    };
+                                    const selectRuntime = async (name) => {
+                                        document.querySelector('[data-testid="coding-runtime-select"] button').click();
+                                        const option = await waitFor(() => [...document.querySelectorAll('[data-testid="coding-runtime-select"] [role="menuitemradio"]')]
+                                            .find((item) => item.textContent.trim() === name && !item.disabled), 'Runtime unavailable: ' + name);
+                                        if (!hitTest(option)) throw new Error('Runtime option covered: ' + name);
+                                        option.click();
+                                        return waitFor(() => {
+                                            const panel = document.querySelector('.coding-cli-panel');
+                                            return panel?.getAttribute('aria-label') === name ? panel : null;
+                                        }, 'Missing runtime panel: ' + name);
+                                    };
+                                    const assertLayout = (panel) => {
+                                        const pane = document.querySelector('.conversation-pane').getBoundingClientRect();
+                                        const bounds = panel.getBoundingClientRect();
+                                        const composer = panel.querySelector('.coding-cli-composer').getBoundingClientRect();
+                                        if (Math.abs(pane.width - originalPane.width) > 1 || Math.abs(pane.height - originalPane.height) > 1
+                                            || Math.abs(bounds.top - pane.top) > 1 || Math.abs(bounds.bottom - pane.bottom) > 1
+                                            || composer.bottom > pane.bottom || pane.bottom - composer.bottom > 32) {
+                                            throw new Error('Switching coding runtimes changed the workspace geometry');
+                                        }
+                                    };
+                                    const clickSend = async (panel, prompt, expected, real = false) => {
+                                        const textarea = panel.querySelector('textarea');
+                                        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, prompt);
+                                        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+                                        const send = await waitFor(() => panel.querySelector('button[type="submit"]:not(:disabled)'), 'Send button is disabled');
+                                        if (!hitTest(send)) throw new Error('Send button is covered');
+                                        const samples = new Set();
+                                        const start = performance.now();
+                                        let firstTextMs;
+                                        const priorMessages = panel.querySelectorAll('.coding-cli-message.is-assistant').length;
+                                        const observer = new MutationObserver(() => {
+                                            const blocks = panel.querySelectorAll('.coding-cli-message.is-assistant p');
+                                            const latest = blocks[blocks.length - 1]?.textContent;
+                                            if (blocks.length > priorMessages && latest && panel.querySelector('.coding-cli-panel__status.is-running')) {
+                                                samples.add(latest);
+                                                firstTextMs ??= Math.round(performance.now() - start);
+                                            }
+                                        });
+                                        if (real) observer.observe(panel, { subtree: true, characterData: true, childList: true });
+                                        try {
+                                        send.click();
+                                        await waitFor(() => {
+                                            if (!real) return panel.textContent.includes(expected);
+                                            const alert = panel.querySelector('[role="alert"]');
+                                            if (alert) throw new Error(alert.textContent.slice(0, 350));
+                                            const responses = panel.querySelectorAll('.coding-cli-message.is-assistant p');
+                                            return responses[responses.length - 1]?.textContent.trim() === expected
+                                                && panel.querySelector('.coding-cli-panel__status.is-idle');
+                                        }, 'Send did not display: ' + expected, real ? 3600 : 50);
+                                        if (real && ![...samples].some(text => expected.startsWith(text) && text.length < expected.length)) {
+                                            throw new Error('Final reply arrived but no visible partial reply was observed');
+                                        }
+                                        if (real) timings.push(firstTextMs);
+                                        } finally { observer.disconnect(); }
+                                        assertLayout(panel);
+                                    };
+                                    if (liveProvider) {
+                                        const panel = await selectRuntime(liveProvider);
+                                        const nonce = crypto.randomUUID();
+                                        const expected = Array.from({ length: 8 }, (_, n) => 'AIO-' + (n + 1) + '-' + nonce).join('\n');
+                                        await clickSend(panel, 'Output exactly the following eight lines as plain text, without tools or code fences:\n' + expected, expected, true);
+                                        await clickSend(panel, 'Repeat the same eight lines from your last reply, replacing only AIO with WARM. No tools or code fences.', expected.replaceAll('AIO-', 'WARM-'), true);
+                                        break;
+                                    }
+                                    const claudePanel = await selectRuntime('Claude Code');
+                                    assertLayout(claudePanel);
+                                    await clickSend(claudePanel, 'AIO smoke Claude', 'AIO smoke reply: AIO smoke Claude');
+                                    await clickSend(claudePanel, 'AIO smoke login error', 'Claude Code: Not logged in');
+                                    const codexPanel = await selectRuntime('Codex');
+                                    assertLayout(codexPanel);
+                                    await clickSend(codexPanel, 'AIO smoke Codex', 'AIO smoke reply: AIO smoke Codex');
                                     const changed = await window.prime.settings.update({ locale: 'zh-CN' });
                                     const confirmed = await window.prime.settings.get();
                                     const failures = await Promise.allSettled([
@@ -369,9 +503,10 @@ fn main() {
                             passed = false;
                             detail = String(error);
                         }
-                        await window.__TAURI__.core.invoke('desktop_ui_ready', { passed, detail });
+                        await window.__TAURI__.core.invoke('desktop_ui_ready', { passed, detail, timings });
                     })()
-                "#);
+                "#.replace("LIVE_PROVIDER_NAME", &serde_json::json!(live_provider).to_string());
+                let _ = webview.eval(&script);
             }
         })
         .setup(move |app| {
@@ -380,11 +515,15 @@ fn main() {
                     Some(path) => path,
                     None => app.path().app_data_dir()?,
                 };
-                app.state::<DesktopService>().start(app.handle(), profile, verify_ui)?;
+                if live_provider.is_some() {
+                    app.get_webview_window("main").ok_or("Main window unavailable")?.set_enabled(false)?;
+                }
+                let probe = if live_provider.is_some() { Some("--live-cli-ui") } else if verify_ui { Some("--smoke") } else { None };
+                app.state::<DesktopService>().start(app.handle(), profile, probe)?;
                 if verify_ui {
                     let app = app.handle().clone();
                     std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_secs(35));
+                        std::thread::sleep(Duration::from_secs(if live_provider.is_some() { 390 } else { 35 }));
                         eprintln!("AIO UI verification timed out");
                         app.exit(1);
                     });

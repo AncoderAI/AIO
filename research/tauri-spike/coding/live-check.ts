@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rmdir } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import { runClaude } from './claude'
+import { runCodex } from './codex'
+
+const [codex, claude] = process.argv.slice(2)
+if (!codex || !claude || ![codex, claude].every((path) => path === '-' || isAbsolute(path)) || (codex === '-' && claude === '-')) {
+  throw new Error('Pass absolute native Codex and Claude Code executable paths')
+}
+
+async function smoke(executable: string, runner: typeof runCodex, marker: string) {
+  const cwd = await mkdtemp(join(tmpdir(), 'aio-cli-live-'))
+  try {
+    const common = { executable, cwd, onDelta: () => undefined }
+    const first = await runner({
+      ...common,
+      signal: AbortSignal.timeout(60_000),
+      prompt: 'For this connectivity test, reply using only this marker and do not use tools: ' + marker,
+    })
+    assert.ok(first.text.includes(marker), 'First reply did not contain its test marker')
+    const resumed = await runner({
+      ...common,
+      nativeId: first.nativeId,
+      signal: AbortSignal.timeout(60_000),
+      prompt: 'Repeat the exact marker you sent in the previous response. Do not use tools.',
+    })
+    assert.equal(resumed.nativeId, first.nativeId)
+    assert.ok(resumed.text.includes(marker), 'Resumed reply did not contain the earlier test marker')
+  } finally {
+    await rmdir(cwd).catch(() => undefined)
+  }
+}
+
+void Promise.allSettled([
+  codex === '-' ? undefined : smoke(codex, runCodex, 'AIO-CODEX-MAGENTA-737'),
+  claude === '-' ? undefined : smoke(claude, runClaude, 'AIO-CLAUDE-CYAN-514'),
+]).then((results) => {
+  for (const [index, result] of results.entries()) {
+    const name = index === 0 ? 'Codex' : 'Claude Code'
+    if ([codex, claude][index] === '-') continue
+    if (result.status === 'fulfilled') console.log(name + ': live first turn and native resume passed')
+    else {
+      console.error(name + ': ' + String(result.reason).replace(/[\r\n\t]+/g, ' ').slice(0, 400))
+      process.exitCode = 1
+    }
+  }
+})

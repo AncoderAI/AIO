@@ -14,6 +14,7 @@ import { SessionService } from '../../electron/main/sessions'
 import { ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject } from '../../electron/main/store'
 import { isPathWithin, isRecord, requireString } from '../../electron/main/validation'
+import { CodingCliService } from './coding/service'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -23,6 +24,8 @@ interface ServiceContext {
   catalog: OmpModelCatalogService
   agents: AgentRpcManager
   git: GitService
+  coding: CodingCliService
+  codingHistoryError?: string
   smoke: boolean
 }
 
@@ -73,8 +76,7 @@ function projectRecord(project: PersistedProject, sessionCount = 0): ProjectReco
 }
 
 async function listProjects(context: ServiceContext): Promise<ProjectRecord[]> {
-  if (context.smoke) return []
-  const sessions = await context.sessions.list(undefined, true)
+  const sessions = context.smoke ? [] : await context.sessions.list(undefined, true)
   const counts = new Map<string, number>()
   for (const session of sessions) {
     const path = resolve(session.projectPath)
@@ -158,6 +160,14 @@ function validateSettingsPatch(current: AppSettings, raw: unknown): Partial<AppS
 async function dispatch(context: ServiceContext, request: WireRequest): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
+    case 'coding:status': return context.coding.status()
+    case 'coding:list':
+      if (context.codingHistoryError) throw new Error(context.codingHistoryError)
+      return context.coding.list(first)
+    case 'coding:send':
+      if (context.codingHistoryError) throw new Error(context.codingHistoryError)
+      return context.coding.send(first)
+    case 'coding:cancel': return context.coding.cancel(first)
     case 'app:get-meta':
       return { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: context.discovery.snapshot() }
     case 'app:refresh-harnesses':
@@ -182,6 +192,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const id = requireString(first, 'project id', { min: 1, max: 128 })
       const project = context.store.getProjects().find((candidate) => candidate.harness === 'omp' && candidate.id === id)
       if (!project) return false
+      await context.coding.stopForProject(project.folders)
       await context.agents.stopForProjectRoots(project.folders)
       return context.store.update((state) => {
         const previousLength = state.projects.length
@@ -190,6 +201,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       })
     }
     case 'projects:list-worktrees': {
+      if (context.smoke) return []
       const cwd = await authorizedCwd(context, requireString(first, 'cwd', { min: 1, max: 4096 }))
       return listGitWorktrees(cwd)
     }
@@ -211,7 +223,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'skill-runs:get': return null
     case 'browser:state': return { tabs: [], selectedTabId: null }
     case 'plugins:list': return { skills: [], warnings: [{ scope: 'user', path: '', message: 'Plugin discovery is pending in the Tauri workbench.' }] }
-    case 'git:status': return context.git.status(first)
+    case 'git:status': return context.smoke ? { isRepo: false, files: [] } : context.git.status(first)
     case 'git:diff': return context.git.diff(first, second, third)
     case 'git:stage': return context.git.stage(first, second)
     case 'git:unstage': return context.git.unstage(first, second)
@@ -221,12 +233,15 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
   }
 }
 
-async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean): Promise<ServiceContext> {
+async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean, liveCli: boolean): Promise<ServiceContext> {
   if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Workbench paths must be absolute')
   await mkdir(appDataPath, { recursive: true })
   const resourceInfo = await lstat(resourceRoot)
   if (!resourceInfo.isDirectory() || resourceInfo.isSymbolicLink()) throw new TypeError('Workbench resource root must be a stable directory')
   const store = await openDesktopStateStore(appDataPath)
+  if (smoke && !store.getSettings().onboardingCompleted) {
+    await store.update((state) => { state.settings.onboardingCompleted = true })
+  }
   const discovery = new HarnessDiscoveryService(() => ({ omp: smoke ? '' : store.getSettings().runtimePaths.omp }))
   if (!smoke) await discovery.refresh()
   const executable = () => discovery.executable('omp')
@@ -239,7 +254,24 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     () => store.getSettings().ompApprovalMode === 'inherit' ? undefined : store.getSettings().ompApprovalMode,
   )
   const git = new GitService((cwd) => authorizedCwd(context, cwd))
-  context = { store, discovery, sessions, catalog, agents, git, smoke }
+  const smokeRunner = async ({ prompt, nativeId }: { prompt: string; nativeId?: string }) => {
+    if (prompt === 'AIO smoke login error') throw new Error('Claude Code: Not logged in')
+    return { nativeId: nativeId ?? randomUUID(), text: 'AIO smoke reply: ' + prompt }
+  }
+  const coding = new CodingCliService(resolve(appDataPath, 'coding-sessions.json'),
+    (cwd) => authorizedCwd(context, cwd),
+    (payload) => emit({ event: 'coding:changed', payload }),
+    smoke && !liveCli ? async () => process.execPath : undefined,
+    smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
+    (delta) => emit({ event: 'coding:delta', payload: delta }))
+  context = { store, discovery, sessions, catalog, agents, git, coding, smoke }
+  if (smoke) {
+    const project = resolve(appDataPath, 'smoke-project')
+    await mkdir(project, { recursive: true })
+    await addSelectedProject(context, project)
+  }
+  try { await coding.restore() }
+  catch (error) { context.codingHistoryError = errorMessage(error) }
   agents.setDisabledModelsProvider(() => new Set(store.getSettings().ompDisabledModels))
   agents.setEventSink((payload) => emit({ event: 'agent:event', payload }))
   sessions.bindRuntimeHooks({
@@ -252,10 +284,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
 
 async function main(): Promise<void> {
   const [appDataPath, resourceRoot, mode, ...extra] = process.argv.slice(2)
-  if (!appDataPath || !resourceRoot || extra.length || (mode !== undefined && mode !== '--smoke')) {
+  if (!appDataPath || !resourceRoot || extra.length || (mode !== undefined && mode !== '--smoke' && mode !== '--live-cli-ui')) {
     throw new Error('Usage: workbench-service <absolute appDataPath> <absolute resourceRoot> [--smoke]')
   }
-  const context = await createContext(appDataPath, resourceRoot, mode === '--smoke')
+  const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
   emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let queue = Promise.resolve()
@@ -269,7 +301,7 @@ async function main(): Promise<void> {
   })
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
   await queue
-  await context.agents.stopAll()
+  await Promise.all([context.agents.stopAll(), context.coding.stopAll()])
   await context.store.beginShutdown()
 }
 

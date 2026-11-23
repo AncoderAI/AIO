@@ -1,0 +1,6 @@
+{
+  "extends": "../../tsconfig.node.json",
+  "compilerOptions": { "types": ["node", "electron"] },
+  "include": ["./workbench-service.ts", "./coding/**/*.ts"],
+  "exclude": []
+}

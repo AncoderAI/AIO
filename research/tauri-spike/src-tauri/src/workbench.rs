@@ -25,7 +25,11 @@ struct Transport {
 }
 
 impl Transport {
-    fn launch(app: &tauri::AppHandle, profile: PathBuf, smoke: bool) -> Result<Self, String> {
+    fn launch(
+        app: &tauri::AppHandle,
+        profile: PathBuf,
+        probe: Option<&str>,
+    ) -> Result<Self, String> {
         let resource = app
             .path()
             .resolve("probe-sidecar", BaseDirectory::Resource)
@@ -43,8 +47,8 @@ impl Transport {
             .arg("./workbench-service.cjs")
             .arg(profile)
             .arg(&resource);
-        if smoke {
-            command.arg("--smoke");
+        if let Some(flag) = probe {
+            command.arg(flag);
         }
         let mut child = command
             .env("AIO_VERSION", app.package_info().version.to_string())
@@ -85,8 +89,12 @@ impl Transport {
                     {
                         let _ = sender.send(response);
                     }
-                } else if message["event"].is_string() {
-                    let _ = app.emit_to("main", "desktop-event", message);
+                } else if let Some(event) = message["event"].as_str() {
+                    let channel = match event {
+                        "coding:changed" | "coding:delta" => "coding-event",
+                        _ => "desktop-event",
+                    };
+                    let _ = app.emit_to("main", channel, message);
                 }
             }
             for (_, sender) in responses.lock().expect("pending replies lock").drain() {
@@ -141,10 +149,10 @@ impl DesktopService {
         &self,
         app: &tauri::AppHandle,
         profile: PathBuf,
-        smoke: bool,
+        probe: Option<&str>,
     ) -> Result<(), String> {
         *self.0.lock().map_err(|err| err.to_string())? =
-            Some(Transport::launch(app, profile, smoke)?);
+            Some(Transport::launch(app, profile, probe)?);
         Ok(())
     }
 
@@ -153,7 +161,7 @@ impl DesktopService {
             return;
         };
         drop(transport.input.take());
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(9);
         while Instant::now() < deadline {
             if matches!(transport.child.try_wait(), Ok(Some(_))) {
                 return;

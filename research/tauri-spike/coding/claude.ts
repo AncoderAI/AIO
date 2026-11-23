@@ -1,0 +1,433 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import type { CodingReceipt, CodingTurn } from './types'
+
+const MAX_PROMPT_BYTES = 4 * 1024 * 1024
+const MAX_STDOUT_BYTES = 32 * 1024 * 1024
+const MAX_STDERR_BYTES = 1024 * 1024
+const MAX_LINE_BYTES = 8 * 1024 * 1024
+const MAX_CONNECTIONS = 4
+const IDLE_TTL_MS = 2 * 60_000
+const TURN_TIMEOUT_MS = 30 * 60_000
+const NATIVE_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/
+
+interface ClaudeMessage {
+  type?: unknown
+  subtype?: unknown
+  is_error?: unknown
+  result?: unknown
+  errors?: unknown
+  session_id?: unknown
+  uuid?: unknown
+  message?: { content?: unknown }
+  event?: { type?: unknown; delta?: { type?: unknown; text?: unknown } }
+}
+
+interface ActiveTurn {
+  turn: CodingTurn
+  output: ClaudeText
+  resultText?: string
+  resultError: string
+  resultFailed: boolean
+  resolve(receipt: CodingReceipt): void
+  reject(error: Error): void
+  timer: ReturnType<typeof setTimeout>
+}
+
+function abortError(): Error {
+  const error = new Error('Claude Code turn was cancelled')
+  error.name = 'AbortError'
+  return error
+}
+
+function validateTurn(turn: CodingTurn): void {
+  if (!isAbsolute(turn.executable)) throw new TypeError('Claude Code executable must be an absolute path')
+  if (!isAbsolute(turn.cwd)) throw new TypeError('Claude Code cwd must be an absolute path')
+  if (!turn.prompt.trim()) throw new TypeError('Claude Code prompt must not be empty')
+  if (Buffer.byteLength(turn.prompt) > MAX_PROMPT_BYTES) throw new TypeError('Claude Code prompt exceeded 4 MiB')
+  if (turn.nativeId !== undefined && !NATIVE_ID_PATTERN.test(turn.nativeId)) {
+    throw new TypeError('Claude Code session ID is invalid')
+  }
+}
+
+async function commandArgs(nativeId?: string): Promise<string[]> {
+  const args = [
+    '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+    '--include-partial-messages', '--verbose',
+    '--permission-mode', 'plan', '--permission-prompts', 'none',
+    '--safe-mode', '--restricted',
+    '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep',
+    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+    '--disable-slash-commands',
+  ]
+  const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+  if (isAbsolute(configDir)) {
+    const settings = join(configDir, 'settings.json')
+    try {
+      if ((await stat(settings)).isFile()) args.push('--settings', settings)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+  if (nativeId) args.push('--resume', nativeId)
+  return args
+}
+
+function boundedError(value: string): string {
+  return value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 500)
+}
+
+function waitForClose(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true)
+  return new Promise((resolveClose) => {
+    const onClose = (): void => { clearTimeout(timer); resolveClose(true) }
+    const timer = setTimeout(() => {
+      child.removeListener('close', onClose)
+      resolveClose(false)
+    }, timeoutMs)
+    timer.unref()
+    child.once('close', onClose)
+  })
+}
+
+async function terminate(child: ChildProcessWithoutNullStreams): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null || !child.pid) return
+  if (process.platform === 'win32') {
+    await new Promise<void>((resolveKill) => {
+      const killer = spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
+        ['/pid', String(child.pid), '/T', '/F'], { shell: false, stdio: 'ignore', windowsHide: true })
+      const timer = setTimeout(() => { try { killer.kill() } catch {} resolveKill() }, 5_000)
+      timer.unref()
+      const finish = (): void => { clearTimeout(timer); resolveKill() }
+      killer.once('error', finish)
+      killer.once('close', finish)
+    })
+  } else {
+    try { process.kill(-child.pid, 'SIGKILL') } catch {}
+  }
+  try { child.kill('SIGKILL') } catch {}
+  await waitForClose(child, 2_000)
+}
+
+function textBlocks(message: ClaudeMessage): string {
+  const content = message.message?.content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block): block is { type: 'text'; text: string } =>
+      !!block && typeof block === 'object'
+      && (block as { type?: unknown }).type === 'text'
+      && typeof (block as { text?: unknown }).text === 'string')
+    .map((block) => block.text)
+    .join('')
+}
+
+class ClaudeText {
+  private readonly segments: string[] = []
+  private readonly seen = new Set<string>()
+  private streaming = ''
+  constructor(private readonly emit: (text: string) => void) {}
+
+  delta(text: string): void {
+    if (!text) return
+    if (!this.streaming && this.segments.length) this.emit('\n\n')
+    this.streaming += text
+    this.emit(text)
+  }
+
+  snapshot(id: string | undefined, text: string): void {
+    if (!text || (id && this.seen.has(id))) return
+    if (id) this.seen.add(id)
+    if (this.streaming) {
+      if (text.startsWith(this.streaming)) {
+        this.emit(text.slice(this.streaming.length))
+      } else if (text !== this.streaming) {
+        this.segments.push(this.streaming)
+        this.streaming = ''
+        this.append(text)
+        this.segments.push(text)
+        return
+      }
+      this.segments.push(text)
+      this.streaming = ''
+      return
+    }
+    this.append(text)
+    this.segments.push(text)
+  }
+
+  finish(result: string): string {
+    if (this.streaming) {
+      this.segments.push(this.streaming)
+      this.streaming = ''
+    }
+    const output = this.value()
+    if (!output && result) {
+      this.emit(result)
+      this.segments.push(result)
+    } else if (result && result !== output && !output.endsWith(result)
+      && this.segments[this.segments.length - 1] !== result) {
+      this.append(result)
+      this.segments.push(result)
+    }
+    return this.value()
+  }
+
+  private append(text: string): void {
+    if (this.value()) this.emit('\n\n')
+    this.emit(text)
+  }
+  private value(): string { return this.segments.join('\n\n') + this.streaming }
+}
+
+class ClaudeConnection {
+  private readonly decoder = new StringDecoder('utf8')
+  private pendingText = ''
+  private stderrText = ''
+  private stderrBytes = 0
+  private stdoutBytes = 0
+  private current?: ActiveTurn
+  private _sessionId?: string
+  private closed = false
+  lastUsed = Date.now()
+
+  private constructor(
+    readonly executable: string,
+    readonly cwd: string,
+    private readonly child: ChildProcessWithoutNullStreams,
+  ) {
+    child.stdout.on('data', (chunk: Buffer) => this.read(chunk))
+    child.stderr.on('data', (chunk: Buffer) => {
+      this.stderrBytes += chunk.length
+      if (this.stderrBytes <= MAX_STDERR_BYTES) {
+        this.stderrText += chunk.toString('utf8', 0, Math.min(chunk.length, MAX_STDERR_BYTES - (this.stderrBytes - chunk.length)))
+      }
+    })
+    child.stdin.on('error', (error) => this.fail(error))
+    child.once('error', (error) => this.fail(error))
+    child.once('close', (code, signal) => {
+      this.closed = true
+      this.fail(new Error('Claude Code exited (' + String(code ?? signal ?? 'unknown') + '): '
+        + (boundedError(this.stderrText) || 'no diagnostic output')))
+    })
+  }
+
+  static async start(turn: CodingTurn): Promise<ClaudeConnection> {
+    const args = await commandArgs(turn.nativeId)
+    if (turn.signal.aborted) throw abortError()
+    turn.onProgress?.('connecting')
+    const child = spawn(turn.executable, args, {
+      cwd: turn.cwd, env: process.env, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true, detached: process.platform !== 'win32',
+    })
+    return new ClaudeConnection(turn.executable, turn.cwd, child)
+  }
+
+  get alive(): boolean { return !this.closed && this.child.exitCode === null && this.child.signalCode === null }
+  get busy(): boolean { return this.current !== undefined }
+
+  run(turn: CodingTurn): Promise<CodingReceipt> {
+    validateTurn(turn)
+    if (!this.alive) return Promise.reject(new Error('Claude Code connection is closed'))
+    if (this.current) return Promise.reject(new Error('Claude Code connection already has a running turn'))
+    if (turn.nativeId && this._sessionId && turn.nativeId !== this._sessionId) {
+      return Promise.reject(new Error('Claude Code connection belongs to a different session'))
+    }
+    if (turn.signal.aborted) return Promise.reject(abortError())
+    this.lastUsed = Date.now()
+    this.stdoutBytes = 0
+    this.stderrBytes = 0
+    this.stderrText = ''
+    turn.onProgress?.('waiting')
+    const completion = new Promise<CodingReceipt>((resolveReceipt, reject) => {
+      const timer = setTimeout(() => this.fail(new Error('Claude Code turn timed out')), TURN_TIMEOUT_MS)
+      timer.unref()
+      this.current = {
+        turn, output: new ClaudeText(turn.onDelta), resultError: '', resultFailed: false,
+        resolve: resolveReceipt, reject, timer,
+      }
+    })
+    turn.signal.addEventListener('abort', this.cancel, { once: true })
+    const frame = {
+      type: 'user', uuid: randomUUID(), session_id: this._sessionId ?? turn.nativeId ?? '',
+      parent_tool_use_id: null,
+      message: { role: 'user', content: [{ type: 'text', text: turn.prompt }] },
+    }
+    this.child.stdin.write(JSON.stringify(frame) + '\n', (error) => { if (error) this.fail(error) })
+    return completion
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    this.rejectCurrent(new Error('Claude Code connection closed'))
+    this.child.stdin.end()
+    if (!await waitForClose(this.child, 750)) await terminate(this.child)
+  }
+
+  private readonly cancel = (): void => {
+    if (!this.current) return
+    this.rejectCurrent(abortError())
+    void this.close()
+  }
+
+  private read(chunk: Buffer): void {
+    this.stdoutBytes += chunk.length
+    if (this.stdoutBytes > MAX_STDOUT_BYTES) return this.fail(new Error('Claude Code stdout exceeded 32 MiB'))
+    this.pendingText += this.decoder.write(chunk)
+    if (Buffer.byteLength(this.pendingText) > MAX_LINE_BYTES && !this.pendingText.includes('\n')) {
+      return this.fail(new Error('Claude Code emitted an oversized JSONL frame'))
+    }
+    while (this.pendingText.includes('\n')) {
+      const newline = this.pendingText.indexOf('\n')
+      const line = this.pendingText.slice(0, newline).replace(/\r$/, '')
+      this.pendingText = this.pendingText.slice(newline + 1)
+      try { this.consume(line) } catch (error) { this.fail(error); return }
+    }
+  }
+
+  private consume(line: string): void {
+    if (!line.trim()) return
+    if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw new Error('Claude Code emitted an oversized JSONL frame')
+    const message = JSON.parse(line) as ClaudeMessage
+    if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Claude Code emitted an invalid JSONL frame')
+    if (typeof message.session_id === 'string') {
+      if (!NATIVE_ID_PATTERN.test(message.session_id)) throw new Error('Claude Code emitted an invalid session ID')
+      if (this._sessionId && this._sessionId !== message.session_id) throw new Error('Claude Code changed session identity')
+      this._sessionId = message.session_id
+    }
+    const active = this.current
+    if (!active) return
+    if (message.type === 'system' && message.subtype === 'init') active.turn.onProgress?.('waiting')
+    const delta = message.type === 'stream_event'
+      && message.event?.type === 'content_block_delta'
+      && message.event.delta?.type === 'text_delta' ? message.event.delta.text : undefined
+    if (typeof delta === 'string') active.output.delta(delta)
+    if (message.type === 'assistant') {
+      active.output.snapshot(typeof message.uuid === 'string' ? message.uuid : undefined, textBlocks(message))
+    }
+    if (message.type !== 'result') return
+    active.resultFailed = message.is_error === true || message.subtype !== 'success'
+    active.resultText = typeof message.result === 'string' ? message.result : ''
+    if (Array.isArray(message.errors)) {
+      active.resultError = boundedError(message.errors.find((value): value is string => typeof value === 'string') ?? '')
+    }
+    this.complete(active)
+  }
+
+  private complete(active: ActiveTurn): void {
+    if (this.current !== active) return
+    this.current = undefined
+    clearTimeout(active.timer)
+    active.turn.signal.removeEventListener('abort', this.cancel)
+    this.lastUsed = Date.now()
+    const text = active.output.finish(active.resultText ?? '')
+    const detail = active.resultError || boundedError(active.resultText ?? '') || boundedError(this.stderrText)
+    if (active.resultFailed) active.reject(new Error('Claude Code turn failed: ' + (detail || 'unknown error')))
+    else if (!this._sessionId) active.reject(new Error('Claude Code returned no session ID'))
+    else active.resolve({ nativeId: this._sessionId, text })
+  }
+
+  private rejectCurrent(error: unknown): void {
+    const active = this.current
+    if (!active) return
+    this.current = undefined
+    clearTimeout(active.timer)
+    active.turn.signal.removeEventListener('abort', this.cancel)
+    active.reject(active.turn.signal.aborted ? abortError() : error instanceof Error ? error : new Error(String(error)))
+  }
+  private fail(error: unknown): void {
+    this.rejectCurrent(error)
+    if (!this.closed) void this.close()
+  }
+}
+
+export interface ClaudeRunner {
+  run(turn: CodingTurn): Promise<CodingReceipt>
+  close(): Promise<void>
+  closeProject(roots: readonly string[]): Promise<void>
+}
+
+export function createClaudeRunner(): ClaudeRunner {
+  const sessions = new Map<string, { connection: ClaudeConnection; timer: ReturnType<typeof setTimeout> }>()
+  const active = new Set<ClaudeConnection>()
+  const retire = async (key: string): Promise<void> => {
+    const entry = sessions.get(key)
+    if (!entry) return
+    sessions.delete(key)
+    clearTimeout(entry.timer)
+    await entry.connection.close()
+  }
+  const keep = (connection: ClaudeConnection, id: string): void => {
+    const key = connection.cwd + '\0' + id
+    const previous = sessions.get(key)
+    if (previous && previous.connection !== connection) void previous.connection.close()
+    if (previous) clearTimeout(previous.timer)
+    const timer = setTimeout(() => { void retire(key) }, IDLE_TTL_MS)
+    timer.unref()
+    sessions.set(key, { connection, timer })
+  }
+  return {
+    run: async (turn) => {
+      validateTurn(turn)
+      const key = turn.nativeId ? turn.cwd + '\0' + turn.nativeId : undefined
+      let connection = key ? sessions.get(key)?.connection : undefined
+      if (key && connection) {
+        clearTimeout(sessions.get(key)!.timer)
+        sessions.delete(key)
+        if (!connection.alive) connection = undefined
+      }
+      if (!connection) {
+        const idle = [...sessions.entries()]
+          .filter(([, entry]) => !entry.connection.busy)
+          .sort((left, right) => left[1].connection.lastUsed - right[1].connection.lastUsed)
+        while (sessions.size + active.size >= MAX_CONNECTIONS && idle.length) await retire(idle.shift()![0])
+        if (sessions.size + active.size >= MAX_CONNECTIONS) {
+          throw new Error('All warm Claude Code connection slots are busy')
+        }
+        connection = await ClaudeConnection.start(turn)
+      }
+      active.add(connection)
+      try {
+        const receipt = await connection.run(turn)
+        keep(connection, receipt.nativeId)
+        return receipt
+      } catch (error) {
+        await connection.close()
+        throw error
+      } finally {
+        active.delete(connection)
+      }
+    },
+    close: async () => {
+      await Promise.all([...sessions.keys()].map(retire))
+      await Promise.all([...active].map((connection) => connection.close()))
+    },
+    closeProject: async (roots) => {
+      const normalized = roots.map((root) => resolve(root))
+      const keys = [...sessions.entries()].filter(([, entry]) => {
+        const cwd = resolve(entry.connection.cwd)
+        return normalized.some((root) => {
+          const path = relative(root, cwd)
+          return !path || (!path.startsWith('..' + sep) && path !== '..' && !isAbsolute(path))
+        })
+      }).map(([key]) => key)
+      await Promise.all(keys.map(retire))
+      await Promise.all([...active]
+        .filter((connection) => normalized.some((root) => {
+          const path = relative(root, resolve(connection.cwd))
+          return !path || (!path.startsWith('..' + sep) && path !== '..' && !isAbsolute(path))
+        }))
+        .map((connection) => connection.close()))
+    },
+  }
+}
+
+export async function runClaude(turn: CodingTurn): Promise<CodingReceipt> {
+  validateTurn(turn)
+  const connection = await ClaudeConnection.start(turn)
+  try { return await connection.run(turn) } finally { await connection.close() }
+}

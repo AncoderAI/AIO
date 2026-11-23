@@ -1,6 +1,8 @@
 # AIO 1.0.0 · Tauri 2 Windows 预览版
 
-安装包 `AIO_1.0.0_x64-setup.exe` 的默认入口是 React 工作台。早期名为 `AncoderWork Tauri Spike` 的安装包打开的是诊断页。诊断探针现在通过调试参数运行。
+安装包 `AIO_1.0.0_x64-setup.exe` 的默认入口是 React 工作台。编程智能体菜单位于输入框底部 `+` 的右侧。早期名为 `AncoderWork Tauri Spike` 的安装包打开的是诊断页。诊断探针现在通过调试参数运行。
+
+会话工作区的运行时选择框提供 OMP、Claude Code 和 Codex。Claude Code 和 Codex 使用本机已安装的 CLI 和对应账号。Windows 查找原生 EXE。如果 CLI 已安装但启动环境没有把它放在 PATH，可为 AIO 设置绝对路径 `AIO_CLAUDE_BINARY` 或 `AIO_CODEX_BINARY` 后重新启动。Codex 使用读沙箱，Claude Code 的首版工具范围为 Read、Glob、Grep。 [设计与开发计划](coding-clis-plan.md)
 
 原型的应用标识为 `ai.ancoder.work.spike`。它使用固定的外部页面和终端命令，覆盖迁移计划 M1 的三个起点。通过私有标准输入输出与随包 Node 握手，在原生 PTY 上读取输出并调整尺寸，以及在主窗口内创建和隐藏独立 WebView。
 
@@ -21,6 +23,15 @@ cargo build --locked --manifest-path research/tauri-spike/src-tauri/Cargo.toml -
 安装打包可在 `research/tauri-spike` 目录通过 Tauri 2 CLI 运行 `tauri build`。M1 仍需在干净机器上验证安装、签名和启动。浏览器还须验证截图、输入、下载和多会话切换。PTY 还须验证交互式输入、连续 resize、大量输出和子孙进程回收。完整放行条件见[迁移方案](tauri2-migration.md)。
 
 ## Windows 自动验证
+
+同一项目内的连续提问会复用活跃的 Claude CLI 或 Codex App Server。第一段正文立即通过专用事件传给工作台，随后在约 16 毫秒的窗口内合并连续的小片段。窗口大小是 AIO 的刷新策略，模型生成和网络重连仍会影响实际响应时间。界面会显示公开回复正文、运行状态与错误。单条正文最多 8 MiB，超过容量会报错。之前版本的 16,000 字符及 16 条消息静默截断已移除。
+
+需要真实模型验收时，在本机 CLI 已登录后运行以下命令。测试使用单独的临时项目和 AIO 配置，向所选模型实际发送两轮短请求。测试从安装包解出的 WebView 点击发送，要求两轮都在回合结束前显示部分正文，并验证第二轮能引用第一轮的随机标记。结果写入本轮的 `live-ui.json`，其中 `firstVisibleTextMs` 为两次点击到首段可见正文的延迟。对应的 `verification.json` 必须先通过下方常规打包验证。
+
+```powershell
+.\research\tauri-spike\verify-live-cli-ui.ps1 -VerificationDirectory <本次打包验证目录> -Provider claude
+.\research\tauri-spike\verify-live-cli-ui.ps1 -VerificationDirectory <本次打包验证目录> -Provider codex
+```
 
 在有 WebView2 的 Windows 桌面会话中运行。准备 Rust MSVC 工具链、Node/npm、7-Zip、已安装的仓库依赖和本机 OMP。以下命令从仓库根目录运行，将示例哈希与模型标识替换为实际值。提供绝对路径时，可用 `-NodeExecutable` 或 `-OmpExecutable` 覆盖 PATH 的选择。
 
