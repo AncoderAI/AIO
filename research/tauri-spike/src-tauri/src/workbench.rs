@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
@@ -16,6 +16,26 @@ const MAX_REQUEST: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct DesktopService(Mutex<Option<Transport>>);
+
+pub struct OpenFolderRequests(Mutex<VecDeque<String>>);
+
+impl OpenFolderRequests {
+    pub fn new(initial: Option<String>) -> Self {
+        Self(Mutex::new(initial.into_iter().collect()))
+    }
+
+    #[cfg(windows)]
+    pub fn push(&self, path: String) {
+        self.0
+            .lock()
+            .expect("open folder queue lock")
+            .push_back(path);
+    }
+
+    fn take(&self) -> Option<String> {
+        self.0.lock().expect("open folder queue lock").pop_front()
+    }
+}
 
 struct Transport {
     child: Child,
@@ -181,6 +201,16 @@ pub async fn desktop_request(
 ) -> Reply {
     tauri::async_runtime::spawn_blocking(move || {
         let routed_channel = match channel.as_str() {
+            "app:take-open-folder" => {
+                if !args.is_empty() {
+                    return Err("Invalid open folder request".into());
+                }
+                let Some(path) = app.state::<OpenFolderRequests>().take() else {
+                    return Ok(Value::Null);
+                };
+                args = vec![json!(path)];
+                "projects:add-selected"
+            }
             "projects:add-selected" => {
                 return Err("Select a project folder through the desktop dialog".into())
             }

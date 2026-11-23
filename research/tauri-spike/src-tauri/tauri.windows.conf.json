@@ -1,5 +1,8 @@
 {
   "bundle": {
+    "windows": {
+      "nsis": { "installMode": "currentUser", "installerHooks": "explorer-menu.nsh" }
+    },
     "resources": {
       "../sidecar/node.exe": "probe-sidecar/node.exe",
       "../sidecar/node_modules/node-pty/": "probe-sidecar/node_modules/node-pty/"

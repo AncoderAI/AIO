@@ -2,6 +2,7 @@
 
 mod workbench;
 use std::{
+    ffi::OsString,
     io::{Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
@@ -13,7 +14,15 @@ use tauri::{
     webview::{PageLoadEvent, WebviewBuilder},
     LogicalPosition, LogicalSize, Manager, WebviewUrl,
 };
-use workbench::DesktopService;
+use workbench::{DesktopService, OpenFolderRequests};
+
+fn folder_argument(mut args: impl Iterator<Item = OsString>) -> Option<String> {
+    let path = PathBuf::from(args.next()?);
+    if args.next().is_some() || !path.is_absolute() {
+        return None;
+    }
+    path.into_os_string().into_string().ok()
+}
 
 struct UiSmoke(bool);
 
@@ -345,7 +354,54 @@ fn main() {
         };
     let verify_ui = ui_profile.is_some();
     let desktop = !smoke && omp_probe.is_none();
-    tauri::Builder::default()
+    let initial_folder = if flag == Some("--open-folder") {
+        folder_argument(args)
+    } else if verify_ui
+        && args.next().as_deref().and_then(|flag| flag.to_str()) == Some("--open-folder")
+    {
+        folder_argument(args)
+    } else {
+        None
+    };
+    if flag == Some("--open-folder") && initial_folder.is_none() {
+        eprintln!("Usage: --open-folder <absolute directory>");
+        std::process::exit(2);
+    }
+    let smoke_folder_name = if verify_ui {
+        initial_folder
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let builder = tauri::Builder::default().manage(OpenFolderRequests::new(initial_folder));
+    #[cfg(windows)]
+    let builder = if desktop && !verify_ui {
+        use tauri::Emitter;
+        builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            let mut args = args.into_iter().skip(1);
+            if args.next().as_deref() == Some("--open-folder") {
+                if let Some(path) = folder_argument(args.map(OsString::from)) {
+                    app.state::<OpenFolderRequests>().push(path);
+                    let _ = app.emit_to(
+                        "main",
+                        "desktop-event",
+                        serde_json::json!({ "event": "app:open-folder" }),
+                    );
+                }
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+    } else {
+        builder
+    };
+    builder
         .manage(DesktopService::default())
         .manage(UiSmoke(verify_ui))
         .on_page_load(move |webview, payload| {
@@ -353,11 +409,16 @@ fn main() {
                 let script = r#"
                     (async () => {
                         const liveProvider = LIVE_PROVIDER_NAME;
+                        const expectedFolder = SMOKE_FOLDER_NAME;
                         let passed = false;
                         let detail;
                         const timings = [];
                         try {
                             for (let count = 0; count < 120; count += 1) {
+                                if (expectedFolder && document.querySelector('.title-toolbar__identity strong')?.textContent !== expectedFolder) {
+                                    await new Promise((resolve) => setTimeout(resolve, 100));
+                                    continue;
+                                }
                                 if (document.title === 'AIO'
                                     && document.querySelector('#root .app-shell[data-ready="true"] .workbench__content')
                                     && !document.querySelector('#sidecar, #pty, #show, #hide')) {
@@ -505,7 +566,8 @@ fn main() {
                         }
                         await window.__TAURI__.core.invoke('desktop_ui_ready', { passed, detail, timings });
                     })()
-                "#.replace("LIVE_PROVIDER_NAME", &serde_json::json!(live_provider).to_string());
+                "#.replace("LIVE_PROVIDER_NAME", &serde_json::json!(live_provider).to_string())
+                  .replace("SMOKE_FOLDER_NAME", &serde_json::json!(smoke_folder_name).to_string());
                 let _ = webview.eval(&script);
             }
         })

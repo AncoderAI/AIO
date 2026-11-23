@@ -64,7 +64,7 @@ function request<T>(channel: string, args: unknown[]): Promise<T> {
   return tauri.core.invoke<T>('desktop_request', { channel, args })
 }
 
-function subscribe(eventName: string, callback: (payload: unknown) => void): () => void {
+function subscribe(eventName: string, callback: (payload: unknown) => void, notifyOnReady = false): () => void {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
   let cancelled = false
   let unlisten: (() => void) | undefined
@@ -72,7 +72,10 @@ function subscribe(eventName: string, callback: (payload: unknown) => void): () 
     if (!cancelled && payload.event === eventName) callback(payload.payload)
   }).then((dispose) => {
     if (cancelled) dispose()
-    else unlisten = dispose
+    else {
+      unlisten = dispose
+      if (notifyOnReady) callback(undefined)
+    }
   }).catch((error) => {
     if (!cancelled) console.error('AIO could not subscribe to ' + eventName + ':', error)
   })
@@ -88,6 +91,9 @@ function domainApi(domain: DesktopDomain): object {
   return new Proxy(Object.create(null) as object, {
     get(_target, property) {
       if (typeof property !== 'string') return undefined
+      if (domain === 'app' && property === 'onOpenFolder') {
+        return (callback: () => void) => subscribe('app:open-folder', callback, true)
+      }
       if (domain === 'diagnostics' && property === 'log') return () => undefined
       const eventName = eventMethods.get(domain + '.' + property)
       if (eventName) {

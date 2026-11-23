@@ -410,6 +410,32 @@ export default function App() {
       return current.map((item, index) => index === existing ? project : item)
     })
   }, [])
+  useEffect(() => {
+    if (!initialized || !bridge?.app.onOpenFolder || !bridge.app.takeOpenFolder) return
+    const { onOpenFolder, takeOpenFolder } = bridge.app
+    let disposed = false
+    let running = false
+    let pending = false
+    const drain = async () => {
+      pending = true
+      if (running) return
+      running = true
+      try {
+        while (!disposed && pending) {
+          pending = false
+          try {
+            const project = await takeOpenFolder()
+            if (disposed || !project) continue
+            addOrReplaceProject(project)
+            pending = true
+            await selectProject(project)
+          } catch (error) { if (!disposed) reportError(error) }
+        }
+      } finally { running = false }
+    }
+    const unsubscribe = onOpenFolder(() => { void drain() })
+    return () => { disposed = true; unsubscribe() }
+  }, [initialized, bridge, selectProject, addOrReplaceProject, reportError])
   const openWorktree = useCallback(async (worktree: GitWorktree) => {
     if (!bridge || !activeProject?.primaryFolder) return
     try {

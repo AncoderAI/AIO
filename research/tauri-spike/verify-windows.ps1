@@ -190,11 +190,14 @@ try {
 
     $report.stage = 'workbench-ui'
     $uiProfile = Join-Path $runRoot ($unicodePrefix + ' UI profile')
-    $ui = @(Invoke-AppProbe -Name 'workbench-ui' -ProbeArguments @('--smoke-ui', $uiProfile))
+    $explorerProject = Join-Path $runRoot ($unicodePrefix + ' Explorer Project')
+    New-Item -ItemType Directory -Path $explorerProject -Force | Out-Null
+    $ui = @(Invoke-AppProbe -Name 'workbench-ui' -ProbeArguments @('--smoke-ui', $uiProfile, '--open-folder', $explorerProject))
     if ($ui -cnotcontains 'AIO React workbench and desktop bridge verified') {
         throw 'The installed workbench renderer did not initialize with its desktop bridge.'
     }
     $report.checks.workbenchUi = $true
+    $report.checks.explorerFolderOpened = $true
     $report.checks.codingSelector = $true
     $report.checks.codingSendAndLayout = $true
     Assert-NoBundledNode
