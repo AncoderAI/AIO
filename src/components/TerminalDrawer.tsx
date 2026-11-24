@@ -219,7 +219,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       // Include a CJK face. The IME composition view copies this family; a Latin-only
       // stack makes the preedit wider than the cells and the Chinese glyphs clip.
       fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei Mono", "Microsoft YaHei", "PingFang SC", monospace',
-      fontSize: 14,
+      fontSize: 16,
       lineHeight: 1.45,
       scrollback: 5000,
       allowProposedApi: false,
