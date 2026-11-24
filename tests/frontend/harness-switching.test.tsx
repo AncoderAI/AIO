@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, type ReactNode } from 'react'
+import { act, type ReactNode, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar } from '../../src/components/Sidebar'
@@ -36,8 +36,8 @@ const ompSession: SessionRecord = {
   id: 'omp-session', harness: 'omp', projectPath: '/omp', filePath: '/omp-sessions/current.jsonl', title: 'OMP session',
   createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', status: 'idle', depth: 0,
 }
-const backgroundRuntime: RuntimeInfo = { runtimeId: 'background-runtime', harness: 'omp', cwd: '/omp', sessionFile: '/omp-sessions/background.jsonl', isStreaming: false }
 const ompRuntime: RuntimeInfo = { runtimeId: 'omp-runtime', harness: 'omp', cwd: '/omp', sessionFile: ompSession.filePath, isStreaming: false }
+const backgroundRuntime: RuntimeInfo = { runtimeId: 'background-runtime', harness: 'omp', cwd: '/omp', sessionFile: '/omp-sessions/background.jsonl', isStreaming: false }
 
 const meta: AppMeta = {
   version: '1', platform: 'darwin', homeDir: '/Users/you',
@@ -69,153 +69,88 @@ async function click(element: Element) {
 }
 
 describe('bootstrap startup', () => {
-  function makeBridge() {
-    const projectsList = vi.fn(async (_harness?: HarnessId) => [ompProject])
-    const sessionsList = vi.fn(async (_projectPath?: string, _includeArchived?: boolean, _harness?: HarnessId) => [ompSession])
-    const agentList = vi.fn(async () => [ompRuntime])
+  const otherProject = { ...ompProject, id: 'other', path: '/other', primaryFolder: '/other', folders: ['/other'] }
+
+  it('loads only the active project and its session titles after settings are ready', async () => {
+    const summaries = deferred<SessionRecord[]>()
+    const listInitial = vi.fn(async () => [ompProject, otherProject])
+    const listProjects = vi.fn(async () => [ompProject, otherProject])
+    const listSessions = vi.fn(() => summaries.promise)
+    const read = vi.fn()
+    const listRuntimes = vi.fn()
     const bridge = {
-      projects: { list: projectsList },
-      sessions: { list: sessionsList, onChanged: () => () => undefined },
-      agent: { list: agentList },
+      projects: { listInitial, list: listProjects },
+      sessions: { list: listSessions, read, onChanged: () => () => undefined },
+      agent: { list: listRuntimes },
       app: { getMeta: async () => meta },
     } as unknown as PrimeWorkApi
-    return { bridge, projectsList, sessionsList, agentList }
-  }
+    const workspaceRef = { current: { generation: 0, project: undefined as ProjectRecord | undefined } }
+    const activateWorkspace = vi.fn((project?: ProjectRecord) => {
+      workspaceRef.current = { generation: workspaceRef.current.generation + 1, project }
+      return workspaceRef.current.generation
+    })
+    const reportError = vi.fn()
 
-  function makeWorkspace() {
-    const workspaceRef = { current: { generation: 0 } as { generation: number; project?: ProjectRecord; session?: SessionRecord; cwd?: string; sessionFile?: string } }
-    const activated: Array<{ project?: ProjectRecord; session?: SessionRecord }> = []
-    const attached: RuntimeInfo[] = []
-    const activateWorkspace = (project?: ProjectRecord, session?: SessionRecord) => {
-      const generation = workspaceRef.current.generation + 1
-      workspaceRef.current = { generation, project, session, cwd: project?.primaryFolder, sessionFile: session?.filePath }
-      activated.push({ project, session })
-      return generation
-    }
-    const attachRuntime = (runtime?: RuntimeInfo) => { if (runtime) attached.push(runtime) }
-    return { workspaceRef, activated, attached, activateWorkspace, attachRuntime }
-  }
-
-  it('waits for persisted settings before querying', async () => {
-    const { bridge, projectsList, sessionsList, agentList } = makeBridge()
-    const workspace = makeWorkspace()
-    const props = {
-      setProjects: vi.fn(),
-      setSessions: vi.fn(),
-      runtimeSessionsRef: { current: new Map<string, string>() },
-      workspaceRef: workspace.workspaceRef,
-      activateWorkspace: workspace.activateWorkspace,
-      attachRuntime: workspace.attachRuntime,
-      reportError: vi.fn(),
-    }
     function BootstrapProbe({ ready }: { ready: boolean }) {
-      useBootstrap({ bridge, ready, harness: 'omp', ...props })
-      return <Probe />
-    }
-
-    await act(async () => { root.render(<BootstrapProbe ready={false} />); await Promise.resolve() })
-    expect(projectsList).not.toHaveBeenCalled()
-    expect(sessionsList).not.toHaveBeenCalled()
-    expect(agentList).not.toHaveBeenCalled()
-
-    await act(async () => { root.render(<BootstrapProbe ready />); await Promise.resolve(); await Promise.resolve() })
-    expect(projectsList).toHaveBeenCalledWith('omp')
-    expect(sessionsList).toHaveBeenCalledWith(undefined, true, 'omp')
-    expect(agentList).toHaveBeenCalledTimes(1)
-  })
-
-  it('activates the startup workspace and attaches its runtime', async () => {
-    const { bridge, projectsList, sessionsList } = makeBridge()
-    const workspace = makeWorkspace()
-    const setProjects = vi.fn()
-    const setSessions = vi.fn()
-    const reportError = vi.fn()
-    const runtimeSessionsRef = { current: new Map<string, string>() }
-    function BootstrapProbe() {
-      useBootstrap({
-        bridge, harness: 'omp',
-        setProjects, setSessions,
-        runtimeSessionsRef, workspaceRef: workspace.workspaceRef,
-        activateWorkspace: workspace.activateWorkspace, attachRuntime: workspace.attachRuntime,
-        reportError,
+      const [projects, setProjects] = useState<ProjectRecord[]>([])
+      const [sessions, setSessions] = useState<SessionRecord[]>([])
+      const { workspaceReady, initialized } = useBootstrap({
+        bridge, ready, activeProject: projects[0], setProjects, setSessions, workspaceRef, activateWorkspace, reportError,
       })
-      return <Probe />
+      return <output>{String(workspaceReady)} {String(initialized)} {projects.map((project) => project.name).join(',')} {sessions.map((session) => session.title).join(',')}</output>
     }
-    await act(async () => { root.render(<BootstrapProbe />); await Promise.resolve(); await Promise.resolve() })
-    expect(projectsList).toHaveBeenLastCalledWith('omp')
-    expect(sessionsList).toHaveBeenLastCalledWith(undefined, true, 'omp')
-    expect(workspace.activated).toEqual([{ project: ompProject, session: ompSession }])
-    await act(async () => { await Promise.resolve() })
-    expect(workspace.attached).toEqual([ompRuntime])
+
+    await act(async () => root.render(<BootstrapProbe ready={false} />))
+    expect(listInitial).not.toHaveBeenCalled()
+    expect(listSessions).not.toHaveBeenCalled()
+    await act(async () => root.render(<BootstrapProbe ready />))
+    expect(listInitial).toHaveBeenCalledExactlyOnceWith('omp', true)
+    expect(listSessions).toHaveBeenCalledExactlyOnceWith('/omp', true, 'omp')
+    expect(listProjects).not.toHaveBeenCalled()
+    expect(container.textContent?.trim()).toBe('true false OMP project')
+
+    await act(async () => summaries.resolve([ompSession]))
+    expect(container.textContent).toBe('true true OMP project OMP session')
+    expect(activateWorkspace).toHaveBeenCalledExactlyOnceWith(ompProject)
+    expect(read).not.toHaveBeenCalled()
+    expect(listRuntimes).not.toHaveBeenCalled()
   })
 
-  it('skips the startup activation when the user changes the workspace mid-fetch', async () => {
-    const projects = deferred<ProjectRecord[]>()
+  it('drops a previous project response after switching and scopes change events to the current project', async () => {
+    const previous = deferred<SessionRecord[]>()
+    const otherSession = { ...ompSession, projectPath: '/other', filePath: '/other/session.jsonl', title: 'Other session' }
+    const listSessions = vi.fn((path: string) => path === '/omp' ? previous.promise : Promise.resolve([otherSession]))
+    let onChanged: ((event: { filePath?: string; harness?: HarnessId }) => void) | undefined
     const bridge = {
-      projects: { list: vi.fn(() => projects.promise) },
-      sessions: { list: async () => [ompSession], onChanged: () => () => undefined },
-      agent: { list: async () => [] },
-      app: { getMeta: async () => meta },
-    } as unknown as PrimeWorkApi
-    const workspace = makeWorkspace()
-    const setProjects = vi.fn()
-    const setSessions = vi.fn()
-    const reportError = vi.fn()
-    const runtimeSessionsRef = { current: new Map<string, string>() }
-    function BootstrapProbe() {
-      useBootstrap({
-        bridge, harness: 'omp',
-        setProjects, setSessions,
-        runtimeSessionsRef, workspaceRef: workspace.workspaceRef,
-        activateWorkspace: workspace.activateWorkspace, attachRuntime: workspace.attachRuntime,
-        reportError,
-      })
-      return <Probe />
-    }
-    await act(async () => { root.render(<BootstrapProbe />) })
-    const activationsBeforeResolve = workspace.activated.length
-    // The user activates something else while the startup catalog is in flight.
-    act(() => { workspace.activateWorkspace(ompProject) })
-    await act(async () => { projects.resolve([ompProject]); await projects.promise; await Promise.resolve(); await Promise.resolve() })
-    expect(workspace.activated.length).toBe(activationsBeforeResolve + 1)
-  })
-
-  it('only refreshes the session catalog for matching sessions:changed events', async () => {
-    let onChangedCallback: ((event: { filePath?: string; harness?: HarnessId }) => void) | undefined
-    const sessionsList = vi.fn(async (_p?: string, _a?: boolean, _harness?: HarnessId) => [ompSession])
-    const bridge = {
-      projects: { list: async () => [ompProject] },
+      projects: { listInitial: async () => [ompProject] },
       sessions: {
-        list: sessionsList,
-        onChanged: (callback: typeof onChangedCallback) => { onChangedCallback = callback; return () => undefined },
+        list: listSessions,
+        onChanged: (callback: typeof onChanged) => { onChanged = callback; return () => undefined },
       },
-      agent: { list: async () => [] },
       app: { getMeta: async () => meta },
     } as unknown as PrimeWorkApi
-    const workspace = makeWorkspace()
+    const workspaceRef = { current: { generation: 0, project: ompProject } }
+    const setProjects = vi.fn()
+    const reportError = vi.fn()
+    const activateWorkspace = () => 0
+
+    function BootstrapProbe({ project }: { project: ProjectRecord }) {
+      const [sessions, setSessions] = useState<SessionRecord[]>([])
+      useBootstrap({ bridge, activeProject: project, setProjects, setSessions, workspaceRef, activateWorkspace, reportError })
+      return <output>{sessions.map((session) => session.title).join(',')}</output>
+    }
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
-      const setProjects = vi.fn()
-      const setSessions = vi.fn()
-      const reportError = vi.fn()
-      const runtimeSessionsRef = { current: new Map<string, string>() }
-      function BootstrapProbe() {
-        useBootstrap({
-          bridge, harness: 'omp',
-          setProjects, setSessions,
-          runtimeSessionsRef, workspaceRef: workspace.workspaceRef,
-          activateWorkspace: workspace.activateWorkspace, attachRuntime: workspace.attachRuntime,
-          reportError,
-        })
-        return <Probe />
-      }
-      await act(async () => { root.render(<BootstrapProbe />); await Promise.resolve(); await Promise.resolve() })
-      const listCalls = sessionsList.mock.calls.length
-      // Events predating harness scoping still resolve to the active (omp) harness.
-      act(() => { onChangedCallback?.({ filePath: ompSession.filePath, harness: 'omp' }) })
-      await act(async () => { vi.advanceTimersByTime(200); await Promise.resolve() })
-      expect(sessionsList.mock.calls.length).toBe(listCalls + 1)
-      expect(sessionsList).toHaveBeenLastCalledWith(undefined, true, 'omp')
+      await act(async () => root.render(<BootstrapProbe project={ompProject} />))
+      workspaceRef.current = { generation: 1, project: otherProject }
+      await act(async () => root.render(<BootstrapProbe project={otherProject} />))
+      await act(async () => previous.resolve([ompSession]))
+      expect(container.textContent).toBe('Other session')
+      await act(async () => {
+        onChanged?.({ filePath: otherSession.filePath })
+        vi.advanceTimersByTime(80)
+      })
+      expect(listSessions.mock.calls.map(([path]) => path)).toEqual(['/omp', '/other', '/other'])
     } finally {
       vi.useRealTimers()
     }

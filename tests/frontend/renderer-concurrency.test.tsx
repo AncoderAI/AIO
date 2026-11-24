@@ -479,7 +479,6 @@ describe('bootstrap critical path', () => {
       const workspaceRef = { current: { generation: 0, project, session, cwd: project.path, sessionFile: session.filePath } }
       const setProjects = vi.fn()
       const activateWorkspace = () => 0
-      const attachRuntime = vi.fn()
       const reportError = vi.fn()
       const queueAgentEvent = vi.fn()
       const reconcileTranscriptForEvent = vi.fn()
@@ -496,10 +495,9 @@ describe('bootstrap critical path', () => {
           bridge,
           setProjects,
           setSessions,
-          runtimeSessionsRef,
+          activeProject: project,
           workspaceRef,
           activateWorkspace,
-          attachRuntime,
           reportError,
         })
         useAgentEvents({
@@ -549,82 +547,7 @@ describe('bootstrap critical path', () => {
     }
   })
 
-  it('selects projects and sessions before runtime discovery resolves', async () => {
-    const runtimes = deferred<RuntimeInfo[]>()
-    const bridge = {
-      projects: { list: async () => [project] },
-      sessions: { list: async () => [session], onChanged: () => () => undefined },
-      agent: { list: () => runtimes.promise },
-      app: { getMeta: async () => ({ version: '1', platform: 'darwin', arch: 'arm64', primeAvailable: true }) },
-    } as unknown as PrimeWorkApi
-    const workspaceRef = { current: { generation: 0 } as { generation: number; project?: ProjectRecord; session?: SessionRecord; cwd?: string; sessionFile?: string } }
-    const activated: Array<{ project?: ProjectRecord; session?: SessionRecord }> = []
-    const attached: RuntimeInfo[] = []
-    const setProjects = vi.fn()
-    const setSessions = vi.fn()
-    const runtimeSessionsRef = { current: new Map<string, string>() }
-    const reportError = vi.fn()
-    const activateWorkspace = (nextProject?: ProjectRecord, nextSession?: SessionRecord) => {
-      workspaceRef.current = { generation: 1, project: nextProject, session: nextSession, cwd: '/project', sessionFile: nextSession?.filePath }
-      activated.push({ project: nextProject, session: nextSession })
-      return 1
-    }
-    const attachRuntime = (next?: RuntimeInfo) => { if (next) attached.push(next) }
-    let initialized = false
-    function BootstrapProbe() {
-      const result = useBootstrap({
-        bridge, setProjects, setSessions,
-        runtimeSessionsRef, workspaceRef,
-        activateWorkspace, attachRuntime, reportError,
-      })
-      initialized = result.initialized
-      return <Probe />
-    }
-    await act(async () => { root.render(<BootstrapProbe />); await Promise.resolve(); await Promise.resolve() })
-
-    expect(initialized).toBe(true)
-    expect(activated).toEqual([{ project, session }])
-    expect(attached).toEqual([])
-    await act(async () => { runtimes.resolve([runtime]); await runtimes.promise; await Promise.resolve() })
-    expect(attached).toEqual([runtime])
-  })
-
-  it('merges runtime discovery into sessions learned from live events', async () => {
-    const runtimes = deferred<RuntimeInfo[]>()
-    const bridge = {
-      projects: { list: async () => [project] },
-      sessions: { list: async () => [session], onChanged: () => () => undefined },
-      agent: { list: () => runtimes.promise },
-      app: { getMeta: async () => ({ version: '1', platform: 'darwin', arch: 'arm64', primeAvailable: true }) },
-    } as unknown as PrimeWorkApi
-    const runtimeSessionsRef = { current: new Map<string, string>() }
-    const workspaceRef = { current: { generation: 0 } }
-    const setProjects = vi.fn()
-    const setSessions = vi.fn()
-    const attachRuntime = vi.fn()
-    const reportError = vi.fn()
-    const activateWorkspace = () => 1
-    function BootstrapProbe() {
-      useBootstrap({
-        bridge, setProjects, setSessions,
-        runtimeSessionsRef, workspaceRef,
-        activateWorkspace, attachRuntime, reportError,
-      })
-      return <Probe />
-    }
-    await act(async () => { root.render(<BootstrapProbe />); await Promise.resolve(); await Promise.resolve() })
-    // A live event arrives while agent.list() is still in flight.
-    runtimeSessionsRef.current.set('live-runtime', '/sessions/live.jsonl')
-    await act(async () => {
-      runtimes.resolve([{ runtimeId: 'listed-runtime', harness: 'omp', cwd: '/project', sessionFile: '/sessions/listed.jsonl', isStreaming: false }])
-      await runtimes.promise
-      await Promise.resolve()
-    })
-    expect(runtimeSessionsRef.current.get('live-runtime')).toBe('/sessions/live.jsonl')
-    expect(runtimeSessionsRef.current.get('listed-runtime')).toBe('/sessions/listed.jsonl')
-  })
 })
-
 
 describe('extension UI runtime ownership', () => {
   it('retains a background request and surfaces it when that runtime activates', async () => {

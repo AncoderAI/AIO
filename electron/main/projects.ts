@@ -278,6 +278,18 @@ export class ProjectService {
     })
   }
 
+  listInitial(currentOnly: boolean): ProjectRecord[] {
+    const latest = currentOnly ? this.store.getLastOpenedProject(this.harness) : undefined
+    const projects = currentOnly
+      ? latest ? [latest] : []
+      : this.ownProjects(this.store.getProjects()).sort((left, right) => Date.parse(right.lastOpenedAt) - Date.parse(left.lastOpenedAt))
+    return projects.map(
+      ({ id, harness, name, path, folders, primaryFolder, pinned, createdAt, lastOpenedAt }) => ({
+        id, harness, name, path, folders, primaryFolder, pinned, createdAt, lastOpenedAt, sessionCount: 0,
+      }),
+    )
+  }
+
   async list(): Promise<ProjectRecord[]> {
     await this.migrateLegacyFolderIdentities()
     const authorizationRevision = this.authorizationRevision
@@ -655,7 +667,10 @@ export class ProjectService {
   }
 
   private async authorizedRootFor(path: string): Promise<string> {
-    if (!this.authorizedRoots.size) await this.list()
+    if (!this.authorizedRoots.size) {
+      await this.migrateLegacyFolderIdentities()
+      await this.rebuildAuthorizedRoots(this.authorizationRevision)
+    }
     const authorizationRevision = this.authorizationRevision
     const roots: string[] = []
     // Snapshot the map: a concurrent refresh may swap this.authorizedRoots

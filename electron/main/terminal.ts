@@ -149,7 +149,6 @@ export class TerminalService {
       ? undefined
       : canonicalSessionPath(await this.authorizeSessionPath(requireString(options.sessionPath, 'sessionPath', { min: 1, max: 4096 })))
     if (owner.isDestroyed()) throw new Error('Terminal owner was closed')
-    if (this.terminals.size >= 8) throw new Error('AncoderWork supports at most eight concurrent terminals')
     const shell = program?.executable ?? this.validateShell(options.shell ?? this.configuredShell())
     const cols = options.cols === undefined ? 100 : requireInteger(options.cols, 'cols', 2, 1_000)
     const rows = options.rows === undefined ? 30 : requireInteger(options.rows, 'rows', 1, 1_000)

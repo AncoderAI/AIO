@@ -52,19 +52,20 @@ interface StartedSessionIndexInput {
   harness: ProjectRecord['harness']
   sessionFile: string | undefined
   setSessions: Dispatch<SetStateAction<SessionRecord[]>>
+  projectPath: string
   fallbackTitle?: string
   isCurrent?(): boolean
 }
 
-export async function indexStartedSession({ bridge, harness, sessionFile, setSessions, fallbackTitle, isCurrent }: StartedSessionIndexInput): Promise<SessionRecord | undefined> {
+export async function indexStartedSession({ bridge, harness, sessionFile, setSessions, projectPath, fallbackTitle, isCurrent }: StartedSessionIndexInput): Promise<SessionRecord | undefined> {
   if (!sessionFile) return
   // Runtime creation and filesystem watch delivery are separate async paths.
   // Make the created file part of the renderer catalog before prompt admission
   // continues, so navigating away cannot expose a watch-timing visibility gap.
-  const catalog = await bridge.sessions.list(undefined, true, harness, true)
+  const catalog = await bridge.sessions.list(projectPath, true, harness, true)
   const indexedSession = catalog.find((session) => session.filePath === sessionFile)
   if (isCurrent && !isCurrent()) return indexedSession
-  setSessions((current) => mergeSessionCatalog(current, catalog, sessionFile, new Map(), 0).map((session) => (
+  setSessions((current) => mergeSessionCatalog(current, [...current.filter((session) => session.projectPath !== projectPath), ...catalog], sessionFile, new Map(), 0).map((session) => (
     fallbackTitle && session.filePath === sessionFile && session.title === 'Untitled session'
       ? { ...session, title: fallbackTitle }
       : session
@@ -82,7 +83,7 @@ interface StartedSessionTitleInput extends StartedSessionIndexInput {
   prompt: string
 }
 
-export async function titleStartedSession({ bridge, harness, runtimeId, sessionFile, prompt, setSessions, isCurrent }: StartedSessionTitleInput): Promise<void> {
+export async function titleStartedSession({ bridge, harness, runtimeId, sessionFile, prompt, setSessions, projectPath, isCurrent }: StartedSessionTitleInput): Promise<void> {
   if (!sessionFile) return
   const title = sessionTitleFromPrompt(prompt)
   if (!title) return
@@ -97,7 +98,7 @@ export async function titleStartedSession({ bridge, harness, runtimeId, sessionF
       : session))
   }
   await bridge.agent.command(runtimeId, { type: 'set_session_name', name: title }).catch(() => undefined)
-  await indexStartedSession({ bridge, harness, sessionFile, setSessions, fallbackTitle: title, isCurrent }).catch(() => undefined)
+  await indexStartedSession({ bridge, harness, sessionFile, setSessions, projectPath, fallbackTitle: title, isCurrent }).catch(() => undefined)
 }
 
 export function parseMcpCommand(prompt: string, harness: HarnessId): McpCommand | undefined {
@@ -160,21 +161,16 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     persistPanel({ terminalOpen: !settingsState.terminalOpen })
   }
   const selectProject = async (project: ProjectRecord) => {
-    const { bridge, layout, settingsState, sessions, workspace, setSessions, setView, clearSessionAttention, reportError } = getDeps()
+    const { bridge, layout, settingsState, workspace, setProjects, setView, reportError } = getDeps()
     if (layout.compactLayout) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
-    const session = sessions.find((candidate) => !candidate.archived && projectContainsPath(project, candidate.projectPath))
-    if (session) {
-      clearSessionAttention(session)
-      setSessions((items) => items.map((item) => item.id === session.id ? { ...item, unread: false } : item))
-    }
-    const generation = workspace.activateWorkspace(project, session)
+    if (bridge) setProjects([project])
+    const generation = workspace.activateWorkspace(project)
     setView('session')
     try {
       // Inferred projects come from the harness's global session history and
       // remain display-only until the user performs an action that needs a
       // filesystem grant (starting work or opening a terminal).
       if (bridge && !project.inferred) await bridge.projects.touch(project.id, project.harness)
-      await workspace.reconcileRuntime(generation)
     } catch (error) { if (workspace.workspaceRef.current.generation === generation) reportError(error) }
   }
   const selectSession = async (session: SessionRecord) => {
@@ -182,7 +178,9 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     if (layout.compactLayout) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
     clearSessionAttention(session)
     setSessions((items) => items.map((item) => item.id === session.id ? { ...item, unread: false } : item))
-    const project = findProjectForSession(projects, session)
+    const selectedProject = workspace.workspaceRef.current.project
+    const project = selectedProject && projectContainsPath(selectedProject, session.projectPath)
+      ? selectedProject : findProjectForSession(projects, session)
     if (!project) { reportError(t('toast.sessionNotInProject')); return }
     const generation = workspace.activateWorkspace(project, session)
     setView('session')
@@ -190,11 +188,12 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     catch (error) { if (workspace.workspaceRef.current.generation === generation) reportError(error) }
   }
   const newSession = (requestedProject?: ProjectRecord) => {
-    const { bridge, initialized, layout, settingsState, activeProject, workspace, setView, setPaletteOpen } = getDeps()
+    const { bridge, initialized, layout, settingsState, activeProject, workspace, setProjects, setView, setPaletteOpen } = getDeps()
     if (!initialized) return false
     const project = newSessionProject(requestedProject, workspace.workspaceRef.current.project, activeProject)
     if (!project) return false
     if (layout.compactLayout) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
+    if (bridge && requestedProject) setProjects([project])
     workspace.activateWorkspace(project)
     if (!bridge) workspace.setMessages([])
     setView('session'); setPaletteOpen(false)
@@ -232,22 +231,21 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     if (!bridge) { setToast(t('toast.projectPickerDesktopOnly')); return null }
     try {
       const project = await bridge.projects.add(settingsState.settings.activeHarness)
-      if (project) { setProjects((items) => [project, ...items.filter((item) => item.id !== project.id)]); workspace.activateWorkspace(project); setView('session') }
+      if (project) { setProjects([project]); workspace.activateWorkspace(project); setView('session') }
       return project ?? null
     } catch (error) { reportError(error); return null }
   }
   const removeProject = async (project: ProjectRecord) => {
-    const { bridge, projects, sessions, workspace, setProjects, setToast, reportError, t } = getDeps()
+    const { bridge, workspace, setProjects, setToast, reportError, t } = getDeps()
     try {
       if (bridge && !await bridge.projects.remove(project.id, project.harness)) throw new Error(t('toast.projectRemoveFailed'))
       setProjects((items) => items.filter((item) => item.id !== project.id))
       if (workspace.workspaceRef.current.project?.id === project.id) {
-        const fallback = projects.find((item) => item.id !== project.id)
-        const session = fallback ? sessions.find((candidate) => !candidate.archived && projectContainsPath(fallback, candidate.projectPath)) : undefined
-        workspace.activateWorkspace(fallback, session)
+        workspace.activateWorkspace()
       }
       setToast(t('toast.projectRemoved'))
-    } catch (error) { reportError(error) }
+      return true
+    } catch (error) { reportError(error); return false }
   }
 
   const sendPrompt = async (prompt: string, images: PromptImage[] = [], intent: PromptDeliveryIntent = 'queue') => {
@@ -369,6 +367,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
             bridge,
             harness: activeHarness,
             sessionFile: activeRuntime.sessionFile,
+            projectPath: selected.cwd,
             setSessions,
             isCurrent: () => workspace.workspaceRef.current.generation === generation,
           })
@@ -405,6 +404,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
               harness: activeHarness,
               runtimeId: activeRuntime.runtimeId,
               sessionFile: activeRuntime.sessionFile,
+              projectPath: selected.cwd,
               prompt,
               setSessions,
               isCurrent: () => workspace.workspaceRef.current.generation === generation,

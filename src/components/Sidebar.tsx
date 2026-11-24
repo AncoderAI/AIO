@@ -238,7 +238,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
     return () => { document.removeEventListener('pointerdown', dismiss, true); document.removeEventListener('keydown', dismissOnEscape, true) }
   }, [archiveTarget])
   const normalized = query.trim().toLowerCase()
-  const visibleProjects = useMemo(() => projects.filter((project) => !normalized || project.name.toLowerCase().includes(normalized) || (sessionsByProject.get(project.id) ?? []).some((session) => `${session.title} ${session.preview ?? ''}`.toLowerCase().includes(normalized))), [projects, sessionsByProject, normalized])
+  const visibleProjects = useMemo(() => projects.filter((project) => !normalized || project.name.toLowerCase().includes(normalized) || (sessionsByProject.get(project.id) ?? []).some((session) => session.title.toLowerCase().includes(normalized))), [projects, sessionsByProject, normalized])
 
   return (
     <aside ref={sidebarRef} className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
@@ -276,7 +276,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
         {catalogLoading ? <p className="sidebar__empty" role="status">{t('sidebar.catalogLoading')}</p>
           : visibleProjects.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
         {visibleProjects.map((project) => {
-          const projectSessions = (sessionsByProject.get(project.id) ?? []).filter((session) => !normalized || `${session.title} ${session.preview ?? ''}`.toLowerCase().includes(normalized) || project.name.toLowerCase().includes(normalized))
+          const projectSessions = (sessionsByProject.get(project.id) ?? []).filter((session) => !normalized || session.title.toLowerCase().includes(normalized) || project.name.toLowerCase().includes(normalized))
           const isCollapsed = collapsed[project.id] ?? false
           const running = projectSessions.some((session) => session.status === 'running')
           return (

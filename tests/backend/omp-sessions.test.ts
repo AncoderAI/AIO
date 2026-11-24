@@ -2,7 +2,7 @@ import { appendFileSync, closeSync, createReadStream, mkdirSync, mkdtempSync, op
 import { stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionService } from '../../electron/main/sessions'
 import { METADATA_VERIFY_TAIL_BYTES } from '../../electron/main/sessions/metadata'
 import {
@@ -53,13 +53,13 @@ function rewriteTitleSlot(file: string, title: string): void {
   try { writeSync(fd, slot, 0, slot.length, 0) } finally { closeSync(fd) }
 }
 
-function setup(maxSessionFiles?: number): { root: string; project: string; service: SessionService } {
+function setup(maxSessionFiles?: number): { root: string; project: string; service: SessionService; store: JsonStateStore } {
   const dir = mkdtempSync(join(tmpdir(), 'prime-work-omp-sessions-')); dirs.push(dir)
   const root = join(dir, 'sessions'); mkdirSync(root)
   const project = join(dir, 'project'); mkdirSync(project)
   const store = new JsonStateStore(join(dir, 'state.json'))
   const service = new SessionService(store, null, maxSessionFiles, ompSessionServiceOptions(root))
-  return { root, project, service }
+  return { root, project, service, store }
 }
 
 const NAME_A = '2026-08-08T02-12-49-414Z_019fdf24-f686-7000-86fd-e1eaf84626c6.jsonl'
@@ -72,6 +72,41 @@ describe('OMP session file names', () => {
     expect(ompTimestampFromSessionName(`-tmp/${NAME_C}`)).toBe(Date.parse('2026-08-10T12:30:15.250Z'))
     expect(ompTimestampFromSessionName('legacy.jsonl')).toBeUndefined()
     expect(ompTimestampFromSessionName('01900000-0001-7000-8000-000000000000.jsonl')).toBeUndefined()
+  })
+})
+
+describe('OMP project session summaries', () => {
+  it('reads headers in the requested bucket and defers transcript and full metadata reads', async () => {
+    const { root, project, store } = setup(1)
+    const encoded = realpathSync(project).replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')
+    const bucket = join(root, `--${encoded}--`)
+    const unrelatedBucket = join(root, '--unrelated--')
+    mkdirSync(bucket)
+    mkdirSync(unrelatedBucket)
+    const file = join(bucket, NAME_A)
+    writeOmpSession(file, {
+      cwd: realpathSync(project),
+      title: 'Only the title',
+      entries: [ompEntry('message', 'body', null, { message: { role: 'user', content: 'Conversation body' } })],
+    })
+    // A newer session in another bucket cannot consume the scoped scan budget.
+    writeOmpSession(join(unrelatedBucket, NAME_C), { cwd: '/other', title: 'Other project title' })
+    const options = ompSessionServiceOptions(root)
+    const metadataReader = vi.fn(options.metadataReader!)
+    const transcriptReader = vi.fn(options.transcriptReader!)
+    const service = new SessionService(store, null, 1, { ...options, metadataReader, transcriptReader })
+
+    const records = await service.list(project)
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatchObject({ projectPath: project, title: 'Only the title', status: 'idle' })
+    expect(records[0]).not.toHaveProperty('preview')
+    expect(metadataReader).not.toHaveBeenCalled()
+    expect(transcriptReader).not.toHaveBeenCalled()
+
+    rewriteTitleSlot(file, 'Renamed title')
+    expect((await service.list(project, false, true))[0]?.title).toBe('Renamed title')
+    expect(await service.read(records[0]?.filePath)).toHaveLength(1)
+    expect(transcriptReader).toHaveBeenCalledOnce()
   })
 })
 

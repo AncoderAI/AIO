@@ -50,11 +50,11 @@ export function timestampFromBucketedSessionName(name: string): number | undefin
  * joins, stats, canonicalizes, caches, and bounds them exactly like flat Prime
  * entries.
  */
-export function createBucketedCatalogIo(): SessionCatalogIo {
+export function createBucketedCatalogIo(includeBucket: (name: string) => boolean = () => true): SessionCatalogIo {
   return {
     async readDirectory(root: string): Promise<readonly SessionCatalogEntry[]> {
       const buckets = (await readdir(root, { withFileTypes: true }))
-        .filter((bucket) => bucket.isDirectory() && !bucket.name.startsWith('.'))
+        .filter((bucket) => bucket.isDirectory() && !bucket.name.startsWith('.') && includeBucket(bucket.name))
         .slice(0, MAX_BUCKET_DIRECTORIES)
       const perBucket = await mapLimit(buckets, MAX_BUCKET_CONCURRENCY, async (bucket): Promise<SessionCatalogEntry[] | null> => {
         try {

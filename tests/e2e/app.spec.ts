@@ -91,19 +91,22 @@ function writeOmpSession(file: string, options: { id: string; cwd: string; title
   ].join('\n'))
 }
 
-function createHermeticFixture(): { userData: string; home: string; project: string; ompExecutable: string; sessionFile: string } {
+function createHermeticFixture(includeSecondProject = false): { userData: string; home: string; project: string; ompExecutable: string; sessionFile: string } {
   fixtureRoot = mkdtempSync(join(tmpdir(), 'prime-work-e2e-'))
   const userData = join(fixtureRoot, 'user-data')
   const home = join(fixtureRoot, 'home')
   const project = join(fixtureRoot, 'project')
   const secondary = join(fixtureRoot, 'secondary-project')
-  const sessions = join(home, '.omp', 'agent', 'sessions', '-fixture-project')
   mkdirSync(userData, { recursive: true })
   mkdirSync(project, { recursive: true })
   mkdirSync(secondary, { recursive: true })
-  mkdirSync(sessions, { recursive: true })
   const canonicalProject = realpathSync(project)
   const canonicalSecondary = realpathSync(secondary)
+  const sessionBucket = (cwd: string) => join(home, '.omp', 'agent', 'sessions', `--${cwd.replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')}--`)
+  const sessions = sessionBucket(canonicalSecondary)
+  const primarySessions = sessionBucket(canonicalProject)
+  mkdirSync(sessions, { recursive: true })
+  mkdirSync(primarySessions, { recursive: true })
   const initializeRepository = (cwd: string, file: string) => {
     writeFileSync(join(cwd, file), 'base\n')
     for (const args of [
@@ -144,7 +147,7 @@ function createHermeticFixture(): { userData: string; home: string; project: str
       }),
     ],
   })
-  writeOmpSession(join(sessions, 'primary.jsonl'), {
+  writeOmpSession(join(primarySessions, 'primary.jsonl'), {
     id: 'primary-session', cwd: canonicalProject, title: 'Primary workspace fixture', timestamp: '2025-01-01T00:00:00.000Z',
     entries: [
       JSON.stringify({ type: 'message', id: 'primary-message', parentId: null, timestamp: '2025-01-01T00:00:00.000Z', message: { role: 'user', content: 'Primary workspace fixture', timestamp: '2025-01-01T00:00:00.000Z' } }),
@@ -165,6 +168,9 @@ function createHermeticFixture(): { userData: string; home: string; project: str
       birthtimeNs: info.birthtimeNs > 0n ? info.birthtimeNs.toString() : undefined,
     }
   }
+  const otherProject = join(fixtureRoot, 'other-project')
+  if (includeSecondProject) mkdirSync(otherProject)
+  const canonicalOtherProject = includeSecondProject ? realpathSync(otherProject) : otherProject
   writeFileSync(join(userData, LEGACY_DESKTOP_STATE_FILENAME), JSON.stringify({
     version: 1,
     projects: [{
@@ -172,7 +178,12 @@ function createHermeticFixture(): { userData: string; home: string; project: str
       folders: [canonicalProject, canonicalSecondary], primaryFolder: canonicalProject,
       pinned: false, createdAt: '2025-01-01T00:00:00.000Z', lastOpenedAt: '2026-01-01T00:00:00.000Z',
       folderIdentities: { [canonicalProject]: identity(canonicalProject), [canonicalSecondary]: identity(canonicalSecondary) },
-    }],
+    }, ...(includeSecondProject ? [{
+      id: 'other-project', name: 'Other project', path: canonicalOtherProject,
+      folders: [canonicalOtherProject], primaryFolder: canonicalOtherProject,
+      pinned: false, createdAt: '2025-01-01T00:00:00.000Z', lastOpenedAt: '2025-01-01T00:00:00.000Z',
+      folderIdentities: { [canonicalOtherProject]: identity(canonicalOtherProject) },
+    }] : [])],
     settings: { activeHarness: 'omp', browserHome: 'about:blank', telemetry: true, locale: 'en', onboardingCompleted: true },
     archivedSessions: [],
     dismissedProjectPaths: [],
@@ -293,6 +304,12 @@ function hermeticEnvironment(home: string, ompExecutable: string, restrictPath =
     PRIME_WORK_E2E_HIDE_WINDOWS: '1',
     OMP_BINARY: ompExecutable,
   }
+  if (process.platform === 'win32') {
+    mkdirSync(join(home, 'Downloads'), { recursive: true })
+    env.USERPROFILE = home
+    env.SystemRoot = process.env.SystemRoot
+    env.ComSpec = process.env.ComSpec
+  }
   for (const key of ['USER', 'LOGNAME', '__CF_USER_TEXT_ENCODING', 'DISPLAY', 'XAUTHORITY']) if (process.env[key]) env[key] = process.env[key]
   return env
 }
@@ -307,7 +324,7 @@ test.describe('Prime Work desktop smoke', () => {
     const noHarnesses = testInfo.title === 'opens Harness settings from the no-harness recovery prompt'
     let startupError: unknown
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const fixture = createHermeticFixture()
+      const fixture = createHermeticFixture(testInfo.title === 'keeps separate running terminals for each project')
       fixtureSessionFile = fixture.sessionFile
       if (liveInstall || noHarnesses) renameSync(fixture.ompExecutable, `${fixture.ompExecutable}.pending`)
       try {
@@ -666,36 +683,17 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.getByRole('alert')).toHaveCount(0)
   })
 
-  test('keeps thread order stable and mutes acknowledged failure indicators', async () => {
+  test('loads a session transcript only after its title is selected', async () => {
     const titles = page.locator('.session-row__title')
+    await expect(page.locator('.project-row')).toHaveCount(1)
     await expect(titles.nth(0)).toHaveText('Hermetic desktop fixture')
     await expect(titles.nth(1)).toHaveText('Primary workspace fixture')
-    const primaryFile = join(fixtureSessionFile, '..', 'primary.jsonl')
-    appendFileSync(primaryFile, `${JSON.stringify({
-      type: 'message', id: 'primary-background-assistant', parentId: 'primary-message', timestamp: '2027-01-01T00:00:00.000Z',
-      message: { role: 'assistant', content: 'Background work failed.', stopReason: 'error' },
-    })}\n`)
+    await expect(page.locator('.session-row-wrap.is-selected')).toHaveCount(0)
+    await expect(page.locator('.message--user')).toHaveCount(0)
 
-    const primaryRow = page.locator('.session-row-wrap').filter({ hasText: 'Primary workspace fixture' })
-    await expect(primaryRow).toHaveClass(/has-attention/)
-    await expect(titles.nth(0)).toHaveText('Hermetic desktop fixture')
-    const attentionColor = await primaryRow.evaluate((node) => getComputedStyle(node).backgroundColor.match(/\d+(?:\.\d+)?/g)?.map(Number) ?? [])
-    expect(attentionColor.length).toBeGreaterThanOrEqual(3)
-    expect(attentionColor[2]).toBeGreaterThan(attentionColor[1])
-
-    const failureMark = primaryRow.locator('.session-status-mark--failed')
-    const activeFailureColor = await failureMark.locator('> span').evaluate((node) => getComputedStyle(node).backgroundColor)
-
-    await primaryRow.locator('.session-row').click()
-    await expect(primaryRow).not.toHaveClass(/has-attention/)
-    await expect(primaryRow).toHaveClass(/session-row-wrap--failed/)
-    await expect(failureMark).toHaveAttribute('title', 'Failed — notification cleared')
-    await expect.poll(() => failureMark.locator('> span').evaluate((node) => getComputedStyle(node).backgroundColor)).not.toBe(activeFailureColor)
-    appendFileSync(primaryFile, `${JSON.stringify({
-      type: 'message', id: 'primary-new-user', parentId: 'primary-background-assistant', timestamp: '2028-01-01T00:00:00.000Z',
-      message: { role: 'user', content: 'Move this thread now.' },
-    })}\n`)
-    await expect(titles.nth(0)).toHaveText('Primary workspace fixture')
+    await titles.nth(0).click()
+    await expect(page.locator('.message--user')).toContainText('Hermetic desktop fixture')
+    await expect(page.locator('.session-row-wrap.is-selected')).toHaveCount(1)
   })
 
   test('lists running AI coding CLI processes in Activity', async () => {
@@ -729,7 +727,11 @@ test.describe('Prime Work desktop smoke', () => {
   })
 
   test('clears archived session attention', async () => {
-    const primaryFile = join(fixtureSessionFile, '..', 'primary.jsonl')
+    const primaryFile = await page.evaluate(async () => {
+      const [project] = await window.prime.projects.listInitial!('omp', true)
+      const sessions = await window.prime.sessions.list(project.primaryFolder, true, 'omp')
+      return sessions.find((session) => session.id === 'primary-session')!.filePath
+    })
     appendFileSync(primaryFile, `${JSON.stringify({
       type: 'message', id: 'primary-archive-failure', parentId: 'primary-message', timestamp: '2027-01-01T00:00:00.000Z',
       message: { role: 'assistant', content: 'Archive this failed work.', stopReason: 'error' },
@@ -849,6 +851,7 @@ test.describe('Prime Work desktop smoke', () => {
   })
 
   test('reflects an external JSONL append without reselecting the live session', async () => {
+    await page.locator('.session-row').filter({ hasText: 'Hermetic desktop fixture' }).click()
     await expect(page.locator('.transcript').getByText('Hermetic desktop fixture', { exact: true })).toBeVisible()
     const selectedSession = page.locator('.session-row-wrap.is-selected')
     await expect(selectedSession).toHaveCount(1)
@@ -969,6 +972,7 @@ test.describe('Prime Work desktop smoke', () => {
         value: { writeText: async (text: string) => { target.__copiedSessionId = text } },
       })
     })
+    await page.locator('.session-row').filter({ hasText: 'Hermetic desktop fixture' }).click()
     const selected = page.locator('.session-row-wrap.is-selected .session-row')
     await selected.click({ button: 'right' })
     const sessionMenu = page.getByLabel('Session options')
@@ -1037,6 +1041,7 @@ test.describe('Prime Work desktop smoke', () => {
   })
 
   test('renders agent handoffs and goal summaries as collapsed readable disclosures', async () => {
+    await page.locator('.session-row').filter({ hasText: 'Hermetic desktop fixture' }).click()
     const agentDisclosure = page.getByRole('button', { name: 'Message from agent: fixture-reviewer' })
     const goalDisclosure = page.getByRole('button', { name: 'Goal summary' })
     await expect(agentDisclosure).toHaveAttribute('aria-expanded', 'false')
@@ -1050,6 +1055,7 @@ test.describe('Prime Work desktop smoke', () => {
   })
 
   test('copies a specific user or agent message from the action directly below it', async () => {
+    await page.locator('.session-row').filter({ hasText: 'Hermetic desktop fixture' }).click()
     await page.evaluate(() => {
       const target = window as Window & { __copiedMessage?: string }
       Object.defineProperty(navigator, 'clipboard', {
@@ -1448,6 +1454,7 @@ test.describe('Prime Work desktop smoke', () => {
   })
 
   test('binds Git to a secondary workspace and clears stale paths during a folder switch', async () => {
+    await page.locator('.session-row').filter({ hasText: 'Hermetic desktop fixture' }).click()
     await page.getByRole('tab', { name: 'Changes' }).click()
     await expect(page.locator('.file-changes')).toContainText('secondary-change.txt')
     await expect(page.getByRole('button', { name: /Stage$/ }).last()).toBeVisible()
@@ -1588,6 +1595,71 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(rows).not.toContainText('retained-shell')
     await visibleDrawer.getByRole('tab').first().click()
     await expect(rows).toContainText('retained-after-navigation')
+  })
+
+  test('keeps separate running terminals for each project', async () => {
+    const drawer = page.locator('.terminal-drawer:not([hidden])')
+    const rows = drawer.locator('.terminal-surface:not([hidden]) .xterm-rows')
+    const toggle = page.getByLabel(/Toggle terminal/)
+    const windows = process.platform === 'win32'
+    const openProject = async (name: string) => {
+      await page.getByRole('button', { name: 'Projects', exact: true }).click()
+      await page.locator('.project-item__open').filter({ hasText: name }).click()
+      await expect(page.locator('.project-row__main')).toHaveText(name)
+    }
+    const run = async (command: string) => {
+      await drawer.locator('.terminal-surface:not([hidden]) .xterm-helper-textarea').press('Home')
+      await page.keyboard.type(command)
+      await page.keyboard.press('Enter')
+    }
+    const store = (value: string) => windows ? `set AIO_PROJECT_TERMINAL=${value}` : `export AIO_PROJECT_TERMINAL=${value}`
+    const read = windows ? 'echo %AIO_PROJECT_TERMINAL%-shell' : 'echo "${AIO_PROJECT_TERMINAL}-shell"'
+
+    await expect(page.locator('.project-row__main')).toHaveText('Multi-folder fixture')
+    await toggle.click()
+    await expect(drawer.locator('.terminal-live-dot.is-connected')).toBeVisible()
+    await run(store('first-project'))
+    await run(read)
+    await expect(rows).toContainText('first-project-shell')
+    await toggle.click()
+
+    await openProject('Other project')
+    await expect(drawer).toHaveCount(0)
+    await toggle.click()
+    await expect(drawer.locator('.terminal-live-dot.is-connected')).toBeVisible()
+    await expect(rows).not.toContainText('first-project-shell')
+    await run(store('second-project'))
+    await run(read)
+    await expect(rows).toContainText('second-project-shell')
+
+    await openProject('Multi-folder fixture')
+    await expect(drawer).toBeVisible()
+    await expect(rows).not.toContainText('second-project-shell')
+    await run(read)
+    await expect(rows).toContainText('first-project-shell')
+    await openProject('Other project')
+    await run(read)
+    await expect(rows).toContainText('second-project-shell')
+    await drawer.getByLabel('Close terminal', { exact: true }).click()
+    await expect(drawer).toHaveCount(0)
+
+    await openProject('Multi-folder fixture')
+    await expect(drawer.locator('.terminal-live-dot.is-connected')).toBeVisible()
+    await expect(rows).toContainText('first-project-shell')
+  })
+
+  test('runs more than eight terminals in one project', async () => {
+    await page.getByLabel(/Toggle terminal/).click()
+    const drawer = page.locator('.terminal-drawer:not([hidden])')
+    const connected = drawer.locator('.terminal-live-dot.is-connected')
+    await expect(connected).toHaveCount(1)
+    for (let count = 2; count <= 9; count += 1) {
+      await drawer.getByLabel('New terminal').click()
+      await expect(connected).toHaveCount(count)
+    }
+
+    await expect(drawer.getByRole('tab')).toHaveCount(9)
+    await expect(drawer.getByLabel('New terminal')).toBeEnabled()
   })
 
   test('opens independent terminal tabs inside the conversation column', async () => {

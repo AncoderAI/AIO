@@ -52,6 +52,8 @@ export interface SessionServiceOptions {
   /** Pre-I/O discovery ordering for a harness's file-name scheme. */
   catalogNameTimestamp?: SessionNameTimestamp
   metadataReader?: SessionMetadataReader
+  projectCatalogIo?(projectPath: string): SessionCatalogIo
+  summaryReader?: SessionMetadataReader
   transcriptReader?: TranscriptReader
   /** Containment rule applied to realpathed candidates; defaults to root containment plus a `.jsonl` suffix. */
   isSessionPathAuthorized?: SessionPathAuthorizer
@@ -76,6 +78,7 @@ export class SessionService {
   private renameRuntimeSession: (filePath: string, title: string) => Promise<boolean> = async () => false
   private longRunForSession: (filePath: string) => LongRunSessionSnapshot | undefined = () => undefined
   private readonly catalog: SessionMetadataCatalog
+  private readonly projectCatalogs = new Map<string, SessionMetadataCatalog>()
   private readonly metadataReader: SessionMetadataReader
   private readonly transcriptReads = createSingleFlight<string, TranscriptMessage[]>()
   private readonly transcriptAdmission: AdmissionQueue
@@ -95,8 +98,8 @@ export class SessionService {
   constructor(
     private readonly store: JsonStateStore,
     private readonly agentPath: ExecutableSource,
-    maxSessionFiles = MAX_SESSION_FILES,
-    options: SessionServiceOptions = {},
+    private readonly maxSessionFiles = MAX_SESSION_FILES,
+    private readonly options: SessionServiceOptions = {},
   ) {
     const transcriptLimit = options.maxConcurrentTranscriptReads ?? MAX_CONCURRENT_TRANSCRIPT_READS
     const pendingLimit = options.maxPendingTranscriptReads ?? MAX_PENDING_TRANSCRIPT_READS
@@ -161,8 +164,11 @@ export class SessionService {
     // A caller reconciling a just-created session cannot rely on fs.watch:
     // recursive delivery varies by platform and an event may still be queued.
     // Force advances the scan revision while retaining metadata-level caches.
-    if (force) this.catalog.invalidateLiveCatalog()
-    const sessions = await this.catalog.all()
+    const catalog = project && this.options.projectCatalogIo && this.options.summaryReader
+      ? this.projectCatalog(project, this.options.projectCatalogIo, this.options.summaryReader)
+      : this.catalog
+    if (force) catalog.invalidateLiveCatalog()
+    const sessions = await catalog.all()
     const archived = new Set(this.store.getArchivedSessions().map((path) => resolve(path)))
     // One runtime snapshot per list call; each session then resolves in O(1).
     const runtimeBySession = this.snapshotRuntimeSessions()
@@ -170,7 +176,14 @@ export class SessionService {
     for (const original of sessions) {
       const metadata = { ...original }
       const isArchived = archived.has(resolve(metadata.filePath))
-      if ((isArchived && !includeArchived) || (project && resolve(metadata.projectPath) !== project)) continue
+      if (isArchived && !includeArchived) continue
+      if (project) {
+        if (!metadata.projectPath) continue
+        const path = resolve(metadata.projectPath)
+        const matches = process.platform === 'win32' ? path.toLowerCase() === project.toLowerCase() : path === project
+        if (!matches) continue
+        metadata.projectPath = requestedProject ?? project
+      }
       const runtime = runtimeBySession
         ? runtimeBySession.get(resolve(metadata.filePath))
         : this.runtimeForSession(metadata.filePath)
@@ -180,6 +193,27 @@ export class SessionService {
       records.push({ ...record, harness: this.harness, archived: isArchived, ...(longRun ? { longRun } : {}) })
     }
     return records.sort((a, b) => Date.parse(b.lastUserMessageAt ?? b.createdAt) - Date.parse(a.lastUserMessageAt ?? a.createdAt) || comparePaths(a.filePath, b.filePath))
+  }
+
+  private projectCatalog(
+    project: string,
+    catalogIo: (path: string) => SessionCatalogIo,
+    readSummary: SessionMetadataReader,
+  ): SessionMetadataCatalog {
+    let catalog = this.projectCatalogs.get(project)
+    if (catalog) this.projectCatalogs.delete(project)
+    else {
+      catalog = new SessionMetadataCatalog(
+        () => this.sessionRoot, null, this.maxSessionFiles, readSummary,
+        catalogIo(project), this.options.catalogNameTimestamp,
+      )
+    }
+    this.projectCatalogs.set(project, catalog)
+    if (this.projectCatalogs.size > 8) {
+      const oldest = this.projectCatalogs.keys().next()
+      if (!oldest.done) this.projectCatalogs.delete(oldest.value)
+    }
+    return catalog
   }
 
   private snapshotRuntimeSessions(): Map<string, RuntimeSessionState> | null {

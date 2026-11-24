@@ -38,6 +38,7 @@ const api: PrimeWorkApi = {
   },
   projects: {
     list: (harness) => ipcRenderer.invoke('projects:list', harness),
+    listInitial: (harness, currentOnly) => ipcRenderer.invoke('projects:list-initial', harness, currentOnly),
     listFiles: (root, harness) => ipcRenderer.invoke('projects:list-files', root, harness),
     listDirectory: (root, directory, harness) => ipcRenderer.invoke('projects:list-directory', root, directory, harness),
     listWorktrees: (cwd, harness) => ipcRenderer.invoke('projects:list-worktrees', cwd, harness),

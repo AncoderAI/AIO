@@ -196,6 +196,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   handle('updates:download-and-install', () => services.updates.downloadAndInstall())
 
   handle('projects:list', (_event, harness) => { requireHarness(harness); return services.projects.list() })
+  handle('projects:list-initial', (_event, harness, currentOnly) => { requireHarness(harness); return services.projects.listInitial(currentOnly === true) })
   handle('projects:list-files', (_event, root, harness) => { requireHarness(harness); return services.projects.listFiles(root) })
   handle('projects:list-directory', (_event, root, directory, harness) => { requireHarness(harness); return services.projects.listDirectory(root, directory) })
   handle('projects:list-worktrees', (_event, cwd, harness) => { requireHarness(harness); return services.projects.listWorktrees(cwd) })

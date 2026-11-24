@@ -25,11 +25,12 @@ describe('new session indexing', () => {
     const indexed = await indexStartedSession({
       bridge: { sessions: { list } } as unknown as PrimeWorkApi,
       harness: 'omp',
+      projectPath: existing.projectPath,
       sessionFile: created.filePath,
       setSessions,
     })
 
-    expect(list).toHaveBeenCalledWith(undefined, true, 'omp', true)
+    expect(list).toHaveBeenCalledWith(existing.projectPath, true, 'omp', true)
     expect(indexed).toEqual(created)
     expect(sessions.map((session) => session.id)).toEqual(['existing', 'created'])
   })
@@ -52,6 +53,7 @@ describe('new session indexing', () => {
     await titleStartedSession({
       bridge: { agent: { command }, sessions: { list } } as unknown as PrimeWorkApi,
       harness: 'omp',
+      projectPath: existing.projectPath,
       runtimeId: 'runtime-created',
       sessionFile: untitled.filePath,
       prompt: '  Build the sidebar\nright away.  ',
@@ -59,7 +61,7 @@ describe('new session indexing', () => {
     })
 
     expect(command).toHaveBeenCalledWith('runtime-created', { type: 'set_session_name', name: 'Build the sidebar right away.' })
-    expect(list).toHaveBeenCalledWith(undefined, true, 'omp', true)
+    expect(list).toHaveBeenCalledWith(existing.projectPath, true, 'omp', true)
     expect(sessions.find((session) => session.id === 'created')?.title).toBe('Build the sidebar right away.')
   })
 
@@ -81,6 +83,7 @@ describe('new session indexing', () => {
     await expect(titleStartedSession({
       bridge: { agent: { command }, sessions: { list } } as unknown as PrimeWorkApi,
       harness: 'omp',
+      projectPath: existing.projectPath,
       runtimeId: 'runtime-created',
       sessionFile: titled.filePath,
       prompt: 'Prompt fallback title',
@@ -107,6 +110,7 @@ describe('new session indexing', () => {
     const indexing = indexStartedSession({
       bridge: { sessions: { list } } as unknown as PrimeWorkApi,
       harness: 'omp',
+      projectPath: existing.projectPath,
       sessionFile: '/sessions/created.jsonl',
       setSessions,
       isCurrent: () => current,

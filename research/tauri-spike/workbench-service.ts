@@ -24,6 +24,7 @@ interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
   store: JsonStateStore
   discovery: HarnessDiscoveryService
+  initialDiscovery: Promise<void>
   sessions: SessionService
   catalog: OmpModelCatalogService
   agents: AgentRpcManager
@@ -79,7 +80,10 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
     const executable = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
     return { executable, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label, agent }
   }
-  if (agent === 'omp' && !context.discovery.executable('omp')) await context.discovery.refresh()
+  if (agent === 'omp') {
+    await context.initialDiscovery
+    if (!context.discovery.executable('omp')) await context.discovery.refresh()
+  }
   const executable = agent === 'omp' ? context.discovery.executable('omp') : await context.coding.resolveExecutable(agent)
   if (!executable) throw new Error(`${label} CLI is not installed or configured`)
   if (agent === 'claude' && !fresh) {
@@ -126,10 +130,11 @@ async function listProjects(context: ServiceContext, includeSessionCounts = true
     const path = resolve(session.projectPath)
     counts.set(path, (counts.get(path) ?? 0) + 1)
   }
-  return context.store.getProjects()
+  const projects = context.store.getProjects()
     .filter((project) => project.harness === 'omp')
-    .map((project) => projectRecord(project, project.folders.reduce((total, folder) => total + (counts.get(resolve(folder)) ?? 0), 0)))
     .sort((left, right) => Date.parse(right.lastOpenedAt) - Date.parse(left.lastOpenedAt))
+  return projects
+    .map((project) => projectRecord(project, project.folders.reduce((total, folder) => total + (counts.get(resolve(folder)) ?? 0), 0)))
 }
 
 async function addSelectedProject(context: ServiceContext, pathValue: unknown): Promise<ProjectRecord> {
@@ -216,8 +221,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       ...(context.terminals?.taskSummaries() ?? []), ...context.agents.taskSummaries(), ...context.coding.taskSummaries(),
     ]))
     case 'app:get-meta':
+      await context.initialDiscovery
       return { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: context.discovery.snapshot() }
     case 'app:refresh-harnesses':
+      await context.initialDiscovery
       return { meta: { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: await context.discovery.refresh() }, settings: context.store.getSettings() }
     case 'settings:get': return context.store.getSettings()
     case 'settings:update': {
@@ -228,7 +235,11 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return context.store.update((state) => Object.assign(state.settings, patch))
     }
     case 'projects:list': return listProjects(context)
-    case 'projects:list-initial': return listProjects(context, false)
+    case 'projects:list-initial': {
+      if (second !== true) return listProjects(context, false)
+      const project = context.store.getLastOpenedProject('omp')
+      return project ? [projectRecord(project)] : []
+    }
     case 'projects:add-selected': return addSelectedProject(context, first)
     case 'projects:touch': {
       const id = requireString(first, 'project id', { min: 1, max: 128 })
@@ -267,6 +278,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'sessions:read': return context.sessions.read(first)
     case 'providers:catalog':
       if (context.smoke) return { primeVersion: 'unknown', refreshedAt: new Date().toISOString(), models: [], providers: [], warning: 'OMP discovery is disabled in UI smoke mode.' }
+      await context.initialDiscovery
       return context.catalog.catalog(first === true, new Set(context.store.getSettings().ompDisabledProviders), new Set(context.store.getSettings().ompDisabledModels))
     case 'agent:start': {
       if (!isRecord(first) || first.harness !== 'omp') throw new TypeError('Invalid agent harness')
@@ -274,6 +286,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         emit({ event: 'smoke:omp-rpc', payload: null })
         throw new Error('AIO smoke: OMP RPC reached')
       }
+      await context.initialDiscovery
       const { harness: _harness, ...options } = first
       return context.agents.start(options)
     }
@@ -323,7 +336,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     await store.update((state) => { state.settings.onboardingCompleted = true })
   }
   const discovery = new HarnessDiscoveryService(() => ({ omp: smoke ? '' : store.getSettings().runtimePaths.omp }))
-  if (!smoke) await discovery.refresh()
+  const initialDiscovery = smoke ? Promise.resolve() : discovery.refresh().then(
+    () => undefined,
+    (error) => diagnostic('[workbench-service] OMP discovery: ' + errorMessage(error)),
+  )
   const executable = () => discovery.executable('omp')
   const metadataPool = createOmpMetadataPool(createOmpSessionMetadataReader())
   const ompMetadata = createOmpMetadataCache(resolve(appDataPath, 'omp-metadata-v1.json'), metadataPool.read)
@@ -346,7 +362,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     smoke && !liveCli ? async () => process.execPath : undefined,
     smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
     (delta) => emit({ event: 'coding:delta', payload: delta }))
-  context = { store, discovery, sessions, catalog, agents, git, coding, smoke, liveCli, flushOmpMetadata: async () => {
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, coding, smoke, liveCli, flushOmpMetadata: async () => {
     await ompMetadata.flush()
     await metadataPool.close()
   } }
@@ -376,7 +392,8 @@ async function main(): Promise<void> {
   emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let queue = Promise.resolve()
-  const processListReplies = new Set<Promise<void>>()
+  const backgroundReplies = new Set<Promise<void>>()
+  const backgroundReads = new Set(['app:get-meta', 'app:list-coding-cli-processes', 'projects:list', 'providers:catalog', 'sessions:list'])
   lines.on('line', (line) => {
     queue = queue.then(async () => {
       if (Buffer.byteLength(line) > MAX_WIRE_LINE_BYTES) throw new TypeError('Request exceeded the wire limit')
@@ -385,11 +402,10 @@ async function main(): Promise<void> {
         (result) => emit({ id: request.id, result }),
         (error) => emit({ id: request.id, error: errorMessage(error) }),
       )
-      if (request.channel === 'app:list-coding-cli-processes') {
-        // An OS process scan is independent of workbench state. Keep terminal
-        // keystrokes responsive while Activity waits for the snapshot.
-        processListReplies.add(reply)
-        void reply.then(() => processListReplies.delete(reply), () => processListReplies.delete(reply))
+      if (backgroundReads.has(request.channel)) {
+        // Keep user actions moving while the sidecar reads the catalogs.
+        backgroundReplies.add(reply)
+        void reply.then(() => backgroundReplies.delete(reply), () => backgroundReplies.delete(reply))
       } else {
         await reply
       }
@@ -397,7 +413,7 @@ async function main(): Promise<void> {
   })
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
   await queue
-  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), ...processListReplies])
+  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.initialDiscovery, ...backgroundReplies])
   await context.store.beginShutdown()
   await context.flushOmpMetadata()
 }

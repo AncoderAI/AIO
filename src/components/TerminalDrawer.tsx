@@ -76,7 +76,6 @@ export interface TerminalDrawerHandle {
   submitToAgent(agent: TerminalAgent, text: string): Promise<void>
 }
 
-const MAX_TERMINAL_TABS = 8
 const AGENT_LABELS: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
 
 const terminalTheme = (): ITheme => {
@@ -431,23 +430,17 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
     const pending = launches.slice(alreadyConsumed + 1)
     if (!pending.length) return
     lastLaunchRef.current = pending.at(-1)?.id
-    const nextTabs = pending.slice(0, MAX_TERMINAL_TABS - tabsRef.current.length)
-      .map(({ launch }) => createTab(nextNumberRef.current++, launch))
+    const nextTabs = pending.map(({ launch }) => createTab(nextNumberRef.current++, launch))
     const newestTab = nextTabs.at(-1)
     if (newestTab) {
       setTabs((current) => [...current, ...nextTabs])
       setActiveTabId(newestTab.id)
     }
-    if (nextTabs.length < pending.length) onError?.(t('terminal.maxTabsError', { count: MAX_TERMINAL_TABS }))
     onLaunchesConsumed(pending.map(({ id }) => id))
-  }, [launches, onError, onLaunchesConsumed, t])
+  }, [launches, onLaunchesConsumed])
 
   const addTerminal = async () => {
     if (addingRef.current) return
-    if (tabs.length >= MAX_TERMINAL_TABS) {
-      onError?.(t('terminal.maxTabsError', { count: MAX_TERMINAL_TABS }))
-      return
-    }
     addingRef.current = true
     try {
       const launch = await onNewTerminal()
@@ -495,7 +488,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
               <button type="button" className="terminal-tab__close" aria-label={t('terminal.tab.close', { number: tab.number })} onClick={() => closeTerminal(tab.id)}><X size={11}/></button>
             </div>
           ))}
-          <IconButton label={t('terminal.new')} size="small" disabled={tabs.length >= MAX_TERMINAL_TABS} onClick={() => { void addTerminal() }}><Plus size={14}/></IconButton>
+          <IconButton label={t('terminal.new')} size="small" onClick={() => { void addTerminal() }}><Plus size={14}/></IconButton>
         </div>
         <div className="terminal-actions">
           <span className="terminal-cwd" title={cwd}>{cwd?.split(/[\\/]/).at(-1) ?? t('terminal.noProject')}</span>

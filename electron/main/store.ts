@@ -403,6 +403,17 @@ export class JsonStateStore {
     return structuredClone(this.state.settings)
   }
 
+  getLastOpenedProject(harness: HarnessId): PersistedProject | undefined {
+    this.assertCompatible()
+    let latest: PersistedProject | undefined
+    for (const project of this.state.projects) {
+      if (project.harness === harness && (!latest || Date.parse(project.lastOpenedAt) > Date.parse(latest.lastOpenedAt))) {
+        latest = project
+      }
+    }
+    return latest && structuredClone(latest)
+  }
+
   getProjects(): PersistedProject[] {
     this.assertCompatible()
     return structuredClone(this.state.projects)

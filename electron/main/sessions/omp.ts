@@ -1,3 +1,4 @@
+import { createReadStream } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { isRecord } from '../validation'
@@ -90,6 +91,42 @@ export function createOmpSessionMetadataReader(io: SessionMetadataReaderIo = nod
   }
 }
 
+function ompProjectCatalogIo(projectPath: string): SessionCatalogIo {
+  const key = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value
+  const project = key(projectPath)
+  const encoded = project.replace(/[:\\/]/g, '-')
+  const current = `--${encoded.replace(/^-+|-+$/g, '')}--`
+  // Older buckets replace separators without wrapping the result.
+  return createBucketedCatalogIo((name) => {
+    const bucket = key(name)
+    return bucket === current || bucket === encoded
+      || (bucket.length === 112 && current.startsWith(bucket.slice(0, -2)))
+  })
+}
+
+const readOmpSessionSummary: SessionMetadataReader = async (filePath, fileStat) => {
+  if (!fileStat) throw new Error('Session summary requires a file stat')
+  const stream = createReadStream(filePath, { end: 32 * 1024 - 1, highWaterMark: 512 })
+  const chunks: Buffer[] = []
+  let newlineCount = 0
+  for await (const chunk of stream) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    chunks.push(buffer)
+    for (const byte of buffer) if (byte === 0x0a) newlineCount += 1
+    if (newlineCount >= 2) break
+  }
+  const [first, second] = Buffer.concat(chunks).toString('utf8').split('\n', 3)
+  const state = ompMetadataParser.createAccumulator(filePath, fileStat)
+  ompMetadataParser.ingestLine(state, first)
+  if (!state.projectPath && second) ompMetadataParser.ingestLine(state, second)
+  const summary = ompMetadataParser.snapshot(state, filePath, fileStat.mtime.toISOString())
+  // Only the header and title slot are used for the list. Older files without
+  // a title get a placeholder until they are explicitly opened or renamed.
+  const { preview: _preview, ...record } = summary
+  const { lastUserMessageAt: _lastUserMessageAt, ...summaryFields } = record
+  return { ...summaryFields, status: 'idle', updatedAt: fileStat.mtime.toISOString() }
+}
+
 export const readOmpTranscript: TranscriptFileReader = createBranchSummaryTranscriptReader()
 
 /**
@@ -103,6 +140,8 @@ export function ompSessionServiceOptions(sessionRoot = ompSessionRoot()): Sessio
     catalogIo: createOmpCatalogIo(),
     catalogNameTimestamp: ompTimestampFromSessionName,
     metadataReader: createOmpSessionMetadataReader(),
+    projectCatalogIo: ompProjectCatalogIo,
+    summaryReader: readOmpSessionSummary,
     transcriptReader: readOmpTranscript,
     isSessionPathAuthorized: isOmpSessionPath,
     // Session files sit one bucket directory below the root; bounded one-level

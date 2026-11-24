@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { findRuntimeForWorkspace, selectStartupWorkspace } from '@/lib/workspace'
+import { projectContainsPath } from '@/lib/workspace'
 import type { WorkspaceSnapshot } from '@/app/workspace'
 import type {
   AppMeta,
   HarnessId,
   PrimeWorkApi,
   ProjectRecord,
-  RuntimeInfo,
   SessionRecord,
 } from '@/types/api'
 
@@ -18,10 +17,9 @@ interface UseBootstrapOptions {
   harness?: HarnessId
   setProjects: React.Dispatch<React.SetStateAction<ProjectRecord[]>>
   setSessions: React.Dispatch<React.SetStateAction<SessionRecord[]>>
-  runtimeSessionsRef: React.RefObject<Map<string, string>>
+  activeProject?: ProjectRecord
   workspaceRef: React.RefObject<WorkspaceSnapshot>
-  activateWorkspace(project?: ProjectRecord, session?: SessionRecord, runtime?: RuntimeInfo): number
-  attachRuntime(runtime: RuntimeInfo | undefined, generation: number): void
+  activateWorkspace(project?: ProjectRecord): number
   sessionHasOpenExtensionUi?(filePath: string): boolean
   /** Runs when the effect notices a harness change, before refetching (view reset). Must be identity-stable. */
   onHarnessSwitch?(): void
@@ -117,16 +115,16 @@ export function useBootstrap({
   harness = 'omp',
   setProjects,
   setSessions,
-  runtimeSessionsRef,
+  activeProject,
   workspaceRef,
   activateWorkspace,
-  attachRuntime,
   sessionHasOpenExtensionUi = NO_OPEN_EXTENSION_UI,
   onHarnessSwitch,
   reportError,
 }: UseBootstrapOptions) {
   const [meta, setMeta] = useState<AppMeta | null>(null)
   const [initialized, setInitialized] = useState(!bridge)
+  const [workspaceReady, setWorkspaceReady] = useState(!bridge)
   const previousHarnessRef = useRef(harness)
 
   const refreshHarnesses = useCallback(async () => {
@@ -138,143 +136,91 @@ export function useBootstrap({
 
   useEffect(() => {
     if (!bridge || !ready) {
-      setInitialized(!bridge)
+      setWorkspaceReady(!bridge)
       return
     }
-    // Switching harness rides the exact workspace-switch path: clear the
-    // visible catalog, bump the workspace generation (which resets runtime,
-    // transcript, and queued prompts), then bootstrap the new harness. The
-    // generation captured below guards the async startup activation the same
-    // way it does on first launch.
+    setWorkspaceReady(false)
     if (previousHarnessRef.current !== harness) {
       previousHarnessRef.current = harness
       setProjects([])
-      setSessions([])
       onHarnessSwitch?.()
       activateWorkspace()
     }
     let cancelled = false
     const startupGeneration = workspaceRef.current.generation
-    const initialProjects = bridge.projects.listInitial?.(harness)
-    if (initialProjects) {
-      void initialProjects.then((records) => { if (!cancelled) setProjects(records) }, () => undefined)
-    }
-    const regularProjects = initialProjects ?? bridge.projects.list(harness)
-    const sessionsRequest = bridge.sessions.list(undefined, true, harness)
-    const projectsRequest = initialProjects
-      ? sessionsRequest.then(() => cancelled ? initialProjects : bridge.projects.list(harness).catch((error) => {
-        if (!cancelled) reportError(error)
-        return initialProjects
-      }), () => initialProjects)
-      : regularProjects
-    const runtimesRequest = bridge.agent.list().then((value) => {
-      if (!cancelled) {
-        // Merge instead of replacing: entries learned from live events while the
-        // bootstrap list was in flight must survive the snapshot.
-        for (const runtime of value) {
-          if (runtime.sessionFile) runtimeSessionsRef.current.set(runtime.runtimeId, runtime.sessionFile)
-        }
-      }
-      return value.filter((runtime) => runtime.harness === harness)
+    const request = bridge.projects.listInitial?.(harness, true) ?? bridge.projects.list(harness)
+    void request.then(([project]) => {
+      if (cancelled || workspaceRef.current.generation !== startupGeneration) return
+      setProjects(project ? [project] : [])
+      activateWorkspace(project)
     }).catch((error) => {
       if (!cancelled) reportError(error)
-      return [] as RuntimeInfo[]
+    }).finally(() => {
+      if (!cancelled) setWorkspaceReady(true)
     })
-
     void bridge.app.getMeta().then((value) => {
       if (!cancelled) setMeta(value)
     }).catch((error) => { if (!cancelled) reportError(error) })
-
-    void Promise.allSettled([projectsRequest, sessionsRequest]).then((results) => {
-      if (cancelled) return
-      const [projectResult, sessionResult] = results
-      if (projectResult.status === 'rejected') reportError(projectResult.reason)
-      if (sessionResult.status === 'rejected') reportError(sessionResult.reason)
-      const nextProjects = projectResult.status === 'fulfilled' ? projectResult.value : []
-      const nextSessions = (sessionResult.status === 'fulfilled' ? sessionResult.value : []).map((session) => session.status === 'waiting'
-        ? { ...session, unread: true }
-        : session)
-      setProjects(nextProjects)
-      setSessions(nextSessions)
-
-      let selectedGeneration: number | undefined
-      if (projectResult.status === 'fulfilled' && workspaceRef.current.generation === startupGeneration) {
-        const selected = selectStartupWorkspace(nextProjects, nextSessions, [])
-        selectedGeneration = activateWorkspace(selected.project, selected.session)
-      }
-      setInitialized(true)
-
-      // Runtime discovery is intentionally not on the critical path. It may
-      // only attach to the exact startup generation/session it was selected for.
-      void runtimesRequest.then((runtimes) => {
-        if (cancelled || selectedGeneration === undefined) return
-        const current = workspaceRef.current
-        if (current.generation !== selectedGeneration) return
-        const matching = findRuntimeForWorkspace(runtimes, current.cwd, current.sessionFile)
-        if (matching) attachRuntime(matching, selectedGeneration)
-      })
-    })
     return () => { cancelled = true }
-  }, [
-    activateWorkspace,
-    attachRuntime,
-    bridge,
-    harness,
-    onHarnessSwitch,
-    reportError,
-    ready,
-    runtimeSessionsRef,
-    setProjects,
-    setSessions,
-    workspaceRef,
-  ])
+  }, [activateWorkspace, bridge, harness, onHarnessSwitch, ready, reportError, setProjects, workspaceRef])
 
   useEffect(() => {
-    if (!bridge || !ready || !initialized) return
+    setInitialized(workspaceReady)
+    if (!bridge || !ready || !workspaceReady) return
+    if (!activeProject || activeProject.harness !== harness) {
+      setSessions([])
+      return
+    }
     let disposed = false
-    let refreshTimer: number | null = null
+    let refreshTimer: number | undefined
     let requestId = 0
     const pendingChangedFiles = new Map<string, number>()
     let pendingCatalogRevision = 0
     let nextRevision = 0
+    setInitialized(false)
+    setSessions((current) => current.filter((session) => projectContainsPath(activeProject, session.projectPath)))
+    const refresh = () => {
+      const currentRequest = ++requestId
+      const changedFiles = new Map(pendingChangedFiles)
+      const catalogRevision = pendingCatalogRevision
+      const folders = [...new Set([activeProject.path, ...activeProject.folders])]
+      void Promise.all(folders.map((folder) => bridge.sessions.list(folder, true, harness))).then((results) => {
+        if (disposed || currentRequest !== requestId || workspaceRef.current.project?.id !== activeProject.id) return
+        const records = [...new Map(results.flat().map((session) => [session.filePath, session])).values()]
+          .sort((a, b) => Date.parse(b.lastUserMessageAt ?? b.createdAt) - Date.parse(a.lastUserMessageAt ?? a.createdAt))
+        setSessions((current) => mergeSessionCatalog(
+          current,
+          records,
+          workspaceRef.current.sessionFile,
+          changedFiles,
+          catalogRevision,
+          sessionHasOpenExtensionUi,
+        ))
+        for (const [filePath, revision] of changedFiles) {
+          if (pendingChangedFiles.get(filePath) === revision) pendingChangedFiles.delete(filePath)
+        }
+        if (pendingCatalogRevision === catalogRevision) pendingCatalogRevision = 0
+      }).catch((error) => {
+        if (!disposed && currentRequest === requestId) reportError(error)
+      }).finally(() => {
+        if (!disposed && currentRequest === requestId) setInitialized(true)
+      })
+    }
     const unsubscribe = bridge.sessions.onChanged((change) => {
-      // Events that predate harness scoping carry no harness and mean omp.
       if ((change.harness ?? 'omp') !== harness) return
       const revision = ++nextRevision
       if (change.filePath) pendingChangedFiles.set(change.filePath, revision)
       else pendingCatalogRevision = revision
-      if (refreshTimer !== null) window.clearTimeout(refreshTimer)
-      refreshTimer = window.setTimeout(() => {
-        refreshTimer = null
-        const currentRequest = ++requestId
-        const changedFiles = new Map(pendingChangedFiles)
-        const catalogRevision = pendingCatalogRevision
-        void bridge.sessions.list(undefined, true, harness).then((nextSessions) => {
-          if (disposed || currentRequest !== requestId) return
-          setSessions((current) => mergeSessionCatalog(
-            current,
-            nextSessions,
-            workspaceRef.current.sessionFile,
-            changedFiles,
-            catalogRevision,
-            sessionHasOpenExtensionUi,
-          ))
-          for (const [filePath, changedRevision] of changedFiles) {
-            if (pendingChangedFiles.get(filePath) === changedRevision) pendingChangedFiles.delete(filePath)
-          }
-          if (pendingCatalogRevision === catalogRevision) pendingCatalogRevision = 0
-        }).catch((error) => {
-          if (!disposed && currentRequest === requestId) reportError(error)
-        })
-      }, 80)
+      window.clearTimeout(refreshTimer)
+      refreshTimer = window.setTimeout(refresh, 80)
     })
+    refresh()
     return () => {
       disposed = true
-      requestId += 1
       unsubscribe()
-      if (refreshTimer !== null) window.clearTimeout(refreshTimer)
+      window.clearTimeout(refreshTimer)
     }
-  }, [bridge, harness, initialized, ready, reportError, sessionHasOpenExtensionUi, setSessions, workspaceRef])
+  }, [activeProject, bridge, harness, ready, reportError, sessionHasOpenExtensionUi, setSessions, workspaceReady, workspaceRef])
 
-  return { meta, initialized, refreshHarnesses }
+  return { meta, initialized, workspaceReady, refreshHarnesses }
 }
