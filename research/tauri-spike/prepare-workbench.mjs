@@ -17,6 +17,7 @@ await esbuild.build({
   outdir: local('sidecar/'),
   outExtension: { '.js': '.cjs' },
   bundle: true,
+  external: ['node-pty'],
   platform: 'node',
   target: 'node24',
   format: 'cjs',

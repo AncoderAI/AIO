@@ -13,6 +13,7 @@ import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { SessionService } from '../../electron/main/sessions'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject } from '../../electron/main/store'
+import type { TerminalOwner, TerminalService } from '../../electron/main/terminal'
 import { isPathWithin, isRecord, requireString } from '../../electron/main/validation'
 import { CodingCliService } from './coding/service'
 import { createOmpMetadataCache } from './omp-metadata-cache'
@@ -27,6 +28,7 @@ interface ServiceContext {
   agents: AgentRpcManager
   git: GitService
   coding: CodingCliService
+  terminals?: TerminalService
   flushOmpMetadata(): Promise<void>
   codingHistoryError?: string
   smoke: boolean
@@ -42,10 +44,27 @@ console.warn = diagnostic
 console.error = diagnostic
 
 function emit(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n') }
+const terminalOwner: TerminalOwner = {
+  id: 1,
+  isDestroyed: () => false,
+  send: (event, payload) => emit({ event, payload }),
+}
 function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/[\r\n\t]+/g, ' ').slice(0, 500) || 'Unknown service error'
 }
 function unavailable(channel: string): never { throw new Error(channel + ' is not available in the Tauri workbench yet') }
+
+async function terminalService(context: ServiceContext): Promise<TerminalService> {
+  if (context.terminals) return context.terminals
+  if (process.platform !== 'win32') throw new Error('The Tauri workbench terminal is currently packaged for Windows only')
+  const { TerminalService } = await import('../../electron/main/terminal')
+  context.terminals = new TerminalService(
+    (cwd) => authorizedCwd(context, cwd),
+    () => context.store.getSettings().terminalShell,
+    (path) => context.sessions.requireSessionPath(path),
+  )
+  return context.terminals
+}
 
 function requireRequest(value: unknown): WireRequest {
   if (!isRecord(value)) throw new TypeError('Request must be an object')
@@ -178,6 +197,9 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'settings:get': return context.store.getSettings()
     case 'settings:update': {
       const patch = validateSettingsPatch(context.store.getSettings(), first)
+      if (patch.terminalShell !== undefined && process.platform === 'win32') {
+        patch.terminalShell = (await terminalService(context)).validateShell(patch.terminalShell)
+      }
       return context.store.update((state) => Object.assign(state.settings, patch))
     }
     case 'projects:list': return listProjects(context)
@@ -198,6 +220,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (!project) return false
       await context.coding.stopForProject(project.folders)
       await context.agents.stopForProjectRoots(project.folders)
+      await context.terminals?.killForProjectRoots(project.folders)
       return context.store.update((state) => {
         const previousLength = state.projects.length
         state.projects = state.projects.filter((candidate) => candidate.id !== id)
@@ -228,6 +251,13 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'agent:command': return context.agents.command(first, second)
     case 'agent:stop': return context.agents.stop(first)
     case 'agent:list': return context.agents.list()
+    case 'terminal:create': return (await terminalService(context)).create(terminalOwner, first)
+    case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
+    case 'terminal:input': return (await terminalService(context)).input(terminalOwner, first, second)
+    case 'terminal:resize': return (await terminalService(context)).resize(terminalOwner, first, second, third)
+    case 'terminal:set-active-context': return (await terminalService(context)).setActiveContext(terminalOwner, first, second)
+    case 'terminal:clear-active-context': return (await terminalService(context)).clearActiveContext(terminalOwner, first)
+    case 'terminal:kill': return (await terminalService(context)).kill(terminalOwner, first)
     case 'updates:get-state': return { phase: 'unsupported', message: 'Tauri updater integration is pending.' }
     case 'long-run:get':
     case 'skill-runs:get': return null
@@ -316,7 +346,7 @@ async function main(): Promise<void> {
   })
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
   await queue
-  await Promise.all([context.agents.stopAll(), context.coding.stopAll()])
+  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll()])
   await context.store.beginShutdown()
   await context.flushOmpMetadata()
 }

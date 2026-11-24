@@ -19,7 +19,8 @@ interface TerminalDrawerProps {
   maxHeight: number
   defaultHeight: number
   onHeightChange(height: number): void
-  onClose(): void
+  onHide(): void
+  onCloseLastTab(): void
   onError?(message: string): void
   onSelectionChange?(selection?: TerminalSelectionContext): void
 }
@@ -154,11 +155,12 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       if (terminalId && window.prime) window.prime.terminal.clearActiveContext(terminalId)
       return
     }
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
       try { fitRef.current?.fit() } catch { /* tab is transitioning */ }
       terminalRef.current?.focus()
       scheduleActiveContext()
     })
+    return () => cancelAnimationFrame(frame)
   }, [visible, label])
 
   useEffect(() => {
@@ -202,7 +204,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     const bufferedExits = new Map<string, number>()
     const announceExit = (exitCode: number) => {
       terminal.writeln(`\r\n\x1b[90m${tRef.current('terminal.processExited', { code: exitCode })}\x1b[0m`)
-      onStateChangeRef.current({ shellName: shell?.split('/').at(-1) ?? 'terminal', connected: false })
+      onStateChangeRef.current({ shellName: shell?.split(/[\\/]/).at(-1) ?? 'terminal', connected: false })
     }
     const inputDisposable = terminal.onData((data) => {
       const id = terminalIdRef.current
@@ -233,7 +235,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       window.prime.terminal.create({ cwd, shell, cols: terminal.cols, rows: terminal.rows }).then(({ terminalId, shell: actualShell }) => {
         if (cancelled) { void window.prime.terminal.kill(terminalId); return }
         terminalIdRef.current = terminalId
-        onStateChangeRef.current({ shellName: actualShell.split('/').at(-1) ?? actualShell, connected: true })
+        onStateChangeRef.current({ shellName: actualShell.split(/[\\/]/).at(-1) ?? actualShell, connected: true })
         const initialOutput = bufferedData.get(terminalId)
         const bindCurrentSession = async () => {
           if (sessionPathRef.current) await window.prime.terminal.bindSession(terminalId, sessionPathRef.current)
@@ -247,7 +249,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
         if (earlyExit !== undefined) announceExit(earlyExit)
       }).catch((error: unknown) => {
         if (cancelled) return
-        const message = error instanceof Error ? error.message : tRef.current('terminal.unableToStart')
+        const message = error instanceof Error ? error.message : typeof error === 'string' && error ? error : tRef.current('terminal.unableToStart')
         terminal.writeln(`\x1b[31m${message}\x1b[0m`)
         onErrorRef.current?.(message)
       })
@@ -288,12 +290,12 @@ function createTab(number: number, shell?: string): TerminalTab {
   return {
     id: crypto.randomUUID(),
     number,
-    shellName: shell?.split('/').at(-1) ?? 'zsh',
+    shellName: shell?.split(/[\\/]/).at(-1) ?? 'terminal',
     connected: false,
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, onHeightChange, onClose, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, onHeightChange, onHide, onCloseLastTab, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
   const nextNumberRef = useRef(2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
@@ -345,7 +347,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
     const index = tabs.findIndex((tab) => tab.id === tabId)
     if (index === -1) return
     if (tabs.length === 1) {
-      onClose()
+      onCloseLastTab()
       return
     }
     const nextTabs = tabs.filter((tab) => tab.id !== tabId)
@@ -376,10 +378,10 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
           <IconButton label={t('terminal.new')} size="small" disabled={tabs.length >= MAX_TERMINAL_TABS} onClick={addTerminal}><Plus size={14}/></IconButton>
         </div>
         <div className="terminal-actions">
-          <span className="terminal-cwd" title={cwd}>{cwd?.split('/').at(-1) ?? t('terminal.noProject')}</span>
+          <span className="terminal-cwd" title={cwd}>{cwd?.split(/[\\/]/).at(-1) ?? t('terminal.noProject')}</span>
           <IconButton label={t('terminal.clear')} onClick={() => viewRefs.current.get(activeTabId)?.clear()}><Trash2 size={13}/></IconButton>
           <IconButton label={maximized ? t('terminal.restore') : t('terminal.maximize')} onClick={() => setMaximized((value) => !value)}>{maximized ? <Minimize2 size={13}/> : <Maximize2 size={13}/>}</IconButton>
-          <IconButton label={t('terminal.close')} onClick={onClose}><X size={14}/></IconButton>
+          <IconButton label={t('terminal.hide')} onClick={onHide}><X size={14}/></IconButton>
         </div>
       </div>
       <div className="terminal-views">

@@ -3,16 +3,21 @@ import { basename, isAbsolute, join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
-import type { WebContents } from 'electron'
 import * as pty from 'node-pty'
 import type { TerminalActiveContext, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 import { killProcessTree, safeChildEnvironment } from './process-utils'
 import { canonicalSessionPath } from './session-paths'
 import { isPathWithin, rejectUnknownKeys, requireInteger, requireRecord, requireString } from './validation'
 
+export interface TerminalOwner {
+  id: number
+  isDestroyed(): boolean
+  send(channel: 'terminal:data' | 'terminal:exit', payload: TerminalDataEvent | TerminalExitEvent): void
+}
+
 interface OwnedTerminal {
   terminal: pty.IPty
-  owner: WebContents
+  owner: TerminalOwner
   ownerId: number
   cwd: string
   shell: string
@@ -114,7 +119,7 @@ export class TerminalService {
     return canonical
   }
 
-  async create(owner: WebContents, raw: unknown): Promise<{ terminalId: string; shell: string }> {
+  async create(owner: TerminalOwner, raw: unknown): Promise<{ terminalId: string; shell: string }> {
     const options = requireRecord(raw, 'terminal options')
     rejectUnknownKeys(options, ['cwd', 'sessionPath', 'shell', 'cols', 'rows'], 'terminal options')
     const cwd = await this.authorizeCwd(requireString(options.cwd, 'cwd', { min: 1, max: 4096 }))
@@ -127,7 +132,11 @@ export class TerminalService {
     const cols = options.cols === undefined ? 100 : requireInteger(options.cols, 'cols', 2, 1_000)
     const rows = options.rows === undefined ? 30 : requireInteger(options.rows, 'rows', 1, 1_000)
     const env = Object.fromEntries(Object.entries(safeChildEnvironment({ TERM: 'xterm-256color', COLORTERM: 'truecolor' })).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
-    const terminal = pty.spawn(shell, shellArguments(shell), { cwd, cols, rows, name: 'xterm-256color', env })
+    // The bundled ConPTY closes its handles without a separate console attachment probe.
+    const terminal = pty.spawn(shell, shellArguments(shell), {
+      cwd, cols, rows, name: 'xterm-256color', env,
+      ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
+    })
     if (owner.isDestroyed()) { try { terminal.kill() } catch { /* owner closed during spawn */ }; throw new Error('Terminal owner was closed') }
     const terminalId = randomUUID()
     const owned: OwnedTerminal = { terminal, owner, ownerId: owner.id, cwd, shell, sessionPath, outputWindowStartedAt: Date.now(), outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, terminating: false, exited: false }
@@ -144,13 +153,13 @@ export class TerminalService {
     return { terminalId, shell }
   }
 
-  input(owner: WebContents, idValue: unknown, dataValue: unknown): void {
+  input(owner: TerminalOwner, idValue: unknown, dataValue: unknown): void {
     const terminal = this.owned(owner, idValue)
     const data = requireString(dataValue, 'terminal data', { max: 64 * 1024 })
     terminal.terminal.write(data)
   }
 
-  async bindSession(owner: WebContents, idValue: unknown, sessionPathValue: unknown): Promise<boolean> {
+  async bindSession(owner: TerminalOwner, idValue: unknown, sessionPathValue: unknown): Promise<boolean> {
     const id = requireString(idValue, 'terminalId', { min: 1, max: 128 })
     this.owned(owner, id)
     const sessionPath = canonicalSessionPath(await this.authorizeSessionPath(requireString(sessionPathValue, 'sessionPath', { min: 1, max: 4096 })))
@@ -160,12 +169,12 @@ export class TerminalService {
     return true
   }
 
-  resize(owner: WebContents, idValue: unknown, colsValue: unknown, rowsValue: unknown): void {
+  resize(owner: TerminalOwner, idValue: unknown, colsValue: unknown, rowsValue: unknown): void {
     const terminal = this.owned(owner, idValue)
     terminal.terminal.resize(requireInteger(colsValue, 'cols', 2, 1_000), requireInteger(rowsValue, 'rows', 1, 1_000))
   }
 
-  setActiveContext(owner: WebContents, idValue: unknown, raw: unknown): void {
+  setActiveContext(owner: TerminalOwner, idValue: unknown, raw: unknown): void {
     const terminal = this.owned(owner, idValue)
     if (!terminal.sessionPath) return
     const context = requireRecord(raw, 'terminal context')
@@ -177,7 +186,7 @@ export class TerminalService {
     this.activeBySession.set(terminal.sessionPath, requireString(idValue, 'terminalId', { min: 1, max: 128 }))
   }
 
-  clearActiveContext(owner: WebContents, idValue: unknown): void {
+  clearActiveContext(owner: TerminalOwner, idValue: unknown): void {
     const id = requireString(idValue, 'terminalId', { min: 1, max: 128 })
     const terminal = this.owned(owner, id)
     terminal.activeContext = undefined
@@ -192,7 +201,7 @@ export class TerminalService {
     return { ...terminal.activeContext, cwd: terminal.cwd }
   }
 
-  async kill(owner: WebContents, idValue: unknown): Promise<boolean> {
+  async kill(owner: TerminalOwner, idValue: unknown): Promise<boolean> {
     const id = requireString(idValue, 'terminalId', { min: 1, max: 128 })
     const owned = this.terminals.get(id)
     if (!owned || owned.ownerId !== owner.id) return false
@@ -292,7 +301,7 @@ export class TerminalService {
     })
   }
 
-  private owned(owner: WebContents, idValue: unknown): OwnedTerminal {
+  private owned(owner: TerminalOwner, idValue: unknown): OwnedTerminal {
     const id = requireString(idValue, 'terminalId', { min: 1, max: 128 })
     const terminal = this.terminals.get(id)
     if (!terminal || terminal.ownerId !== owner.id) throw new Error('Terminal was not found')

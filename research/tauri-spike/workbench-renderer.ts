@@ -49,8 +49,6 @@ const eventMethods = new Map<string, string>([
   ['agent.onEvent', 'agent:event'],
   ['longRun.onChanged', 'long-run:changed'],
   ['skillRuns.onChanged', 'skill-runs:changed'],
-  ['terminal.onData', 'terminal:data'],
-  ['terminal.onExit', 'terminal:exit'],
   ['browser.onChanged', 'browser:changed'],
   ['browser.onPointer', 'browser:pointer'],
   ['browser.onActivity', 'browser:activity'],
@@ -62,6 +60,50 @@ function methodName(value: string): string {
 
 function request<T>(channel: string, args: unknown[]): Promise<T> {
   return tauri.core.invoke<T>('desktop_request', { channel, args })
+}
+
+const terminalListeners = new Map([
+  ['terminal:data', new Set<(payload: unknown) => void>()],
+  ['terminal:exit', new Set<(payload: unknown) => void>()],
+])
+let terminalListenerReady: Promise<() => void> | undefined
+let terminalInput = Promise.resolve()
+
+function terminalBridgeMethod(property: string): ((...args: never[]) => unknown) | undefined {
+  switch (property) {
+    case 'onData':
+    case 'onExit':
+      return (callback: (payload: unknown) => void) => {
+        const listeners = terminalListeners.get(property === 'onData' ? 'terminal:data' : 'terminal:exit')!
+        listeners.add(callback)
+        return () => { listeners.delete(callback) }
+      }
+    case 'create':
+      return async (...args: unknown[]) => {
+        terminalListenerReady ??= tauri.event.listen<DesktopEvent>('desktop-event', ({ payload }) => {
+          terminalListeners.get(payload.event)?.forEach((listener) => listener(payload.payload))
+        }).catch((error) => {
+          terminalListenerReady = undefined
+          throw error
+        })
+        await terminalListenerReady
+        return request('terminal:create', args)
+      }
+    case 'input':
+      return (...args: unknown[]) => {
+        // Separate Tauri invokes are asynchronous. Preserve the order of keystrokes and paste events.
+        terminalInput = terminalInput.then(() => request('terminal:input', args)).then(() => undefined, (error) => {
+          console.error('AIO terminal input failed:', error)
+        })
+      }
+    case 'resize':
+    case 'setActiveContext':
+    case 'clearActiveContext':
+      return (...args: unknown[]) => {
+        void request('terminal:' + methodName(property), args).catch((error) => console.error('AIO terminal request failed:', error))
+      }
+    default: return undefined
+  }
 }
 
 function subscribe(eventName: string, callback: (payload: unknown) => void, notifyOnReady = false): () => void {
@@ -91,6 +133,10 @@ function domainApi(domain: DesktopDomain): object {
   return new Proxy(Object.create(null) as object, {
     get(_target, property) {
       if (typeof property !== 'string') return undefined
+      if (domain === 'terminal') {
+        const method = terminalBridgeMethod(property)
+        if (method) return method
+      }
       if (domain === 'app' && property === 'onOpenFolder') {
         return (callback: () => void) => subscribe('app:open-folder', callback, true)
       }

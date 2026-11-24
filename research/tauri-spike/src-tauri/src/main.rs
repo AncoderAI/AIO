@@ -571,6 +571,80 @@ fn main() {
                                         }
                                         throw new Error(description);
                                     };
+                                    if (!liveProvider && expectedFolder) {
+                                        const toggle = document.querySelector('button[aria-label^="Toggle terminal"],button[aria-label^="\u5207\u6362\u7ec8\u7aef"]');
+                                        if (!toggle || !hitTest(toggle)) throw new Error('Terminal button is unavailable');
+                                        const workspace = projects.find((project) => project.name === expectedFolder);
+                                        if (!workspace) throw new Error('Terminal test workspace was not registered');
+                                        const terminalOutputs = new Map();
+                                        const exitedTerminals = new Set();
+                                        const stopData = window.prime.terminal.onData(({ terminalId: id, data }) => {
+                                            terminalOutputs.set(id, (terminalOutputs.get(id) ?? '') + data);
+                                        });
+                                        const stopExit = window.prime.terminal.onExit(({ terminalId: id }) => {
+                                            exitedTerminals.add(id);
+                                        });
+                                        const terminalSurface = '.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])';
+                                        const visibleOutput = () => document.querySelector(terminalSurface + ' .xterm-accessibility-tree')?.textContent;
+                                        const runTerminalCommand = (command) => {
+                                            const input = document.querySelector(terminalSurface + ' .xterm-helper-textarea');
+                                            if (!input) throw new Error('Terminal input is missing');
+                                            input.focus();
+                                            const clipboardData = new DataTransfer();
+                                            clipboardData.setData('text/plain', command);
+                                            input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+                                            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }));
+                                        };
+                                        try {
+                                            toggle.click();
+                                            await waitFor(() => document.querySelector('.terminal-drawer .terminal-live-dot.is-connected'),
+                                                'Terminal did not connect', 120);
+                                            const firstId = await waitFor(() => [...terminalOutputs].find(([, output]) => output.includes(expectedFolder + '>'))?.[0],
+                                                'Terminal did not open in the project folder', 120);
+                                            const drawer = document.querySelector('.terminal-drawer');
+                                            terminalOutputs.set(firstId, '');
+                                            runTerminalCommand('cd\nset AIO_SMOKE_VALUE=WORKBENCH\necho AIO-%AIO_SMOKE_VALUE%-PTY');
+                                            await waitFor(() => terminalOutputs.get(firstId).includes('AIO-WORKBENCH-PTY'), 'Terminal command did not produce output', 120);
+                                            const directoryOutput = terminalOutputs.get(firstId).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\r\n]/g, '');
+                                            if (!directoryOutput.toLowerCase().includes(workspace.primaryFolder.toLowerCase())) {
+                                                throw new Error('The shell working directory differs from the active workspace');
+                                            }
+                                            await waitFor(() => visibleOutput()?.includes('AIO-WORKBENCH-PTY'), 'Terminal output was not rendered', 120);
+                                            drawer.querySelector('.terminal-tabs > .icon-button').click();
+                                            const secondId = await waitFor(() => [...terminalOutputs].find(([id, output]) => id !== firstId && output.includes(expectedFolder + '>'))?.[0],
+                                                'Second terminal did not connect', 120);
+                                            runTerminalCommand('set AIO_SMOKE_VALUE=SECOND\necho AIO-%AIO_SMOKE_VALUE%-PTY');
+                                            await waitFor(() => visibleOutput()?.includes('AIO-SECOND-PTY'), 'Second terminal output was not rendered', 120);
+                                            const tabs = [...drawer.querySelectorAll('[role="tab"]')];
+                                            toggle.click();
+                                            await waitFor(() => drawer.isConnected && drawer.hidden, 'Terminal toggle unmounted the drawer instead of hiding it');
+                                            toggle.click();
+                                            await waitFor(() => !drawer.hidden && visibleOutput()?.includes('AIO-SECOND-PTY'), 'Reopening lost the active terminal or its history');
+                                            const hide = drawer.querySelector('.terminal-actions button:last-child');
+                                            hide.click();
+                                            await waitFor(() => drawer.isConnected && drawer.hidden, 'The panel close button did not hide the drawer');
+                                            toggle.click();
+                                            await waitFor(() => !drawer.hidden && tabs[1]?.getAttribute('aria-selected') === 'true', 'The second tab was not preserved');
+                                            runTerminalCommand('echo AIO-%AIO_SMOKE_VALUE%-RESUMED');
+                                            await waitFor(() => visibleOutput()?.includes('AIO-SECOND-RESUMED'), 'The second shell did not retain its state');
+                                            tabs[0].click();
+                                            await waitFor(() => visibleOutput()?.includes('AIO-WORKBENCH-PTY'), 'The first terminal lost its history');
+                                            runTerminalCommand('echo AIO-%AIO_SMOKE_VALUE%-RESUMED');
+                                            await waitFor(() => visibleOutput()?.includes('AIO-WORKBENCH-RESUMED'), 'The first shell did not retain its state');
+                                            if (drawer.querySelectorAll('[role="tab"]').length !== 2 || exitedTerminals.size || terminalOutputs.size !== 2) {
+                                                throw new Error('Hiding the drawer changed its running terminals');
+                                            }
+                                            tabs[0].nextElementSibling.click();
+                                            await waitFor(() => exitedTerminals.has(firstId) && drawer.querySelectorAll('[role="tab"]').length === 1,
+                                                'Closing the first tab did not stop only its shell', 120);
+                                            if (exitedTerminals.has(secondId)) throw new Error('Closing the first tab also stopped the second shell');
+                                            tabs[1].nextElementSibling.click();
+                                            await waitFor(() => exitedTerminals.has(secondId) && !drawer.isConnected, 'Closing the last tab did not stop its shell', 120);
+                                        } finally {
+                                            stopData();
+                                            stopExit();
+                                        }
+                                    }
                                     const selectRuntime = async (name) => {
                                         document.querySelector('[data-testid="coding-runtime-select"] button').click();
                                         const option = await waitFor(() => [...document.querySelectorAll('[data-testid="coding-runtime-select"] [role="menuitemradio"]')]

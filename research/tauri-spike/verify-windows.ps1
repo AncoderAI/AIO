@@ -198,10 +198,16 @@ try {
     if ($ui -cnotcontains 'AIO React workbench and desktop bridge verified') {
         throw 'The installed workbench renderer did not initialize with its desktop bridge.'
     }
+    if (Select-String -LiteralPath (Join-Path $runRoot 'workbench-ui.stderr.log') -SimpleMatch 'AttachConsole failed' -Quiet) {
+        throw 'Closing the workbench terminal caused a ConPTY cleanup error.'
+    }
     $report.checks.workbenchUi = $true
     $report.checks.sidebarBeforeCatalog = $true
     $report.checks.projectsBeforeSessions = $true
     $report.checks.explorerFolderOpened = $true
+    $report.checks.workbenchTerminal = $true
+    $report.checks.terminalWorkingDirectory = $true
+    $report.checks.terminalTabsSurviveHide = $true
     $report.checks.codingSelector = $true
     $report.checks.codingSendAndLayout = $true
     Assert-NoBundledNode

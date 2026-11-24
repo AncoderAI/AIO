@@ -94,6 +94,7 @@ interface TerminalSessionMount {
   workspaceKey: string
   cwd?: string
   sessionPath?: string
+  hidden?: boolean
 }
 
 export default function App() {
@@ -254,7 +255,7 @@ export default function App() {
   const [terminalSessions, setTerminalSessions] = useState<TerminalSessionMount[]>([])
   const activeTerminalSession = useMemo(() => terminalSessions.find((terminal) => terminal.workspaceKey === terminalSessionKey
     || Boolean(activeTerminalSessionPath && terminal.sessionPath === activeTerminalSessionPath)), [activeTerminalSessionPath, terminalSessionKey, terminalSessions])
-  const terminalOpen = Boolean(activeTerminalSession)
+  const terminalOpen = Boolean(activeTerminalSession && !activeTerminalSession.hidden)
   const git = gitStatusForWorkspace(gitSnapshot, activeCwd)
   useEffect(() => { setChangesCardDismissed(false) }, [activeCwd])
   useEffect(() => {
@@ -530,7 +531,9 @@ export default function App() {
   }, [activeTerminalSession?.id])
   const toggleTerminal = useCallback(async () => {
     if (activeTerminalSession) {
-      closeTerminal(activeTerminalSession.id)
+      setTerminalSessions((current) => current.map((terminal) => terminal.id === activeTerminalSession.id
+        ? { ...terminal, hidden: !terminal.hidden }
+        : terminal))
       return
     }
     if (!activeProject || !activeCwd) return
@@ -543,7 +546,7 @@ export default function App() {
       if (existing) return current
       return [...current, { id: crypto.randomUUID(), workspaceKey: terminalSessionKey, cwd: activeCwd, sessionPath: activeTerminalSessionPath }]
     })
-  }, [activeCwd, activeProject, activeTerminalSession, activeTerminalSessionPath, closeTerminal, grantProject, reportError, terminalSessionKey])
+  }, [activeCwd, activeProject, activeTerminalSession, activeTerminalSessionPath, grantProject, reportError, terminalSessionKey])
   useEffect(() => {
     settingsState.setTerminalOpen(terminalOpen)
   }, [settingsState.setTerminalOpen, terminalOpen])
@@ -555,8 +558,8 @@ export default function App() {
       if (terminal.cwd === activeCwd && terminal.sessionPath === sessionPath) return terminal
       return { ...terminal, cwd: activeCwd, sessionPath }
     }))
-    setTerminalSelection(terminalDrawerRefs.current.get(activeTerminalSession.id)?.readSelectionContext())
-  }, [activeCwd, activeTerminalSession?.id, activeTerminalSessionPath])
+    setTerminalSelection(terminalOpen ? terminalDrawerRefs.current.get(activeTerminalSession.id)?.readSelectionContext() : undefined)
+  }, [activeCwd, activeTerminalSession?.id, activeTerminalSessionPath, terminalOpen])
   const sidebarActions = useSidebarActions({
     onSelectProject: selectProject,
     onSelectSession: selectSession,
@@ -653,7 +656,16 @@ export default function App() {
             </div>
             )} />
           </main>
-          {terminalSessions.map((terminal) => <Suspense key={terminal.id} fallback={terminal.id === activeTerminalSession?.id ? <TerminalLoadingPanel /> : null}><TerminalDrawer ref={(handle) => { if (handle) terminalDrawerRefs.current.set(terminal.id, handle); else terminalDrawerRefs.current.delete(terminal.id) }} visible={terminal.id === activeTerminalSession?.id} cwd={terminal.cwd} sessionPath={terminal.sessionPath} shell={settingsState.settings.terminalShell} height={layout.terminalHeight} minHeight={TERMINAL_MIN} maxHeight={layout.terminalMax} defaultHeight={TERMINAL_DEFAULT} onHeightChange={layout.setTerminalHeight} onClose={() => closeTerminal(terminal.id)} onError={reportError} onSelectionChange={(selection) => { if (terminal.id === activeTerminalSession?.id) setTerminalSelection(selection) }} /></Suspense>)}
+          {terminalSessions.map((terminal) => {
+            const visible = terminalOpen && terminal.id === activeTerminalSession?.id
+            return <Suspense key={terminal.id} fallback={visible ? <TerminalLoadingPanel /> : null}>
+              <TerminalDrawer ref={(handle) => { if (handle) terminalDrawerRefs.current.set(terminal.id, handle); else terminalDrawerRefs.current.delete(terminal.id) }}
+                visible={visible} cwd={terminal.cwd} sessionPath={terminal.sessionPath} shell={settingsState.settings.terminalShell}
+                height={layout.terminalHeight} minHeight={TERMINAL_MIN} maxHeight={layout.terminalMax} defaultHeight={TERMINAL_DEFAULT} onHeightChange={layout.setTerminalHeight}
+                onHide={() => { void toggleTerminal() }} onCloseLastTab={() => closeTerminal(terminal.id)} onError={reportError}
+                onSelectionChange={(selection) => { if (terminal.id === activeTerminalSession?.id) setTerminalSelection(visible ? selection : undefined) }} />
+            </Suspense>
+          })}
         </div>
           {inspectorVisible ? <ResizeHandle orientation="vertical" label={t('app.resizeInspectorAria')} value={layout.inspectorWidth} min={INSPECTOR_MIN} max={layout.inspectorMax} defaultValue={INSPECTOR_DEFAULT} onChange={layout.setInspectorWidth} /> : null}
           {inspectorVisible ? <Suspense fallback={<LoadingPanel label="inspector" />}><Inspector key={`inspector-${browserGeneration}`} activeTab={settingsState.inspectorTab} onTabChange={settingsState.selectInspectorTab} onClose={toggleInspector} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} project={activeProject} cwd={activeCwd} runtime={workspace.runtime} messages={workspace.messages} git={git} browserHome={settingsState.settings.browserHome} browserAnnotations={browserAnnotations} agentBrowserTabs={activeAgentTabs} activeAgentTabId={activeAgentTabId} agentPreviewSelected={agentPreviewSelected} onSelectAgentTab={(tabId) => { setAgentPreviewSelected(false); agentBrowser.select(tabId) }} onCloseAgentTab={agentBrowser.close} onShowBrowserPreview={() => setAgentPreviewSelected(true)} onAgentSlotRect={setAgentSlotRect} agentSessionKey={activeRuntimeSessionFile ?? activeSessionFilePath} onPreviewContext={(webContentsId, sessionFile) => { if (bridge) void bridge.browser.setPreviewContext(webContentsId, sessionFile).catch(() => undefined) }} previewPointerEvent={agentBrowser.pointerEvent?.tabId === 'preview' ? agentBrowser.pointerEvent : null} onNavigateAgentTab={(tabId, action) => { if (bridge) void bridge.browser.navigateTab(tabId, action).catch(reportError) }} onRefreshGit={refreshGit} onOpenExternal={openExternal} onRevealPath={revealInFileManager} overlay={layout.compactLayout} platform={platform} /></Suspense> : null}
