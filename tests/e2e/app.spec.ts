@@ -312,6 +312,7 @@ test.describe('Prime Work desktop smoke', () => {
       if (liveInstall || noHarnesses) renameSync(fixture.ompExecutable, `${fixture.ompExecutable}.pending`)
       try {
         const environment = hermeticEnvironment(fixture.home, fixture.ompExecutable, liveInstall || noHarnesses)
+        if (testInfo.title === 'renders ANSI colors in the interactive terminal') delete environment.NO_COLOR
         if (testInfo.title === 'Command-Q backgrounds the window and menu-bar Open restores it') environment.PRIME_WORK_E2E_HIDE_WINDOWS = '0'
         app = await electron.launch({
           args: ['.', `--user-data-dir=${fixture.userData}`],
@@ -1543,6 +1544,17 @@ test.describe('Prime Work desktop smoke', () => {
     await page.keyboard.press('ArrowDown')
     expect((await drawer.boundingBox())!.height).toBeLessThan(terminalAfter!.height)
     await page.getByLabel('Close terminal', { exact: true }).click()
+  })
+
+  test('renders ANSI colors in the interactive terminal', async () => {
+    await page.locator('.project-row').getByRole('button', { name: 'New session in Multi-folder fixture' }).click()
+    await page.getByLabel(/Toggle terminal/).click()
+    const drawer = page.locator('.terminal-drawer:not([hidden])')
+    await expect(drawer.locator('.terminal-live-dot.is-connected')).toBeVisible()
+    await drawer.locator('.xterm-helper-textarea').click()
+    await page.keyboard.type(`"${process.execPath}" -e "if (process.env.NO_COLOR === undefined) process.stdout.write(String.fromCharCode(27)+'[31m'+'AIO'+'-ANSI-COLOR'+String.fromCharCode(27)+'[0m')"`)
+    await page.keyboard.press('Enter')
+    await expect(drawer.locator('.xterm-rows .xterm-fg-1').filter({ hasText: 'AIO-ANSI-COLOR' })).toBeVisible()
   })
 
   test('keeps the same terminal through project, page and session navigation', async () => {
