@@ -261,6 +261,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return context.catalog.catalog(first === true, new Set(context.store.getSettings().ompDisabledProviders), new Set(context.store.getSettings().ompDisabledModels))
     case 'agent:start': {
       if (!isRecord(first) || first.harness !== 'omp') throw new TypeError('Invalid agent harness')
+      if (context.smoke && !context.liveCli) {
+        emit({ event: 'smoke:omp-rpc', payload: null })
+        throw new Error('AIO smoke: OMP RPC reached')
+      }
       const { harness: _harness, ...options } = first
       return context.agents.start(options)
     }

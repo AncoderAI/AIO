@@ -836,7 +836,7 @@ export interface PrimeWorkApi {
   terminal: {
     create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>
     bindSession(terminalId: string, sessionPath: string): Promise<boolean>
-    input(terminalId: string, data: string): void
+    input(terminalId: string, data: string): void | Promise<void>
     resize(terminalId: string, cols: number, rows: number): void
     setActiveContext(terminalId: string, context: TerminalActiveContext): void
     clearActiveContext(terminalId: string): void

@@ -210,6 +210,7 @@ try {
     $report.checks.terminalTabsSurviveHide = $true
     $report.checks.codingSelector = $true
     $report.checks.codingTerminalLaunch = $true
+    $report.checks.ompComposerTerminalRouting = $true
     $report.checks.codingSendAndLayout = $true
     Assert-NoBundledNode
 

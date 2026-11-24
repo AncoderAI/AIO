@@ -92,9 +92,11 @@ function terminalBridgeMethod(property: string): ((...args: never[]) => unknown)
     case 'input':
       return (...args: unknown[]) => {
         // Separate Tauri invokes are asynchronous. Preserve the order of keystrokes and paste events.
-        terminalInput = terminalInput.then(() => request('terminal:input', args)).then(() => undefined, (error) => {
+        const input = terminalInput.then(() => request<void>('terminal:input', args))
+        terminalInput = input.catch((error) => {
           console.error('AIO terminal input failed:', error)
         })
+        return input
       }
     case 'resize':
     case 'setActiveContext':

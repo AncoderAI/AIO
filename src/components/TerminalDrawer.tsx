@@ -20,6 +20,7 @@ interface TerminalDrawerProps {
   defaultHeight: number
   launches?: TerminalLaunchRequest[]
   onLaunchesConsumed(ids: string[]): void
+  onActiveOmpChange?(active: boolean): void
   onHeightChange(height: number): void
   onHide(): void
   onCloseLastTab(): void
@@ -41,6 +42,7 @@ interface TerminalViewHandle {
   clear(): void
   clearSelection(): void
   readSelection(): Pick<TerminalPromptContext, 'text' | 'truncated'>
+  submit(text: string): Promise<void>
 }
 
 interface TerminalViewProps {
@@ -58,6 +60,7 @@ interface TerminalViewProps {
 export interface TerminalDrawerHandle {
   clearSelection(): void
   readSelectionContext(): TerminalPromptContext | undefined
+  submitToOmp(text: string): Promise<void>
 }
 
 const MAX_TERMINAL_TABS = 8
@@ -114,6 +117,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const terminalIdRef = useRef<string | null>(null)
+  const runningRef = useRef(false)
   const fitRef = useRef<FitAddon | null>(null)
   const sessionPathRef = useRef(sessionPath)
   const visibleRef = useRef(visible)
@@ -137,6 +141,24 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     readSelection: () => {
       const terminal = terminalRef.current
       return terminal ? boundTerminalText(terminal.getSelection(), TERMINAL_SELECTION_MAX_CHARS) : { text: '', truncated: false }
+    },
+    submit: async (text) => {
+      const terminal = terminalRef.current
+      const id = terminalIdRef.current
+      if (!visibleRef.current || !terminal || !id || !runningRef.current || !window.prime) {
+        throw new Error(tRef.current('terminal.ompNotReady'))
+      }
+      const normalized = text.replace(/\r\n?|\n/g, '\r')
+      for (const character of normalized) {
+        const code = character.charCodeAt(0)
+        if ((code < 32 && code !== 9 && code !== 13) || (code >= 127 && code <= 159)) {
+          throw new Error(tRef.current('terminal.promptControls'))
+        }
+      }
+      const bracketed = terminal.modes.bracketedPasteMode
+      if (!bracketed && /[\r\t]/.test(normalized)) throw new Error(tRef.current('terminal.promptMultiline'))
+      const input = bracketed ? `\x1b[200~${normalized}\x1b[201~\r` : `${normalized}\r`
+      await window.prime.terminal.input(id, input)
     },
   }), [])
 
@@ -211,12 +233,13 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     const bufferedExits = new Map<string, number>()
     let processName = agent ? AGENT_LABELS[agent] : shell?.split(/[\\/]/).at(-1) ?? 'terminal'
     const announceExit = (exitCode: number) => {
+      runningRef.current = false
       terminal.writeln(`\r\n\x1b[90m${tRef.current('terminal.processExited', { code: exitCode })}\x1b[0m`)
       onStateChangeRef.current({ shellName: processName, connected: false })
     }
     const inputDisposable = terminal.onData((data) => {
       const id = terminalIdRef.current
-      if (id && window.prime) window.prime.terminal.input(id, data)
+      if (id && runningRef.current && window.prime) void window.prime.terminal.input(id, data)
     })
     const resizeDisposable = terminal.onResize(({ cols, rows }) => {
       const id = terminalIdRef.current
@@ -243,6 +266,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       window.prime.terminal.create({ cwd, ...(agent ? { agent } : { shell }), cols: terminal.cols, rows: terminal.rows }).then(({ terminalId, shell: actualShell }) => {
         if (cancelled) { void window.prime.terminal.kill(terminalId); return }
         terminalIdRef.current = terminalId
+        runningRef.current = true
         processName = actualShell.split(/[\\/]/).at(-1) ?? actualShell
         onStateChangeRef.current({ shellName: processName, connected: true })
         const initialOutput = bufferedData.get(terminalId)
@@ -285,6 +309,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       if (activeContextTimerRef.current !== undefined) window.clearTimeout(activeContextTimerRef.current)
       const id = terminalIdRef.current
       terminalIdRef.current = null
+      runningRef.current = false
       if (id && window.prime) void window.prime.terminal.kill(id)
       terminal.dispose()
       terminalRef.current = null
@@ -305,7 +330,7 @@ function createTab(number: number, shell?: string, agent?: TerminalAgent): Termi
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onHeightChange, onHide, onCloseLastTab, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onActiveOmpChange, onHeightChange, onHide, onCloseLastTab, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
   const nextNumberRef = useRef(launches?.length ? 1 : 2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
@@ -316,9 +341,12 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   const tabsRef = useRef(tabs)
   const activeTabIdRef = useRef(activeTabId)
   const onSelectionChangeRef = useRef(onSelectionChange)
+  const onActiveOmpChangeRef = useRef(onActiveOmpChange)
   tabsRef.current = tabs
   activeTabIdRef.current = activeTabId
   onSelectionChangeRef.current = onSelectionChange
+  onActiveOmpChangeRef.current = onActiveOmpChange
+  const activeOmp = tabs.find((tab) => tab.id === activeTabId)?.agent === 'omp'
 
   const currentSelection = (tabId: string): TerminalSelectionContext | undefined => {
     const tab = tabsRef.current.find((candidate) => candidate.id === tabId)
@@ -336,7 +364,18 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
       if (!tab || !value?.text) return undefined
       return { tabId, label: `${tab.shellName} ${tab.number}`, cwd, ...value }
     },
-  }), [cwd])
+    submitToOmp: async (text) => {
+      const tabId = activeTabIdRef.current
+      const tab = tabsRef.current.find((candidate) => candidate.id === tabId)
+      const terminal = viewRefs.current.get(tabId)
+      if (tab?.agent !== 'omp' || !terminal) throw new Error(t('terminal.ompNotReady'))
+      await terminal.submit(text)
+    },
+  }), [cwd, t])
+
+  useEffect(() => {
+    if (visible) onActiveOmpChangeRef.current?.(activeOmp)
+  }, [activeOmp, visible])
 
   useEffect(() => {
     onSelectionChangeRef.current?.(visible ? currentSelection(activeTabId) : undefined)

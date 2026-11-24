@@ -23,6 +23,7 @@ import { appendCapabilityRouting } from '@/lib/capability-mentions'
 import { appendTerminalContextToPrompt } from '@/lib/terminal-context'
 import { appendSessionRouting, findSessionMentions } from '@/lib/session-mentions'
 import { takeComposerDraft } from '@/lib/composer-draft'
+import { errorMessage } from '@/lib/errors'
 import { isLongRunStartRequest, isNightTaskCommand, parseNightTaskCommand, type NightTaskCommandIntent } from '@/lib/long-run-intent'
 import { messageActionForKey } from '@/lib/message-shortcuts'
 import { useComposerImages } from '@/hooks/useComposerImages'
@@ -84,6 +85,7 @@ interface ComposerProps {
   /** Queues a durable `/goal` or `/loop` task through the night-task scheduler. */
   onCreateNightTask?(input: NightTaskCreateOptions): Promise<void>
   onSend(prompt: string, images: PromptImage[], intent: PromptDeliveryIntent): Promise<void> | void
+  onSendToTerminal?(prompt: string): Promise<void>
   onStop(): Promise<void> | void
   onRemoveAnnotation?(id: string): void
   /** Called after a send that included the annotations, and by the attachment's remove control. */
@@ -156,6 +158,7 @@ export const Composer = memo(function Composer({
   nightTasksAvailable = false,
   onCreateNightTask,
   onSend,
+  onSendToTerminal,
   onStop,
   onRemoveAnnotation = noop,
   onClearAnnotations = noop,
@@ -189,8 +192,10 @@ export const Composer = memo(function Composer({
   annotationsRef.current = annotations
   const mountedRef = useRef(true)
   const enabledSkills = useMemo(() => skills.filter((skill) => skill.enabled), [skills])
+  const terminalMode = Boolean(onSendToTerminal)
 
   useEffect(() => {
+    if (terminalMode) { setMenu(null); return }
     const mentionMatch = /(?:^|\s)@([^@\n]*)$/.exec(value)
     const mentionStart = mentionMatch ? value.length - mentionMatch[1].length - 1 : -1
     const acceptedMention = acceptedMentionRef.current
@@ -202,7 +207,7 @@ export const Composer = memo(function Composer({
     )
     if (acceptedMention && !suppressAcceptedMention) acceptedMentionRef.current = null
     setMenu(value.startsWith('/') && !value.includes(' ') ? 'command' : mentionMatch && !suppressAcceptedMention ? 'mention' : null)
-  }, [value])
+  }, [terminalMode, value])
   useEffect(() => {
     setSessionReferenceIds((current) => {
       if (!current.size) return current
@@ -284,16 +289,35 @@ export const Composer = memo(function Composer({
   useEffect(() => {
     if (sendSignal === lastSendSignalRef.current) return
     lastSendSignalRef.current = sendSignal
-    void submit()
+    if (!terminalMode) void submit()
   }, [sendSignal])
 
   const submit = async (intent: PromptDeliveryIntent = 'queue', valueOverride?: string) => {
     const currentImages = imagesRef.current
     const currentUnsupportedFiles = unsupportedFilesRef.current
     const currentAnnotations = annotationsRef.current
+    const draftValue = valueOverride ?? value
+    if (onSendToTerminal) {
+      if (!draftValue.trim() || loading || disabled || submittingRef.current) return
+      if (currentImages.length || currentUnsupportedFiles.length || currentAnnotations.length || imageAttachments.hasPending()) {
+        setAttachmentError(t('composer.terminal.textOnly'))
+        return
+      }
+      setAttachmentError('')
+      setMenu(null)
+      submittingRef.current = true
+      try {
+        await onSendToTerminal(draftValue)
+        if (mountedRef.current) setValue((current) => current === draftValue ? '' : current)
+      } catch (error) {
+        if (mountedRef.current) setAttachmentError(errorMessage(error))
+      } finally {
+        submittingRef.current = false
+      }
+      return
+    }
     const currentTerminalContext = terminalSelection?.text ? getTerminalContext?.() : undefined
     const hasTerminalSelection = Boolean(currentTerminalContext?.text)
-    const draftValue = valueOverride ?? value
     const prompt = draftValue.trim() || (currentImages.length > 0
       ? (currentImages.length === 1 ? '[Attached image]' : '[Attached images]')
       : currentUnsupportedFiles.length > 0 ? (currentUnsupportedFiles.length === 1 ? '[Attached file]' : '[Attached files]')
@@ -552,7 +576,7 @@ export const Composer = memo(function Composer({
             value={value}
             disabled={disabled || loading}
             rows={2}
-            placeholder={disabled ? t('composer.placeholder.disabled') : loading ? t('composer.placeholder.loading') : submitting ? t('composer.placeholder.starting', { shortName }) : t('composer.placeholder.default', { shortName })}
+            placeholder={disabled ? t('composer.placeholder.disabled') : loading ? t('composer.placeholder.loading') : submitting ? t('composer.placeholder.starting', { shortName }) : terminalMode ? t('composer.placeholder.ompTerminal') : t('composer.placeholder.default', { shortName })}
             aria-label={t('composer.input.aria', { shortName })}
             role="combobox"
             aria-autocomplete="list"
@@ -903,7 +927,7 @@ export const Composer = memo(function Composer({
                 type="button"
                 className="send-button"
                 aria-label={t('composer.actions.sendAria')}
-                disabled={(!value.trim() && images.length === 0 && unsupportedFiles.length === 0 && annotations.length === 0 && !terminalSelection?.text) || processingImages || submitting || loading || disabled}
+                disabled={(terminalMode ? !value.trim() : !value.trim() && images.length === 0 && unsupportedFiles.length === 0 && annotations.length === 0 && !terminalSelection?.text) || processingImages || submitting || loading || disabled}
                 onClick={() => void submit()}
               >
                 <ArrowUp size={17} />
@@ -913,7 +937,7 @@ export const Composer = memo(function Composer({
         </div>
       </div>
       <p className="composer-note">
-        {isNightTaskCommand(value)
+        {terminalMode ? t('composer.note.ompTerminal') : isNightTaskCommand(value)
           ? t('composer.nightTask.sendHint')
           : canScheduleNightTasks && isLongRunStartRequest(value)
             ? t('composer.longRun.sendHint')

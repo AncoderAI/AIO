@@ -571,6 +571,7 @@ fn main() {
                                         }
                                         throw new Error(description);
                                     };
+                                    let checkedOmpComposerRoute = false;
                                     const verifyAgentTerminal = async (name, marker) => {
                                         const tab = await waitFor(() => {
                                             const active = document.querySelector('.terminal-drawer:not([hidden]) .terminal-tab.is-active');
@@ -581,6 +582,48 @@ fn main() {
                                             const output = '.terminal-drawer:not([hidden]) .terminal-surface:not([hidden]) .xterm-accessibility-tree';
                                             await waitFor(() => document.querySelector(output)?.textContent.includes('AIO-TERMINAL-' + marker),
                                                 'Incorrect process output for terminal: ' + name, 120);
+                                        }
+                                        if (marker === 'OMP' && !checkedOmpComposerRoute) {
+                                            checkedOmpComposerRoute = true;
+                                            let rpcCalls = 0;
+                                            const stopRpcProbe = await window.__TAURI__.event.listen('desktop-event', ({ payload }) => {
+                                                if (payload.event === 'smoke:omp-rpc') rpcCalls++;
+                                            });
+                                            const composer = document.querySelector('.composer');
+                                            const input = composer.querySelector('textarea');
+                                            const setDraft = (text) => {
+                                                Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, text);
+                                                input.dispatchEvent(new Event('input', { bubbles: true }));
+                                            };
+                                            const setCommand = async (text) => {
+                                                setDraft(text);
+                                                return waitFor(() => composer.querySelector('.send-button:not(:disabled)'), 'OMP composer cannot send');
+                                            };
+                                            const expectOutput = (marker) => waitFor(() => document.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden]) .xterm-accessibility-tree')?.textContent.includes(marker),
+                                                'Composer input was not executed in the active OMP terminal: ' + marker, 120);
+                                            await setCommand('echo AIO-%OS%-ENTER');
+                                            input.focus();
+                                            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+                                            await expectOutput('AIO-Windows_NT-ENTER');
+                                            await waitFor(() => input.value === '', 'Keyboard delivery did not clear the draft');
+                                            (await setCommand('echo AIO-%OS%-BUTTON')).click();
+                                            await expectOutput('AIO-Windows_NT-BUTTON');
+                                            await waitFor(() => input.value === '', 'Terminal delivery did not clear the draft');
+                                            if (rpcCalls) {
+                                                throw new Error('Terminal delivery also called OMP RPC');
+                                            }
+                                            const drawer = document.querySelector('.terminal-drawer');
+                                            const toggle = document.querySelector('button[aria-label^="Toggle terminal"],button[aria-label^="\u5207\u6362\u7ec8\u7aef"]');
+                                            toggle.click();
+                                            await waitFor(() => drawer.hidden, 'Could not hide OMP terminal for fallback test');
+                                            (await setCommand('AIO smoke ordinary composer')).click();
+                                            await waitFor(() => rpcCalls === 1,
+                                                'Hiding the OMP terminal did not return the composer to OMP RPC', 120);
+                                            await waitFor(() => input.value === 'AIO smoke ordinary composer', 'Fallback did not finish restoring its test draft', 120);
+                                            setDraft('');
+                                            toggle.click();
+                                            await expectOutput('AIO-Windows_NT-BUTTON');
+                                            stopRpcProbe();
                                         }
                                         tab.querySelector('.terminal-tab__close').click();
                                         await waitFor(() => !tab.isConnected, 'Could not close the agent terminal: ' + name);
