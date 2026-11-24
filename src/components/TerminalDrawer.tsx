@@ -31,6 +31,7 @@ interface TerminalDrawerProps {
   onLaunchesConsumed(ids: string[]): void
   onActiveAgentChange?(agent?: TerminalAgent): void
   onHeightChange(height: number): void
+  onHide(): void
   onClose(): void
   onError?(message: string): void
   onSelectionChange?(selection?: TerminalSelectionContext): void
@@ -215,10 +216,8 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     const terminal = new Terminal({
       cursorBlink: true,
       cursorStyle: 'bar',
-      // Include a CJK face. The IME composition view copies this family; a Latin-only
-      // stack makes the preedit wider than the cells and the Chinese glyphs clip.
-      fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei Mono", "Microsoft YaHei", "PingFang SC", monospace',
-      fontSize: 12.5,
+      fontFamily: '"Microsoft YaHei", "Cascadia Mono", Consolas, "PingFang SC", monospace',
+      fontSize: 14,
       lineHeight: 1.45,
       scrollback: 5000,
       allowProposedApi: false,
@@ -352,7 +351,7 @@ function createTab(number: number, launch: TerminalLaunch): TerminalTab {
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onActiveAgentChange, onHeightChange, onClose, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onActiveAgentChange, onHeightChange, onHide, onClose, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
   const nextNumberRef = useRef(2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
@@ -498,7 +497,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
           <span className="terminal-cwd" title={cwd}>{cwd?.split(/[\\/]/).at(-1) ?? t('terminal.noProject')}</span>
           <IconButton label={t('terminal.clear')} onClick={() => viewRefs.current.get(activeTabId)?.clear()}><Trash2 size={13}/></IconButton>
           <IconButton label={maximized ? t('terminal.restore') : t('terminal.maximize')} onClick={() => setMaximized((value) => !value)}>{maximized ? <Minimize2 size={13}/> : <Maximize2 size={13}/>}</IconButton>
-          <IconButton label={t('terminal.close')} onClick={onClose}><X size={14}/></IconButton>
+          <IconButton label={t('terminal.hide')} onClick={onHide}><X size={14}/></IconButton>
         </div>
       </div>
       <div className="terminal-views">
