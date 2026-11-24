@@ -156,8 +156,10 @@ try {
     }
     Invoke-LoggedNative $sevenZip @('x', $verifiedBundle, "-o$appRoot", '-y') (Join-Path $runRoot 'extract.log')
     $app = Join-Path $appRoot 'ancoder-tauri-spike.exe'
+    $terminalHost = Join-Path $appRoot 'probe-sidecar/aio-terminal-host.exe'
     $bundledNode = Join-Path $appRoot 'probe-sidecar/node.exe'
     if (-not (Test-Path -LiteralPath $app -PathType Leaf)) { throw 'App executable is missing from the bundle.' }
+    if (-not (Test-Path -LiteralPath $terminalHost -PathType Leaf)) { throw 'Terminal process host is missing from the bundle.' }
     if ((Get-FileHash -LiteralPath $bundledNode -Algorithm SHA256).Hash -ne $NodeSha256) {
         throw 'Bundled Node hash does not match the staged executable.'
     }
@@ -166,6 +168,7 @@ try {
     Invoke-LoggedNative $bundledNode @((Join-Path $PSScriptRoot 'verify-omp-metadata-worker.mjs'), (Join-Path $appRoot 'probe-sidecar/omp-metadata-worker.cjs'), (Join-Path $runRoot 'omp-worker-fixture.jsonl')) (Join-Path $runRoot 'verify-omp-worker.log')
     $report.checks.ompMetadataWorker = $true
     $report.checks.bundle = $true
+    $report.checks.terminalProcessHost = $true
 
     $report.stage = 'desktop-smoke'
     $env:Path = Join-Path $env:SystemRoot 'System32'

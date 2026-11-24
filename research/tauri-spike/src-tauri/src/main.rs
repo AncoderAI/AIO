@@ -750,7 +750,7 @@ fn main() {
                                             await waitFor(() => drawer.isConnected && drawer.hidden, 'Terminal toggle unmounted the drawer instead of hiding it');
                                             toggle.click();
                                             await waitFor(() => secondSurface && document.querySelector(terminalSurface) === secondSurface, 'Reopening replaced the active terminal surface');
-                                            const hide = drawer.querySelector('.terminal-actions button:last-child');
+                                            const hide = drawer.querySelector('.terminal-actions button[aria-label="Hide terminal panel"], .terminal-actions button[aria-label="\u9690\u85cf\u7ec8\u7aef\u9762\u677f"]');
                                             hide.click();
                                             await waitFor(() => drawer.isConnected && drawer.hidden, 'The panel close button did not hide the drawer');
                                             toggle.click();
@@ -776,7 +776,7 @@ fn main() {
                                             await waitFor(() => exitedTerminals.has(firstId) && drawer.querySelectorAll('[role="tab"]').length === 1,
                                                 'Closing the first tab did not stop only its shell', 120);
                                             if (exitedTerminals.has(secondId)) throw new Error('Closing the first tab also stopped the second shell');
-                                            tabs[1].nextElementSibling.click();
+                                            drawer.querySelector('.terminal-actions button[aria-label="Close terminal"], .terminal-actions button[aria-label="\u5173\u95ed\u7ec8\u7aef"]').click();
                                             await waitFor(() => exitedTerminals.has(secondId) && !drawer.isConnected, 'Closing the last tab did not stop its shell', 120);
                                         } finally {
                                             stopData();

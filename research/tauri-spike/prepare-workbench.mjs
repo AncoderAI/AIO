@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process'
 import { copyFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { build as viteBuild } from 'vite'
 
@@ -9,6 +11,14 @@ const esbuild = require(require.resolve('esbuild', {
   paths: [dirname(require.resolve('vite/package.json'))],
 }))
 const local = (filename) => fileURLToPath(new URL(filename, import.meta.url))
+const execFileAsync = promisify(execFile)
+
+if (process.platform === 'win32') {
+  const terminalHost = local('terminal-host/')
+  const terminalHostTarget = join(terminalHost, 'target')
+  await execFileAsync('cargo', ['build', '--release', '--locked', '--target-dir', terminalHostTarget], { cwd: terminalHost, windowsHide: true })
+  await copyFile(join(terminalHostTarget, 'release/aio-terminal-host.exe'), local('sidecar/aio-terminal-host.exe'))
+}
 
 await viteBuild({ configFile: local('workbench-vite.config.ts') })
 await copyFile(local('ui/preview-fixture.html'), local('workbench-dist/preview-fixture.html'))

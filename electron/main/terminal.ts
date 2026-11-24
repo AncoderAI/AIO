@@ -106,6 +106,7 @@ export class TerminalService {
     private readonly authorizeCwd: (cwd: string) => Promise<string>,
     private readonly configuredShell: () => string,
     private readonly authorizeSessionPath: (path: string) => Promise<string> = async (path) => canonicalSessionPath(path),
+    private readonly terminalHost?: string,
   ) {}
 
   validateShell(value: unknown): string {
@@ -138,11 +139,15 @@ export class TerminalService {
     const shell = program?.executable ?? this.validateShell(options.shell ?? this.configuredShell())
     const cols = options.cols === undefined ? 100 : requireInteger(options.cols, 'cols', 2, 1_000)
     const rows = options.rows === undefined ? 30 : requireInteger(options.rows, 'rows', 1, 1_000)
-    const childEnv = safeChildEnvironment({ TERM: 'xterm-256color', COLORTERM: 'truecolor' }, { interactive: true })
+    const childEnv = safeChildEnvironment({
+      TERM: 'xterm-256color', COLORTERM: 'truecolor',
+      // Also keep Claude attached when the user launches it from a plain shell.
+      ...(process.platform === 'win32' ? { CLAUDE_CODE_DISABLE_AGENT_VIEW: '1' } : {}),
+    }, { interactive: true })
     const environment = program ? executableChildEnvironment(shell, childEnv) : childEnv
     const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
     // The bundled ConPTY closes its handles without a separate console attachment probe.
-    const spawnTerminal = (args: string[], currentCols: number, currentRows: number) => pty.spawn(shell, args, {
+    const spawnTerminal = (args: string[], currentCols: number, currentRows: number) => pty.spawn(this.terminalHost ?? shell, this.terminalHost ? [shell, ...args] : args, {
       cwd, cols: currentCols, rows: currentRows, name: 'xterm-256color', env,
       ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
     })
@@ -304,6 +309,21 @@ export class TerminalService {
     if (owned.flushTimer) { clearTimeout(owned.flushTimer); owned.flushTimer = undefined }
     this.flushOutput(id, owned)
     if (owned.exited) return
+    if (this.terminalHost && process.platform === 'win32') {
+      // The bundled ConPTY terminates the host by handle. Windows then closes
+      // its private job, including children whose original parent has exited.
+      const exited = new Promise<boolean>((resolve) => {
+        const listener = owned.terminal.onExit(() => finish(true))
+        const timer = setTimeout(() => finish(false), 2_000)
+        function finish(result: boolean) {
+          clearTimeout(timer)
+          listener.dispose()
+          resolve(result)
+        }
+        try { owned.terminal.kill() } catch { finish(false) }
+      })
+      if (await exited || owned.exited) return
+    }
     // Shell children can detach from the process group, so signal a snapshot of
     // the descendant tree alongside the group at every rung.
     const descendants = await processTree(owned.terminal.pid)

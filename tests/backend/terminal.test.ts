@@ -1,4 +1,4 @@
-import { accessSync, constants, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { WebContents } from 'electron'
@@ -34,6 +34,42 @@ describe('TerminalService', () => {
       // Output after the reset comes from the newly spawned process.
       await vi.waitFor(() => expect(output().split('\x1bc')[1]).toBeTruthy(), 4_000)
       expect(owner.send.mock.calls.some(([channel]) => channel === 'terminal:exit')).toBe(false)
+    } finally {
+      await service.kill(owner, terminalId)
+    }
+  }, 15_000)
+
+  it.skipIf(process.platform !== 'win32')('stops a Windows terminal and its detached child process on close', async () => {
+    const cwd = process.cwd()
+    const owner = { id: 38, isDestroyed: () => false, send: vi.fn() }
+    const service = new TerminalService(async () => cwd, () => testShell)
+    const fixtureDir = mkdtempSync(join(tmpdir(), 'prime-work-pty-tree-')); dirs.push(fixtureDir)
+    const fixture = join(fixtureDir, 'process-tree.cjs')
+    writeFileSync(fixture, `
+      const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        detached: true, windowsHide: true, stdio: 'ignore',
+      })
+      console.log(['AIO_OWNED', process.pid, child.pid, process.env.CLAUDE_CODE_DISABLE_AGENT_VIEW].join(' '))
+      setInterval(() => {}, 1000)
+    `)
+    const { terminalId } = await service.create(owner, { cwd }, {
+      executable: process.execPath,
+      args: [fixture],
+      label: 'Claude Code',
+    })
+    try {
+      const [rootPid, childPid] = await vi.waitFor(() => {
+        const output = owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
+          .map(([, event]) => event.data).join('')
+        const pids = /AIO_OWNED (\d+) (\d+) 1/.exec(output)
+        expect(pids, output).not.toBeNull()
+        return [Number(pids![1]), Number(pids![2])]
+      }, 4_000)
+      expect(await service.kill(owner, terminalId)).toBe(true)
+      await vi.waitFor(() => {
+        expect(() => process.kill(rootPid, 0)).toThrow()
+        expect(() => process.kill(childPid, 0)).toThrow()
+      }, 4_000)
     } finally {
       await service.kill(owner, terminalId)
     }

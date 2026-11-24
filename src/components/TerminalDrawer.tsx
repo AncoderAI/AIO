@@ -1,4 +1,4 @@
-import { Maximize2, Minimize2, Plus, Terminal as TerminalIcon, Trash2, X } from 'lucide-react'
+import { ChevronDown, Maximize2, Minimize2, Plus, Terminal as TerminalIcon, Trash2, X } from 'lucide-react'
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -501,7 +501,8 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
           <span className="terminal-cwd" title={cwd}>{cwd?.split(/[\\/]/).at(-1) ?? t('terminal.noProject')}</span>
           <IconButton label={t('terminal.clear')} onClick={() => viewRefs.current.get(activeTabId)?.clear()}><Trash2 size={13}/></IconButton>
           <IconButton label={maximized ? t('terminal.restore') : t('terminal.maximize')} onClick={() => setMaximized((value) => !value)}>{maximized ? <Minimize2 size={13}/> : <Maximize2 size={13}/>}</IconButton>
-          <IconButton label={t('terminal.hide')} onClick={onHide}><X size={14}/></IconButton>
+          <IconButton label={t('terminal.hide')} onClick={onHide}><ChevronDown size={14}/></IconButton>
+          <IconButton label={t('terminal.close')} onClick={() => closeTerminal(activeTabId)}><X size={14}/></IconButton>
         </div>
       </div>
       <div className="terminal-views">

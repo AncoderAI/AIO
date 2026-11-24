@@ -30,20 +30,32 @@ if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) { throw 'Could not f
 
 $portableName = $setup.Name -replace '-setup\.exe$', '-portable.exe'
 $portablePath = Join-Path $setup.DirectoryName $portableName
-$stagingName = '.aio-portable-' + [guid]::NewGuid().ToString('N')
+$buildId = [guid]::NewGuid().ToString('N')
+$stagingName = '.aio-portable-' + $buildId
 $staging = New-Item -ItemType Directory -Path (Join-Path $setup.DirectoryName $stagingName)
 try {
     $payload = Join-Path $staging.FullName 'payload'
     & $sevenZip x $setup.FullName 'ancoder-tauri-spike.exe' 'probe-sidecar\*' "-o$payload" -y
     if ($LASTEXITCODE -ne 0) { throw 'Could not extract the AIO application from the installer.' }
-    foreach ($file in @('ancoder-tauri-spike.exe', 'probe-sidecar/node.exe', 'probe-sidecar/workbench-service.cjs', 'probe-sidecar/node_modules/node-pty/package.json')) {
+    foreach ($file in @('ancoder-tauri-spike.exe', 'probe-sidecar/aio-terminal-host.exe', 'probe-sidecar/node.exe', 'probe-sidecar/workbench-service.cjs', 'probe-sidecar/node_modules/node-pty/package.json')) {
         if (-not (Test-Path -LiteralPath (Join-Path $payload $file) -PathType Leaf)) { throw "Missing portable payload file $file." }
     }
     $temporaryExe = Join-Path $staging.FullName $portableName
     $icon = Join-Path $PSScriptRoot 'src-tauri/icons/icon.ico'
     & $makensis "/DAIO_PAYLOAD=$payload" "/DAIO_OUTPUT=$temporaryExe" "/DAIO_ICON=$icon" (Join-Path $PSScriptRoot 'portable-windows.nsi')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $temporaryExe -PathType Leaf)) { throw 'Could not build the portable AIO executable.' }
-    Move-Item -LiteralPath $temporaryExe -Destination $portablePath -Force
+    if (Test-Path -LiteralPath $portablePath -PathType Leaf) {
+        try {
+            [IO.File]::Replace($temporaryExe, $portablePath, (Join-Path $staging.FullName 'previous-portable.exe'))
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            # Windows can lock the existing portable executable while it runs.
+            $alternateName = $portableName -replace '-portable\.exe$', ('-' + $buildId.Substring(0, 8) + '-portable.exe')
+            $portablePath = Join-Path $setup.DirectoryName $alternateName
+            Move-Item -LiteralPath $temporaryExe -Destination $portablePath
+        }
+    } else {
+        Move-Item -LiteralPath $temporaryExe -Destination $portablePath
+    }
 } finally {
     $resolvedStaging = Resolve-Path -LiteralPath $staging.FullName
     if ($resolvedStaging.Path -eq (Join-Path $setup.DirectoryName $stagingName)) {

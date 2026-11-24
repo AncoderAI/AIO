@@ -63,6 +63,7 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
     (cwd) => authorizedCwd(context, cwd),
     () => context.store.getSettings().terminalShell,
     (path) => context.sessions.requireSessionPath(path),
+    resolve(__dirname, 'aio-terminal-host.exe'),
   )
   return context.terminals
 }

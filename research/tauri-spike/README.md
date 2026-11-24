@@ -6,6 +6,8 @@
 
 原型的应用标识为 `ai.ancoder.work.spike`。它使用固定的外部页面和终端命令，覆盖迁移计划 M1 的三个起点。通过私有标准输入输出与随包 Node 握手，在原生 PTY 上读取输出并调整尺寸，以及在主窗口内创建和隐藏独立 WebView。
 
+终端工具栏的向下箭头会隐藏面板，当前任务继续运行。点击标签页或工具栏上的 `×` 会关闭该终端，结束它启动的 OMP、Claude Code、Codex 及其子进程。其他终端标签可以继续使用。
+
 ## 本机编译
 
 准备与构建机系统及架构相符的 Node 可执行文件。下载制品使用可信来源的 SHA-256。Windows 的预备脚本也从仓库已安装的依赖中复制与本机构建架构匹配的 `node-pty` 和许可证。以下命令在仓库根目录执行：
@@ -26,7 +28,7 @@ cargo build --locked --manifest-path research/tauri-spike/src-tauri/Cargo.toml -
 
 准备好上节所需的 Node 和 `node-pty` 资源后，从仓库根目录运行 `powershell -NoProfile -File .\research\tauri-spike\package-windows.ps1`。需要在 PATH 中提供 `7z.exe`。构建会在 `src-tauri/target/release/bundle/nsis/` 同时生成 `AIO_<版本>_<架构>-setup.exe` 和 `AIO_<版本>_<架构>-portable.exe`。
 
-双击绿色版 EXE 即可启动。它会把程序和 Node 终端组件解包到临时目录，在 AIO 退出后清理。应用设置仍保存在 Windows 用户数据目录。系统需要安装 WebView2 Runtime。已生成安装包时，可以用 `-Installer <安装包路径>` 单独生成同一构建的绿色版。
+双击绿色版 EXE 即可启动。它会把程序和 Node 终端组件解包到临时目录，在 AIO 退出后清理。应用设置仍保存在 Windows 用户数据目录。系统需要安装 WebView2 Runtime。已生成安装包时，可以用 `-Installer <安装包路径>` 单独生成同一构建的绿色版。旧绿色版正在运行并锁定文件时，新版会以带后缀的文件名生成。
 
 ## Windows 自动验证
 

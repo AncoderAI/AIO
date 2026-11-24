@@ -74,6 +74,12 @@ describe('app keyboard shortcuts lifecycle', () => {
       expect(tabs()[0]).toBe(first)
       expect(tabs()[1].textContent).toContain('OMP')
       expect(tabs()[1].getAttribute('aria-selected')).toBe('true')
+
+      const actions = container.querySelector('.terminal-actions')!
+      const close = actions.querySelector<HTMLButtonElement>('[aria-label="关闭终端"], [aria-label="Close terminal"]')!
+      await act(async () => close.click())
+      expect(tabs()).toEqual([first])
+      expect(first.getAttribute('aria-selected')).toBe('true')
     } finally {
       await act(async () => root.unmount())
       container.remove()
