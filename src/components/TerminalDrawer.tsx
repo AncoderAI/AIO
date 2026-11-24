@@ -15,6 +15,7 @@ export interface TerminalLaunch {
   workspaceGeneration: number
   sessionPath?: string
   agent?: TerminalAgent
+  fresh?: boolean
 }
 
 interface TerminalDrawerProps {
@@ -61,6 +62,7 @@ interface TerminalViewProps {
   sessionPath?: string
   shell?: string
   agent?: TerminalAgent
+  fresh?: boolean
   label: string
   visible: boolean
   onStateChange(state: Pick<TerminalTab, 'shellName' | 'connected'>): void
@@ -123,7 +125,7 @@ function readTerminalContent(terminal: Terminal): { content: string; contentTrun
   return { content: bounded.text, contentTruncated: bounded.truncated }
 }
 
-const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, sessionPath, shell, agent, label, visible, onStateChange, onSelectionChange, onError }, ref) {
+const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, sessionPath, shell, agent, fresh, label, visible, onStateChange, onSelectionChange, onError }, ref) {
   const { t } = useI18n()
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
@@ -220,7 +222,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       // stack makes the preedit wider than the cells and the Chinese glyphs clip.
       fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei Mono", "Microsoft YaHei", "PingFang SC", monospace',
       fontSize: 16,
-      lineHeight: 1.45,
+      lineHeight: 1.35,
       scrollback: 5000,
       allowProposedApi: false,
       // screenReaderMode leaves keydown uncancelled, so a Chinese IME commits the
@@ -285,7 +287,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
         if (event.terminalId === terminalIdRef.current) announceExit(event.exitCode)
         else if (!terminalIdRef.current) bufferedExits.set(event.terminalId, event.exitCode)
       })
-      window.prime.terminal.create({ cwd, ...(agent ? { agent } : { shell }), cols: terminal.cols, rows: terminal.rows }).then(({ terminalId, shell: actualShell }) => {
+      window.prime.terminal.create({ cwd, ...(agent ? { agent, ...(fresh ? { fresh } : {}) } : { shell }), cols: terminal.cols, rows: terminal.rows }).then(({ terminalId, shell: actualShell }) => {
         if (cancelled) { void window.prime.terminal.kill(terminalId); return }
         terminalIdRef.current = terminalId
         runningRef.current = true
@@ -337,7 +339,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       terminalRef.current = null
       fitRef.current = null
     }
-  }, [cwd, shell, agent])
+  }, [cwd, shell, agent, fresh])
 
   return <div className="terminal-surface" ref={containerRef} hidden={!visible}/>
 })
@@ -511,6 +513,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
             sessionPath={tab.launch.sessionPath ?? (tab.launch.workspaceGeneration === workspaceGeneration ? sessionPath : undefined)}
             shell={tab.agent ? undefined : tab.launch.shell}
             agent={tab.agent}
+            fresh={tab.launch.fresh}
             label={`${tab.shellName} ${tab.number}`}
             visible={visible && tab.id === activeTabId}
             onStateChange={(state) => updateTab(tab.id, state)}

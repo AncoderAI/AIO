@@ -39,6 +39,48 @@ afterEach(() => {
 })
 
 describe('app keyboard shortcuts lifecycle', () => {
+  it('opens a fresh OMP terminal when starting a new session from an active OMP terminal', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
+    const tauriWindow = window as typeof window & { __TAURI__?: unknown }
+    tauriWindow.__TAURI__ = {
+      core: { invoke: async () => ({ claude: { available: false }, codex: { available: false } }) },
+      event: { listen: async () => () => undefined },
+    }
+    const container = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(container)
+    const tabs = () => [...container.querySelectorAll<HTMLButtonElement>('.terminal-tab [role="tab"]')]
+    try {
+      await act(async () => { root.render(<App />) })
+      await vi.waitFor(async () => {
+        await act(async () => undefined)
+        expect(container.querySelector('.app-shell[data-ready="true"]')).not.toBeNull()
+      })
+      const picker = container.querySelector<HTMLButtonElement>('[data-testid="coding-runtime-select"] button')!
+      await act(async () => picker.click())
+      const omp = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+        .find((option) => option.textContent?.trim() === 'OMP')!
+      await act(async () => omp.click())
+      await vi.waitFor(async () => {
+        await act(async () => undefined)
+        expect(tabs()).toHaveLength(1)
+      })
+      const first = tabs()[0]
+      expect(first.textContent).toContain('OMP')
+      expect(first.getAttribute('aria-selected')).toBe('true')
+
+      await act(async () => container.querySelector<HTMLButtonElement>('.sidebar__new-session')!.click())
+
+      await vi.waitFor(() => expect(tabs()).toHaveLength(2))
+      expect(tabs()[0]).toBe(first)
+      expect(tabs()[1].textContent).toContain('OMP')
+      expect(tabs()[1].getAttribute('aria-selected')).toBe('true')
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
+      delete tauriWindow.__TAURI__
+    }
+  })
+
   it('preserves the terminal surface across project clicks, settings and toggling visibility', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
     const container = document.body.appendChild(document.createElement('div'))

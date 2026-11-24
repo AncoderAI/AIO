@@ -69,8 +69,9 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 
 const terminalAgentLabels: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
 
-async function resolveTerminalAgent(context: ServiceContext, agent: unknown): Promise<TerminalProgram> {
+async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown): Promise<TerminalProgram> {
   if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
+  if (fresh !== undefined && typeof fresh !== 'boolean') throw new TypeError('Invalid fresh terminal option')
   const label = terminalAgentLabels[agent]
   if (context.smoke && !context.liveCli) {
     const executable = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
@@ -79,7 +80,10 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown): Pr
   if (agent === 'omp' && !context.discovery.executable('omp')) await context.discovery.refresh()
   const executable = agent === 'omp' ? context.discovery.executable('omp') : await context.coding.resolveExecutable(agent)
   if (!executable) throw new Error(`${label} CLI is not installed or configured`)
-  return { executable, args: agent === 'claude' ? ['--continue'] : [], label }
+  if (agent === 'claude' && !fresh) {
+    return { executable, args: ['--continue'], label, retryWithoutArgsOnExit: 'No conversation found to continue' }
+  }
+  return { executable, args: [], label }
 }
 
 function requireRequest(value: unknown): WireRequest {
@@ -274,8 +278,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'terminal:create': {
       const service = await terminalService(context)
       if (!isRecord(first) || first.agent === undefined) return service.create(terminalOwner, first)
-      const { agent, ...options } = first
-      return service.create(terminalOwner, options, await resolveTerminalAgent(context, agent))
+      const { agent, fresh, ...options } = first
+      return service.create(terminalOwner, options, await resolveTerminalAgent(context, agent, fresh))
     }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
     case 'terminal:input': {

@@ -191,13 +191,14 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
   }
   const newSession = (requestedProject?: ProjectRecord) => {
     const { bridge, initialized, layout, settingsState, activeProject, workspace, setView, setPaletteOpen } = getDeps()
-    if (!initialized) return
+    if (!initialized) return false
     const project = newSessionProject(requestedProject, workspace.workspaceRef.current.project, activeProject)
-    if (!project) return
+    if (!project) return false
     if (layout.compactLayout) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
     workspace.activateWorkspace(project)
     if (!bridge) workspace.setMessages([])
     setView('session'); setPaletteOpen(false)
+    return true
   }
   const navigate = (nextView: WorkspaceView) => {
     const { layout, settingsState, setView, setPaletteOpen } = getDeps()

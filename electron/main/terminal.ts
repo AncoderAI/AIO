@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, isAbsolute, join } from 'node:path'
 import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { promisify, stripVTControlCharacters } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import * as pty from 'node-pty'
 import type { TerminalActiveContext, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
@@ -19,6 +19,7 @@ export interface TerminalProgram {
   executable: string
   args: string[]
   label: string
+  retryWithoutArgsOnExit?: string
 }
 
 interface OwnedTerminal {
@@ -141,23 +142,46 @@ export class TerminalService {
     const environment = program ? executableChildEnvironment(shell, childEnv) : childEnv
     const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
     // The bundled ConPTY closes its handles without a separate console attachment probe.
-    const terminal = pty.spawn(shell, program?.args ?? shellArguments(shell), {
-      cwd, cols, rows, name: 'xterm-256color', env,
+    const spawnTerminal = (args: string[], currentCols: number, currentRows: number) => pty.spawn(shell, args, {
+      cwd, cols: currentCols, rows: currentRows, name: 'xterm-256color', env,
       ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
     })
+    const terminal = spawnTerminal(program?.args ?? shellArguments(shell), cols, rows)
     if (owner.isDestroyed()) { try { terminal.kill() } catch { /* owner closed during spawn */ }; throw new Error('Terminal owner was closed') }
     const terminalId = randomUUID()
     const owned: OwnedTerminal = { terminal, owner, ownerId: owner.id, cwd, shell, sessionPath, outputWindowStartedAt: Date.now(), outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, terminating: false, exited: false }
     this.terminals.set(terminalId, owned)
-    terminal.onData((data) => this.forwardOutput(terminalId, owned, data))
-    terminal.onExit(({ exitCode, signal }) => {
+    const finish = ({ exitCode, signal }: { exitCode: number; signal?: number }) => {
       owned.exited = true
       this.terminals.delete(terminalId)
       this.removeActive(terminalId, owned)
       if (owned.flushTimer) clearTimeout(owned.flushTimer)
       this.flushOutput(terminalId, owned)
       if (!owner.isDestroyed()) { try { owner.send('terminal:exit', { terminalId, exitCode, signal } satisfies TerminalExitEvent) } catch { /* renderer exited */ } }
-    })
+    }
+    const watch = (child: pty.IPty, retryMessage?: string) => {
+      let recentOutput = ''
+      const dataListener = child.onData((data) => {
+        if (retryMessage) recentOutput = (recentOutput + data).slice(-4096)
+        this.forwardOutput(terminalId, owned, data)
+      })
+      child.onExit((event) => {
+        dataListener.dispose()
+        if (retryMessage && event.exitCode === 1 && !owned.terminating && !owner.isDestroyed()
+          && stripVTControlCharacters(recentOutput).split(/[\r\n]+/).some((line) => line.trim() === retryMessage)) {
+          try {
+            owned.terminal = spawnTerminal([], child.cols, child.rows)
+            this.forwardOutput(terminalId, owned, '\x1bc')
+            watch(owned.terminal)
+            return
+          } catch (error) {
+            this.forwardOutput(terminalId, owned, `\r\n${error instanceof Error ? error.message : String(error)}\r\n`)
+          }
+        }
+        finish(event)
+      })
+    }
+    watch(terminal, program?.retryWithoutArgsOnExit)
     return { terminalId, shell: program?.label ?? shell }
   }
 

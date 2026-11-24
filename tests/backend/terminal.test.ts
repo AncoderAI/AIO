@@ -17,6 +17,28 @@ const waitFor = async (predicate: () => boolean, timeout = 4_000) => {
 }
 
 describe('TerminalService', () => {
+  it('restarts a missing Claude conversation in the same terminal', async () => {
+    const cwd = process.cwd()
+    const owner = { id: 39, isDestroyed: () => false, send: vi.fn() }
+    const service = new TerminalService(async () => cwd, () => testShell)
+    const message = 'No conversation found to continue'
+    const { terminalId } = await service.create(owner, { cwd }, {
+      executable: process.execPath,
+      args: ['-e', `console.error(${JSON.stringify(message)}); process.exitCode = 1`],
+      label: 'Claude Code',
+      retryWithoutArgsOnExit: message,
+    })
+    const output = () => owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
+      .map(([, event]) => event.data).join('')
+    try {
+      // Output after the reset comes from the newly spawned process.
+      await vi.waitFor(() => expect(output().split('\x1bc')[1]).toBeTruthy(), 4_000)
+      expect(owner.send.mock.calls.some(([channel]) => channel === 'terminal:exit')).toBe(false)
+    } finally {
+      await service.kill(owner, terminalId)
+    }
+  }, 15_000)
+
   it('publishes only the active terminal snapshot for its session', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'prime-work-pty-context-')); dirs.push(cwd)
     const owner = { id: 40, isDestroyed: () => false, send: vi.fn() } as unknown as WebContents

@@ -23,7 +23,7 @@ interface CodingCliPanelProps {
   cwd?: string
   selected: CodingChoice
   onSelect(choice: CodingChoice): void
-  onLaunch?(choice: CodingChoice): void
+  onLaunch?(choice: CodingChoice, fresh?: boolean): void
   onSendToTerminal?(prompt: string): Promise<void>
   renderOmp(picker: ReactNode, visible: boolean): ReactNode
   onError(error: unknown): void
@@ -326,7 +326,12 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
         }} />
         <div className="composer__footer">
           <div className="composer__controls">
-            <IconButton label={copy.newSession} onClick={() => { setActiveId(null); setPrompt('') }}>
+            <IconButton label={copy.newSession} disabled={!cwd || sending || rpcRunning} onClick={() => {
+              setActiveId(null)
+              setPrompt('')
+              setRequestError('')
+              onLaunch?.(provider, true)
+            }}>
               <Plus size={17} />
             </IconButton>
             {picker}

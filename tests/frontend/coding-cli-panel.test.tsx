@@ -31,6 +31,7 @@ describe('CodingCliPanel', () => {
     let resolveSend!: (session: CodingSession) => void
     let sendCount = 0
     const sendResult = new Promise<CodingSession>((resolve) => { resolveSend = resolve })
+    const launch = vi.fn()
     const invoke = vi.fn(async (_command: string, input?: Record<string, unknown>) => {
       const channel = input?.channel
       if (channel === 'coding:status') return { claude: { available: true }, codex: { available: false } }
@@ -52,7 +53,7 @@ describe('CodingCliPanel', () => {
 
     function Harness() {
       const [choice, setChoice] = useState<CodingChoice>('omp')
-      return <I18nProvider preference="en"><CodingCliPanel cwd="C:/project" selected={choice} onSelect={setChoice} renderOmp={(picker, visible) => <div hidden={!visible}><p>OMP view</p><button type="button">+</button>{picker}</div>} onError={vi.fn()} /></I18nProvider>
+      return <I18nProvider preference="en"><CodingCliPanel cwd="C:/project" selected={choice} onSelect={setChoice} onLaunch={launch} renderOmp={(picker, visible) => <div hidden={!visible}><p>OMP view</p><button type="button">+</button>{picker}</div>} onError={vi.fn()} /></I18nProvider>
     }
 
     await act(async () => root.render(<Harness />))
@@ -69,13 +70,16 @@ describe('CodingCliPanel', () => {
     expect(options[2].textContent).toContain('Codex')
     expect(options.map((option) => option.disabled)).toEqual([false, false, true])
     await act(async () => options[1].click())
+    expect(launch).toHaveBeenLastCalledWith('claude')
     expect(document.querySelector('.coding-cli-composer [data-testid="coding-runtime-select"]')?.previousElementSibling?.getAttribute('aria-label')).toBe('New conversation')
     expect(container.textContent).toContain('Start a new conversation')
     expect(container.textContent).not.toContain('previous result')
     const sessionPicker = document.querySelector<HTMLSelectElement>('.coding-cli-panel__header select')!
     await act(async () => { sessionPicker.value = 'previous'; sessionPicker.dispatchEvent(new Event('change', { bubbles: true })) })
     expect(container.textContent).toContain('previous result')
-    await act(async () => { sessionPicker.value = ''; sessionPicker.dispatchEvent(new Event('change', { bubbles: true })) })
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="New conversation"]')!.click())
+    expect(launch).toHaveBeenLastCalledWith('claude', true)
+    expect(sessionPicker.value).toBe('')
     expect(container.textContent).not.toContain('previous result')
     const textarea = document.querySelector<HTMLTextAreaElement>('.coding-cli-composer textarea')!
     await act(async () => {

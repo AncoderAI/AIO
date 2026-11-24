@@ -525,29 +525,32 @@ export default function App() {
     setTerminalSelection(undefined)
     setTerminalAgent(undefined)
   }, [])
-  const resolveTerminalLaunch = useCallback(async (agent?: CodingChoice): Promise<TerminalLaunch | undefined> => {
-    if (!activeProject || !activeCwd) {
+  const resolveTerminalLaunch = useCallback(async (agent?: CodingChoice, fresh?: boolean): Promise<TerminalLaunch | undefined> => {
+    const current = workspace.workspaceRef.current
+    const project = fresh ? current.project ?? activeProject : activeProject
+    const cwd = fresh ? current.cwd ?? activeCwd : activeCwd
+    if (!project || !cwd) {
       if (agent) reportError(t('terminal.noProject'))
       return undefined
     }
-    if (activeProject.inferred) {
-      const generation = workspace.workspaceRef.current.generation
-      try { await grantProject(activeProject) } catch (error) { reportError(error); return undefined }
-      if (workspace.workspaceRef.current.generation !== generation) return undefined
+    if (project.inferred) {
+      try { await grantProject(project) } catch (error) { reportError(error); return undefined }
+      if (workspace.workspaceRef.current.generation !== current.generation) return undefined
     }
     return {
-      cwd: activeCwd,
+      cwd,
       shell: agent ? undefined : settingsState.settings.terminalShell,
-      workspaceGeneration: workspace.workspaceGeneration,
-      sessionPath: activeTerminalSessionPath,
+      workspaceGeneration: fresh ? current.generation : workspace.workspaceGeneration,
+      sessionPath: fresh ? undefined : activeTerminalSessionPath,
       agent,
+      fresh,
     }
   }, [activeCwd, activeProject, activeTerminalSessionPath, grantProject, reportError, settingsState.settings.terminalShell, t, workspace.workspaceGeneration, workspace.workspaceRef])
-  const openTerminal = useCallback(async (agent?: CodingChoice) => {
+  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean) => {
     if (openingTerminalRef.current) return
     openingTerminalRef.current = true
     try {
-      const launch = await resolveTerminalLaunch(agent)
+      const launch = await resolveTerminalLaunch(agent, fresh)
       if (!launch) return
       // A later project click must not replace this launch. New agent tabs are
       // appended, and each tab keeps the cwd it was opened with.
@@ -562,6 +565,16 @@ export default function App() {
       openingTerminalRef.current = false
     }
   }, [resolveTerminalLaunch, terminalLaunch])
+  const startNewSession = useStableCallback(async (project?: ProjectRecord) => {
+    if (!initialized) return
+    if (!newSession(project)) {
+      if (!await addProject()) return
+      setPaletteOpen(false)
+    }
+    if (codingSelectorAvailable && (codingChoice !== 'omp' || ompTerminalActive)) {
+      await openTerminal(codingChoice, true)
+    }
+  })
   const toggleTerminal = useCallback(async () => {
     if (terminalLaunch) {
       setTerminalOpen((open) => !open)
@@ -576,7 +589,7 @@ export default function App() {
     onSelectProject: selectProject,
     onSelectSession: selectSession,
     onNavigate: navigate,
-    onNewSession: newSession,
+    onNewSession: startNewSession,
     onAddProject: () => { void addProject() },
     onRemoveProject: (project) => { void removeProject(project) },
     onClose: toggleSidebar,
@@ -587,7 +600,7 @@ export default function App() {
 
   const onAppKeyDown = useStableCallback(createAppKeydownHandler({
     'open-palette': () => setPaletteOpen(true),
-    'new-session': () => newSession(),
+    'new-session': () => { void startNewSession() },
     'open-browser': () => openBrowser(),
     'toggle-sidebar': () => toggleSidebar(),
     'toggle-terminal': () => { void toggleTerminal() },
@@ -647,7 +660,7 @@ export default function App() {
         <div ref={layout.sessionWorkspaceRef} className="conversation-column">
           {view === 'session' ? <main className="conversation-pane">
             <CodingCliPanel enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={setCodingChoice}
-              onLaunch={(agent) => { void openTerminal(agent) }} onSendToTerminal={terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
+              onLaunch={(agent, fresh) => { void openTerminal(agent, fresh) }} onSendToTerminal={terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
               onError={reportError} renderOmp={(runtimePicker, visible) => (
             <div className="omp-conversation-runtime" hidden={!visible}>
             <Suspense fallback={<LoadingPanel label="conversation" />}><Transcript key={workspace.activeSessionId ?? 'new-session'} messages={workspace.messages} git={git} harness={activeHarness} loading={workspace.loadingSession} active={busy || activeSession?.status === 'running'} showReasoning={settingsState.settings.showReasoningSummaries} showTools={settingsState.settings.showToolCalls} onOpenChanges={openChanges} onSuggestion={(prompt) => { void sendPrompt(prompt).catch(() => undefined) }} suggestionsDisabled={!activeProject || workspace.loadingSession || submitting} showPinnedChanges={false} bottomDockHasChanges={Boolean(git.files.length && settingsState.settings.showFileChangesPopup && !changesCardDismissed)} queuedMessageCount={queuedMessages.length} onOpenSessionReference={(sessionId, harness) => { const session = sessions.find((candidate) => candidate.id === sessionId && candidate.harness === harness && !candidate.archived && candidate.depth === 0); if (session) void selectSession(session); else setToast(t('app.toast.referencedSessionUnavailable')) }} skills={pluginSkills.skills} /></Suspense>
@@ -683,7 +696,7 @@ export default function App() {
           {view === 'session' && inspectorVisible ? <button type="button" className="panel-scrim panel-scrim--inspector" aria-label={t('app.closeInspectorAria')} onClick={toggleInspector} /> : null}
       </div></div>
     </div>
-    {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={newSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} onVaultDemo={() => { void sendPrompt(ANCODER_VAULT_DEMO_PROMPT).catch(() => undefined) }} platform={platform} /></Suspense> : null}
+    {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={startNewSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} onVaultDemo={() => { void sendPrompt(ANCODER_VAULT_DEMO_PROMPT).catch(() => undefined) }} platform={platform} /></Suspense> : null}
     {extension.extensionUi ? <Suspense fallback={<LoadingPanel label="request" />}><ExtensionUiModal request={extension.extensionUi.request} onRespond={(response) => void extension.respondToExtensionUi(response)} platform={platform} /></Suspense> : null}
     {meta && initialized && !settingsState.settings.onboardingCompleted ? (
       <Suspense fallback={null}>
