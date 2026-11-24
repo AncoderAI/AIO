@@ -220,7 +220,7 @@ describe('harness-aware IPC routing', () => {
     expect(harness.services.plugins.readSkillDocument).toHaveBeenCalledWith('/repo/skills/reviewer/SKILL.md')
   })
 
-  it('routes session file operations and disposes browser/terminal state on archive', async () => {
+  it('routes session file operations and closes browser state while preserving terminals on archive', async () => {
     await expect(harness.invoke('sessions:read', OMP_SESSION)).resolves.toEqual(['omp-transcript'])
     expect(harness.services.sessions.read).toHaveBeenCalledWith(OMP_SESSION)
 
@@ -230,10 +230,9 @@ describe('harness-aware IPC routing', () => {
     await expect(harness.invoke('sessions:archive', OMP_SESSION, true)).resolves.toBe(true)
     expect(harness.services.sessions.archive).toHaveBeenCalledWith(OMP_SESSION, true)
     expect(harness.services.browser.closeForSession).toHaveBeenCalledWith(OMP_SESSION)
-    expect(harness.services.terminals.killForSession).toHaveBeenCalledWith(OMP_SESSION)
+    expect(harness.services.terminals.killForSession).not.toHaveBeenCalled()
 
     harness.services.browser.closeForSession.mockClear()
-    harness.services.terminals.killForSession.mockClear()
     await expect(harness.invoke('sessions:archive', OMP_SESSION, false)).resolves.toBe(true)
     expect(harness.services.browser.closeForSession).not.toHaveBeenCalled()
     expect(harness.services.terminals.killForSession).not.toHaveBeenCalled()

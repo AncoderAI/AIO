@@ -9,11 +9,20 @@ import { useI18n } from '@/lib/i18n'
 import { IconButton } from './ui'
 import { ResizeHandle } from './ResizeHandle'
 
-interface TerminalDrawerProps {
-  visible?: boolean
-  cwd?: string
-  sessionPath?: string
+export interface TerminalLaunch {
+  cwd: string
   shell?: string
+  workspaceGeneration: number
+  sessionPath?: string
+  agent?: TerminalAgent
+}
+
+interface TerminalDrawerProps {
+  visible: boolean
+  initialLaunch: TerminalLaunch
+  workspaceGeneration: number
+  sessionPath?: string
+  onNewTerminal(): Promise<TerminalLaunch | undefined>
   height: number
   minHeight: number
   maxHeight: number
@@ -22,13 +31,12 @@ interface TerminalDrawerProps {
   onLaunchesConsumed(ids: string[]): void
   onActiveAgentChange?(agent?: TerminalAgent): void
   onHeightChange(height: number): void
-  onHide(): void
-  onCloseLastTab(): void
+  onClose(): void
   onError?(message: string): void
   onSelectionChange?(selection?: TerminalSelectionContext): void
 }
 
-export interface TerminalLaunchRequest { id: string; agent: TerminalAgent }
+export interface TerminalLaunchRequest { id: string; launch: TerminalLaunch }
 
 interface TerminalTab {
   id: string
@@ -36,6 +44,7 @@ interface TerminalTab {
   shellName: string
   connected: boolean
   agent?: TerminalAgent
+  launch: TerminalLaunch
 }
 
 interface TerminalViewHandle {
@@ -206,18 +215,23 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     const terminal = new Terminal({
       cursorBlink: true,
       cursorStyle: 'bar',
-      fontFamily: '"SFMono-Regular", "SF Mono", Menlo, monospace',
+      // Include a CJK face. The IME composition view copies this family; a Latin-only
+      // stack makes the preedit wider than the cells and the Chinese glyphs clip.
+      fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei Mono", "Microsoft YaHei", "PingFang SC", monospace',
       fontSize: 12.5,
       lineHeight: 1.45,
       scrollback: 5000,
       allowProposedApi: false,
-      screenReaderMode: true,
+      // screenReaderMode leaves keydown uncancelled, so a Chinese IME commits the
+      // same composition twice and the preedit draws on top of itself.
+      screenReaderMode: false,
       theme: terminalTheme(),
     })
     const fit = new FitAddon()
     terminal.loadAddon(fit)
     terminal.attachCustomKeyEventHandler((event) => {
-      // xterm sends Shift+Tab in screen-reader mode but leaves the native focus action enabled.
+      if (event.isComposing || event.keyCode === 229) return true
+      // Keep Tab and function keys inside the terminal instead of moving focus.
       if (event.type === 'keydown' && (event.key === 'Tab' || /^F(?:[1-9]|1[0-2])$/.test(event.key))) event.preventDefault()
       return true
     })
@@ -327,24 +341,33 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   return <div className="terminal-surface" ref={containerRef} hidden={!visible}/>
 })
 
-function createTab(number: number, shell?: string, agent?: TerminalAgent): TerminalTab {
+function createTab(number: number, launch: TerminalLaunch): TerminalTab {
   return {
     id: crypto.randomUUID(),
     number,
-    shellName: agent ? AGENT_LABELS[agent] : shell?.split(/[\\/]/).at(-1) ?? 'terminal',
+    shellName: launch.agent ? AGENT_LABELS[launch.agent] : launch.shell?.split(/[\\/]/).at(-1) ?? 'terminal',
     connected: false,
-    agent,
+    agent: launch.agent,
+    launch,
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onActiveAgentChange, onHeightChange, onHide, onCloseLastTab, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onActiveAgentChange, onHeightChange, onClose, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
-  const nextNumberRef = useRef(launches?.length ? 1 : 2)
+  const nextNumberRef = useRef(2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
-  const [tabs, setTabs] = useState<TerminalTab[]>(() => launches?.length ? [] : [createTab(1, shell)])
-  const [activeTabId, setActiveTabId] = useState(() => tabs[0]?.id ?? '')
+  const [tabs, setTabs] = useState<TerminalTab[]>(() => [createTab(1, initialLaunch)])
+  const [activeTabId, setActiveTabId] = useState(() => tabs[0].id)
   const lastLaunchRef = useRef<string | undefined>(undefined)
   const [maximized, setMaximized] = useState(false)
+  const addingRef = useRef(false)
+  const activeTab = tabs.find((tab) => tab.id === activeTabId)
+  const cwd = activeTab?.launch.cwd
+  // Selection follows the workspace the user is looking at. The PTY itself stays
+  // pinned to the cwd captured when the tab opened.
+  const selectionAvailable = visible && Boolean(activeTab && (activeTab.launch.sessionPath
+    ? activeTab.launch.sessionPath === sessionPath
+    : activeTab.launch.workspaceGeneration === workspaceGeneration))
   const tabsRef = useRef(tabs)
   const activeTabIdRef = useRef(activeTabId)
   const onSelectionChangeRef = useRef(onSelectionChange)
@@ -353,7 +376,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   activeTabIdRef.current = activeTabId
   onSelectionChangeRef.current = onSelectionChange
   onActiveAgentChangeRef.current = onActiveAgentChange
-  const activeAgent = tabs.find((tab) => tab.id === activeTabId)?.agent
+  const activeAgent = activeTab?.agent
 
   const currentSelection = (tabId: string): TerminalSelectionContext | undefined => {
     const tab = tabsRef.current.find((candidate) => candidate.id === tabId)
@@ -365,6 +388,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   useImperativeHandle(ref, () => ({
     clearSelection: () => viewRefs.current.get(activeTabIdRef.current)?.clearSelection(),
     readSelectionContext: () => {
+      if (!selectionAvailable) return undefined
       const tabId = activeTabIdRef.current
       const tab = tabsRef.current.find((candidate) => candidate.id === tabId)
       const value = viewRefs.current.get(tabId)?.readSelection()
@@ -378,15 +402,23 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
       if (tab?.agent !== agent || !terminal) throw new Error(t('terminal.agentNotReady'))
       await terminal.submit(text)
     },
-  }), [cwd, t])
+  }), [cwd, selectionAvailable, t])
 
   useEffect(() => {
     if (visible) onActiveAgentChangeRef.current?.(activeAgent)
   }, [activeAgent, visible])
 
   useEffect(() => {
-    onSelectionChangeRef.current?.(visible ? currentSelection(activeTabId) : undefined)
-  }, [activeTabId, visible])
+    onSelectionChangeRef.current?.(selectionAvailable ? currentSelection(activeTabId) : undefined)
+  }, [activeTabId, selectionAvailable])
+
+  useEffect(() => {
+    const needsSessionPath = (tab: TerminalTab) => tab.launch.workspaceGeneration === workspaceGeneration && !tab.launch.sessionPath
+    if (!sessionPath || !tabs.some(needsSessionPath)) return
+    setTabs((current) => current.map((tab) => needsSessionPath(tab)
+      ? { ...tab, launch: { ...tab.launch, sessionPath } }
+      : tab))
+  }, [sessionPath, tabs, workspaceGeneration])
 
   useEffect(() => () => onSelectionChangeRef.current?.(undefined), [])
 
@@ -397,7 +429,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
     if (!pending.length) return
     lastLaunchRef.current = pending.at(-1)?.id
     const nextTabs = pending.slice(0, MAX_TERMINAL_TABS - tabsRef.current.length)
-      .map(({ agent }) => createTab(nextNumberRef.current++, undefined, agent))
+      .map(({ launch }) => createTab(nextNumberRef.current++, launch))
     const newestTab = nextTabs.at(-1)
     if (newestTab) {
       setTabs((current) => [...current, ...nextTabs])
@@ -407,21 +439,29 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
     onLaunchesConsumed(pending.map(({ id }) => id))
   }, [launches, onError, onLaunchesConsumed, t])
 
-  const addTerminal = () => {
+  const addTerminal = async () => {
+    if (addingRef.current) return
     if (tabs.length >= MAX_TERMINAL_TABS) {
       onError?.(t('terminal.maxTabsError', { count: MAX_TERMINAL_TABS }))
       return
     }
-    const tab = createTab(nextNumberRef.current++, shell)
-    setTabs((current) => [...current, tab])
-    setActiveTabId(tab.id)
+    addingRef.current = true
+    try {
+      const launch = await onNewTerminal()
+      if (!launch) return
+      const tab = createTab(nextNumberRef.current++, launch)
+      setTabs((current) => [...current, tab])
+      setActiveTabId(tab.id)
+    } finally {
+      addingRef.current = false
+    }
   }
 
   const closeTerminal = (tabId: string) => {
     const index = tabs.findIndex((tab) => tab.id === tabId)
     if (index === -1) return
     if (tabs.length === 1) {
-      onCloseLastTab()
+      onClose()
       return
     }
     const nextTabs = tabs.filter((tab) => tab.id !== tabId)
@@ -452,13 +492,13 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
               <button type="button" className="terminal-tab__close" aria-label={t('terminal.tab.close', { number: tab.number })} onClick={() => closeTerminal(tab.id)}><X size={11}/></button>
             </div>
           ))}
-          <IconButton label={t('terminal.new')} size="small" disabled={tabs.length >= MAX_TERMINAL_TABS} onClick={addTerminal}><Plus size={14}/></IconButton>
+          <IconButton label={t('terminal.new')} size="small" disabled={tabs.length >= MAX_TERMINAL_TABS} onClick={() => { void addTerminal() }}><Plus size={14}/></IconButton>
         </div>
         <div className="terminal-actions">
           <span className="terminal-cwd" title={cwd}>{cwd?.split(/[\\/]/).at(-1) ?? t('terminal.noProject')}</span>
           <IconButton label={t('terminal.clear')} onClick={() => viewRefs.current.get(activeTabId)?.clear()}><Trash2 size={13}/></IconButton>
           <IconButton label={maximized ? t('terminal.restore') : t('terminal.maximize')} onClick={() => setMaximized((value) => !value)}>{maximized ? <Minimize2 size={13}/> : <Maximize2 size={13}/>}</IconButton>
-          <IconButton label={t('terminal.hide')} onClick={onHide}><X size={14}/></IconButton>
+          <IconButton label={t('terminal.close')} onClick={onClose}><X size={14}/></IconButton>
         </div>
       </div>
       <div className="terminal-views">
@@ -466,15 +506,15 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
           <TerminalView
             key={tab.id}
             ref={(handle) => { if (handle) viewRefs.current.set(tab.id, handle); else viewRefs.current.delete(tab.id) }}
-            cwd={cwd}
-            sessionPath={sessionPath}
-            shell={tab.agent ? undefined : shell}
+            cwd={tab.launch.cwd}
+            sessionPath={tab.launch.sessionPath ?? (tab.launch.workspaceGeneration === workspaceGeneration ? sessionPath : undefined)}
+            shell={tab.agent ? undefined : tab.launch.shell}
             agent={tab.agent}
             label={`${tab.shellName} ${tab.number}`}
             visible={visible && tab.id === activeTabId}
             onStateChange={(state) => updateTab(tab.id, state)}
             onSelectionChange={(text, truncated) => {
-              if (activeTabIdRef.current !== tab.id) return
+              if (!selectionAvailable || activeTabIdRef.current !== tab.id) return
               onSelectionChangeRef.current?.({ tabId: tab.id, label: `${tab.shellName} ${tab.number}`, text, truncated })
             }}
             onError={onError}

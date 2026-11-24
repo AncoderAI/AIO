@@ -5,6 +5,22 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../../src/App'
 
+vi.mock('@xterm/xterm', () => ({
+  Terminal: class {
+    loadAddon() {}
+    open() {}
+    writeln() {}
+    write() {}
+    focus() {}
+    getSelection() { return '' }
+    onData() { return { dispose() {} } }
+    onResize() { return { dispose() {} } }
+    onSelectionChange() { return { dispose() {} } }
+    attachCustomKeyEventHandler() {}
+    dispose() {}
+  },
+}))
+
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 beforeEach(() => {
@@ -23,6 +39,35 @@ afterEach(() => {
 })
 
 describe('app keyboard shortcuts lifecycle', () => {
+  it('preserves the terminal surface across project clicks, settings and toggling visibility', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
+    const container = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(container)
+    const click = async (selector: string) => {
+      const button = container.querySelector<HTMLButtonElement>(selector)
+      expect(button).not.toBeNull()
+      await act(async () => button!.click())
+    }
+    const toggle = '.title-toolbar button[aria-label^="切换终端"]'
+    try {
+      await act(async () => { root.render(<App />) })
+      await click(toggle)
+      await vi.waitFor(() => expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).not.toBeNull())
+      const surface = container.querySelector('.terminal-surface')
+      await click('.project-row:not(.is-selected) .project-row__main')
+      expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
+      await click('.sidebar__footer button[title="设置"]')
+      expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
+      await click(toggle)
+      expect(container.querySelector('.terminal-drawer[hidden] .terminal-surface')).toBe(surface)
+      await click(toggle)
+      expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
+    }
+  })
+
   it('subscribes the window keydown handler once and keeps it across re-renders', async () => {
     const addSpy = vi.spyOn(window, 'addEventListener')
     const removeSpy = vi.spyOn(window, 'removeEventListener')

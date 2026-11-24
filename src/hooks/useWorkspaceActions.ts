@@ -40,7 +40,6 @@ export interface WorkspaceActionsDeps {
   setToast: Dispatch<SetStateAction<string | null>>
   setSubmitting: Dispatch<SetStateAction<boolean>>
   resetBrowserView(): void
-  closeTerminalForSession(sessionPath: string): void
   clearSessionAttention(session: SessionRecord): void
   reportError(error: unknown): void
   t: Translate
@@ -214,14 +213,11 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     } catch (error) { reportError(error) }
   }
   const setSessionArchived = async (session: SessionRecord, archived: boolean) => {
-    const { bridge, workspace, setSessions, setToast, resetBrowserView, closeTerminalForSession, clearSessionAttention, reportError, t } = getDeps()
+    const { bridge, workspace, setSessions, setToast, resetBrowserView, clearSessionAttention, reportError, t } = getDeps()
     if (!bridge) return
     try {
       await bridge.sessions.archive(session.filePath, archived)
-      if (archived) {
-        clearSessionAttention(session)
-        closeTerminalForSession(session.filePath)
-      }
+      if (archived) clearSessionAttention(session)
       setSessions((items) => items.map((item) => item.id === session.id ? { ...item, archived, unread: archived ? false : item.unread } : item))
       if (archived && workspace.workspaceRef.current.session?.id === session.id) {
         resetBrowserView()

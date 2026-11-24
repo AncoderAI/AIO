@@ -137,8 +137,7 @@ export class TerminalService {
     const shell = program?.executable ?? this.validateShell(options.shell ?? this.configuredShell())
     const cols = options.cols === undefined ? 100 : requireInteger(options.cols, 'cols', 2, 1_000)
     const rows = options.rows === undefined ? 30 : requireInteger(options.rows, 'rows', 1, 1_000)
-    const childEnv = safeChildEnvironment({ TERM: 'xterm-256color', COLORTERM: 'truecolor' })
-    if (program) delete childEnv.NO_COLOR
+    const childEnv = safeChildEnvironment({ TERM: 'xterm-256color', COLORTERM: 'truecolor' }, { interactive: true })
     const environment = program ? executableChildEnvironment(shell, childEnv) : childEnv
     const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
     // The bundled ConPTY closes its handles without a separate console attachment probe.

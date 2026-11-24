@@ -82,14 +82,14 @@ export function usePanelLayout({
   }, [compactLayout, setInspectorOpen, visibleInspectorOpen, visibleSidebarOpen])
 
   useEffect(() => {
-    if (!compactLayout || !visibleInspectorOpen) return
+    if (view !== 'session' || !compactLayout || !visibleInspectorOpen) return
     const selectors = window.innerWidth <= SMALLEST_LAYOUT_BREAKPOINT
       ? '.conversation-pane, .terminal-drawer, .session-workspace > .resize-handle'
       : '.title-toolbar, .conversation-pane, .terminal-drawer, .session-workspace > .resize-handle'
     const targets = [...document.querySelectorAll<HTMLElement>(selectors)]
     for (const target of targets) target.inert = true
     return () => { for (const target of targets) target.inert = false }
-  }, [compactLayout, terminalOpen, visibleInspectorOpen])
+  }, [compactLayout, terminalOpen, view, visibleInspectorOpen])
 
   useEffect(() => {
     const row = workspaceRowRef.current

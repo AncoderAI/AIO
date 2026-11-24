@@ -312,6 +312,7 @@ test.describe('Prime Work desktop smoke', () => {
       if (liveInstall || noHarnesses) renameSync(fixture.ompExecutable, `${fixture.ompExecutable}.pending`)
       try {
         const environment = hermeticEnvironment(fixture.home, fixture.ompExecutable, liveInstall || noHarnesses)
+        if (testInfo.title === 'renders ANSI colors in the interactive terminal') delete environment.NO_COLOR
         if (testInfo.title === 'Command-Q backgrounds the window and menu-bar Open restores it') environment.PRIME_WORK_E2E_HIDE_WINDOWS = '0'
         app = await electron.launch({
           args: ['.', `--user-data-dir=${fixture.userData}`],
@@ -782,7 +783,7 @@ test.describe('Prime Work desktop smoke', () => {
     await expect.poll(() => preview.evaluate((node) => (node as HTMLElement & { getWebContentsId(): number }).getWebContentsId())).not.toBe(guestId)
   })
 
-  test('stops a dev server launched from the thread terminal when archived', async () => {
+  test('keeps a terminal process running when its chat is archived', async () => {
     const sessionRow = page.locator('.session-row-wrap').filter({ hasText: 'Hermetic desktop fixture' })
     await sessionRow.locator('.session-row').click()
     await page.getByLabel(/Toggle terminal/).click()
@@ -802,7 +803,9 @@ test.describe('Prime Work desktop smoke', () => {
       await sessionRow.getByTitle('Confirm archive Hermetic desktop fixture').click()
 
       await expect(sessionRow).toHaveCount(0)
-      await expect(page.locator('.terminal-drawer')).toHaveCount(0)
+      await expect(terminal).toBeVisible()
+      expect(process.kill(serverPid, 0)).toBe(true)
+      await terminal.getByLabel('Close terminal', { exact: true }).click()
       await expect.poll(() => {
         try { process.kill(serverPid, 0); return false } catch { return true }
       }).toBe(true)
@@ -1543,35 +1546,56 @@ test.describe('Prime Work desktop smoke', () => {
     await page.getByLabel('Close terminal', { exact: true }).click()
   })
 
-  test('restores each session terminal without leaking it into another session', async () => {
+  test('renders ANSI colors in the interactive terminal', async () => {
+    await page.locator('.project-row').getByRole('button', { name: 'New session in Multi-folder fixture' }).click()
+    await page.getByLabel(/Toggle terminal/).click()
+    const drawer = page.locator('.terminal-drawer:not([hidden])')
+    await expect(drawer.locator('.terminal-live-dot.is-connected')).toBeVisible()
+    await drawer.locator('.xterm-helper-textarea').click()
+    await page.keyboard.type(`"${process.execPath}" -e "if (process.env.NO_COLOR === undefined) process.stdout.write(String.fromCharCode(27)+'[31m'+'AIO'+'-ANSI-COLOR'+String.fromCharCode(27)+'[0m')"`)
+    await page.keyboard.press('Enter')
+    await expect(drawer.locator('.xterm-rows .xterm-fg-1').filter({ hasText: 'AIO-ANSI-COLOR' })).toBeVisible()
+  })
+
+  test('keeps the same terminal through project, page and session navigation', async () => {
+    const newSession = page.locator('.project-row').getByRole('button', { name: 'New session in Multi-folder fixture' })
+    await newSession.click()
     await page.getByLabel(/Toggle terminal/).click()
     const visibleDrawer = page.locator('.terminal-drawer:not([hidden])')
-    const input = visibleDrawer.locator('.xterm-helper-textarea')
-    await expect(input).toBeVisible()
-    await input.click()
-    await page.keyboard.type('echo secondary-session-state')
-    await page.keyboard.press('Enter')
-    await expect(visibleDrawer.locator('.xterm-rows')).toContainText('secondary-session-state', { timeout: 8_000 })
+    const input = visibleDrawer.locator('.terminal-surface:not([hidden]) .xterm-helper-textarea')
+    const rows = visibleDrawer.locator('.terminal-surface:not([hidden]) .xterm-rows')
+    const run = async (command: string) => {
+      await input.click()
+      await page.keyboard.type(command)
+      await page.keyboard.press('Enter')
+    }
+    const windows = process.platform === 'win32'
+    await expect(visibleDrawer.locator('.terminal-live-dot.is-connected')).toBeVisible()
+    await run(windows ? 'set TERMINAL_NAV_STATE=retained' : 'export TERMINAL_NAV_STATE=retained')
+    const printState = windows ? 'echo %TERMINAL_NAV_STATE%-shell' : 'echo "${TERMINAL_NAV_STATE}-shell"'
+    await run(printState)
+    await expect(rows).toContainText('retained-shell')
 
-    await page.locator('.session-row').filter({ hasText: 'Primary workspace fixture' }).click()
-    await expect(page.locator('.terminal-drawer:not([hidden])')).toHaveCount(0)
+    await page.locator('.project-row__main').filter({ hasText: 'Multi-folder fixture' }).click()
+    await expect(visibleDrawer).toBeVisible()
+    await expect(rows).toContainText('retained-shell')
+    await page.locator('.sidebar__footer button').filter({ hasText: 'Settings' }).click()
+    await expect(visibleDrawer).toBeVisible()
     await page.getByLabel(/Toggle terminal/).click()
-    const primaryDrawer = page.locator('.terminal-drawer:not([hidden])')
-    const primaryInput = primaryDrawer.locator('.xterm-helper-textarea')
-    await expect(primaryInput).toBeVisible()
-    await primaryInput.click()
-    await page.keyboard.type('pwd')
-    await page.keyboard.press('Enter')
-    await expect(primaryDrawer.locator('.xterm-rows')).toContainText(/prime-work-e2e-[^/]+\/project/, { timeout: 8_000 })
-    await expect(primaryDrawer.locator('.xterm-rows')).not.toContainText('secondary-session-state')
+    await expect(visibleDrawer).toHaveCount(0)
+    await page.getByLabel(/Toggle terminal/).click()
+    await expect(visibleDrawer).toBeVisible()
+    await newSession.click()
+    await run(windows ? 'echo %TERMINAL_NAV_STATE%-after-navigation' : 'echo "${TERMINAL_NAV_STATE}-after-navigation"')
+    await expect(rows).toContainText('retained-after-navigation')
 
-    await page.locator('.session-row').filter({ hasText: 'Hermetic desktop fixture' }).click()
-    await expect(page.locator('.terminal-drawer:not([hidden]) .xterm-rows')).toContainText('secondary-session-state')
-    await page.locator('.session-row').filter({ hasText: 'Primary workspace fixture' }).click()
-    await expect(page.locator('.terminal-drawer:not([hidden]) .xterm-rows')).toContainText(/prime-work-e2e-[^/]+\/project/)
-    await page.locator('.terminal-drawer:not([hidden])').getByLabel('Close terminal', { exact: true }).click()
-    await page.locator('.session-row').filter({ hasText: 'Hermetic desktop fixture' }).click()
-    await page.locator('.terminal-drawer:not([hidden])').getByLabel('Close terminal', { exact: true }).click()
+    await visibleDrawer.getByLabel('New terminal').click()
+    await expect(visibleDrawer.getByRole('tab')).toHaveCount(2)
+    await run(windows ? 'cd' : 'pwd')
+    await expect(rows).toContainText(/prime-work-e2e-[^\\/]+[\\/]project/)
+    await expect(rows).not.toContainText('retained-shell')
+    await visibleDrawer.getByRole('tab').first().click()
+    await expect(rows).toContainText('retained-after-navigation')
   })
 
   test('opens independent terminal tabs inside the conversation column', async () => {
@@ -1610,10 +1634,8 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.locator('.terminal-surface:not([hidden]) .xterm-rows')).not.toContainText('second-terminal')
 
     await page.locator('.session-row').filter({ hasText: 'Primary workspace fixture' }).click()
-    await expect(page.locator('.terminal-drawer:not([hidden])')).toHaveCount(0)
-    await page.getByLabel(/Toggle terminal/).click()
-    await expect(page.getByRole('tablist', { name: 'Terminal tabs' }).getByRole('tab')).toHaveCount(1)
-    await expect(page.locator('.terminal-surface:not([hidden]) .xterm-rows')).not.toContainText(/first-terminal|second-terminal/)
+    await expect(page.getByRole('tablist', { name: 'Terminal tabs' }).getByRole('tab')).toHaveCount(2)
+    await expect(page.locator('.terminal-surface:not([hidden]) .xterm-rows')).toContainText('first-terminal')
     await expect(page.getByLabel(/Split terminal/)).toHaveCount(0)
 
     await page.locator('.session-row').filter({ hasText: 'Hermetic desktop fixture' }).click()

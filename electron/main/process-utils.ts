@@ -183,13 +183,16 @@ export async function stopChildProcesses(): Promise<void> {
   await waitForChildren(survivors, 1_500)
 }
 
-export function safeChildEnvironment(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+export function safeChildEnvironment(extra: NodeJS.ProcessEnv = {}, options: { interactive?: boolean } = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...extra }
   for (const key of [
     'NODE_OPTIONS', 'ELECTRON_RUN_AS_NODE', 'ELECTRON_ENABLE_LOGGING', 'ELECTRON_ENABLE_STACK_DUMPING',
     'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'LD_PRELOAD', 'FORCE_COLOR',
   ]) delete env[key]
-  env.NO_COLOR = '1'
+  // Interactive terminals must not inherit or force NO_COLOR. Codex and other
+  // CLIs treat it as "disable all color", which leaves their UI monochrome.
+  if (options.interactive) delete env.NO_COLOR
+  else env.NO_COLOR = '1'
   return env
 }
 

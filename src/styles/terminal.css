@@ -23,4 +23,12 @@
 .terminal-surface[hidden] { display: none; }
 .terminal-surface .xterm { height: 100%; background: var(--terminal-bg); }
 .terminal-surface .xterm .xterm-viewport { background-color: var(--terminal-bg); scrollbar-width: thin; }
-.terminal-surface .xterm .composition-view { background: var(--terminal-bg); color: var(--terminal-text); }
+.terminal-surface .xterm .xterm-helpers { left: 0; }
+.terminal-surface .xterm .composition-view {
+  background: var(--terminal-bg);
+  color: var(--terminal-text);
+  border-bottom: 1px solid var(--accent);
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei Mono", "Microsoft YaHei", "PingFang SC", monospace;
+  overflow: visible;
+  z-index: 6;
+}
