@@ -20,6 +20,7 @@ function subscribeSignal(channel: string, callback: () => void): () => void {
 const api: PrimeWorkApi = {
   app: {
     getMeta: () => ipcRenderer.invoke('app:get-meta'),
+    listCodingCliProcesses: () => ipcRenderer.invoke('app:list-coding-cli-processes'),
     refreshHarnesses: () => ipcRenderer.invoke('app:refresh-harnesses'),
     openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
     revealPath: (path) => ipcRenderer.invoke('app:reveal-path', path),

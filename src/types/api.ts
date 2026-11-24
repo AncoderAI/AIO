@@ -447,6 +447,7 @@ export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
 export type TerminalAgent = 'omp' | 'claude' | 'codex'
+export interface CodingCliProcess { agent: TerminalAgent; pid: number }
 export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean }
 export interface TerminalDataEvent { terminalId: string; data: string }
 export interface TerminalExitEvent { terminalId: string; exitCode: number; signal?: number }
@@ -762,7 +763,7 @@ export type DiagnosticsExportResult =
   | { ok: false; reason: string }
 
 export interface PrimeWorkApi {
-  app: { getMeta(): Promise<AppMeta>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void }
+  app: { getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void }
   updates: {
     getState(): Promise<AppUpdateState>
     check(): Promise<AppUpdateState>

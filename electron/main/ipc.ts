@@ -1,6 +1,7 @@
 import { ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import type { ApplicationMenuName, AppMeta, HarnessId, InstalledOmp, LongRunSessionSnapshot, OmpInstallPhase, SessionChangeEvent, ThemeMode } from '../../src/types/api'
 import type { AgentRpcManager } from './agent-rpc'
+import { listCodingCliProcesses } from './coding-cli-processes'
 import type { DiagnosticsService } from './diagnostics'
 import type { GitService } from './git'
 import type { LongRunService } from './long-run/service'
@@ -150,6 +151,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   }
 
   handle('app:get-meta', () => services.meta)
+  handle('app:list-coding-cli-processes', () => listCodingCliProcesses())
   handle('app:refresh-harnesses', () => services.refreshHarnesses())
   handle('app:popup-menu', (event, menu, x, y) => services.popupApplicationMenu(event.sender, requireApplicationMenu(menu), requireMenuCoordinate(x), requireMenuCoordinate(y)))
   handle('app:set-title-bar-theme', (event, theme) => services.setTitleBarTheme(event.sender, requireResolvedTheme(theme)))

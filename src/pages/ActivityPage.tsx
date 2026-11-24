@@ -1,65 +1,72 @@
-import { Bell, CheckCircle2, CircleAlert, Clock3, LoaderCircle, Search, X } from 'lucide-react'
-import { useMemo, useState } from 'react'
-import type { ProjectRecord, SessionRecord } from '@/types/api'
-import { activityNotificationSignature } from '@/app/session-attention'
-import { formatRelative } from '@/lib/data'
-import { EmptyState, Segmented } from '@/components/ui'
-import { useI18n } from '@/lib/i18n'
+import { CircleAlert, Cpu, LoaderCircle } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { EmptyState } from '@/components/ui'
+import { useI18n, type MessageKey } from '@/lib/i18n'
+import type { CodingCliProcess, TerminalAgent } from '@/types/api'
 
-export type ActivityFilter = 'all' | 'attention' | 'running'
-export const ACTIVITY_BATCH = 250
-
-export interface ActivityViewState {
-  filter: ActivityFilter
-  query: string
-  visibleLimit: number
+const PROCESS_REFRESH_MS = 3_000
+const AGENT_LABEL_KEYS: Record<TerminalAgent, MessageKey> = {
+  omp: 'page.activity.agent.omp',
+  claude: 'page.activity.agent.claude',
+  codex: 'page.activity.agent.codex',
 }
 
-export function updateActivityCriteria(state: ActivityViewState, criteria: Partial<Pick<ActivityViewState, 'filter' | 'query'>>): ActivityViewState {
-  return { ...state, ...criteria, visibleLimit: ACTIVITY_BATCH }
-}
-
-export function growActivityBatch(state: ActivityViewState, total: number): ActivityViewState {
-  return { ...state, visibleLimit: Math.min(total, state.visibleLimit + ACTIVITY_BATCH) }
-}
-
-interface ActivityPageProps {
-  sessions: SessionRecord[]
-  projects: ProjectRecord[]
-  clearedActivity: Record<string, string>
-  onOpen(session: SessionRecord): void
-  onClear(sessions: SessionRecord[]): void
-}
-
-export function ActivityPage({ sessions, projects, clearedActivity, onOpen, onClear }: ActivityPageProps) {
+export function ActivityPage() {
   const { t } = useI18n()
-  const [viewState, setViewState] = useState<ActivityViewState>({ filter: 'all', query: '', visibleLimit: ACTIVITY_BATCH })
-  const { filter, query, visibleLimit } = viewState
-  const projectNames = useMemo(() => new Map(projects.flatMap((project) => [...new Set([project.path, ...project.folders])].map((path) => [path, project.name] as const))), [projects])
-  const normalized = query.trim().toLowerCase()
-  const clearable = useMemo(() => sessions.filter((session) => {
-    const signature = activityNotificationSignature(session)
-    return Boolean(signature && clearedActivity[session.id] !== signature)
-  }), [clearedActivity, sessions])
-  const visible = useMemo(() => sessions.filter((session) => {
-    const signature = activityNotificationSignature(session)
-    const statusMatches = !session.archived && (!signature || clearedActivity[session.id] !== signature) && (
-      filter === 'all'
-      || filter === 'attention' && (session.unread || session.status === 'waiting' || session.status === 'failed')
-      || filter === 'running' && session.status === 'running'
-    )
-    return statusMatches && (!normalized || `${session.title} ${session.preview ?? ''}`.toLowerCase().includes(normalized))
-  }).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)), [clearedActivity, sessions, filter, normalized])
-  const displayed = visible.slice(0, visibleLimit)
-  const projectName = (path: string) => projectNames.get(path) ?? path.split('/').at(-1)
+  const [processes, setProcesses] = useState<CodingCliProcess[]>([])
+  const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    let timer: number | undefined
+    let running = false
+    const refresh = async () => {
+      if (running || document.hidden) return
+      running = true
+      try {
+        const next = await window.prime.app.listCodingCliProcesses()
+        if (cancelled) return
+        setProcesses(next)
+        setFailed(false)
+      } catch {
+        if (!cancelled) {
+          setProcesses([])
+          setFailed(true)
+        }
+      } finally {
+        running = false
+        if (!cancelled) {
+          setLoading(false)
+          if (!document.hidden) timer = window.setTimeout(refresh, PROCESS_REFRESH_MS)
+        }
+      }
+    }
+    const onVisibilityChange = () => {
+      if (timer !== undefined) window.clearTimeout(timer)
+      timer = undefined
+      if (!document.hidden) void refresh()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    void refresh()
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [])
 
   return <div className="page scroll-area"><div className="page-container page-container--narrow">
     <header className="page-header"><div><h1>{t('page.activity.title')}</h1><p>{t('page.activity.subtitle')}</p></div></header>
-    <div className="page-tools page-tools--activity"><Segmented value={filter} label={t('page.activity.filterAria')} onChange={(value) => setViewState((current) => updateActivityCriteria(current, { filter: value as ActivityFilter }))} options={[{ value: 'all', label: t('page.activity.filter.all') }, { value: 'attention', label: t('page.activity.filter.attention') }, { value: 'running', label: t('page.activity.filter.running') }]}/><div className="activity-tools__right"><label className="page-search page-search--small"><Search size={13}/><input value={query} onChange={(event) => setViewState((current) => updateActivityCriteria(current, { query: event.target.value }))} placeholder={t('page.activity.searchPlaceholder')}/></label><button type="button" className="button button--compact activity-clear-all" disabled={!clearable.length} onClick={() => onClear(clearable)}>{t('page.activity.clearAll')}</button></div></div>
-    {displayed.length ? <div className="activity-list">{displayed.map((session) => {
-      const clearableSession = Boolean(activityNotificationSignature(session))
-      return <div className="activity-row" key={session.id}><button type="button" className="activity-row__main" aria-label={t('page.activity.openSession', { title: session.title })} onClick={() => onOpen(session)}><span className={`activity-icon activity-icon--${session.status}`}>{session.status === 'running' ? <LoaderCircle className="spin" size={15}/> : session.status === 'failed' || session.status === 'waiting' ? <CircleAlert size={15}/> : <CheckCircle2 size={15}/>}</span><span className="activity-main"><span><strong>{session.title}</strong>{session.unread ? <i>{t('page.activity.new')}</i> : null}</span><small>{session.preview ?? t('page.activity.openToView')}</small><span><span>{projectName(session.projectPath)}</span><span><Clock3 size={11}/>{formatRelative(session.updatedAt)}</span></span></span><span className={`activity-status activity-status--${session.status}`}>{session.status === 'waiting' ? t('page.activity.filter.attention') : session.status === 'complete' ? t('page.activity.status.finished') : session.status}</span></button>{clearableSession ? <button type="button" className={`activity-row__clear activity-row__clear--${session.status}`} aria-label={t('page.activity.clearSessionAria', { title: session.title })} title={t('page.activity.clearActivityTitle')} onClick={() => onClear([session])}><X size={15}/></button> : null}</div>
-    })}</div> : <EmptyState icon={<Bell size={24}/>} title={t('page.activity.emptyTitle')}>{t('page.activity.emptyBody')}</EmptyState>}
-    {visible.length > displayed.length ? <button type="button" className="page-show-more" onClick={() => setViewState((current) => growActivityBatch(current, visible.length))}>{t('page.activity.showMore', { count: Math.min(ACTIVITY_BATCH, visible.length - displayed.length) })}</button> : null}
+    {failed ? <div className="activity-error" role="alert"><CircleAlert size={16}/><span>{t('page.activity.error')}</span></div>
+      : loading ? <div className="activity-loading" role="status"><LoaderCircle className="spin" size={16}/><span>{t('page.activity.loading')}</span></div>
+      : processes.length ? <div className="activity-list" aria-label={t('page.activity.listAria')}>{processes.map((process) => (
+        <div className="activity-row" key={`${process.agent}:${process.pid}`}>
+          <span className="activity-icon activity-icon--running"><Cpu size={15}/></span>
+          <span className="activity-main"><strong>{t(AGENT_LABEL_KEYS[process.agent])}</strong><small>{t('page.activity.pid', { pid: process.pid })}</small></span>
+          <span className="activity-status activity-status--running">{t('page.activity.status.running')}</span>
+        </div>
+      ))}</div>
+        : <EmptyState icon={<Cpu size={24}/>} title={t('page.activity.emptyTitle')}>{t('page.activity.emptyBody')}</EmptyState>}
   </div></div>
 }

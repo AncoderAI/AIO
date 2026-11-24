@@ -2,12 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PendingAgentEvent } from '../../src/app/agent-events'
 import { createScopedRequestGuard } from '../../src/app/scoped-request'
 import { areSidebarPropsEqual, boundedSidebarSessions, indexSidebarSessions, type SidebarProps } from '../../src/components/Sidebar'
-import {
-  ACTIVITY_BATCH,
-  growActivityBatch,
-  updateActivityCriteria,
-  type ActivityViewState,
-} from '../../src/pages/ActivityPage'
 import { applyPrimeEvent, createPrimeEventBuffer, createSteerAcceptedEvent, createSteerPickupEvent, replayPrimeEvents, resetTranscriptIdsForTests, type PrimeEventReplayStats } from '../../src/lib/events'
 import { reconcileTranscripts } from '../../src/app/transcript-reconcile'
 import { createSidebarActionProxy } from '../../src/hooks/useSidebarActions'
@@ -144,25 +138,6 @@ describe('Sidebar memoization and scale bounds', () => {
     expect(stats).toEqual({ projectPaths: 1, sessionScans: 5_000 })
     expect(indexed.activeSessions).toHaveLength(5_000)
     expect(rows).toHaveLength(7)
-  })
-})
-
-describe('Activity batching', () => {
-  const initial = (): ActivityViewState => ({ filter: 'all', query: '', visibleLimit: ACTIVITY_BATCH })
-
-  it('grows by one bounded batch', () => {
-    expect(growActivityBatch(initial(), 1_000).visibleLimit).toBe(500)
-    expect(growActivityBatch({ ...initial(), visibleLimit: 750 }, 800).visibleLimit).toBe(800)
-  })
-
-  it('resets the limit atomically with query and filter changes', () => {
-    const expanded = { ...initial(), visibleLimit: 750 }
-    expect(updateActivityCriteria(expanded, { query: 'running' })).toEqual({
-      filter: 'all', query: 'running', visibleLimit: ACTIVITY_BATCH,
-    })
-    expect(updateActivityCriteria(expanded, { filter: 'running' })).toEqual({
-      filter: 'running', query: '', visibleLimit: ACTIVITY_BATCH,
-    })
   })
 })
 

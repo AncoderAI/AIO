@@ -5,6 +5,7 @@ import { basename, isAbsolute, parse, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
 import type { AppSettings, ProjectRecord, TerminalAgent } from '../../src/types/api'
+import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
 import { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
 import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
 import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
@@ -211,6 +212,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (context.codingHistoryError) throw new Error(context.codingHistoryError)
       return context.coding.send(first)
     case 'coding:cancel': return context.coding.cancel(first)
+    case 'app:list-coding-cli-processes': return listCodingCliProcesses()
     case 'app:get-meta':
       return { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: context.discovery.snapshot() }
     case 'app:refresh-harnesses':
@@ -372,17 +374,28 @@ async function main(): Promise<void> {
   emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let queue = Promise.resolve()
+  const processListReplies = new Set<Promise<void>>()
   lines.on('line', (line) => {
     queue = queue.then(async () => {
       if (Buffer.byteLength(line) > MAX_WIRE_LINE_BYTES) throw new TypeError('Request exceeded the wire limit')
       const request = requireRequest(JSON.parse(line))
-      try { emit({ id: request.id, result: await dispatch(context, request) }) }
-      catch (error) { emit({ id: request.id, error: errorMessage(error) }) }
+      const reply = dispatch(context, request).then(
+        (result) => emit({ id: request.id, result }),
+        (error) => emit({ id: request.id, error: errorMessage(error) }),
+      )
+      if (request.channel === 'app:list-coding-cli-processes') {
+        // An OS process scan is independent of workbench state. Keep terminal
+        // keystrokes responsive while Activity waits for the snapshot.
+        processListReplies.add(reply)
+        void reply.then(() => processListReplies.delete(reply), () => processListReplies.delete(reply))
+      } else {
+        await reply
+      }
     }).catch((error) => diagnostic('[workbench-service] ' + errorMessage(error)))
   })
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
   await queue
-  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll()])
+  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), ...processListReplies])
   await context.store.beginShutdown()
   await context.flushOmpMetadata()
 }

@@ -1,8 +1,8 @@
-import { test, expect, _electron as electron, type ElectronApplication, type Page } from '@playwright/test'
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { type ElectronApplication, _electron as electron, expect, type Page, test } from '@playwright/test'
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME } from '../../electron/main/store'
 
 let app: ElectronApplication | undefined
@@ -678,8 +678,6 @@ test.describe('Prime Work desktop smoke', () => {
 
     const primaryRow = page.locator('.session-row-wrap').filter({ hasText: 'Primary workspace fixture' })
     await expect(primaryRow).toHaveClass(/has-attention/)
-    const activityCount = page.locator('.sidebar__primary button[title="Activity"] .nav-count')
-    await expect(activityCount).toHaveText('1')
     await expect(titles.nth(0)).toHaveText('Hermetic desktop fixture')
     const attentionColor = await primaryRow.evaluate((node) => getComputedStyle(node).backgroundColor.match(/\d+(?:\.\d+)?/g)?.map(Number) ?? [])
     expect(attentionColor.length).toBeGreaterThanOrEqual(3)
@@ -693,7 +691,6 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(primaryRow).toHaveClass(/session-row-wrap--failed/)
     await expect(failureMark).toHaveAttribute('title', 'Failed — notification cleared')
     await expect.poll(() => failureMark.locator('> span').evaluate((node) => getComputedStyle(node).backgroundColor)).not.toBe(activeFailureColor)
-    await expect(activityCount).toHaveCount(0)
     appendFileSync(primaryFile, `${JSON.stringify({
       type: 'message', id: 'primary-new-user', parentId: 'primary-background-assistant', timestamp: '2028-01-01T00:00:00.000Z',
       message: { role: 'user', content: 'Move this thread now.' },
@@ -701,34 +698,37 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(titles.nth(0)).toHaveText('Primary workspace fixture')
   })
 
-  test('clears individual and all Activity notifications persistently', async () => {
-    await page.getByRole('button', { name: 'Activity', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible()
-    const primaryActivity = page.locator('.activity-row').filter({ hasText: 'Primary workspace fixture' })
-    const fixtureActivity = page.locator('.activity-row').filter({ hasText: 'Hermetic desktop fixture' })
-    await expect(primaryActivity).toBeVisible()
-    await expect(fixtureActivity).toBeVisible()
+  test('lists running AI coding CLI processes in Activity', async () => {
+    const executable = join(fixtureRoot, process.platform === 'win32' ? 'omp.exe' : 'omp')
+    copyFileSync(process.execPath, executable)
+    if (process.platform !== 'win32') chmodSync(executable, 0o755)
+    const cli = spawn(executable, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+    await new Promise<void>((resolve, reject) => {
+      cli.once('spawn', resolve)
+      cli.once('error', reject)
+    })
+    if (!cli.pid) throw new Error('OMP fixture process did not start')
 
-    const clearPrimary = primaryActivity.getByRole('button', { name: 'Clear Primary workspace fixture activity' })
-    await primaryActivity.hover()
-    await expect(clearPrimary).toHaveCSS('opacity', '1')
-    await clearPrimary.click()
-    await expect(primaryActivity).toHaveCount(0)
-    await expect(fixtureActivity).toBeVisible()
-    await expect.poll(() => page.evaluate(() => {
-      const cleared = JSON.parse(window.localStorage.getItem('prime-work.cleared-activity') ?? '{}') as Record<string, string>
-      return cleared['primary-session']
-    })).toBeTruthy()
+    const processRow = page.locator('.activity-row').filter({ hasText: `PID ${cli.pid}` })
+    try {
+      await page.getByRole('button', { name: 'Activity', exact: true }).click()
+      await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible()
+      await expect(processRow).toBeVisible({ timeout: 10_000 })
+      await expect(processRow.locator('.activity-main strong')).toHaveText('OMP')
+      await expect(processRow.locator('.activity-status')).toHaveText('Running')
+      await expect(page.getByText('Primary workspace fixture', { exact: true })).toHaveCount(0)
+    } finally {
+      cli.kill()
+      await new Promise<void>((resolve) => {
+        if (cli.exitCode !== null || cli.signalCode !== null) resolve()
+        else cli.once('exit', () => resolve())
+      })
+    }
 
-    await page.reload()
-    await expect(page.locator('.app-shell')).toHaveAttribute('data-ready', 'true')
-    await page.getByRole('button', { name: 'Activity', exact: true }).click()
-    await expect(page.locator('.activity-row').filter({ hasText: 'Primary workspace fixture' })).toHaveCount(0)
-    await page.getByRole('button', { name: 'Clear all' }).click()
-    await expect(page.getByRole('heading', { name: "You're all caught up" })).toBeVisible()
+    await expect(processRow).toHaveCount(0, { timeout: 10_000 })
   })
 
-  test('removes archived chats from Activity and clears their notifications', async () => {
+  test('clears archived session attention', async () => {
     const primaryFile = join(fixtureSessionFile, '..', 'primary.jsonl')
     appendFileSync(primaryFile, `${JSON.stringify({
       type: 'message', id: 'primary-archive-failure', parentId: 'primary-message', timestamp: '2027-01-01T00:00:00.000Z',
@@ -737,22 +737,14 @@ test.describe('Prime Work desktop smoke', () => {
 
     const primaryRow = page.locator('.session-row-wrap').filter({ hasText: 'Primary workspace fixture' })
     await expect(primaryRow).toHaveClass(/has-attention/)
-    const activityCount = page.locator('.sidebar__primary button[title="Activity"] .nav-count')
-    await expect(activityCount).toHaveText('1')
-
     await primaryRow.getByTitle('Archive Primary workspace fixture').click()
     await primaryRow.getByTitle('Confirm archive Primary workspace fixture').click()
     await expect(primaryRow).toHaveCount(0)
-    await expect(activityCount).toHaveCount(0)
     await expect.poll(() => page.evaluate(() => {
       const cleared = JSON.parse(window.localStorage.getItem('prime-work.cleared-session-attention') ?? '{}') as Record<string, string>
       return cleared['primary-session']
     })).toBeTruthy()
 
-    await page.getByRole('button', { name: 'Activity', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible()
-    await expect(page.getByText('Primary workspace fixture', { exact: true })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Archived', exact: true })).toHaveCount(0)
   })
 
   test('destroys an open session browser guest when its thread is archived', async () => {
