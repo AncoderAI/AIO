@@ -209,7 +209,6 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
     const result = await services.sessions.archive(filePath, archived)
     if (archived === true) {
       services.browser.closeForSession(filePath)
-      await services.terminals.killForSession(filePath)
     }
     return result
   })

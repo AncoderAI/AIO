@@ -17,6 +17,7 @@
 .workbench__content { flex: 1; min-height: 0; min-width: 0; }
 .session-workspace { display: flex; height: 100%; min-height: 0; min-width: 0; }
 .conversation-column { position: relative; display: flex; min-height: 0; min-width: 0; flex: 1 1 auto; flex-direction: column; }
+.workbench-page { flex: 1 1 0; min-height: 0; overflow: auto; }
 /* The reading column grows with the pane up to a readable cap, like Claude's apps: 760px on
    typical windows, wider once maximized on a large display. */
 .conversation-pane { --reading-width: clamp(760px, 56cqi, 980px); position: relative; min-width: 360px; min-height: 0; flex: 1 1 auto; background: var(--canvas); overflow: hidden; container-type: inline-size; }

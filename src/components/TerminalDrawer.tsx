@@ -9,11 +9,19 @@ import { useI18n } from '@/lib/i18n'
 import { IconButton } from './ui'
 import { ResizeHandle } from './ResizeHandle'
 
-interface TerminalDrawerProps {
-  visible?: boolean
-  cwd?: string
-  sessionPath?: string
+export interface TerminalLaunch {
+  cwd: string
   shell?: string
+  workspaceGeneration: number
+  sessionPath?: string
+}
+
+interface TerminalDrawerProps {
+  visible: boolean
+  initialLaunch: TerminalLaunch
+  workspaceGeneration: number
+  sessionPath?: string
+  onNewTerminal(): Promise<TerminalLaunch | undefined>
   height: number
   minHeight: number
   maxHeight: number
@@ -29,6 +37,7 @@ interface TerminalTab {
   number: number
   shellName: string
   connected: boolean
+  launch: TerminalLaunch
 }
 
 interface TerminalViewHandle {
@@ -284,22 +293,29 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   return <div className="terminal-surface" ref={containerRef} hidden={!visible}/>
 })
 
-function createTab(number: number, shell?: string): TerminalTab {
+function createTab(number: number, launch: TerminalLaunch): TerminalTab {
   return {
     id: crypto.randomUUID(),
     number,
-    shellName: shell?.split('/').at(-1) ?? 'zsh',
+    shellName: launch.shell?.split('/').at(-1) ?? 'zsh',
     connected: false,
+    launch,
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, onHeightChange, onClose, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, onHeightChange, onClose, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
   const nextNumberRef = useRef(2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
-  const [tabs, setTabs] = useState<TerminalTab[]>(() => [createTab(1, shell)])
+  const [tabs, setTabs] = useState<TerminalTab[]>(() => [createTab(1, initialLaunch)])
   const [activeTabId, setActiveTabId] = useState(() => tabs[0].id)
   const [maximized, setMaximized] = useState(false)
+  const addingRef = useRef(false)
+  const activeTab = tabs.find((tab) => tab.id === activeTabId)
+  const cwd = activeTab?.launch.cwd
+  const selectionAvailable = visible && Boolean(activeTab && (activeTab.launch.sessionPath
+    ? activeTab.launch.sessionPath === sessionPath
+    : activeTab.launch.workspaceGeneration === workspaceGeneration))
   const tabsRef = useRef(tabs)
   const activeTabIdRef = useRef(activeTabId)
   const onSelectionChangeRef = useRef(onSelectionChange)
@@ -317,28 +333,45 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   useImperativeHandle(ref, () => ({
     clearSelection: () => viewRefs.current.get(activeTabIdRef.current)?.clearSelection(),
     readSelectionContext: () => {
+      if (!selectionAvailable) return undefined
       const tabId = activeTabIdRef.current
       const tab = tabsRef.current.find((candidate) => candidate.id === tabId)
       const value = viewRefs.current.get(tabId)?.readSelection()
       if (!tab || !value?.text) return undefined
       return { tabId, label: `${tab.shellName} ${tab.number}`, cwd, ...value }
     },
-  }), [cwd])
+  }), [cwd, selectionAvailable])
 
   useEffect(() => {
-    onSelectionChangeRef.current?.(visible ? currentSelection(activeTabId) : undefined)
-  }, [activeTabId, visible])
+    onSelectionChangeRef.current?.(selectionAvailable ? currentSelection(activeTabId) : undefined)
+  }, [activeTabId, selectionAvailable])
+
+  useEffect(() => {
+    const needsSessionPath = (tab: TerminalTab) => tab.launch.workspaceGeneration === workspaceGeneration && !tab.launch.sessionPath
+    if (!sessionPath || !tabs.some(needsSessionPath)) return
+    setTabs((current) => current.map((tab) => needsSessionPath(tab)
+      ? { ...tab, launch: { ...tab.launch, sessionPath } }
+      : tab))
+  }, [sessionPath, tabs, workspaceGeneration])
 
   useEffect(() => () => onSelectionChangeRef.current?.(undefined), [])
 
-  const addTerminal = () => {
+  const addTerminal = async () => {
+    if (addingRef.current) return
     if (tabs.length >= MAX_TERMINAL_TABS) {
       onError?.(t('terminal.maxTabsError', { count: MAX_TERMINAL_TABS }))
       return
     }
-    const tab = createTab(nextNumberRef.current++, shell)
-    setTabs((current) => [...current, tab])
-    setActiveTabId(tab.id)
+    addingRef.current = true
+    try {
+      const launch = await onNewTerminal()
+      if (!launch) return
+      const tab = createTab(nextNumberRef.current++, launch)
+      setTabs((current) => [...current, tab])
+      setActiveTabId(tab.id)
+    } finally {
+      addingRef.current = false
+    }
   }
 
   const closeTerminal = (tabId: string) => {
@@ -373,7 +406,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
               <button type="button" className="terminal-tab__close" aria-label={t('terminal.tab.close', { number: tab.number })} onClick={() => closeTerminal(tab.id)}><X size={11}/></button>
             </div>
           ))}
-          <IconButton label={t('terminal.new')} size="small" disabled={tabs.length >= MAX_TERMINAL_TABS} onClick={addTerminal}><Plus size={14}/></IconButton>
+          <IconButton label={t('terminal.new')} size="small" disabled={tabs.length >= MAX_TERMINAL_TABS} onClick={() => { void addTerminal() }}><Plus size={14}/></IconButton>
         </div>
         <div className="terminal-actions">
           <span className="terminal-cwd" title={cwd}>{cwd?.split('/').at(-1) ?? t('terminal.noProject')}</span>
@@ -387,14 +420,14 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
           <TerminalView
             key={tab.id}
             ref={(handle) => { if (handle) viewRefs.current.set(tab.id, handle); else viewRefs.current.delete(tab.id) }}
-            cwd={cwd}
-            sessionPath={sessionPath}
-            shell={shell}
+            cwd={tab.launch.cwd}
+            sessionPath={tab.launch.sessionPath ?? (tab.launch.workspaceGeneration === workspaceGeneration ? sessionPath : undefined)}
+            shell={tab.launch.shell}
             label={`${tab.shellName} ${tab.number}`}
             visible={visible && tab.id === activeTabId}
             onStateChange={(state) => updateTab(tab.id, state)}
             onSelectionChange={(text, truncated) => {
-              if (activeTabIdRef.current !== tab.id) return
+              if (!selectionAvailable || activeTabIdRef.current !== tab.id) return
               onSelectionChangeRef.current?.({ tabId: tab.id, label: `${tab.shellName} ${tab.number}`, text, truncated })
             }}
             onError={onError}
