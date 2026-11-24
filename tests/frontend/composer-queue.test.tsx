@@ -74,4 +74,49 @@ describe('composer queue tray', () => {
     expect(onDelete).toHaveBeenCalledWith(queued)
   })
 
+  it('sends a queued message only to the active terminal and keeps it on failure', async () => {
+    const onSend = vi.fn()
+    const onSendToTerminal = vi.fn()
+      .mockRejectedValueOnce(new Error('Terminal disconnected'))
+      .mockResolvedValueOnce(undefined)
+    const onDeleteQueuedMessage = vi.fn()
+    const queued = { id: 'queue-1', text: 'run tests', intent: 'queue' as const }
+    act(() => root.render(<Composer
+      busy={false}
+      submitting={false}
+      loading={false}
+      disabled={false}
+      model="auto"
+      effort="medium"
+      modelsByProvider={new Map()}
+      providers={[]}
+      reasoningLevels={['medium']}
+      fast={false}
+      fastSupported={false}
+      fastAvailable={false}
+      imageInputSupported
+      messageEnterAction="queue"
+      skills={[]}
+      queuedMessages={[queued]}
+      onDeleteQueuedMessage={onDeleteQueuedMessage}
+      onModelChange={vi.fn()}
+      onEffortChange={vi.fn()}
+      onFastChange={vi.fn()}
+      onSend={onSend}
+      onSendToTerminal={onSendToTerminal}
+      onStop={vi.fn()}
+    />))
+
+    const sendNow = container.querySelector<HTMLButtonElement>('[aria-label^="Send queued message immediately"]')!
+    await act(async () => { sendNow.click() })
+    expect(container.textContent).toContain('Terminal disconnected')
+    expect(onDeleteQueuedMessage).not.toHaveBeenCalled()
+    expect(onSendToTerminal).toHaveBeenCalledWith('run tests')
+
+    await act(async () => { sendNow.click() })
+    expect(onSendToTerminal).toHaveBeenCalledTimes(2)
+    expect(onDeleteQueuedMessage).toHaveBeenCalledWith(queued)
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
 })

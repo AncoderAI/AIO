@@ -607,14 +607,14 @@ export default function App() {
     [workspace.pendingQueuedPrompts],
   )
   useEffect(() => {
-    if (!bridge || busy || externalSessionRunning || submitting || queuedFlushRef.current || queuedMessages.length === 0) return
+    if (!bridge || ompTerminalActive || busy || externalSessionRunning || submitting || queuedFlushRef.current || queuedMessages.length === 0) return
     const next = queuedMessages[0]
     queuedFlushRef.current = true
     void sendPrompt(next.text, [], 'queue')
       // Remove on failure too: sendPrompt already surfaced the error, and
       // leaving the prompt queued would retry in a hot loop.
       .finally(() => { workspace.removeQueuedPrompt(next.id); queuedFlushRef.current = false })
-  }, [bridge, busy, externalSessionRunning, queuedMessages, sendPrompt, submitting, workspace.removeQueuedPrompt])
+  }, [bridge, busy, externalSessionRunning, ompTerminalActive, queuedMessages, sendPrompt, submitting, workspace.removeQueuedPrompt])
 
   const page = view === 'projects' ? <ProjectsPage projects={projects} onAdd={() => void addProject()} onOpen={selectProject} onRemove={(project) => void removeProject(project)} />
     : view === 'activity' ? <ActivityPage sessions={sessions} projects={projects} clearedActivity={clearedActivity} onOpen={selectSession} onClear={clearActivity} />
@@ -647,7 +647,7 @@ export default function App() {
         <div ref={layout.sessionWorkspaceRef} className="conversation-column">
           {view === 'session' ? <main className="conversation-pane">
             <CodingCliPanel enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={setCodingChoice}
-              onLaunch={(agent) => { void openTerminal(agent) }} onSendToTerminal={terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
+              onLaunch={(agent) => { void openTerminal(agent) }} onSendToTerminal={terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
               onError={reportError} renderOmp={(runtimePicker, visible) => (
             <div className="omp-conversation-runtime" hidden={!visible}>
             <Suspense fallback={<LoadingPanel label="conversation" />}><Transcript key={workspace.activeSessionId ?? 'new-session'} messages={workspace.messages} git={git} harness={activeHarness} loading={workspace.loadingSession} active={busy || activeSession?.status === 'running'} showReasoning={settingsState.settings.showReasoningSummaries} showTools={settingsState.settings.showToolCalls} onOpenChanges={openChanges} onSuggestion={(prompt) => { void sendPrompt(prompt).catch(() => undefined) }} suggestionsDisabled={!activeProject || workspace.loadingSession || submitting} showPinnedChanges={false} bottomDockHasChanges={Boolean(git.files.length && settingsState.settings.showFileChangesPopup && !changesCardDismissed)} queuedMessageCount={queuedMessages.length} onOpenSessionReference={(sessionId, harness) => { const session = sessions.find((candidate) => candidate.id === sessionId && candidate.harness === harness && !candidate.archived && candidate.depth === 0); if (session) void selectSession(session); else setToast(t('app.toast.referencedSessionUnavailable')) }} skills={pluginSkills.skills} /></Suspense>

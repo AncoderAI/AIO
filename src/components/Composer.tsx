@@ -535,6 +535,20 @@ export const Composer = memo(function Composer({
   const contextDisplayPercent = contextPercent === null ? null : Math.min(99, Math.round(contextPercent))
   const contextStyle = { '--context-percent': `${contextPercent ?? 0}%` } as CSSProperties
   const sendQueuedMessageImmediately = async (queued: QueuedPrompt) => {
+    if (onSendToTerminal) {
+      if (submittingRef.current) return
+      setAttachmentError('')
+      submittingRef.current = true
+      try {
+        await onSendToTerminal(queued.text)
+        onDeleteQueuedMessage?.(queued)
+      } catch (error) {
+        if (mountedRef.current) setAttachmentError(errorMessage(error))
+      } finally {
+        submittingRef.current = false
+      }
+      return
+    }
     onDeleteQueuedMessage?.(queued)
     try {
       await onSend(queued.text, [], 'steer')
