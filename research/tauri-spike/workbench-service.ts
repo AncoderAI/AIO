@@ -11,10 +11,11 @@ import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
 import { GitService, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { SessionService } from '../../electron/main/sessions'
-import { ompSessionServiceOptions } from '../../electron/main/sessions/omp'
+import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject } from '../../electron/main/store'
 import { isPathWithin, isRecord, requireString } from '../../electron/main/validation'
 import { CodingCliService } from './coding/service'
+import { createOmpMetadataCache } from './omp-metadata-cache'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -25,6 +26,7 @@ interface ServiceContext {
   agents: AgentRpcManager
   git: GitService
   coding: CodingCliService
+  flushOmpMetadata(): Promise<void>
   codingHistoryError?: string
   smoke: boolean
 }
@@ -75,8 +77,8 @@ function projectRecord(project: PersistedProject, sessionCount = 0): ProjectReco
   return { ...project, sessionCount, gitBranch: undefined }
 }
 
-async function listProjects(context: ServiceContext): Promise<ProjectRecord[]> {
-  const sessions = context.smoke ? [] : await context.sessions.list(undefined, true)
+async function listProjects(context: ServiceContext, includeSessionCounts = true): Promise<ProjectRecord[]> {
+  const sessions = !includeSessionCounts || context.smoke ? [] : await context.sessions.list(undefined, true)
   const counts = new Map<string, number>()
   for (const session of sessions) {
     const path = resolve(session.projectPath)
@@ -177,10 +179,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const patch = validateSettingsPatch(context.store.getSettings(), first)
       return context.store.update((state) => Object.assign(state.settings, patch))
     }
-    case 'projects:list':
-      // Keep the catalog pending long enough for the packaged UI probe to inspect startup.
-      if (context.smoke) await new Promise((resolve) => setTimeout(resolve, 750))
-      return listProjects(context)
+    case 'projects:list': return listProjects(context)
+    case 'projects:list-initial': return listProjects(context, false)
     case 'projects:add-selected': return addSelectedProject(context, first)
     case 'projects:touch': {
       const id = requireString(first, 'project id', { min: 1, max: 128 })
@@ -208,7 +208,13 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const cwd = await authorizedCwd(context, requireString(first, 'cwd', { min: 1, max: 4096 }))
       return listGitWorktrees(cwd)
     }
-    case 'sessions:list': return context.smoke ? [] : context.sessions.list(first ?? undefined, second, fourth)
+    case 'sessions:list':
+      if (context.smoke) {
+        // Hold session results long enough to inspect progressive rendering.
+        await new Promise((resolve) => setTimeout(resolve, 750))
+        return []
+      }
+      return context.sessions.list(first ?? undefined, second, fourth)
     case 'sessions:read': return context.sessions.read(first)
     case 'providers:catalog':
       if (context.smoke) return { primeVersion: 'unknown', refreshedAt: new Date().toISOString(), models: [], providers: [], warning: 'OMP discovery is disabled in UI smoke mode.' }
@@ -248,7 +254,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const discovery = new HarnessDiscoveryService(() => ({ omp: smoke ? '' : store.getSettings().runtimePaths.omp }))
   if (!smoke) await discovery.refresh()
   const executable = () => discovery.executable('omp')
-  const sessions = new SessionService(store, null, undefined, ompSessionServiceOptions())
+  const ompMetadata = createOmpMetadataCache(resolve(appDataPath, 'omp-metadata-v1.json'), createOmpSessionMetadataReader())
+  const sessions = new SessionService(store, null, undefined, { ...ompSessionServiceOptions(), metadataReader: ompMetadata.read })
   const catalog = new OmpModelCatalogService(executable)
   let context!: ServiceContext
   const agents = new AgentRpcManager(
@@ -267,7 +274,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     smoke && !liveCli ? async () => process.execPath : undefined,
     smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
     (delta) => emit({ event: 'coding:delta', payload: delta }))
-  context = { store, discovery, sessions, catalog, agents, git, coding, smoke }
+  context = { store, discovery, sessions, catalog, agents, git, coding, smoke, flushOmpMetadata: ompMetadata.flush }
   if (smoke) {
     const project = resolve(appDataPath, 'smoke-project')
     await mkdir(project, { recursive: true })
@@ -306,6 +313,7 @@ async function main(): Promise<void> {
   await queue
   await Promise.all([context.agents.stopAll(), context.coding.stopAll()])
   await context.store.beginShutdown()
+  await context.flushOmpMetadata()
 }
 
 void main().catch((error) => {

@@ -155,8 +155,18 @@ export function useBootstrap({
     }
     let cancelled = false
     const startupGeneration = workspaceRef.current.generation
-    const projectsRequest = bridge.projects.list(harness)
+    const initialProjects = bridge.projects.listInitial?.(harness)
+    if (initialProjects) {
+      void initialProjects.then((records) => { if (!cancelled) setProjects(records) }, () => undefined)
+    }
+    const regularProjects = initialProjects ?? bridge.projects.list(harness)
     const sessionsRequest = bridge.sessions.list(undefined, true, harness)
+    const projectsRequest = initialProjects
+      ? sessionsRequest.then(() => cancelled ? initialProjects : bridge.projects.list(harness).catch((error) => {
+        if (!cancelled) reportError(error)
+        return initialProjects
+      }), () => initialProjects)
+      : regularProjects
     const runtimesRequest = bridge.agent.list().then((value) => {
       if (!cancelled) {
         // Merge instead of replacing: entries learned from live events while the

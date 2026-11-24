@@ -419,13 +419,14 @@ fn main() {
                                 for (let count = 0; count < 120; count += 1) {
                                     const status = document.querySelector('.sidebar .sidebar__empty[role="status"]');
                                     if (status?.getBoundingClientRect().width > 0
+                                        && document.querySelector('.sidebar .project-row')
                                         && document.querySelector('.app-shell[data-ready="false"]')) {
                                         sidebarBeforeCatalog = true;
                                         break;
                                     }
                                     await new Promise((resolve) => setTimeout(resolve, 25));
                                 }
-                                if (!sidebarBeforeCatalog) throw new Error('Sidebar was not visible while the project and session lists were pending');
+                                if (!sidebarBeforeCatalog) throw new Error('Sidebar did not show a project while the session scan was pending');
                             }
                             for (let count = 0; count < 120; count += 1) {
                                 if (expectedFolder && document.querySelector('.title-toolbar__identity strong')?.textContent !== expectedFolder) {

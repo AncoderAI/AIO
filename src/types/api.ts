@@ -770,6 +770,7 @@ export interface PrimeWorkApi {
   }
   projects: {
     list(harness?: HarnessId): Promise<ProjectRecord[]>
+    listInitial?(harness?: HarnessId): Promise<ProjectRecord[]>
     listFiles(root: string, harness?: HarnessId): Promise<ProjectFileListing>
     listDirectory(root: string, directory: string, harness?: HarnessId): Promise<ProjectFileListing>
     listWorktrees(cwd: string, harness?: HarnessId): Promise<GitWorktree[]>

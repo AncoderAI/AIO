@@ -198,6 +198,7 @@ try {
     }
     $report.checks.workbenchUi = $true
     $report.checks.sidebarBeforeCatalog = $true
+    $report.checks.projectsBeforeSessions = $true
     $report.checks.explorerFolderOpened = $true
     $report.checks.codingSelector = $true
     $report.checks.codingSendAndLayout = $true
