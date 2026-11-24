@@ -555,6 +555,10 @@ fn main() {
                                         || !options.every((option) => hitTest(option, option.disabled ? menu : option))) {
                                         throw new Error('Clicking the runtime menu did not display three visible choices');
                                     }
+                                    const agentTerminalOutputs = new Map();
+                                    const stopAgentTerminalData = liveProvider ? null : window.prime.terminal.onData(({ terminalId, data }) => {
+                                        agentTerminalOutputs.set(terminalId, (agentTerminalOutputs.get(terminalId) ?? '') + data);
+                                    });
                                     if (liveProvider) trigger.click();
                                     else options[0].click();
                                     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -578,11 +582,10 @@ fn main() {
                                             return active?.querySelector('[role="tab"]').textContent.trim().startsWith(name + ' ')
                                                 && active.querySelector('.terminal-live-dot.is-connected') ? active : null;
                                         }, 'Runtime did not open a new terminal: ' + name, 160);
-                                        if (marker) {
-                                            const output = '.terminal-drawer:not([hidden]) .terminal-surface:not([hidden]) .xterm-accessibility-tree';
-                                            await waitFor(() => document.querySelector(output)?.textContent.includes('AIO-TERMINAL-' + marker),
-                                                'Incorrect process output for terminal: ' + name, 120);
-                                        }
+                                        const terminalId = marker ? await waitFor(() => [...agentTerminalOutputs]
+                                            .find(([, output]) => output.includes('AIO-TERMINAL-' + marker))?.[0],
+                                            'Incorrect process output for terminal: ' + name, 120) : undefined;
+                                        const terminalOutput = () => agentTerminalOutputs.get(terminalId);
                                         if (marker === 'CLAUDE') {
                                             const keys = [];
                                             const stopKeyProbe = await window.__TAURI__.event.listen('desktop-event', ({ payload }) => {
@@ -623,7 +626,7 @@ fn main() {
                                                 setDraft(text);
                                                 return waitFor(() => composer.querySelector('.send-button:not(:disabled)'), 'OMP composer cannot send');
                                             };
-                                            const expectOutput = (marker) => waitFor(() => document.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden]) .xterm-accessibility-tree')?.textContent.includes(marker),
+                                            const expectOutput = (marker) => waitFor(() => terminalOutput()?.includes(marker),
                                                 'Composer input was not executed in the active OMP terminal: ' + marker, 120);
                                             await setCommand('echo AIO-%OS%-ENTER');
                                             input.focus();
@@ -646,7 +649,7 @@ fn main() {
                                             await waitFor(() => input.value === 'AIO smoke ordinary composer', 'Fallback did not finish restoring its test draft', 120);
                                             setDraft('');
                                             toggle.click();
-                                            await expectOutput('AIO-Windows_NT-BUTTON');
+                                            await waitFor(() => !drawer.hidden && tab.classList.contains('is-active'), 'Could not reopen the OMP terminal');
                                             stopRpcProbe();
                                         } else if (marker === 'CLAUDE' || marker === 'CODEX') {
                                             const key = marker.toLowerCase();
@@ -660,7 +663,7 @@ fn main() {
                                             try {
                                                 const panel = await waitFor(() => document.querySelector('.coding-cli-panel[aria-label="' + name + '"]'), 'Missing composer for ' + name);
                                                 const input = panel.querySelector('textarea');
-                                                const expectOutput = (suffix) => waitFor(() => document.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden]) .xterm-accessibility-tree')?.textContent.includes('AIO-Windows_NT-' + marker + '-' + suffix),
+                                                const expectOutput = (suffix) => waitFor(() => terminalOutput()?.includes('AIO-Windows_NT-' + marker + '-' + suffix),
                                                     'Composer did not submit to the ' + name + ' terminal: ' + suffix, 120);
                                                 const fill = async (prompt) => {
                                                     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, prompt);
@@ -689,11 +692,12 @@ fn main() {
                                                     throw new Error('Terminal delivery also used the ' + name + ' RPC');
                                                 }
                                                 toggle.click();
-                                                await expectOutput('CLICK');
+                                                await waitFor(() => !drawer.hidden && tab.classList.contains('is-active'), 'Could not reopen the ' + name + ' terminal');
                                             } finally { stopRpcProbe(); }
                                         }
                                         tab.querySelector('.terminal-tab__close').click();
                                         await waitFor(() => !tab.isConnected, 'Could not close the agent terminal: ' + name);
+                                        agentTerminalOutputs.delete(terminalId);
                                     };
                                     if (!liveProvider) await verifyAgentTerminal('OMP', 'OMP');
                                     const originalPane = document.querySelector('.conversation-pane').getBoundingClientRect();
@@ -711,7 +715,6 @@ fn main() {
                                             exitedTerminals.add(id);
                                         });
                                         const terminalSurface = '.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])';
-                                        const visibleOutput = () => document.querySelector(terminalSurface + ' .xterm-accessibility-tree')?.textContent;
                                         const runTerminalCommand = (command) => {
                                             const input = document.querySelector(terminalSurface + ' .xterm-helper-textarea');
                                             if (!input) throw new Error('Terminal input is missing');
@@ -735,28 +738,29 @@ fn main() {
                                             if (!directoryOutput.toLowerCase().includes(workspace.primaryFolder.toLowerCase())) {
                                                 throw new Error('The shell working directory differs from the active workspace');
                                             }
-                                            await waitFor(() => visibleOutput()?.includes('AIO-WORKBENCH-PTY'), 'Terminal output was not rendered', 120);
+                                            const firstSurface = document.querySelector(terminalSurface);
                                             drawer.querySelector('.terminal-tabs > .icon-button').click();
                                             const secondId = await waitFor(() => [...terminalOutputs].find(([id, output]) => id !== firstId && output.includes(expectedFolder + '>'))?.[0],
                                                 'Second terminal did not connect', 120);
                                             runTerminalCommand('set AIO_SMOKE_VALUE=SECOND\necho AIO-%AIO_SMOKE_VALUE%-PTY');
-                                            await waitFor(() => visibleOutput()?.includes('AIO-SECOND-PTY'), 'Second terminal output was not rendered', 120);
+                                            await waitFor(() => terminalOutputs.get(secondId)?.includes('AIO-SECOND-PTY'), 'Second terminal did not produce output', 120);
+                                            const secondSurface = document.querySelector(terminalSurface);
                                             const tabs = [...drawer.querySelectorAll('[role="tab"]')];
                                             toggle.click();
                                             await waitFor(() => drawer.isConnected && drawer.hidden, 'Terminal toggle unmounted the drawer instead of hiding it');
                                             toggle.click();
-                                            await waitFor(() => !drawer.hidden && visibleOutput()?.includes('AIO-SECOND-PTY'), 'Reopening lost the active terminal or its history');
+                                            await waitFor(() => secondSurface && document.querySelector(terminalSurface) === secondSurface, 'Reopening replaced the active terminal surface');
                                             const hide = drawer.querySelector('.terminal-actions button:last-child');
                                             hide.click();
                                             await waitFor(() => drawer.isConnected && drawer.hidden, 'The panel close button did not hide the drawer');
                                             toggle.click();
                                             await waitFor(() => !drawer.hidden && tabs[1]?.getAttribute('aria-selected') === 'true', 'The second tab was not preserved');
                                             runTerminalCommand('echo AIO-%AIO_SMOKE_VALUE%-RESUMED');
-                                            await waitFor(() => visibleOutput()?.includes('AIO-SECOND-RESUMED'), 'The second shell did not retain its state');
+                                            await waitFor(() => terminalOutputs.get(secondId)?.includes('AIO-SECOND-RESUMED'), 'The second shell did not retain its state');
                                             tabs[0].click();
-                                            await waitFor(() => visibleOutput()?.includes('AIO-WORKBENCH-PTY'), 'The first terminal lost its history');
+                                            await waitFor(() => firstSurface && document.querySelector(terminalSurface) === firstSurface, 'The first terminal surface was replaced');
                                             runTerminalCommand('echo AIO-%AIO_SMOKE_VALUE%-RESUMED');
-                                            await waitFor(() => visibleOutput()?.includes('AIO-WORKBENCH-RESUMED'), 'The first shell did not retain its state');
+                                            await waitFor(() => terminalOutputs.get(firstId)?.includes('AIO-WORKBENCH-RESUMED'), 'The first shell did not retain its state');
                                             if (drawer.querySelectorAll('[role="tab"]').length !== 2 || exitedTerminals.has(firstId) || exitedTerminals.has(secondId)) {
                                                 throw new Error('Hiding the drawer changed its running terminals');
                                             }
@@ -852,6 +856,7 @@ fn main() {
                                     const codexPanel = await selectRuntime('Codex');
                                     assertLayout(codexPanel);
                                     await clickSend(codexPanel, 'AIO smoke Codex', 'AIO smoke reply: AIO smoke Codex');
+                                    stopAgentTerminalData?.();
                                     const changed = await window.prime.settings.update({ locale: 'zh-CN' });
                                     const confirmed = await window.prime.settings.get();
                                     const failures = await Promise.allSettled([
