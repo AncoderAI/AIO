@@ -31,7 +31,7 @@ jobs:
           $package = Get-Content package.json -Raw | ConvertFrom-Json
           $tauri = Get-Content research/tauri-spike/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
           $cargo = Get-Content research/tauri-spike/src-tauri/Cargo.toml
-          $lock = Get-Content research/tauri-spike/src-tauri/Cargo.lock
+          $lock = Get-Content research/tauri-spike/src-tauri/Cargo.lock -Raw
           if ($package.version -ne $tagVersion -or $tauri.version -ne $tagVersion -or
               -not ($cargo -match "(?m)^version = `"$tagVersion`"$") -or
               -not ($lock -match "(?ms)name = `"ancoder-tauri-spike`"\r?\nversion = `"$tagVersion`"")) {
