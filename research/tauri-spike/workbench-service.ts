@@ -79,7 +79,7 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown): Pr
   if (agent === 'omp' && !context.discovery.executable('omp')) await context.discovery.refresh()
   const executable = agent === 'omp' ? context.discovery.executable('omp') : await context.coding.resolveExecutable(agent)
   if (!executable) throw new Error(`${label} CLI is not installed or configured`)
-  return { executable, args: [], label }
+  return { executable, args: agent === 'claude' ? ['--continue'] : [], label }
 }
 
 function requireRequest(value: unknown): WireRequest {
