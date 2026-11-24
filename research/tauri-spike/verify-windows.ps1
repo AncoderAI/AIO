@@ -206,6 +206,19 @@ try {
     $report.checks.codingSendAndLayout = $true
     Assert-NoBundledNode
 
+    $report.stage = 'folder-drop'
+    $dropProfile = Join-Path $runRoot ($unicodePrefix + ' Drop profile')
+    $dropProject = Join-Path $runRoot ($unicodePrefix + ' Dropped Project')
+    $dropFile = Join-Path $runRoot 'drop-fixture.txt'
+    New-Item -ItemType Directory -Path $dropProject -Force | Out-Null
+    Set-Content -LiteralPath $dropFile -Value 'A regular file must not become a project.'
+    $drop = @(Invoke-AppProbe -Name 'folder-drop' -ProbeArguments @('--smoke-ui', $dropProfile, '--drop-folder', $dropFile, $dropProject))
+    if ($drop -cnotcontains 'AIO React workbench and desktop bridge verified') {
+        throw 'Dropping a folder did not switch the workbench to that project.'
+    }
+    $report.checks.droppedFolderOpened = $true
+    Assert-NoBundledNode
+
     $report.stage = 'omp-smoke'
     $env:ANCODER_OMP_PROBE_MODEL = $OmpModel
     $rpc = (Invoke-AppProbe -Name 'omp' -ProbeArguments @('--smoke-omp', $omp, $sessionRoot)) | ConvertFrom-Json

@@ -12,7 +12,7 @@ use std::{
 use tauri::{
     path::BaseDirectory,
     webview::{PageLoadEvent, WebviewBuilder},
-    LogicalPosition, LogicalSize, Manager, WebviewUrl,
+    DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WindowEvent,
 };
 use workbench::{DesktopService, OpenFolderRequests};
 
@@ -22,6 +22,40 @@ fn folder_argument(mut args: impl Iterator<Item = OsString>) -> Option<String> {
         return None;
     }
     path.into_os_string().into_string().ok()
+}
+
+fn notify_open_folder(app: &tauri::AppHandle) {
+    let _ = app.emit_to(
+        "main",
+        "desktop-event",
+        serde_json::json!({ "event": "app:open-folder" }),
+    );
+}
+
+fn handle_folder_drop(app: &tauri::AppHandle, event: &WindowEvent) {
+    let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event else {
+        return;
+    };
+    let paths = paths.clone();
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let queue = app.state::<OpenFolderRequests>();
+        let mut queued = false;
+        for path in paths {
+            if !path.is_absolute()
+                || !std::fs::symlink_metadata(&path).is_ok_and(|info| info.is_dir())
+            {
+                continue;
+            }
+            if let Ok(path) = path.into_os_string().into_string() {
+                queue.push(path);
+                queued = true;
+            }
+        }
+        if queued {
+            notify_open_folder(&app);
+        }
+    });
 }
 
 struct UiSmoke(bool);
@@ -354,15 +388,19 @@ fn main() {
         };
     let verify_ui = ui_profile.is_some();
     let desktop = !smoke && omp_probe.is_none();
-    let initial_folder = if flag == Some("--open-folder") {
-        folder_argument(args)
-    } else if verify_ui
-        && args.next().as_deref().and_then(|flag| flag.to_str()) == Some("--open-folder")
-    {
-        folder_argument(args)
+    let smoke_action = if verify_ui {
+        args.next().and_then(|action| action.into_string().ok())
     } else {
         None
     };
+    let (initial_folder, smoke_drop) =
+        if flag == Some("--open-folder") || smoke_action.as_deref() == Some("--open-folder") {
+            (folder_argument(args), None)
+        } else if smoke_action.as_deref() == Some("--drop-folder") {
+            (None, Some(args.map(PathBuf::from).collect::<Vec<_>>()))
+        } else {
+            (None, None)
+        };
     if flag == Some("--open-folder") && initial_folder.is_none() {
         eprintln!("Usage: --open-folder <absolute directory>");
         std::process::exit(2);
@@ -370,7 +408,14 @@ fn main() {
     let smoke_folder_name = if verify_ui {
         initial_folder
             .as_deref()
-            .and_then(|path| std::path::Path::new(path).file_name())
+            .map(std::path::Path::new)
+            .or_else(|| {
+                smoke_drop
+                    .as_ref()
+                    .and_then(|paths| paths.last())
+                    .map(PathBuf::as_path)
+            })
+            .and_then(std::path::Path::file_name)
             .and_then(|name| name.to_str())
             .map(str::to_owned)
     } else {
@@ -379,17 +424,12 @@ fn main() {
     let builder = tauri::Builder::default().manage(OpenFolderRequests::new(initial_folder));
     #[cfg(windows)]
     let builder = if desktop && !verify_ui {
-        use tauri::Emitter;
         builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
             let mut args = args.into_iter().skip(1);
             if args.next().as_deref() == Some("--open-folder") {
                 if let Some(path) = folder_argument(args.map(OsString::from)) {
                     app.state::<OpenFolderRequests>().push(path);
-                    let _ = app.emit_to(
-                        "main",
-                        "desktop-event",
-                        serde_json::json!({ "event": "app:open-folder" }),
-                    );
+                    notify_open_folder(app);
                 }
             }
             if let Some(window) = app.get_webview_window("main") {
@@ -402,6 +442,9 @@ fn main() {
         builder
     };
     builder
+        .on_window_event(|window, event| {
+            if window.label() == "main" { handle_folder_drop(window.app_handle(), event); }
+        })
         .manage(DesktopService::default())
         .manage(UiSmoke(verify_ui))
         .on_page_load(move |webview, payload| {
@@ -596,6 +639,11 @@ fn main() {
                 }
                 let probe = if live_provider.is_some() { Some("--live-cli-ui") } else if verify_ui { Some("--smoke") } else { None };
                 app.state::<DesktopService>().start(app.handle(), profile, probe)?;
+                if let Some(paths) = smoke_drop {
+                    handle_folder_drop(app.handle(), &WindowEvent::DragDrop(DragDropEvent::Drop {
+                        paths, position: tauri::PhysicalPosition::new(0.0, 0.0),
+                    }));
+                }
                 if verify_ui {
                     let app = app.handle().clone();
                     std::thread::spawn(move || {

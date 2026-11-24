@@ -24,12 +24,11 @@ impl OpenFolderRequests {
         Self(Mutex::new(initial.into_iter().collect()))
     }
 
-    #[cfg(windows)]
     pub fn push(&self, path: String) {
-        self.0
-            .lock()
-            .expect("open folder queue lock")
-            .push_back(path);
+        let mut queue = self.0.lock().expect("open folder queue lock");
+        if !queue.contains(&path) {
+            queue.push_back(path);
+        }
     }
 
     fn take(&self) -> Option<String> {
