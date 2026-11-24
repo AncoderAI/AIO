@@ -13,8 +13,9 @@ const local = (filename) => fileURLToPath(new URL(filename, import.meta.url))
 await viteBuild({ configFile: local('workbench-vite.config.ts') })
 await copyFile(local('ui/preview-fixture.html'), local('workbench-dist/preview-fixture.html'))
 await esbuild.build({
-  entryPoints: [local('workbench-service.ts')],
-  outfile: local('sidecar/workbench-service.cjs'),
+  entryPoints: [local('workbench-service.ts'), local('omp-metadata-worker.ts')],
+  outdir: local('sidecar/'),
+  outExtension: { '.js': '.cjs' },
   bundle: true,
   platform: 'node',
   target: 'node24',

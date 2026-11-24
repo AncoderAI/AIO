@@ -2,6 +2,7 @@
 /sidecar/node.exe
 /sidecar/node_modules/
 /sidecar/workbench-service.cjs
+/sidecar/omp-metadata-worker.cjs
 /workbench-dist/
 /src-tauri/target/
 /src-tauri/gen/

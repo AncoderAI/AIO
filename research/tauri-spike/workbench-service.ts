@@ -16,6 +16,7 @@ import { openDesktopStateStore, type FolderIdentity, type JsonStateStore, type P
 import { isPathWithin, isRecord, requireString } from '../../electron/main/validation'
 import { CodingCliService } from './coding/service'
 import { createOmpMetadataCache } from './omp-metadata-cache'
+import { createOmpMetadataPool } from './omp-metadata-pool'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -254,7 +255,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const discovery = new HarnessDiscoveryService(() => ({ omp: smoke ? '' : store.getSettings().runtimePaths.omp }))
   if (!smoke) await discovery.refresh()
   const executable = () => discovery.executable('omp')
-  const ompMetadata = createOmpMetadataCache(resolve(appDataPath, 'omp-metadata-v1.json'), createOmpSessionMetadataReader())
+  const metadataPool = createOmpMetadataPool(createOmpSessionMetadataReader())
+  const ompMetadata = createOmpMetadataCache(resolve(appDataPath, 'omp-metadata-v1.json'), metadataPool.read)
   const sessions = new SessionService(store, null, undefined, { ...ompSessionServiceOptions(), metadataReader: ompMetadata.read })
   const catalog = new OmpModelCatalogService(executable)
   let context!: ServiceContext
@@ -274,7 +276,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     smoke && !liveCli ? async () => process.execPath : undefined,
     smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
     (delta) => emit({ event: 'coding:delta', payload: delta }))
-  context = { store, discovery, sessions, catalog, agents, git, coding, smoke, flushOmpMetadata: ompMetadata.flush }
+  context = { store, discovery, sessions, catalog, agents, git, coding, smoke, flushOmpMetadata: async () => {
+    await ompMetadata.flush()
+    await metadataPool.close()
+  } }
   if (smoke) {
     const project = resolve(appDataPath, 'smoke-project')
     await mkdir(project, { recursive: true })

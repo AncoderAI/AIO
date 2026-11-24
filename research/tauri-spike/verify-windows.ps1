@@ -163,6 +163,8 @@ try {
     }
     $report.bundledNodeSha256 = $NodeSha256.ToUpperInvariant()
     Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'stage-node.mjs'), '--verify-windows-pty', (Join-Path $appRoot 'probe-sidecar/node_modules/node-pty')) (Join-Path $runRoot 'verify-resources.log')
+    Invoke-LoggedNative $bundledNode @((Join-Path $PSScriptRoot 'verify-omp-metadata-worker.mjs'), (Join-Path $appRoot 'probe-sidecar/omp-metadata-worker.cjs'), (Join-Path $runRoot 'omp-worker-fixture.jsonl')) (Join-Path $runRoot 'verify-omp-worker.log')
+    $report.checks.ompMetadataWorker = $true
     $report.checks.bundle = $true
 
     $report.stage = 'desktop-smoke'
