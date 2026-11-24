@@ -22,6 +22,12 @@ cargo build --locked --manifest-path research/tauri-spike/src-tauri/Cargo.toml -
 
 安装打包可在 `research/tauri-spike` 目录通过 Tauri 2 CLI 运行 `tauri build`。M1 仍需在干净机器上验证安装、签名和启动。浏览器还须验证截图、输入、下载和多会话切换。PTY 还须验证交互式输入、连续 resize、大量输出和子孙进程回收。完整放行条件见[迁移方案](tauri2-migration.md)。
 
+## Windows 安装包和绿色版
+
+准备好上节所需的 Node 和 `node-pty` 资源后，从仓库根目录运行 `powershell -NoProfile -File .\research\tauri-spike\package-windows.ps1`。需要在 PATH 中提供 `7z.exe`。构建会在 `src-tauri/target/release/bundle/nsis/` 同时生成 `AIO_<版本>_<架构>-setup.exe` 和 `AIO_<版本>_<架构>-portable.exe`。
+
+双击绿色版 EXE 即可启动。它会把程序和 Node 终端组件解包到临时目录，在 AIO 退出后清理。应用设置仍保存在 Windows 用户数据目录。系统需要安装 WebView2 Runtime。已生成安装包时，可以用 `-Installer <安装包路径>` 单独生成同一构建的绿色版。
+
 ## Windows 自动验证
 
 Windows NSIS 安装器为当前用户注册 `Open with AIO`。在资源管理器中右键文件夹或文件夹内的空白区域即可打开对应项目。Windows 11 可从「显示更多选项」找到该命令。已运行的 AIO 窗口也能接收新目录。卸载时会移除这两项菜单。自动验证会启动解包后的程序，确认带空格和中文的目录能导入并切换为活动项目。
