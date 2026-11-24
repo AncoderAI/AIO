@@ -24,6 +24,7 @@ interface CodingCliPanelProps {
   selected: CodingChoice
   onSelect(choice: CodingChoice): void
   onLaunch?(choice: CodingChoice): void
+  onSendToTerminal?(prompt: string): Promise<void>
   renderOmp(picker: ReactNode, visible: boolean): ReactNode
   onError(error: unknown): void
 }
@@ -109,8 +110,8 @@ function matchesPendingTurn(session: CodingSession, pending: PendingTurn): boole
   return session.messages.some((message) => message.role === 'user' && message.text === pending.prompt)
 }
 
-export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaunch, renderOmp, onError }: CodingCliPanelProps) {
-  const { locale } = useI18n()
+export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaunch, onSendToTerminal, renderOmp, onError }: CodingCliPanelProps) {
+  const { locale, t } = useI18n()
   const copy = labels[locale]
   const [availability, setAvailability] = useState<CodingAvailability>({ codex: { available: false }, claude: { available: false } })
   const [availabilityReady, setAvailabilityReady] = useState(false)
@@ -118,9 +119,11 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
   const [activeId, setActiveId] = useState<string | null>(null)
   const [prompt, setPrompt] = useState('')
   const [loading, setLoading] = useState(false)
+  const [terminalSending, setTerminalSending] = useState(false)
   const [requestError, setRequestError] = useState('')
   const [pendingTurn, setPendingTurn] = useState<PendingTurn>()
   const submitting = useRef(false)
+  const terminalSubmitting = useRef(false)
   const pendingTurnRef = useRef<PendingTurn | undefined>(undefined)
   const sessionPaths = useRef(new Map<string, Set<string>>())
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -132,6 +135,8 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
   const providerSessions = provider && cwd ? sessions.filter((session) => session.provider === provider
     && (session.cwd === cwd || sessionPaths.current.get(session.id)?.has(cwd))) : []
   const active = activeId ? providerSessions.find((session) => session.id === activeId) : undefined
+  const rpcRunning = !onSendToTerminal && active?.status === 'running'
+  const sending = onSendToTerminal ? terminalSending : loading
   const sendingText = locale === 'zh-CN' ? '发送中…' : 'Sending…'
   const workingText = provider ? locale === 'zh-CN' ? copy[provider] + ' 正在回复…' : copy[provider] + ' is responding…' : ''
   const providerName = provider ? copy[provider] : ''
@@ -211,7 +216,25 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (!cwd || !provider || !prompt.trim() || submitting.current || active?.status === 'running') return
+    if (!cwd || !provider || !prompt.trim()) return
+    if (onSendToTerminal) {
+      if (terminalSubmitting.current) return
+      terminalSubmitting.current = true
+      setTerminalSending(true)
+      setRequestError('')
+      try {
+        await onSendToTerminal(prompt)
+        if (currentScope.current === scope) setPrompt((current) => current === prompt ? '' : current)
+      } catch (error) {
+        if (currentScope.current === scope) setRequestError(errorMessage(error))
+        else onError(error)
+      } finally {
+        terminalSubmitting.current = false
+        setTerminalSending(false)
+      }
+      return
+    }
+    if (submitting.current || rpcRunning) return
     submitting.current = true
     const submitted: PendingTurn = { cwd, provider, sessionId: active?.id, prompt: prompt.trim() }
     pendingTurnRef.current = submitted
@@ -223,7 +246,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
       rememberPath(session.id, cwd)
       if (currentScope.current === scope) {
         followMessages.current = true
-        setPrompt('')
+        setPrompt((current) => current === prompt ? '' : current)
         setActiveId(session.id)
         setPendingTurn(undefined)
       }
@@ -295,7 +318,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
       <form className="coding-cli-composer" onSubmit={submit}>
         {requestError ? <p className="coding-cli-panel__error" role="alert">{requestError}</p> : null}
         {!cwd ? <p className="coding-cli-composer__hint">{copy.noProject}</p> : null}
-        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={copy.placeholder} disabled={!cwd || active?.status === 'running'} rows={3} onKeyDown={(event) => {
+        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={onSendToTerminal ? t('composer.placeholder.agentTerminal', { agent: copy[provider] }) : copy.placeholder} disabled={!cwd || rpcRunning} rows={3} onKeyDown={(event) => {
           if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
             || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
           event.preventDefault()
@@ -308,7 +331,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
             </IconButton>
             {picker}
           </div>
-          {active?.status === 'running' ? <button type="button" className="button button--danger" onClick={() => void cancel()}>{copy.stop}</button> : <button type="submit" className="button button--primary" disabled={!cwd || !prompt.trim() || loading}>{loading ? sendingText : copy.send}</button>}
+          {rpcRunning ? <button type="button" className="button button--danger" onClick={() => void cancel()}>{copy.stop}</button> : <button type="submit" className="button button--primary" disabled={!cwd || !prompt.trim() || sending}>{sending ? sendingText : copy.send}</button>}
         </div>
       </form>
     </section> : null}

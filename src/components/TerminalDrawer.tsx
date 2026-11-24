@@ -20,7 +20,7 @@ interface TerminalDrawerProps {
   defaultHeight: number
   launches?: TerminalLaunchRequest[]
   onLaunchesConsumed(ids: string[]): void
-  onActiveOmpChange?(active: boolean): void
+  onActiveAgentChange?(agent?: TerminalAgent): void
   onHeightChange(height: number): void
   onHide(): void
   onCloseLastTab(): void
@@ -60,7 +60,7 @@ interface TerminalViewProps {
 export interface TerminalDrawerHandle {
   clearSelection(): void
   readSelectionContext(): TerminalPromptContext | undefined
-  submitToOmp(text: string): Promise<void>
+  submitToAgent(agent: TerminalAgent, text: string): Promise<void>
 }
 
 const MAX_TERMINAL_TABS = 8
@@ -146,7 +146,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       const terminal = terminalRef.current
       const id = terminalIdRef.current
       if (!visibleRef.current || !terminal || !id || !runningRef.current || !window.prime) {
-        throw new Error(tRef.current('terminal.ompNotReady'))
+        throw new Error(tRef.current('terminal.agentNotReady'))
       }
       const normalized = text.replace(/\r\n?|\n/g, '\r')
       for (const character of normalized) {
@@ -330,7 +330,7 @@ function createTab(number: number, shell?: string, agent?: TerminalAgent): Termi
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onActiveOmpChange, onHeightChange, onHide, onCloseLastTab, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onActiveAgentChange, onHeightChange, onHide, onCloseLastTab, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
   const nextNumberRef = useRef(launches?.length ? 1 : 2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
@@ -341,12 +341,12 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   const tabsRef = useRef(tabs)
   const activeTabIdRef = useRef(activeTabId)
   const onSelectionChangeRef = useRef(onSelectionChange)
-  const onActiveOmpChangeRef = useRef(onActiveOmpChange)
+  const onActiveAgentChangeRef = useRef(onActiveAgentChange)
   tabsRef.current = tabs
   activeTabIdRef.current = activeTabId
   onSelectionChangeRef.current = onSelectionChange
-  onActiveOmpChangeRef.current = onActiveOmpChange
-  const activeOmp = tabs.find((tab) => tab.id === activeTabId)?.agent === 'omp'
+  onActiveAgentChangeRef.current = onActiveAgentChange
+  const activeAgent = tabs.find((tab) => tab.id === activeTabId)?.agent
 
   const currentSelection = (tabId: string): TerminalSelectionContext | undefined => {
     const tab = tabsRef.current.find((candidate) => candidate.id === tabId)
@@ -364,18 +364,18 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
       if (!tab || !value?.text) return undefined
       return { tabId, label: `${tab.shellName} ${tab.number}`, cwd, ...value }
     },
-    submitToOmp: async (text) => {
+    submitToAgent: async (agent, text) => {
       const tabId = activeTabIdRef.current
       const tab = tabsRef.current.find((candidate) => candidate.id === tabId)
       const terminal = viewRefs.current.get(tabId)
-      if (tab?.agent !== 'omp' || !terminal) throw new Error(t('terminal.ompNotReady'))
+      if (tab?.agent !== agent || !terminal) throw new Error(t('terminal.agentNotReady'))
       await terminal.submit(text)
     },
   }), [cwd, t])
 
   useEffect(() => {
-    if (visible) onActiveOmpChangeRef.current?.(activeOmp)
-  }, [activeOmp, visible])
+    if (visible) onActiveAgentChangeRef.current?.(activeAgent)
+  }, [activeAgent, visible])
 
   useEffect(() => {
     onSelectionChangeRef.current?.(visible ? currentSelection(activeTabId) : undefined)

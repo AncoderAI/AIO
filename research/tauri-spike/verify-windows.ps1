@@ -211,6 +211,8 @@ try {
     $report.checks.codingSelector = $true
     $report.checks.codingTerminalLaunch = $true
     $report.checks.ompComposerTerminalRouting = $true
+    $report.checks.claudeComposerTerminalRouting = $true
+    $report.checks.codexComposerTerminalRouting = $true
     $report.checks.codingSendAndLayout = $true
     Assert-NoBundledNode
 

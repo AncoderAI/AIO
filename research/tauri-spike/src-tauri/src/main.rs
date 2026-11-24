@@ -624,6 +624,49 @@ fn main() {
                                             toggle.click();
                                             await expectOutput('AIO-Windows_NT-BUTTON');
                                             stopRpcProbe();
+                                        } else if (marker === 'CLAUDE' || marker === 'CODEX') {
+                                            const key = marker.toLowerCase();
+                                            const rpcPrompts = new Set();
+                                            const stopRpcProbe = await window.__TAURI__.event.listen('coding-event', ({ payload }) => {
+                                                if (payload.event !== 'coding:changed' || payload.payload.provider !== key) return;
+                                                for (const message of payload.payload.messages) {
+                                                    if (message.role === 'user') rpcPrompts.add(message.text);
+                                                }
+                                            });
+                                            try {
+                                                const panel = await waitFor(() => document.querySelector('.coding-cli-panel[aria-label="' + name + '"]'), 'Missing composer for ' + name);
+                                                const input = panel.querySelector('textarea');
+                                                const expectOutput = (suffix) => waitFor(() => document.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden]) .xterm-accessibility-tree')?.textContent.includes('AIO-Windows_NT-' + marker + '-' + suffix),
+                                                    'Composer did not submit to the ' + name + ' terminal: ' + suffix, 120);
+                                                const fill = async (prompt) => {
+                                                    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, prompt);
+                                                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                                                    return waitFor(() => panel.querySelector('button[type="submit"]:not(:disabled)'), 'Send unavailable: ' + name);
+                                                };
+                                                const keyboardPrompt = 'echo AIO-%OS%-' + marker + '-ENTER';
+                                                const clickPrompt = 'echo AIO-%OS%-' + marker + '-CLICK';
+                                                await fill(keyboardPrompt);
+                                                input.focus();
+                                                input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+                                                await expectOutput('ENTER');
+                                                await waitFor(() => input.value === '', 'Keyboard delivery did not clear the ' + name + ' draft');
+                                                (await fill(clickPrompt)).click();
+                                                await expectOutput('CLICK');
+                                                await waitFor(() => input.value === '', 'Click delivery did not clear the ' + name + ' draft');
+                                                const drawer = document.querySelector('.terminal-drawer');
+                                                const toggle = document.querySelector('button[aria-label^="Toggle terminal"],button[aria-label^="\u5207\u6362\u7ec8\u7aef"]');
+                                                toggle.click();
+                                                await waitFor(() => drawer.hidden, 'Could not hide the ' + name + ' terminal');
+                                                const fallbackPrompt = 'AIO smoke RPC fallback ' + name;
+                                                (await fill(fallbackPrompt)).click();
+                                                await waitFor(() => rpcPrompts.has(fallbackPrompt) && panel.textContent.includes('AIO smoke reply: ' + fallbackPrompt),
+                                                    'Hiding the terminal did not return the composer to ' + name + ' RPC', 120);
+                                                if (rpcPrompts.has(keyboardPrompt) || rpcPrompts.has(clickPrompt)) {
+                                                    throw new Error('Terminal delivery also used the ' + name + ' RPC');
+                                                }
+                                                toggle.click();
+                                                await expectOutput('CLICK');
+                                            } finally { stopRpcProbe(); }
                                         }
                                         tab.querySelector('.terminal-tab__close').click();
                                         await waitFor(() => !tab.isConnected, 'Could not close the agent terminal: ' + name);
