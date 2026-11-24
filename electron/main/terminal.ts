@@ -214,6 +214,10 @@ export class TerminalService {
     if (isTaskValue && terminal.agent) terminal.taskSummary = taskSummary || undefined
   }
 
+  runningTerminalIds(): Set<string> {
+    return new Set([...this.terminals].filter(([, terminal]) => !terminal.terminating && !terminal.exited).map(([id]) => id))
+  }
+
   taskSummaries(): Map<number, { agent: TerminalAgent; summary: string }> {
     const summaries = new Map<number, { agent: TerminalAgent; summary: string }>()
     for (const terminal of this.terminals.values()) {

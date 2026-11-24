@@ -493,20 +493,6 @@ fn main() {
                         let detail;
                         const timings = [];
                         try {
-                            if (!liveProvider) {
-                                let sidebarBeforeCatalog = false;
-                                for (let count = 0; count < 120; count += 1) {
-                                    const status = document.querySelector('.sidebar .sidebar__empty[role="status"]');
-                                    if (status?.getBoundingClientRect().width > 0
-                                        && document.querySelector('.sidebar .project-row')
-                                        && document.querySelector('.app-shell[data-ready="false"]')) {
-                                        sidebarBeforeCatalog = true;
-                                        break;
-                                    }
-                                    await new Promise((resolve) => setTimeout(resolve, 25));
-                                }
-                                if (!sidebarBeforeCatalog) throw new Error('Sidebar did not show a project while the session scan was pending');
-                            }
                             for (let count = 0; count < 120; count += 1) {
                                 if (testDrop && document.querySelector('.app-shell[data-ready="true"]')) {
                                     testDrop = false;
@@ -519,14 +505,16 @@ fn main() {
                                 if (document.title === 'AIO'
                                     && document.querySelector('#root .app-shell[data-ready="true"] .workbench__content')
                                     && !document.querySelector('#sidecar, #pty, #show, #hide')) {
-                                    const [meta, settings, projects, sessions, runtimes] = await Promise.all([
+                                    const [meta, settings, projects, runtimes] = await Promise.all([
                                         window.prime.app.getMeta(), window.prime.settings.get(),
-                                        window.prime.projects.list('omp'),
-                                        window.prime.sessions.list(undefined, true, 'omp'),
+                                        window.prime.projects.listInitial('omp', true, 10),
                                         window.prime.agent.list(),
                                     ]);
+                                    const restoreEntries = await window.prime.terminal.listRestorable(projects.map(({ id }) => id));
                                     passed = meta.platform === 'win32' && settings.activeHarness === 'omp'
-                                        && [projects, sessions, runtimes].every(Array.isArray);
+                                        && Array.isArray(projects) && projects.length <= 10 && Array.isArray(runtimes)
+                                        && restoreEntries !== null && typeof restoreEntries === 'object'
+                                        && !document.querySelector('.sidebar .session-row__archive');
                                     const noHarnessClose = document.querySelector('.modal[role="dialog"] .modal__header button');
                                     if (!meta.harnesses.omp.path && noHarnessClose) {
                                         noHarnessClose.click();

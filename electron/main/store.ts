@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, statSync } from 'node:fs'
 import { open, rename, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
-import { INTERFACE_FONT_SCALES, type AppSettings, type HarnessId, type ProjectRecord } from '../../src/types/api'
+import { INTERFACE_FONT_SCALES, type AppSettings, type HarnessId, type ProjectRecord, type TerminalRestoreEntry } from '../../src/types/api'
 import { noopLogger, type Logger } from './logging'
 import { isRecord } from './validation'
 
@@ -18,12 +18,29 @@ export interface PersistedProject extends Omit<ProjectRecord, 'sessionCount' | '
   folderIdentities?: Record<string, FolderIdentity>
 }
 
+export interface SavedTerminalRestore extends Omit<TerminalRestoreEntry, 'selectionRequired'> {
+  projectId: string
+  sessionId?: string
+}
+
+const TERMINAL_RESTORE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function parseTerminalRestore(value: unknown): SavedTerminalRestore | undefined {
+  if (!isRecord(value) || typeof value.id !== 'string' || !TERMINAL_RESTORE_UUID.test(value.id)
+    || typeof value.projectId !== 'string' || !value.projectId || value.projectId.length > 256
+    || typeof value.cwd !== 'string' || value.cwd.length > 4096 || !isAbsolute(value.cwd)
+    || (value.agent !== 'omp' && value.agent !== 'claude' && value.agent !== 'codex')) return undefined
+  const sessionId = typeof value.sessionId === 'string' && TERMINAL_RESTORE_UUID.test(value.sessionId) ? value.sessionId : undefined
+  return { id: value.id, projectId: value.projectId, cwd: value.cwd, agent: value.agent, ...(sessionId ? { sessionId } : {}) }
+}
+
 export interface DesktopState {
   version: 4
   projects: PersistedProject[]
   settings: AppSettings
   archivedSessions: string[]
   dismissedProjectPaths: string[]
+  terminalRestores?: SavedTerminalRestore[]
 }
 
 export const CURRENT_DESKTOP_STATE_FILENAME = 'prime-work-state-v4.json'
@@ -268,6 +285,10 @@ function parseState(value: unknown, statePath: string): { sourceVersion: Support
     archivedSessions: Array.isArray(value.archivedSessions) ? value.archivedSessions.filter((item): item is string => typeof item === 'string') : [],
     dismissedProjectPaths: Array.isArray(value.dismissedProjectPaths) ? value.dismissedProjectPaths.filter((item): item is string => typeof item === 'string') : [],
   }
+  if (Array.isArray(value.terminalRestores)) {
+    const entries = value.terminalRestores.map(parseTerminalRestore).filter((entry): entry is SavedTerminalRestore => Boolean(entry))
+    state.terminalRestores = [...new Map(entries.map((entry) => [entry.id, entry])).values()]
+  }
   capUnboundedCollections(state)
   return { sourceVersion: version, state }
 }
@@ -401,6 +422,18 @@ export class JsonStateStore {
   getSettings(): AppSettings {
     this.assertCompatible()
     return structuredClone(this.state.settings)
+  }
+
+  getTerminalRestores(): SavedTerminalRestore[] {
+    this.assertCompatible()
+    return structuredClone(this.state.terminalRestores ?? [])
+  }
+
+  getRecentProjects(harness: HarnessId, limit: number): PersistedProject[] {
+    this.assertCompatible()
+    const projects = this.state.projects.filter((project) => project.harness === harness)
+      .sort((left, right) => Date.parse(right.lastOpenedAt) - Date.parse(left.lastOpenedAt))
+    return structuredClone(projects.slice(0, limit))
   }
 
   getLastOpenedProject(harness: HarnessId): PersistedProject | undefined {

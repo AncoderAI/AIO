@@ -205,8 +205,7 @@ try {
         throw 'Closing the workbench terminal caused a ConPTY cleanup error.'
     }
     $report.checks.workbenchUi = $true
-    $report.checks.sidebarBeforeCatalog = $true
-    $report.checks.projectsBeforeSessions = $true
+    $report.checks.recentProjectsAndTerminalRestoreBridge = $true
     $report.checks.explorerFolderOpened = $true
     $report.checks.workbenchTerminal = $true
     $report.checks.terminalWorkingDirectory = $true

@@ -35,7 +35,7 @@ import { useStableCallback } from '@/hooks/useStableCallback'
 import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
-import { HARNESS_IDS, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import { HARNESS_IDS, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -271,6 +271,8 @@ export default function App() {
   // Shared views stay in place while their harness-scoped data refreshes.
   const { meta, initialized, workspaceReady, refreshHarnesses } = useBootstrap({
     bridge, ready: settingsState.initialized && sidebarPainted, harness: activeHarness, setProjects, setSessions,
+    recentProjectLimit: codingSelectorAvailable ? 10 : undefined,
+    loadSessionCatalog: !codingSelectorAvailable,
     activeProject, workspaceRef: workspace.workspaceRef,
     activateWorkspace: workspace.activateWorkspace,
     sessionHasOpenExtensionUi: extension.hasOpenRequestForSession, reportError,
@@ -385,7 +387,7 @@ export default function App() {
     addProject, removeProject: removeWorkspaceProject, sendPrompt, stopRuntime, installSkill, installExtension, connectMcp, setMcpEnabled, mutateCapability,
     openBrowser, openChanges,
   } = useWorkspaceActions({
-    bridge, initialized: workspaceReady, projects, sessions, activeProject,
+    bridge, initialized: workspaceReady, projects, sessions, activeProject, keepOpenProjects: codingSelectorAvailable,
     workspace, settingsState, layout, provider, pluginSkills,
     submissionAdmissionRef, gitRequestRef, demoTimerRef,
     setProjects, setSessions, setGitSnapshot, setView, setPaletteOpen, setToast, setSubmitting,
@@ -513,10 +515,10 @@ export default function App() {
     const session = sessions.find((candidate) => candidate.filePath === filePath)
     if (session) void selectSession(session)
   }, [selectSession, sessions])
-  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: CodingChoice, fresh?: boolean): Promise<TerminalLaunch | undefined> => {
+  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry): Promise<TerminalLaunch | undefined> => {
     const current = workspace.workspaceRef.current
     const project = current.project ?? activeProject
-    const cwd = current.cwd ?? activeCwd
+    const cwd = restore?.cwd ?? current.cwd ?? activeCwd
     if (!project || !cwd || projectTerminalKey(project) !== ownerKey) return undefined
     if (project.inferred) {
       try { await grantProject(project) } catch (error) { reportError(error); return undefined }
@@ -526,12 +528,14 @@ export default function App() {
       cwd,
       shell: agent ? undefined : settingsState.settings.terminalShell,
       workspaceGeneration: current.generation,
-      sessionPath: fresh ? undefined : current.sessionFile ?? (current.generation === workspace.workspaceGeneration ? activeTerminalSessionPath : undefined),
+      sessionPath: fresh || restore ? undefined : current.sessionFile ?? (current.generation === workspace.workspaceGeneration ? activeTerminalSessionPath : undefined),
+      projectId: codingSelectorAvailable ? project.id : undefined,
+      restoreId: restore?.id,
       agent,
       fresh,
     }
-  }, [activeCwd, activeProject, activeTerminalSessionPath, grantProject, reportError, settingsState.settings.terminalShell, workspace.workspaceGeneration, workspace.workspaceRef])
-  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean) => {
+  }, [activeCwd, activeProject, activeTerminalSessionPath, codingSelectorAvailable, grantProject, reportError, settingsState.settings.terminalShell, workspace.workspaceGeneration, workspace.workspaceRef])
+  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry) => {
     const key = projectTerminalKey(workspace.workspaceRef.current.project ?? activeProject)
     if (!key) {
       if (agent) reportError(t('terminal.noProject'))
@@ -541,7 +545,7 @@ export default function App() {
     if (opening.has(key)) return
     opening.add(key)
     try {
-      const launch = await resolveTerminalLaunch(key, agent, fresh)
+      const launch = await resolveTerminalLaunch(key, agent, fresh, restore)
       if (!launch) return
       const request = { id: crypto.randomUUID(), launch }
       setProjectTerminals((current) => {
@@ -555,6 +559,7 @@ export default function App() {
         }
       })
       setHiddenTerminalProject((hidden) => hidden === key ? undefined : hidden)
+      return true
     } finally {
       opening.delete(key)
     }
@@ -634,7 +639,46 @@ export default function App() {
     return () => { cancelled = true }
   }, [activeHarness, bridge, reportError, view, workspaceReady])
 
-  const sidebarProjects = useMemo(() => activeProject ? [activeProject] : [], [activeProject])
+  const sidebarProjects = useMemo(() => codingSelectorAvailable ? projects : activeProject ? [activeProject] : [], [activeProject, codingSelectorAvailable, projects])
+  const [terminalRestoreEntries, setTerminalRestoreEntries] = useState<Record<string, TerminalRestoreEntry[]>>({})
+  const [restoredTerminals, setRestoredTerminals] = useState<ReadonlySet<string>>(() => new Set())
+  const [pendingTerminalRestores, setPendingTerminalRestores] = useState<ReadonlySet<string>>(() => new Set())
+  const pendingRestoreRef = useRef(new Set<string>())
+  const projectIds = JSON.stringify(sidebarProjects.map(({ id }) => id).sort())
+  useEffect(() => {
+    if (!codingSelectorAvailable || !bridge?.terminal.listRestorable || !workspaceReady) return
+    let cancelled = false
+    void bridge.terminal.listRestorable(JSON.parse(projectIds) as string[]).then((entries) => {
+      if (!cancelled) setTerminalRestoreEntries(entries)
+    }).catch((error) => { if (!cancelled) reportError(error) })
+    return () => { cancelled = true }
+  }, [bridge, codingSelectorAvailable, projectIds, reportError, workspaceReady])
+  const terminalRestoreRows = useMemo(() => Object.fromEntries(Object.entries(terminalRestoreEntries).map(
+    ([id, entries]) => [id, entries.filter((entry) => !restoredTerminals.has(entry.id))],
+  )), [restoredTerminals, terminalRestoreEntries])
+  const terminalRestoreSettled = useCallback((id: string, started: boolean) => {
+    setRestoredTerminals((current) => {
+      if (current.has(id) === started) return current
+      const next = new Set(current)
+      if (started) next.add(id)
+      else next.delete(id)
+      return next
+    })
+    pendingRestoreRef.current.delete(id)
+    setPendingTerminalRestores(new Set(pendingRestoreRef.current))
+  }, [])
+  const restoreTerminal = useCallback((project: ProjectRecord, entry: TerminalRestoreEntry) => {
+    if (pendingRestoreRef.current.has(entry.id) || restoredTerminals.has(entry.id)) return
+    pendingRestoreRef.current.add(entry.id)
+    setPendingTerminalRestores(new Set(pendingRestoreRef.current))
+    if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
+    void openTerminal(entry.agent, false, entry).then((queued) => {
+      if (!queued) terminalRestoreSettled(entry.id, false)
+    }).catch((error) => {
+      terminalRestoreSettled(entry.id, false)
+      reportError(error)
+    })
+  }, [openTerminal, reportError, restoredTerminals, selectProject, terminalRestoreSettled, workspace.workspaceRef])
   const page = view === 'projects' ? <ProjectsPage projects={bridge ? projectLibrary : projects} onAdd={() => void addProject()} onOpen={selectProject} onRemove={async (project) => {
     if (await removeProject(project)) setProjectLibrary((items) => items.filter((item) => item.id !== project.id))
   }} />
@@ -648,7 +692,7 @@ export default function App() {
       }} onOpenDocs={() => openExternal(HARNESS_PROVIDER_DOCS[activeHarness])} onDiagnosticsSummary={() => bridge ? bridge.diagnostics.summary() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onExportDiagnostics={() => bridge ? bridge.diagnostics.export() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onRevealDiagnostics={() => bridge ? bridge.diagnostics.reveal() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} /> : null
 
   return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" data-platform={platform} data-ready={initialized ? 'true' : 'false'}>
-    {sidebarVisible ? <Sidebar projects={sidebarProjects} sessions={sessions} catalogLoading={!initialized} clearedAttention={clearedAttention} activeProjectId={activeProject?.id} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} overlay={layout.compactLayout} platform={platform} /> : null}
+    {sidebarVisible ? <Sidebar projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} clearedAttention={clearedAttention} activeProjectId={activeProject?.id} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} overlay={layout.compactLayout} platform={platform} /> : null}
     {sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     <div className="workbench" aria-busy={!initialized} inert={layout.compactLayout && sidebarVisible ? true : undefined}>
       <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} terminalOpen={terminalOpen} onToggleSidebar={toggleSidebar} onToggleInspector={toggleInspector} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} platform={platform} />
@@ -698,6 +742,7 @@ export default function App() {
               return <TerminalDrawer key={key} ref={isCurrent ? terminalDrawerRef : null} visible={visible}
                 initialLaunch={group.initialLaunch} workspaceGeneration={isCurrent ? workspace.workspaceGeneration : -1}
                 sessionPath={isCurrent ? activeTerminalSessionPath : undefined}
+                onRestoreSettled={terminalRestoreSettled}
                 onNewTerminal={() => resolveTerminalLaunch(key)}
                 launches={group.launches}
                 onLaunchesConsumed={(ids) => setProjectTerminals((current) => {

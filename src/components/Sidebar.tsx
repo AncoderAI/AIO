@@ -19,11 +19,12 @@ import {
   Search,
   Settings,
   SquarePen,
+  Terminal as TerminalIcon,
   Trash2,
   WandSparkles,
 } from 'lucide-react'
 import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactElement } from 'react'
-import type { AppMeta, AppUpdateState, HarnessId, ProjectRecord, SessionRecord, WorkspaceView } from '@/types/api'
+import type { AppMeta, AppUpdateState, HarnessId, ProjectRecord, SessionRecord, TerminalRestoreEntry, WorkspaceView } from '@/types/api'
 import { formatRelative } from '@/lib/data'
 import { HARNESS_PRODUCT_NAMES, HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -41,11 +42,14 @@ export interface SidebarProps {
   activeHarness?: HarnessId
   harnesses?: AppMeta['harnesses'] | null
   clearedAttention?: Record<string, string>
+  terminalSessions?: Readonly<Record<string, readonly TerminalRestoreEntry[]>>
+  pendingTerminalRestores?: ReadonlySet<string>
   updateState?: AppUpdateState
   onUpdateAction?(): void | Promise<void>
   onSelectHarness?(harness: HarnessId): void
   onSelectProject(project: ProjectRecord): void
   onSelectSession(session: SessionRecord): void
+  onRestoreTerminal?(project: ProjectRecord, entry: TerminalRestoreEntry): void
   onNavigate(view: WorkspaceView): void
   onNewSession(project?: ProjectRecord): void
   onAddProject(): void
@@ -113,6 +117,8 @@ function SessionStatusMark({ status, attention }: { status: SessionRecord['statu
 }
 
 const HARNESS_MARKS: Record<HarnessId, (props: { size?: number }) => ReactElement> = { omp: OmpMark }
+const TERMINAL_AGENT_NAMES: Record<TerminalRestoreEntry['agent'], string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
+const NO_PENDING_TERMINAL_RESTORES: ReadonlySet<string> = new Set()
 
 function HarnessMark({ harness, size }: { harness: HarnessId; size: number }) {
   const Mark = HARNESS_MARKS[harness]
@@ -187,7 +193,7 @@ async function copySessionUuid(id: string): Promise<void> {
   if (!copied) throw new Error('Copy is unavailable')
 }
 
-function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, terminalSessions, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onRestoreTerminal, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -200,7 +206,9 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const [archiveTarget, setArchiveTarget] = useState<SessionRecord | null>(null)
   const [removeTarget, setRemoveTarget] = useState<ProjectRecord | null>(null)
   const [confirmUpdate, setConfirmUpdate] = useState(false)
-  const { sessionsByProject } = useMemo(() => indexSidebarSessions(projects, sessions), [projects, sessions])
+  const sessionsByProject = useMemo(() => terminalSessions === undefined
+    ? indexSidebarSessions(projects, sessions).sessionsByProject
+    : new Map(projects.map((project) => [project.id, [] as SessionRecord[]])), [projects, sessions, terminalSessions])
   const needsAttention = (session: SessionRecord) => {
     const signature = sessionAttentionSignature(session)
     return Boolean(signature && clearedAttention[session.id] !== signature)
@@ -238,7 +246,11 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
     return () => { document.removeEventListener('pointerdown', dismiss, true); document.removeEventListener('keydown', dismissOnEscape, true) }
   }, [archiveTarget])
   const normalized = query.trim().toLowerCase()
-  const visibleProjects = useMemo(() => projects.filter((project) => !normalized || project.name.toLowerCase().includes(normalized) || (sessionsByProject.get(project.id) ?? []).some((session) => session.title.toLowerCase().includes(normalized))), [projects, sessionsByProject, normalized])
+  const visibleProjects = useMemo(() => projects.filter((project) => !normalized
+    || project.name.toLowerCase().includes(normalized)
+    || (terminalSessions === undefined
+      ? (sessionsByProject.get(project.id) ?? []).some((session) => session.title.toLowerCase().includes(normalized))
+      : (terminalSessions[project.id] ?? []).some((entry) => TERMINAL_AGENT_NAMES[entry.agent].toLowerCase().includes(normalized)))), [projects, sessionsByProject, normalized, terminalSessions])
 
   return (
     <aside ref={sidebarRef} className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
@@ -277,8 +289,11 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           : visibleProjects.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
         {visibleProjects.map((project) => {
           const projectSessions = (sessionsByProject.get(project.id) ?? []).filter((session) => !normalized || session.title.toLowerCase().includes(normalized) || project.name.toLowerCase().includes(normalized))
+          const projectTerminalSessions = (terminalSessions?.[project.id] ?? []).filter((entry) => !normalized
+            || project.name.toLowerCase().includes(normalized)
+            || TERMINAL_AGENT_NAMES[entry.agent].toLowerCase().includes(normalized))
           const isCollapsed = collapsed[project.id] ?? false
-          const running = projectSessions.some((session) => session.status === 'running')
+          const running = terminalSessions === undefined && projectSessions.some((session) => session.status === 'running')
           return (
             <div className="project-group" key={project.id}>
               <div
@@ -298,7 +313,19 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
               </div>
               {!isCollapsed ? (
                 <div className="session-list">
-                  {boundedSidebarSessions(projectSessions).map((session) => (
+                  {terminalSessions !== undefined ? projectTerminalSessions.map((entry) => {
+                    const pending = pendingTerminalRestores.has(entry.id)
+                    const agentName = TERMINAL_AGENT_NAMES[entry.agent]
+                    return <div key={entry.id} className="session-row-wrap">
+                      <div className="session-row" style={{ alignItems: 'center', paddingRight: 6 }}>
+                        <TerminalIcon size={13} />
+                        <span className="session-row__text"><span className="session-row__title">{agentName}</span></span>
+                        <button type="button" className="button" style={{ minHeight: 24, padding: '0 8px' }} disabled={pending} onClick={() => onRestoreTerminal?.(project, entry)}>
+                          {pending ? t('sidebar.terminal.restoring') : entry.selectionRequired ? t('sidebar.terminal.chooseSession') : t('sidebar.terminal.restore')}
+                        </button>
+                      </div>
+                    </div>
+                  }) : boundedSidebarSessions(projectSessions).map((session) => (
                     <div key={session.id} className={`session-row-wrap session-row-wrap--${session.status} ${needsAttention(session) ? 'has-attention' : ''} ${activeSessionId === session.id && activeView === 'session' ? 'is-selected' : ''}`}>
                       <button type="button" title={session.title} className="session-row" onClick={() => { setSessionMenu(null); onSelectSession(session) }} onContextMenu={(event) => { event.preventDefault(); setSessionMenu(session.id) }}>
                         <SessionStatusMark status={session.status} attention={needsAttention(session)} />
@@ -320,7 +347,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                       {sessionMenu === session.id ? <div className="session-row__menu" aria-label={t('sidebar.session.optionsMenuAria')}><button type="button" onClick={() => { void copySessionUuid(session.id); setSessionMenu(null) }}><Copy size={12}/> {t('sidebar.session.copyUuid')}</button><button type="button" onClick={() => { setRenameTarget(session); setRenameValue(session.title); setSessionMenu(null) }}><SquarePen size={12}/> {t('common.rename')}</button></div> : null}
                     </div>
                   ))}
-                  {projectSessions.length === 0 ? <button type="button" title={t('sidebar.project.newSessionIn', { name: project.name })} className="session-row session-row--empty" onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={12} /> {t('sidebar.newSession')}</button> : null}
+                  {terminalSessions === undefined && projectSessions.length === 0 ? <button type="button" title={t('sidebar.project.newSessionIn', { name: project.name })} className="session-row session-row--empty" onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={12} /> {t('sidebar.newSession')}</button> : null}
                 </div>
               ) : null}
             </div>
@@ -370,11 +397,14 @@ export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps)
     && previous.activeHarness === next.activeHarness
     && previous.harnesses === next.harnesses
     && previous.clearedAttention === next.clearedAttention
+    && previous.terminalSessions === next.terminalSessions
+    && previous.pendingTerminalRestores === next.pendingTerminalRestores
     && previous.updateState === next.updateState
     && previous.onUpdateAction === next.onUpdateAction
     && previous.onSelectHarness === next.onSelectHarness
     && previous.onSelectProject === next.onSelectProject
     && previous.onSelectSession === next.onSelectSession
+    && previous.onRestoreTerminal === next.onRestoreTerminal
     && previous.onNavigate === next.onNavigate
     && previous.onNewSession === next.onNewSession
     && previous.onAddProject === next.onAddProject

@@ -4,7 +4,7 @@ import { lstat, mkdir, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, parse, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
-import type { AppSettings, ProjectRecord, TerminalAgent } from '../../src/types/api'
+import type { AppSettings, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
 import { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
 import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
@@ -13,12 +13,13 @@ import { GitService, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { SessionService } from '../../electron/main/sessions'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
-import { openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject } from '../../electron/main/store'
+import { openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
-import { isPathWithin, isRecord, requireString } from '../../electron/main/validation'
+import { isPathWithin, isRecord, requireId, requireInteger, requireString } from '../../electron/main/validation'
 import { CodingCliService } from './coding/service'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
+import { terminalSessionArgs } from './terminal-restore'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -31,6 +32,8 @@ interface ServiceContext {
   git: GitService
   coding: CodingCliService
   terminals?: TerminalService
+  terminalRestoreRoot: string
+  terminalRestores: Map<string, SavedTerminalRestore>
   flushOmpMetadata(): Promise<void>
   codingHistoryError?: string
   smoke: boolean
@@ -72,7 +75,7 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 
 const terminalAgentLabels: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
 
-async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown): Promise<TerminalProgram> {
+async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown, entry?: SavedTerminalRestore, restoring = false): Promise<TerminalProgram> {
   if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
   if (fresh !== undefined && typeof fresh !== 'boolean') throw new TypeError('Invalid fresh terminal option')
   const label = terminalAgentLabels[agent]
@@ -86,6 +89,11 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   }
   const executable = agent === 'omp' ? context.discovery.executable('omp') : await context.coding.resolveExecutable(agent)
   if (!executable) throw new Error(`${label} CLI is not installed or configured`)
+  if (entry) {
+    const directory = resolve(context.terminalRestoreRoot, entry.id)
+    if (agent === 'omp') await mkdir(directory, { recursive: true })
+    return { executable, args: terminalSessionArgs(entry, directory, restoring), label, agent }
+  }
   if (agent === 'claude' && !fresh) {
     return { executable, args: ['--continue'], label, agent, retryWithoutArgsOnExit: 'No conversation found to continue' }
   }
@@ -160,9 +168,9 @@ async function addSelectedProject(context: ServiceContext, pathValue: unknown): 
   return projectRecord(project)
 }
 
-async function authorizedCwd(context: Pick<ServiceContext, 'store'>, value: string): Promise<string> {
+async function authorizedCwd(context: Pick<ServiceContext, 'store'>, value: string, projectId?: string): Promise<string> {
   const wanted = await realpath(resolve(value))
-  for (const project of context.store.getProjects().filter((candidate) => candidate.harness === 'omp')) {
+  for (const project of context.store.getProjects().filter((candidate) => candidate.harness === 'omp' && (projectId === undefined || candidate.id === projectId))) {
     for (const folder of project.folders) {
       const configured = resolve(folder)
       const root = await realpath(configured).catch(() => '')
@@ -237,6 +245,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'projects:list': return listProjects(context)
     case 'projects:list-initial': {
       if (second !== true) return listProjects(context, false)
+      if (third !== undefined && third !== null) return context.store.getRecentProjects('omp', requireInteger(third, 'recent project limit', 1, 10)).map((project) => projectRecord(project))
       const project = context.store.getLastOpenedProject('omp')
       return project ? [projectRecord(project)] : []
     }
@@ -293,11 +302,42 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'agent:command': return context.agents.command(first, second)
     case 'agent:stop': return context.agents.stop(first)
     case 'agent:list': return context.agents.list()
+    case 'terminal:list-restorable': {
+      if (!Array.isArray(first)) throw new TypeError('Project IDs must be an array')
+      const ids = new Set(first.map((id) => requireId(id, 'project id')))
+      const result: Record<string, TerminalRestoreEntry[]> = Object.create(null)
+      for (const saved of context.store.getTerminalRestores()) {
+        if (!ids.has(saved.projectId)) continue
+        const { id, agent, cwd, projectId } = saved
+        const rows = result[projectId] ??= []
+        rows.push({ id, agent, cwd, ...(agent === 'codex' && !saved.sessionId ? { selectionRequired: true } : {}) })
+      }
+      return result
+    }
     case 'terminal:create': {
       const service = await terminalService(context)
       if (!isRecord(first) || first.agent === undefined) return service.create(terminalOwner, first)
-      const { agent, fresh, ...options } = first
-      return service.create(terminalOwner, options, await resolveTerminalAgent(context, agent, fresh))
+      const { agent, fresh, projectId: inputProjectId, restoreId, ...options } = first
+      const projectId = inputProjectId === undefined ? undefined : requireId(inputProjectId, 'project id')
+      if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
+      const previous = restoreId === undefined ? undefined : context.store.getTerminalRestores().find(
+        (entry) => entry.id === restoreId && entry.projectId === projectId && entry.agent === agent,
+      )
+      if (restoreId !== undefined && !previous) throw new Error('Saved terminal session was not found')
+      const running = service.runningTerminalIds()
+      for (const id of context.terminalRestores.keys()) if (!running.has(id)) context.terminalRestores.delete(id)
+      if (previous && [...context.terminalRestores.values()].some((entry) => entry.id === previous.id)) {
+        throw new Error('This terminal session is already open')
+      }
+      const cwd = await authorizedCwd(context, previous?.cwd ?? requireString(options.cwd, 'working directory', { min: 1, max: 4096 }), projectId)
+      const entry: SavedTerminalRestore | undefined = previous ?? (projectId ? {
+        id: randomUUID(), projectId, cwd, agent,
+        ...(agent === 'claude' ? { sessionId: randomUUID() } : {}),
+      } : undefined)
+      const launch = await resolveTerminalAgent(context, agent, fresh, entry, Boolean(previous))
+      const receipt = await service.create(terminalOwner, { ...options, cwd }, launch)
+      if (entry) context.terminalRestores.set(receipt.terminalId, entry)
+      return receipt
     }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
     case 'terminal:input': {
@@ -362,7 +402,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     smoke && !liveCli ? async () => process.execPath : undefined,
     smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
     (delta) => emit({ event: 'coding:delta', payload: delta }))
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, coding, smoke, liveCli, flushOmpMetadata: async () => {
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, coding, smoke, liveCli,
+    terminalRestoreRoot: resolve(appDataPath, 'terminal-sessions'), terminalRestores: new Map(), flushOmpMetadata: async () => {
     await ompMetadata.flush()
     await metadataPool.close()
   } }
@@ -413,6 +454,12 @@ async function main(): Promise<void> {
   })
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
   await queue
+  const running = context.terminals?.runningTerminalIds()
+  const entries = [...context.terminalRestores].filter(([id]) => running?.has(id)).map(([, entry]) => entry)
+  await context.store.update((state) => {
+    const projects = new Set(state.projects.map(({ id }) => id))
+    state.terminalRestores = entries.filter((entry) => projects.has(entry.projectId))
+  }).catch((error) => diagnostic('[workbench-service] terminal restore: ' + errorMessage(error)))
   await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.initialDiscovery, ...backgroundReplies])
   await context.store.beginShutdown()
   await context.flushOmpMetadata()

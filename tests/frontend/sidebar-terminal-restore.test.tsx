@@ -1,0 +1,111 @@
+// @vitest-environment jsdom
+
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Sidebar } from '../../src/components/Sidebar'
+import { createWorkspaceActions, type WorkspaceActionsDeps } from '../../src/hooks/useWorkspaceActions'
+import type { ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const firstProject: ProjectRecord = {
+  id: 'first-project', harness: 'omp', name: 'First project', path: '/first', folders: ['/first'], primaryFolder: '/first',
+  pinned: false, createdAt: '2026-01-01T00:00:00.000Z', lastOpenedAt: '2026-01-02T00:00:00.000Z', sessionCount: 0,
+}
+const secondProject: ProjectRecord = {
+  ...firstProject, id: 'second-project', name: 'Second project', path: '/second', folders: ['/second'], primaryFolder: '/second',
+}
+const omp: TerminalRestoreEntry = { id: 'omp-terminal', agent: 'omp', cwd: firstProject.primaryFolder }
+const claude: TerminalRestoreEntry = { id: 'claude-terminal', agent: 'claude', cwd: firstProject.primaryFolder }
+const codex: TerminalRestoreEntry = { id: 'codex-terminal', agent: 'codex', cwd: secondProject.primaryFolder, selectionRequired: true }
+const oldSession: SessionRecord = {
+  id: 'old-session', harness: 'omp', filePath: '/sessions/old.jsonl', projectPath: firstProject.primaryFolder, title: 'Old conversation',
+  createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', status: 'complete', depth: 0,
+}
+const noop = () => undefined
+
+let container: HTMLDivElement
+let root: Root
+
+beforeEach(() => {
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+})
+
+afterEach(async () => {
+  await act(async () => root.unmount())
+  container.remove()
+  vi.restoreAllMocks()
+})
+
+describe('sidebar terminal restoration', () => {
+  it('shows each project terminal CLI and restores the selected entry', async () => {
+    const onRestoreTerminal = vi.fn()
+    await act(async () => {
+      root.render(
+        <Sidebar
+          projects={[firstProject, secondProject]} sessions={[oldSession]} activeView="session"
+          terminalSessions={{ [firstProject.id]: [omp, claude], [secondProject.id]: [codex] }}
+          pendingTerminalRestores={new Set([claude.id])} onRestoreTerminal={onRestoreTerminal}
+          onSelectProject={noop} onSelectSession={noop} onNavigate={noop} onNewSession={noop} onAddProject={noop} onRemoveProject={noop}
+          onClose={noop} onOpenPalette={noop} onRenameSession={async () => undefined} onArchiveSession={async () => undefined}
+        />,
+      )
+    })
+
+    expect(container.querySelectorAll('.session-row-wrap')).toHaveLength(3)
+    expect(container.textContent).toContain('OMP')
+    expect(container.textContent).toContain('Claude Code')
+    expect(container.textContent).toContain('Codex')
+    expect(container.textContent).not.toContain('Old conversation')
+    expect(container.textContent).not.toContain('New session in')
+
+    const resume = [...container.querySelectorAll<HTMLButtonElement>('.session-row-wrap button')]
+      .find((button) => button.textContent === 'Restore')
+    const resuming = [...container.querySelectorAll<HTMLButtonElement>('.session-row-wrap button')]
+      .find((button) => button.textContent === 'Resuming…')
+    expect(resume).toBeDefined()
+    expect(resuming?.disabled).toBe(true)
+    expect(container.textContent).toContain('Choose session')
+    await act(async () => resume?.click())
+    expect(onRestoreTerminal).toHaveBeenCalledWith(firstProject, omp)
+
+    const searchButton = container.querySelector<HTMLButtonElement>('button[title="Search"]')
+    await act(async () => searchButton?.click())
+    const search = container.querySelector<HTMLInputElement>('#session-search')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'codex')
+      search?.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(container.querySelectorAll('.project-group')).toHaveLength(1)
+    expect(container.querySelector('.project-group')?.textContent).toContain('Second project')
+    expect(container.querySelectorAll('.session-row__title')).toHaveLength(1)
+    expect(container.querySelector('.session-row__title')?.textContent).toBe('Codex')
+  })
+})
+
+it('keeps already open projects in place and appends a newly opened project', async () => {
+  let projects = [firstProject, secondProject]
+  const touch = vi.fn(async () => true)
+  const activateWorkspace = vi.fn()
+  const actions = createWorkspaceActions(() => ({
+    bridge: { projects: { touch } },
+    keepOpenProjects: true,
+    layout: { compactLayout: false },
+    workspace: { activateWorkspace },
+    setProjects: (update: (current: ProjectRecord[]) => ProjectRecord[]) => { projects = update(projects) },
+    setView: noop,
+  } as unknown as WorkspaceActionsDeps))
+  const revisited = { ...secondProject, lastOpenedAt: '2026-01-03T00:00:00.000Z' }
+  await actions.selectProject(revisited)
+  expect(projects).toEqual([firstProject, revisited])
+  expect(activateWorkspace).toHaveBeenCalledWith(revisited)
+  expect(touch).toHaveBeenCalledWith(secondProject.id, 'omp')
+
+  const thirdProject = { ...secondProject, id: 'third-project', name: 'Third project', path: '/third', folders: ['/third'], primaryFolder: '/third' }
+  await actions.selectProject(thirdProject)
+  await actions.selectProject(firstProject)
+  expect(projects).toEqual([firstProject, revisited, thirdProject])
+})

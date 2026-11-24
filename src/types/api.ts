@@ -448,7 +448,8 @@ export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessF
 
 export type TerminalAgent = 'omp' | 'claude' | 'codex'
 export interface CodingCliProcess { agent: TerminalAgent; pid: number; taskSummary?: string }
-export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean }
+export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean; projectId?: string; restoreId?: string }
+export interface TerminalRestoreEntry { id: string; agent: TerminalAgent; cwd: string; selectionRequired?: boolean }
 export interface TerminalDataEvent { terminalId: string; data: string }
 export interface TerminalExitEvent { terminalId: string; exitCode: number; signal?: number }
 export interface TerminalSelectionContext { tabId: string; label: string; text: string; truncated: boolean }
@@ -772,7 +773,7 @@ export interface PrimeWorkApi {
   }
   projects: {
     list(harness?: HarnessId): Promise<ProjectRecord[]>
-    listInitial?(harness?: HarnessId, currentOnly?: boolean): Promise<ProjectRecord[]>
+    listInitial?(harness?: HarnessId, currentOnly?: boolean, recentLimit?: number): Promise<ProjectRecord[]>
     listFiles(root: string, harness?: HarnessId): Promise<ProjectFileListing>
     listDirectory(root: string, directory: string, harness?: HarnessId): Promise<ProjectFileListing>
     listWorktrees(cwd: string, harness?: HarnessId): Promise<GitWorktree[]>
@@ -835,6 +836,7 @@ export interface PrimeWorkApi {
     setModelEnabled(modelKey: string, enabled: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
   }
   terminal: {
+    listRestorable?(projectIds: string[]): Promise<Record<string, TerminalRestoreEntry[]>>
     create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>
     bindSession(terminalId: string, sessionPath: string): Promise<boolean>
     input(terminalId: string, data: string, isTask?: boolean): void | Promise<void>

@@ -18,6 +18,8 @@ interface UseBootstrapOptions {
   setProjects: React.Dispatch<React.SetStateAction<ProjectRecord[]>>
   setSessions: React.Dispatch<React.SetStateAction<SessionRecord[]>>
   activeProject?: ProjectRecord
+  recentProjectLimit?: number
+  loadSessionCatalog?: boolean
   workspaceRef: React.RefObject<WorkspaceSnapshot>
   activateWorkspace(project?: ProjectRecord): number
   sessionHasOpenExtensionUi?(filePath: string): boolean
@@ -116,6 +118,8 @@ export function useBootstrap({
   setProjects,
   setSessions,
   activeProject,
+  recentProjectLimit,
+  loadSessionCatalog = true,
   workspaceRef,
   activateWorkspace,
   sessionHasOpenExtensionUi = NO_OPEN_EXTENSION_UI,
@@ -148,11 +152,14 @@ export function useBootstrap({
     }
     let cancelled = false
     const startupGeneration = workspaceRef.current.generation
-    const request = bridge.projects.listInitial?.(harness, true) ?? bridge.projects.list(harness)
-    void request.then(([project]) => {
+    const request = (recentProjectLimit === undefined
+      ? bridge.projects.listInitial?.(harness, true)
+      : bridge.projects.listInitial?.(harness, true, recentProjectLimit)) ?? bridge.projects.list(harness)
+    void request.then((records) => {
       if (cancelled || workspaceRef.current.generation !== startupGeneration) return
-      setProjects(project ? [project] : [])
-      activateWorkspace(project)
+      const initial = records.slice(0, recentProjectLimit ?? 1)
+      setProjects(initial)
+      activateWorkspace(initial[0])
     }).catch((error) => {
       if (!cancelled) reportError(error)
     }).finally(() => {
@@ -162,11 +169,11 @@ export function useBootstrap({
       if (!cancelled) setMeta(value)
     }).catch((error) => { if (!cancelled) reportError(error) })
     return () => { cancelled = true }
-  }, [activateWorkspace, bridge, harness, onHarnessSwitch, ready, reportError, setProjects, workspaceRef])
+  }, [activateWorkspace, bridge, harness, onHarnessSwitch, ready, recentProjectLimit, reportError, setProjects, workspaceRef])
 
   useEffect(() => {
     setInitialized(workspaceReady)
-    if (!bridge || !ready || !workspaceReady) return
+    if (!bridge || !ready || !workspaceReady || !loadSessionCatalog) return
     if (!activeProject || activeProject.harness !== harness) {
       setSessions([])
       return
@@ -220,7 +227,7 @@ export function useBootstrap({
       unsubscribe()
       window.clearTimeout(refreshTimer)
     }
-  }, [activeProject, bridge, harness, ready, reportError, sessionHasOpenExtensionUi, setSessions, workspaceReady, workspaceRef])
+  }, [activeProject, bridge, harness, loadSessionCatalog, ready, reportError, sessionHasOpenExtensionUi, setSessions, workspaceReady, workspaceRef])
 
   return { meta, initialized, workspaceReady, refreshHarnesses }
 }

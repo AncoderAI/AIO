@@ -24,6 +24,7 @@ export interface WorkspaceActionsDeps {
   projects: ProjectRecord[]
   sessions: SessionRecord[]
   activeProject: ProjectRecord | undefined
+  keepOpenProjects?: boolean
   workspace: ReturnType<typeof useWorkspaceRuntime>
   settingsState: ReturnType<typeof useAppSettings>
   layout: ReturnType<typeof usePanelLayout>
@@ -115,6 +116,16 @@ export function parseMcpCommand(prompt: string, harness: HarnessId): McpCommand 
  * dependencies, mirroring useStableCallback/useSidebarActions semantics.
  */
 export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
+  const openProjectRecord = (project: ProjectRecord) => {
+    const { keepOpenProjects, setProjects } = getDeps()
+    setProjects((current) => {
+      if (!keepOpenProjects) return [project]
+      const index = current.findIndex((item) => item.id === project.id)
+      if (index < 0) return [...current, project]
+      if (current[index] === project) return current
+      return current.map((item, position) => position === index ? project : item)
+    })
+  }
   const grantProject = async (project: ProjectRecord): Promise<ProjectRecord> => {
     const { bridge, workspace, setProjects, gitRequestRef, setGitSnapshot } = getDeps()
     if (!bridge || !project.inferred) return project
@@ -161,9 +172,9 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     persistPanel({ terminalOpen: !settingsState.terminalOpen })
   }
   const selectProject = async (project: ProjectRecord) => {
-    const { bridge, layout, settingsState, workspace, setProjects, setView, reportError } = getDeps()
+    const { bridge, layout, settingsState, workspace, setView, reportError } = getDeps()
     if (layout.compactLayout) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
-    if (bridge) setProjects([project])
+    if (bridge) openProjectRecord(project)
     const generation = workspace.activateWorkspace(project)
     setView('session')
     try {
@@ -188,12 +199,12 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     catch (error) { if (workspace.workspaceRef.current.generation === generation) reportError(error) }
   }
   const newSession = (requestedProject?: ProjectRecord) => {
-    const { bridge, initialized, layout, settingsState, activeProject, workspace, setProjects, setView, setPaletteOpen } = getDeps()
+    const { bridge, initialized, layout, settingsState, activeProject, workspace, setView, setPaletteOpen } = getDeps()
     if (!initialized) return false
     const project = newSessionProject(requestedProject, workspace.workspaceRef.current.project, activeProject)
     if (!project) return false
     if (layout.compactLayout) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
-    if (bridge && requestedProject) setProjects([project])
+    if (bridge && requestedProject) openProjectRecord(project)
     workspace.activateWorkspace(project)
     if (!bridge) workspace.setMessages([])
     setView('session'); setPaletteOpen(false)
@@ -227,11 +238,11 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     } catch (error) { reportError(error) }
   }
   const addProject = async (): Promise<ProjectRecord | null> => {
-    const { bridge, workspace, setProjects, setView, setToast, settingsState, reportError, t } = getDeps()
+    const { bridge, workspace, setView, setToast, settingsState, reportError, t } = getDeps()
     if (!bridge) { setToast(t('toast.projectPickerDesktopOnly')); return null }
     try {
       const project = await bridge.projects.add(settingsState.settings.activeHarness)
-      if (project) { setProjects([project]); workspace.activateWorkspace(project); setView('session') }
+      if (project) { openProjectRecord(project); workspace.activateWorkspace(project); setView('session') }
       return project ?? null
     } catch (error) { reportError(error); return null }
   }
