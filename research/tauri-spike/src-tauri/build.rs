@@ -6,6 +6,7 @@ fn main() {
             "check_pty",
             "desktop_request",
             "desktop_ui_ready",
+            "desktop_ui_drop",
         ]),
     ))
     .expect("build Tauri configuration");

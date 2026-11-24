@@ -6,13 +6,14 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
-    sync::mpsc::SyncSender,
+    sync::{mpsc::SyncSender, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{
     path::BaseDirectory,
     webview::{PageLoadEvent, WebviewBuilder},
-    DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WindowEvent,
+    DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, WebviewEvent, WebviewUrl,
+    WindowEvent,
 };
 use workbench::{DesktopService, OpenFolderRequests};
 
@@ -32,8 +33,8 @@ fn notify_open_folder(app: &tauri::AppHandle) {
     );
 }
 
-fn handle_folder_drop(app: &tauri::AppHandle, event: &WindowEvent) {
-    let WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event else {
+fn handle_folder_drop(app: &tauri::AppHandle, event: &DragDropEvent) {
+    let DragDropEvent::Drop { paths, .. } = event else {
         return;
     };
     let paths = paths.clone();
@@ -59,6 +60,26 @@ fn handle_folder_drop(app: &tauri::AppHandle, event: &WindowEvent) {
 }
 
 struct UiSmoke(bool);
+struct SmokeDrop(Mutex<Option<Vec<PathBuf>>>);
+
+#[tauri::command]
+fn desktop_ui_drop(app: tauri::AppHandle) -> Result<(), String> {
+    let paths = app
+        .state::<SmokeDrop>()
+        .0
+        .lock()
+        .map_err(|err| err.to_string())?
+        .take()
+        .ok_or("No test drop is configured")?;
+    handle_folder_drop(
+        &app,
+        &DragDropEvent::Drop {
+            paths,
+            position: tauri::PhysicalPosition::new(0.0, 0.0),
+        },
+    );
+    Ok(())
+}
 
 #[tauri::command]
 fn desktop_ui_ready(
@@ -421,7 +442,10 @@ fn main() {
     } else {
         None
     };
-    let builder = tauri::Builder::default().manage(OpenFolderRequests::new(initial_folder));
+    let verify_drop = smoke_drop.is_some();
+    let builder = tauri::Builder::default()
+        .manage(OpenFolderRequests::new(initial_folder))
+        .manage(SmokeDrop(Mutex::new(smoke_drop)));
     #[cfg(windows)]
     let builder = if desktop && !verify_ui {
         builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
@@ -443,7 +467,18 @@ fn main() {
     };
     builder
         .on_window_event(|window, event| {
-            if window.label() == "main" { handle_folder_drop(window.app_handle(), event); }
+            if window.label() == "main" {
+                if let WindowEvent::DragDrop(event) = event {
+                    handle_folder_drop(window.app_handle(), event);
+                }
+            }
+        })
+        .on_webview_event(|webview, event| {
+            if webview.label() == "main" {
+                if let WebviewEvent::DragDrop(event) = event {
+                    handle_folder_drop(webview.app_handle(), event);
+                }
+            }
         })
         .manage(DesktopService::default())
         .manage(UiSmoke(verify_ui))
@@ -453,6 +488,7 @@ fn main() {
                     (async () => {
                         const liveProvider = LIVE_PROVIDER_NAME;
                         const expectedFolder = SMOKE_FOLDER_NAME;
+                        let testDrop = VERIFY_DROP;
                         let passed = false;
                         let detail;
                         const timings = [];
@@ -472,6 +508,10 @@ fn main() {
                                 if (!sidebarBeforeCatalog) throw new Error('Sidebar did not show a project while the session scan was pending');
                             }
                             for (let count = 0; count < 120; count += 1) {
+                                if (testDrop && document.querySelector('.app-shell[data-ready="true"]')) {
+                                    testDrop = false;
+                                    await window.__TAURI__.core.invoke('desktop_ui_drop');
+                                }
                                 if (expectedFolder && document.querySelector('.title-toolbar__identity strong')?.textContent !== expectedFolder) {
                                     await new Promise((resolve) => setTimeout(resolve, 100));
                                     continue;
@@ -624,7 +664,8 @@ fn main() {
                         await window.__TAURI__.core.invoke('desktop_ui_ready', { passed, detail, timings });
                     })()
                 "#.replace("LIVE_PROVIDER_NAME", &serde_json::json!(live_provider).to_string())
-                  .replace("SMOKE_FOLDER_NAME", &serde_json::json!(smoke_folder_name).to_string());
+                  .replace("SMOKE_FOLDER_NAME", &serde_json::json!(smoke_folder_name).to_string())
+                  .replace("VERIFY_DROP", if verify_drop { "true" } else { "false" });
                 let _ = webview.eval(&script);
             }
         })
@@ -639,11 +680,6 @@ fn main() {
                 }
                 let probe = if live_provider.is_some() { Some("--live-cli-ui") } else if verify_ui { Some("--smoke") } else { None };
                 app.state::<DesktopService>().start(app.handle(), profile, probe)?;
-                if let Some(paths) = smoke_drop {
-                    handle_folder_drop(app.handle(), &WindowEvent::DragDrop(DragDropEvent::Drop {
-                        paths, position: tauri::PhysicalPosition::new(0.0, 0.0),
-                    }));
-                }
                 if verify_ui {
                     let app = app.handle().clone();
                     std::thread::spawn(move || {
@@ -680,7 +716,8 @@ fn main() {
             set_preview,
             check_pty,
             workbench::desktop_request,
-            desktop_ui_ready
+            desktop_ui_ready,
+            desktop_ui_drop
         ])
         .build(tauri::generate_context!())
         .expect("build AIO Tauri preview")
