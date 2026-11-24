@@ -4,6 +4,7 @@ import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
+import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
 import type { CodingReceipt, CodingTurn } from './types'
 
 const MAX_PROMPT_BYTES = 4 * 1024 * 1024
@@ -228,6 +229,10 @@ class ClaudeConnection {
 
   get alive(): boolean { return !this.closed && this.child.exitCode === null && this.child.signalCode === null }
   get busy(): boolean { return this.current !== undefined }
+  get pid(): number | undefined { return this.child.pid }
+  get taskSummary(): string | undefined {
+    return this.current ? summarizeCodingTask(this.current.turn.prompt) : undefined
+  }
 
   run(turn: CodingTurn): Promise<CodingReceipt> {
     validateTurn(turn)
@@ -349,6 +354,7 @@ export interface ClaudeRunner {
   run(turn: CodingTurn): Promise<CodingReceipt>
   close(): Promise<void>
   closeProject(roots: readonly string[]): Promise<void>
+  taskSummaries(): Map<number, { agent: 'claude'; summary: string }>
 }
 
 export function createClaudeRunner(): ClaudeRunner {
@@ -422,6 +428,15 @@ export function createClaudeRunner(): ClaudeRunner {
           return !path || (!path.startsWith('..' + sep) && path !== '..' && !isAbsolute(path))
         }))
         .map((connection) => connection.close()))
+    },
+    taskSummaries: () => {
+      const summaries = new Map<number, { agent: 'claude'; summary: string }>()
+      for (const connection of active) {
+        const pid = connection.pid
+        const summary = connection.taskSummary
+        if (pid !== undefined && summary) summaries.set(pid, { agent: 'claude', summary })
+      }
+      return summaries
     },
   }
 }

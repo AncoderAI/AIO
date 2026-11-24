@@ -2,12 +2,29 @@ import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import type { CodingCliProcess, TerminalAgent } from '../../src/types/api'
+import { summarizeCodingTask } from '../../src/lib/coding-task-summary'
+import { discoverNativeTaskTitles } from './cli-session-titles'
 
 interface ProcessEntry {
   pid: number
+  parentPid?: number
+  startedAtMs?: number
   name: string
   commandLine?: string
   executablePath?: string
+  allowExplicitTask?: boolean
+}
+
+interface CachedCodingCliProcess extends CodingCliProcess {
+  parentPid?: number
+  startedAtMs?: number
+  explicitTaskSummary?: string
+  nativeTaskSummary?: string
+}
+
+export interface CodingTaskAssociation {
+  agent: TerminalAgent
+  summary: string
 }
 
 const execFileAsync = promisify(execFile)
@@ -22,8 +39,8 @@ const INTERPRETERS = new Set(['node', 'node.exe', 'bun', 'bun.exe'])
 const CACHE_MS = 1_000
 
 let cachedAt = 0
-let cached: CodingCliProcess[] = []
-let activeScan: Promise<CodingCliProcess[]> | undefined
+let cached: CachedCodingCliProcess[] = []
+let activeScan: Promise<CachedCodingCliProcess[]> | undefined
 
 function executableName(value: string): string {
   return basename(value.replaceAll('\\', '/')).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, '')
@@ -100,6 +117,45 @@ export function classifyCodingCliProcess(entry: ProcessEntry): CodingCliProcess 
   return undefined
 }
 
+function explicitTaskArgument(agent: TerminalAgent, argv: string[], entrypointIndex: number): string | undefined {
+  const args = argv.slice(entrypointIndex + 1)
+  const [first, second, third] = args
+  let candidate: string | undefined
+  if (args.length === 1) {
+    if (agent === 'omp' && first.startsWith('--goal=')) candidate = first.slice('--goal='.length)
+    else if (/\s/.test(first)) candidate = first
+  } else if (agent === 'codex' && first === 'exec') {
+    if (args.length === 2) candidate = second
+    else if (args.length === 3 && second === '--') candidate = third
+  } else if (agent !== 'codex' && args.length === 2 && (first === '-p' || first === '--print')) {
+    candidate = second
+  }
+  if (!candidate || candidate.startsWith('-') || candidate.startsWith('@')) return undefined
+  if (agent === 'codex' && (candidate === 'resume' || candidate === 'review')) return undefined
+  return candidate
+}
+
+export function classifyCodingCliProcessSnapshot(entry: ProcessEntry): CachedCodingCliProcess | undefined {
+  const process = classifyCodingCliProcess(entry)
+  if (!process) return undefined
+  const argv = entry.commandLine ? commandArguments(entry.commandLine) : []
+  let entrypointIndex = 0
+  if (INTERPRETERS.has(basename(entry.name.replaceAll('\\', '/')).toLowerCase())) {
+    const script = interpreterEntrypoint(argv)
+    entrypointIndex = script ? argv.indexOf(script) : -1
+  }
+  const explicit = entry.allowExplicitTask !== false && entrypointIndex >= 0
+    ? explicitTaskArgument(process.agent, argv, entrypointIndex)
+    : undefined
+  const explicitTaskSummary = explicit === undefined ? undefined : summarizeCodingTask(explicit)
+  return {
+    ...process,
+    parentPid: entry.parentPid,
+    startedAtMs: entry.startedAtMs,
+    ...(explicitTaskSummary ? { explicitTaskSummary } : {}),
+  }
+}
+
 function interpreterEntrypoint(argv: string[]): string | undefined {
   const command = basename(argv[0].replaceAll('\\', '/')).toLowerCase()
   const args = argv.slice(1)
@@ -130,13 +186,27 @@ export function classifyCodingCliProcesses(entries: ProcessEntry[]): CodingCliPr
     .sort((left, right) => left.agent.localeCompare(right.agent) || left.pid - right.pid)
 }
 
+export function associateCodingTasks(
+  processes: readonly CachedCodingCliProcess[],
+  tasks: ReadonlyMap<number, CodingTaskAssociation> = new Map(),
+): CodingCliProcess[] {
+  return processes.map((process) => {
+    const exact = tasks.get(process.pid)
+    const parent = process.parentPid === undefined ? undefined : tasks.get(process.parentPid)
+    const owned = exact?.agent === process.agent ? exact : parent?.agent === process.agent ? parent : undefined
+    const taskSummary = summarizeCodingTask(owned?.summary ?? process.explicitTaskSummary ?? process.nativeTaskSummary ?? '')
+    return { agent: process.agent, pid: process.pid, ...(taskSummary ? { taskSummary } : {}) }
+  })
+}
+
 function windowsPowerShell(): string {
   const root = process.env.SystemRoot
   return root ? `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` : 'powershell.exe'
 }
 
 async function runPowerShell(script: string, maxBuffer: number): Promise<unknown[]> {
-  const { stdout } = await execFileAsync(windowsPowerShell(), ['-NoProfile', '-NonInteractive', '-Command', script], {
+  const utf8Script = `[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); ${script}`
+  const { stdout } = await execFileAsync(windowsPowerShell(), ['-NoProfile', '-NonInteractive', '-Command', utf8Script], {
     encoding: 'utf8', timeout: 3_000, windowsHide: true, maxBuffer,
   })
   const raw: unknown = JSON.parse(stdout || '[]')
@@ -145,23 +215,35 @@ async function runPowerShell(script: string, maxBuffer: number): Promise<unknown
 
 async function windowsProcesses(): Promise<ProcessEntry[]> {
   try {
-    const query = "SELECT ProcessId,Name,CommandLine,ExecutablePath FROM Win32_Process WHERE Name='omp.exe' OR Name='claude.exe' OR Name='codex.exe' OR Name='node.exe' OR Name='bun.exe'"
-    const rows = await runPowerShell(`$ErrorActionPreference="Stop"; Get-CimInstance -Query "${query}" | Select-Object ProcessId,Name,CommandLine,ExecutablePath | ConvertTo-Json -Compress`, 8 * 1024 * 1024)
+    const query = "SELECT ProcessId,ParentProcessId,CreationDate,Name,CommandLine,ExecutablePath FROM Win32_Process WHERE Name='omp.exe' OR Name='claude.exe' OR Name='codex.exe' OR Name='node.exe' OR Name='bun.exe'"
+    const rows = await runPowerShell(`$ErrorActionPreference="Stop"; Get-CimInstance -Query "${query}" | Select-Object ProcessId,ParentProcessId,@{Name="StartedAtMs";Expression={([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()}},Name,CommandLine,ExecutablePath | ConvertTo-Json -Compress`, 8 * 1024 * 1024)
     return rows.flatMap((value): ProcessEntry[] => {
       if (!value || typeof value !== 'object') return []
       const row = value as Record<string, unknown>
       return typeof row.ProcessId === 'number' && typeof row.Name === 'string'
-        ? [{ pid: row.ProcessId, name: row.Name, commandLine: typeof row.CommandLine === 'string' ? row.CommandLine : undefined, executablePath: typeof row.ExecutablePath === 'string' ? row.ExecutablePath : undefined }]
+        ? [{
+            pid: row.ProcessId,
+            parentPid: typeof row.ParentProcessId === 'number' ? row.ParentProcessId : undefined,
+            startedAtMs: typeof row.StartedAtMs === 'number' ? row.StartedAtMs : undefined,
+            name: row.Name,
+            commandLine: typeof row.CommandLine === 'string' ? row.CommandLine : undefined,
+            executablePath: typeof row.ExecutablePath === 'string' ? row.ExecutablePath : undefined,
+          }]
         : []
     })
   } catch {
     try {
-      const rows = await runPowerShell('$ErrorActionPreference="Stop"; Get-Process -Name omp,claude,codex,node,bun -ErrorAction SilentlyContinue | Select-Object Id,ProcessName,Path | ConvertTo-Json -Compress', 4 * 1024 * 1024)
+      const rows = await runPowerShell('$ErrorActionPreference="Stop"; Get-Process -Name omp,claude,codex,node,bun -ErrorAction SilentlyContinue | Select-Object Id,ProcessName,Path,@{Name="StartedAtMs";Expression={([DateTimeOffset]$_.StartTime).ToUnixTimeMilliseconds()}} | ConvertTo-Json -Compress', 4 * 1024 * 1024)
       return rows.flatMap((value): ProcessEntry[] => {
         if (!value || typeof value !== 'object') return []
         const row = value as Record<string, unknown>
         return typeof row.Id === 'number' && typeof row.ProcessName === 'string'
-          ? [{ pid: row.Id, name: row.ProcessName, executablePath: typeof row.Path === 'string' ? row.Path : undefined }]
+          ? [{
+              pid: row.Id,
+              startedAtMs: typeof row.StartedAtMs === 'number' ? row.StartedAtMs : undefined,
+              name: row.ProcessName,
+              executablePath: typeof row.Path === 'string' ? row.Path : undefined,
+            }]
           : []
       })
     } catch {
@@ -172,16 +254,25 @@ async function windowsProcesses(): Promise<ProcessEntry[]> {
 
 async function posixProcesses(): Promise<ProcessEntry[]> {
   try {
-    const { stdout } = await execFileAsync('/bin/ps', ['-axo', 'pid=,comm=,args='], {
+    const elapsedSupported = process.platform !== 'darwin'
+    const columns = elapsedSupported ? 'pid=,ppid=,etimes=,comm=,args=' : 'pid=,ppid=,comm=,args='
+    const { stdout } = await execFileAsync('/bin/ps', ['-axo', columns], {
       encoding: 'utf8', timeout: 3_000, maxBuffer: 8 * 1024 * 1024,
     })
     return stdout.split(/\r?\n/).flatMap((line): ProcessEntry[] => {
-      const match = /^\s*(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(line)
+      const match = (elapsedSupported
+        ? /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/
+        : /^\s*(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/).exec(line)
+      const nameIndex = elapsedSupported ? 4 : 3
+      const commandIndex = elapsedSupported ? 5 : 4
       return match ? [{
         pid: Number(match[1]),
-        name: match[2],
-        commandLine: match[3],
-        executablePath: match[2].includes('/') ? match[2] : undefined,
+        parentPid: Number(match[2]),
+        startedAtMs: elapsedSupported ? Date.now() - Number(match[3]) * 1_000 : undefined,
+        name: match[nameIndex],
+        commandLine: match[commandIndex],
+        executablePath: match[nameIndex].includes('/') ? match[nameIndex] : undefined,
+        allowExplicitTask: false,
       }] : []
     })
   } catch {
@@ -189,17 +280,27 @@ async function posixProcesses(): Promise<ProcessEntry[]> {
   }
 }
 
-async function scan(): Promise<CodingCliProcess[]> {
-  return classifyCodingCliProcesses(process.platform === 'win32' ? await windowsProcesses() : await posixProcesses())
+async function scan(): Promise<CachedCodingCliProcess[]> {
+  const processes = (process.platform === 'win32' ? await windowsProcesses() : await posixProcesses())
+    .map(classifyCodingCliProcessSnapshot)
+    .filter((entry): entry is CachedCodingCliProcess => Boolean(entry))
+    .sort((left, right) => left.agent.localeCompare(right.agent) || left.pid - right.pid)
+  const nativeTitles = await discoverNativeTaskTitles(processes)
+  return processes.map((entry) => {
+    const nativeTaskSummary = nativeTitles.get(entry.pid)
+    return nativeTaskSummary ? { ...entry, nativeTaskSummary } : entry
+  })
 }
 
-export async function listCodingCliProcesses(): Promise<CodingCliProcess[]> {
+export async function listCodingCliProcesses(
+  tasks: ReadonlyMap<number, CodingTaskAssociation> = new Map(),
+): Promise<CodingCliProcess[]> {
   const now = Date.now()
-  if (now - cachedAt < CACHE_MS) return cached.map((entry) => ({ ...entry }))
+  if (now - cachedAt < CACHE_MS) return associateCodingTasks(cached, tasks)
   activeScan ??= scan().then((result) => {
     cached = result
     cachedAt = Date.now()
     return result
   }).finally(() => { activeScan = undefined })
-  return (await activeScan).map((entry) => ({ ...entry }))
+  return associateCodingTasks(await activeScan, tasks)
 }

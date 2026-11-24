@@ -116,6 +116,22 @@ describe('Codex app-server adapter', () => {
     expect(receipt.nativeId).toBe('thread-existing')
   })
 
+  it('publishes only the active Codex task summary by its owned process id', async () => {
+    const { cwd, executable } = await fixture()
+    const runner = createCodexRunner({ idleMs: 60_000 })
+    const controller = new AbortController()
+    const run = runner.run({
+      executable, cwd, prompt: 'cancel', signal: controller.signal, onDelta: () => undefined,
+    })
+    await expect.poll(() => [...runner.taskSummaries().values()]).toEqual([
+      { agent: 'codex', summary: 'cancel' },
+    ])
+    controller.abort()
+    await expect(run).rejects.toMatchObject({ code: 'aborted' })
+    expect(runner.taskSummaries()).toEqual(new Map())
+    await runner.close()
+  })
+
   it('keeps one app-server and thread hot across turns, including completed-only text', async () => {
     const { cwd, executable } = await fixture()
     const runner = createCodexRunner({ idleMs: 60_000 })

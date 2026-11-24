@@ -151,7 +151,9 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
   }
 
   handle('app:get-meta', () => services.meta)
-  handle('app:list-coding-cli-processes', () => listCodingCliProcesses())
+  handle('app:list-coding-cli-processes', () => listCodingCliProcesses(new Map([
+    ...services.terminals.taskSummaries(), ...services.agents.taskSummaries(),
+  ])))
   handle('app:refresh-harnesses', () => services.refreshHarnesses())
   handle('app:popup-menu', (event, menu, x, y) => services.popupApplicationMenu(event.sender, requireApplicationMenu(menu), requireMenuCoordinate(x), requireMenuCoordinate(y)))
   handle('app:set-title-bar-theme', (event, theme) => services.setTitleBarTheme(event.sender, requireResolvedTheme(theme)))
@@ -317,7 +319,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
 
   handle('terminal:create', (event, options) => services.terminals.create(event.sender, options))
   handle('terminal:bind-session', (event, terminalId, sessionPath) => services.terminals.bindSession(event.sender, terminalId, sessionPath))
-  on('terminal:input', (event, terminalId, data) => services.terminals.input(event.sender, terminalId, data))
+  on('terminal:input', (event, terminalId, data, isTask) => services.terminals.input(event.sender, terminalId, data, isTask))
   on('terminal:resize', (event, terminalId, cols, rows) => services.terminals.resize(event.sender, terminalId, cols, rows))
   on('terminal:set-active-context', (event, terminalId, context) => services.terminals.setActiveContext(event.sender, terminalId, context))
   on('terminal:clear-active-context', (event, terminalId) => services.terminals.clearActiveContext(event.sender, terminalId))

@@ -1,4 +1,5 @@
-import type { PrimeEventEnvelope, PrimeModelDescriptor, RuntimeInfo } from '../../../src/types/api'
+import type { PrimeEventEnvelope, PrimeModelDescriptor, RuntimeInfo, TerminalAgent } from '../../../src/types/api'
+import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
 import { assertNoMcpAuthenticationCommand } from '../../../src/lib/mcp-policy'
 import { parseSessionActionSnapshot } from '../../../src/lib/session-actions'
 import { noopLogger, type Logger } from '../logging'
@@ -128,6 +129,7 @@ export class AgentRpcManager {
   /** Main-process listeners used by unattended orchestration. They receive the
    * same normalized envelope as the renderer, but never cross the IPC boundary. */
   private readonly eventListeners = new Set<(envelope: PrimeEventEnvelope) => void>()
+  private readonly taskByRuntime = new Map<string, string>()
   private runtimeAdmission: Promise<void> = Promise.resolve()
   private closed = false
 
@@ -146,6 +148,17 @@ export class AgentRpcManager {
   setEventSink(sink: (envelope: PrimeEventEnvelope) => void): void { this.eventSink = sink }
 
   setDisabledModelsProvider(provider: () => ReadonlySet<string>): void { this.disabledModels = provider }
+
+  taskSummaries(): Map<number, { agent: TerminalAgent; summary: string }> {
+    const agent = this.adapter.id
+    if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') return new Map()
+    const summaries = new Map<number, { agent: TerminalAgent; summary: string }>()
+    for (const [runtimeId, summary] of this.taskByRuntime) {
+      const pid = this.runtimes.get(runtimeId)?.pid
+      if (pid !== undefined) summaries.set(pid, { agent, summary })
+    }
+    return summaries
+  }
 
   setRuntimeEnvironmentProvider(provider: (scope: { cwd: string; sessionPath?: string; interactive: boolean }) => NodeJS.ProcessEnv): void {
     this.runtimeEnvironmentProvider = provider
@@ -242,6 +255,7 @@ export class AgentRpcManager {
             this.startingRuntimes.delete(closed.runtimeId)
             this.runtimes.delete(closed.runtimeId)
             this.runtimeEnvironmentRevisions.delete(closed.runtimeId)
+            this.taskByRuntime.delete(closed.runtimeId)
             notifyRuntimeEnd(closed.snapshot())
           },
           runtimeEnvironment,
@@ -354,7 +368,21 @@ export class AgentRpcManager {
     if (Array.isArray(command.images) && command.images.length > 0 && runtime.snapshot().imageInputSupported === false) {
       throw new Error('The active model does not accept images. Choose a vision model and try again.')
     }
-    const response = await runtime.command(translated)
+    const taskMessage = command.type === 'prompt' || command.type === 'steer' ? command.message : undefined
+    const taskSummary = typeof taskMessage === 'string' ? summarizeCodingTask(taskMessage) : ''
+    const previousTaskSummary = this.taskByRuntime.get(runtime.runtimeId)
+    if (taskSummary) this.taskByRuntime.set(runtime.runtimeId, taskSummary)
+    let response: RpcObject
+    try {
+      response = await runtime.command(translated)
+    } catch (error) {
+      if (taskSummary && this.taskByRuntime.get(runtime.runtimeId) === taskSummary) {
+        if (previousTaskSummary) this.taskByRuntime.set(runtime.runtimeId, previousTaskSummary)
+        else this.taskByRuntime.delete(runtime.runtimeId)
+      }
+      throw error
+    }
+    if (command.type === 'abort') this.taskByRuntime.delete(runtime.runtimeId)
     if (command.type === 'steer') {
       // A steer can be admitted and consumed before its two action-update
       // edges cross IPC. Refresh after the admission response and attach the
@@ -641,6 +669,7 @@ export class AgentRpcManager {
   private forwardEvent(envelope: PrimeEventEnvelope): void {
     // Renderer delivery and unattended bookkeeping are independent. A closed
     // webContents (or an observer bug) must not prevent lifecycle cleanup.
+    if (envelope.event.type === 'agent_end' || envelope.event.type === 'runtime_exit') this.taskByRuntime.delete(envelope.runtimeId)
     try { this.eventSink(envelope) } catch { /* event sinks are best effort */ }
     for (const listener of this.eventListeners) {
       try { listener(envelope) } catch { /* one observer cannot break another */ }

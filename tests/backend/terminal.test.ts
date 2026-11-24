@@ -26,6 +26,7 @@ describe('TerminalService', () => {
       executable: process.execPath,
       args: ['-e', `console.error(${JSON.stringify(message)}); process.exitCode = 1`],
       label: 'Claude Code',
+      agent: 'claude',
       retryWithoutArgsOnExit: message,
     })
     const output = () => owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
@@ -34,6 +35,65 @@ describe('TerminalService', () => {
       // Output after the reset comes from the newly spawned process.
       await vi.waitFor(() => expect(output().split('\x1bc')[1]).toBeTruthy(), 4_000)
       expect(owner.send.mock.calls.some(([channel]) => channel === 'terminal:exit')).toBe(false)
+    } finally {
+      await service.kill(owner, terminalId)
+    }
+  }, 15_000)
+
+  it('publishes only explicit composer tasks for live agent terminals', async () => {
+    const cwd = process.cwd()
+    const owner = { id: 37, isDestroyed: () => false, send: vi.fn() }
+    const service = new TerminalService(async () => cwd, () => testShell)
+    const { terminalId } = await service.create(owner, { cwd }, {
+      executable: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+      label: 'Codex',
+      agent: 'codex',
+    })
+    try {
+      service.input(owner, terminalId, 'ordinary terminal keystrokes')
+      expect(service.taskSummaries()).toEqual(new Map())
+
+      service.input(owner, terminalId, 'Review the process cleanup fix\r', true)
+      const [pid, first] = [...service.taskSummaries()][0]
+      expect(Number.isSafeInteger(pid)).toBe(true)
+      expect(first).toEqual({ agent: 'codex', summary: 'Review the process cleanup fix' })
+
+      service.input(owner, terminalId, '\x1b[200~Implement tests\rfor retry handling\x1b[201~\r', true)
+      expect(service.taskSummaries().get(pid)).toEqual({ agent: 'codex', summary: 'Implement tests for retry handling' })
+
+      service.input(owner, terminalId, '   \r', true)
+      expect(service.taskSummaries()).toEqual(new Map())
+
+      expect(() => service.input(owner, terminalId, 'invalid\r', 'yes')).toThrow('boolean')
+      expect(() => service.input(owner, terminalId, 'missing submit marker', true)).toThrow('one submitted prompt')
+    } finally {
+      await service.kill(owner, terminalId)
+    }
+    expect(service.taskSummaries()).toEqual(new Map())
+  }, 15_000)
+
+  it('clears a task summary when a missing Claude conversation retries', async () => {
+    const cwd = process.cwd()
+    const owner = { id: 36, isDestroyed: () => false, send: vi.fn() }
+    const service = new TerminalService(async () => cwd, () => testShell)
+    const message = 'No conversation found to continue'
+    const { terminalId } = await service.create(owner, { cwd }, {
+      executable: process.execPath,
+      args: ['-e', `setTimeout(() => { console.error(${JSON.stringify(message)}); process.exitCode = 1 }, 150)`],
+      label: 'Claude Code',
+      agent: 'claude',
+      retryWithoutArgsOnExit: message,
+    })
+    try {
+      service.input(owner, terminalId, 'Continue the previous task\r', true)
+      expect(service.taskSummaries().size).toBe(1)
+      await vi.waitFor(() => {
+        const output = owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
+          .map(([, event]) => event.data).join('')
+        expect(output).toContain('\x1bc')
+      }, 4_000)
+      expect(service.taskSummaries()).toEqual(new Map())
     } finally {
       await service.kill(owner, terminalId)
     }

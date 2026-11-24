@@ -97,7 +97,7 @@ const api: PrimeWorkApi = {
   terminal: {
     create: (options) => ipcRenderer.invoke('terminal:create', options),
     bindSession: (terminalId, sessionPath) => ipcRenderer.invoke('terminal:bind-session', terminalId, sessionPath),
-    input: (terminalId, data) => { ipcRenderer.send('terminal:input', terminalId, data) },
+    input: (terminalId, data, isTask) => { ipcRenderer.send('terminal:input', terminalId, data, isTask) },
     resize: (terminalId, cols, rows) => { ipcRenderer.send('terminal:resize', terminalId, cols, rows) },
     setActiveContext: (terminalId, context) => { ipcRenderer.send('terminal:set-active-context', terminalId, context) },
     clearActiveContext: (terminalId) => { ipcRenderer.send('terminal:clear-active-context', terminalId) },

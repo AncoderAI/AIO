@@ -103,6 +103,21 @@ it('uses native resume when a warm process is unavailable', async () => {
   await runner.close()
 })
 
+it('publishes only the active Claude task summary by its owned process id', async () => {
+  fakeClaude(() => [])
+  const runner = createClaudeRunner()
+  const controller = new AbortController()
+  const run = runner.run({ executable: process.execPath, cwd: tmpdir(), prompt: '  inspect   the project\ncarefully  ',
+    signal: controller.signal, onDelta: () => undefined })
+  await vi.waitFor(() => expect(runner.taskSummaries()).toEqual(new Map([
+    [54321, { agent: 'claude', summary: 'inspect the project carefully' }],
+  ])))
+  controller.abort()
+  await expect(run).rejects.toThrow()
+  expect(runner.taskSummaries()).toEqual(new Map())
+  await runner.close()
+})
+
 it('keeps a streamed message when the next assistant snapshot has different text', async () => {
   fakeClaude(() => [
     { type: 'system', subtype: 'init', session_id: sessionId },

@@ -3,6 +3,7 @@ import { constants } from 'node:fs'
 import { access, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
 import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession } from '../../../src/types/coding'
+import type { TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
 import { createClaudeRunner } from './claude'
 import { createCodexRunner } from './codex'
@@ -29,6 +30,7 @@ interface ActiveTurn {
 interface RunnerPool {
   close(): Promise<void>
   closeProject(roots: readonly string[]): Promise<void>
+  taskSummaries(): Map<number, { agent: TerminalAgent; summary: string }>
 }
 
 interface PendingDelta {
@@ -143,6 +145,14 @@ export class CodingCliService {
   async status(): Promise<CodingAvailability> {
     const [codex, claude] = await Promise.all([this.resolveExecutable('codex'), this.resolveExecutable('claude')])
     return { codex: { available: !!codex }, claude: { available: !!claude } }
+  }
+
+  taskSummaries(): Map<number, { agent: TerminalAgent; summary: string }> {
+    const summaries = new Map<number, { agent: TerminalAgent; summary: string }>()
+    for (const pool of this.pools) {
+      for (const [pid, task] of pool.taskSummaries()) summaries.set(pid, task)
+    }
+    return summaries
   }
 
   async list(path: unknown): Promise<CodingSession[]> {

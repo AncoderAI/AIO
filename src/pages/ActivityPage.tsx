@@ -63,7 +63,15 @@ export function ActivityPage() {
       : processes.length ? <div className="activity-list" aria-label={t('page.activity.listAria')}>{processes.map((process) => (
         <div className="activity-row" key={`${process.agent}:${process.pid}`}>
           <span className="activity-icon activity-icon--running"><Cpu size={15}/></span>
-          <span className="activity-main"><strong>{t(AGENT_LABEL_KEYS[process.agent])}</strong><small>{t('page.activity.pid', { pid: process.pid })}</small></span>
+          <span className="activity-main">
+            <strong>{t(AGENT_LABEL_KEYS[process.agent])}</strong>
+            <span className={process.taskSummary ? 'activity-task' : 'activity-task activity-task--unknown'}>
+              {process.taskSummary
+                ? t('page.activity.task', { summary: process.taskSummary })
+                : t('page.activity.taskUnknown')}
+            </span>
+            <small>{t('page.activity.pid', { pid: process.pid })}</small>
+          </span>
           <span className="activity-status activity-status--running">{t('page.activity.status.running')}</span>
         </div>
       ))}</div>

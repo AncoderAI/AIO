@@ -172,7 +172,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       const bracketed = terminal.modes.bracketedPasteMode
       if (!bracketed && /[\r\t]/.test(normalized)) throw new Error(tRef.current('terminal.promptMultiline'))
       const input = bracketed ? `\x1b[200~${normalized}\x1b[201~\r` : `${normalized}\r`
-      await window.prime.terminal.input(id, input)
+      await window.prime.terminal.input(id, input, true)
     },
   }), [])
 

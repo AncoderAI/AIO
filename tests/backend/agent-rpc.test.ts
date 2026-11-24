@@ -22,6 +22,34 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
+it('tracks an admitted OMP prompt by its exact runtime pid until agent end', async () => {
+  const manager = new AgentRpcManager(null, async (cwd) => cwd, async (path) => path)
+  const runtimeId = 'runtime-task'
+  const runtime = {
+    runtimeId,
+    pid: 4242,
+    command: vi.fn(async () => ({ type: 'response', command: 'prompt', success: true })),
+    snapshot: () => ({ runtimeId, harness: 'omp', cwd: '/project', isStreaming: true }),
+  }
+  ;(manager as unknown as { runtimes: Map<string, unknown> }).runtimes.set(runtimeId, runtime)
+
+  await manager.command(runtimeId, { type: 'prompt', message: '  inspect   the project\ncarefully ' })
+  expect(manager.taskSummaries()).toEqual(new Map([
+    [4242, { agent: 'omp', summary: 'inspect the project carefully' }],
+  ]))
+
+  ;(manager as unknown as { forwardEvent(envelope: unknown): void }).forwardEvent({
+    runtimeId,
+    event: { type: 'agent_end' },
+  })
+  expect(manager.taskSummaries()).toEqual(new Map())
+
+  await manager.command(runtimeId, { type: 'prompt', message: 'second task' })
+  expect(manager.taskSummaries().size).toBe(1)
+  await manager.command(runtimeId, { type: 'abort' })
+  expect(manager.taskSummaries()).toEqual(new Map())
+})
+
 function fakeAgent(promptResponse: string, stateResponse?: string): { cwd: string; executable: string } {
   const cwd = mkdtempSync(join(tmpdir(), 'prime-work-rpc-'))
   dirs.push(cwd)

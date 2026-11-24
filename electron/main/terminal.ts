@@ -4,7 +4,8 @@ import { execFile } from 'node:child_process'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import * as pty from 'node-pty'
-import type { TerminalActiveContext, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { TerminalActiveContext, TerminalAgent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import { summarizeCodingTask } from '../../src/lib/coding-task-summary'
 import { executableChildEnvironment, killProcessTree, safeChildEnvironment } from './process-utils'
 import { canonicalSessionPath } from './session-paths'
 import { isPathWithin, rejectUnknownKeys, requireInteger, requireRecord, requireString } from './validation'
@@ -19,6 +20,7 @@ export interface TerminalProgram {
   executable: string
   args: string[]
   label: string
+  agent?: TerminalAgent
   retryWithoutArgsOnExit?: string
 }
 
@@ -28,6 +30,8 @@ interface OwnedTerminal {
   ownerId: number
   cwd: string
   shell: string
+  agent?: TerminalAgent
+  taskSummary?: string
   sessionPath?: string
   activeContext?: TerminalActiveContext
   outputWindowStartedAt: number
@@ -94,6 +98,16 @@ function shellArguments(shell: string): string[] {
   return []
 }
 
+function taskInputText(data: string): string {
+  const bracketedStart = '\x1b[200~'
+  const bracketedEnd = '\x1b[201~\r'
+  if (data.startsWith(bracketedStart) && data.endsWith(bracketedEnd)) {
+    return data.slice(bracketedStart.length, -bracketedEnd.length).replaceAll('\r', '\n')
+  }
+  if (data.endsWith('\r') && !data.startsWith('\x1b')) return data.slice(0, -1).replaceAll('\r', '\n')
+  throw new TypeError('terminal task input must be one submitted prompt')
+}
+
 export class TerminalService {
   private readonly terminals = new Map<string, OwnedTerminal>()
   private readonly activeBySession = new Map<string, string>()
@@ -154,10 +168,11 @@ export class TerminalService {
     const terminal = spawnTerminal(program?.args ?? shellArguments(shell), cols, rows)
     if (owner.isDestroyed()) { try { terminal.kill() } catch { /* owner closed during spawn */ }; throw new Error('Terminal owner was closed') }
     const terminalId = randomUUID()
-    const owned: OwnedTerminal = { terminal, owner, ownerId: owner.id, cwd, shell, sessionPath, outputWindowStartedAt: Date.now(), outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, terminating: false, exited: false }
+    const owned: OwnedTerminal = { terminal, owner, ownerId: owner.id, cwd, shell, agent: program?.agent, sessionPath, outputWindowStartedAt: Date.now(), outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, terminating: false, exited: false }
     this.terminals.set(terminalId, owned)
     const finish = ({ exitCode, signal }: { exitCode: number; signal?: number }) => {
       owned.exited = true
+      owned.taskSummary = undefined
       this.terminals.delete(terminalId)
       this.removeActive(terminalId, owned)
       if (owned.flushTimer) clearTimeout(owned.flushTimer)
@@ -175,6 +190,7 @@ export class TerminalService {
         if (retryMessage && event.exitCode === 1 && !owned.terminating && !owner.isDestroyed()
           && stripVTControlCharacters(recentOutput).split(/[\r\n]+/).some((line) => line.trim() === retryMessage)) {
           try {
+            owned.taskSummary = undefined
             owned.terminal = spawnTerminal([], child.cols, child.rows)
             this.forwardOutput(terminalId, owned, '\x1bc')
             watch(owned.terminal)
@@ -190,10 +206,22 @@ export class TerminalService {
     return { terminalId, shell: program?.label ?? shell }
   }
 
-  input(owner: TerminalOwner, idValue: unknown, dataValue: unknown): void {
+  input(owner: TerminalOwner, idValue: unknown, dataValue: unknown, isTaskValue?: unknown): void {
     const terminal = this.owned(owner, idValue)
     const data = requireString(dataValue, 'terminal data', { max: 64 * 1024 })
+    if (isTaskValue !== undefined && typeof isTaskValue !== 'boolean') throw new TypeError('terminal task marker must be a boolean')
+    const taskSummary = isTaskValue && terminal.agent ? summarizeCodingTask(taskInputText(data)) : undefined
     terminal.terminal.write(data)
+    if (isTaskValue && terminal.agent) terminal.taskSummary = taskSummary || undefined
+  }
+
+  taskSummaries(): Map<number, { agent: TerminalAgent; summary: string }> {
+    const summaries = new Map<number, { agent: TerminalAgent; summary: string }>()
+    for (const terminal of this.terminals.values()) {
+      if (terminal.terminating || terminal.exited || !terminal.agent || !terminal.taskSummary) continue
+      summaries.set(terminal.terminal.pid, { agent: terminal.agent, summary: terminal.taskSummary })
+    }
+    return summaries
   }
 
   async bindSession(owner: TerminalOwner, idValue: unknown, sessionPathValue: unknown): Promise<boolean> {
@@ -297,6 +325,7 @@ export class TerminalService {
     const active = this.terminationPromises.get(owned)
     if (active) return active
     owned.terminating = true
+    owned.taskSummary = undefined
     this.terminals.delete(id)
     this.removeActive(id, owned)
     const operation = this.terminateProcess(id, owned)

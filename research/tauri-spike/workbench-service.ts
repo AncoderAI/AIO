@@ -77,15 +77,15 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   const label = terminalAgentLabels[agent]
   if (context.smoke && !context.liveCli) {
     const executable = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
-    return { executable, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label }
+    return { executable, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label, agent }
   }
   if (agent === 'omp' && !context.discovery.executable('omp')) await context.discovery.refresh()
   const executable = agent === 'omp' ? context.discovery.executable('omp') : await context.coding.resolveExecutable(agent)
   if (!executable) throw new Error(`${label} CLI is not installed or configured`)
   if (agent === 'claude' && !fresh) {
-    return { executable, args: ['--continue'], label, retryWithoutArgsOnExit: 'No conversation found to continue' }
+    return { executable, args: ['--continue'], label, agent, retryWithoutArgsOnExit: 'No conversation found to continue' }
   }
-  return { executable, args: [], label }
+  return { executable, args: [], label, agent }
 }
 
 function requireRequest(value: unknown): WireRequest {
@@ -212,7 +212,9 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (context.codingHistoryError) throw new Error(context.codingHistoryError)
       return context.coding.send(first)
     case 'coding:cancel': return context.coding.cancel(first)
-    case 'app:list-coding-cli-processes': return listCodingCliProcesses()
+    case 'app:list-coding-cli-processes': return listCodingCliProcesses(new Map([
+      ...(context.terminals?.taskSummaries() ?? []), ...context.agents.taskSummaries(), ...context.coding.taskSummaries(),
+    ]))
     case 'app:get-meta':
       return { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: context.discovery.snapshot() }
     case 'app:refresh-harnesses':
@@ -286,7 +288,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
     case 'terminal:input': {
-      (await terminalService(context)).input(terminalOwner, first, second)
+      (await terminalService(context)).input(terminalOwner, first, second, third)
       if (context.smoke && !context.liveCli && (second === '\x1b[Z' || second === '\x0b')) {
         emit({ event: 'smoke:terminal-key', payload: second })
       }

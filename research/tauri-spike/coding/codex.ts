@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
+import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
 import type { CodingReceipt, CodingTurn } from './types'
 
 type CodexErrorCode = 'aborted' | 'invalid-input' | 'process-exit' | 'protocol' | 'startup' | 'turn-failed'
@@ -59,6 +60,7 @@ export interface CodexRunner {
   run(turn: CodingTurn): Promise<CodingReceipt>
   close(): Promise<void>
   closeProject(roots: readonly string[]): Promise<void>
+  taskSummaries(): Map<number, { agent: 'codex'; summary: string }>
 }
 
 interface HotRuntime {
@@ -67,12 +69,14 @@ interface HotRuntime {
   cwd: string
   threadId: string
   busy: boolean
+  taskSummary?: string
   touchedAt: number
   idleTimer?: ReturnType<typeof setTimeout>
 }
 
 export function createCodexRunner(options: { maxRuntimes?: number; idleMs?: number } = {}): CodexRunner {
   const runtimes = new Map<string, HotRuntime>()
+  const activeRuntimes = new Set<HotRuntime>()
   const maxRuntimes = options.maxRuntimes ?? MAX_HOT_RUNTIMES
   const idleMs = options.idleMs ?? HOT_RUNTIME_IDLE_MS
   let closed = false
@@ -131,6 +135,8 @@ export function createCodexRunner(options: { maxRuntimes?: number; idleMs?: numb
         }
       }
       runtime.busy = true
+      runtime.taskSummary = summarizeCodingTask(turn.prompt)
+      activeRuntimes.add(runtime)
       try {
         const receipt = await runtime.client.runTurn(turn, runtime.threadId)
         runtime.touchedAt = Date.now()
@@ -144,7 +150,9 @@ export function createCodexRunner(options: { maxRuntimes?: number; idleMs?: numb
         await runtime.client.dispose()
         throw normalizeError(error, turn)
       } finally {
+        activeRuntimes.delete(runtime)
         runtime.busy = false
+        runtime.taskSummary = undefined
         if (!retained) runtimes.delete(runtime.threadId)
       }
     },
@@ -156,6 +164,16 @@ export function createCodexRunner(options: { maxRuntimes?: number; idleMs?: numb
       const matching = [...runtimes.values()].filter((runtime) =>
         roots.some((root) => pathContains(root, runtime.cwd)))
       await Promise.all(matching.map((runtime) => disposeRuntime(runtime.threadId)))
+    },
+    taskSummaries() {
+      const summaries = new Map<number, { agent: 'codex'; summary: string }>()
+      for (const runtime of activeRuntimes) {
+        const pid = runtime.client.pid
+        if (runtime.busy && runtime.taskSummary && pid !== undefined) {
+          summaries.set(pid, { agent: 'codex', summary: runtime.taskSummary })
+        }
+      }
+      return summaries
     },
   }
 }
@@ -210,6 +228,8 @@ class CodexRpcClient {
       }
     })
   }
+
+  get pid(): number | undefined { return this.child.pid }
 
   isUsable(): boolean {
     return !this.disposed && !this.terminalError && this.child.exitCode === null && this.child.signalCode === null

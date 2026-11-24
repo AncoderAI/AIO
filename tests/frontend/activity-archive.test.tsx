@@ -47,26 +47,50 @@ afterEach(async () => {
 describe('AI coding CLI activity', () => {
   it('lists running processes and refreshes without overlapping requests', async () => {
     vi.useFakeTimers()
-    let resolveSecond: ((value: Array<{ agent: 'omp' | 'claude' | 'codex'; pid: number }>) => void) | undefined
+    let resolveSecond: ((value: Array<{ agent: 'omp' | 'claude' | 'codex'; pid: number; taskSummary?: string }>) => void) | undefined
     const listCodingCliProcesses = vi.fn()
-      .mockResolvedValueOnce([{ agent: 'omp', pid: 101 }, { agent: 'claude', pid: 202 }])
+      .mockResolvedValueOnce([
+        { agent: 'omp', pid: 101, taskSummary: 'Repair the terminal lifecycle' },
+        { agent: 'omp', pid: 102, taskSummary: 'Review the release package' },
+        { agent: 'claude', pid: 202 },
+      ])
       .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve }))
     window.prime = { app: { listCodingCliProcesses } } as unknown as typeof window.prime
 
     await act(async () => root.render(<ActivityPage />))
     expect(container.textContent).toContain('OMP')
     expect(container.textContent).toContain('PID 101')
+    expect(container.textContent).toContain('Last known task: Repair the terminal lifecycle')
+    expect(container.textContent).toContain('PID 102')
+    expect(container.textContent).toContain('Last known task: Review the release package')
     expect(container.textContent).toContain('Claude Code')
+    expect(container.textContent).toContain('Task description unavailable')
+    const rowForPid = (pid: number) => [...container.querySelectorAll<HTMLElement>('.activity-row')]
+      .find((row) => row.querySelector('small')?.textContent === `PID ${pid}`)
+    expect(rowForPid(101)?.querySelector('.activity-task')?.textContent).toBe('Last known task: Repair the terminal lifecycle')
+    expect(rowForPid(102)?.querySelector('.activity-task')?.textContent).toBe('Last known task: Review the release package')
+    expect(rowForPid(202)?.querySelector('.activity-task')?.textContent).toBe('Task description unavailable')
 
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
     expect(listCodingCliProcesses).toHaveBeenCalledTimes(2)
     await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
     expect(listCodingCliProcesses).toHaveBeenCalledTimes(2)
 
-    await act(async () => { resolveSecond?.([{ agent: 'codex', pid: 303 }]); await Promise.resolve() })
+    await act(async () => {
+      resolveSecond?.([
+        { agent: 'omp', pid: 101, taskSummary: 'Verify the updated terminal lifecycle' },
+        { agent: 'codex', pid: 303, taskSummary: 'Add task summaries to Activity' },
+      ])
+      await Promise.resolve()
+    })
     expect(container.textContent).toContain('Codex')
     expect(container.textContent).toContain('PID 303')
-    expect(container.textContent).not.toContain('PID 101')
+    expect(container.textContent).toContain('Last known task: Add task summaries to Activity')
+    expect(container.textContent).toContain('Last known task: Verify the updated terminal lifecycle')
+    expect(container.textContent).not.toContain('Repair the terminal lifecycle')
+    expect(container.textContent).not.toContain('PID 102')
+    expect(rowForPid(101)?.querySelector('.activity-task')?.textContent).toBe('Last known task: Verify the updated terminal lifecycle')
+    expect(rowForPid(303)?.querySelector('.activity-task')?.textContent).toBe('Last known task: Add task summaries to Activity')
   })
 
   it('shows an unavailable state without stale or empty results after a scan fails', async () => {

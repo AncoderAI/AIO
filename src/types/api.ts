@@ -447,7 +447,7 @@ export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
 export type TerminalAgent = 'omp' | 'claude' | 'codex'
-export interface CodingCliProcess { agent: TerminalAgent; pid: number }
+export interface CodingCliProcess { agent: TerminalAgent; pid: number; taskSummary?: string }
 export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean }
 export interface TerminalDataEvent { terminalId: string; data: string }
 export interface TerminalExitEvent { terminalId: string; exitCode: number; signal?: number }
@@ -837,7 +837,7 @@ export interface PrimeWorkApi {
   terminal: {
     create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>
     bindSession(terminalId: string, sessionPath: string): Promise<boolean>
-    input(terminalId: string, data: string): void | Promise<void>
+    input(terminalId: string, data: string, isTask?: boolean): void | Promise<void>
     resize(terminalId: string, cols: number, rows: number): void
     setActiveContext(terminalId: string, context: TerminalActiveContext): void
     clearActiveContext(terminalId: string): void
