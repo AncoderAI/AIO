@@ -40,6 +40,7 @@ export function appShortcutForKey(event: AppShortcutEvent, overlayOpen: boolean)
  */
 export function createAppKeydownHandler(actions: Record<AppShortcutAction, () => void>, root: Pick<Document, 'querySelector'> = document): (event: KeyboardEvent) => void {
   return (event: KeyboardEvent) => {
+    if (event.defaultPrevented || (event.target instanceof Element && event.target.closest('.terminal-surface'))) return
     const action = appShortcutForKey(event, isOverlayOpen(root))
     if (!action) return
     if (action !== 'close-palette') event.preventDefault()

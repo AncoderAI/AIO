@@ -107,6 +107,28 @@ describe('app keyboard shortcuts with overlays open', () => {
   })
 })
 
+it('leaves app shortcuts to the focused terminal and resumes them after focus moves', () => {
+  const { calls, dispose } = installHandler()
+  try {
+    const terminal = document.createElement('div')
+    terminal.className = 'terminal-surface'
+    const input = document.createElement('textarea')
+    terminal.appendChild(input)
+    document.body.appendChild(terminal)
+    input.focus()
+    const key = new KeyboardEvent('keydown', { key: 'j', ctrlKey: true, bubbles: true, cancelable: true })
+    input.dispatchEvent(key)
+    expect(calls).toEqual([])
+    expect(key.defaultPrevented).toBe(false)
+
+    input.blur()
+    dispatchKey({ key: 'j', ctrlKey: true })
+    expect(calls).toEqual(['toggle-terminal'])
+  } finally {
+    dispose()
+  }
+})
+
 describe('app shortcut key mapping', () => {
   const event = (overrides: Partial<Parameters<typeof appShortcutForKey>[0]> = {}) => ({ key: '', metaKey: false, ctrlKey: false, shiftKey: false, ...overrides })
 

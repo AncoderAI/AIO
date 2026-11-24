@@ -583,6 +583,30 @@ fn main() {
                                             await waitFor(() => document.querySelector(output)?.textContent.includes('AIO-TERMINAL-' + marker),
                                                 'Incorrect process output for terminal: ' + name, 120);
                                         }
+                                        if (marker === 'CLAUDE') {
+                                            const keys = [];
+                                            const stopKeyProbe = await window.__TAURI__.event.listen('desktop-event', ({ payload }) => {
+                                                if (payload.event === 'smoke:terminal-key') keys.push(payload.payload);
+                                            });
+                                            try {
+                                                const input = document.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden]) .xterm-helper-textarea');
+                                                const tabButton = tab.querySelector('[role="tab"]');
+                                                tabButton.focus();
+                                                tabButton.click();
+                                                if (document.activeElement !== input) throw new Error('Choosing the active terminal did not restore its keyboard focus');
+                                                for (let i = 0; i < 2; i++) {
+                                                    const target = document.activeElement;
+                                                    const event = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', keyCode: 9, shiftKey: true, bubbles: true, cancelable: true });
+                                                    target.dispatchEvent(event);
+                                                    if (!event.defaultPrevented || document.activeElement !== input) throw new Error('Shift+Tab escaped from the terminal');
+                                                }
+                                                input.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', keyCode: 75, ctrlKey: true, bubbles: true, cancelable: true }));
+                                                await waitFor(() => keys.length >= 3, 'Terminal did not receive the keyboard shortcuts');
+                                                if (keys.join('|') !== '\x1b[Z|\x1b[Z|\x0b' || document.querySelector('.command-palette')) {
+                                                    throw new Error('AIO intercepted or duplicated terminal shortcuts');
+                                                }
+                                            } finally { stopKeyProbe(); }
+                                        }
                                         if (marker === 'OMP' && !checkedOmpComposerRoute) {
                                             checkedOmpComposerRoute = true;
                                             let rpcCalls = 0;

@@ -210,6 +210,7 @@ try {
     $report.checks.terminalTabsSurviveHide = $true
     $report.checks.codingSelector = $true
     $report.checks.codingTerminalLaunch = $true
+    $report.checks.terminalOwnsKeyboardShortcuts = $true
     $report.checks.ompComposerTerminalRouting = $true
     $report.checks.claudeComposerTerminalRouting = $true
     $report.checks.codexComposerTerminalRouting = $true

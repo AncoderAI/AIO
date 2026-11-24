@@ -278,7 +278,13 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return service.create(terminalOwner, options, await resolveTerminalAgent(context, agent))
     }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
-    case 'terminal:input': return (await terminalService(context)).input(terminalOwner, first, second)
+    case 'terminal:input': {
+      (await terminalService(context)).input(terminalOwner, first, second)
+      if (context.smoke && !context.liveCli && (second === '\x1b[Z' || second === '\x0b')) {
+        emit({ event: 'smoke:terminal-key', payload: second })
+      }
+      return
+    }
     case 'terminal:resize': return (await terminalService(context)).resize(terminalOwner, first, second, third)
     case 'terminal:set-active-context': return (await terminalService(context)).setActiveContext(terminalOwner, first, second)
     case 'terminal:clear-active-context': return (await terminalService(context)).clearActiveContext(terminalOwner, first)

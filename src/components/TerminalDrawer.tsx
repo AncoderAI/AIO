@@ -39,6 +39,7 @@ interface TerminalTab {
 }
 
 interface TerminalViewHandle {
+  focus(): void
   clear(): void
   clearSelection(): void
   readSelection(): Pick<TerminalPromptContext, 'text' | 'truncated'>
@@ -136,6 +137,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   tRef.current = t
 
   useImperativeHandle(ref, () => ({
+    focus: () => terminalRef.current?.focus(),
     clear: () => terminalRef.current?.clear(),
     clearSelection: () => terminalRef.current?.clearSelection(),
     readSelection: () => {
@@ -214,6 +216,11 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     })
     const fit = new FitAddon()
     terminal.loadAddon(fit)
+    terminal.attachCustomKeyEventHandler((event) => {
+      // xterm sends Shift+Tab in screen-reader mode but leaves the native focus action enabled.
+      if (event.type === 'keydown' && (event.key === 'Tab' || /^F(?:[1-9]|1[0-2])$/.test(event.key))) event.preventDefault()
+      return true
+    })
     terminal.open(container)
     terminalRef.current = terminal
     fitRef.current = fit
@@ -434,7 +441,10 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
         <div className="terminal-tabs" role="tablist" aria-label={t('terminal.tabs.aria')}>
           {tabs.map((tab) => (
             <div className={`terminal-tab ${tab.id === activeTabId ? 'is-active' : ''}`} key={tab.id}>
-              <button type="button" role="tab" aria-selected={tab.id === activeTabId} onClick={() => setActiveTabId(tab.id)}>
+              <button type="button" role="tab" aria-selected={tab.id === activeTabId} onClick={() => {
+                if (activeTabId === tab.id) viewRefs.current.get(tab.id)?.focus()
+                else setActiveTabId(tab.id)
+              }}>
                 <TerminalIcon size={14}/>
                 <span>{tab.shellName} {tab.number}</span>
                 <span className={`terminal-live-dot ${tab.connected ? 'is-connected' : ''}`}/>
