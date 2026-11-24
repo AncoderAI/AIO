@@ -1,0 +1,83 @@
+name: Publish AIO Tauri Release
+
+on:
+  push:
+    tags:
+      - 'v2.*.*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aio-tauri-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-and-publish-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - name: Validate version and main branch ancestry
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tagVersion = $env:GITHUB_REF_NAME -replace '^v', ''
+          $package = Get-Content package.json -Raw | ConvertFrom-Json
+          $tauri = Get-Content research/tauri-spike/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $cargo = Get-Content research/tauri-spike/src-tauri/Cargo.toml
+          $lock = Get-Content research/tauri-spike/src-tauri/Cargo.lock
+          if ($package.version -ne $tagVersion -or $tauri.version -ne $tagVersion -or
+              -not ($cargo -match "(?m)^version = `"$tagVersion`"$") -or
+              -not ($lock -match "(?ms)name = `"ancoder-tauri-spike`"\r?\nversion = `"$tagVersion`"")) {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match all AIO package versions."
+          }
+          git fetch origin main
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch main for the release ancestry check.' }
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'The tagged commit must be merged into main before release.' }
+      - name: Install dependencies
+        run: npm ci
+      - name: Build and validate Windows installers
+        run: powershell -NoProfile -File .\research\tauri-spike\package-windows.ps1
+      - name: Verify archives and create checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $bundle = 'research/tauri-spike/src-tauri/target/release/bundle/nsis'
+          $assets = @(
+            (Join-Path $bundle "AIO_${version}_x64-setup.exe"),
+            (Join-Path $bundle "AIO_${version}_x64-portable.exe")
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing release asset $asset." }
+            7z.exe t $asset
+            if ($LASTEXITCODE -ne 0) { throw "Archive verification failed for $asset." }
+          }
+          $checksums = foreach ($asset in $assets) {
+            $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $asset)"
+          }
+          $checksumPath = Join-Path $bundle 'SHA256SUMS.txt'
+          $checksums | Set-Content -LiteralPath $checksumPath -Encoding ascii
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $bundle = 'research/tauri-spike/src-tauri/target/release/bundle/nsis'
+          $setup = Join-Path $bundle "AIO_${version}_x64-setup.exe"
+          $portable = Join-Path $bundle "AIO_${version}_x64-portable.exe"
+          $checksums = Join-Path $bundle 'SHA256SUMS.txt'
+          gh release create $env:GITHUB_REF_NAME $setup $portable $checksums `
+            --repo AncoderAI/AIO `
+            --verify-tag `
+            --title "AIO $version" `
+            --notes "AIO $version for Windows with independently managed OMP, Claude Code, and Codex CLI plugins and headless task support. Verify downloads with SHA256SUMS.txt."
