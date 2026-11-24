@@ -1,4 +1,4 @@
-# AIO 1.0.0 · Tauri 2 Windows 预览版
+# AIO 2.0.0 · Tauri 2 Windows 预览版
 
 安装包 `AIO_1.0.0_x64-setup.exe` 的默认入口是 React 工作台。编程智能体菜单位于输入框底部 `+` 的右侧。早期名为 `AncoderWork Tauri Spike` 的安装包打开的是诊断页。诊断探针现在通过调试参数运行。
 

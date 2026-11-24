@@ -1,6 +1,6 @@
 {
   "name": "ancoder-work",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "description": "A skill-first desktop workspace for oh-my-pi (OMP)",
   "main": "out/main/index.js",
