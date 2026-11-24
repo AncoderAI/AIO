@@ -34,6 +34,7 @@ import { DevCorner, IconButton, Modal, OmpMark, useFocusTrap } from './ui'
 export interface SidebarProps {
   projects: ProjectRecord[]
   sessions: SessionRecord[]
+  catalogLoading?: boolean
   activeProjectId?: string
   activeSessionId?: string
   activeView: WorkspaceView
@@ -186,7 +187,7 @@ async function copySessionUuid(id: string): Promise<void> {
   if (!copied) throw new Error('Copy is unavailable')
 }
 
-function SidebarView({ projects, sessions, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -273,7 +274,8 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
 
       <div className="sidebar__scroll scroll-area">
         <div className="sidebar__section-heading"><span>{t('nav.projects')}</span><IconButton size="small" label={t('sidebar.addProject')} onClick={onAddProject}><FolderPlus size={13} /></IconButton></div>
-        {visibleProjects.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
+        {catalogLoading ? <p className="sidebar__empty" role="status">{t('sidebar.catalogLoading')}</p>
+          : visibleProjects.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
         {visibleProjects.map((project) => {
           const projectSessions = (sessionsByProject.get(project.id) ?? []).filter((session) => !normalized || `${session.title} ${session.preview ?? ''}`.toLowerCase().includes(normalized) || project.name.toLowerCase().includes(normalized))
           const isCollapsed = collapsed[project.id] ?? false
@@ -362,6 +364,7 @@ function SidebarView({ projects, sessions, activeProjectId, activeSessionId, act
 export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps): boolean {
   return previous.projects === next.projects
     && previous.sessions === next.sessions
+    && previous.catalogLoading === next.catalogLoading
     && previous.activeProjectId === next.activeProjectId
     && previous.activeSessionId === next.activeSessionId
     && previous.activeView === next.activeView

@@ -177,7 +177,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const patch = validateSettingsPatch(context.store.getSettings(), first)
       return context.store.update((state) => Object.assign(state.settings, patch))
     }
-    case 'projects:list': return listProjects(context)
+    case 'projects:list':
+      // Keep the catalog pending long enough for the packaged UI probe to inspect startup.
+      if (context.smoke) await new Promise((resolve) => setTimeout(resolve, 750))
+      return listProjects(context)
     case 'projects:add-selected': return addSelectedProject(context, first)
     case 'projects:touch': {
       const id = requireString(first, 'project id', { min: 1, max: 128 })
