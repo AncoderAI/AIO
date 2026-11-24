@@ -1,0 +1,432 @@
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createInterface } from 'node:readline'
+
+const local = (path) => fileURLToPath(new URL(path, import.meta.url))
+const defaultSidecar = local('sidecar/')
+const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2)
+const node = nodeArgument ?? (process.platform === 'win32' ? join(defaultSidecar, 'node.exe') : process.execPath)
+const service = serviceArgument ?? join(defaultSidecar, 'workbench-service.cjs')
+const resources = resourceArgument ?? dirname(service)
+for (const [label, path] of [['node executable', node], ['workbench service', service], ['resource root', resources]]) {
+  if (!isAbsolute(path)) throw new Error(`${label} must be an absolute path: ${path}`)
+}
+
+const profile = await mkdtemp(join(tmpdir(), 'aio-cli-plugins-'))
+const services = new Set()
+
+class WireService {
+  child
+  events = []
+  pending = new Map()
+  sequence = 0
+  stderr = ''
+  ready
+
+  constructor({ dataPath = profile, smoke = true, env = process.env } = {}) {
+    this.child = spawn(node, [service, dataPath, resources, ...(smoke ? ['--smoke'] : [])], { windowsHide: true, env })
+    services.add(this)
+    this.child.stderr.setEncoding('utf8')
+    this.child.stderr.on('data', (chunk) => { this.stderr = (this.stderr + chunk).slice(-64 * 1024) })
+    this.ready = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(this.failure('workbench:ready timed out')), 15_000)
+      this.child.once('error', reject)
+      this.child.once('exit', (code, signal) => reject(this.failure(`service exited before ready (${code ?? signal})`)))
+      this.onReady = (payload) => { clearTimeout(timeout); resolve(payload) }
+    })
+    createInterface({ input: this.child.stdout, crlfDelay: Infinity }).on('line', (line) => this.receive(line))
+  }
+
+  receive(line) {
+    let message
+    try { message = JSON.parse(line) }
+    catch (error) { throw this.failure(`invalid JSON response: ${error instanceof Error ? error.message : String(error)}`) }
+    if (typeof message.event === 'string') {
+      this.events.push(message)
+      if (message.event === 'workbench:ready') this.onReady?.(message.payload)
+      return
+    }
+    const request = this.pending.get(message.id)
+    if (!request) return
+    clearTimeout(request.timeout)
+    this.pending.delete(message.id)
+    if (typeof message.error === 'string') request.reject(new Error(message.error))
+    else request.resolve(message.result)
+  }
+
+  failure(message) {
+    return new Error(`${message}${this.stderr ? `\nsidecar stderr:\n${this.stderr}` : ''}`)
+  }
+
+  async request(channel, ...args) {
+    await this.ready
+    const id = ++this.sequence
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.pending.delete(id)
+        reject(this.failure(`${channel} timed out`))
+      }, 15_000)
+      this.pending.set(id, { resolve, reject, timeout })
+      this.child.stdin.write(`${JSON.stringify({ id, channel, args })}\n`)
+    })
+  }
+
+  async close() {
+    if (!services.delete(this)) return
+    this.child.stdin.end()
+    const code = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.child.kill()
+        reject(this.failure('service did not shut down in 15 seconds'))
+      }, 15_000)
+      this.child.once('error', reject)
+      this.child.once('exit', (result) => { clearTimeout(timeout); resolve(result) })
+    })
+    assert.equal(code, 0, this.stderr)
+  }
+}
+
+function byId(plugins, id) {
+  const plugin = plugins.find((candidate) => candidate.id === id)
+  assert(plugin, `Missing ${id} plugin status`)
+  return plugin
+}
+
+async function waitForJob(client, id, status, timeoutMs = 12_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const job = await client.request('headless:get', id)
+    if (job.status === status) return job
+    if (job.status !== 'running') throw new Error(`Job ${id} became ${job.status} while waiting for ${status}: ${job.error ?? ''}`)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  throw new Error(`Job ${id} did not become ${status}`)
+}
+
+async function waitForEvent(client, predicate, message, timeoutMs = 12_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const event = client.events.find(predicate)
+    if (event) return event
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  throw new Error(message)
+}
+
+async function installsAllOfficialPluginsInSmokeMode(client) {
+  const plugins = await client.request('coding-plugins:list')
+  assert.deepEqual(plugins.map(({ id }) => id), ['omp', 'claude', 'codex'])
+  for (const plugin of plugins) {
+    assert.equal(plugin.installed, true, `${plugin.id} should be installed in the legacy smoke profile`)
+    assert.equal(plugin.enabled, true, `${plugin.id} should be enabled in the legacy smoke profile`)
+    assert.equal(plugin.compatible, true, `${plugin.id} should be compatible`)
+    assert.equal(plugin.available, true, `${plugin.id} should use a fake executable in smoke mode`)
+    assert.equal(plugin.ready, true, `${plugin.id} should be ready in smoke mode`)
+  }
+}
+
+async function persistsPluginLifecycleAcrossRestart() {
+  const first = new WireService()
+  await installsAllOfficialPluginsInSmokeMode(first)
+  let plugins = await first.request('coding-plugins:set', 'omp', 'disable')
+  assert.equal(byId(plugins, 'omp').ready, false)
+  plugins = await first.request('coding-plugins:set', 'codex', 'uninstall')
+  assert.equal(byId(plugins, 'codex').installed, false)
+  assert.equal(byId(plugins, 'claude').ready, true)
+  await first.close()
+
+  const reopened = new WireService()
+  plugins = await reopened.request('coding-plugins:list')
+  assert.equal(byId(plugins, 'omp').enabled, false)
+  assert.equal(byId(plugins, 'codex').installed, false)
+  assert.equal(byId(plugins, 'claude').ready, true)
+  await reopened.close()
+}
+
+async function supportsProjectsWithNoCodingPlugins() {
+  const client = new WireService()
+  for (const id of ['omp', 'claude', 'codex']) await client.request('coding-plugins:set', id, 'uninstall')
+  const plugins = await client.request('coding-plugins:list')
+  assert(plugins.every((plugin) => !plugin.ready), 'No plugin should remain ready')
+  const projects = await client.request('projects:list-initial', 'omp', true, 10)
+  assert.equal(projects.length, 1)
+  assert.equal(projects[0].name, 'smoke-project')
+  assert.equal(await client.request('projects:touch', projects[0].id, 'omp'), true)
+  await client.close()
+}
+
+async function isolatesDisabledProviderFromReadyProvider() {
+  const client = new WireService()
+  await client.request('coding-plugins:set', 'claude', 'install')
+  await client.request('coding-plugins:set', 'codex', 'install')
+  await client.request('coding-plugins:set', 'codex', 'disable')
+  const [project] = await client.request('projects:list-initial', 'omp', true, 10)
+  await assert.rejects(
+    client.request('headless:start', { pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder, prompt: 'blocked' }),
+    /disabled/i,
+  )
+  const started = await client.request('headless:start', {
+    pluginId: 'claude', projectId: project.id, cwd: project.primaryFolder, prompt: 'provider isolation',
+  })
+  const completed = started.status === 'completed' ? started : await waitForJob(client, started.id, 'completed')
+  assert.equal(completed.text, 'AIO smoke reply: provider isolation')
+  await client.close()
+}
+
+async function completesAndResumesEveryHeadlessPlugin() {
+  const client = new WireService()
+  for (const id of ['omp', 'claude', 'codex']) await client.request('coding-plugins:set', id, 'install')
+  const [project] = await client.request('projects:list-initial', 'omp', true, 10)
+  for (const pluginId of ['omp', 'claude', 'codex']) {
+    const started = await client.request('headless:start', {
+      pluginId, projectId: project.id, cwd: project.primaryFolder, prompt: `${pluginId} first`,
+    })
+    const completed = started.status === 'completed' ? started : await waitForJob(client, started.id, 'completed')
+    assert.equal(completed.text, `AIO smoke reply: ${pluginId} first`)
+    assert.equal(typeof completed.resume, 'string', `${pluginId} should return a resume identity`)
+    assert(completed.resume.length > 0, `${pluginId} resume identity should not be empty`)
+    const resumed = await client.request('headless:start', {
+      pluginId, projectId: project.id, cwd: project.primaryFolder,
+      prompt: `${pluginId} resumed`, resume: completed.resume,
+    })
+    const resumedResult = resumed.status === 'completed' ? resumed : await waitForJob(client, resumed.id, 'completed')
+    assert.equal(resumedResult.text, `AIO smoke reply: ${pluginId} resumed`)
+    assert.equal(resumedResult.resume, completed.resume)
+  }
+  const terminalEvents = client.events.filter(({ event, payload }) => event === 'headless:event' && payload.status === 'completed')
+  assert(terminalEvents.length >= 6, 'Every completed headless job should publish an event')
+  await client.close()
+}
+
+async function streamsIncrementalHeadlessUpdates() {
+  const client = new WireService()
+  const [project] = await client.request('projects:list-initial', 'omp', true, 10)
+  for (const pluginId of ['omp', 'claude', 'codex']) {
+    await client.request('coding-plugins:set', pluginId, 'install')
+    const started = await client.request('headless:start', {
+      pluginId, projectId: project.id, cwd: project.primaryFolder, prompt: 'AIO smoke stream',
+    })
+    const partial = await waitForEvent(
+      client,
+      ({ event, payload }) => event === 'headless:event' && payload.id === started.id
+        && payload.status === 'running' && payload.text === 'AIO smoke ',
+      `${pluginId} headless smoke job did not publish the first incremental chunk`,
+    )
+    const combined = await waitForEvent(
+      client,
+      ({ event, payload }) => event === 'headless:event' && payload.id === started.id
+        && payload.status === 'running' && payload.text === 'AIO smoke streamed reply',
+      `${pluginId} headless smoke job did not publish both incremental chunks`,
+    )
+    assert.notEqual(partial.payload.text, combined.payload.text)
+    const completed = await waitForJob(client, started.id, 'completed')
+    assert.equal(completed.text, 'AIO smoke streamed reply')
+  }
+  await client.close()
+}
+
+async function rejectsForeignResumeTokensAfterColdRestart() {
+  const first = new WireService()
+  await first.request('coding-plugins:set', 'claude', 'install')
+  await first.request('coding-plugins:set', 'codex', 'install')
+  await first.request('coding-plugins:set', 'omp', 'install')
+  const [project] = await first.request('projects:list-initial', 'omp', true, 10)
+  const otherDirectory = join(profile, 'other-project')
+  await mkdir(otherDirectory)
+  const otherProject = await first.request('projects:add-selected', otherDirectory)
+  const started = await first.request('headless:start', {
+    pluginId: 'claude', projectId: project.id, cwd: project.primaryFolder, prompt: 'persist resume identity',
+  })
+  const completed = started.status === 'completed' ? started : await waitForJob(first, started.id, 'completed')
+  assert.equal(typeof completed.resume, 'string')
+  const codexStarted = await first.request('headless:start', {
+    pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder, prompt: 'persist Codex identity',
+  })
+  const codexCompleted = codexStarted.status === 'completed'
+    ? codexStarted
+    : await waitForJob(first, codexStarted.id, 'completed')
+  assert.equal(typeof codexCompleted.resume, 'string')
+  const ompStarted = await first.request('headless:start', {
+    pluginId: 'omp', projectId: project.id, cwd: project.primaryFolder, prompt: 'persist OMP identity',
+  })
+  const ompCompleted = ompStarted.status === 'completed' ? ompStarted : await waitForJob(first, ompStarted.id, 'completed')
+  assert.equal(typeof ompCompleted.resume, 'string')
+  await first.close()
+
+  const reopened = new WireService()
+  await assert.rejects(
+    reopened.request('headless:start', {
+      pluginId: 'claude', projectId: otherProject.id, cwd: otherProject.primaryFolder,
+      prompt: 'wrong project', resume: completed.resume,
+    }),
+    /different project or provider/i,
+  )
+  await assert.rejects(
+    reopened.request('headless:start', {
+      pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+      prompt: 'wrong provider', resume: completed.resume,
+    }),
+    /different project or provider/i,
+  )
+  await assert.rejects(
+    reopened.request('headless:start', {
+      pluginId: 'omp', projectId: otherProject.id, cwd: otherProject.primaryFolder,
+      prompt: 'wrong OMP project', resume: ompCompleted.resume,
+    }),
+    /different project|belongs to a different project|not found/i,
+  )
+  const resumed = await reopened.request('headless:start', {
+    pluginId: 'claude', projectId: project.id, cwd: project.primaryFolder,
+    prompt: 'valid cold resume', resume: completed.resume,
+  })
+  const resumedResult = resumed.status === 'completed' ? resumed : await waitForJob(reopened, resumed.id, 'completed')
+  assert.equal(resumedResult.resume, completed.resume)
+  assert.equal(resumedResult.text, 'AIO smoke reply: valid cold resume')
+  const codexResumed = await reopened.request('headless:start', {
+    pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+    prompt: 'valid cold Codex resume', resume: codexCompleted.resume,
+  })
+  const codexResumedResult = codexResumed.status === 'completed'
+    ? codexResumed
+    : await waitForJob(reopened, codexResumed.id, 'completed')
+  assert.equal(codexResumedResult.resume, codexCompleted.resume)
+  assert.equal(codexResumedResult.text, 'AIO smoke reply: valid cold Codex resume')
+  const ompResumed = await reopened.request('headless:start', {
+    pluginId: 'omp', projectId: project.id, cwd: project.primaryFolder,
+    prompt: 'valid cold OMP resume', resume: ompCompleted.resume,
+  })
+  const ompResumedResult = ompResumed.status === 'completed'
+    ? ompResumed
+    : await waitForJob(reopened, ompResumed.id, 'completed')
+  assert.equal(ompResumedResult.resume, ompCompleted.resume)
+  assert.equal(ompResumedResult.text, 'AIO smoke reply: valid cold OMP resume')
+  await reopened.close()
+}
+
+async function cancelsAHeadlessJob() {
+  const client = new WireService()
+  const [project] = await client.request('projects:list-initial', 'omp', true, 10)
+  for (const pluginId of ['omp', 'claude', 'codex']) {
+    await client.request('coding-plugins:set', pluginId, 'install')
+    const started = await client.request('headless:start', {
+      pluginId, projectId: project.id, cwd: project.primaryFolder, prompt: 'AIO smoke wait for cancel',
+    })
+    assert.equal(started.status, 'running')
+    assert.equal(await client.request('headless:cancel', started.id), true)
+    const cancelled = await waitForJob(client, started.id, 'cancelled')
+    assert.equal(cancelled.status, 'cancelled')
+    assert.equal(await client.request('headless:cancel', started.id), false)
+  }
+  await client.close()
+}
+
+async function comparesNewAndMigratedInstallations() {
+  const home = join(profile, 'vendor-home')
+  await mkdir(home, { recursive: true })
+  const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,
+    AIO_CLAUDE_BINARY: node, AIO_CODEX_BINARY: join(home, 'missing-codex.exe') }
+  // Only executable discovery runs here. No vendor receives a prompt.
+  const fresh = new WireService({ dataPath: join(profile, 'new-user'), smoke: false, env })
+  assert((await fresh.request('coding-plugins:list')).every((plugin) => !plugin.installed && !plugin.ready))
+  const gitDirectory = join(profile, 'fresh-git-project')
+  await mkdir(gitDirectory)
+  const initialized = spawnSync('git', ['init', '-q'], { cwd: gitDirectory, windowsHide: true })
+  if (initialized.error) throw initialized.error
+  assert.equal(initialized.status, 0, initialized.stderr?.toString())
+  const project = await fresh.request('projects:add-selected', gitDirectory)
+  const git = await fresh.request('git:status', project.primaryFolder)
+  assert.equal(git.isRepo, true)
+  await fresh.close()
+
+  const migratedPath = join(profile, 'existing-user')
+  await mkdir(migratedPath, { recursive: true })
+  await writeFile(join(migratedPath, 'prime-work-state-v4.json'), JSON.stringify({
+    version: 4, projects: [], settings: {}, archivedSessions: [], dismissedProjectPaths: [],
+  }))
+  const migrated = new WireService({ dataPath: migratedPath, smoke: false, env })
+  let plugins = await migrated.request('coding-plugins:list')
+  assert(byId(plugins, 'claude').ready)
+  assert(!byId(plugins, 'codex').installed)
+  await migrated.request('coding-plugins:set', 'claude', 'uninstall')
+  await migrated.close()
+  const reopened = new WireService({ dataPath: migratedPath, smoke: false, env })
+  plugins = await reopened.request('coding-plugins:list')
+  assert(!byId(plugins, 'claude').installed, 'Migration must respect a later uninstall')
+  await reopened.close()
+}
+
+async function preservesDormantRestoreEntriesAcrossPluginLifecycle() {
+  const dataPath = join(profile, 'dormant-terminal-restores')
+  const initial = new WireService({ dataPath })
+  const [project] = await initial.request('projects:list-initial', 'omp', true, 10)
+  await initial.close()
+
+  const claudeRestore = {
+    id: '00000000-0000-4000-8000-000000000011',
+    projectId: project.id,
+    cwd: project.primaryFolder,
+    agent: 'claude',
+    sessionId: '00000000-0000-4000-8000-000000000012',
+  }
+  const codexRestore = {
+    id: '00000000-0000-4000-8000-000000000013',
+    projectId: project.id,
+    cwd: project.primaryFolder,
+    agent: 'codex',
+    sessionId: '00000000-0000-4000-8000-000000000014',
+  }
+  const statePath = join(dataPath, 'prime-work-state-v4.json')
+  const state = JSON.parse(await readFile(statePath, 'utf8'))
+  state.terminalRestores = [claudeRestore, codexRestore]
+  await writeFile(statePath, JSON.stringify(state), { flag: 'w' })
+
+  const configured = new WireService({ dataPath })
+  let entries = await configured.request('terminal:list-restorable', [project.id])
+  assert.deepEqual(entries[project.id].map(({ id }) => id), [claudeRestore.id, codexRestore.id])
+  await configured.request('coding-plugins:set', 'claude', 'disable')
+  await configured.request('coding-plugins:set', 'codex', 'uninstall')
+  const terminalEventCount = configured.events.filter(({ event }) => event === 'terminal:data').length
+  await assert.rejects(
+    configured.request('terminal:create', {
+      cwd: project.primaryFolder, projectId: project.id, agent: 'claude', restoreId: claudeRestore.id,
+    }),
+    /disabled/i,
+  )
+  await assert.rejects(
+    configured.request('terminal:create', {
+      cwd: project.primaryFolder, projectId: project.id, agent: 'codex', restoreId: codexRestore.id,
+    }),
+    /not installed/i,
+  )
+  assert.equal(configured.events.filter(({ event }) => event === 'terminal:data').length, terminalEventCount)
+  await configured.close()
+
+  const reopened = new WireService({ dataPath })
+  entries = await reopened.request('terminal:list-restorable', [project.id])
+  assert.deepEqual(entries[project.id].map(({ id }) => id), [claudeRestore.id, codexRestore.id])
+  await reopened.request('coding-plugins:set', 'claude', 'enable')
+  await reopened.request('coding-plugins:set', 'codex', 'install')
+  entries = await reopened.request('terminal:list-restorable', [project.id])
+  assert.deepEqual(entries[project.id].map(({ id }) => id), [claudeRestore.id, codexRestore.id])
+  await reopened.close()
+}
+
+try {
+  await comparesNewAndMigratedInstallations()
+  await preservesDormantRestoreEntriesAcrossPluginLifecycle()
+  await persistsPluginLifecycleAcrossRestart()
+  await supportsProjectsWithNoCodingPlugins()
+  await isolatesDisabledProviderFromReadyProvider()
+  await completesAndResumesEveryHeadlessPlugin()
+  await streamsIncrementalHeadlessUpdates()
+  await rejectsForeignResumeTokensAfterColdRestart()
+  await cancelsAHeadlessJob()
+  process.stdout.write('AIO coding CLI plugin and headless sidecar verification passed\n')
+} finally {
+  await Promise.allSettled([...services].map((client) => client.close()))
+  await rm(profile, { recursive: true, force: true, maxRetries: 5 })
+}

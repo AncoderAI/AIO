@@ -1,4 +1,5 @@
-import type { PrimeWorkApi } from '../../src/types/api'
+import { runHeadlessTask } from '../../src/lib/headless-task'
+import type { HeadlessJob, HeadlessStartOptions, PrimeWorkApi } from '../../src/types/api'
 
 interface TauriEvent<T> {
   payload: T
@@ -26,6 +27,8 @@ const tauri = tauriGlobals
 
 const domainNames: Record<DesktopDomain, string> = {
   app: 'app',
+  codingPlugins: 'coding-plugins',
+  headless: 'headless',
   updates: 'updates',
   projects: 'projects',
   sessions: 'sessions',
@@ -42,6 +45,7 @@ const domainNames: Record<DesktopDomain, string> = {
 }
 
 const eventMethods = new Map<string, string>([
+  ['headless.onEvent', 'headless:event'],
   ['app.onOpenSettings', 'app:open-settings'],
   ['app.onInstallOmpProgress', 'app:install-omp-progress'],
   ['updates.onChanged', 'updates:changed'],
@@ -81,7 +85,7 @@ function terminalBridgeMethod(property: string): ((...args: never[]) => unknown)
     case 'create':
       return async (...args: unknown[]) => {
         terminalListenerReady ??= tauri.event.listen<DesktopEvent>('desktop-event', ({ payload }) => {
-          terminalListeners.get(payload.event)?.forEach((listener) => listener(payload.payload))
+          terminalListeners.get(payload.event)?.forEach((listener) => { listener(payload.payload) })
         }).catch((error) => {
           terminalListenerReady = undefined
           throw error
@@ -135,6 +139,16 @@ function domainApi(domain: DesktopDomain): object {
   return new Proxy(Object.create(null) as object, {
     get(_target, property) {
       if (typeof property !== 'string') return undefined
+      if (domain === 'headless' && property === 'run') {
+        return (options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void) => runHeadlessTask({
+          start: (input) => request('headless:start', [input]),
+          get: (id) => request('headless:get', [id]),
+          cancel: (id) => request('headless:cancel', [id]),
+          listen: (listener) => tauri.event.listen<DesktopEvent>('desktop-event', ({ payload }) => {
+            if (payload.event === 'headless:event') listener(payload.payload as HeadlessJob)
+          }),
+        }, options, onUpdate)
+      }
       if (domain === 'terminal') {
         const method = terminalBridgeMethod(property)
         if (method) return method

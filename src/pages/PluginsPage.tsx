@@ -1,5 +1,5 @@
 import { AlertTriangle, ArrowLeft, BookOpen, Check, ChevronRight, FileCode2, FileText, GitFork, Globe2, Package, Palette, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Trash2, WandSparkles, X } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { type ReactNode, useMemo, useState } from 'react'
 import type { CapabilityMutationInput, ExtensionInstallInput, HarnessId, McpConnectionInput, McpStateInput, PluginWarning, SkillRecord } from '@/types/api'
 import { HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { NETWORK_MCP_UNAVAILABLE_DETAIL } from '@/lib/mcp-policy'
@@ -36,6 +36,7 @@ function SkillIcon({ skill }: { skill: SkillRecord }) {
 }
 
 interface PluginsPageProps {
+  cliSettings?: ReactNode
   harness: HarnessId
   skills: SkillRecord[]
   warnings: PluginWarning[]
@@ -54,7 +55,7 @@ interface PluginsPageProps {
   onMutateCapability?(input: CapabilityMutationInput): Promise<{ ok: boolean; output: string }>
 }
 
-export function PluginsPage({ harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
+export function PluginsPage({ cliSettings, harness, skills, warnings, loading, activeProjectPath, askUserEnabled, onSetAskUserEnabled, browserEnabled, onSetBrowserEnabled, onOpenExternal, onRefresh, onInstall, onInstallExtension, onConnectMcp, onSetMcpEnabled, onMutateCapability: onMutateCapabilityProp }: PluginsPageProps) {
   const { t } = useI18n()
   const onMutateCapability = onMutateCapabilityProp ?? (async () => ({ ok: false, output: t('page.plugins.capabilityUnavailable') }))
   const [tab, setTab] = useState<DirectoryTab>('plugins')
@@ -209,6 +210,7 @@ export function PluginsPage({ harness, skills, warnings, loading, activeProjectP
   return (
     <div className="page plugin-page scroll-area">
       <div className="page-container plugin-container">
+        {cliSettings}
         <header className="plugin-header">
           <div><span className="eyebrow">{t('page.plugins.eyebrow', { name: HARNESS_SHORT_NAMES[harness] })}</span><h1>{t('page.plugins.title', { name: HARNESS_SHORT_NAMES[harness] })}</h1><p>{t('page.plugins.subtitle')}</p></div>
           <div>

@@ -763,7 +763,53 @@ export type DiagnosticsExportResult =
   | { ok: false; canceled: true }
   | { ok: false; reason: string }
 
+export type CodingCliPluginAction = 'install' | 'enable' | 'disable' | 'uninstall'
+export interface CodingCliPluginStatus {
+  id: TerminalAgent
+  name: string
+  version: string
+  installed: boolean
+  enabled: boolean
+  compatible: boolean
+  available: boolean
+  ready: boolean
+}
+
+export interface HeadlessStartOptions {
+  pluginId: TerminalAgent
+  projectId: string
+  cwd: string
+  prompt: string
+  resume?: string
+}
+
+export interface HeadlessJob {
+  id: string
+  pluginId: TerminalAgent
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  text: string
+  resume?: string
+  error?: string
+}
+
+export interface HeadlessTask {
+  id: string
+  result: Promise<HeadlessJob>
+  cancel(): Promise<boolean>
+}
+
 export interface PrimeWorkApi {
+  codingPlugins?: {
+    list(): Promise<CodingCliPluginStatus[]>
+    set(id: TerminalAgent, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>
+  }
+  headless?: {
+    run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void): Promise<HeadlessTask>
+    start(options: HeadlessStartOptions): Promise<HeadlessJob>
+    get(id: string): Promise<HeadlessJob>
+    cancel(id: string): Promise<boolean>
+    onEvent(callback: (job: HeadlessJob) => void): () => void
+  }
   app: { getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void }
   updates: {
     getState(): Promise<AppUpdateState>

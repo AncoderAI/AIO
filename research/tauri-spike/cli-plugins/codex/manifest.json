@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "codex",
+  "name": "Codex",
+  "version": "1.0.0",
+  "kind": "coding-cli",
+  "adapter": "codex",
+  "minHostApi": 1
+}

@@ -21,6 +21,7 @@ export interface PersistedProject extends Omit<ProjectRecord, 'sessionCount' | '
 export interface SavedTerminalRestore extends Omit<TerminalRestoreEntry, 'selectionRequired'> {
   projectId: string
   sessionId?: string
+  dormant?: boolean
 }
 
 const TERMINAL_RESTORE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -31,7 +32,11 @@ function parseTerminalRestore(value: unknown): SavedTerminalRestore | undefined 
     || typeof value.cwd !== 'string' || value.cwd.length > 4096 || !isAbsolute(value.cwd)
     || (value.agent !== 'omp' && value.agent !== 'claude' && value.agent !== 'codex')) return undefined
   const sessionId = typeof value.sessionId === 'string' && TERMINAL_RESTORE_UUID.test(value.sessionId) ? value.sessionId : undefined
-  return { id: value.id, projectId: value.projectId, cwd: value.cwd, agent: value.agent, ...(sessionId ? { sessionId } : {}) }
+  return {
+    id: value.id, projectId: value.projectId, cwd: value.cwd, agent: value.agent,
+    ...(sessionId ? { sessionId } : {}),
+    ...(value.dormant === true ? { dormant: true } : {}),
+  }
 }
 
 export interface DesktopState {

@@ -52,12 +52,22 @@ const actualHash = createHash('sha256').update(bytes).digest('hex')
 if (actualHash !== expectedHash.toLowerCase()) throw new Error('Node executable checksum mismatch')
 const name = process.platform === 'win32' ? 'node.exe' : 'node'
 const destination = new URL(`./sidecar/${name}`, import.meta.url)
-await writeFile(destination, bytes)
+// Windows locks running binaries. A verified, identical staged copy is ready to use.
+const current = await readFile(destination).catch((error) => {
+  if (error.code === 'ENOENT') return null
+  throw error
+})
+if (!current?.equals(bytes)) await writeFile(destination, bytes)
 if (process.platform !== 'win32') await chmod(destination, 0o755)
 console.log(`Staged ${name} (SHA-256 ${actualHash})`)
 
 if (process.platform === 'win32') {
   const vendorRoot = new URL('./sidecar/node_modules/node-pty/', import.meta.url)
+  const alreadyStaged = await verifyWindowsPty(fileURLToPath(vendorRoot)).then(() => true, () => false)
+  if (alreadyStaged) {
+    console.log('Verified existing Windows node-pty prebuilds')
+    process.exit(0)
+  }
   await mkdir(new URL('prebuilds/', vendorRoot), { recursive: true })
   for (const entry of windowsPtyEntries) {
     await cp(new URL(entry, windowsPtySource), new URL(entry, vendorRoot), {

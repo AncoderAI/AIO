@@ -5,8 +5,6 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession } from '../../../src/types/coding'
 import type { TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
-import { createClaudeRunner } from './claude'
-import { createCodexRunner } from './codex'
 import type { CodingReceipt, CodingTurn } from './types'
 
 const MAX_SESSIONS = 200
@@ -96,7 +94,7 @@ export class CodingCliService {
   private readonly deltas = new Map<string, PendingDelta>()
   private readonly streamed = new Set<string>()
   private readonly run: Record<CodingProvider, CodingRunner>
-  private readonly pools: RunnerPool[]
+  private readonly pools: RunnerPool[] = []
   private writeQueue = Promise.resolve()
   private closing = false
 
@@ -108,14 +106,19 @@ export class CodingCliService {
     run?: Record<CodingProvider, CodingRunner>,
     private readonly publishDelta: (delta: CodingDelta) => void = () => undefined,
   ) {
-    if (run) {
-      this.run = run
-      this.pools = []
-    } else {
-      const codex = createCodexRunner()
-      const claude = createClaudeRunner()
-      this.run = { codex: codex.run, claude: claude.run }
-      this.pools = [codex, claude]
+    const lazyRunner = (load: () => Promise<RunnerPool & { run: CodingRunner }>): CodingRunner => {
+      let loading: Promise<RunnerPool & { run: CodingRunner }> | undefined
+      return async (turn) => {
+        loading ??= load().then((pool) => {
+          this.pools.push(pool)
+          return pool
+        }).catch((error) => { loading = undefined; throw error })
+        return (await loading).run(turn)
+      }
+    }
+    this.run = run ?? {
+      codex: lazyRunner(async () => (await import('./codex')).createCodexRunner()),
+      claude: lazyRunner(async () => (await import('./claude')).createClaudeRunner()),
     }
   }
 
@@ -160,7 +163,7 @@ export class CodingCliService {
     return [...this.sessions.values()].filter((session) => session.cwd === cwd).reverse().map(snapshot)
   }
 
-  async send(request: unknown): Promise<CodingSession> {
+  async send(request: unknown, onAdmitted?: (session: CodingSession) => void): Promise<CodingSession> {
     if (this.closing) throw new Error('Coding CLI service is shutting down')
     if (!isRecord(request) || !isProvider(request.provider)) throw new TypeError('Invalid coding CLI provider')
     const provider = request.provider
@@ -199,6 +202,7 @@ export class CodingCliService {
       throw error
     }
     const controller = new AbortController()
+    try { onAdmitted?.(snapshot(session)) } catch { /* Admission observers cannot break an accepted turn. */ }
     this.publish(snapshot(session))
     const done = Promise.resolve().then(() => this.execute(session, executable, prompt, controller.signal))
     this.active.set(id, { controller, done, cwd })

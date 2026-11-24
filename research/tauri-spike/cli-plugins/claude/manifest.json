@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "claude",
+  "name": "Claude Code",
+  "version": "1.0.0",
+  "kind": "coding-cli",
+  "adapter": "claude",
+  "minHostApi": 1
+}

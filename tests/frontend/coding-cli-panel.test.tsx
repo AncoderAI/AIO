@@ -4,7 +4,9 @@ import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { applyCodingDelta, CodingCliPanel, type CodingChoice } from '../../src/components/CodingCliPanel'
+import { CodingCliPluginsSettings } from '../../src/components/CodingCliPluginsSettings'
 import { I18nProvider } from '../../src/lib/i18n'
+import type { CodingCliPluginStatus } from '../../src/types/api'
 import type { CodingSession } from '../../src/types/coding'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -141,6 +143,64 @@ describe('CodingCliPanel', () => {
     expect(sendCalls()).toHaveLength(2)
     expect(container.querySelector('.coding-cli-composer [role="alert"]')?.textContent).toBe('Project authorization failed')
     expect(textarea.value).toBe('Retry')
+  })
+
+  it('shows only ready registered plugins and supports an empty registry', async () => {
+    const manage = vi.fn()
+    const refreshPlugins = vi.fn()
+    const select = vi.fn()
+    const launch = vi.fn()
+    const statuses: CodingCliPluginStatus[] = [
+      { id: 'omp', name: 'OMP Custom', version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true },
+      { id: 'claude', name: 'Claude Custom', version: '1', installed: true, enabled: false, compatible: true, available: true, ready: false },
+      { id: 'codex', name: 'Codex Custom', version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true },
+    ]
+    const render = (plugins: CodingCliPluginStatus[]) => root.render(
+      <I18nProvider preference="en"><CodingCliPanel cwd="C:/project" selected="claude" cliPlugins={plugins}
+        onSelect={select} onLaunch={launch} onManageCliPlugins={manage} onRefreshCliPlugins={refreshPlugins}
+        renderOmp={(picker, visible) => <div hidden={!visible}><p>OMP registry view</p>{picker}</div>} onError={vi.fn()} /></I18nProvider>,
+    )
+
+    await act(async () => render(statuses))
+    const trigger = container.querySelector<HTMLButtonElement>('[data-testid="coding-runtime-select"] button')!
+    expect(trigger.textContent).toContain('Select coding agent')
+    expect(container.textContent).not.toContain('OMP registry view')
+    await act(async () => trigger.click())
+    expect(refreshPlugins).toHaveBeenCalledOnce()
+    const options = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+    expect(options.map((option) => option.textContent)).toEqual(expect.arrayContaining([expect.stringContaining('OMP Custom'), expect.stringContaining('Codex Custom')]))
+    expect(options).toHaveLength(2)
+    expect(select).not.toHaveBeenCalled()
+    expect(launch).not.toHaveBeenCalled()
+    await act(async () => options.find((option) => option.textContent?.includes('Codex Custom'))?.click())
+    expect(select).toHaveBeenCalledWith('codex')
+    expect(launch).toHaveBeenCalledWith('codex')
+
+    await act(async () => render([]))
+    expect(container.textContent).toContain('Install or enable a coding agent')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="manage-coding-plugins"]')?.click())
+    expect(manage).toHaveBeenCalledOnce()
+  })
+
+  it('manages installation and enablement without hiding missing CLI guidance', async () => {
+    const change = vi.fn(async () => undefined)
+    const refresh = vi.fn(async () => undefined)
+    const plugins: CodingCliPluginStatus[] = [
+      { id: 'omp', name: 'OMP', version: '1', installed: false, enabled: false, compatible: true, available: true, ready: false },
+      { id: 'claude', name: 'Claude Code', version: '1', installed: true, enabled: false, compatible: true, available: true, ready: false },
+      { id: 'codex', name: 'Codex', version: '1', installed: true, enabled: true, compatible: true, available: false, ready: false },
+    ]
+    await act(async () => root.render(<I18nProvider preference="en"><CodingCliPluginsSettings plugins={plugins} onChange={change} onRefresh={refresh} /></I18nProvider>))
+    expect(container.textContent).toContain('CLI was not detected')
+    const click = async (label: string) => act(async () => container.querySelector<HTMLButtonElement>(`button:not([disabled])`)?.textContent === label
+      ? container.querySelector<HTMLButtonElement>('button:not([disabled])')?.click()
+      : [...container.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent?.trim() === label)?.click())
+    await click('Install')
+    expect(change).toHaveBeenCalledWith('omp', 'install')
+    await click('Enable')
+    expect(change).toHaveBeenCalledWith('claude', 'enable')
+    await click('Detect again')
+    expect(refresh).toHaveBeenCalledOnce()
   })
 })
 

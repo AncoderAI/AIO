@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "omp",
+  "name": "OMP",
+  "version": "1.0.0",
+  "kind": "coding-cli",
+  "adapter": "omp",
+  "minHostApi": 1
+}

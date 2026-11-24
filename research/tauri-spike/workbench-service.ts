@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
-import { lstat, mkdir, realpath } from 'node:fs/promises'
+import { lstat, mkdir, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, parse, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
-import type { AppSettings, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import type { AppSettings, HeadlessJob, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
 import { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
 import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
@@ -13,13 +13,15 @@ import { GitService, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { SessionService } from '../../electron/main/sessions'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
-import { openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
+import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
 import { isPathWithin, isRecord, requireId, requireInteger, requireString } from '../../electron/main/validation'
 import { CodingCliService } from './coding/service'
+import { CodingCliPluginRegistry } from './cli-plugins/registry'
+import { HeadlessService } from './headless-service'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
-import { terminalSessionArgs } from './terminal-restore'
+import { reconcileTerminalRestores, terminalSessionArgs } from './terminal-restore'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -31,9 +33,12 @@ interface ServiceContext {
   agents: AgentRpcManager
   git: GitService
   coding: CodingCliService
+  codingPlugins: CodingCliPluginRegistry
+  headless: HeadlessService
   terminals?: TerminalService
   terminalRestoreRoot: string
   terminalRestores: Map<string, SavedTerminalRestore>
+  restoredTerminalIds: Set<string>
   flushOmpMetadata(): Promise<void>
   codingHistoryError?: string
   smoke: boolean
@@ -79,16 +84,11 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
   if (fresh !== undefined && typeof fresh !== 'boolean') throw new TypeError('Invalid fresh terminal option')
   const label = terminalAgentLabels[agent]
+  const executable = await context.codingPlugins.requireReady(agent)
   if (context.smoke && !context.liveCli) {
-    const executable = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
-    return { executable, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label, agent }
+    const shell = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
+    return { executable: shell, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label, agent }
   }
-  if (agent === 'omp') {
-    await context.initialDiscovery
-    if (!context.discovery.executable('omp')) await context.discovery.refresh()
-  }
-  const executable = agent === 'omp' ? context.discovery.executable('omp') : await context.coding.resolveExecutable(agent)
-  if (!executable) throw new Error(`${label} CLI is not installed or configured`)
   if (entry) {
     const directory = resolve(context.terminalRestoreRoot, entry.id)
     if (agent === 'omp') await mkdir(directory, { recursive: true })
@@ -214,15 +214,47 @@ function validateSettingsPatch(current: AppSettings, raw: unknown): Partial<AppS
   return next as Partial<AppSettings>
 }
 
+function rpcText(value: unknown): string {
+  if (!isRecord(value)) return ''
+  for (const key of ['text', 'message', 'content', 'result', 'data']) {
+    const candidate = value[key]
+    if (typeof candidate === 'string') return candidate
+    const nested = rpcText(candidate)
+    if (nested) return nested
+  }
+  return ''
+}
+
 async function dispatch(context: ServiceContext, request: WireRequest): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
-    case 'coding:status': return context.coding.status()
+    case 'coding-plugins:list': return context.codingPlugins.list()
+    case 'coding-plugins:set': {
+      const plugins = await context.codingPlugins.set(first, second)
+      if ((second === 'disable' || second === 'uninstall') && (first === 'omp' || first === 'claude' || first === 'codex')) {
+        await context.store.update((state) => {
+          state.terminalRestores = state.terminalRestores?.map((entry) => entry.agent === first
+            ? { ...entry, dormant: true }
+            : entry)
+        })
+      }
+      return plugins
+    }
+    case 'headless:start': return context.headless.start(first)
+    case 'headless:get': return context.headless.get(first)
+    case 'headless:cancel': return context.headless.cancel(first)
+    case 'coding:status': {
+      const plugins = await context.codingPlugins.list()
+      const ready = new Map(plugins.map((plugin) => [plugin.id, plugin.ready]))
+      return { codex: { available: ready.get('codex') === true }, claude: { available: ready.get('claude') === true } }
+    }
     case 'coding:list':
       if (context.codingHistoryError) throw new Error(context.codingHistoryError)
       return context.coding.list(first)
     case 'coding:send':
       if (context.codingHistoryError) throw new Error(context.codingHistoryError)
+      if (!isRecord(first) || (first.provider !== 'claude' && first.provider !== 'codex')) throw new TypeError('Invalid coding CLI provider')
+      await context.codingPlugins.requireReady(first.provider)
       return context.coding.send(first)
     case 'coding:cancel': return context.coding.cancel(first)
     case 'app:list-coding-cli-processes': return listCodingCliProcesses(new Map([
@@ -287,10 +319,12 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'sessions:read': return context.sessions.read(first)
     case 'providers:catalog':
       if (context.smoke) return { primeVersion: 'unknown', refreshedAt: new Date().toISOString(), models: [], providers: [], warning: 'OMP discovery is disabled in UI smoke mode.' }
+      await context.codingPlugins.requireReady('omp')
       await context.initialDiscovery
       return context.catalog.catalog(first === true, new Set(context.store.getSettings().ompDisabledProviders), new Set(context.store.getSettings().ompDisabledModels))
     case 'agent:start': {
       if (!isRecord(first) || first.harness !== 'omp') throw new TypeError('Invalid agent harness')
+      await context.codingPlugins.requireReady('omp')
       if (context.smoke && !context.liveCli) {
         emit({ event: 'smoke:omp-rpc', payload: null })
         throw new Error('AIO smoke: OMP RPC reached')
@@ -309,7 +343,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       for (const saved of context.store.getTerminalRestores()) {
         if (!ids.has(saved.projectId)) continue
         const { id, agent, cwd, projectId } = saved
-        const rows = result[projectId] ??= []
+        const rows = result[projectId] ?? []
+        result[projectId] = rows
         rows.push({ id, agent, cwd, ...(agent === 'codex' && !saved.sessionId ? { selectionRequired: true } : {}) })
       }
       return result
@@ -336,7 +371,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       } : undefined)
       const launch = await resolveTerminalAgent(context, agent, fresh, entry, Boolean(previous))
       const receipt = await service.create(terminalOwner, { ...options, cwd }, launch)
-      if (entry) context.terminalRestores.set(receipt.terminalId, entry)
+      if (entry) {
+        context.terminalRestores.set(receipt.terminalId, entry)
+        if (previous) context.restoredTerminalIds.add(previous.id)
+      }
       return receipt
     }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
@@ -371,6 +409,11 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   await mkdir(appDataPath, { recursive: true })
   const resourceInfo = await lstat(resourceRoot)
   if (!resourceInfo.isDirectory() || resourceInfo.isSymbolicLink()) throw new TypeError('Workbench resource root must be a stable directory')
+  const legacyProfile = await Promise.all([
+    stat(resolve(appDataPath, CURRENT_DESKTOP_STATE_FILENAME)),
+    stat(resolve(appDataPath, LEGACY_DESKTOP_STATE_FILENAME)),
+    stat(resolve(appDataPath, 'coding-sessions.json')),
+  ].map((request) => request.then(() => true, () => false))).then((results) => results.some(Boolean))
   const store = await openDesktopStateStore(appDataPath)
   if (smoke && !store.getSettings().onboardingCompleted) {
     await store.update((state) => { state.settings.onboardingCompleted = true })
@@ -392,18 +435,130 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     () => store.getSettings().ompApprovalMode === 'inherit' ? undefined : store.getSettings().ompApprovalMode,
   )
   const git = new GitService((cwd) => authorizedCwd(context, cwd))
-  const smokeRunner = async ({ prompt, nativeId }: { prompt: string; nativeId?: string }) => {
+  const smokeRunner = async ({ prompt, nativeId, signal, onDelta }: {
+    prompt: string
+    nativeId?: string
+    signal: AbortSignal
+    onDelta(text: string): void
+  }) => {
     if (prompt === 'AIO smoke login error') throw new Error('Claude Code: Not logged in')
+    if (prompt === 'AIO smoke wait for cancel') {
+      await new Promise<never>((_resolve, reject) => {
+        const abort = () => reject(new Error('AIO smoke cancelled'))
+        if (signal.aborted) abort()
+        else signal.addEventListener('abort', abort, { once: true })
+      })
+    }
+    if (prompt === 'AIO smoke stream') {
+      await new Promise((resolveWait) => setTimeout(resolveWait, 10))
+      onDelta('AIO smoke ')
+      await new Promise((resolveWait) => setTimeout(resolveWait, 20))
+      onDelta('streamed reply')
+      return { nativeId: nativeId ?? randomUUID(), text: 'AIO smoke streamed reply' }
+    }
     return { nativeId: nativeId ?? randomUUID(), text: 'AIO smoke reply: ' + prompt }
   }
+  let headless!: HeadlessService
   const coding = new CodingCliService(resolve(appDataPath, 'coding-sessions.json'),
     (cwd) => authorizedCwd(context, cwd),
-    (payload) => emit({ event: 'coding:changed', payload }),
+    (payload) => {
+      headless?.onCodingSession(payload)
+      emit({ event: 'coding:changed', payload })
+    },
     smoke && !liveCli ? async () => process.execPath : undefined,
     smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
-    (delta) => emit({ event: 'coding:delta', payload: delta }))
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, coding, smoke, liveCli,
-    terminalRestoreRoot: resolve(appDataPath, 'terminal-sessions'), terminalRestores: new Map(), flushOmpMetadata: async () => {
+    (delta) => {
+      headless?.onCodingDelta(delta)
+      emit({ event: 'coding:delta', payload: delta })
+    })
+  const codingPlugins = new CodingCliPluginRegistry(
+    resolve(appDataPath, 'coding-cli-plugins.json'),
+    async (id) => {
+      if (smoke && !liveCli) return process.execPath
+      if (id === 'omp') {
+        await initialDiscovery
+        return discovery.executable('omp')
+      }
+      return coding.resolveExecutable(id)
+    },
+  )
+  const smokeOmpCancels = new Map<string, AbortController>()
+  const ompSummaryReader = ompSessionServiceOptions().summaryReader
+  headless = new HeadlessService({
+    authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
+    requireReady: (id) => codingPlugins.requireReady(id),
+    startCoding: (pluginId, cwd, prompt, resume, onAdmitted) => coding.send(
+      { provider: pluginId, cwd, prompt, sessionId: resume },
+      onAdmitted,
+    ),
+    cancelCoding: (id) => coding.cancel(id),
+    startOmp: async (cwd, prompt, resume) => {
+      if (smoke && !liveCli) {
+        const smokeSessionFile = resolve(cwd, '.aio-smoke-omp.jsonl')
+        if (resume && resolve(resume) !== smokeSessionFile) throw new Error('OMP session belongs to a different project')
+        const runtimeId = randomUUID()
+        const controller = new AbortController()
+        smokeOmpCancels.set(runtimeId, controller)
+        const sessionFile = resume ?? smokeSessionFile
+        const runtime = { runtimeId, harness: 'omp' as const, cwd, sessionFile, isStreaming: true }
+        const done = prompt === 'AIO smoke wait for cancel'
+          ? new Promise<{ outcome: Awaited<ReturnType<AgentRpcManager['runPromptWithOutcome']>>; text: string }>((complete) => {
+              controller.signal.addEventListener('abort', () => complete({
+                outcome: { kind: 'cancelled', message: 'AIO smoke cancelled', runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
+                text: '',
+              }), { once: true })
+            })
+          : prompt === 'AIO smoke stream'
+            ? new Promise<{ outcome: Awaited<ReturnType<AgentRpcManager['runPromptWithOutcome']>>; text: string }>((complete) => {
+                setTimeout(() => {
+                  headless.onOmpEvent({ runtimeId, event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'AIO smoke ' } } })
+                  setTimeout(() => {
+                    headless.onOmpEvent({ runtimeId, event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'streamed reply' } } })
+                    complete({
+                      outcome: { kind: 'success', runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
+                      text: 'AIO smoke streamed reply',
+                    })
+                  }, 20)
+                }, 0)
+              })
+          : Promise.resolve({
+              outcome: { kind: 'success' as const, runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
+              text: 'AIO smoke reply: ' + prompt,
+            })
+        void done.finally(() => smokeOmpCancels.delete(runtimeId))
+        return { runtime, done }
+      }
+      if (resume) {
+        const safePath = await sessions.requireSessionPath(resume)
+        const reader = ompSummaryReader
+        if (!reader) throw new Error('OMP session metadata reader is unavailable')
+        const metadata = await reader(safePath, await stat(safePath))
+        const sessionCwd = await realpath(resolve(metadata.projectPath)).catch(() => '')
+        if (sessionCwd !== cwd) throw new Error('OMP session belongs to a different project')
+      }
+      const runtime = await agents.startUnattended({ cwd, sessionPath: resume }, undefined, { evictIdle: false })
+      const done = (async () => {
+        try {
+          const outcome = await agents.runPromptWithOutcome(runtime.runtimeId, prompt)
+          const response = outcome.kind === 'success'
+            ? await agents.command(runtime.runtimeId, { type: 'get_last_assistant_text' }).catch(() => ({}))
+            : {}
+          return { outcome, text: rpcText(response) }
+        } finally { await agents.stop(runtime.runtimeId).catch(() => false) }
+      })()
+      return { runtime, done }
+    },
+    cancelOmp: async (runtimeId) => {
+      const smokeController = smokeOmpCancels.get(runtimeId)
+      if (smokeController) { smokeController.abort(); return true }
+      if (!agents.has(runtimeId)) return false
+      await agents.command(runtimeId, { type: 'abort' })
+      return true
+    },
+    publish: (job: HeadlessJob) => emit({ event: 'headless:event', payload: job }),
+  })
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, coding, codingPlugins, headless, smoke, liveCli,
+    terminalRestoreRoot: resolve(appDataPath, 'terminal-sessions'), terminalRestores: new Map(), restoredTerminalIds: new Set(), flushOmpMetadata: async () => {
     await ompMetadata.flush()
     await metadataPool.close()
   } }
@@ -412,10 +567,25 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     await mkdir(project, { recursive: true })
     await addSelectedProject(context, project)
   }
+  const migratedPlugins: TerminalAgent[] = []
+  if (smoke && !liveCli) migratedPlugins.push('omp', 'claude', 'codex')
+  else if (legacyProfile) {
+    const statuses = await Promise.all((['omp', 'claude', 'codex'] as const).map(async (id) => ({
+      id,
+      available: Boolean(await (id === 'omp'
+        ? initialDiscovery.then(() => discovery.executable('omp'))
+        : coding.resolveExecutable(id))),
+    })))
+    migratedPlugins.push(...statuses.filter(({ available }) => available).map(({ id }) => id))
+  }
+  await codingPlugins.initialize(migratedPlugins)
   try { await coding.restore() }
   catch (error) { context.codingHistoryError = errorMessage(error) }
   agents.setDisabledModelsProvider(() => new Set(store.getSettings().ompDisabledModels))
-  agents.setEventSink((payload) => emit({ event: 'agent:event', payload }))
+  agents.setEventSink((payload) => {
+    headless.onOmpEvent(payload)
+    emit({ event: 'agent:event', payload })
+  })
   sessions.bindRuntimeHooks({
     get: (path) => agents.getForSession(path), all: () => agents.list(),
     stop: (path) => agents.stopForSession(path), rename: (path, title) => agents.renameForSession(path, title),
@@ -455,10 +625,28 @@ async function main(): Promise<void> {
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
   await queue
   const running = context.terminals?.runningTerminalIds()
-  const entries = [...context.terminalRestores].filter(([id]) => running?.has(id)).map(([, entry]) => entry)
+  const runningEntries = [...context.terminalRestores].filter(([id]) => running?.has(id)).map(([, entry]) => entry)
+  const unavailablePlugins = new Set<TerminalAgent>()
+  let pluginStatusTimeout: ReturnType<typeof setTimeout> | undefined
+  try {
+    const timeout = new Promise<never>((_resolve, reject) => {
+      pluginStatusTimeout = setTimeout(() => reject(new Error('Coding CLI plugin status timed out')), 2_000)
+      pluginStatusTimeout.unref()
+    })
+    for (const plugin of await Promise.race([context.codingPlugins.list(), timeout])) {
+      if (!plugin.ready) unavailablePlugins.add(plugin.id)
+    }
+  } catch { unavailablePlugins.add('omp').add('claude').add('codex') }
+  finally { if (pluginStatusTimeout) clearTimeout(pluginStatusTimeout) }
   await context.store.update((state) => {
     const projects = new Set(state.projects.map(({ id }) => id))
-    state.terminalRestores = entries.filter((entry) => projects.has(entry.projectId))
+    state.terminalRestores = reconcileTerminalRestores({
+      saved: state.terminalRestores ?? [],
+      running: runningEntries,
+      unavailablePlugins,
+      restored: context.restoredTerminalIds,
+      projects,
+    })
   }).catch((error) => diagnostic('[workbench-service] terminal restore: ' + errorMessage(error)))
   await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.initialDiscovery, ...backgroundReplies])
   await context.store.beginShutdown()

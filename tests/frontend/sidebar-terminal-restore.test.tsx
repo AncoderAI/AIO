@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar } from '../../src/components/Sidebar'
 import { createWorkspaceActions, type WorkspaceActionsDeps } from '../../src/hooks/useWorkspaceActions'
-import type { ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
+import type { CodingCliPluginStatus, ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -19,6 +19,11 @@ const secondProject: ProjectRecord = {
 const omp: TerminalRestoreEntry = { id: 'omp-terminal', agent: 'omp', cwd: firstProject.primaryFolder }
 const claude: TerminalRestoreEntry = { id: 'claude-terminal', agent: 'claude', cwd: firstProject.primaryFolder }
 const codex: TerminalRestoreEntry = { id: 'codex-terminal', agent: 'codex', cwd: secondProject.primaryFolder, selectionRequired: true }
+const readyPlugins: CodingCliPluginStatus[] = [
+  { id: 'omp', name: 'OMP Registry', version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true },
+  { id: 'claude', name: 'Claude Registry', version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true },
+  { id: 'codex', name: 'Codex Registry', version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true },
+]
 const oldSession: SessionRecord = {
   id: 'old-session', harness: 'omp', filePath: '/sessions/old.jsonl', projectPath: firstProject.primaryFolder, title: 'Old conversation',
   createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', status: 'complete', depth: 0,
@@ -83,6 +88,36 @@ describe('sidebar terminal restoration', () => {
     expect(container.querySelector('.project-group')?.textContent).toContain('Second project')
     expect(container.querySelectorAll('.session-row__title')).toHaveLength(1)
     expect(container.querySelector('.session-row__title')?.textContent).toBe('Codex')
+  })
+
+  it('keeps history visible and routes unavailable plugins to management', async () => {
+    const onManageCliPlugin = vi.fn()
+    const onRestoreTerminal = vi.fn()
+    const unavailable = readyPlugins.map((plugin) => plugin.id === 'claude'
+      ? { ...plugin, installed: false, enabled: false, available: false, ready: false }
+      : plugin)
+    await act(async () => {
+      root.render(
+        <Sidebar
+          projects={[firstProject]} sessions={[]} activeView="session" cliPlugins={unavailable}
+          terminalSessions={{ [firstProject.id]: [omp, claude] }} onManageCliPlugin={onManageCliPlugin} onRestoreTerminal={onRestoreTerminal}
+          onSelectProject={noop} onSelectSession={noop} onNavigate={noop} onNewSession={noop} onAddProject={noop} onRemoveProject={noop}
+          onClose={noop} onOpenPalette={noop} onRenameSession={async () => undefined} onArchiveSession={async () => undefined}
+        />,
+      )
+    })
+
+    expect(container.textContent).toContain('OMP Registry')
+    expect(container.textContent).toContain('Claude Registry')
+    expect(container.textContent).toContain('Plugin unavailable')
+    expect(container.querySelector('.sidebar__brand')?.textContent).toContain('AIO')
+    expect(container.querySelector('.sidebar__brand')?.textContent).not.toContain('Work')
+    expect(container.querySelector('.sidebar__brand [role="img"]')?.getAttribute('aria-label')).toBe('AIO')
+    const manage = [...container.querySelectorAll<HTMLButtonElement>('.session-row-wrap button')]
+      .find((button) => button.textContent === 'Manage plugin')
+    await act(async () => manage?.click())
+    expect(onManageCliPlugin).toHaveBeenCalledWith('claude')
+    expect(onRestoreTerminal).not.toHaveBeenCalled()
   })
 })
 

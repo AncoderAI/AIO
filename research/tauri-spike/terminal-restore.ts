@@ -1,4 +1,5 @@
-﻿import type { SavedTerminalRestore } from '../../electron/main/store'
+import type { TerminalAgent } from '../../src/types/api'
+import type { SavedTerminalRestore } from '../../electron/main/store'
 
 export function terminalSessionArgs(entry: SavedTerminalRestore, sessionDirectory: string, restoring: boolean): string[] {
   if (entry.agent === 'omp') return ['--session-dir', sessionDirectory, ...(restoring ? ['--continue'] : [])]
@@ -6,4 +7,24 @@ export function terminalSessionArgs(entry: SavedTerminalRestore, sessionDirector
   if (entry.agent === 'claude' && restoring) return ['--resume']
   if (entry.agent === 'codex' && restoring) return ['resume', ...(entry.sessionId ? [entry.sessionId] : [])]
   return []
+}
+
+export function reconcileTerminalRestores(input: {
+  saved: readonly SavedTerminalRestore[]
+  running: readonly SavedTerminalRestore[]
+  unavailablePlugins: ReadonlySet<TerminalAgent>
+  restored: ReadonlySet<string>
+  projects: ReadonlySet<string>
+}): SavedTerminalRestore[] {
+  const entries = new Map<string, SavedTerminalRestore>()
+  for (const entry of input.running) {
+    if (!input.projects.has(entry.projectId)) continue
+    const { dormant: _dormant, ...active } = entry
+    entries.set(entry.id, input.unavailablePlugins.has(entry.agent) ? { ...active, dormant: true } : active)
+  }
+  for (const entry of input.saved) {
+    if (!input.projects.has(entry.projectId) || entries.has(entry.id) || input.restored.has(entry.id)) continue
+    if (entry.dormant || input.unavailablePlugins.has(entry.agent)) entries.set(entry.id, { ...entry, dormant: true })
+  }
+  return [...entries.values()]
 }

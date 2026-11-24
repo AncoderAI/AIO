@@ -1,0 +1,145 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { CodingSession } from '../../src/types/coding'
+import type { HeadlessJob, RuntimeInfo } from '../../src/types/api'
+import { HeadlessService } from '../../research/tauri-spike/headless-service'
+
+const runningSession = (id = 'coding-session'): CodingSession => ({
+  id, provider: 'claude', cwd: '/project', status: 'running', revision: 1,
+  messages: [{ role: 'user', text: 'task' }, { role: 'assistant', text: '' }],
+})
+
+describe('headless coding CLI service', () => {
+  it('scopes starts to the selected project and publishes a resumable completed job', async () => {
+    const events: HeadlessJob[] = []
+    const authorize = vi.fn(async (projectId: string, cwd: string) => {
+      if (projectId !== 'project-1' || cwd !== '/project') throw new Error('outside project')
+      return cwd
+    })
+    const startCoding = vi.fn(async () => runningSession())
+    const service = new HeadlessService({
+      authorize,
+      requireReady: vi.fn(async () => '/bin/claude'),
+      startCoding,
+      cancelCoding: vi.fn(() => true),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: (job) => events.push(job),
+    })
+
+    await expect(service.start({ pluginId: 'claude', projectId: 'other', cwd: '/project', prompt: 'task' }))
+      .rejects.toThrow('outside project')
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
+    expect(job).toMatchObject({ pluginId: 'claude', status: 'running', resume: 'coding-session' })
+    expect(startCoding).toHaveBeenCalledWith('claude', '/project', 'task', undefined, expect.any(Function))
+
+    service.onCodingDelta({
+      id: 'coding-session', provider: 'claude', cwd: '/project', revision: 2,
+      messageIndex: 1, offset: 0, chunk: 'partial',
+    })
+    expect(service.get(job.id).text).toBe('partial')
+    service.onCodingSession({
+      ...runningSession(), status: 'idle', revision: 3,
+      messages: [{ role: 'user', text: 'task' }, { role: 'assistant', text: 'complete' }],
+    })
+    expect(service.get(job.id)).toMatchObject({ status: 'completed', text: 'complete', resume: 'coding-session' })
+    expect(events.at(-1)).toMatchObject({ status: 'completed', text: 'complete' })
+  })
+
+  it('passes a provider resume token and cancels only the active job', async () => {
+    const cancelCoding = vi.fn(() => true)
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/codex',
+      startCoding: async () => runningSession('existing-session'),
+      cancelCoding,
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    const job = await service.start({
+      pluginId: 'codex', projectId: 'project-1', cwd: '/project', prompt: 'continue', resume: 'existing-session',
+    })
+    expect(await service.cancel(job.id)).toBe(true)
+    expect(cancelCoding).toHaveBeenCalledWith('existing-session')
+    service.onCodingSession({ ...runningSession('existing-session'), provider: 'codex', status: 'cancelled', revision: 2 })
+    expect(service.get(job.id).status).toBe('cancelled')
+    expect(await service.cancel(job.id)).toBe(false)
+  })
+
+  it('keeps a coding completion that settles before start returns', async () => {
+    const completed = {
+      ...runningSession('fast-session'), status: 'idle' as const, revision: 2,
+      messages: [{ role: 'user' as const, text: 'task' }, { role: 'assistant' as const, text: 'fast answer' }],
+    }
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async () => completed,
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
+    expect(job).toMatchObject({ status: 'completed', text: 'fast answer', resume: 'fast-session' })
+  })
+
+  it('tracks OMP completion text, session file, and cancellation', async () => {
+    let settle!: (value: { outcome: { kind: 'success'; runtime: RuntimeInfo; subagentTraces: [] }; text: string }) => void
+    const runtime: RuntimeInfo = {
+      runtimeId: 'omp-runtime', harness: 'omp', cwd: '/project', sessionFile: '/sessions/one.jsonl', isStreaming: true,
+    }
+    const done = new Promise<Parameters<typeof settle>[0]>((resolve) => { settle = resolve })
+    const cancelOmp = vi.fn(async () => true)
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/omp',
+      startCoding: vi.fn(),
+      cancelCoding: vi.fn(),
+      startOmp: async () => ({ runtime, done }),
+      cancelOmp,
+      publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'omp', projectId: 'project-1', cwd: '/project', prompt: 'task' })
+    expect(job.resume).toBe('/sessions/one.jsonl')
+    service.onOmpEvent({
+      runtimeId: 'omp-runtime',
+      event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'live answer' } },
+    })
+    expect(service.get(job.id).text).toBe('live answer')
+    expect(await service.cancel(job.id)).toBe(true)
+    expect(cancelOmp).toHaveBeenCalledWith('omp-runtime')
+    settle({ outcome: { kind: 'success', runtime: { ...runtime, isStreaming: false }, subagentTraces: [] }, text: '' })
+    await vi.waitFor(() => expect(service.get(job.id)).toMatchObject({ status: 'completed', text: 'live answer' }))
+  })
+
+  it('rejects concurrent work against the same native resume identity', async () => {
+    let finish!: (session: CodingSession) => void
+    let markAdmitted!: () => void
+    const first = new Promise<CodingSession>((resolve) => { finish = resolve })
+    const admitted = new Promise<void>((resolve) => { markAdmitted = resolve })
+    const running = runningSession('shared-session')
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async (_pluginId, _cwd, _prompt, _resume, onAdmitted) => {
+        onAdmitted(running)
+        markAdmitted()
+        return first
+      },
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    const starting = service.start({
+      pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'first', resume: 'shared-session',
+    })
+    await admitted
+    await expect(service.start({
+      pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'second', resume: 'shared-session',
+    })).rejects.toThrow('already running')
+    finish(running)
+    await starting
+  })
+})

@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Plus } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 import { errorMessage } from '@/lib/errors'
 import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession } from '@/types/coding'
+import type { CodingCliPluginStatus, TerminalAgent } from '@/types/api'
 import { IconButton, MenuSelect } from './ui'
 
-export type CodingChoice = 'omp' | CodingProvider
+export type CodingChoice = TerminalAgent
 
 interface TauriDesktop {
   core: { invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> }
@@ -22,7 +23,10 @@ interface CodingCliPanelProps {
   enabled?: boolean
   cwd?: string
   selected: CodingChoice
+  cliPlugins?: readonly CodingCliPluginStatus[]
   onSelect(choice: CodingChoice): void
+  onManageCliPlugins?(): void
+  onRefreshCliPlugins?(): void | Promise<void>
   onLaunch?(choice: CodingChoice, fresh?: boolean): void
   onSendToTerminal?(prompt: string): Promise<void>
   renderOmp(picker: ReactNode, visible: boolean): ReactNode
@@ -110,9 +114,12 @@ function matchesPendingTurn(session: CodingSession, pending: PendingTurn): boole
   return session.messages.some((message) => message.role === 'user' && message.text === pending.prompt)
 }
 
-export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaunch, onSendToTerminal, renderOmp, onError }: CodingCliPanelProps) {
+export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSelect, onManageCliPlugins, onRefreshCliPlugins, onLaunch, onSendToTerminal, renderOmp, onError }: CodingCliPanelProps) {
   const { locale, t } = useI18n()
   const copy = labels[locale]
+  const pluginCopy = locale === 'zh-CN'
+    ? { choose: '选择编程智能体', manage: '管理编程智能体', empty: '请安装或启用编程智能体。' }
+    : { choose: 'Select coding agent', manage: 'Manage coding agents', empty: 'Install or enable a coding agent to begin.' }
   const [availability, setAvailability] = useState<CodingAvailability>({ codex: { available: false }, claude: { available: false } })
   const [availabilityReady, setAvailabilityReady] = useState(false)
   const [sessions, setSessions] = useState<CodingSession[]>([])
@@ -128,7 +135,10 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
   const sessionPaths = useRef(new Map<string, Set<string>>())
   const messagesRef = useRef<HTMLDivElement>(null)
   const followMessages = useRef(true)
-  const provider = enabled && selected !== 'omp' ? selected : undefined
+  const registeredPlugins = useMemo(() => cliPlugins?.filter((plugin) => plugin.ready) ?? [], [cliPlugins])
+  const registeredPlugin = cliPlugins?.find((plugin) => plugin.id === selected && plugin.ready)
+  const registryMode = cliPlugins !== undefined
+  const provider = enabled && (!registryMode || registeredPlugin) && selected !== 'omp' ? selected : undefined
   const scope = JSON.stringify([provider, cwd])
   const currentScope = useRef(scope)
   currentScope.current = scope
@@ -138,8 +148,9 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
   const rpcRunning = !onSendToTerminal && active?.status === 'running'
   const sending = onSendToTerminal ? terminalSending : loading
   const sendingText = locale === 'zh-CN' ? '发送中…' : 'Sending…'
-  const workingText = provider ? locale === 'zh-CN' ? copy[provider] + ' 正在回复…' : copy[provider] + ' is responding…' : ''
-  const providerName = provider ? copy[provider] : ''
+  const pluginName = (choice: CodingChoice): string => cliPlugins?.find((plugin) => plugin.id === choice)?.name ?? copy[choice]
+  const providerName = provider ? pluginName(provider) : ''
+  const workingText = provider ? locale === 'zh-CN' ? providerName + ' 正在回复…' : providerName + ' is responding…' : ''
   const progressLabels = locale === 'zh-CN'
     ? { connecting: '正在连接 ' + providerName + '…', waiting: providerName + ' 已接收，等待回复…', reconnecting: providerName + ' 正在重新连接…' }
     : { connecting: 'Connecting to ' + providerName + '…', waiting: providerName + ' accepted the turn. Waiting for a reply…', reconnecting: providerName + ' is reconnecting…' }
@@ -154,22 +165,24 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
     const desktop = tauriDesktop()
     if (!enabled || !desktop) return
     try {
-      const status = await request<CodingAvailability>('coding:status', [])
-      setAvailability(status)
-      setAvailabilityReady(true)
+      if (!registryMode) {
+        const status = await request<CodingAvailability>('coding:status', [])
+        setAvailability(status)
+        setAvailabilityReady(true)
+      }
       if (!provider || !cwd) return
       const existing = await request<CodingSession[]>('coding:list', [cwd])
       for (const session of existing) rememberPath(session.id, cwd)
       setSessions((current) => existing.reduce((items, session) => replaceSession(items, session), current))
     } catch (error) { onError(error) }
-  }, [cwd, enabled, onError, provider, rememberPath])
+  }, [cwd, enabled, onError, provider, registryMode, rememberPath])
 
   useEffect(() => { void refresh() }, [refresh])
   useEffect(() => {
-    if (!enabled || !availabilityReady || selected === 'omp' || availability[selected].available) return
+    if (registryMode || !enabled || !availabilityReady || selected === 'omp' || availability[selected].available) return
     onError(new Error(copy[selected] + ': ' + copy.unavailable))
     onSelect('omp')
-  }, [availability, availabilityReady, copy, enabled, onError, onSelect, selected])
+  }, [availability, availabilityReady, copy, enabled, onError, onSelect, registryMode, selected])
   useEffect(() => {
     const tauri = tauriDesktop()
     if (!enabled || !tauri) return
@@ -269,20 +282,28 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
     try { await request<boolean>('coding:cancel', [active.id]) } catch (error) { setRequestError(errorMessage(error)) }
   }
 
-  const picker = enabled ? <div data-testid="coding-runtime-select" className="coding-runtime-picker">
+  const pickerOptions = registryMode
+    ? registeredPlugins.map((plugin) => ({ value: plugin.id, label: plugin.name }))
+    : (['omp', 'claude', 'codex'] as const).map((choice) => {
+      const unavailable = choice !== 'omp' && !availability[choice].available
+      return { value: choice, label: copy[choice], disabled: unavailable, hint: unavailable ? copy.unavailable : undefined }
+    })
+  const picker = enabled && registryMode && registeredPlugins.length === 0
+    ? <button type="button" className="button button--compact" data-testid="manage-coding-plugins" onClick={onManageCliPlugins}>{pluginCopy.manage}</button>
+    : enabled ? <div data-testid="coding-runtime-select" className="coding-runtime-picker">
     <MenuSelect
       compact
       label={copy.aria}
       value={selected}
-      valueLabel={copy[selected]}
+      valueLabel={registeredPlugin?.name ?? (registryMode ? pluginCopy.choose : copy[selected])}
       groups={[{
         key: 'runtime',
-        options: (['omp', 'claude', 'codex'] as const).map((choice) => {
-          const unavailable = choice !== 'omp' && !availability[choice].available
-          return { value: choice, label: copy[choice], disabled: unavailable, hint: unavailable ? copy.unavailable : undefined }
-        }),
+        options: pickerOptions,
       }]}
-      onOpen={() => void refresh()}
+      onOpen={() => {
+        void refresh()
+        void Promise.resolve(onRefreshCliPlugins?.()).catch(onError)
+      }}
       onChange={(value) => {
         const choice = value as CodingChoice
         onSelect(choice)
@@ -291,9 +312,14 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
     />
   </div> : null
 
+  if (registryMode && registeredPlugins.length === 0) {
+    return <div className="coding-cli-panel__empty"><p>{pluginCopy.empty}</p>{picker}</div>
+  }
+  if (registryMode && !registeredPlugin) return <div className="coding-cli-panel__empty">{picker}</div>
+
   return <>
     {renderOmp(provider ? null : picker, !provider)}
-    {provider ? <section className="coding-cli-panel" aria-label={copy[provider]}>
+    {provider ? <section className="coding-cli-panel" aria-label={providerName}>
       <header className="coding-cli-panel__header">
         <label><span>{copy.session}</span><select value={activeId ?? ''} onChange={(event) => setActiveId(event.target.value || null)} disabled={!cwd || providerSessions.length === 0}>
           <option value="">{copy.newSession}</option>
@@ -307,18 +333,18 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaun
         followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
       }}>
         {!cwd ? null : !active?.messages.length && !pendingTurn ? <p className="coding-cli-panel__empty">{copy.empty}</p> : active?.messages.map((message, index) => <article key={active.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active.status === 'running' ? ' is-streaming' : '')}>
-          <strong>{message.role === 'user' ? 'You' : copy[selected]}</strong><p>{message.text}</p>
+          <strong>{message.role === 'user' ? 'You' : pluginName(selected)}</strong><p>{message.text}</p>
         </article>)}
         {!active && pendingTurn ? <>
           <article className="coding-cli-message is-user is-pending"><strong>You</strong><p>{pendingTurn.prompt}</p></article>
-          <article className="coding-cli-message is-assistant is-streaming"><strong>{copy[pendingTurn.provider]}</strong><p /></article>
+          <article className="coding-cli-message is-assistant is-streaming"><strong>{pluginName(pendingTurn.provider)}</strong><p /></article>
         </> : null}
         {active?.error ? <p className="coding-cli-panel__error" role="alert">{active.error}</p> : null}
       </div>
       <form className="coding-cli-composer" onSubmit={submit}>
         {requestError ? <p className="coding-cli-panel__error" role="alert">{requestError}</p> : null}
         {!cwd ? <p className="coding-cli-composer__hint">{copy.noProject}</p> : null}
-        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={onSendToTerminal ? t('composer.placeholder.agentTerminal', { agent: copy[provider] }) : copy.placeholder} disabled={!cwd || rpcRunning} rows={3} onKeyDown={(event) => {
+        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={onSendToTerminal ? t('composer.placeholder.agentTerminal', { agent: providerName }) : copy.placeholder} disabled={!cwd || rpcRunning} rows={3} onKeyDown={(event) => {
           if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
             || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
           event.preventDefault()

@@ -24,13 +24,13 @@ import {
   WandSparkles,
 } from 'lucide-react'
 import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactElement } from 'react'
-import type { AppMeta, AppUpdateState, HarnessId, ProjectRecord, SessionRecord, TerminalRestoreEntry, WorkspaceView } from '@/types/api'
+import type { AppMeta, AppUpdateState, CodingCliPluginStatus, HarnessId, ProjectRecord, SessionRecord, TerminalAgent, TerminalRestoreEntry, WorkspaceView } from '@/types/api'
 import { formatRelative } from '@/lib/data'
 import { HARNESS_PRODUCT_NAMES, HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/platform-shortcuts'
 import { sessionAttentionSignature } from '@/app/session-attention'
-import { DevCorner, IconButton, Modal, OmpMark, useFocusTrap } from './ui'
+import { AppMark, DevCorner, IconButton, Modal, OmpMark, useFocusTrap } from './ui'
 
 export interface SidebarProps {
   projects: ProjectRecord[]
@@ -42,6 +42,7 @@ export interface SidebarProps {
   activeHarness?: HarnessId
   harnesses?: AppMeta['harnesses'] | null
   clearedAttention?: Record<string, string>
+  cliPlugins?: readonly CodingCliPluginStatus[]
   terminalSessions?: Readonly<Record<string, readonly TerminalRestoreEntry[]>>
   pendingTerminalRestores?: ReadonlySet<string>
   updateState?: AppUpdateState
@@ -49,6 +50,7 @@ export interface SidebarProps {
   onSelectHarness?(harness: HarnessId): void
   onSelectProject(project: ProjectRecord): void
   onSelectSession(session: SessionRecord): void
+  onManageCliPlugin?(pluginId: TerminalAgent): void
   onRestoreTerminal?(project: ProjectRecord, entry: TerminalRestoreEntry): void
   onNavigate(view: WorkspaceView): void
   onNewSession(project?: ProjectRecord): void
@@ -118,6 +120,10 @@ function SessionStatusMark({ status, attention }: { status: SessionRecord['statu
 
 const HARNESS_MARKS: Record<HarnessId, (props: { size?: number }) => ReactElement> = { omp: OmpMark }
 const TERMINAL_AGENT_NAMES: Record<TerminalRestoreEntry['agent'], string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
+
+function terminalAgentName(plugins: ReadonlyMap<TerminalAgent, CodingCliPluginStatus>, agent: TerminalAgent): string {
+  return plugins.get(agent)?.name ?? TERMINAL_AGENT_NAMES[agent]
+}
 const NO_PENDING_TERMINAL_RESTORES: ReadonlySet<string> = new Set()
 
 function HarnessMark({ harness, size }: { harness: HarnessId; size: number }) {
@@ -193,7 +199,7 @@ async function copySessionUuid(id: string): Promise<void> {
   if (!copied) throw new Error('Copy is unavailable')
 }
 
-function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, terminalSessions, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onRestoreTerminal, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onManageCliPlugin, onRestoreTerminal, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -209,6 +215,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const sessionsByProject = useMemo(() => terminalSessions === undefined
     ? indexSidebarSessions(projects, sessions).sessionsByProject
     : new Map(projects.map((project) => [project.id, [] as SessionRecord[]])), [projects, sessions, terminalSessions])
+  const cliPluginsById = useMemo(() => new Map(cliPlugins?.map((plugin) => [plugin.id, plugin])), [cliPlugins])
   const needsAttention = (session: SessionRecord) => {
     const signature = sessionAttentionSignature(session)
     return Boolean(signature && clearedAttention[session.id] !== signature)
@@ -250,17 +257,17 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
     || project.name.toLowerCase().includes(normalized)
     || (terminalSessions === undefined
       ? (sessionsByProject.get(project.id) ?? []).some((session) => session.title.toLowerCase().includes(normalized))
-      : (terminalSessions[project.id] ?? []).some((entry) => TERMINAL_AGENT_NAMES[entry.agent].toLowerCase().includes(normalized)))), [projects, sessionsByProject, normalized, terminalSessions])
+      : (terminalSessions[project.id] ?? []).some((entry) => terminalAgentName(cliPluginsById, entry.agent).toLowerCase().includes(normalized)))), [projects, sessionsByProject, normalized, terminalSessions, cliPluginsById])
 
   return (
     <aside ref={sidebarRef} className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
       <div className="sidebar__titlebar drag-region">
         <div className="traffic-light-clearance" aria-hidden="true" />
-        <div className="sidebar__brand no-drag" title={import.meta.env.DEV ? `${HARNESS_PRODUCT_NAMES[activeHarness]} · ${t('sidebar.brand.devTitle')}` : HARNESS_PRODUCT_NAMES[activeHarness]}>
+        <div className="sidebar__brand no-drag" title={import.meta.env.DEV ? `${cliPlugins ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} · ${t('sidebar.brand.devTitle')}` : cliPlugins ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]}>
           <DevCorner>
-            <HarnessMark harness={activeHarness} size={24} />
+            {cliPlugins ? <AppMark size={24} /> : <HarnessMark harness={activeHarness} size={24} />}
           </DevCorner>
-          <span className="brand-switcher__name"><strong>{HARNESS_SHORT_NAMES[activeHarness]}</strong><small>Work</small></span>
+          <span className="brand-switcher__name"><strong>{cliPlugins ? 'AIO' : HARNESS_SHORT_NAMES[activeHarness]}</strong>{cliPlugins ? null : <small>Work</small>}</span>
         </div>
         <div className="sidebar__title-actions no-drag">
           <IconButton label={t('sidebar.newSession.withShortcut', { shortcut: newSessionShortcut })} onClick={() => onNewSession()}><NotebookPen size={16} /></IconButton>
@@ -291,7 +298,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           const projectSessions = (sessionsByProject.get(project.id) ?? []).filter((session) => !normalized || session.title.toLowerCase().includes(normalized) || project.name.toLowerCase().includes(normalized))
           const projectTerminalSessions = (terminalSessions?.[project.id] ?? []).filter((entry) => !normalized
             || project.name.toLowerCase().includes(normalized)
-            || TERMINAL_AGENT_NAMES[entry.agent].toLowerCase().includes(normalized))
+            || terminalAgentName(cliPluginsById, entry.agent).toLowerCase().includes(normalized))
           const isCollapsed = collapsed[project.id] ?? false
           const running = terminalSessions === undefined && projectSessions.some((session) => session.status === 'running')
           return (
@@ -315,13 +322,18 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                 <div className="session-list">
                   {terminalSessions !== undefined ? projectTerminalSessions.map((entry) => {
                     const pending = pendingTerminalRestores.has(entry.id)
-                    const agentName = TERMINAL_AGENT_NAMES[entry.agent]
+                    const plugin = cliPluginsById.get(entry.agent)
+                    const agentName = terminalAgentName(cliPluginsById, entry.agent)
+                    const managePlugin = cliPlugins !== undefined && plugin?.ready !== true
                     return <div key={entry.id} className="session-row-wrap">
                       <div className="session-row" style={{ alignItems: 'center', paddingRight: 6 }}>
                         <TerminalIcon size={13} />
-                        <span className="session-row__text"><span className="session-row__title">{agentName}</span></span>
-                        <button type="button" className="button" style={{ minHeight: 24, padding: '0 8px' }} disabled={pending} onClick={() => onRestoreTerminal?.(project, entry)}>
-                          {pending ? t('sidebar.terminal.restoring') : entry.selectionRequired ? t('sidebar.terminal.chooseSession') : t('sidebar.terminal.restore')}
+                        <span className="session-row__text"><span className="session-row__title">{agentName}</span>{managePlugin ? <span className="session-row__meta">{t('sidebar.terminal.pluginUnavailable')}</span> : null}</span>
+                        <button type="button" className="button" style={{ minHeight: 24, padding: '0 8px' }} disabled={!managePlugin && pending} onClick={() => {
+                          if (managePlugin) onManageCliPlugin?.(entry.agent)
+                          else onRestoreTerminal?.(project, entry)
+                        }}>
+                          {managePlugin ? t('sidebar.terminal.managePlugin') : pending ? t('sidebar.terminal.restoring') : entry.selectionRequired ? t('sidebar.terminal.chooseSession') : t('sidebar.terminal.restore')}
                         </button>
                       </div>
                     </div>
@@ -397,6 +409,7 @@ export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps)
     && previous.activeHarness === next.activeHarness
     && previous.harnesses === next.harnesses
     && previous.clearedAttention === next.clearedAttention
+    && previous.cliPlugins === next.cliPlugins
     && previous.terminalSessions === next.terminalSessions
     && previous.pendingTerminalRestores === next.pendingTerminalRestores
     && previous.updateState === next.updateState
@@ -404,6 +417,7 @@ export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps)
     && previous.onSelectHarness === next.onSelectHarness
     && previous.onSelectProject === next.onSelectProject
     && previous.onSelectSession === next.onSelectSession
+    && previous.onManageCliPlugin === next.onManageCliPlugin
     && previous.onRestoreTerminal === next.onRestoreTerminal
     && previous.onNavigate === next.onNavigate
     && previous.onNewSession === next.onNewSession
