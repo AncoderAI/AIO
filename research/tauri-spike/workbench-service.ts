@@ -4,7 +4,7 @@ import { lstat, mkdir, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, parse, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
-import type { AppSettings, ProjectRecord } from '../../src/types/api'
+import type { AppSettings, ProjectRecord, TerminalAgent } from '../../src/types/api'
 import { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
 import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
 import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
@@ -13,7 +13,7 @@ import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { SessionService } from '../../electron/main/sessions'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject } from '../../electron/main/store'
-import type { TerminalOwner, TerminalService } from '../../electron/main/terminal'
+import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
 import { isPathWithin, isRecord, requireString } from '../../electron/main/validation'
 import { CodingCliService } from './coding/service'
 import { createOmpMetadataCache } from './omp-metadata-cache'
@@ -32,6 +32,7 @@ interface ServiceContext {
   flushOmpMetadata(): Promise<void>
   codingHistoryError?: string
   smoke: boolean
+  liveCli: boolean
 }
 
 const MAX_WIRE_LINE_BYTES = 2 * 1024 * 1024
@@ -64,6 +65,21 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
     (path) => context.sessions.requireSessionPath(path),
   )
   return context.terminals
+}
+
+const terminalAgentLabels: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
+
+async function resolveTerminalAgent(context: ServiceContext, agent: unknown): Promise<TerminalProgram> {
+  if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
+  const label = terminalAgentLabels[agent]
+  if (context.smoke && !context.liveCli) {
+    const executable = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
+    return { executable, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label }
+  }
+  if (agent === 'omp' && !context.discovery.executable('omp')) await context.discovery.refresh()
+  const executable = agent === 'omp' ? context.discovery.executable('omp') : await context.coding.resolveExecutable(agent)
+  if (!executable) throw new Error(`${label} CLI is not installed or configured`)
+  return { executable, args: [], label }
 }
 
 function requireRequest(value: unknown): WireRequest {
@@ -251,7 +267,12 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'agent:command': return context.agents.command(first, second)
     case 'agent:stop': return context.agents.stop(first)
     case 'agent:list': return context.agents.list()
-    case 'terminal:create': return (await terminalService(context)).create(terminalOwner, first)
+    case 'terminal:create': {
+      const service = await terminalService(context)
+      if (!isRecord(first) || first.agent === undefined) return service.create(terminalOwner, first)
+      const { agent, ...options } = first
+      return service.create(terminalOwner, options, await resolveTerminalAgent(context, agent))
+    }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
     case 'terminal:input': return (await terminalService(context)).input(terminalOwner, first, second)
     case 'terminal:resize': return (await terminalService(context)).resize(terminalOwner, first, second, third)
@@ -306,7 +327,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     smoke && !liveCli ? async () => process.execPath : undefined,
     smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
     (delta) => emit({ event: 'coding:delta', payload: delta }))
-  context = { store, discovery, sessions, catalog, agents, git, coding, smoke, flushOmpMetadata: async () => {
+  context = { store, discovery, sessions, catalog, agents, git, coding, smoke, liveCli, flushOmpMetadata: async () => {
     await ompMetadata.flush()
     await metadataPool.close()
   } }

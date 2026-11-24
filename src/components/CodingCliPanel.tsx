@@ -23,6 +23,7 @@ interface CodingCliPanelProps {
   cwd?: string
   selected: CodingChoice
   onSelect(choice: CodingChoice): void
+  onLaunch?(choice: CodingChoice): void
   renderOmp(picker: ReactNode, visible: boolean): ReactNode
   onError(error: unknown): void
 }
@@ -108,7 +109,7 @@ function matchesPendingTurn(session: CodingSession, pending: PendingTurn): boole
   return session.messages.some((message) => message.role === 'user' && message.text === pending.prompt)
 }
 
-export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, renderOmp, onError }: CodingCliPanelProps) {
+export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, onLaunch, renderOmp, onError }: CodingCliPanelProps) {
   const { locale } = useI18n()
   const copy = labels[locale]
   const [availability, setAvailability] = useState<CodingAvailability>({ codex: { available: false }, claude: { available: false } })
@@ -259,7 +260,11 @@ export function CodingCliPanel({ enabled = true, cwd, selected, onSelect, render
         }),
       }]}
       onOpen={() => void refresh()}
-      onChange={(choice) => onSelect(choice as CodingChoice)}
+      onChange={(value) => {
+        const choice = value as CodingChoice
+        onSelect(choice)
+        onLaunch?.(choice)
+      }}
     />
   </div> : null
 

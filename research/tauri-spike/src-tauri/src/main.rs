@@ -555,14 +555,14 @@ fn main() {
                                         || !options.every((option) => hitTest(option, option.disabled ? menu : option))) {
                                         throw new Error('Clicking the runtime menu did not display three visible choices');
                                     }
-                                    options[0].click();
+                                    if (liveProvider) trigger.click();
+                                    else options[0].click();
                                     await new Promise((resolve) => setTimeout(resolve, 50));
                                     if (trigger.getAttribute('aria-expanded') !== 'false' || picker.querySelector('[role="menu"]')) {
                                         throw new Error('Selecting a runtime did not close the menu');
                                     }
                                     const availability = await window.__TAURI__.core.invoke('desktop_request', { channel: 'coding:status', args: [] });
                                     passed = passed && (liveProvider ? availability[liveProvider === 'Codex' ? 'codex' : 'claude'].available : availability.codex.available && availability.claude.available);
-                                    const originalPane = document.querySelector('.conversation-pane').getBoundingClientRect();
                                     const waitFor = async (check, description, attempts = 50) => {
                                         for (let attempt = 0; attempt < attempts; attempt += 1) {
                                             const result = check();
@@ -571,6 +571,22 @@ fn main() {
                                         }
                                         throw new Error(description);
                                     };
+                                    const verifyAgentTerminal = async (name, marker) => {
+                                        const tab = await waitFor(() => {
+                                            const active = document.querySelector('.terminal-drawer:not([hidden]) .terminal-tab.is-active');
+                                            return active?.querySelector('[role="tab"]').textContent.trim().startsWith(name + ' ')
+                                                && active.querySelector('.terminal-live-dot.is-connected') ? active : null;
+                                        }, 'Runtime did not open a new terminal: ' + name, 160);
+                                        if (marker) {
+                                            const output = '.terminal-drawer:not([hidden]) .terminal-surface:not([hidden]) .xterm-accessibility-tree';
+                                            await waitFor(() => document.querySelector(output)?.textContent.includes('AIO-TERMINAL-' + marker),
+                                                'Incorrect process output for terminal: ' + name, 120);
+                                        }
+                                        tab.querySelector('.terminal-tab__close').click();
+                                        await waitFor(() => !tab.isConnected, 'Could not close the agent terminal: ' + name);
+                                    };
+                                    if (!liveProvider) await verifyAgentTerminal('OMP', 'OMP');
+                                    const originalPane = document.querySelector('.conversation-pane').getBoundingClientRect();
                                     if (!liveProvider && expectedFolder) {
                                         const toggle = document.querySelector('button[aria-label^="Toggle terminal"],button[aria-label^="\u5207\u6362\u7ec8\u7aef"]');
                                         if (!toggle || !hitTest(toggle)) throw new Error('Terminal button is unavailable');
@@ -631,8 +647,16 @@ fn main() {
                                             await waitFor(() => visibleOutput()?.includes('AIO-WORKBENCH-PTY'), 'The first terminal lost its history');
                                             runTerminalCommand('echo AIO-%AIO_SMOKE_VALUE%-RESUMED');
                                             await waitFor(() => visibleOutput()?.includes('AIO-WORKBENCH-RESUMED'), 'The first shell did not retain its state');
-                                            if (drawer.querySelectorAll('[role="tab"]').length !== 2 || exitedTerminals.size || terminalOutputs.size !== 2) {
+                                            if (drawer.querySelectorAll('[role="tab"]').length !== 2 || exitedTerminals.has(firstId) || exitedTerminals.has(secondId)) {
                                                 throw new Error('Hiding the drawer changed its running terminals');
+                                            }
+                                            document.querySelector('[data-testid="coding-runtime-select"] button').click();
+                                            const omp = await waitFor(() => [...document.querySelectorAll('[data-testid="coding-runtime-select"] [role="menuitemradio"]')]
+                                                .find((item) => item.textContent.trim() === 'OMP'), 'Could not reselect OMP');
+                                            omp.click();
+                                            await verifyAgentTerminal('OMP', 'OMP');
+                                            if (drawer.querySelectorAll('[role="tab"]').length !== 2 || exitedTerminals.has(firstId) || exitedTerminals.has(secondId)) {
+                                                throw new Error('Launching an agent affected other terminal tabs');
                                             }
                                             tabs[0].nextElementSibling.click();
                                             await waitFor(() => exitedTerminals.has(firstId) && drawer.querySelectorAll('[role="tab"]').length === 1,
@@ -651,6 +675,7 @@ fn main() {
                                             .find((item) => item.textContent.trim() === name && !item.disabled), 'Runtime unavailable: ' + name);
                                         if (!hitTest(option)) throw new Error('Runtime option covered: ' + name);
                                         option.click();
+                                        await verifyAgentTerminal(name, liveProvider ? null : name === 'Claude Code' ? 'CLAUDE' : 'CODEX');
                                         return waitFor(() => {
                                             const panel = document.querySelector('.coding-cli-panel');
                                             return panel?.getAttribute('aria-label') === name ? panel : null;

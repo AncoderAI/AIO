@@ -446,7 +446,8 @@ export interface GitDiff { path?: string; staged: boolean; text: string; truncat
 export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
-export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number }
+export type TerminalAgent = 'omp' | 'claude' | 'codex'
+export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent }
 export interface TerminalDataEvent { terminalId: string; data: string }
 export interface TerminalExitEvent { terminalId: string; exitCode: number; signal?: number }
 export interface TerminalSelectionContext { tabId: string; label: string; text: string; truncated: boolean }

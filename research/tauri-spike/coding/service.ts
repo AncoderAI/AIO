@@ -102,7 +102,7 @@ export class CodingCliService {
     private readonly file: string,
     private readonly authorizeCwd: (path: string) => Promise<string>,
     private readonly publish: (session: CodingSession) => void,
-    private readonly resolveExecutable = findExecutable,
+    readonly resolveExecutable = findExecutable,
     run?: Record<CodingProvider, CodingRunner>,
     private readonly publishDelta: (delta: CodingDelta) => void = () => undefined,
   ) {

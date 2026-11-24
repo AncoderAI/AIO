@@ -4,7 +4,7 @@ import { Terminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { boundTerminalText, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS } from '@/lib/terminal-context'
-import type { TerminalPromptContext, TerminalSelectionContext } from '@/types/api'
+import type { TerminalAgent, TerminalPromptContext, TerminalSelectionContext } from '@/types/api'
 import { useI18n } from '@/lib/i18n'
 import { IconButton } from './ui'
 import { ResizeHandle } from './ResizeHandle'
@@ -18,6 +18,8 @@ interface TerminalDrawerProps {
   minHeight: number
   maxHeight: number
   defaultHeight: number
+  launches?: TerminalLaunchRequest[]
+  onLaunchesConsumed(ids: string[]): void
   onHeightChange(height: number): void
   onHide(): void
   onCloseLastTab(): void
@@ -25,11 +27,14 @@ interface TerminalDrawerProps {
   onSelectionChange?(selection?: TerminalSelectionContext): void
 }
 
+export interface TerminalLaunchRequest { id: string; agent: TerminalAgent }
+
 interface TerminalTab {
   id: string
   number: number
   shellName: string
   connected: boolean
+  agent?: TerminalAgent
 }
 
 interface TerminalViewHandle {
@@ -42,6 +47,7 @@ interface TerminalViewProps {
   cwd?: string
   sessionPath?: string
   shell?: string
+  agent?: TerminalAgent
   label: string
   visible: boolean
   onStateChange(state: Pick<TerminalTab, 'shellName' | 'connected'>): void
@@ -55,6 +61,7 @@ export interface TerminalDrawerHandle {
 }
 
 const MAX_TERMINAL_TABS = 8
+const AGENT_LABELS: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
 
 const terminalTheme = (): ITheme => {
   const computed = getComputedStyle(document.documentElement)
@@ -102,7 +109,7 @@ function readTerminalContent(terminal: Terminal): { content: string; contentTrun
   return { content: bounded.text, contentTruncated: bounded.truncated }
 }
 
-const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, sessionPath, shell, label, visible, onStateChange, onSelectionChange, onError }, ref) {
+const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, sessionPath, shell, agent, label, visible, onStateChange, onSelectionChange, onError }, ref) {
   const { t } = useI18n()
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
@@ -202,9 +209,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     let cancelled = false
     const bufferedData = new Map<string, string>()
     const bufferedExits = new Map<string, number>()
+    let processName = agent ? AGENT_LABELS[agent] : shell?.split(/[\\/]/).at(-1) ?? 'terminal'
     const announceExit = (exitCode: number) => {
       terminal.writeln(`\r\n\x1b[90m${tRef.current('terminal.processExited', { code: exitCode })}\x1b[0m`)
-      onStateChangeRef.current({ shellName: shell?.split(/[\\/]/).at(-1) ?? 'terminal', connected: false })
+      onStateChangeRef.current({ shellName: processName, connected: false })
     }
     const inputDisposable = terminal.onData((data) => {
       const id = terminalIdRef.current
@@ -232,10 +240,11 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
         if (event.terminalId === terminalIdRef.current) announceExit(event.exitCode)
         else if (!terminalIdRef.current) bufferedExits.set(event.terminalId, event.exitCode)
       })
-      window.prime.terminal.create({ cwd, shell, cols: terminal.cols, rows: terminal.rows }).then(({ terminalId, shell: actualShell }) => {
+      window.prime.terminal.create({ cwd, ...(agent ? { agent } : { shell }), cols: terminal.cols, rows: terminal.rows }).then(({ terminalId, shell: actualShell }) => {
         if (cancelled) { void window.prime.terminal.kill(terminalId); return }
         terminalIdRef.current = terminalId
-        onStateChangeRef.current({ shellName: actualShell.split(/[\\/]/).at(-1) ?? actualShell, connected: true })
+        processName = actualShell.split(/[\\/]/).at(-1) ?? actualShell
+        onStateChangeRef.current({ shellName: processName, connected: true })
         const initialOutput = bufferedData.get(terminalId)
         const bindCurrentSession = async () => {
           if (sessionPathRef.current) await window.prime.terminal.bindSession(terminalId, sessionPathRef.current)
@@ -281,26 +290,28 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       terminalRef.current = null
       fitRef.current = null
     }
-  }, [cwd, shell])
+  }, [cwd, shell, agent])
 
   return <div className="terminal-surface" ref={containerRef} hidden={!visible}/>
 })
 
-function createTab(number: number, shell?: string): TerminalTab {
+function createTab(number: number, shell?: string, agent?: TerminalAgent): TerminalTab {
   return {
     id: crypto.randomUUID(),
     number,
-    shellName: shell?.split(/[\\/]/).at(-1) ?? 'terminal',
+    shellName: agent ? AGENT_LABELS[agent] : shell?.split(/[\\/]/).at(-1) ?? 'terminal',
     connected: false,
+    agent,
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, onHeightChange, onHide, onCloseLastTab, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible = true, cwd, sessionPath, shell, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onHeightChange, onHide, onCloseLastTab, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
-  const nextNumberRef = useRef(2)
+  const nextNumberRef = useRef(launches?.length ? 1 : 2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
-  const [tabs, setTabs] = useState<TerminalTab[]>(() => [createTab(1, shell)])
-  const [activeTabId, setActiveTabId] = useState(() => tabs[0].id)
+  const [tabs, setTabs] = useState<TerminalTab[]>(() => launches?.length ? [] : [createTab(1, shell)])
+  const [activeTabId, setActiveTabId] = useState(() => tabs[0]?.id ?? '')
+  const lastLaunchRef = useRef<string | undefined>(undefined)
   const [maximized, setMaximized] = useState(false)
   const tabsRef = useRef(tabs)
   const activeTabIdRef = useRef(activeTabId)
@@ -332,6 +343,23 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   }, [activeTabId, visible])
 
   useEffect(() => () => onSelectionChangeRef.current?.(undefined), [])
+
+  useEffect(() => {
+    if (!launches?.length) return
+    const alreadyConsumed = launches.findIndex((launch) => launch.id === lastLaunchRef.current)
+    const pending = launches.slice(alreadyConsumed + 1)
+    if (!pending.length) return
+    lastLaunchRef.current = pending.at(-1)?.id
+    const nextTabs = pending.slice(0, MAX_TERMINAL_TABS - tabsRef.current.length)
+      .map(({ agent }) => createTab(nextNumberRef.current++, undefined, agent))
+    const newestTab = nextTabs.at(-1)
+    if (newestTab) {
+      setTabs((current) => [...current, ...nextTabs])
+      setActiveTabId(newestTab.id)
+    }
+    if (nextTabs.length < pending.length) onError?.(t('terminal.maxTabsError', { count: MAX_TERMINAL_TABS }))
+    onLaunchesConsumed(pending.map(({ id }) => id))
+  }, [launches, onError, onLaunchesConsumed, t])
 
   const addTerminal = () => {
     if (tabs.length >= MAX_TERMINAL_TABS) {
@@ -391,7 +419,8 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
             ref={(handle) => { if (handle) viewRefs.current.set(tab.id, handle); else viewRefs.current.delete(tab.id) }}
             cwd={cwd}
             sessionPath={sessionPath}
-            shell={shell}
+            shell={tab.agent ? undefined : shell}
+            agent={tab.agent}
             label={`${tab.shellName} ${tab.number}`}
             visible={visible && tab.id === activeTabId}
             onStateChange={(state) => updateTab(tab.id, state)}

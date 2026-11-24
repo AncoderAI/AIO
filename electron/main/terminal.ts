@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import * as pty from 'node-pty'
 import type { TerminalActiveContext, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
-import { killProcessTree, safeChildEnvironment } from './process-utils'
+import { executableChildEnvironment, killProcessTree, safeChildEnvironment } from './process-utils'
 import { canonicalSessionPath } from './session-paths'
 import { isPathWithin, rejectUnknownKeys, requireInteger, requireRecord, requireString } from './validation'
 
@@ -13,6 +13,12 @@ export interface TerminalOwner {
   id: number
   isDestroyed(): boolean
   send(channel: 'terminal:data' | 'terminal:exit', payload: TerminalDataEvent | TerminalExitEvent): void
+}
+
+export interface TerminalProgram {
+  executable: string
+  args: string[]
+  label: string
 }
 
 interface OwnedTerminal {
@@ -119,7 +125,7 @@ export class TerminalService {
     return canonical
   }
 
-  async create(owner: TerminalOwner, raw: unknown): Promise<{ terminalId: string; shell: string }> {
+  async create(owner: TerminalOwner, raw: unknown, program?: TerminalProgram): Promise<{ terminalId: string; shell: string }> {
     const options = requireRecord(raw, 'terminal options')
     rejectUnknownKeys(options, ['cwd', 'sessionPath', 'shell', 'cols', 'rows'], 'terminal options')
     const cwd = await this.authorizeCwd(requireString(options.cwd, 'cwd', { min: 1, max: 4096 }))
@@ -128,12 +134,15 @@ export class TerminalService {
       : canonicalSessionPath(await this.authorizeSessionPath(requireString(options.sessionPath, 'sessionPath', { min: 1, max: 4096 })))
     if (owner.isDestroyed()) throw new Error('Terminal owner was closed')
     if (this.terminals.size >= 8) throw new Error('AncoderWork supports at most eight concurrent terminals')
-    const shell = this.validateShell(options.shell ?? this.configuredShell())
+    const shell = program?.executable ?? this.validateShell(options.shell ?? this.configuredShell())
     const cols = options.cols === undefined ? 100 : requireInteger(options.cols, 'cols', 2, 1_000)
     const rows = options.rows === undefined ? 30 : requireInteger(options.rows, 'rows', 1, 1_000)
-    const env = Object.fromEntries(Object.entries(safeChildEnvironment({ TERM: 'xterm-256color', COLORTERM: 'truecolor' })).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+    const childEnv = safeChildEnvironment({ TERM: 'xterm-256color', COLORTERM: 'truecolor' })
+    if (program) delete childEnv.NO_COLOR
+    const environment = program ? executableChildEnvironment(shell, childEnv) : childEnv
+    const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
     // The bundled ConPTY closes its handles without a separate console attachment probe.
-    const terminal = pty.spawn(shell, shellArguments(shell), {
+    const terminal = pty.spawn(shell, program?.args ?? shellArguments(shell), {
       cwd, cols, rows, name: 'xterm-256color', env,
       ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
     })
@@ -150,7 +159,7 @@ export class TerminalService {
       this.flushOutput(terminalId, owned)
       if (!owner.isDestroyed()) { try { owner.send('terminal:exit', { terminalId, exitCode, signal } satisfies TerminalExitEvent) } catch { /* renderer exited */ } }
     })
-    return { terminalId, shell }
+    return { terminalId, shell: program?.label ?? shell }
   }
 
   input(owner: TerminalOwner, idValue: unknown, dataValue: unknown): void {

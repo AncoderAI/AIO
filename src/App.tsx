@@ -7,7 +7,7 @@ import { Composer } from '@/components/Composer'
 import { CodingCliPanel, type CodingChoice } from '@/components/CodingCliPanel'
 import { LongRunSummary } from '@/components/LongRunSummary'
 import { NightTaskList } from '@/components/NightTaskList'
-import type { TerminalDrawerHandle } from '@/components/TerminalDrawer'
+import type { TerminalDrawerHandle, TerminalLaunchRequest } from '@/components/TerminalDrawer'
 import { ResizeHandle } from '@/components/ResizeHandle'
 import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
 import { createAppKeydownHandler } from '@/lib/app-shortcuts'
@@ -95,6 +95,7 @@ interface TerminalSessionMount {
   cwd?: string
   sessionPath?: string
   hidden?: boolean
+  launches?: TerminalLaunchRequest[]
 }
 
 export default function App() {
@@ -529,24 +530,32 @@ export default function App() {
     setTerminalSessions((current) => current.filter((terminal) => terminal.id !== id))
     if (activeTerminalSession?.id === id) setTerminalSelection(undefined)
   }, [activeTerminalSession?.id])
-  const toggleTerminal = useCallback(async () => {
-    if (activeTerminalSession) {
-      setTerminalSessions((current) => current.map((terminal) => terminal.id === activeTerminalSession.id
-        ? { ...terminal, hidden: !terminal.hidden }
-        : terminal))
+  const openTerminal = useCallback(async (agent?: CodingChoice) => {
+    if (!activeProject || !activeCwd) {
+      if (agent) reportError(t('terminal.noProject'))
       return
     }
-    if (!activeProject || !activeCwd) return
     if (activeProject.inferred) {
+      const generation = workspace.workspaceRef.current.generation
       try { await grantProject(activeProject) } catch (error) { reportError(error); return }
+      if (workspace.workspaceRef.current.generation !== generation) return
     }
+    const launch = agent ? { id: crypto.randomUUID(), agent } : undefined
     setTerminalSessions((current) => {
       const existing = current.find((terminal) => terminal.workspaceKey === terminalSessionKey
         || Boolean(activeTerminalSessionPath && terminal.sessionPath === activeTerminalSessionPath))
-      if (existing) return current
-      return [...current, { id: crypto.randomUUID(), workspaceKey: terminalSessionKey, cwd: activeCwd, sessionPath: activeTerminalSessionPath }]
+      if (existing) return current.map((terminal) => terminal.id === existing.id
+        ? { ...terminal, hidden: false, launches: launch ? [...(terminal.launches ?? []), launch] : terminal.launches }
+        : terminal)
+      return [...current, { id: crypto.randomUUID(), workspaceKey: terminalSessionKey, cwd: activeCwd, sessionPath: activeTerminalSessionPath, launches: launch ? [launch] : undefined }]
     })
-  }, [activeCwd, activeProject, activeTerminalSession, activeTerminalSessionPath, grantProject, reportError, terminalSessionKey])
+  }, [activeCwd, activeProject, activeTerminalSessionPath, grantProject, reportError, t, terminalSessionKey, workspace.workspaceRef])
+  const toggleTerminal = useCallback(async () => {
+    if (!activeTerminalSession) return openTerminal()
+    setTerminalSessions((current) => current.map((terminal) => terminal.id === activeTerminalSession.id
+      ? { ...terminal, hidden: !terminal.hidden }
+      : terminal))
+  }, [activeTerminalSession, openTerminal])
   useEffect(() => {
     settingsState.setTerminalOpen(terminalOpen)
   }, [settingsState.setTerminalOpen, terminalOpen])
@@ -634,7 +643,8 @@ export default function App() {
       <div className="workbench__content">{view === 'session' ? <div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
         <div ref={layout.sessionWorkspaceRef} className="conversation-column">
           <main className="conversation-pane">
-            <CodingCliPanel enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={setCodingChoice} onError={reportError} renderOmp={(runtimePicker, visible) => (
+            <CodingCliPanel enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={setCodingChoice}
+              onLaunch={(agent) => { void openTerminal(agent) }} onError={reportError} renderOmp={(runtimePicker, visible) => (
             <div className="omp-conversation-runtime" hidden={!visible}>
             <Suspense fallback={<LoadingPanel label="conversation" />}><Transcript key={workspace.activeSessionId ?? 'new-session'} messages={workspace.messages} git={git} harness={activeHarness} loading={workspace.loadingSession} active={busy || activeSession?.status === 'running'} showReasoning={settingsState.settings.showReasoningSummaries} showTools={settingsState.settings.showToolCalls} onOpenChanges={openChanges} onSuggestion={(prompt) => { void sendPrompt(prompt).catch(() => undefined) }} suggestionsDisabled={!activeProject || workspace.loadingSession || submitting} showPinnedChanges={false} bottomDockHasChanges={Boolean(git.files.length && settingsState.settings.showFileChangesPopup && !changesCardDismissed)} queuedMessageCount={queuedMessages.length} onOpenSessionReference={(sessionId, harness) => { const session = sessions.find((candidate) => candidate.id === sessionId && candidate.harness === harness && !candidate.archived && candidate.depth === 0); if (session) void selectSession(session); else setToast(t('app.toast.referencedSessionUnavailable')) }} skills={pluginSkills.skills} /></Suspense>
             <div className="conversation-bottom-dock">
@@ -661,6 +671,11 @@ export default function App() {
             return <Suspense key={terminal.id} fallback={visible ? <TerminalLoadingPanel /> : null}>
               <TerminalDrawer ref={(handle) => { if (handle) terminalDrawerRefs.current.set(terminal.id, handle); else terminalDrawerRefs.current.delete(terminal.id) }}
                 visible={visible} cwd={terminal.cwd} sessionPath={terminal.sessionPath} shell={settingsState.settings.terminalShell}
+                launches={terminal.launches} onLaunchesConsumed={(ids) => {
+                  setTerminalSessions((current) => current.map((candidate) => candidate.id === terminal.id
+                    ? { ...candidate, launches: candidate.launches?.filter(({ id }) => !ids.includes(id)) }
+                    : candidate))
+                }}
                 height={layout.terminalHeight} minHeight={TERMINAL_MIN} maxHeight={layout.terminalMax} defaultHeight={TERMINAL_DEFAULT} onHeightChange={layout.setTerminalHeight}
                 onHide={() => { void toggleTerminal() }} onCloseLastTab={() => closeTerminal(terminal.id)} onError={reportError}
                 onSelectionChange={(selection) => { if (terminal.id === activeTerminalSession?.id) setTerminalSelection(visible ? selection : undefined) }} />
