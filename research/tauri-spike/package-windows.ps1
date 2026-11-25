@@ -1,10 +1,10 @@
 [CmdletBinding()]
-param([string]$Installer)
+param([string]$Installer, [switch]$Trial)
 
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'AIO Windows packaging requires Windows.' }
 
-$sevenZip = (Get-Command 7z.exe -CommandType Application).Source
+$sevenZip = (Get-Command 7z.exe -CommandType Application | Select-Object -First 1).Source
 $builtFromSource = -not [bool]$Installer
 $generatedPaths = @()
 if ($builtFromSource) {
@@ -87,25 +87,29 @@ if (-not (Test-Path -LiteralPath $releaseDirectory -PathType Container)) {
 $releaseStagingName = '.aio-release-' + $buildId
 $releaseStagingPath = Join-Path $releaseDirectory $releaseStagingName
 $releaseStaging = New-Item -ItemType Directory -Path $releaseStagingPath
+$releaseSetupName = $setup.Name
+if ($Trial -and $releaseSetupName -notmatch '-trial-') { $releaseSetupName = $releaseSetupName -replace '-setup\.exe$', '-trial-setup.exe' }
+$releasePortableName = $releaseSetupName -replace '-setup\.exe$', '-portable.exe'
+$releaseChecksumName = if ($Trial) { 'SHA256SUMS-trial.txt' } else { 'SHA256SUMS.txt' }
 $published = [Collections.Generic.List[object]]::new()
 try {
-    $stagedSetup = Join-Path $releaseStaging.FullName $setup.Name
-    $stagedPortable = Join-Path $releaseStaging.FullName $portableName
+    $stagedSetup = Join-Path $releaseStaging.FullName $releaseSetupName
+    $stagedPortable = Join-Path $releaseStaging.FullName $releasePortableName
     Copy-Item -LiteralPath $setup.FullName -Destination $stagedSetup
     Copy-Item -LiteralPath $portablePath -Destination $stagedPortable
     $checksumLines = @(
-        ('{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $stagedSetup).Hash.ToLowerInvariant(), $setup.Name)
-        ('{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $stagedPortable).Hash.ToLowerInvariant(), $portableName)
+        ('{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $stagedSetup).Hash.ToLowerInvariant(), $releaseSetupName)
+        ('{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $stagedPortable).Hash.ToLowerInvariant(), $releasePortableName)
     )
     $expectedSetupHash = ($checksumLines[0] -split '  ', 2)[0]
     $expectedPortableHash = ($checksumLines[1] -split '  ', 2)[0]
-    $stagedChecksums = Join-Path $releaseStaging.FullName 'SHA256SUMS.txt'
+    $stagedChecksums = Join-Path $releaseStaging.FullName $releaseChecksumName
     [IO.File]::WriteAllText($stagedChecksums, (($checksumLines -join "`r`n") + "`r`n"), [Text.UTF8Encoding]::new($false))
 
     foreach ($artifact in @(
-        @{ Source = $stagedSetup; Name = $setup.Name },
-        @{ Source = $stagedPortable; Name = $portableName },
-        @{ Source = $stagedChecksums; Name = 'SHA256SUMS.txt' }
+        @{ Source = $stagedSetup; Name = $releaseSetupName },
+        @{ Source = $stagedPortable; Name = $releasePortableName },
+        @{ Source = $stagedChecksums; Name = $releaseChecksumName }
     )) {
         $destination = Join-Path $releaseDirectory $artifact.Name
         $backup = Join-Path $releaseStaging.FullName ($artifact.Name + '.previous')
@@ -121,9 +125,9 @@ try {
             throw "Could not replace $destination. Close any process using this release artifact and retry."
         }
     }
-    $deliveredSetup = Join-Path $releaseDirectory $setup.Name
-    $deliveredPortable = Join-Path $releaseDirectory $portableName
-    $deliveredChecksums = Join-Path $releaseDirectory 'SHA256SUMS.txt'
+    $deliveredSetup = Join-Path $releaseDirectory $releaseSetupName
+    $deliveredPortable = Join-Path $releaseDirectory $releasePortableName
+    $deliveredChecksums = Join-Path $releaseDirectory $releaseChecksumName
     $actualSetupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $deliveredSetup).Hash.ToLowerInvariant()
     $actualPortableHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $deliveredPortable).Hash.ToLowerInvariant()
     $actualChecksums = @(Get-Content -LiteralPath $deliveredChecksums)

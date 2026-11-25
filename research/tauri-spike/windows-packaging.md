@@ -2,6 +2,8 @@
 
 从仓库根目录在 PowerShell 中执行。最终交付固定放在 `D:\Github\Ancoder\AIO\release` 根目录，包括 NSIS 安装版、便携版和 `SHA256SUMS.txt`。不要为单次打包创建时间戳或其他运行批次子目录。
 
+每次任务的代码修改完成后立即构建试用包。试用包放到 `release` 即通知用户，随后继续验证。通过验证后，从已验证的源码再打包正式版并通知用户。
+
 ## 1. 确认源码和环境
 
 - 运行 `git status --short --branch` 和 `git rev-parse --short HEAD`，记录本次构建的提交和是否包含工作区修改。若构建期间有人修改了源码，重新构建受影响的产物，或在交付时明确包对应的源码状态。
@@ -19,6 +21,8 @@ powershell.exe -NoProfile -File .\research\tauri-spike\package-windows.ps1
 
 逐条执行，任何一步返回非零退出码都先解决再继续。Node 校验值应对应单独的 `node.exe`。预备脚本校验 Node 并暂存匹配的 x64 `node-pty`。打包脚本构建 React 工作台、Node 服务及 Rust 终端宿主，通过固定版本的 Tauri CLI 2.12.6 生成 NSIS 安装包，再用同一个安装包制作便携版。
 
+试用版使用 `package-windows.ps1 -Trial`。需要保留本轮编译输出供后续验证和正式构建复用时，先按下面的分步命令生成 NSIS 安装包，再运行 `package-windows.ps1 -Installer <安装包路径> -Trial`。两种方式都会生成绿色版并发布试用包。
+
 输出位于 `research/tauri-spike/src-tauri/target/release/bundle/nsis/`，文件名为 `AIO_<版本>_x64-setup.exe`、`AIO_<版本>_x64-portable.exe`。便携版使用的 NSIS 编译器来自 PATH 或 `%LOCALAPPDATA%\tauri\NSIS\makensis.exe`。
 
 ### 分步构建
@@ -34,20 +38,32 @@ cargo build --release --locked --features custom-protocol
 
 # research/tauri-spike
 npm.cmd exec --yes --package=@tauri-apps/cli@2.12.6 -- tauri bundle --bundles nsis --features custom-protocol --ci
+
+# 加上 -Trial 发布试用版。正式版省略 -Trial。
 $version = (Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
 .\package-windows.ps1 -Installer "src-tauri/target/release/bundle/nsis/AIO_${version}_x64-setup.exe"
 ```
 
 若只有便携版生成失败，可用 `-Installer` 对本次生成的安装包单独重试。离线缓存缺少锁定依赖时，用项目指定的 Node/npm 联网补齐依赖后再构建。
 
-## 3. 验收并保存成品
+## 3. 交付试用包并通知用户
+
+- 将安装版和绿色版以带 `-trial-` 标识的文件名放到 `D:\Github\Ancoder\AIO\release` 根目录，并核对交付副本与构建产物的 SHA-256。试用版使用 `SHA256SUMS-trial.txt`，每行使用“小写哈希、两个空格、文件名”的格式。
+- 两个文件可用后立即通知用户，附上安装版、绿色版和校验文件链接，说明当前为试用包，通知后继续验证。
+
+## 4. 交付后验证
 
 - 对两个 EXE 分别运行 `7z.exe t <EXE 路径>`，确认退出码为 0。
 - 将安装包中的 `probe-sidecar` 解到本次的临时验证目录。用 `Get-FileHash -Algorithm SHA256` 核对解出的 `node.exe`，再通过标准输入向随包 Node 执行的 `probe.cjs` 发送一行 `{"id":1,"type":"handshake"}`。预期返回相同的 ID、协议 1 和本次打包的 Node 版本。运行 `node.exe research/tauri-spike/stage-node.mjs --verify-windows-pty <解包后的 probe-sidecar/node_modules/node-pty>`，比对终端组件的清单和内容。
-- 将两个验收通过的 EXE 直接复制到 `D:\Github\Ancoder\AIO\release` 根目录，不创建时间戳或运行批次子目录。对交付副本计算 SHA-256，逐个与原包比对。将每个交付文件的哈希写入同一根目录的 `SHA256SUMS.txt`，每行使用“小写哈希、两个空格、文件名”的格式。
 - 需要验证实际工作台启动、桌面桥接和终端交互时，按 [Windows 自动验证](README.md#windows-自动验证) 执行对应检查。记录实际完成的验证范围，压缩包检查和 Node 握手仅覆盖制品与随包运行时。
+- 发现影响试用的问题时及时更新交付状态。修复后验证受影响的行为。
 
-## 4. 清理临时文件
+## 5. 打包和交付正式版
+
+- 验证通过后，从已验证的源码重新执行打包。将正式版安装包、绿色版及 `SHA256SUMS.txt` 发布到 `release` 根目录并核对交付哈希。若同名文件正被使用，使用清晰的新文件名提供正式版。
+- 通知用户正式版链接和验证结果。
+
+## 6. 清理临时文件
 
 确认交付副本及校验文件可读后，每次都从下表清理本轮产生的临时文件和构建输出。删除目录前核对解析后的绝对路径仍在当前 AIO 工作区，并逐项确认目标由本轮创建。失败的构建也按此范围清理。
 

@@ -1,5 +1,10 @@
 # Repository Guidelines
 
+## Desktop Platform
+
+- AIO has migrated to Tauri. Use Tauri for desktop development, debugging, UI verification, builds, and packaging.
+- Leave Electron-specific code, tests, and packaging untouched unless the user explicitly requests Electron work. Some modules under `electron/main/` are imported by the Tauri workbench service. Treat those modules as shared code and verify changes through Tauri.
+
 ## Project Structure
 
 - `src/` contains the React and TypeScript workbench. Put UI in `src/components/`, React state and effects in `src/hooks/`, and shared logic and API types in `src/lib/` and `src/types/`.
@@ -11,15 +16,17 @@
 
 Use Node.js 24.15.0 or newer and npm 12.0.2 or newer. Install dependencies with `npm ci`.
 
-- `npm run dev` starts the Electron development app. `npm run build` type-checks and bundles it.
+- Follow `research/tauri-spike/README.md` to build and run the Tauri app. Use `npm run typecheck` for the shared TypeScript checks.
 - `npm run check` runs Biome lint and formatting checks.
 - `npm test` runs Vitest. Run a focused suite with `npm test -- tests/frontend/app-shortcuts.test.ts`. Use `npm run test:coverage` to check the V8 coverage thresholds in `vitest.config.ts`.
-- `npm run test:e2e` builds the app and runs Playwright. For AIO Windows packaging and WebView2 smoke tests, follow the `verify-windows.ps1` instructions in `research/tauri-spike/README.md`.
+- For AIO Windows packaging and WebView2 smoke tests, follow the `verify-windows.ps1` instructions in `research/tauri-spike/README.md`.
 
 ### Windows Tauri Delivery
 
 - Every final Windows Tauri delivery goes directly under `D:\Github\Ancoder\AIO\release`. Do not create timestamped or per-run delivery subdirectories.
-- After validating and copying the final artifacts, remove temporary files and build outputs created by that packaging run. Preserve pre-existing user files, dependencies, and shared caches; never treat them as run-owned cleanup targets.
+- As soon as a task's code changes are ready, start Windows Tauri packaging using `research/tauri-spike/windows-packaging.md`. Publish the trial installer, portable executable, and SHA-256 manifest to `release` as soon as they are available. Notify the user immediately with links so they can try the build while verification continues.
+- After notifying the user, run the relevant verification and fix any issues it finds. Once verification passes, package the final version from the verified source, publish it to `release`, and report the final links and verification results.
+- After final delivery, remove temporary files and build outputs this run created. Preserve pre-existing user files, dependencies, and shared caches.
 
 ## Coding Style and Tests
 
