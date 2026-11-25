@@ -4,7 +4,7 @@ import { isAbsolute, join, relative } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
 import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
-import type { CodingReceipt, CodingTurn } from './types'
+import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
 
 type CodexErrorCode = 'aborted' | 'invalid-input' | 'process-exit' | 'protocol' | 'startup' | 'turn-failed'
 
@@ -44,7 +44,7 @@ export async function runCodex(turn: CodingTurn): Promise<CodingReceipt> {
   validateTurn(turn)
   if (turn.signal.aborted) throw new CodexAdapterError('aborted', abortMessage(turn.signal))
   await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)])
-  const client = spawnClient(turn.executable, turn.cwd)
+  const client = await spawnClient(turn.executable, turn.cwd)
   try {
     await client.initialize(turn)
     const nativeId = await client.openThread(turn)
@@ -74,7 +74,11 @@ interface HotRuntime {
   idleTimer?: ReturnType<typeof setTimeout>
 }
 
-export function createCodexRunner(options: { maxRuntimes?: number; idleMs?: number } = {}): CodexRunner {
+export function createCodexRunner(options: {
+  maxRuntimes?: number
+  idleMs?: number
+  onLaunch?: CodingCliLaunchObserver
+} = {}): CodexRunner {
   const runtimes = new Map<string, HotRuntime>()
   const activeRuntimes = new Set<HotRuntime>()
   const maxRuntimes = options.maxRuntimes ?? MAX_HOT_RUNTIMES
@@ -124,8 +128,9 @@ export function createCodexRunner(options: { maxRuntimes?: number; idleMs?: numb
       let retained = true
       if (!runtime) {
         await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)])
-        const client = spawnClient(turn.executable, turn.cwd)
+        const client = await spawnClient(turn.executable, turn.cwd)
         try {
+          await options.onLaunch?.({ agent: 'codex', cwd: turn.cwd })
           await client.initialize(turn)
           const threadId = await client.openThread(turn)
           runtime = { client, executable: turn.executable, cwd: turn.cwd, threadId, busy: false, touchedAt: Date.now() }
@@ -178,7 +183,7 @@ export function createCodexRunner(options: { maxRuntimes?: number; idleMs?: numb
   }
 }
 
-function spawnClient(executable: string, cwd: string): CodexRpcClient {
+async function spawnClient(executable: string, cwd: string): Promise<CodexRpcClient> {
   const child = spawn(executable, ['app-server', '--disable', 'unbounded_connection_retries', '--listen', 'stdio://'], {
     cwd,
     env: sanitizedEnvironment(),
@@ -186,6 +191,15 @@ function spawnClient(executable: string, cwd: string): CodexRpcClient {
     windowsHide: true,
     detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  await new Promise<void>((resolveSpawn, reject) => {
+    const onSpawn = (): void => { child.removeListener('error', onError); resolveSpawn() }
+    const onError = (error: Error): void => {
+      child.removeListener('spawn', onSpawn)
+      reject(new CodexAdapterError('startup', error.message, { cause: error }))
+    }
+    child.once('spawn', onSpawn)
+    child.once('error', onError)
   })
   return new CodexRpcClient(child)
 }

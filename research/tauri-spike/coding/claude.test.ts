@@ -38,7 +38,10 @@ function fakeClaude(frames: (turn: number) => unknown[]) {
     child.exitCode = 0
     child.emit('close', 0, null)
   })
-  start.mockReturnValue(child as unknown as ReturnType<typeof spawn>)
+  start.mockImplementation(() => {
+    setImmediate(() => child.emit('spawn'))
+    return child as unknown as ReturnType<typeof spawn>
+  })
   return { input: () => input }
 }
 
@@ -78,7 +81,8 @@ it('keeps one process warm and preserves distinct public assistant messages', as
     { type: 'stream_event', session_id: sessionId, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'warm' } } },
     { type: 'result', subtype: 'success', session_id: sessionId, result: 'warm' },
   ])
-  const runner = createClaudeRunner()
+  const launches: unknown[] = []
+  const runner = createClaudeRunner({ onLaunch: (launch) => { launches.push(launch) } })
   const deltas: string[] = []
   const first = await runner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'first',
     signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta) })
@@ -89,6 +93,7 @@ it('keeps one process warm and preserves distinct public assistant messages', as
     nativeId: sessionId, signal: new AbortController().signal, onDelta: () => undefined })
   expect(second.text).toBe('warm')
   expect(start).toHaveBeenCalledTimes(1)
+  expect(launches).toEqual([{ agent: 'claude', cwd: tmpdir() }])
   expect(fixture.input().trim().split('\n')).toHaveLength(2)
   await runner.close()
 })
@@ -101,6 +106,31 @@ it('uses native resume when a warm process is unavailable', async () => {
     nativeId: sessionId, signal: new AbortController().signal, onDelta: () => undefined })
   expect((start.mock.calls[0][1] as string[]).slice(-2)).toEqual(['--resume', sessionId])
   await runner.close()
+})
+
+it('does not record a failed spawn and closes a process when recording fails', async () => {
+  const failedChild = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null as number | null, signalCode: null, pid: undefined, kill: vi.fn(),
+  })
+  start.mockImplementation(() => {
+    setImmediate(() => failedChild.emit('error', new Error('spawn denied')))
+    return failedChild as unknown as ReturnType<typeof spawn>
+  })
+  const failedLaunch = vi.fn()
+  const failedRunner = createClaudeRunner({ onLaunch: failedLaunch })
+  const failedRun = failedRunner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'failed spawn',
+    signal: new AbortController().signal, onDelta: () => undefined })
+  await expect(failedRun).rejects.toThrow('spawn denied')
+  expect(failedLaunch).not.toHaveBeenCalled()
+
+  const fixture = fakeClaude(() => [])
+  const rejectedRunner = createClaudeRunner({ onLaunch: async () => { throw new Error('history unavailable') } })
+  await expect(rejectedRunner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'record failure',
+    signal: new AbortController().signal, onDelta: () => undefined }))
+    .rejects.toThrow('history unavailable')
+  expect(fixture.input()).toBe('')
+  await rejectedRunner.close()
 })
 
 it('publishes only the active Claude task summary by its owned process id', async () => {

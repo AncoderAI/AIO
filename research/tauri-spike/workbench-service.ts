@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 
 import type { AppSettings, HeadlessJob, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
-import { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
+import type { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
 import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
 import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
 import { GitService, listGitWorktrees } from '../../electron/main/git'
@@ -17,11 +17,15 @@ import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesk
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
 import { isPathWithin, isRecord, requireId, requireInteger, requireString } from '../../electron/main/validation'
 import { CodingCliService } from './coding/service'
+import { CodingActivityHistoryService } from './coding/activity-history'
+import { CodingCliLaunchLedger } from './coding/launch-ledger'
+import type { CodingCliLaunchObserver } from './coding/types'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { HeadlessService } from './headless-service'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
 import { reconcileTerminalRestores, terminalSessionArgs } from './terminal-restore'
+import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -33,6 +37,8 @@ interface ServiceContext {
   agents: AgentRpcManager
   git: GitService
   coding: CodingCliService
+  codingCliHistory: CodingActivityHistoryService
+  launchLedger: CodingCliLaunchLedger
   codingPlugins: CodingCliPluginRegistry
   headless: HeadlessService
   terminals?: TerminalService
@@ -265,6 +271,12 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'app:list-coding-cli-processes': return listCodingCliProcesses(new Map([
       ...(context.terminals?.taskSummaries() ?? []), ...context.agents.taskSummaries(), ...context.coding.taskSummaries(),
     ]))
+    case 'app:list-coding-cli-history': return context.codingCliHistory.list()
+    case 'app:refresh-coding-cli-history': {
+      const cwd = requireString(first, 'working directory', { min: 1, max: 4096 })
+      const granted = await authorizedCwd(context, cwd).catch(() => null)
+      return granted ? context.codingCliHistory.refresh(granted) : null
+    }
     case 'app:get-meta':
       await context.initialDiscovery
       return { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: context.discovery.snapshot() }
@@ -379,6 +391,12 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       } : undefined)
       const launch = await resolveTerminalAgent(context, agent, fresh, entry, Boolean(previous))
       const receipt = await service.create(terminalOwner, { ...options, cwd }, launch)
+      try {
+        await context.launchLedger.record({ agent, cwd })
+      } catch (error) {
+        await service.kill(terminalOwner, receipt.terminalId).catch(() => false)
+        throw error
+      }
       if (entry) {
         context.terminalRestores.set(receipt.terminalId, entry)
         if (previous) context.restoredTerminalIds.add(previous.id)
@@ -436,8 +454,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const ompMetadata = createOmpMetadataCache(resolve(appDataPath, 'omp-metadata-v1.json'), metadataPool.read)
   const sessions = new SessionService(store, null, undefined, { ...ompSessionServiceOptions(), metadataReader: ompMetadata.read })
   const catalog = new OmpModelCatalogService(executable)
+  const launchLedger = new CodingCliLaunchLedger(resolve(appDataPath, 'coding-cli-launches.sqlite3'))
+  const recordCodingLaunch: CodingCliLaunchObserver = async ({ agent, cwd }) => {
+    await launchLedger.record({ agent, cwd })
+  }
   let context!: ServiceContext
-  const agents = new AgentRpcManager(
+  const agents = new TrackedAgentRpcManager(
+    launchLedger,
     executable, (cwd) => authorizedCwd(context, cwd), (path) => sessions.requireSessionPath(path),
     catalog, () => new Set(store.getSettings().ompDisabledProviders), OMP_RPC_ADAPTER,
     () => store.getSettings().ompApprovalMode === 'inherit' ? undefined : store.getSettings().ompApprovalMode,
@@ -478,7 +501,16 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     (delta) => {
       headless?.onCodingDelta(delta)
       emit({ event: 'coding:delta', payload: delta })
-    })
+    },
+    recordCodingLaunch)
+  const terminalSessionsRoot = resolve(appDataPath, 'terminal-sessions')
+  const codingCliHistory = new CodingActivityHistoryService({
+    projects: () => listProjects(context, false),
+    launchPaths: () => launchLedger.listPaths(),
+    updateCwdDiskBytes: (cwd, bytes) => launchLedger.updateCwdDiskBytes(cwd, bytes),
+    terminalRestores: () => store.getTerminalRestores(),
+    codingSessionsPath: resolve(appDataPath, 'coding-sessions.json'),
+  })
   const codingPlugins = new CodingCliPluginRegistry(
     resolve(appDataPath, 'coding-cli-plugins.json'),
     async (id) => {
@@ -566,13 +598,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     publish: (job: HeadlessJob) => emit({ event: 'headless:event', payload: job }),
   })
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, coding, codingPlugins, headless, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, coding, codingCliHistory, launchLedger, codingPlugins, headless, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
       sessions.onDidChange((payload) => emit({ event: 'sessions:changed', payload }))
     },
-    terminalRestoreRoot: resolve(appDataPath, 'terminal-sessions'), terminalRestores: new Map(), restoredTerminalIds: new Set(), flushOmpMetadata: async () => {
+    terminalRestoreRoot: terminalSessionsRoot, terminalRestores: new Map(), restoredTerminalIds: new Set(), flushOmpMetadata: async () => {
     await ompMetadata.flush()
     await metadataPool.close()
   } }
@@ -615,7 +647,7 @@ async function main(): Promise<void> {
   let queue = Promise.resolve()
   const backgroundReplies = new Set<Promise<void>>()
   const backgroundReads = new Set([
-    'app:get-meta', 'app:list-coding-cli-processes', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
+    'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
     'projects:list', 'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable',
   ])
   lines.on('line', (line) => {
@@ -662,6 +694,7 @@ async function main(): Promise<void> {
     })
   }).catch((error) => diagnostic('[workbench-service] terminal restore: ' + errorMessage(error)))
   await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.initialDiscovery, ...backgroundReplies])
+  await context.launchLedger.close()
   await context.store.beginShutdown()
   await context.flushOmpMetadata()
 }

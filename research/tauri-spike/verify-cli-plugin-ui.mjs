@@ -5,6 +5,7 @@ import { extname, join, normalize, resolve, sep } from 'node:path'
 import { chromium } from 'playwright'
 
 const mode = process.argv.includes('--baseline') ? 'baseline' : 'current'
+const activityOnly = process.argv.includes('--activity-only')
 const distArgument = process.argv.find((argument) => argument.startsWith('--dist='))?.slice('--dist='.length)
 const root = distArgument ? resolve(distArgument) : resolve(import.meta.dirname, 'workbench-dist')
 const browserPath = process.env.AIO_TEST_BROWSER ?? 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
@@ -79,7 +80,16 @@ async function installBridge(page, fixture) {
         case 'projects:list-worktrees': return []
         case 'terminal:list-restorable': return {}
         case 'app:get-meta': return { version: 'test', platform: 'win32', homeDir: 'C:\\fixtures', harnesses: { omp: { path: 'C:\\fixtures\\omp.exe', version: 'test' } } }
+        case 'app:list-coding-cli-history': return [{
+          projectId: 'project-one', projectName: 'First project', projectPath: 'C:\\fixtures\\first',
+          entries: [{ agent: 'omp', cwd: 'C:\\fixtures\\first', launchCount: 1, bytes: null }],
+        }]
+        case 'app:refresh-coding-cli-history': {
+          if (args[0] !== 'C:\\fixtures\\first') throw new Error('Unexpected workspace')
+          return 4096
+        }
         case 'app:refresh-harnesses': return { meta: await reply('app:get-meta', []), settings: structuredClone(state.settings) }
+        case 'agent:start': return { runtimeId: 'fixture-runtime', harness: 'omp', cwd: args[0].cwd, isStreaming: false }
         case 'agent:list': return []
         case 'long-run:get': case 'skill-runs:get': return null
         case 'updates:get-state': return { phase: 'unsupported' }
@@ -123,6 +133,34 @@ async function managePlugins(page) {
   await page.getByRole('heading', { name: 'Coding agent plugins' }).waitFor()
 }
 
+async function codingHistoryCalls(page) {
+  return page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
+    .map(({ channel }) => channel)
+    .filter((channel) => channel === 'app:list-coding-cli-history' || channel === 'app:refresh-coding-cli-history'))
+}
+
+async function verifyLazyActivityHistory(browser, catalog) {
+  const activity = await openScenario(browser, catalog.map((entry) => ({
+    ...entry, installed: entry.id === 'omp', enabled: entry.id === 'omp', ready: entry.id === 'omp',
+  })))
+  await activity.evaluate(() => window.prime.agent.start({ cwd: 'C:\\fixtures\\first' }))
+  assert.deepEqual(await codingHistoryCalls(activity), [])
+  await activity.getByRole('button', { name: 'Projects', exact: true }).click()
+  await activity.getByRole('button', { name: 'Plugins', exact: true }).click()
+  assert.deepEqual(await codingHistoryCalls(activity), [])
+  const start = performance.now()
+  await activity.getByRole('button', { name: 'Activity', exact: true }).click()
+  const table = activity.getByRole('table', { name: 'First project' })
+  await table.getByRole('cell', { name: 'OMP', exact: true }).waitFor()
+  const firstRowMs = Math.round(performance.now() - start)
+  await activity.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'app:refresh-coding-cli-history'))
+  assert.deepEqual(await codingHistoryCalls(activity), ['app:list-coding-cli-history', 'app:refresh-coding-cli-history'])
+  await table.getByRole('columnheader', { name: 'Workspace size' }).waitFor()
+  await table.getByRole('cell', { name: '4 KiB', exact: true }).waitFor()
+  console.log(`Activity first row visible in ${firstRowMs} ms (test bridge); 0 history reads before navigation`)
+  await activity.close()
+}
+
 await stat(join(root, 'index.html'))
 const server = createServer(async (request, response) => {
   try {
@@ -142,7 +180,10 @@ const browser = await chromium.launch({ executablePath: browserPath, headless: t
 try {
   const catalog = [plugin('omp', 'OMP'), plugin('claude', 'Claude Code'), plugin('codex', 'Codex')]
 
-  if (mode === 'baseline') {
+  if (activityOnly) {
+    await verifyLazyActivityHistory(browser, catalog)
+    console.log('Tauri Activity history stays lazy until the Activity view opens')
+  } else if (mode === 'baseline') {
     const baseline = await openScenario(browser, catalog)
     assert.equal(await baseline.locator('[data-testid="manage-coding-plugins"]').count(), 0)
     assert.deepEqual(await runtimeOptions(baseline), ['OMP', 'Claude Code', 'Codex'])
@@ -180,7 +221,9 @@ try {
   assert.equal(await disable.locator('[data-testid="manage-coding-plugins"]').count(), 1)
   await disable.close()
 
-    console.log('CLI plugin UI acceptance passed: zero, OMP-only, Claude-only, Codex-only, install/enable, disable, filtering, and project order')
+  await verifyLazyActivityHistory(browser, catalog)
+
+    console.log('CLI plugin UI acceptance passed: plugin states, project order, and lazy Activity history loading')
   }
 } finally {
   await browser.close()

@@ -6,7 +6,7 @@ import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession, Co
 import type { TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
 import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
-import type { CodingReceipt, CodingTurn } from './types'
+import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
 
 const MAX_SESSIONS = 200
 const MAX_MESSAGES_PER_SESSION = 10_000
@@ -107,6 +107,7 @@ export class CodingCliService {
     readonly resolveExecutable = findExecutable,
     run?: Record<CodingProvider, CodingRunner>,
     private readonly publishDelta: (delta: CodingDelta) => void = () => undefined,
+    private readonly onCliLaunch?: CodingCliLaunchObserver,
   ) {
     const lazyRunner = (load: () => Promise<RunnerPool & { run: CodingRunner }>): CodingRunner => {
       let loading: Promise<RunnerPool & { run: CodingRunner }> | undefined
@@ -119,8 +120,8 @@ export class CodingCliService {
       }
     }
     this.run = run ?? {
-      codex: lazyRunner(async () => (await import('./codex')).createCodexRunner()),
-      claude: lazyRunner(async () => (await import('./claude')).createClaudeRunner()),
+      codex: lazyRunner(async () => (await import('./codex')).createCodexRunner({ onLaunch: this.onCliLaunch })),
+      claude: lazyRunner(async () => (await import('./claude')).createClaudeRunner({ onLaunch: this.onCliLaunch })),
     }
   }
 

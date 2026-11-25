@@ -8,6 +8,13 @@ export interface CodingTurn {
   onProgress?(phase: 'connecting' | 'waiting' | 'reconnecting'): void
 }
 
+export interface CodingCliLaunch {
+  agent: 'codex' | 'claude'
+  cwd: string
+}
+
+export type CodingCliLaunchObserver = (launch: CodingCliLaunch) => void | Promise<void>
+
 export interface CodingReceipt {
   nativeId: string
   text: string

@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
-import type { CodingReceipt, CodingTurn } from './types'
+import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
 
 const MAX_PROMPT_BYTES = 4 * 1024 * 1024
 const MAX_STDOUT_BYTES = 32 * 1024 * 1024
@@ -216,7 +216,7 @@ class ClaudeConnection {
     })
   }
 
-  static async start(turn: CodingTurn): Promise<ClaudeConnection> {
+  static async start(turn: CodingTurn, onLaunch?: CodingCliLaunchObserver): Promise<ClaudeConnection> {
     const args = await commandArgs(turn.nativeId)
     if (turn.signal.aborted) throw abortError()
     turn.onProgress?.('connecting')
@@ -224,7 +224,20 @@ class ClaudeConnection {
       cwd: turn.cwd, env: process.env, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, detached: process.platform !== 'win32',
     })
-    return new ClaudeConnection(turn.executable, turn.cwd, child)
+    await new Promise<void>((resolveSpawn, reject) => {
+      const onSpawn = (): void => { child.removeListener('error', onError); resolveSpawn() }
+      const onError = (error: Error): void => { child.removeListener('spawn', onSpawn); reject(error) }
+      child.once('spawn', onSpawn)
+      child.once('error', onError)
+    })
+    const connection = new ClaudeConnection(turn.executable, turn.cwd, child)
+    try {
+      await onLaunch?.({ agent: 'claude', cwd: turn.cwd })
+      return connection
+    } catch (error) {
+      await connection.close()
+      throw error
+    }
   }
 
   get alive(): boolean { return !this.closed && this.child.exitCode === null && this.child.signalCode === null }
@@ -357,7 +370,7 @@ export interface ClaudeRunner {
   taskSummaries(): Map<number, { agent: 'claude'; summary: string }>
 }
 
-export function createClaudeRunner(): ClaudeRunner {
+export function createClaudeRunner(options: { onLaunch?: CodingCliLaunchObserver } = {}): ClaudeRunner {
   const sessions = new Map<string, { connection: ClaudeConnection; timer: ReturnType<typeof setTimeout> }>()
   const active = new Set<ClaudeConnection>()
   const retire = async (key: string): Promise<void> => {
@@ -394,7 +407,7 @@ export function createClaudeRunner(): ClaudeRunner {
         if (sessions.size + active.size >= MAX_CONNECTIONS) {
           throw new Error('All warm Claude Code connection slots are busy')
         }
-        connection = await ClaudeConnection.start(turn)
+        connection = await ClaudeConnection.start(turn, options.onLaunch)
       }
       active.add(connection)
       try {

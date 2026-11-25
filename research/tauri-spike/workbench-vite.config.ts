@@ -23,7 +23,10 @@ export default defineConfig({
     },
   ],
   resolve: {
-    alias: { '@': resolve(repositoryRoot, 'src') },
+    alias: {
+      '@/pages/ActivityPage': resolve(repositoryRoot, 'research/tauri-spike/coding/ActivityPage.tsx'),
+      '@': resolve(repositoryRoot, 'src'),
+    },
   },
   build: {
     outDir: resolve(repositoryRoot, 'research/tauri-spike/workbench-dist'),

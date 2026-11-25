@@ -134,9 +134,11 @@ describe('Codex app-server adapter', () => {
 
   it('keeps one app-server and thread hot across turns, including completed-only text', async () => {
     const { cwd, executable } = await fixture()
-    const runner = createCodexRunner({ idleMs: 60_000 })
+    const launches: unknown[] = []
+    const runner = createCodexRunner({ idleMs: 60_000, onLaunch: (launch) => { launches.push(launch) } })
     const first = await runner.run({
-      executable, cwd, prompt: 'normal', signal: new AbortController().signal, onDelta: () => undefined,
+      executable, cwd, prompt: 'normal',
+      signal: new AbortController().signal, onDelta: () => undefined,
     })
     const deltas: string[] = []
     const second = await runner.run({
@@ -148,6 +150,7 @@ describe('Codex app-server adapter', () => {
     expect((await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')).toEqual([
       'initialize', 'thread/start', 'turn/start', 'turn/start',
     ])
+    expect(launches).toEqual([{ agent: 'codex', cwd }])
     await runner.close()
   })
 
@@ -163,11 +166,24 @@ describe('Codex app-server adapter', () => {
     expect(receipt.text).not.toContain('secret reasoning')
   })
 
+  it('closes a newly spawned app-server when launch recording fails', async () => {
+    const { cwd, executable } = await fixture()
+    const runner = createCodexRunner({ onLaunch: async () => { throw new Error('history unavailable') } })
+    await expect(runner.run({
+      executable, cwd, prompt: 'normal',
+      signal: new AbortController().signal, onDelta: () => undefined,
+    })).rejects.toThrow('history unavailable')
+    await expect(readFile(join(cwd, 'events.log'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+    await runner.close()
+  })
+
   it('expires an idle runtime and resumes its native thread in a new app-server', async () => {
     const { cwd, executable } = await fixture()
-    const runner = createCodexRunner({ idleMs: 15 })
+    const launches: unknown[] = []
+    const runner = createCodexRunner({ idleMs: 15, onLaunch: (launch) => { launches.push(launch) } })
     const first = await runner.run({
-      executable, cwd, prompt: 'normal', signal: new AbortController().signal, onDelta: () => undefined,
+      executable, cwd, prompt: 'normal',
+      signal: new AbortController().signal, onDelta: () => undefined,
     })
     await new Promise((resolve) => setTimeout(resolve, 50))
     await runner.run({
@@ -177,6 +193,8 @@ describe('Codex app-server adapter', () => {
     const events = (await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')
     expect(events.filter((event) => event === 'initialize')).toHaveLength(2)
     expect(events).toContain('thread/resume')
+    expect(launches).toHaveLength(2)
+    expect(launches[1]).toEqual({ agent: 'codex', cwd })
     await runner.close()
   })
 
