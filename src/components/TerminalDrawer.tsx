@@ -78,6 +78,7 @@ interface TerminalViewProps {
 }
 
 export interface TerminalDrawerHandle {
+  focus(): void
   routeKey(event: KeyboardEvent): boolean
   clearSelection(): void
   readSelectionContext(): TerminalPromptContext | undefined
@@ -258,13 +259,35 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     terminal.loadAddon(fit)
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.isComposing || event.keyCode === 229) return true
-      // Keep Tab and function keys inside the terminal instead of moving focus.
-      if (event.type === 'keydown' && (event.key === 'Tab' || /^F(?:[1-9]|1[0-2])$/.test(event.key))) event.preventDefault()
+      // Block default WebView actions while xterm handles these terminal keys.
+      if (event.type === 'keydown' && (event.key === 'Enter' || event.key === 'Tab' || /^F(?:[1-9]|1[0-2])$/.test(event.key))) event.preventDefault()
       return true
     })
     terminal.open(container)
     terminalRef.current = terminal
     fitRef.current = fit
+    const input = terminal.textarea
+    let compositionTimer: number | undefined
+    let compositionBeforeBlur: string | undefined
+    const onCompositionEnd = (event: CompositionEvent) => {
+      if (!event.data) return
+      window.clearTimeout(compositionTimer)
+      // xterm reads the committed text on its next timer, but clears the textarea on blur.
+      compositionTimer = window.setTimeout(() => {
+        if (input && document.activeElement !== input && input.value === compositionBeforeBlur) input.value = ''
+        compositionTimer = undefined
+        compositionBeforeBlur = undefined
+      }, 0)
+    }
+    const beforeInputBlur = () => {
+      if (compositionTimer !== undefined) compositionBeforeBlur = input?.value
+    }
+    const afterInputBlur = () => {
+      if (input && compositionBeforeBlur !== undefined) input.value = compositionBeforeBlur
+    }
+    input?.addEventListener('compositionend', onCompositionEnd)
+    input?.addEventListener('blur', beforeInputBlur, true)
+    input?.addEventListener('blur', afterInputBlur)
     // Spawn the shell at the drawer's real dimensions. Creating the PTY at
     // xterm's 80x24 default and fitting on the next frame makes zsh redraw its
     // first prompt, leaving its reverse-video `%` end-of-line marker behind.
@@ -375,6 +398,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     observer.observe(container)
     return () => {
       cancelled = true
+      window.clearTimeout(compositionTimer)
+      input?.removeEventListener('compositionend', onCompositionEnd)
+      input?.removeEventListener('blur', beforeInputBlur, true)
+      input?.removeEventListener('blur', afterInputBlur)
       if (restoreId && !terminalIdRef.current) onRestoreSettledRef.current?.(restoreId, false)
       themeObserver.disconnect()
       observer.disconnect()
@@ -445,6 +472,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   }
 
   useImperativeHandle(ref, () => ({
+    focus: () => { if (visible) viewRefs.current.get(activeTabIdRef.current)?.focus() },
     routeKey: (event) => visible && (viewRefs.current.get(activeTabIdRef.current)?.routeKey(event) ?? false),
     clearSelection: () => viewRefs.current.get(activeTabIdRef.current)?.clearSelection(),
     readSelectionContext: () => {

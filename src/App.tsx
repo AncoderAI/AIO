@@ -380,6 +380,10 @@ export default function App() {
   }, [activeSessionStatus, locallyOwnedActiveSession, refreshGit])
   const agentBrowser = useAgentBrowserTabs({ bridge, reportError })
   const terminalDrawerRef = useRef<TerminalDrawerHandle>(null)
+  const terminalOwnsKeyboard = useRef(false)
+  useEffect(() => {
+    if (!terminalOpen) terminalOwnsKeyboard.current = false
+  }, [terminalOpen])
   const [projectTerminalSelection, setProjectTerminalSelection] = useState<{ key: string; value: TerminalSelectionContext }>()
   const terminalSelection = terminalOpen && projectTerminalSelection?.key === terminalProjectKey ? projectTerminalSelection?.value : undefined
   const terminalAgent = activeTerminalGroup?.activeAgent
@@ -755,7 +759,18 @@ export default function App() {
         setBrowserGeneration((value) => value + 1)
       }} onOpenDocs={() => openExternal(HARNESS_PROVIDER_DOCS[activeHarness])} onDiagnosticsSummary={() => bridge ? bridge.diagnostics.summary() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onExportDiagnostics={() => bridge ? bridge.diagnostics.export() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onRevealDiagnostics={() => bridge ? bridge.diagnostics.reveal() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} /> : null
 
-  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-ready={workspaceReady ? 'true' : 'false'}>
+  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-ready={workspaceReady ? 'true' : 'false'}
+    onPointerDownCapture={(event) => {
+      terminalOwnsKeyboard.current = terminalOpen && event.target instanceof Element && Boolean(event.target.closest('.terminal-surface:not([hidden])'))
+    }}
+    onFocusCapture={(event) => {
+      if (!terminalOpen || !(event.target instanceof Element)) return
+      if (event.target.closest('.terminal-surface:not([hidden])')) {
+        terminalOwnsKeyboard.current = true
+      } else if (terminalOwnsKeyboard.current && event.target.matches('.coding-cli-composer textarea, .composer textarea') && !isOverlayOpen()) {
+        terminalDrawerRef.current?.focus()
+      }
+    }}>
     {sidebarVisible ? <Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} overlay={layout.compactLayout} platform={platform} /> : null}
     {sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     <div className="workbench" aria-busy={!workspaceReady} inert={layout.compactLayout && sidebarVisible ? true : undefined}>

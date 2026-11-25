@@ -234,6 +234,47 @@ async function verifyTerminalLaunchFeedback(browser, catalog) {
         }
       })
       await startup.waitFor({ state: 'hidden' })
+      if (entry.id === 'codex') {
+        const xterm = terminal.locator('.terminal-surface:not([hidden]) .xterm-helper-textarea')
+        const composer = page.locator('.coding-cli-composer textarea')
+        await xterm.focus()
+        await page.keyboard.type('demo')
+        await composer.focus()
+        assert(await xterm.evaluate((node) => node === document.activeElement))
+        await page.keyboard.press('Enter')
+        await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) => channel === 'terminal:input' && args[1] === '\r'))
+        const keys = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.filter(({ channel }) => channel === 'terminal:input').map(({ args }) => args[1]))
+        assert.deepEqual(keys, ['d', 'e', 'm', 'o', '\r'])
+        assert(await xterm.evaluate((node) => node === document.activeElement))
+        const cdp = await page.context().newCDPSession(page)
+        const terminalInputs = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
+          .filter(({ channel }) => channel === 'terminal:input').map(({ args }) => args[1]))
+        const compose = (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length })
+        const samples = [['nihao', '你好'], ['zhongwen ceshi', '中文测试'], ['qing jiancha', '请检查']]
+        for (let round = 0; round < 30; round++) {
+          const [pinyin, characters] = samples[round % samples.length]
+          const previousCount = (await terminalInputs()).length
+          await compose(pinyin)
+          await compose(characters)
+          // Windows reports candidate confirmation as VK_PROCESSKEY while the IME is active.
+          await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 })
+          await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 })
+          assert(!(await terminalInputs()).slice(previousCount).includes('\r'), `IME confirmation submitted on round ${round + 1}`)
+          await cdp.send('Input.insertText', { text: characters })
+          if (round % 2 === 1) await composer.focus()
+          assert(await xterm.evaluate((node) => node === document.activeElement), `IME focus lost before Enter on round ${round + 1}`)
+          await page.keyboard.press('Enter')
+          await page.waitForFunction((count) => window.__AIO_PLUGIN_TEST__.calls
+            .filter(({ channel }) => channel === 'terminal:input').slice(count).some(({ args }) => args[1] === '\r'), previousCount)
+          assert.equal((await terminalInputs()).slice(previousCount).join(''), `${characters}\r`, `IME text or Enter mismatch on round ${round + 1}`)
+          assert(await xterm.evaluate((node) => node === document.activeElement), `IME focus lost after Enter on round ${round + 1}`)
+        }
+        await cdp.detach()
+        console.log('Codex Chinese IME: 30 composition rounds passed, including 15 with attempted composer focus')
+        await composer.click()
+        await page.keyboard.type('bottom')
+        assert.equal(await composer.inputValue(), 'bottom')
+      }
     } finally {
       await page.close()
     }
@@ -278,7 +319,7 @@ async function verifyTerminalKeyboardPriority(browser, catalog) {
 
     const composer = page.locator('.composer textarea')
     const sent = (await inputs()).length
-    await composer.focus()
+    await composer.click()
     await page.keyboard.press('a')
     assert.equal(await composer.inputValue(), 'a')
     assert.equal((await inputs()).length, sent)
