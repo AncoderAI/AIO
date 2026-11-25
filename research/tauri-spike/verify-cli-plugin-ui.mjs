@@ -58,7 +58,7 @@ async function installBridge(page, fixture) {
   await page.addInitScript(({ initialPlugins, settings, projects }) => {
     const state = {
       plugins: structuredClone(initialPlugins), settings: structuredClone(settings), projects: structuredClone(projects),
-      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false,
+      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalCount: 0,
     }
     const reply = async (channel, args) => {
       state.calls.push({ channel, args: structuredClone(args) })
@@ -89,8 +89,8 @@ async function installBridge(page, fixture) {
         case 'terminal:list-restorable': return {}
         case 'terminal:create':
           if (state.holdTerminalLaunch) await new Promise((resolve) => { state.releaseTerminalLaunch = resolve })
-          return { terminalId: 'layout-terminal', shell: args[0].agent ?? 'cmd' }
-        case 'terminal:resize': case 'terminal:kill': case 'terminal:set-active-context': case 'terminal:clear-active-context': return true
+          return { terminalId: ++state.terminalCount === 1 ? 'layout-terminal' : 'layout-terminal-' + state.terminalCount, shell: args[0].agent ?? 'cmd' }
+        case 'terminal:input': case 'terminal:resize': case 'terminal:kill': case 'terminal:set-active-context': case 'terminal:clear-active-context': return true
         case 'app:get-meta': return { version: 'test', platform: 'win32', homeDir: 'C:\\fixtures', harnesses: { omp: { path: 'C:\\fixtures\\omp.exe', version: 'test' } } }
         case 'app:list-coding-cli-history': return [{
           projectId: 'project-one', projectName: 'First project', projectPath: 'C:\\fixtures\\first',
@@ -196,6 +196,14 @@ async function verifyOpenProjects(browser, catalog) {
     assert.equal(await selection.locator('.project-item__open').count(), 3)
     await closedProject.click()
     assert.equal(await rows.count(), 2)
+    await rows.getByText('Workspace 1', { exact: true }).click({ button: 'right' })
+    await selection.getByRole('menuitem', { name: 'Hide from sidebar', exact: true }).click()
+    assert.equal(await rows.count(), 1)
+    await selection.getByRole('button', { name: 'Projects', exact: true }).click()
+    await closedProject.waitFor()
+    assert.equal(await selection.locator('.project-item__open').count(), 3)
+    await closedProject.click()
+    assert.equal(await rows.count(), 2)
   } finally {
     await selection.close()
   }
@@ -231,6 +239,57 @@ async function verifyTerminalLaunchFeedback(browser, catalog) {
     }
   }
   console.log('OMP, Claude Code, and Codex show their terminal tabs before the CLI connection resolves')
+}
+
+async function verifyTerminalKeyboardPriority(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: entry.id === 'omp', enabled: entry.id === 'omp', ready: entry.id === 'omp' }))
+  const page = await openScenario(browser, plugins)
+  try {
+    const toolbarToggle = page.getByLabel(/Toggle terminal/)
+    await toolbarToggle.click()
+    const terminal = page.locator('.terminal-drawer:not([hidden])')
+    await terminal.locator('.terminal-tab.is-active .is-connected').waitFor()
+    await terminal.getByLabel('New terminal').click()
+    await page.waitForFunction(() => document.querySelector('.terminal-tab.is-active')?.textContent.includes('2'))
+    await terminal.locator('.terminal-tab.is-active .is-connected').waitFor()
+    const inputs = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
+      .filter((call) => call.channel === 'terminal:input').map((call) => call.args))
+    const expectInput = (key) => page.waitForFunction((key) => window.__AIO_PLUGIN_TEST__.calls.some(
+      ({ channel, args }) => channel === 'terminal:input' && args[0] === 'layout-terminal-2' && args[1] === key,
+    ), key)
+    await toolbarToggle.focus()
+    await page.keyboard.press('Escape')
+    await expectInput('\x1b')
+    await page.keyboard.down('Shift')
+    await toolbarToggle.focus()
+    await page.keyboard.press('Tab')
+    await page.keyboard.up('Shift')
+    await expectInput('\x1b[Z')
+    await toolbarToggle.focus()
+    await page.keyboard.press('a')
+    await expectInput('a')
+    await page.keyboard.down('Control')
+    await toolbarToggle.focus()
+    await page.keyboard.press('b')
+    await page.keyboard.up('Control')
+    await expectInput('\x02')
+    assert(await page.locator('.sidebar').isVisible())
+    assert((await inputs()).every(([id]) => id === 'layout-terminal-2'))
+
+    const composer = page.locator('.composer textarea')
+    const sent = (await inputs()).length
+    await composer.focus()
+    await page.keyboard.press('a')
+    assert.equal(await composer.inputValue(), 'a')
+    assert.equal((await inputs()).length, sent)
+    await toolbarToggle.click()
+    await terminal.waitFor({ state: 'hidden' })
+    await page.keyboard.press('Control+b')
+    await page.locator('.sidebar').waitFor({ state: 'hidden' })
+  } finally {
+    await page.close()
+  }
+  console.log('Tauri routes Escape, Shift+Tab, text and Ctrl+B to the active terminal and preserves explicit composer focus')
 }
 
 async function runtimeOptions(page) {
@@ -349,6 +408,7 @@ try {
   } else if (layoutOnly) {
     await verifyComposerLayout(browser, catalog)
     await verifyTerminalLaunchFeedback(browser, catalog)
+    await verifyTerminalKeyboardPriority(browser, catalog)
   } else if (activityOnly) {
     await verifyLazyActivityHistory(browser, catalog)
     console.log('Tauri Activity history stays lazy until the Activity view opens')
@@ -394,6 +454,7 @@ try {
   await verifyComposerLayout(browser, catalog)
   await verifyOpenProjects(browser, catalog)
   await verifyTerminalLaunchFeedback(browser, catalog)
+  await verifyTerminalKeyboardPriority(browser, catalog)
 
     console.log('CLI plugin UI acceptance passed: plugin states, project order, and lazy Activity history loading')
   }

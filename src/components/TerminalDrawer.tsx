@@ -54,6 +54,7 @@ interface TerminalTab {
 
 interface TerminalViewHandle {
   focus(): void
+  routeKey(event: KeyboardEvent): boolean
   clear(): void
   clearSelection(): void
   readSelection(): Pick<TerminalPromptContext, 'text' | 'truncated'>
@@ -77,6 +78,7 @@ interface TerminalViewProps {
 }
 
 export interface TerminalDrawerHandle {
+  routeKey(event: KeyboardEvent): boolean
   clearSelection(): void
   readSelectionContext(): TerminalPromptContext | undefined
   submitToAgent(agent: TerminalAgent, text: string): Promise<void>
@@ -158,6 +160,19 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
 
   useImperativeHandle(ref, () => ({
     focus: () => terminalRef.current?.focus(),
+    routeKey: (event) => {
+      const terminal = terminalRef.current
+      const input = terminal?.textarea
+      if (!terminal || !input || !visibleRef.current || input.closest('[inert]')) return false
+      terminal.focus()
+      const forwarded = new KeyboardEvent('keydown', event)
+      // xterm uses the native key code to map navigation and control combinations.
+      Object.defineProperty(forwarded, 'keyCode', { value: event.keyCode })
+      if (input.dispatchEvent(forwarded) && !event.ctrlKey && !event.altKey && !event.metaKey && [...event.key].length === 1) {
+        terminal.input(event.key, true)
+      }
+      return true
+    },
     clear: () => terminalRef.current?.clear(),
     clearSelection: () => terminalRef.current?.clearSelection(),
     readSelection: () => {
@@ -430,6 +445,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   }
 
   useImperativeHandle(ref, () => ({
+    routeKey: (event) => visible && (viewRefs.current.get(activeTabIdRef.current)?.routeKey(event) ?? false),
     clearSelection: () => viewRefs.current.get(activeTabIdRef.current)?.clearSelection(),
     readSelectionContext: () => {
       if (!selectionAvailable) return undefined
@@ -446,7 +462,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
       if (tab?.agent !== agent || !terminal) throw new Error(t('terminal.agentNotReady'))
       await terminal.submit(text)
     },
-  }), [cwd, selectionAvailable, t])
+  }), [cwd, selectionAvailable, t, visible])
 
   useEffect(() => {
     if (visible) onActiveAgentChangeRef.current?.(activeAgent)

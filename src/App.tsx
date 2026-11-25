@@ -10,7 +10,7 @@ import { NightTaskList } from '@/components/NightTaskList'
 import type { TerminalDrawerHandle, TerminalLaunch, TerminalLaunchRequest } from '@/components/TerminalDrawer'
 import { ResizeHandle } from '@/components/ResizeHandle'
 import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
-import { createAppKeydownHandler } from '@/lib/app-shortcuts'
+import { createAppKeydownHandler, isOverlayOpen } from '@/lib/app-shortcuts'
 import { detectRendererPlatform } from '@/lib/platform-shortcuts'
 import { readClearedAttention, sessionCompanionNotificationSignature } from '@/app/session-attention'
 import { errorMessage } from '@/lib/errors'
@@ -654,10 +654,25 @@ export default function App() {
     'close-palette': () => setPaletteOpen(false),
   }))
 
+  const onTerminalKeyDown = useStableCallback((event: KeyboardEvent) => {
+    if (!terminalOpen || event.defaultPrevented || event.isComposing || isOverlayOpen()) return
+    if (event.target instanceof Element && event.target.closest(
+      'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="menu"], [role="separator"], [aria-haspopup][aria-expanded="true"]',
+    )) return
+    if (terminalDrawerRef.current?.routeKey(event)) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+    }
+  })
+
   useEffect(() => {
+    window.addEventListener('keydown', onTerminalKeyDown, true)
     window.addEventListener('keydown', onAppKeyDown)
-    return () => window.removeEventListener('keydown', onAppKeyDown)
-  }, [onAppKeyDown])
+    return () => {
+      window.removeEventListener('keydown', onTerminalKeyDown, true)
+      window.removeEventListener('keydown', onAppKeyDown)
+    }
+  }, [onAppKeyDown, onTerminalKeyDown])
 
   const busy = Boolean(workspace.runtime?.isStreaming || workspace.runtime?.isCompacting || workspace.messages.some((message) => message.streaming))
   const externalSessionRunning = Boolean(activeSession?.status === 'running' && workspace.runtime?.sessionFile !== activeSession.filePath)

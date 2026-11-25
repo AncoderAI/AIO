@@ -7,6 +7,7 @@ import {
   Copy,
   Cpu,
   Download,
+  EyeOff,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -339,7 +340,13 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                 </button>
                 <IconButton size="small" className="project-row__new-session row-action" label={t('sidebar.project.newSessionIn', { name: project.name })} onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={13} /></IconButton>
                 {running ? <span className="project-working" title={t('sidebar.agentWorking')}><LoaderCircle className="spin" size={13} /></span> : null}
-                {projectMenu === project.id ? <div className="project-row__menu" role="menu" aria-label={t('sidebar.project.optionsAria', { name: project.name })}><button type="button" role="menuitem" onClick={() => { setProjectMenu(null); setRemoveTarget(project) }}><Trash2 size={12} /> {t('sidebar.project.remove')}</button></div> : null}
+                {projectMenu === project.id ? <div className="project-row__menu" role="menu" aria-label={t('sidebar.project.optionsAria', { name: project.name })}>
+                  {onCloseProjects ? <button type="button" role="menuitem" className="project-row__hide" onClick={() => {
+                    setProjectMenu(null)
+                    setSelectedProjectIds(new Set())
+                    onCloseProjects([project.id])
+                  }}><EyeOff size={12} /> {t('sidebar.project.hide')}</button> : <button type="button" role="menuitem" onClick={() => { setProjectMenu(null); setRemoveTarget(project) }}><Trash2 size={12} /> {t('sidebar.project.remove')}</button>}
+                </div> : null}
               </div>
               {!isCollapsed ? (
                 <div className="session-list">
