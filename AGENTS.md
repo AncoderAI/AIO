@@ -16,6 +16,11 @@ Use Node.js 24.15.0 or newer and npm 12.0.2 or newer. Install dependencies with 
 - `npm test` runs Vitest. Run a focused suite with `npm test -- tests/frontend/app-shortcuts.test.ts`. Use `npm run test:coverage` to check the V8 coverage thresholds in `vitest.config.ts`.
 - `npm run test:e2e` builds the app and runs Playwright. For AIO Windows packaging and WebView2 smoke tests, follow the `verify-windows.ps1` instructions in `research/tauri-spike/README.md`.
 
+### Windows Tauri Delivery
+
+- Every final Windows Tauri delivery goes directly under `D:\Github\Ancoder\AIO\release`. Do not create timestamped or per-run delivery subdirectories.
+- After validating and copying the final artifacts, remove temporary files and build outputs created by that packaging run. Preserve pre-existing user files, dependencies, and shared caches; never treat them as run-owned cleanup targets.
+
 ## Coding Style and Tests
 
 Use two spaces, single quotes, and minimal semicolons in TypeScript. Use PascalCase for React components, camelCase for hooks and functions, and `*.test.ts` or `*.test.tsx` for Vitest files. Follow nearby code and run `cargo fmt` for Rust changes. Add regression coverage for changed behavior and test the desktop bridge when changing terminal or agent interactions.

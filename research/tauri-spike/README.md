@@ -26,6 +26,8 @@ cargo build --locked --manifest-path research/tauri-spike/src-tauri/Cargo.toml -
 
 ## Windows 安装包和绿色版
 
+每次打包请按 [Windows Tauri 打包手册](windows-packaging.md) 执行构建、验收和清理。
+
 准备好上节所需的 Node 和 `node-pty` 资源后，从仓库根目录运行 `powershell -NoProfile -File .\research\tauri-spike\package-windows.ps1`。需要在 PATH 中提供 `7z.exe`。构建会在 `src-tauri/target/release/bundle/nsis/` 同时生成 `AIO_<版本>_<架构>-setup.exe` 和 `AIO_<版本>_<架构>-portable.exe`。
 
 双击绿色版 EXE 即可启动。它会把程序和 Node 终端组件解包到临时目录，在 AIO 退出后清理。应用设置仍保存在 Windows 用户数据目录。系统需要安装 WebView2 Runtime。已生成安装包时，可以用 `-Installer <安装包路径>` 单独生成同一构建的绿色版。旧绿色版正在运行并锁定文件时，新版会以带后缀的文件名生成。
