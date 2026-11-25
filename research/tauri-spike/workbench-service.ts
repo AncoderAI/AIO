@@ -39,8 +39,8 @@ interface ServiceContext {
   terminalRestoreRoot: string
   terminalRestores: Map<string, SavedTerminalRestore>
   restoredTerminalIds: Set<string>
+  startSessionChanges(): void
   flushOmpMetadata(): Promise<void>
-  codingHistoryError?: string
   smoke: boolean
   liveCli: boolean
 }
@@ -249,10 +249,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return { codex: { available: ready.get('codex') === true }, claude: { available: ready.get('claude') === true } }
     }
     case 'coding:list':
-      if (context.codingHistoryError) throw new Error(context.codingHistoryError)
       return context.coding.list(first)
+    case 'coding:list-summaries': return context.coding.listSummaries(first, second)
+    case 'coding:read': return context.coding.read(first, second)
     case 'coding:send':
-      if (context.codingHistoryError) throw new Error(context.codingHistoryError)
       if (!isRecord(first) || (first.provider !== 'claude' && first.provider !== 'codex')) throw new TypeError('Invalid coding CLI provider')
       await context.codingPlugins.requireReady(first.provider)
       return context.coding.send(first)
@@ -310,13 +310,16 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return listGitWorktrees(cwd)
     }
     case 'sessions:list':
+      context.startSessionChanges()
       if (context.smoke) {
         // Hold session results long enough to inspect progressive rendering.
         await new Promise((resolve) => setTimeout(resolve, 750))
         return []
       }
       return context.sessions.list(first ?? undefined, second, fourth)
-    case 'sessions:read': return context.sessions.read(first)
+    case 'sessions:read':
+      context.startSessionChanges()
+      return context.sessions.read(first)
     case 'providers:catalog':
       if (context.smoke) return { primeVersion: 'unknown', refreshedAt: new Date().toISOString(), models: [], providers: [], warning: 'OMP discovery is disabled in UI smoke mode.' }
       await context.codingPlugins.requireReady('omp')
@@ -557,7 +560,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     },
     publish: (job: HeadlessJob) => emit({ event: 'headless:event', payload: job }),
   })
+  let sessionChangesStarted = false
   context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, coding, codingPlugins, headless, smoke, liveCli,
+    startSessionChanges: () => {
+      if (smoke || sessionChangesStarted) return
+      sessionChangesStarted = true
+      sessions.onDidChange((payload) => emit({ event: 'sessions:changed', payload }))
+    },
     terminalRestoreRoot: resolve(appDataPath, 'terminal-sessions'), terminalRestores: new Map(), restoredTerminalIds: new Set(), flushOmpMetadata: async () => {
     await ompMetadata.flush()
     await metadataPool.close()
@@ -567,20 +576,17 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     await mkdir(project, { recursive: true })
     await addSelectedProject(context, project)
   }
-  const migratedPlugins: TerminalAgent[] = []
-  if (smoke && !liveCli) migratedPlugins.push('omp', 'claude', 'codex')
-  else if (legacyProfile) {
+  void codingPlugins.initialize(async () => {
+    if (smoke && !liveCli) return ['omp', 'claude', 'codex']
+    if (!legacyProfile) return []
     const statuses = await Promise.all((['omp', 'claude', 'codex'] as const).map(async (id) => ({
       id,
       available: Boolean(await (id === 'omp'
         ? initialDiscovery.then(() => discovery.executable('omp'))
         : coding.resolveExecutable(id))),
     })))
-    migratedPlugins.push(...statuses.filter(({ available }) => available).map(({ id }) => id))
-  }
-  await codingPlugins.initialize(migratedPlugins)
-  try { await coding.restore() }
-  catch (error) { context.codingHistoryError = errorMessage(error) }
+    return statuses.filter(({ available }) => available).map(({ id }) => id)
+  }).catch((error) => diagnostic(`[workbench-service] coding plugin migration: ${errorMessage(error)}`))
   agents.setDisabledModelsProvider(() => new Set(store.getSettings().ompDisabledModels))
   agents.setEventSink((payload) => {
     headless.onOmpEvent(payload)
@@ -590,7 +596,6 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     get: (path) => agents.getForSession(path), all: () => agents.list(),
     stop: (path) => agents.stopForSession(path), rename: (path, title) => agents.renameForSession(path, title),
   })
-  if (!smoke) sessions.onDidChange((payload) => emit({ event: 'sessions:changed', payload }))
   return context
 }
 
@@ -604,7 +609,10 @@ async function main(): Promise<void> {
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let queue = Promise.resolve()
   const backgroundReplies = new Set<Promise<void>>()
-  const backgroundReads = new Set(['app:get-meta', 'app:list-coding-cli-processes', 'projects:list', 'providers:catalog', 'sessions:list'])
+  const backgroundReads = new Set([
+    'app:get-meta', 'app:list-coding-cli-processes', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
+    'projects:list', 'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable',
+  ])
   lines.on('line', (line) => {
     queue = queue.then(async () => {
       if (Buffer.byteLength(line) > MAX_WIRE_LINE_BYTES) throw new TypeError('Request exceeded the wire limit')

@@ -125,7 +125,7 @@ export function defaultSettings(): AppSettings {
     locale: 'zh-CN',
     interfaceFontScale: 110,
     sidebarOpen: true,
-    inspectorOpen: true,
+    inspectorOpen: false,
     showFileChangesPopup: true,
     keepRunningInBackground: false,
     launchAtLogin: false,

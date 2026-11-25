@@ -119,7 +119,7 @@ describe.each<HarnessId>(['omp'])('command palette for %s', (harness) => {
     await waitFor(() => [...document.body.querySelectorAll('h1')].find((heading) => heading.textContent === 'Activity'))
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('.sidebar__primary button[title="Projects"]')!.click()
+      container.querySelector<HTMLButtonElement>('.sidebar__secondary button[title="Projects"]')!.click()
     })
     await waitFor(() => [...document.body.querySelectorAll('h1')].find((heading) => heading.textContent === 'Projects'))
 

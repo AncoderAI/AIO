@@ -315,6 +315,8 @@ function hermeticEnvironment(home: string, ompExecutable: string, restrictPath =
 }
 
 
+const lazyHistoryTest = 'loads a session transcript only after its title is selected'
+
 test.describe('Prime Work desktop smoke', () => {
   // biome-ignore lint/correctness/noEmptyPattern: Playwright derives fixture usage from this destructuring pattern
   test.beforeEach(async ({}, testInfo) => {
@@ -342,6 +344,10 @@ test.describe('Prime Work desktop smoke', () => {
         page = await app.firstWindow({ timeout: 15_000 })
         attachDiagnostics(page)
         await expect(page.locator('.app-shell')).toHaveAttribute('data-ready', 'true', { timeout: 20_000 })
+        if (!liveInstall && !noHarnesses && testInfo.title !== lazyHistoryTest) {
+          const expandHistory = page.locator('.project-row__collapse[aria-expanded="false"]')
+          if (await expandHistory.count()) await expandHistory.click()
+        }
         return
       } catch (error) {
         startupError = error
@@ -683,9 +689,12 @@ test.describe('Prime Work desktop smoke', () => {
     await expect(page.getByRole('alert')).toHaveCount(0)
   })
 
-  test('loads a session transcript only after its title is selected', async () => {
+  test(lazyHistoryTest, async () => {
     const titles = page.locator('.session-row__title')
     await expect(page.locator('.project-row')).toHaveCount(1)
+    await expect(titles).toHaveCount(0)
+    await expect(page.locator('.message--user')).toHaveCount(0)
+    await page.locator('.project-row__collapse[aria-expanded="false"]').click()
     await expect(titles.nth(0)).toHaveText('Hermetic desktop fixture')
     await expect(titles.nth(1)).toHaveText('Primary workspace fixture')
     await expect(page.locator('.session-row-wrap.is-selected')).toHaveCount(0)
@@ -1670,9 +1679,20 @@ test.describe('Prime Work desktop smoke', () => {
       return selected.inferred ? window.prime.projects.grantInferred(selected.primaryFolder) : selected
     })
     expect(project).not.toBeNull()
+    await expect(page.locator('.inspector')).toHaveCount(0)
+    await page.getByLabel(/Toggle inspector/).click()
+    await expect(page.getByRole('tab', { name: 'Summary' })).toBeVisible()
     await page.getByRole('tab', { name: 'Summary' }).click()
+    await page.getByRole('button', { name: /^New session/ }).first().click()
     await page.getByLabel(/Toggle terminal/).click()
     await expect(page.locator('.terminal-drawer .xterm')).toBeVisible()
+    await expect(page.locator('.windows-app-menu')).toHaveCount(0)
+    await expect(page.locator('.terminal-cwd')).toHaveCount(0)
+    await expect(page.locator('.sidebar__title-actions button')).toHaveCount(1)
+    await expect(page.locator('.sidebar__primary button')).toHaveCount(1)
+    await expect(page.locator('.sidebar__secondary button').filter({ hasText: 'Search' })).toBeVisible()
+    await expect(page.locator('.conversation-pane')).toHaveClass(/terminal-compact/)
+    await expect(page.locator('.session-welcome')).toHaveCount(0)
     await expect(page.locator('.terminal-live-dot.is-connected')).toBeVisible()
     const firstTerminalLine = () => page.locator('.terminal-surface:not([hidden]) .xterm-rows').evaluate((rows) =>
       [...rows.children].map((row) => row.textContent?.trim() ?? '').find(Boolean) ?? '',
@@ -1680,6 +1700,34 @@ test.describe('Prime Work desktop smoke', () => {
     await expect.poll(firstTerminalLine).toMatch(/\S/)
     expect(await firstTerminalLine()).not.toBe('%')
     await expect(page.getByRole('tablist', { name: 'Terminal tabs' }).getByRole('tab')).toHaveCount(1)
+    const firstTabName = await page.getByRole('tablist', { name: 'Terminal tabs' }).getByRole('tab').first().innerText()
+    const terminalDrawer = page.locator('.terminal-drawer:not([hidden])')
+    const resizeHandle = terminalDrawer.locator(':scope > .resize-handle')
+    const initialTerminalHeight = await terminalDrawer.evaluate((node) => node.getBoundingClientRect().height)
+    const composerGap = await page.evaluate(() => {
+      const drawer = document.querySelector('.terminal-drawer:not([hidden])')!.getBoundingClientRect()
+      const composer = document.querySelector('.composer-wrap')!.getBoundingClientRect()
+      return composer.top - drawer.bottom
+    })
+    expect(composerGap).toBeGreaterThanOrEqual(0)
+    expect(composerGap).toBeLessThanOrEqual(28)
+    const dragResizeHandle = async (deltaY: number) => {
+      const box = await resizeHandle.boundingBox()
+      expect(box).not.toBeNull()
+      const x = box!.x + box!.width / 2
+      const y = box!.y + box!.height / 2
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await expect(resizeHandle).toHaveAttribute('data-resizing', 'true')
+      await page.mouse.move(x, y + deltaY, { steps: 6 })
+      await page.mouse.up()
+    }
+    await dragResizeHandle(-60)
+    await expect.poll(() => terminalDrawer.evaluate((node) => node.getBoundingClientRect().height)).toBeLessThan(initialTerminalHeight - 40)
+    await dragResizeHandle(60)
+    await expect.poll(() => terminalDrawer.evaluate((node) => node.getBoundingClientRect().height)).toBeGreaterThan(initialTerminalHeight - 10)
+    await resizeHandle.dblclick()
+    await expect.poll(() => terminalDrawer.evaluate((node) => node.getBoundingClientRect().height)).toBeGreaterThan(initialTerminalHeight - 10)
     const activeTerminal = page.locator('.terminal-surface:not([hidden]) .xterm-helper-textarea')
     await activeTerminal.click()
     await page.keyboard.type('echo first-terminal')
@@ -1693,7 +1741,7 @@ test.describe('Prime Work desktop smoke', () => {
     await page.keyboard.press('Enter')
     await expect(page.locator('.terminal-surface:not([hidden]) .xterm-rows')).toContainText('second-terminal')
 
-    await page.getByRole('tab', { name: /zsh 1/ }).click()
+    await page.getByRole('tab', { name: firstTabName }).click()
     await expect(page.locator('.terminal-surface:not([hidden]) .xterm-rows')).toContainText('first-terminal')
     await expect(page.locator('.terminal-surface:not([hidden]) .xterm-rows')).not.toContainText('second-terminal')
 
@@ -1704,24 +1752,57 @@ test.describe('Prime Work desktop smoke', () => {
 
     await page.locator('.session-row').filter({ hasText: 'Hermetic desktop fixture' }).click()
     await expect(page.getByRole('tablist', { name: 'Terminal tabs' }).getByRole('tab')).toHaveCount(2)
-    await page.getByRole('tab', { name: /zsh 1/ }).click()
+    await page.getByRole('tab', { name: firstTabName }).click()
     await expect(page.locator('.terminal-surface:not([hidden]) .xterm-rows')).toContainText('first-terminal')
 
     const geometry = await page.evaluate(() => {
       const session = document.querySelector('.session-workspace')!.getBoundingClientRect()
-      const conversation = document.querySelector('.conversation-column')!.getBoundingClientRect()
-      const terminal = document.querySelector('.terminal-drawer')!.getBoundingClientRect()
+      const conversation = document.querySelector('.conversation-pane')!.getBoundingClientRect()
+      const compact = document.querySelector('.conversation-pane')!.classList.contains('conversation-pane--terminal-compact')
+      const terminalNode = document.querySelector('.terminal-drawer')!
+      const terminal = terminalNode.getBoundingClientRect()
+      const terminalView = terminalNode.querySelector('.terminal-views')!.getBoundingClientRect()
+      const terminalTabs = terminalNode.querySelector('.terminal-tabs')!.getBoundingClientRect()
+      const terminalActions = terminalNode.querySelector('.terminal-actions')!.getBoundingClientRect()
+      const composer = document.querySelector('.composer-wrap')!.getBoundingClientRect()
+      const composerBox = document.querySelector('.composer')!.getBoundingClientRect()
       const inspector = document.querySelector('.inspector')!.getBoundingClientRect()
       return {
+        terminalTop: terminal.top,
+        terminalBottom: terminal.bottom,
         terminalRight: terminal.right,
+        terminalViewBottom: terminalView.bottom,
+        terminalTabsTop: terminalTabs.top,
+        terminalActionsTop: terminalActions.top,
+        conversationTop: conversation.top,
         conversationRight: conversation.right,
         sessionTop: session.top,
         sessionBottom: session.bottom,
+        composerTop: composer.top,
+        composerBottom: composer.bottom,
+        composerHeight: composerBox.height,
+        composerWidth: composerBox.width,
+        conversationWidth: conversation.width,
+        terminalHeight: terminal.height,
+        conversationHeight: conversation.height,
+        compact,
         inspectorTop: inspector.top,
         inspectorBottom: inspector.bottom,
       }
     })
     expect(Math.abs(geometry.terminalRight - geometry.conversationRight)).toBeLessThanOrEqual(1)
+    expect(Math.abs(geometry.terminalTop - geometry.sessionTop)).toBeLessThanOrEqual(1)
+    expect(geometry.terminalBottom).toBeLessThan(geometry.conversationTop)
+    expect(geometry.terminalTabsTop).toBeGreaterThanOrEqual(geometry.terminalViewBottom - 1)
+    expect(geometry.terminalActionsTop).toBeGreaterThanOrEqual(geometry.terminalViewBottom - 1)
+    expect(geometry.composerTop).toBeGreaterThanOrEqual(geometry.terminalBottom)
+    if (geometry.compact) {
+      expect(geometry.composerHeight).toBeLessThanOrEqual(120)
+      expect(geometry.composerWidth / geometry.conversationWidth).toBeGreaterThan(0.9)
+      expect(geometry.conversationHeight).toBeLessThanOrEqual(180)
+      expect(geometry.terminalHeight).toBeGreaterThan(geometry.sessionBottom - geometry.sessionTop - 200)
+    }
+    expect(Math.abs(geometry.composerBottom - geometry.sessionBottom)).toBeLessThanOrEqual(18)
     expect(Math.abs(geometry.inspectorTop - geometry.sessionTop)).toBeLessThanOrEqual(1)
     expect(Math.abs(geometry.inspectorBottom - geometry.sessionBottom)).toBeLessThanOrEqual(1)
 

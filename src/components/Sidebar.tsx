@@ -45,6 +45,8 @@ export interface SidebarProps {
   cliPlugins?: readonly CodingCliPluginStatus[]
   terminalSessions?: Readonly<Record<string, readonly TerminalRestoreEntry[]>>
   pendingTerminalRestores?: ReadonlySet<string>
+  sessionHistoryExpanded?: boolean
+  onToggleSessionHistory?(): void
   updateState?: AppUpdateState
   onUpdateAction?(): void | Promise<void>
   onSelectHarness?(harness: HarnessId): void
@@ -199,10 +201,11 @@ async function copySessionUuid(id: string): Promise<void> {
   if (!copied) throw new Error('Copy is unavailable')
 }
 
-function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onManageCliPlugin, onRestoreTerminal, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, sessionHistoryExpanded, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onManageCliPlugin, onRestoreTerminal, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [visibleSessionLimits, setVisibleSessionLimits] = useState<Record<string, number>>({})
   const [searchOpen, setSearchOpen] = useState(false)
   const sidebarRef = useFocusTrap<HTMLElement>(overlay, onClose)
   const [projectMenu, setProjectMenu] = useState<string | null>(null)
@@ -212,9 +215,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const [archiveTarget, setArchiveTarget] = useState<SessionRecord | null>(null)
   const [removeTarget, setRemoveTarget] = useState<ProjectRecord | null>(null)
   const [confirmUpdate, setConfirmUpdate] = useState(false)
-  const sessionsByProject = useMemo(() => terminalSessions === undefined
-    ? indexSidebarSessions(projects, sessions).sessionsByProject
-    : new Map(projects.map((project) => [project.id, [] as SessionRecord[]])), [projects, sessions, terminalSessions])
+  const sessionsByProject = useMemo(() => indexSidebarSessions(projects, sessions).sessionsByProject, [projects, sessions])
   const cliPluginsById = useMemo(() => new Map(cliPlugins?.map((plugin) => [plugin.id, plugin])), [cliPlugins])
   const needsAttention = (session: SessionRecord) => {
     const signature = sessionAttentionSignature(session)
@@ -255,9 +256,9 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const normalized = query.trim().toLowerCase()
   const visibleProjects = useMemo(() => projects.filter((project) => !normalized
     || project.name.toLowerCase().includes(normalized)
-    || (terminalSessions === undefined
-      ? (sessionsByProject.get(project.id) ?? []).some((session) => session.title.toLowerCase().includes(normalized))
-      : (terminalSessions[project.id] ?? []).some((entry) => terminalAgentName(cliPluginsById, entry.agent).toLowerCase().includes(normalized)))), [projects, sessionsByProject, normalized, terminalSessions, cliPluginsById])
+    || (sessionsByProject.get(project.id) ?? []).some((session) => session.title.toLowerCase().includes(normalized))
+    || (terminalSessions?.[project.id] ?? []).some((entry) => terminalAgentName(cliPluginsById, entry.agent).toLowerCase().includes(normalized))),
+  [projects, sessionsByProject, normalized, terminalSessions, cliPluginsById])
 
   return (
     <aside ref={sidebarRef} className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
@@ -270,24 +271,12 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           <span className="brand-switcher__name"><strong>{cliPlugins ? 'AIO' : HARNESS_SHORT_NAMES[activeHarness]}</strong>{cliPlugins ? null : <small>Work</small>}</span>
         </div>
         <div className="sidebar__title-actions no-drag">
-          <IconButton label={t('sidebar.newSession.withShortcut', { shortcut: newSessionShortcut })} onClick={() => onNewSession()}><NotebookPen size={16} /></IconButton>
           <IconButton label={t('layout.hideSidebar', { shortcut: sidebarShortcut })} onClick={onClose}><PanelLeftClose size={16} /></IconButton>
         </div>
       </div>
 
       <nav className="sidebar__primary" aria-label={t('sidebar.nav.primaryAria')}>
         <button type="button" className="sidebar__new-session" title={t('sidebar.newSession.withShortcut', { shortcut: newSessionShortcut })} onClick={() => onNewSession()}><NotebookPen size={15} /><span>{t('sidebar.newSession')}</span><kbd>{newSessionShortcut}</kbd></button>
-        <button type="button" title={t('common.search')} onClick={() => { setSearchOpen((open) => !open); window.setTimeout(() => document.getElementById('session-search')?.focus(), 0) }} className={searchOpen ? 'is-active' : ''}><Search size={15} /><span>{t('common.search')}</span></button>
-        {searchOpen ? (
-          <div className="sidebar-search">
-            <Search size={13} />
-            <input id="session-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('sidebar.search.placeholder')} aria-label={t('sidebar.search.aria')} />
-            {query ? <button type="button" title={t('sidebar.search.clear')} aria-label={t('sidebar.search.clear')} onClick={() => setQuery('')}>×</button> : null}
-          </div>
-        ) : null}
-        <button type="button" title={t('nav.projects')} className={activeView === 'projects' ? 'is-active' : ''} onClick={() => onNavigate('projects')}><Folder size={15} /><span>{t('nav.projects')}</span></button>
-        <button type="button" title={t('nav.activity')} className={activeView === 'activity' ? 'is-active' : ''} onClick={() => onNavigate('activity')}><Cpu size={15} /><span>{t('nav.activity')}</span></button>
-        <button type="button" title={t('nav.capabilities')} className={activeView === 'plugins' ? 'is-active' : ''} onClick={() => onNavigate('plugins')}><PackageOpen size={15} /><span>{t('nav.capabilities')}</span></button>
       </nav>
 
       <div className="sidebar__scroll scroll-area">
@@ -299,15 +288,23 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           const projectTerminalSessions = (terminalSessions?.[project.id] ?? []).filter((entry) => !normalized
             || project.name.toLowerCase().includes(normalized)
             || terminalAgentName(cliPluginsById, entry.agent).toLowerCase().includes(normalized))
-          const isCollapsed = collapsed[project.id] ?? false
-          const running = terminalSessions === undefined && projectSessions.some((session) => session.status === 'running')
+          const controlledHistory = sessionHistoryExpanded !== undefined && project.id === activeProjectId
+          const isCollapsed = controlledHistory ? !sessionHistoryExpanded : collapsed[project.id] ?? false
+          const sessionLimit = visibleSessionLimits[project.id] ?? SIDEBAR_SESSION_LIMIT
+          const displayedSessions = projectSessions.slice(0, sessionLimit)
+          const remainingSessions = projectSessions.length - displayedSessions.length
+          const running = projectSessions.some((session) => session.status === 'running')
           return (
             <div className="project-group" key={project.id}>
               <div
                 className={`project-row ${activeProjectId === project.id && activeView === 'session' ? 'is-selected' : ''}`}
                 onContextMenu={(event) => { event.preventDefault(); setProjectMenu(project.id) }}
               >
-                <button className="project-row__collapse" type="button" aria-label={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} title={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} onClick={() => { setProjectMenu(null); setCollapsed((value) => ({ ...value, [project.id]: !isCollapsed })) }}>
+                <button className="project-row__collapse" type="button" aria-expanded={!isCollapsed} aria-label={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} title={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} onClick={() => {
+                  setProjectMenu(null)
+                  if (controlledHistory) onToggleSessionHistory?.()
+                  else setCollapsed((value) => ({ ...value, [project.id]: !isCollapsed }))
+                }}>
                   {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 </button>
                 <button className="project-row__main" type="button" onClick={() => { setProjectMenu(null); onSelectProject(project) }} title={project.path}>
@@ -320,7 +317,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
               </div>
               {!isCollapsed ? (
                 <div className="session-list">
-                  {terminalSessions !== undefined ? projectTerminalSessions.map((entry) => {
+                  {projectTerminalSessions.map((entry) => {
                     const pending = pendingTerminalRestores.has(entry.id)
                     const plugin = cliPluginsById.get(entry.agent)
                     const agentName = terminalAgentName(cliPluginsById, entry.agent)
@@ -337,11 +334,13 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                         </button>
                       </div>
                     </div>
-                  }) : boundedSidebarSessions(projectSessions).map((session) => (
+                  })}
+                  {controlledHistory && catalogLoading ? <div className="session-history-loading" role="status"><LoaderCircle className="spin" size={12}/>{t('sidebar.sessionHistory.loading')}</div> : null}
+                  {displayedSessions.map((session) => (
                     <div key={session.id} className={`session-row-wrap session-row-wrap--${session.status} ${needsAttention(session) ? 'has-attention' : ''} ${activeSessionId === session.id && activeView === 'session' ? 'is-selected' : ''}`}>
                       <button type="button" title={session.title} className="session-row" onClick={() => { setSessionMenu(null); onSelectSession(session) }} onContextMenu={(event) => { event.preventDefault(); setSessionMenu(session.id) }}>
-                        <SessionStatusMark status={session.status} attention={needsAttention(session)} />
-                        <span className="session-row__text"><span className="session-row__title">{session.title}</span><span className="session-row__meta">{session.status === 'running' ? t('sidebar.session.working') : session.status === 'waiting' ? t('sidebar.session.needsAttention') : session.status === 'complete' ? t('sidebar.status.finished') : formatRelative(session.updatedAt)}</span></span>
+                        {!controlledHistory || session.status !== 'idle' ? <SessionStatusMark status={session.status} attention={needsAttention(session)} /> : null}
+                        <span className="session-row__text"><span className="session-row__title">{session.title}</span>{controlledHistory ? null : <span className="session-row__meta">{session.status === 'running' ? t('sidebar.session.working') : session.status === 'waiting' ? t('sidebar.session.needsAttention') : session.status === 'complete' ? t('sidebar.status.finished') : formatRelative(session.updatedAt)}</span>}</span>
                       </button>
                       <IconButton
                         size="small"
@@ -359,7 +358,11 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                       {sessionMenu === session.id ? <div className="session-row__menu" aria-label={t('sidebar.session.optionsMenuAria')}><button type="button" onClick={() => { void copySessionUuid(session.id); setSessionMenu(null) }}><Copy size={12}/> {t('sidebar.session.copyUuid')}</button><button type="button" onClick={() => { setRenameTarget(session); setRenameValue(session.title); setSessionMenu(null) }}><SquarePen size={12}/> {t('common.rename')}</button></div> : null}
                     </div>
                   ))}
-                  {terminalSessions === undefined && projectSessions.length === 0 ? <button type="button" title={t('sidebar.project.newSessionIn', { name: project.name })} className="session-row session-row--empty" onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={12} /> {t('sidebar.newSession')}</button> : null}
+                  {remainingSessions > 0 ? <button type="button" className="session-list__show-more" onClick={() => setVisibleSessionLimits((current) => ({
+                    ...current,
+                    [project.id]: sessionLimit + SIDEBAR_SESSION_LIMIT,
+                  }))}>{t('sidebar.sessionHistory.showMore', { count: Math.min(SIDEBAR_SESSION_LIMIT, remainingSessions) })}</button> : null}
+                  {!catalogLoading && projectTerminalSessions.length === 0 && projectSessions.length === 0 ? <button type="button" title={t('sidebar.project.newSessionIn', { name: project.name })} className="session-row session-row--empty" onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={12} /> {t('sidebar.newSession')}</button> : null}
                 </div>
               ) : null}
             </div>
@@ -368,6 +371,23 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
       </div>
 
       <div className="sidebar__footer">
+        <nav className="sidebar__secondary" aria-label={t('sidebar.nav.secondaryAria')}>
+          <button type="button" title={t('common.search')} onClick={() => {
+            setSearchOpen(!searchOpen)
+            if (!searchOpen && activeProjectId && sessionHistoryExpanded === false) onToggleSessionHistory?.()
+            if (!searchOpen) window.setTimeout(() => document.getElementById('session-search')?.focus(), 0)
+          }} className={searchOpen ? 'is-active' : ''}><Search size={15} /><span>{t('common.search')}</span></button>
+          {searchOpen ? (
+            <div className="sidebar-search">
+              <Search size={13} />
+              <input id="session-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('sidebar.search.placeholder')} aria-label={t('sidebar.search.aria')} />
+              {query ? <button type="button" title={t('sidebar.search.clear')} aria-label={t('sidebar.search.clear')} onClick={() => setQuery('')}>×</button> : null}
+            </div>
+          ) : null}
+          <button type="button" title={t('nav.projects')} className={activeView === 'projects' ? 'is-active' : ''} onClick={() => onNavigate('projects')}><Folder size={15} /><span>{t('nav.projects')}</span></button>
+          <button type="button" title={t('nav.activity')} className={activeView === 'activity' ? 'is-active' : ''} onClick={() => onNavigate('activity')}><Cpu size={15} /><span>{t('nav.activity')}</span></button>
+          <button type="button" title={t('nav.plugins')} className={activeView === 'plugins' ? 'is-active' : ''} onClick={() => onNavigate('plugins')}><PackageOpen size={15} /><span>{t('nav.plugins')}</span></button>
+        </nav>
         <button type="button" title={t('sidebar.commands')} onClick={onOpenPalette}><Search size={15} /><span>{t('sidebar.commands')}</span><kbd>{commandsShortcut}</kbd></button>
         <button type="button" title={t('nav.skills')} className={activeView === 'skills' ? 'is-active' : ''} onClick={() => onNavigate('skills')}><WandSparkles size={15} /><span>{t('nav.skills')}</span></button>
         <div className="sidebar__footer-row">
@@ -412,6 +432,8 @@ export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps)
     && previous.cliPlugins === next.cliPlugins
     && previous.terminalSessions === next.terminalSessions
     && previous.pendingTerminalRestores === next.pendingTerminalRestores
+    && previous.sessionHistoryExpanded === next.sessionHistoryExpanded
+    && previous.onToggleSessionHistory === next.onToggleSessionHistory
     && previous.updateState === next.updateState
     && previous.onUpdateAction === next.onUpdateAction
     && previous.onSelectHarness === next.onSelectHarness

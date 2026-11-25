@@ -11,6 +11,17 @@ export interface CodingSession {
   revision: number
 }
 
+export interface CodingSessionSummary {
+  id: string
+  provider: CodingProvider
+  cwd: string
+  status: CodingSession['status']
+  error?: string
+  progress?: CodingSession['progress']
+  revision: number
+  title: string
+}
+
 /** Lightweight append-only assistant text update between full session snapshots. */
 export interface CodingDelta {
   id: string

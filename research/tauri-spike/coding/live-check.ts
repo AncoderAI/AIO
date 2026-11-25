@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
@@ -13,17 +14,18 @@ if (!codex || !claude || ![codex, claude].every((path) => path === '-' || isAbso
 async function smoke(executable: string, runner: typeof runCodex, marker: string) {
   const cwd = await mkdtemp(join(tmpdir(), 'aio-cli-live-'))
   try {
+    execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'ignore' })
     const common = { executable, cwd, onDelta: () => undefined }
     const first = await runner({
       ...common,
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(180_000),
       prompt: 'For this connectivity test, reply using only this marker and do not use tools: ' + marker,
     })
     assert.ok(first.text.includes(marker), 'First reply did not contain its test marker')
     const resumed = await runner({
       ...common,
       nativeId: first.nativeId,
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(180_000),
       prompt: 'Repeat the exact marker you sent in the previous response. Do not use tools.',
     })
     assert.equal(resumed.nativeId, first.nativeId)

@@ -71,7 +71,7 @@ async function click(element: Element) {
 describe('bootstrap startup', () => {
   const otherProject = { ...ompProject, id: 'other', path: '/other', primaryFolder: '/other', folders: ['/other'] }
 
-  it('loads only the active project and its session titles after settings are ready', async () => {
+  it('loads the current project at startup and requests titles only when history opens', async () => {
     const summaries = deferred<SessionRecord[]>()
     const listInitial = vi.fn(async () => [ompProject, otherProject])
     const listProjects = vi.fn(async () => [ompProject, otherProject])
@@ -91,11 +91,11 @@ describe('bootstrap startup', () => {
     })
     const reportError = vi.fn()
 
-    function BootstrapProbe({ ready }: { ready: boolean }) {
+    function BootstrapProbe({ ready, expanded = false }: { ready: boolean; expanded?: boolean }) {
       const [projects, setProjects] = useState<ProjectRecord[]>([])
       const [sessions, setSessions] = useState<SessionRecord[]>([])
       const { workspaceReady, initialized } = useBootstrap({
-        bridge, ready, activeProject: projects[0], setProjects, setSessions, workspaceRef, activateWorkspace, reportError,
+        bridge, ready, activeProject: projects[0], loadSessionCatalog: expanded, setProjects, setSessions, workspaceRef, activateWorkspace, reportError,
       })
       return <output>{String(workspaceReady)} {String(initialized)} {projects.map((project) => project.name).join(',')} {sessions.map((session) => session.title).join(',')}</output>
     }
@@ -105,8 +105,12 @@ describe('bootstrap startup', () => {
     expect(listSessions).not.toHaveBeenCalled()
     await act(async () => root.render(<BootstrapProbe ready />))
     expect(listInitial).toHaveBeenCalledExactlyOnceWith('omp', true)
-    expect(listSessions).toHaveBeenCalledExactlyOnceWith('/omp', true, 'omp')
+    expect(listSessions).not.toHaveBeenCalled()
     expect(listProjects).not.toHaveBeenCalled()
+    expect(container.textContent?.trim()).toBe('true true OMP project')
+
+    await act(async () => root.render(<BootstrapProbe ready expanded />))
+    expect(listSessions).toHaveBeenCalledExactlyOnceWith('/omp', true, 'omp')
     expect(container.textContent?.trim()).toBe('true false OMP project')
 
     await act(async () => summaries.resolve([ompSession]))

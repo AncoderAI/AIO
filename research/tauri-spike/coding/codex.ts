@@ -179,7 +179,7 @@ export function createCodexRunner(options: { maxRuntimes?: number; idleMs?: numb
 }
 
 function spawnClient(executable: string, cwd: string): CodexRpcClient {
-  const child = spawn(executable, ['app-server', '--listen', 'stdio://'], {
+  const child = spawn(executable, ['app-server', '--disable', 'unbounded_connection_retries', '--listen', 'stdio://'], {
     cwd,
     env: sanitizedEnvironment(),
     shell: false,

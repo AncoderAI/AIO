@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
-import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession } from '../../../src/types/coding'
+import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
 import type { TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
+import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
 import type { CodingReceipt, CodingTurn } from './types'
 
 const MAX_SESSIONS = 200
@@ -96,6 +97,7 @@ export class CodingCliService {
   private readonly run: Record<CodingProvider, CodingRunner>
   private readonly pools: RunnerPool[] = []
   private writeQueue = Promise.resolve()
+  private restoreRequest?: Promise<void>
   private closing = false
 
   constructor(
@@ -123,6 +125,11 @@ export class CodingCliService {
   }
 
   async restore(): Promise<void> {
+    this.restoreRequest ??= this.loadStoredSessions()
+    return this.restoreRequest
+  }
+
+  private async loadStoredSessions(): Promise<void> {
     let raw: string
     try {
       if ((await stat(this.file)).size > MAX_PROFILE_BYTES) throw new Error('Coding CLI history exceeds its size limit')
@@ -160,7 +167,39 @@ export class CodingCliService {
 
   async list(path: unknown): Promise<CodingSession[]> {
     const cwd = await this.requireCwd(path)
+    await this.restore()
     return [...this.sessions.values()].filter((session) => session.cwd === cwd).reverse().map(snapshot)
+  }
+
+  async listSummaries(path: unknown, providerValue: unknown): Promise<CodingSessionSummary[]> {
+    const cwd = await this.requireCwd(path)
+    if (!isProvider(providerValue)) throw new TypeError('Invalid coding CLI provider')
+    await this.restore()
+    return [...this.sessions.values()]
+      .filter((session) => session.cwd === cwd && session.provider === providerValue)
+      .reverse()
+      .map((session) => {
+        const firstPrompt = session.messages.find((message) => message.role === 'user')?.text ?? ''
+        return {
+          id: session.id,
+          provider: session.provider,
+          cwd: session.cwd,
+          status: session.status,
+          ...(session.error === undefined ? {} : { error: session.error }),
+          ...(session.progress === undefined ? {} : { progress: session.progress }),
+          revision: session.revision,
+          title: summarizeCodingTask(firstPrompt) || 'Conversation',
+        }
+      })
+  }
+
+  async read(path: unknown, idValue: unknown): Promise<CodingSession> {
+    const cwd = await this.requireCwd(path)
+    const id = requireString(idValue, 'coding session id', { min: 1, max: 128 })
+    await this.restore()
+    const session = this.sessions.get(id)
+    if (!session || session.cwd !== cwd) throw new Error('Coding session was not found')
+    return snapshot(session)
   }
 
   async send(request: unknown, onAdmitted?: (session: CodingSession) => void): Promise<CodingSession> {
@@ -172,6 +211,7 @@ export class CodingCliService {
     const cwd = await this.requireCwd(request.cwd)
     const executable = await this.resolveExecutable(provider)
     if (!executable) throw new Error(provider === 'codex' ? 'Codex CLI is not installed' : 'Claude Code CLI is not installed')
+    await this.restore()
     const id = request.sessionId === undefined || request.sessionId === null
       ? randomUUID()
       : requireString(request.sessionId, 'session id', { min: 1, max: 128 })

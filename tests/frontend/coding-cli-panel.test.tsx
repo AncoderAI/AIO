@@ -37,7 +37,6 @@ describe('CodingCliPanel', () => {
     const invoke = vi.fn(async (_command: string, input?: Record<string, unknown>) => {
       const channel = input?.channel
       if (channel === 'coding:status') return { claude: { available: true }, codex: { available: false } }
-      if (channel === 'coding:list') return [{ id: 'previous', provider: 'claude', cwd: 'C:\\Project', status: 'idle', revision: 4, messages: [{ role: 'assistant', text: 'previous result' }] }]
       if (channel === 'coding:send') {
         if (++sendCount > 1) throw new Error('Project authorization failed')
         return sendResult
@@ -74,14 +73,14 @@ describe('CodingCliPanel', () => {
     await act(async () => options[1].click())
     expect(launch).toHaveBeenLastCalledWith('claude')
     expect(document.querySelector('.coding-cli-composer [data-testid="coding-runtime-select"]')?.previousElementSibling?.getAttribute('aria-label')).toBe('New conversation')
-    expect(container.textContent).toContain('Start a new conversation')
+    expect(container.querySelector('.coding-cli-panel__header select')).toBeNull()
+    expect(container.textContent).not.toContain('Start a new conversation')
     expect(container.textContent).not.toContain('previous result')
-    const sessionPicker = document.querySelector<HTMLSelectElement>('.coding-cli-panel__header select')!
-    await act(async () => { sessionPicker.value = 'previous'; sessionPicker.dispatchEvent(new Event('change', { bubbles: true })) })
-    expect(container.textContent).toContain('previous result')
+    expect(invoke.mock.calls.some((call) => call[1]?.channel === 'coding:list-summaries')).toBe(false)
+    expect(document.querySelector('.coding-cli-panel__header select')).toBeNull()
+    expect(invoke.mock.calls.filter((call) => call[1]?.channel === 'coding:list-summaries')).toHaveLength(0)
     await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="New conversation"]')!.click())
     expect(launch).toHaveBeenLastCalledWith('claude', true)
-    expect(sessionPicker.value).toBe('')
     expect(container.textContent).not.toContain('previous result')
     const textarea = document.querySelector<HTMLTextAreaElement>('.coding-cli-composer textarea')!
     await act(async () => {
@@ -180,6 +179,20 @@ describe('CodingCliPanel', () => {
     expect(container.textContent).toContain('Install or enable a coding agent')
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="manage-coding-plugins"]')?.click())
     expect(manage).toHaveBeenCalledOnce()
+  })
+
+  it('does not request previous conversation history', async () => {
+    const invoke = vi.fn(async (_command: string, input?: Record<string, unknown>) => {
+      if (input?.channel === 'coding:status') return { claude: { available: true }, codex: { available: true } }
+      throw new Error(`Unexpected channel ${String(input?.channel)}`)
+    })
+    ;(window as typeof window & { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke }, event: { listen: vi.fn(async () => () => undefined) },
+    }
+    await act(async () => root.render(<I18nProvider preference="en"><CodingCliPanel cwd="C:/project" selected="claude"
+      onSelect={vi.fn()} renderOmp={(picker, visible) => <div hidden={!visible}>{picker}</div>} onError={vi.fn()} /></I18nProvider>))
+    expect(container.querySelector('.coding-cli-panel__header select')).toBeNull()
+    expect(invoke.mock.calls.some((call) => call[1]?.channel === 'coding:list-summaries')).toBe(false)
   })
 
   it('manages installation and enablement without hiding missing CLI guidance', async () => {

@@ -18,7 +18,6 @@ interface UseBootstrapOptions {
   setProjects: React.Dispatch<React.SetStateAction<ProjectRecord[]>>
   setSessions: React.Dispatch<React.SetStateAction<SessionRecord[]>>
   activeProject?: ProjectRecord
-  recentProjectLimit?: number
   loadSessionCatalog?: boolean
   workspaceRef: React.RefObject<WorkspaceSnapshot>
   activateWorkspace(project?: ProjectRecord): number
@@ -118,7 +117,6 @@ export function useBootstrap({
   setProjects,
   setSessions,
   activeProject,
-  recentProjectLimit,
   loadSessionCatalog = true,
   workspaceRef,
   activateWorkspace,
@@ -152,12 +150,10 @@ export function useBootstrap({
     }
     let cancelled = false
     const startupGeneration = workspaceRef.current.generation
-    const request = (recentProjectLimit === undefined
-      ? bridge.projects.listInitial?.(harness, true)
-      : bridge.projects.listInitial?.(harness, true, recentProjectLimit)) ?? bridge.projects.list(harness)
+    const request = bridge.projects.listInitial?.(harness, true) ?? bridge.projects.list(harness)
     void request.then((records) => {
       if (cancelled || workspaceRef.current.generation !== startupGeneration) return
-      const initial = records.slice(0, recentProjectLimit ?? 1)
+      const initial = records.slice(0, 1)
       setProjects(initial)
       activateWorkspace(initial[0])
     }).catch((error) => {
@@ -169,7 +165,7 @@ export function useBootstrap({
       if (!cancelled) setMeta(value)
     }).catch((error) => { if (!cancelled) reportError(error) })
     return () => { cancelled = true }
-  }, [activateWorkspace, bridge, harness, onHarnessSwitch, ready, recentProjectLimit, reportError, setProjects, workspaceRef])
+  }, [activateWorkspace, bridge, harness, onHarnessSwitch, ready, reportError, setProjects, workspaceRef])
 
   useEffect(() => {
     setInitialized(workspaceReady)

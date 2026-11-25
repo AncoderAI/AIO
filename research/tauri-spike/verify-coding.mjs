@@ -28,7 +28,7 @@ await esbuild.build({
 const compiled = tests.map((name) => join(output, name.replace(/\.ts$/, '.cjs')))
 const result = spawnSync(process.execPath,
   live ? [...compiled, ...cliPaths] : ['--test', ...compiled],
-  { stdio: 'inherit', timeout: live ? 145_000 : 90_000, windowsHide: true })
+  { stdio: 'inherit', timeout: live ? 225_000 : 90_000, windowsHide: true })
 if (result.error) throw result.error
 process.exitCode = result.status ?? 1
 if (!live && process.exitCode === 0) {

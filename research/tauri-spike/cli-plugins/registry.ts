@@ -98,10 +98,11 @@ export class CodingCliPluginRegistry {
     private readonly detect: (id: TerminalAgent) => Promise<string | null | undefined>,
   ) {}
 
-  async initialize(existingIds: TerminalAgent[]): Promise<CodingCliPluginStatus[]> {
-    const ids = [...new Set(existingIds.map(pluginId))]
+  async initialize(existingIds: TerminalAgent[] | (() => Promise<TerminalAgent[]>)): Promise<CodingCliPluginStatus[]> {
     return this.serial(async () => {
       if (this.stateExists) return this.statuses()
+      const detected = typeof existingIds === 'function' ? await existingIds() : existingIds
+      const ids = [...new Set(detected.map(pluginId))]
       const draft = structuredClone(this.state)
       for (const id of ids) {
         await this.installPackage(id)

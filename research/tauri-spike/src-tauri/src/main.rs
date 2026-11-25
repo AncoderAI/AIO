@@ -63,6 +63,19 @@ struct UiSmoke(bool);
 struct SmokeDrop(Mutex<Option<Vec<PathBuf>>>);
 
 #[tauri::command]
+fn set_title_bar_theme(window: tauri::WebviewWindow, theme: String) -> Result<bool, String> {
+    let theme = match theme.as_str() {
+        "light" => tauri::Theme::Light,
+        "dark" => tauri::Theme::Dark,
+        _ => return Err("Invalid title bar theme".into()),
+    };
+    window
+        .set_theme(Some(theme))
+        .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
 fn desktop_ui_drop(app: tauri::AppHandle) -> Result<(), String> {
     let paths = app
         .state::<SmokeDrop>()
@@ -507,12 +520,13 @@ fn main() {
                                     && !document.querySelector('#sidecar, #pty, #show, #hide')) {
                                     const [meta, settings, projects, runtimes] = await Promise.all([
                                         window.prime.app.getMeta(), window.prime.settings.get(),
-                                        window.prime.projects.listInitial('omp', true, 10),
+                                        window.prime.projects.listInitial('omp', true),
                                         window.prime.agent.list(),
                                     ]);
                                     const restoreEntries = await window.prime.terminal.listRestorable(projects.map(({ id }) => id));
                                     passed = meta.platform === 'win32' && settings.activeHarness === 'omp'
-                                        && Array.isArray(projects) && projects.length <= 10 && Array.isArray(runtimes)
+                                        && Array.isArray(projects) && projects.length <= 1 && Array.isArray(runtimes)
+                                        && document.querySelectorAll('.sidebar .project-row').length <= 1
                                         && restoreEntries !== null && typeof restoreEntries === 'object'
                                         && !document.querySelector('.sidebar .session-row__archive');
                                     const noHarnessClose = document.querySelector('.modal[role="dialog"] .modal__header button');
@@ -918,6 +932,7 @@ fn main() {
             set_preview,
             check_pty,
             workbench::desktop_request,
+            set_title_bar_theme,
             desktop_ui_ready,
             desktop_ui_drop
         ])

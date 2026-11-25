@@ -6,8 +6,20 @@ export const INSPECTOR_DEFAULT = 520
 export const CHAT_MIN = 360
 export const TERMINAL_MIN = 170
 export const TERMINAL_DEFAULT = 310
+export const TERMINAL_COMPACT_CHAT_HEIGHT = 100
 export const WORKSPACE_ROW_MIN = 220
 export const SMALLEST_LAYOUT_BREAKPOINT = 720
+
+export function compactTerminalHeight(workspace: HTMLElement): number {
+  const conversation = workspace.querySelector<HTMLElement>('.conversation-pane--terminal-compact')
+  const composer = [...workspace.querySelectorAll<HTMLElement>('.composer-wrap, .coding-cli-composer')]
+    .find((element) => element.getClientRects().length > 0)
+  const conversationHeight = conversation && composer
+    ? Math.ceil(Math.max(TERMINAL_COMPACT_CHAT_HEIGHT, conversation.getBoundingClientRect().bottom - composer.getBoundingClientRect().top + 12))
+    : TERMINAL_COMPACT_CHAT_HEIGHT
+  conversation?.style.setProperty('--terminal-compact-height', `${conversationHeight}px`)
+  return Math.max(TERMINAL_MIN, workspace.clientHeight - conversationHeight)
+}
 
 const readPanelSize = (key: string, fallback: number) => {
   if (typeof window === 'undefined') return fallback
@@ -21,6 +33,7 @@ interface UsePanelLayoutOptions {
   setInspectorOpen(value: boolean): void
   closeSmallestPanels(patch: { sidebarOpen?: false; inspectorOpen?: false }): void
   terminalOpen: boolean
+  terminalCompact: boolean
   view: WorkspaceView
 }
 
@@ -30,6 +43,7 @@ export function usePanelLayout({
   setInspectorOpen,
   closeSmallestPanels,
   terminalOpen,
+  terminalCompact,
   view,
 }: UsePanelLayoutOptions) {
   const [compactLayout, setCompactLayout] = useState(() => window.matchMedia('(max-width: 980px)').matches)
@@ -99,14 +113,17 @@ export function usePanelLayout({
       if (!window.matchMedia('(max-width: 980px)').matches) {
         setInspectorMax(Math.max(INSPECTOR_MIN, row.clientWidth - CHAT_MIN))
       }
-      setTerminalMax(Math.max(TERMINAL_MIN, workspace.clientHeight - WORKSPACE_ROW_MIN))
+      const maxHeight = terminalCompact && view === 'session'
+        ? compactTerminalHeight(workspace)
+        : workspace.clientHeight - WORKSPACE_ROW_MIN
+      setTerminalMax(Math.max(TERMINAL_MIN, maxHeight))
     }
     syncBounds()
     const observer = new ResizeObserver(syncBounds)
     observer.observe(row)
     observer.observe(workspace)
     return () => observer.disconnect()
-  }, [inspectorOpen, terminalOpen, view])
+  }, [inspectorOpen, terminalCompact, terminalOpen, view])
 
   useEffect(() => setInspectorWidth((value) => Math.min(inspectorMax, Math.max(INSPECTOR_MIN, value))), [inspectorMax])
   useEffect(() => setTerminalHeight((value) => Math.min(terminalMax, Math.max(TERMINAL_MIN, value))), [terminalMax])

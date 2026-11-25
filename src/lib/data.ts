@@ -15,7 +15,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ompApprovalMode: 'inherit',
   onboardingCompleted: false,
   sidebarOpen: true,
-  inspectorOpen: true,
+  inspectorOpen: false,
   showFileChangesPopup: true,
   keepRunningInBackground: false,
   launchAtLogin: false,

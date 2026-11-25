@@ -156,6 +156,9 @@ function domainApi(domain: DesktopDomain): object {
       if (domain === 'app' && property === 'onOpenFolder') {
         return (callback: () => void) => subscribe('app:open-folder', callback, true)
       }
+      if (domain === 'app' && property === 'setTitleBarTheme') {
+        return (theme: 'light' | 'dark') => tauri.core.invoke('set_title_bar_theme', { theme })
+      }
       if (domain === 'diagnostics' && property === 'log') return () => undefined
       const eventName = eventMethods.get(domain + '.' + property)
       if (eventName) {

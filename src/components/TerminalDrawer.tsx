@@ -228,7 +228,8 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       // Include a CJK face. The IME composition view copies this family; a Latin-only
       // stack makes the preedit wider than the cells and the Chinese glyphs clip.
       fontFamily: '"Cascadia Mono", Consolas, "Microsoft YaHei Mono", "Microsoft YaHei", "PingFang SC", monospace',
-      fontSize: 16,
+      // xterm uses CSS pixels: 11pt is about 14.67px at 96dpi.
+      fontSize: 15,
       lineHeight: 1.35,
       scrollback: 5000,
       allowProposedApi: false,
@@ -484,32 +485,6 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
 
   return (
     <section className={`terminal-drawer ${maximized ? 'is-maximized' : ''}`} aria-label={t('terminal.aria.section')} hidden={!visible}>
-      {!maximized ? <ResizeHandle orientation="horizontal" label={t('terminal.resize.label')} value={height} min={minHeight} max={maxHeight} defaultValue={defaultHeight} onChange={onHeightChange} /> : null}
-      <div className="terminal-toolbar">
-        <div className="terminal-tabs" role="tablist" aria-label={t('terminal.tabs.aria')}>
-          {tabs.map((tab) => (
-            <div className={`terminal-tab ${tab.id === activeTabId ? 'is-active' : ''}`} key={tab.id}>
-              <button type="button" role="tab" aria-selected={tab.id === activeTabId} onClick={() => {
-                if (activeTabId === tab.id) viewRefs.current.get(tab.id)?.focus()
-                else setActiveTabId(tab.id)
-              }}>
-                <TerminalIcon size={14}/>
-                <span>{tab.shellName} {tab.number}</span>
-                <span className={`terminal-live-dot ${tab.connected ? 'is-connected' : ''}`}/>
-              </button>
-              <button type="button" className="terminal-tab__close" aria-label={t('terminal.tab.close', { number: tab.number })} onClick={() => closeTerminal(tab.id)}><X size={11}/></button>
-            </div>
-          ))}
-          <IconButton label={t('terminal.new')} size="small" onClick={() => { void addTerminal() }}><Plus size={14}/></IconButton>
-        </div>
-        <div className="terminal-actions">
-          <span className="terminal-cwd" title={cwd}>{cwd?.split(/[\\/]/).at(-1) ?? t('terminal.noProject')}</span>
-          <IconButton label={t('terminal.clear')} onClick={() => viewRefs.current.get(activeTabId)?.clear()}><Trash2 size={13}/></IconButton>
-          <IconButton label={maximized ? t('terminal.restore') : t('terminal.maximize')} onClick={() => setMaximized((value) => !value)}>{maximized ? <Minimize2 size={13}/> : <Maximize2 size={13}/>}</IconButton>
-          <IconButton label={t('terminal.hide')} onClick={onHide}><ChevronDown size={14}/></IconButton>
-          <IconButton label={t('terminal.close')} onClick={() => closeTerminal(activeTabId)}><X size={14}/></IconButton>
-        </div>
-      </div>
       <div className="terminal-views">
         {tabs.map((tab) => (
           <TerminalView
@@ -534,6 +509,31 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
           />
         ))}
       </div>
+      <div className="terminal-control-bar">
+        <div className="terminal-tabs" role="tablist" aria-label={t('terminal.tabs.aria')}>
+        {tabs.map((tab) => (
+          <div className={`terminal-tab ${tab.id === activeTabId ? 'is-active' : ''}`} key={tab.id}>
+            <button type="button" role="tab" aria-selected={tab.id === activeTabId} onClick={() => {
+              if (activeTabId === tab.id) viewRefs.current.get(tab.id)?.focus()
+              else setActiveTabId(tab.id)
+            }}>
+              <TerminalIcon size={14}/>
+              <span>{tab.shellName} {tab.number}</span>
+              <span className={`terminal-live-dot ${tab.connected ? 'is-connected' : ''}`}/>
+            </button>
+            <button type="button" className="terminal-tab__close" aria-label={t('terminal.tab.close', { number: tab.number })} onClick={() => closeTerminal(tab.id)}><X size={11}/></button>
+          </div>
+        ))}
+        <IconButton label={t('terminal.new')} size="small" onClick={() => { void addTerminal() }}><Plus size={14}/></IconButton>
+        </div>
+        <div className="terminal-actions">
+          <IconButton label={t('terminal.clear')} onClick={() => viewRefs.current.get(activeTabId)?.clear()}><Trash2 size={13}/></IconButton>
+          <IconButton label={maximized ? t('terminal.restore') : t('terminal.maximize')} onClick={() => setMaximized((value) => !value)}>{maximized ? <Minimize2 size={13}/> : <Maximize2 size={13}/>}</IconButton>
+          <IconButton label={t('terminal.hide')} onClick={onHide}><ChevronDown size={14}/></IconButton>
+          <IconButton label={t('terminal.close')} onClick={() => closeTerminal(activeTabId)}><X size={14}/></IconButton>
+        </div>
+      </div>
+      {!maximized ? <ResizeHandle orientation="horizontal" inverted label={t('terminal.resize.label')} value={height} min={minHeight} max={maxHeight} defaultValue={defaultHeight} onChange={onHeightChange} /> : null}
     </section>
   )
 })

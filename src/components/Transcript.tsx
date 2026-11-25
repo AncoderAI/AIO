@@ -55,6 +55,7 @@ interface TranscriptProps {
   onOpenSessionReference?(sessionId: string, harness: HarnessId): void
   /** Discovered skills used for best-effort skill-hit detection on completed assistant turns. */
   skills?: SkillRecord[]
+  showWelcome?: boolean
 }
 
 
@@ -84,7 +85,7 @@ function ActiveAssistantMessage({ message, harness, showReasoning, showTools }: 
 
 
 
-export function Transcript({ messages, git, harness = 'omp', loading, active = false, showReasoning = true, showTools = true, onOpenChanges, onSuggestion, suggestionsDisabled, showPinnedChanges = true, bottomDockHasChanges = false, queuedMessageCount = 0, onOpenSessionReference, skills = [] }: TranscriptProps) {
+export function Transcript({ messages, git, harness = 'omp', loading, active = false, showReasoning = true, showTools = true, onOpenChanges, onSuggestion, suggestionsDisabled, showPinnedChanges = true, bottomDockHasChanges = false, queuedMessageCount = 0, onOpenSessionReference, skills = [], showWelcome = true }: TranscriptProps) {
   const { t } = useI18n()
   const groupedMessages = useMemo(() => coalesceAssistantTurns(messages), [messages])
   const { announcement, hiddenCount, scrollRef, showEarlier, updatePinnedState, visibleMessages } = useTranscriptScroll(groupedMessages)
@@ -102,7 +103,7 @@ export function Transcript({ messages, git, harness = 'omp', loading, active = f
       <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
       <div className="transcript__inner">
         {loading ? <div className="transcript-loading"><LoaderCircle className="spin" size={16} /> {t('transcript.loadingSession')}</div> : null}
-        {!loading && messages.length === 0 ? <div className="session-welcome">
+        {!loading && messages.length === 0 && showWelcome ? <div className="session-welcome">
           <AssistantMark harness={harness} size={34} />
           <h1>{t('transcript.welcome.title')}</h1>
           <p>{t('transcript.welcome.description', { name: HARNESS_SHORT_NAMES[harness] })}</p>

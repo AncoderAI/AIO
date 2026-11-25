@@ -151,7 +151,7 @@ describe('settings queue reconciliation', () => {
       firstMutation = state.updateSettings({ sidebarOpen: false })
       secondMutation = state.updateSettings({ terminalOpen: true })
     })
-    expect([state.sidebarOpen, state.inspectorOpen, state.terminalOpen]).toEqual([false, true, true])
+    expect([state.sidebarOpen, state.inspectorOpen, state.terminalOpen]).toEqual([false, false, true])
 
     const saved = { ...DEFAULT_SETTINGS, sidebarOpen: false, inspectorOpen: false, terminalOpen: false }
     await act(async () => { first.resolve(saved); await firstMutation })

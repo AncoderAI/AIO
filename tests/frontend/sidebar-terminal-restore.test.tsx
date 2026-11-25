@@ -60,11 +60,11 @@ describe('sidebar terminal restoration', () => {
       )
     })
 
-    expect(container.querySelectorAll('.session-row-wrap')).toHaveLength(3)
+    expect(container.querySelectorAll('.session-row-wrap')).toHaveLength(4)
     expect(container.textContent).toContain('OMP')
     expect(container.textContent).toContain('Claude Code')
     expect(container.textContent).toContain('Codex')
-    expect(container.textContent).not.toContain('Old conversation')
+    expect(container.textContent).toContain('Old conversation')
     expect(container.textContent).not.toContain('New session in')
 
     const resume = [...container.querySelectorAll<HTMLButtonElement>('.session-row-wrap button')]
@@ -118,6 +118,83 @@ describe('sidebar terminal restoration', () => {
     await act(async () => manage?.click())
     expect(onManageCliPlugin).toHaveBeenCalledWith('claude')
     expect(onRestoreTerminal).not.toHaveBeenCalled()
+  })
+
+  it('controls current-project history expansion, loads titles in batches, and keeps restore rows visible', async () => {
+    const onToggleSessionHistory = vi.fn()
+    const conversations = Array.from({ length: 10 }, (_, index): SessionRecord => ({
+      ...oldSession,
+      id: `conversation-${index}`,
+      filePath: `/sessions/conversation-${index}.jsonl`,
+      title: `Conversation ${index}`,
+      createdAt: `2026-01-${String(index + 1).padStart(2, '0')}T00:00:00.000Z`,
+      updatedAt: `2026-01-${String(index + 1).padStart(2, '0')}T00:00:00.000Z`,
+    }))
+    const props = {
+      projects: [firstProject],
+      sessions: conversations,
+      activeProjectId: firstProject.id,
+      activeView: 'session' as const,
+      terminalSessions: { [firstProject.id]: [omp] },
+      onToggleSessionHistory,
+      onSelectProject: noop,
+      onSelectSession: noop,
+      onNavigate: noop,
+      onNewSession: noop,
+      onAddProject: noop,
+      onRemoveProject: noop,
+      onClose: noop,
+      onOpenPalette: noop,
+      onRenameSession: async () => undefined,
+      onArchiveSession: async () => undefined,
+    }
+
+    await act(async () => { root.render(<Sidebar {...props} sessionHistoryExpanded={false} />) })
+    expect(container.textContent).not.toContain('Conversation 9')
+    await act(async () => container.querySelector<HTMLButtonElement>('.project-row__collapse')?.click())
+    expect(onToggleSessionHistory).toHaveBeenCalledOnce()
+
+    await act(async () => { root.render(<Sidebar {...props} sessionHistoryExpanded catalogLoading />) })
+    expect(container.textContent).toContain('OMP')
+    expect(container.textContent).toContain('Loading conversation titles')
+    expect(container.querySelectorAll('.session-row-wrap')).toHaveLength(8)
+    expect(container.textContent).toContain('Conversation 9')
+    expect(container.textContent).not.toContain('Finished')
+    expect(container.textContent).not.toContain('ago')
+
+    const showMore = [...container.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent === 'Show 3 more conversations')
+    expect(showMore).toBeDefined()
+    await act(async () => showMore?.click())
+    expect(container.querySelectorAll('.session-row-wrap')).toHaveLength(11)
+    expect(container.textContent).not.toContain('Show 3 more conversations')
+  })
+
+  it('searches every loaded title before applying the visible-row limit', async () => {
+    const conversations = Array.from({ length: 20 }, (_, index): SessionRecord => ({
+      ...oldSession,
+      id: `search-${index}`,
+      filePath: `/sessions/search-${index}.jsonl`,
+      title: index === 19 ? 'Needle conversation' : `Ordinary conversation ${index}`,
+    }))
+    await act(async () => {
+      root.render(
+        <Sidebar
+          projects={[firstProject]} sessions={conversations} activeProjectId={firstProject.id} activeView="session" sessionHistoryExpanded
+          onToggleSessionHistory={noop}
+          onSelectProject={noop} onSelectSession={noop} onNavigate={noop} onNewSession={noop} onAddProject={noop} onRemoveProject={noop}
+          onClose={noop} onOpenPalette={noop} onRenameSession={async () => undefined} onArchiveSession={async () => undefined}
+        />,
+      )
+    })
+    await act(async () => container.querySelector<HTMLButtonElement>('button[title="Search"]')?.click())
+    const search = container.querySelector<HTMLInputElement>('#session-search')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'needle')
+      search?.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(container.querySelectorAll('.session-row-wrap')).toHaveLength(1)
+    expect(container.textContent).toContain('Needle conversation')
   })
 })
 

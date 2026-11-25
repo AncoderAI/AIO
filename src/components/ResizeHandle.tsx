@@ -11,12 +11,13 @@ interface ResizeHandleProps {
   min: number
   max: number
   defaultValue: number
+  inverted?: boolean
   onChange(value: number): void
 }
 
 const clamp = (value: number, min: number, max: number) => Math.round(Math.min(Math.max(min, max), Math.max(min, value)))
 
-export function ResizeHandle({ orientation, label, value, min, max, defaultValue, onChange }: ResizeHandleProps) {
+export function ResizeHandle({ orientation, label, value, min, max, defaultValue, inverted = false, onChange }: ResizeHandleProps) {
   const { t } = useI18n()
   const cleanupRef = useRef<(() => void) | null>(null)
   const safeMax = Math.max(min, max)
@@ -31,8 +32,8 @@ export function ResizeHandle({ orientation, label, value, min, max, defaultValue
     if (event.key === 'End') next = safeMax
     if (orientation === 'vertical' && event.key === 'ArrowLeft') next = value + step
     if (orientation === 'vertical' && event.key === 'ArrowRight') next = value - step
-    if (orientation === 'horizontal' && event.key === 'ArrowUp') next = value + step
-    if (orientation === 'horizontal' && event.key === 'ArrowDown') next = value - step
+    if (orientation === 'horizontal' && event.key === 'ArrowUp') next = value + (inverted ? -step : step)
+    if (orientation === 'horizontal' && event.key === 'ArrowDown') next = value + (inverted ? step : -step)
     if (next === undefined) return
     event.preventDefault()
     onChange(clamp(next, min, safeMax))
@@ -56,7 +57,8 @@ export function ResizeHandle({ orientation, label, value, min, max, defaultValue
     const move = (moveEvent: PointerEvent) => {
       if (moveEvent.pointerId !== pointerId) return
       moveEvent.preventDefault()
-      latestValue = clamp(startValue - (readCoordinate(moveEvent) - startCoordinate), min, safeMax)
+      const direction = inverted ? 1 : -1
+      latestValue = clamp(startValue + direction * (readCoordinate(moveEvent) - startCoordinate), min, safeMax)
       workspace?.style.setProperty(cssVariable, `${latestValue}px`)
     }
     const finish = (finishEvent?: PointerEvent, commit = true) => {

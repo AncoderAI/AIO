@@ -950,13 +950,13 @@ export const Composer = memo(function Composer({
           </div>
         </div>
       </div>
-      <p className="composer-note">
-        {terminalMode ? t('composer.note.ompTerminal') : isNightTaskCommand(value)
+      {!terminalMode ? <p className="composer-note">
+        {isNightTaskCommand(value)
           ? t('composer.nightTask.sendHint')
           : canScheduleNightTasks && isLongRunStartRequest(value)
             ? t('composer.longRun.sendHint')
           : t('composer.note', { shortName })}
-      </p>
+      </p> : null}
     </div>
   )
 })

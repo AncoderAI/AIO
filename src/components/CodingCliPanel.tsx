@@ -34,8 +34,8 @@ interface CodingCliPanelProps {
 }
 
 const labels = {
-  en: { aria: 'Coding agent', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', unavailable: 'CLI is not installed', noProject: 'Add or open a project before starting this agent.', empty: 'Start a new conversation or resume a previous one.', session: 'Conversation', newSession: 'New conversation', placeholder: 'Ask the selected coding agent…', send: 'Send', stop: 'Stop', running: 'Running', failed: 'Failed', cancelled: 'Cancelled', idle: 'Ready', refresh: 'Refresh' },
-  'zh-CN': { aria: '编程智能体', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', unavailable: '未安装该 CLI', noProject: '请先添加或打开一个项目，再启动此智能体。', empty: '开始新对话，或继续之前的对话。', session: '对话', newSession: '新对话', placeholder: '向所选编程智能体提问…', send: '发送', stop: '停止', running: '运行中', failed: '失败', cancelled: '已取消', idle: '就绪', refresh: '刷新' },
+  en: { aria: 'Coding agent', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', unavailable: 'CLI is not installed', noProject: 'Add or open a project before starting this agent.', newSession: 'New conversation', placeholder: 'Ask the selected coding agent…', send: 'Send', stop: 'Stop', running: 'Running', failed: 'Failed', cancelled: 'Cancelled', idle: 'Ready', refresh: 'Refresh' },
+  'zh-CN': { aria: '编程智能体', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', unavailable: '未安装该 CLI', noProject: '请先添加或打开一个项目，再启动此智能体。', newSession: '新对话', placeholder: '向所选编程智能体提问…', send: '发送', stop: '停止', running: '运行中', failed: '失败', cancelled: '已取消', idle: '就绪', refresh: '刷新' },
 } as const
 
 function tauriDesktop(): TauriDesktop | null {
@@ -132,6 +132,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   const submitting = useRef(false)
   const terminalSubmitting = useRef(false)
   const pendingTurnRef = useRef<PendingTurn | undefined>(undefined)
+  const sessionReadRef = useRef(0)
   const sessionPaths = useRef(new Map<string, Set<string>>())
   const messagesRef = useRef<HTMLDivElement>(null)
   const followMessages = useRef(true)
@@ -142,9 +143,8 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   const scope = JSON.stringify([provider, cwd])
   const currentScope = useRef(scope)
   currentScope.current = scope
-  const providerSessions = provider && cwd ? sessions.filter((session) => session.provider === provider
-    && (session.cwd === cwd || sessionPaths.current.get(session.id)?.has(cwd))) : []
-  const active = activeId ? providerSessions.find((session) => session.id === activeId) : undefined
+  const active = activeId ? sessions.find((session) => session.id === activeId && session.provider === provider
+    && Boolean(cwd && sameProject(session.cwd, cwd))) : undefined
   const rpcRunning = !onSendToTerminal && active?.status === 'running'
   const sending = onSendToTerminal ? terminalSending : loading
   const sendingText = locale === 'zh-CN' ? '发送中…' : 'Sending…'
@@ -161,7 +161,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
     sessionPaths.current.set(id, paths)
   }, [])
 
-  const refresh = useCallback(async () => {
+  const refreshAvailability = useCallback(async () => {
     const desktop = tauriDesktop()
     if (!enabled || !desktop) return
     try {
@@ -170,14 +170,23 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
         setAvailability(status)
         setAvailabilityReady(true)
       }
-      if (!provider || !cwd) return
-      const existing = await request<CodingSession[]>('coding:list', [cwd])
-      for (const session of existing) rememberPath(session.id, cwd)
-      setSessions((current) => existing.reduce((items, session) => replaceSession(items, session), current))
     } catch (error) { onError(error) }
-  }, [cwd, enabled, onError, provider, registryMode, rememberPath])
+  }, [enabled, onError, registryMode])
 
-  useEffect(() => { void refresh() }, [refresh])
+  const readSession = useCallback(async (id: string) => {
+    if (!provider || !cwd) return
+    const requestId = ++sessionReadRef.current
+    try {
+      const session = await request<CodingSession>('coding:read', [cwd, id])
+      if (currentScope.current !== scope || sessionReadRef.current !== requestId || session.id !== id) return
+      rememberPath(session.id, cwd)
+      setSessions((current) => replaceSession(current, session))
+    } catch (error) {
+      if (currentScope.current === scope && sessionReadRef.current === requestId) onError(error)
+    }
+  }, [cwd, onError, provider, rememberPath, scope])
+
+  useEffect(() => { void refreshAvailability() }, [refreshAvailability])
   useEffect(() => {
     if (registryMode || !enabled || !availabilityReady || selected === 'omp' || availability[selected].available) return
     onError(new Error(copy[selected] + ': ' + copy.unavailable))
@@ -193,11 +202,14 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
       if (payload.event === 'coding:delta' && isCodingDelta(payload.payload)) {
         let catchUp = false
         setSessions((current) => {
-          const result = applyCodingDelta(current, payload.payload as CodingDelta)
+          const delta = payload.payload as CodingDelta
+          const result = applyCodingDelta(current, delta)
           catchUp = result.needsRefresh
           return result.sessions
         })
-        if (catchUp) queueMicrotask(() => { if (!disposed) void refresh() })
+        if (catchUp && activeId === (payload.payload as CodingDelta).id) {
+          queueMicrotask(() => { if (!disposed) void readSession((payload.payload as CodingDelta).id) })
+        }
         return
       }
       if (payload.event !== 'coding:changed' || !isCodingSession(payload.payload)) return
@@ -214,8 +226,9 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
       setSessions((current) => replaceSession(current, session))
     }).then((dispose) => { if (disposed) dispose(); else unlisten = dispose }).catch(onError)
     return () => { disposed = true; unlisten?.() }
-  }, [cwd, enabled, onError, provider, refresh, rememberPath])
+  }, [activeId, cwd, enabled, onError, provider, readSession, rememberPath])
   useEffect(() => {
+    sessionReadRef.current += 1
     setActiveId(null)
     setRequestError('')
     setPendingTurn(undefined)
@@ -301,7 +314,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
         options: pickerOptions,
       }]}
       onOpen={() => {
-        void refresh()
+        void refreshAvailability()
         void Promise.resolve(onRefreshCliPlugins?.()).catch(onError)
       }}
       onChange={(value) => {
@@ -320,19 +333,15 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   return <>
     {renderOmp(provider ? null : picker, !provider)}
     {provider ? <section className="coding-cli-panel" aria-label={providerName}>
-      <header className="coding-cli-panel__header">
-        <label><span>{copy.session}</span><select value={activeId ?? ''} onChange={(event) => setActiveId(event.target.value || null)} disabled={!cwd || providerSessions.length === 0}>
-          <option value="">{copy.newSession}</option>
-          {providerSessions.map((session, index) => <option key={session.id} value={session.id}>{copy[session.status]} · {index + 1}</option>)}
-        </select></label>
+      {active || pendingTurn ? <header className="coding-cli-panel__header">
         {active ? <span role="status" className={'coding-cli-panel__status is-' + active.status}>{active.status === 'running' ? active.progress ? progressLabels[active.progress] : workingText : copy[active.status]}</span>
           : pendingTurn ? <span role="status" className="coding-cli-panel__status is-running">{sendingText}</span> : null}
-      </header>
+      </header> : null}
       <div className="coding-cli-panel__messages" ref={messagesRef} aria-live="polite" onScroll={(event) => {
         const messages = event.currentTarget
         followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
       }}>
-        {!cwd ? null : !active?.messages.length && !pendingTurn ? <p className="coding-cli-panel__empty">{copy.empty}</p> : active?.messages.map((message, index) => <article key={active.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active.status === 'running' ? ' is-streaming' : '')}>
+        {active?.messages.map((message, index) => <article key={active.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active.status === 'running' ? ' is-streaming' : '')}>
           <strong>{message.role === 'user' ? 'You' : pluginName(selected)}</strong><p>{message.text}</p>
         </article>)}
         {!active && pendingTurn ? <>

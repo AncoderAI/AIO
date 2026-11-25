@@ -113,3 +113,46 @@ test('reports unavailable CLIs and preserves an unreadable history', async (t) =
   await assert.rejects(service.restore())
   assert.equal(await readFile(harness.file, 'utf8'), '{invalid')
 })
+
+test('does not read or rewrite coding history until history is accessed', async (t) => {
+  const harness = await testService(async () => { throw new Error('Unexpected launch') })
+  t.after(harness.cleanup)
+  await writeFile(harness.file, '{invalid', 'utf8')
+
+  const service = harness.make()
+  await service.status()
+  await service.stopAll()
+
+  assert.equal(await readFile(harness.file, 'utf8'), '{invalid')
+  await assert.rejects(harness.make().list(harness.cwd), /JSON/)
+})
+
+test('lists lightweight provider summaries and reads one selected conversation', async (t) => {
+  const harness = await testService(async (turn) => ({ nativeId: 'native-' + turn.prompt, text: 'reply' }))
+  t.after(harness.cleanup)
+  const service = harness.make()
+
+  let settled = harness.terminal()
+  const codex = await service.send({ cwd: harness.cwd, provider: 'codex', prompt: 'Inspect startup history loading' })
+  await settled
+  settled = harness.terminal()
+  await service.send({ cwd: harness.cwd, provider: 'claude', prompt: 'Review another provider' })
+  await settled
+
+  const summaries = await service.listSummaries(harness.cwd, 'codex')
+  assert.deepEqual(summaries, [{
+    id: codex.id,
+    provider: 'codex',
+    cwd: harness.cwd,
+    status: 'idle',
+    revision: 2,
+    title: 'Inspect startup history loading',
+  }])
+  assert.equal('messages' in summaries[0], false)
+  assert.deepEqual((await service.read(harness.cwd, codex.id)).messages, [
+    { role: 'user', text: 'Inspect startup history loading' },
+    { role: 'assistant', text: 'reply' },
+  ])
+  await assert.rejects(service.listSummaries(harness.cwd, 'omp'), /Invalid coding CLI provider/)
+  await assert.rejects(service.read(harness.cwd, 'missing'), /not found/)
+})
