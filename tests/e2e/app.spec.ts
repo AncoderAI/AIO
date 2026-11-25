@@ -1176,19 +1176,12 @@ test.describe('Prime Work desktop smoke', () => {
     await expect.poll(() => JSON.parse(readFileSync(mcpPath, 'utf8')).mcpServers.docs.enabled).toBe(true)
   })
 
-  test('keeps transcript text from showing through the composer disclaimer', async () => {
+  test('opens with the inspector collapsed and no text below the composer', async () => {
+    await expect(page.locator('.composer-wrap')).toBeVisible()
+    await expect(page.locator('.composer-note')).toHaveCount(0)
+    await expect(page.locator('.inspector')).toHaveCount(0)
     await page.getByRole('button', { name: 'Toggle inspector' }).click()
-    await expect(page.locator('.composer-note')).toBeVisible()
-    const colors = await page.locator('.composer-note').evaluate((node) => {
-      const probe = document.createElement('div')
-      probe.style.background = 'var(--canvas)'
-      document.body.append(probe)
-      const canvas = getComputedStyle(probe).backgroundColor
-      probe.remove()
-      return { note: getComputedStyle(node).backgroundColor, canvas }
-    })
-    expect(colors.note).toBe(colors.canvas)
-    expect(colors.note).not.toContain('rgba')
+    await expect(page.locator('.inspector')).toBeVisible()
   })
 
   test('applies themed native select colors and restores system appearance', async () => {
@@ -1679,13 +1672,18 @@ test.describe('Prime Work desktop smoke', () => {
       return selected.inferred ? window.prime.projects.grantInferred(selected.primaryFolder) : selected
     })
     expect(project).not.toBeNull()
+    const composerBounds = () => page.locator('.composer').boundingBox()
+    await expect(page.locator('.composer')).toBeVisible()
+    const originalComposer = await composerBounds()
     await expect(page.locator('.inspector')).toHaveCount(0)
     await page.getByLabel(/Toggle inspector/).click()
     await expect(page.getByRole('tab', { name: 'Summary' })).toBeVisible()
+    expect(await composerBounds()).toEqual(originalComposer)
     await page.getByRole('tab', { name: 'Summary' }).click()
     await page.getByRole('button', { name: /^New session/ }).first().click()
     await page.getByLabel(/Toggle terminal/).click()
     await expect(page.locator('.terminal-drawer .xterm')).toBeVisible()
+    expect(await composerBounds()).toEqual(originalComposer)
     await expect(page.locator('.windows-app-menu')).toHaveCount(0)
     await expect(page.locator('.terminal-cwd')).toHaveCount(0)
     await expect(page.locator('.sidebar__title-actions button')).toHaveCount(1)
@@ -1781,8 +1779,6 @@ test.describe('Prime Work desktop smoke', () => {
         composerTop: composer.top,
         composerBottom: composer.bottom,
         composerHeight: composerBox.height,
-        composerWidth: composerBox.width,
-        conversationWidth: conversation.width,
         terminalHeight: terminal.height,
         conversationHeight: conversation.height,
         compact,
@@ -1798,7 +1794,6 @@ test.describe('Prime Work desktop smoke', () => {
     expect(geometry.composerTop).toBeGreaterThanOrEqual(geometry.terminalBottom)
     if (geometry.compact) {
       expect(geometry.composerHeight).toBeLessThanOrEqual(120)
-      expect(geometry.composerWidth / geometry.conversationWidth).toBeGreaterThan(0.9)
       expect(geometry.conversationHeight).toBeLessThanOrEqual(180)
       expect(geometry.terminalHeight).toBeGreaterThan(geometry.sessionBottom - geometry.sessionTop - 200)
     }

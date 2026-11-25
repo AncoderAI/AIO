@@ -144,13 +144,13 @@ describe('CodingCliPanel', () => {
     expect(textarea.value).toBe('Retry')
   })
 
-  it('shows only ready registered plugins and supports an empty registry', async () => {
+  it('shows enabled plugins, marks unavailable executables, and supports an empty registry', async () => {
     const manage = vi.fn()
     const refreshPlugins = vi.fn()
     const select = vi.fn()
     const launch = vi.fn()
     const statuses: CodingCliPluginStatus[] = [
-      { id: 'omp', name: 'OMP Custom', version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true },
+      { id: 'omp', name: 'OMP Custom', version: '1', installed: true, enabled: true, compatible: true, available: false, ready: false },
       { id: 'claude', name: 'Claude Custom', version: '1', installed: true, enabled: false, compatible: true, available: true, ready: false },
       { id: 'codex', name: 'Codex Custom', version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true },
     ]
@@ -169,6 +169,7 @@ describe('CodingCliPanel', () => {
     const options = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
     expect(options.map((option) => option.textContent)).toEqual(expect.arrayContaining([expect.stringContaining('OMP Custom'), expect.stringContaining('Codex Custom')]))
     expect(options).toHaveLength(2)
+    expect(options.find((option) => option.textContent?.includes('OMP Custom'))?.disabled).toBe(true)
     expect(select).not.toHaveBeenCalled()
     expect(launch).not.toHaveBeenCalled()
     await act(async () => options.find((option) => option.textContent?.includes('Codex Custom'))?.click())

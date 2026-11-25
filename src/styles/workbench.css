@@ -1,5 +1,5 @@
-.app-shell { display: flex; width: 100%; height: 100%; min-width: 0; background: var(--canvas); isolation: isolate; }
-.app-shell[data-platform='win32'] { --windows-titlebar-height: env(titlebar-area-height, 32px); padding-top: var(--windows-titlebar-height); }
+.app-shell { --composer-width: clamp(340px, calc(100vw - 824px), 980px); --composer-left: max(292px, calc(50vw - 120px - var(--composer-width) / 2)); --composer-height: 104px; --composer-bottom: 13px; display: flex; width: 100%; height: 100%; min-width: 0; background: var(--canvas); isolation: isolate; }
+.app-shell[data-platform='win32']:not([data-native-titlebar]) { padding-top: env(titlebar-area-height, 32px); }
 .workbench { position: relative; display: flex; flex: 1 1 auto; min-width: 0; height: 100%; flex-direction: column; }
 .title-toolbar { display: flex; flex: 0 0 52px; min-width: 0; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--canvas); position: relative; z-index: 15; }
 .app-shell[data-platform='linux'] .title-toolbar { padding-right: max(12px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 12px)); }
@@ -20,14 +20,21 @@
 .conversation-pane { --reading-width: clamp(760px, 56cqi, 980px); position: relative; min-width: 360px; min-height: 0; flex: 1 1 auto; background: var(--canvas); overflow: hidden; container-type: inline-size; }
 .conversation-pane--terminal-compact { flex: 0 0 var(--terminal-compact-height, 100px); }
 .conversation-pane--terminal-compact .transcript { display: none; }
-.conversation-pane--terminal-compact .conversation-bottom-dock { right: 12px; left: 12px; width: calc(100% - 24px); }
-.conversation-pane--terminal-compact .composer { min-height: 68px; padding: 5px; }
-.conversation-pane--terminal-compact .composer-input,
-.conversation-pane--terminal-compact .composer-input > textarea { min-height: 28px; max-height: 60px; }
-.conversation-bottom-dock { position: absolute; z-index: 10; right: 24px; bottom: 13px; left: 24px; width: min(calc(100% - 48px), var(--reading-width, 760px)); margin: 0 auto; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.conversation-bottom-dock, .coding-cli-composer { position: fixed; z-index: 10; left: var(--composer-left); bottom: var(--composer-bottom); width: var(--composer-width); }
+.conversation-bottom-dock { display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.conversation-bottom-dock .composer, .coding-cli-composer { height: var(--composer-height); container-type: inline-size; }
+.conversation-bottom-dock .composer-input, .conversation-bottom-dock .composer-input > textarea { min-height: 0; }
 .conversation-bottom-dock > * { pointer-events: auto; }
 .conversation-bottom-dock .composer-wrap { position: relative; inset: auto; width: 100%; margin: 0; }
 .conversation-bottom-dock .changes-card { margin: 0; box-shadow: 0 4px 18px color-mix(in srgb, #000 12%, transparent); }
+
+@media (max-width: 980px) {
+  .app-shell { --composer-width: min(760px, calc(100vw - 18px)); --composer-left: calc((100vw - var(--composer-width)) / 2); }
+}
+
+@media (max-width: 720px) {
+  .app-shell { --composer-height: 128px; --composer-bottom: 8px; }
+}
 
 .resize-handle { position: relative; z-index: 12; flex: 0 0 auto; padding: 0; touch-action: none; outline: 0; }
 .resize-handle > span { position: absolute; display: block; background: var(--border); transition: background 130ms ease-out, box-shadow 130ms ease-out; }

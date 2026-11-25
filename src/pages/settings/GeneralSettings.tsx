@@ -11,7 +11,6 @@ export function GeneralSettings({ settings, onUpdate, platform }: SettingsSectio
       <section className="settings-group">
         <h2>{t('settings.generalPage.window.title')}</h2>
         <SettingsToggle checked={settings.sidebarOpen} onChange={(sidebarOpen) => { void onUpdate({ sidebarOpen }) }} label={t('settings.generalPage.sidebar.label')} description={t('settings.generalPage.sidebar.description')} />
-        <SettingsToggle checked={settings.inspectorOpen} onChange={(inspectorOpen) => { void onUpdate({ inspectorOpen }) }} label={t('settings.generalPage.inspector.label')} description={t('settings.generalPage.inspector.description')} />
         <SettingsToggle checked={settings.showFileChangesPopup} onChange={(showFileChangesPopup) => { void onUpdate({ showFileChangesPopup }) }} label={t('settings.generalPage.fileChangesPopup.label')} description={t('settings.generalPage.fileChangesPopup.description')} />
       </section>
       {platform === 'darwin' || platform === 'win32' ? (

@@ -111,7 +111,11 @@ export function usePanelLayout({
     if (!row || !workspace) return
     const syncBounds = () => {
       if (!window.matchMedia('(max-width: 980px)').matches) {
-        setInspectorMax(Math.max(INSPECTOR_MIN, row.clientWidth - CHAT_MIN))
+        const composer = workspace.querySelector('.conversation-bottom-dock, .coding-cli-composer')
+        const available = composer
+          ? Math.min(row.clientWidth - CHAT_MIN, row.getBoundingClientRect().right - composer.getBoundingClientRect().right - 8)
+          : row.clientWidth - CHAT_MIN
+        setInspectorMax(Math.max(INSPECTOR_MIN, Math.floor(available)))
       }
       const maxHeight = terminalCompact && view === 'session'
         ? compactTerminalHeight(workspace)

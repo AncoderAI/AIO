@@ -162,7 +162,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
       layout.setSmallestSidebarAllowed(false)
       settingsState.setSidebarOpen(false)
     }
-    persistPanel({ inspectorOpen: next })
+    settingsState.setInspectorOpen(next)
   }
   const toggleTerminal = async () => {
     const { settingsState, activeProject, reportError } = getDeps()
@@ -535,13 +535,13 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     if (layout.compactLayout && settingsState.sidebarOpen) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
     setView('session')
     settingsState.selectInspectorTab('browser')
-    if (!settingsState.inspectorOpen) persistPanel({ inspectorOpen: true })
+    settingsState.setInspectorOpen(true)
   }
   const openChanges = () => {
     const { layout, settingsState } = getDeps()
     if (layout.compactLayout && settingsState.sidebarOpen) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
     settingsState.selectInspectorTab('changes')
-    if (!settingsState.inspectorOpen) persistPanel({ inspectorOpen: true })
+    settingsState.setInspectorOpen(true)
   }
 
   return {

@@ -32,7 +32,6 @@ export function useAppSettings({ bridge, reportError }: UseAppSettingsOptions) {
     setSidebarOpenState(value)
   }, [])
   const setInspectorOpen = useCallback((value: boolean) => {
-    transientPanelKeysRef.current.add('inspectorOpen')
     setInspectorOpenState(value)
   }, [])
   const setTerminalOpen = useCallback((value: boolean) => {
@@ -44,7 +43,6 @@ export function useAppSettings({ bridge, reportError }: UseAppSettingsOptions) {
     settingsRef.current = next
     setSettings(next)
     if ('sidebarOpen' in panelPatch) setSidebarOpenState(next.sidebarOpen)
-    if ('inspectorOpen' in panelPatch) setInspectorOpenState(next.inspectorOpen)
     if ('terminalOpen' in panelPatch) setTerminalOpenState(next.terminalOpen)
   }, [])
 

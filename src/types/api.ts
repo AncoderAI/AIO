@@ -800,7 +800,7 @@ export interface HeadlessTask {
 
 export interface PrimeWorkApi {
   codingPlugins?: {
-    list(): Promise<CodingCliPluginStatus[]>
+    list(detectAgain?: boolean): Promise<CodingCliPluginStatus[]>
     set(id: TerminalAgent, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>
   }
   headless?: {

@@ -209,12 +209,13 @@ export default function App() {
   const [cliPlugins, setCliPlugins] = useState<CodingCliPluginStatus[]>([])
   const registry = bridge?.codingPlugins
   const registryRevision = useRef(0)
-  const refreshCliPlugins = useCallback(async () => {
+  const refreshCliPlugins = useCallback(async (detectAgain = false) => {
     if (!registry) return
     const revision = ++registryRevision.current
-    const plugins = await registry.list()
+    const plugins = await registry.list(detectAgain)
     if (registryRevision.current === revision) setCliPlugins(plugins)
   }, [registry])
+  const redetectCliPlugins = useCallback(() => refreshCliPlugins(true), [refreshCliPlugins])
   const changeCliPlugin = useCallback(async (id: TerminalAgent, action: CodingCliPluginAction) => {
     if (!registry) return
     const revision = ++registryRevision.current
@@ -270,8 +271,9 @@ export default function App() {
     if (!git.files.length || !settingsState.settings.showFileChangesPopup) setChangesCardDismissed(false)
   }, [git.files.length, settingsState.settings.showFileChangesPopup])
   const closeSmallestPanels = useCallback((patch: { sidebarOpen?: false; inspectorOpen?: false }) => {
-    void settingsState.updateSettings(patch)
-  }, [settingsState.updateSettings])
+    if (patch.inspectorOpen === false) settingsState.setInspectorOpen(false)
+    if (patch.sidebarOpen === false) void settingsState.updateSettings({ sidebarOpen: false })
+  }, [settingsState.setInspectorOpen, settingsState.updateSettings])
   const layout = usePanelLayout({
     sidebarOpen: settingsState.sidebarOpen,
     inspectorOpen: settingsState.inspectorOpen, setInspectorOpen: settingsState.setInspectorOpen,
@@ -718,7 +720,7 @@ export default function App() {
     })
   }, [openTerminal, reportError, restoredTerminals, selectProject, terminalRestoreSettled, workspace.workspaceRef])
   const manageCliPlugins = useCallback(() => { setView('plugins') }, [])
-  const cliSettings = registry ? <CodingCliPluginsSettings plugins={cliPlugins} onChange={changeCliPlugin} onRefresh={refreshCliPlugins} /> : null
+  const cliSettings = registry ? <CodingCliPluginsSettings plugins={cliPlugins} onChange={changeCliPlugin} onRefresh={redetectCliPlugins} /> : null
   const page = view === 'projects' ? <ProjectsPage projects={bridge ? projectLibrary : projects} onAdd={() => void addProject()} onOpen={selectProject} onRemove={async (project) => {
     if (await removeProject(project)) setProjectLibrary((items) => items.filter((item) => item.id !== project.id))
   }} />
@@ -732,7 +734,7 @@ export default function App() {
         setBrowserGeneration((value) => value + 1)
       }} onOpenDocs={() => openExternal(HARNESS_PROVIDER_DOCS[activeHarness])} onDiagnosticsSummary={() => bridge ? bridge.diagnostics.summary() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onExportDiagnostics={() => bridge ? bridge.diagnostics.export() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onRevealDiagnostics={() => bridge ? bridge.diagnostics.reveal() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} /> : null
 
-  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" data-platform={platform} data-ready={workspaceReady ? 'true' : 'false'}>
+  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-ready={workspaceReady ? 'true' : 'false'}>
     {sidebarVisible ? <Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} overlay={layout.compactLayout} platform={platform} /> : null}
     {sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     <div className="workbench" aria-busy={!workspaceReady} inert={layout.compactLayout && sidebarVisible ? true : undefined}>
@@ -785,7 +787,7 @@ export default function App() {
             })}
           </Suspense>
           {view === 'session' ? <main className={`conversation-pane ${terminalOpen && compactTerminalWorkspace ? 'conversation-pane--terminal-compact' : ''}`}>
-            <CodingCliPanel onRefreshCliPlugins={registry ? refreshCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={setCodingChoice}
+            <CodingCliPanel onRefreshCliPlugins={registry && !ompReady ? redetectCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={setCodingChoice}
               onLaunch={(agent, fresh) => { void openTerminal(agent, fresh) }} onSendToTerminal={terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
               onError={reportError} renderOmp={(runtimePicker, visible) => (
             <div className="omp-conversation-runtime" hidden={!visible}>

@@ -296,12 +296,13 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   }
 
   const pickerOptions = registryMode
-    ? registeredPlugins.map((plugin) => ({ value: plugin.id, label: plugin.name }))
+    ? cliPlugins.filter((plugin) => plugin.installed && plugin.enabled && plugin.compatible)
+      .map((plugin) => ({ value: plugin.id, label: plugin.name, disabled: !plugin.ready, hint: plugin.ready ? undefined : copy.unavailable }))
     : (['omp', 'claude', 'codex'] as const).map((choice) => {
       const unavailable = choice !== 'omp' && !availability[choice].available
       return { value: choice, label: copy[choice], disabled: unavailable, hint: unavailable ? copy.unavailable : undefined }
     })
-  const picker = enabled && registryMode && registeredPlugins.length === 0
+  const picker = enabled && registryMode && pickerOptions.length === 0
     ? <button type="button" className="button button--compact" data-testid="manage-coding-plugins" onClick={onManageCliPlugins}>{pluginCopy.manage}</button>
     : enabled ? <div data-testid="coding-runtime-select" className="coding-runtime-picker">
     <MenuSelect

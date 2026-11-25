@@ -165,7 +165,7 @@ describe('settings queue reconciliation', () => {
   it('does not replace unrelated transient panel state during authoritative reconciliation', async () => {
     const save = deferred<AppSettings>()
     const bridge = {
-      settings: { get: async () => DEFAULT_SETTINGS, update: () => save.promise },
+      settings: { get: async () => ({ ...DEFAULT_SETTINGS, inspectorOpen: true }), update: () => save.promise },
     } as unknown as PrimeWorkApi
     const reportError = vi.fn()
     let state!: ReturnType<typeof useAppSettings>
@@ -174,6 +174,7 @@ describe('settings queue reconciliation', () => {
       return <Probe />
     }
     await act(async () => { root.render(<SettingsProbe />); await Promise.resolve() })
+    expect(state.inspectorOpen).toBe(false)
 
     let mutation!: Promise<void>
     await act(async () => {

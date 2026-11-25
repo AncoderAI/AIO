@@ -228,7 +228,12 @@ function rpcText(value: unknown): string {
 async function dispatch(context: ServiceContext, request: WireRequest): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
-    case 'coding-plugins:list': return context.codingPlugins.list()
+    case 'coding-plugins:list':
+      if (first === true && !context.smoke) {
+        await context.initialDiscovery
+        await context.discovery.refresh().catch((error) => diagnostic('[workbench-service] OMP discovery: ' + errorMessage(error)))
+      }
+      return context.codingPlugins.list()
     case 'coding-plugins:set': {
       const plugins = await context.codingPlugins.set(first, second)
       if ((second === 'disable' || second === 'uninstall') && (first === 'omp' || first === 'claude' || first === 'codex')) {

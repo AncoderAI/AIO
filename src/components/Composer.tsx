@@ -24,7 +24,7 @@ import { appendTerminalContextToPrompt } from '@/lib/terminal-context'
 import { appendSessionRouting, findSessionMentions } from '@/lib/session-mentions'
 import { takeComposerDraft } from '@/lib/composer-draft'
 import { errorMessage } from '@/lib/errors'
-import { isLongRunStartRequest, isNightTaskCommand, parseNightTaskCommand, type NightTaskCommandIntent } from '@/lib/long-run-intent'
+import { isLongRunStartRequest, parseNightTaskCommand, type NightTaskCommandIntent } from '@/lib/long-run-intent'
 import { messageActionForKey } from '@/lib/message-shortcuts'
 import { useComposerImages } from '@/hooks/useComposerImages'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -950,13 +950,6 @@ export const Composer = memo(function Composer({
           </div>
         </div>
       </div>
-      {!terminalMode ? <p className="composer-note">
-        {isNightTaskCommand(value)
-          ? t('composer.nightTask.sendHint')
-          : canScheduleNightTasks && isLongRunStartRequest(value)
-            ? t('composer.longRun.sendHint')
-          : t('composer.note', { shortName })}
-      </p> : null}
     </div>
   )
 })
