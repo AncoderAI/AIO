@@ -27,6 +27,7 @@ interface CodingCliPanelProps {
   onSelect(choice: CodingChoice): void
   onManageCliPlugins?(): void
   onRefreshCliPlugins?(): void | Promise<void>
+  onPrepareTerminal?(): void
   onLaunch?(choice: CodingChoice, fresh?: boolean): void
   onSendToTerminal?(prompt: string): Promise<void>
   renderOmp(picker: ReactNode, visible: boolean): ReactNode
@@ -114,7 +115,7 @@ function matchesPendingTurn(session: CodingSession, pending: PendingTurn): boole
   return session.messages.some((message) => message.role === 'user' && message.text === pending.prompt)
 }
 
-export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSelect, onManageCliPlugins, onRefreshCliPlugins, onLaunch, onSendToTerminal, renderOmp, onError }: CodingCliPanelProps) {
+export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSelect, onManageCliPlugins, onRefreshCliPlugins, onPrepareTerminal, onLaunch, onSendToTerminal, renderOmp, onError }: CodingCliPanelProps) {
   const { locale, t } = useI18n()
   const copy = labels[locale]
   const pluginCopy = locale === 'zh-CN'
@@ -315,6 +316,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
         options: pickerOptions,
       }]}
       onOpen={() => {
+        onPrepareTerminal?.()
         void refreshAvailability()
         void Promise.resolve(onRefreshCliPlugins?.()).catch(onError)
       }}
@@ -334,22 +336,24 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   return <>
     {renderOmp(provider ? null : picker, !provider)}
     {provider ? <section className="coding-cli-panel" aria-label={providerName}>
-      {active || pendingTurn ? <header className="coding-cli-panel__header">
-        {active ? <span role="status" className={'coding-cli-panel__status is-' + active.status}>{active.status === 'running' ? active.progress ? progressLabels[active.progress] : workingText : copy[active.status]}</span>
-          : pendingTurn ? <span role="status" className="coding-cli-panel__status is-running">{sendingText}</span> : null}
-      </header> : null}
-      <div className="coding-cli-panel__messages" ref={messagesRef} aria-live="polite" onScroll={(event) => {
-        const messages = event.currentTarget
-        followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
-      }}>
-        {active?.messages.map((message, index) => <article key={active.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active.status === 'running' ? ' is-streaming' : '')}>
-          <strong>{message.role === 'user' ? 'You' : pluginName(selected)}</strong><p>{message.text}</p>
-        </article>)}
-        {!active && pendingTurn ? <>
-          <article className="coding-cli-message is-user is-pending"><strong>You</strong><p>{pendingTurn.prompt}</p></article>
-          <article className="coding-cli-message is-assistant is-streaming"><strong>{pluginName(pendingTurn.provider)}</strong><p /></article>
-        </> : null}
-        {active?.error ? <p className="coding-cli-panel__error" role="alert">{active.error}</p> : null}
+      <div className="coding-cli-panel__body">
+        {active || pendingTurn ? <header className="coding-cli-panel__header">
+          {active ? <span role="status" className={'coding-cli-panel__status is-' + active.status}>{active.status === 'running' ? active.progress ? progressLabels[active.progress] : workingText : copy[active.status]}</span>
+            : pendingTurn ? <span role="status" className="coding-cli-panel__status is-running">{sendingText}</span> : null}
+        </header> : null}
+        <div className="coding-cli-panel__messages" ref={messagesRef} aria-live="polite" onScroll={(event) => {
+          const messages = event.currentTarget
+          followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
+        }}>
+          {active?.messages.map((message, index) => <article key={active.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active.status === 'running' ? ' is-streaming' : '')}>
+            <strong>{message.role === 'user' ? 'You' : pluginName(selected)}</strong><p>{message.text}</p>
+          </article>)}
+          {!active && pendingTurn ? <>
+            <article className="coding-cli-message is-user is-pending"><strong>You</strong><p>{pendingTurn.prompt}</p></article>
+            <article className="coding-cli-message is-assistant is-streaming"><strong>{pluginName(pendingTurn.provider)}</strong><p /></article>
+          </> : null}
+          {active?.error ? <p className="coding-cli-panel__error" role="alert">{active.error}</p> : null}
+        </div>
       </div>
       <form className="coding-cli-composer" onSubmit={submit}>
         {requestError ? <p className="coding-cli-panel__error" role="alert">{requestError}</p> : null}

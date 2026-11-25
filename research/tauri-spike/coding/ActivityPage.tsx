@@ -8,12 +8,12 @@ import './activity.css'
 const copy = {
   'zh-CN': {
     history: 'AIO 启动记录', processes: '运行中的进程', path: '工作路径', count: '启动次数', bytes: '工作区大小',
-    refresh: '刷新', loading: '正在读取启动记录…', error: '无法读取启动记录。', sizeError: '部分工作区大小未能更新。',
+    refresh: '刷新', loading: '正在读取启动记录…', measuring: '正在重新统计工作区大小…', error: '无法读取启动记录。', sizeError: '部分工作区大小未能更新。',
     empty: '该项目暂无从 AIO 启动 CLI 的记录。', noProjects: '添加项目后，可在这里查看 CLI 启动记录。', unknown: '未知',
   },
   en: {
     history: 'Launches from AIO', processes: 'Running processes', path: 'Working directory', count: 'Launches', bytes: 'Workspace size',
-    refresh: 'Refresh', loading: 'Reading launch history…', error: 'Could not read launch history.', sizeError: 'Could not update some workspace sizes.',
+    refresh: 'Refresh', loading: 'Reading launch history…', measuring: 'Recalculating workspace sizes…', error: 'Could not read launch history.', sizeError: 'Could not update some workspace sizes.',
     empty: 'No CLI launches from AIO recorded for this project.', noProjects: 'Add a project to see its CLI launch history.', unknown: 'Unknown',
   },
 }
@@ -48,9 +48,7 @@ function ProjectHistory() {
         const summary = await requestHistory<ProjectCodingCliActivity[]>('app:list-coding-cli-history')
         if (cancelled) return
         setProjects(summary)
-        // Reopening Activity uses the last measured sizes. Explicit refresh measures every workspace.
-        const paths = new Set(summary.flatMap((project) => project.entries
-          .filter((entry) => revision > 0 || entry.bytes === null).map((entry) => entry.cwd))).values()
+        const paths = new Set(summary.flatMap((project) => project.entries.map((entry) => entry.cwd))).values()
         async function measureDirectories() {
           for (const cwd of paths) {
             if (cancelled) break
@@ -85,6 +83,7 @@ function ProjectHistory() {
     </header>
     {error && <p role="alert" className="activity-error">{labels[error]}</p>}
     {projects === null && pending && <p role="status">{labels.loading}</p>}
+    {pending && projects?.some((project) => project.entries.length > 0) && <p role="status">{labels.measuring}</p>}
     {projects?.length === 0 && <p>{labels.noProjects}</p>}
     {projects?.map((project) => <article key={project.projectId}>
       <h2><Folder size={15}/>{project.projectName}</h2>

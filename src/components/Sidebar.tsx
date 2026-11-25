@@ -46,11 +46,12 @@ export interface SidebarProps {
   terminalSessions?: Readonly<Record<string, readonly TerminalRestoreEntry[]>>
   pendingTerminalRestores?: ReadonlySet<string>
   sessionHistoryExpanded?: boolean
-  onToggleSessionHistory?(): void
+  onToggleSessionHistory?(projectId?: string): void
   updateState?: AppUpdateState
   onUpdateAction?(): void | Promise<void>
   onSelectHarness?(harness: HarnessId): void
   onSelectProject(project: ProjectRecord): void
+  onCloseProjects?(projectIds: string[]): void
   onSelectSession(session: SessionRecord): void
   onManageCliPlugin?(pluginId: TerminalAgent): void
   onRestoreTerminal?(project: ProjectRecord, entry: TerminalRestoreEntry): void
@@ -201,7 +202,7 @@ async function copySessionUuid(id: string): Promise<void> {
   if (!copied) throw new Error('Copy is unavailable')
 }
 
-function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, sessionHistoryExpanded, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onSelectSession, onManageCliPlugin, onRestoreTerminal, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, sessionHistoryExpanded, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onCloseProjects, onSelectSession, onManageCliPlugin, onRestoreTerminal, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -209,6 +210,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const [searchOpen, setSearchOpen] = useState(false)
   const sidebarRef = useFocusTrap<HTMLElement>(overlay, onClose)
   const [projectMenu, setProjectMenu] = useState<string | null>(null)
+  const [selectedProjectIds, setSelectedProjectIds] = useState<ReadonlySet<string>>(() => new Set())
   const [sessionMenu, setSessionMenu] = useState<string | null>(null)
   const [renameTarget, setRenameTarget] = useState<SessionRecord | null>(null)
   const [renameValue, setRenameValue] = useState('')
@@ -259,6 +261,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
     || (sessionsByProject.get(project.id) ?? []).some((session) => session.title.toLowerCase().includes(normalized))
     || (terminalSessions?.[project.id] ?? []).some((entry) => terminalAgentName(cliPluginsById, entry.agent).toLowerCase().includes(normalized))),
   [projects, sessionsByProject, normalized, terminalSessions, cliPluginsById])
+  const selectedVisibleIds = visibleProjects.filter((project) => selectedProjectIds.has(project.id)).map((project) => project.id)
 
   return (
     <aside ref={sidebarRef} className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
@@ -280,7 +283,14 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
       </nav>
 
       <div className="sidebar__scroll scroll-area">
-        <div className="sidebar__section-heading"><span>{t('nav.projects')}</span><IconButton size="small" label={t('sidebar.addProject')} onClick={onAddProject}><FolderPlus size={13} /></IconButton></div>
+        <div className="sidebar__section-heading">
+          <span>{t('nav.projects')}</span>
+          {onCloseProjects && selectedVisibleIds.length > 0 ? <button type="button" className="button button--compact sidebar__close-projects" onClick={() => {
+            onCloseProjects(selectedVisibleIds)
+            setSelectedProjectIds(new Set())
+          }}>{t('sidebar.project.closeSelected', { count: selectedVisibleIds.length })}</button> : null}
+          <IconButton size="small" label={t('sidebar.addProject')} onClick={onAddProject}><FolderPlus size={13} /></IconButton>
+        </div>
         {catalogLoading ? <p className="sidebar__empty" role="status">{t('sidebar.catalogLoading')}</p>
           : visibleProjects.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
         {visibleProjects.map((project) => {
@@ -289,25 +299,41 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
             || project.name.toLowerCase().includes(normalized)
             || terminalAgentName(cliPluginsById, entry.agent).toLowerCase().includes(normalized))
           const controlledHistory = sessionHistoryExpanded !== undefined && project.id === activeProjectId
-          const isCollapsed = controlledHistory ? !sessionHistoryExpanded : collapsed[project.id] ?? false
+          const isCollapsed = sessionHistoryExpanded !== undefined ? !controlledHistory || !sessionHistoryExpanded : collapsed[project.id] ?? false
           const sessionLimit = visibleSessionLimits[project.id] ?? SIDEBAR_SESSION_LIMIT
           const displayedSessions = projectSessions.slice(0, sessionLimit)
           const remainingSessions = projectSessions.length - displayedSessions.length
           const running = projectSessions.some((session) => session.status === 'running')
+          const selected = selectedProjectIds.has(project.id)
           return (
             <div className="project-group" key={project.id}>
               <div
-                className={`project-row ${activeProjectId === project.id && activeView === 'session' ? 'is-selected' : ''}`}
+                className={`project-row${activeProjectId === project.id && activeView === 'session' ? ' is-selected' : ''}${selected ? ' is-multi-selected' : ''}`}
                 onContextMenu={(event) => { event.preventDefault(); setProjectMenu(project.id) }}
               >
                 <button className="project-row__collapse" type="button" aria-expanded={!isCollapsed} aria-label={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} title={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} onClick={() => {
                   setProjectMenu(null)
-                  if (controlledHistory) onToggleSessionHistory?.()
-                  else setCollapsed((value) => ({ ...value, [project.id]: !isCollapsed }))
+                  if (sessionHistoryExpanded !== undefined) {
+                    if (!controlledHistory) onSelectProject(project)
+                    onToggleSessionHistory?.(project.id)
+                  } else setCollapsed((value) => ({ ...value, [project.id]: !isCollapsed }))
                 }}>
                   {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 </button>
-                <button className="project-row__main" type="button" onClick={() => { setProjectMenu(null); onSelectProject(project) }} title={project.path}>
+                <button className="project-row__main" type="button" aria-pressed={onCloseProjects ? selected : undefined} onClick={(event) => {
+                  setProjectMenu(null)
+                  if (onCloseProjects && event.ctrlKey) {
+                    setSelectedProjectIds((current) => {
+                      const next = new Set(current)
+                      if (next.size === 0 && activeProjectId && activeProjectId !== project.id) next.add(activeProjectId)
+                      if (!next.delete(project.id)) next.add(project.id)
+                      return next
+                    })
+                    return
+                  }
+                  if (selectedProjectIds.size) setSelectedProjectIds(new Set())
+                  onSelectProject(project)
+                }} title={project.path}>
                   {activeProjectId === project.id ? <FolderOpen size={14} /> : <Folder size={14} />}
                   <span>{project.name}</span>
                 </button>
@@ -438,6 +464,7 @@ export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps)
     && previous.onUpdateAction === next.onUpdateAction
     && previous.onSelectHarness === next.onSelectHarness
     && previous.onSelectProject === next.onSelectProject
+    && previous.onCloseProjects === next.onCloseProjects
     && previous.onSelectSession === next.onSelectSession
     && previous.onManageCliPlugin === next.onManageCliPlugin
     && previous.onRestoreTerminal === next.onRestoreTerminal

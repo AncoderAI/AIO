@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { projectContainsPath } from '@/lib/workspace'
+import { projectContainsPath, readClosedSidebarProjects } from '@/lib/workspace'
 import type { WorkspaceSnapshot } from '@/app/workspace'
 import type {
   AppMeta,
@@ -19,6 +19,7 @@ interface UseBootstrapOptions {
   setSessions: React.Dispatch<React.SetStateAction<SessionRecord[]>>
   activeProject?: ProjectRecord
   loadSessionCatalog?: boolean
+  recentProjectLimit?: number
   workspaceRef: React.RefObject<WorkspaceSnapshot>
   activateWorkspace(project?: ProjectRecord): number
   sessionHasOpenExtensionUi?(filePath: string): boolean
@@ -118,6 +119,7 @@ export function useBootstrap({
   setSessions,
   activeProject,
   loadSessionCatalog = true,
+  recentProjectLimit,
   workspaceRef,
   activateWorkspace,
   sessionHasOpenExtensionUi = NO_OPEN_EXTENSION_UI,
@@ -150,10 +152,13 @@ export function useBootstrap({
     }
     let cancelled = false
     const startupGeneration = workspaceRef.current.generation
-    const request = bridge.projects.listInitial?.(harness, true) ?? bridge.projects.list(harness)
+    const request = (recentProjectLimit === undefined
+      ? bridge.projects.listInitial?.(harness, true)
+      : bridge.projects.listInitial?.(harness, true, recentProjectLimit)) ?? bridge.projects.list(harness)
     void request.then((records) => {
       if (cancelled || workspaceRef.current.generation !== startupGeneration) return
-      const initial = records.slice(0, 1)
+      const closed = recentProjectLimit === undefined ? undefined : readClosedSidebarProjects()
+      const initial = records.slice(0, recentProjectLimit ?? 1).filter((project) => !closed?.has(project.id))
       setProjects(initial)
       activateWorkspace(initial[0])
     }).catch((error) => {
@@ -165,7 +170,7 @@ export function useBootstrap({
       if (!cancelled) setMeta(value)
     }).catch((error) => { if (!cancelled) reportError(error) })
     return () => { cancelled = true }
-  }, [activateWorkspace, bridge, harness, onHarnessSwitch, ready, reportError, setProjects, workspaceRef])
+  }, [activateWorkspace, bridge, harness, onHarnessSwitch, ready, recentProjectLimit, reportError, setProjects, workspaceRef])
 
   useEffect(() => {
     setInitialized(workspaceReady)

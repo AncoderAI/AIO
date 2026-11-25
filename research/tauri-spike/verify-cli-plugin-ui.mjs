@@ -6,6 +6,8 @@ import { chromium } from 'playwright'
 
 const mode = process.argv.includes('--baseline') ? 'baseline' : 'current'
 const activityOnly = process.argv.includes('--activity-only')
+const layoutOnly = process.argv.includes('--layout-only')
+const workspaceOnly = process.argv.includes('--workspace-only')
 const distArgument = process.argv.find((argument) => argument.startsWith('--dist='))?.slice('--dist='.length)
 const root = distArgument ? resolve(distArgument) : resolve(import.meta.dirname, 'workbench-dist')
 const browserPath = process.env.AIO_TEST_BROWSER ?? 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
@@ -56,7 +58,7 @@ async function installBridge(page, fixture) {
   await page.addInitScript(({ initialPlugins, settings, projects }) => {
     const state = {
       plugins: structuredClone(initialPlugins), settings: structuredClone(settings), projects: structuredClone(projects),
-      calls: [], listeners: [],
+      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false,
     }
     const reply = async (channel, args) => {
       state.calls.push({ channel, args: structuredClone(args) })
@@ -75,10 +77,20 @@ async function installBridge(page, fixture) {
         }
         case 'settings:get': return structuredClone(state.settings)
         case 'settings:update': state.settings = { ...state.settings, ...args[0] }; return structuredClone(state.settings)
-        case 'projects:list-initial': case 'projects:list': return structuredClone(state.projects)
+        case 'projects:list-initial': return structuredClone(args[1] === true ? state.projects.slice(0, args[2] ?? 1) : state.projects)
+        case 'projects:list': return structuredClone(state.projects)
+        case 'app:take-open-folder': {
+          const project = state.queuedProjects.shift()
+          if (project) state.projects.unshift(project)
+          return project ?? null
+        }
         case 'projects:touch': return true
         case 'projects:list-worktrees': return []
         case 'terminal:list-restorable': return {}
+        case 'terminal:create':
+          if (state.holdTerminalLaunch) await new Promise((resolve) => { state.releaseTerminalLaunch = resolve })
+          return { terminalId: 'layout-terminal', shell: args[0].agent ?? 'cmd' }
+        case 'terminal:resize': case 'terminal:kill': case 'terminal:set-active-context': case 'terminal:clear-active-context': return true
         case 'app:get-meta': return { version: 'test', platform: 'win32', homeDir: 'C:\\fixtures', harnesses: { omp: { path: 'C:\\fixtures\\omp.exe', version: 'test' } } }
         case 'app:list-coding-cli-history': return [{
           projectId: 'project-one', projectName: 'First project', projectPath: 'C:\\fixtures\\first',
@@ -114,12 +126,111 @@ async function installBridge(page, fixture) {
   }, fixture)
 }
 
-async function openScenario(browser, plugins) {
+async function openScenario(browser, plugins, projects) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
-  await installBridge(page, bridgeFixture(plugins))
+  const fixture = bridgeFixture(plugins)
+  if (projects) fixture.projects = projects
+  await installBridge(page, fixture)
   await page.goto(baseUrl)
   await page.locator('.app-shell[data-ready="true"]').waitFor()
   return page
+}
+
+async function verifyOpenProjects(browser, catalog) {
+  const projects = Array.from({ length: 21 }, (_, index) => ({
+    ...project(`workspace-${index}`, `Workspace ${index + 1}`, `C:\\fixtures\\workspace-${index}`),
+    lastOpenedAt: new Date(Date.UTC(2026, 0, 21 - index)).toISOString(),
+  }))
+  const plugins = catalog.map((entry) => ({ ...entry, installed: entry.id === 'omp', enabled: entry.id === 'omp', ready: entry.id === 'omp' }))
+  const page = await openScenario(browser, plugins, projects)
+  try {
+    const rows = page.locator('.sidebar .project-row__main')
+    const selectedProject = page.locator('.sidebar .project-row.is-selected .project-row__main')
+    assert.equal(await rows.count(), 20)
+    assert.equal(await selectedProject.textContent(), 'Workspace 1')
+    await rows.getByText('Workspace 20', { exact: true }).click()
+    assert.equal(await selectedProject.textContent(), 'Workspace 20')
+    assert.equal(await rows.count(), 20)
+    await page.getByRole('button', { name: 'Projects', exact: true }).click()
+    await page.locator('.project-item__open').filter({ has: page.getByRole('heading', { name: 'Workspace 21', exact: true }) }).click()
+    assert.equal(await selectedProject.textContent(), 'Workspace 21')
+    assert.equal(await rows.count(), 20)
+    assert.equal(await rows.getByText('Workspace 20', { exact: true }).count(), 1)
+    assert.equal(await rows.getByText('Workspace 19', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+  const imports = await openScenario(browser, plugins, [])
+  try {
+    await imports.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'app:take-open-folder'))
+    await imports.evaluate((projects) => {
+      const state = window.__AIO_PLUGIN_TEST__
+      state.queuedProjects.push(...projects)
+      for (const entry of state.listeners) entry.listener({ payload: { event: 'app:open-folder' } })
+    }, projects)
+    await imports.waitForFunction(() => document.querySelector('.sidebar .project-row.is-selected .project-row__main')?.textContent === 'Workspace 21')
+    assert.equal(await imports.locator('.sidebar .project-row__main').first().textContent(), 'Workspace 21')
+    await imports.getByRole('button', { name: 'Projects', exact: true }).click()
+    await imports.getByRole('heading', { name: 'Workspace 21', exact: true }).waitFor()
+    await imports.getByRole('heading', { name: 'Workspace 1', exact: true }).waitFor()
+    assert.equal(await imports.locator('.project-item__open').count(), 21)
+    assert.equal(await imports.locator('.sidebar .project-row__main').count(), 20)
+  } finally {
+    await imports.close()
+  }
+  const selection = await openScenario(browser, plugins, projects.slice(0, 3))
+  try {
+    const rows = selection.locator('.sidebar .project-row__main')
+    await rows.getByText('Workspace 1', { exact: true }).click()
+    await rows.getByText('Workspace 2', { exact: true }).click({ modifiers: ['Control'] })
+    assert.equal(await selection.locator('.sidebar .project-row__main[aria-pressed="true"]').count(), 2)
+    await selection.getByRole('button', { name: 'Remove from sidebar (2)', exact: true }).click()
+    assert.equal(await rows.count(), 1)
+    assert.equal(await selection.locator('.sidebar .project-row.is-selected .project-row__main').textContent(), 'Workspace 3')
+    await selection.reload()
+    await selection.locator('.app-shell[data-ready="true"]').waitFor()
+    assert.equal(await rows.count(), 1)
+    await selection.getByRole('button', { name: 'Projects', exact: true }).click()
+    const closedProject = selection.locator('.project-item__open').filter({ has: selection.getByRole('heading', { name: 'Workspace 1', exact: true }) })
+    await closedProject.waitFor()
+    assert.equal(await selection.locator('.project-item__open').count(), 3)
+    await closedProject.click()
+    assert.equal(await rows.count(), 2)
+  } finally {
+    await selection.close()
+  }
+  console.log('Tauri imports 21 projects, keeps the latest import first, and allows bulk sidebar removal and reopening')
+}
+
+async function verifyTerminalLaunchFeedback(browser, catalog) {
+  for (const entry of catalog) {
+    const page = await openScenario(browser, [{ ...entry, installed: true, enabled: true, ready: true }])
+    try {
+      await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.holdTerminalLaunch = true })
+      await page.locator('[data-testid="coding-runtime-select"]').getByRole('button').click()
+      const start = performance.now()
+      await page.getByRole('menuitemradio', { name: entry.name }).click()
+      const terminal = page.locator('.terminal-drawer:not([hidden])')
+      await terminal.getByRole('tab', { name: new RegExp(entry.name) }).waitFor()
+      const startup = terminal.locator('.terminal-startup')
+      await startup.waitFor()
+      console.log(`${entry.name} startup feedback visible after ${Math.round(performance.now() - start)} ms (mocked bridge)`)
+      assert.equal(await terminal.locator('.terminal-live-dot.is-connected').count(), 0)
+      await page.waitForFunction(() => typeof window.__AIO_PLUGIN_TEST__.releaseTerminalLaunch === 'function')
+      await page.evaluate(() => window.__AIO_PLUGIN_TEST__.releaseTerminalLaunch())
+      await terminal.locator('.terminal-live-dot.is-connected').waitFor()
+      assert(await startup.isVisible(), `${entry.name} should still show startup progress until the shell emits text`)
+      await page.evaluate(() => {
+        for (const { listener } of window.__AIO_PLUGIN_TEST__.listeners) {
+          listener({ payload: { event: 'terminal:data', payload: { terminalId: 'layout-terminal', data: 'AIO terminal fixture\r\n' } } })
+        }
+      })
+      await startup.waitFor({ state: 'hidden' })
+    } finally {
+      await page.close()
+    }
+  }
+  console.log('OMP, Claude Code, and Codex show their terminal tabs before the CLI connection resolves')
 }
 
 async function runtimeOptions(page) {
@@ -161,6 +272,59 @@ async function verifyLazyActivityHistory(browser, catalog) {
   await activity.close()
 }
 
+async function verifyComposerLayout(browser, catalog) {
+  const runtimes = [['omp', '.composer'], ['codex', '.coding-cli-composer']]
+  const viewports = [[2560, 1440], [1600, 900], [1024, 640], [960, 540], [720, 540], [400, 420]]
+  for (const [id, selector] of runtimes) {
+    const entry = catalog.find((plugin) => plugin.id === id)
+    const page = await openScenario(browser, [{ ...entry, installed: true, enabled: true, ready: true }])
+    try {
+      await page.setViewportSize({ width: 1600, height: 900 })
+      if (id === 'codex') {
+        await page.locator('[data-testid="coding-runtime-select"]').getByRole('button').click()
+        await page.getByRole('menuitemradio', { name: entry.name }).click()
+      } else {
+        await page.getByLabel(/Toggle terminal/).click()
+      }
+      const terminal = page.locator('.terminal-drawer:not([hidden])')
+      const composer = page.locator(selector)
+      await terminal.locator('.terminal-control-bar').waitFor()
+      await composer.waitFor()
+      const inspector = page.getByLabel('Toggle inspector')
+      await inspector.click()
+      await page.locator('.inspector').waitFor()
+      const bothOpen = (await composer.boundingBox()).width
+      await inspector.click()
+      await page.locator('.inspector').waitFor({ state: 'hidden' })
+      const sidebarOpen = (await composer.boundingBox()).width
+      await page.getByRole('button', { name: /Hide sidebar/ }).click()
+      await page.locator('.sidebar').waitFor({ state: 'hidden' })
+      assert(bothOpen < sidebarOpen && sidebarOpen < (await composer.boundingBox()).width, `${id}: composer should widen when either panel closes`)
+
+      for (const [width, height] of viewports) {
+        await page.setViewportSize({ width, height })
+        const { left, right, belowTerminal, withinColumn, barHeight } = await composer.evaluate((node) => {
+          const box = node.getBoundingClientRect()
+          const pane = node.closest('.conversation-pane').getBoundingClientRect()
+          const column = node.closest('.conversation-column').getBoundingClientRect()
+          const bar = node.closest('.conversation-column').querySelector('.terminal-drawer:not([hidden]) .terminal-control-bar').getBoundingClientRect()
+          return { left: box.left - pane.left, right: pane.right - box.right, belowTerminal: box.top - bar.bottom, withinColumn: column.bottom - box.bottom, barHeight: bar.height }
+        })
+        assert(left >= 8 && right >= 8 && Math.abs(left - right) < 1, `${id} ${width}x${height}: composer should fit and center within its pane`)
+        assert(barHeight >= 37 && belowTerminal >= 0 && withinColumn >= 0, `${id} ${width}x${height}: expected composer below the terminal (${belowTerminal}px gap) and inside the column (${withinColumn}px clearance), with a visible terminal bar (${barHeight}px)`)
+      }
+      await page.setViewportSize({ width: 1600, height: 900 })
+      await terminal.getByLabel('Maximize terminal').click()
+      await composer.waitFor({ state: 'hidden' })
+      await terminal.getByLabel('Restore terminal').click()
+      await composer.waitFor()
+    } finally {
+      await page.close()
+    }
+  }
+  console.log('Tauri composer layout verified for OMP and Codex across sidebar states and six viewport sizes')
+}
+
 await stat(join(root, 'index.html'))
 const server = createServer(async (request, response) => {
   try {
@@ -180,7 +344,12 @@ const browser = await chromium.launch({ executablePath: browserPath, headless: t
 try {
   const catalog = [plugin('omp', 'OMP'), plugin('claude', 'Claude Code'), plugin('codex', 'Codex')]
 
-  if (activityOnly) {
+  if (workspaceOnly) {
+    await verifyOpenProjects(browser, catalog)
+  } else if (layoutOnly) {
+    await verifyComposerLayout(browser, catalog)
+    await verifyTerminalLaunchFeedback(browser, catalog)
+  } else if (activityOnly) {
     await verifyLazyActivityHistory(browser, catalog)
     console.log('Tauri Activity history stays lazy until the Activity view opens')
   } else if (mode === 'baseline') {
@@ -222,6 +391,9 @@ try {
   await disable.close()
 
   await verifyLazyActivityHistory(browser, catalog)
+  await verifyComposerLayout(browser, catalog)
+  await verifyOpenProjects(browser, catalog)
+  await verifyTerminalLaunchFeedback(browser, catalog)
 
     console.log('CLI plugin UI acceptance passed: plugin states, project order, and lazy Activity history loading')
   }

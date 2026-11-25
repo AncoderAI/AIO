@@ -1,5 +1,41 @@
 import type { GitStatus, ProjectRecord, RuntimeInfo, SessionRecord } from '@/types/api'
 
+export const MAX_OPEN_PROJECTS = 20
+const CLOSED_SIDEBAR_PROJECTS = 'aio.closed-sidebar-projects'
+
+export function readClosedSidebarProjects(): Set<string> {
+  try {
+    const stored: unknown = JSON.parse(window.localStorage.getItem(CLOSED_SIDEBAR_PROJECTS) ?? '[]')
+    return new Set(Array.isArray(stored) ? stored.filter((id): id is string => typeof id === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
+export function setSidebarProjectsClosed(ids: Iterable<string>, closed: boolean): void {
+  const stored = readClosedSidebarProjects()
+  let changed = false
+  for (const id of ids) {
+    if (closed && !stored.has(id)) { stored.add(id); changed = true }
+    else if (!closed && stored.delete(id)) changed = true
+  }
+  if (changed) window.localStorage.setItem(CLOSED_SIDEBAR_PROJECTS, JSON.stringify([...stored]))
+}
+
+export function rememberOpenedProject(projects: ProjectRecord[], project: ProjectRecord, lastOpenedAt: string, placeFirst: boolean): ProjectRecord[] {
+  const opened = { ...project, lastOpenedAt }
+  const existing = projects.findIndex((item) => item.id === project.id)
+  if (existing >= 0) {
+    return placeFirst
+      ? [opened, ...projects.filter((item) => item.id !== project.id)]
+      : projects.map((item, index) => index === existing ? opened : item)
+  }
+  const oldest = projects.length >= MAX_OPEN_PROJECTS
+    ? projects.reduce((previous, item) => item.lastOpenedAt <= previous.lastOpenedAt ? item : previous)
+    : undefined
+  const remaining = oldest ? projects.filter((item) => item.id !== oldest.id) : projects
+  return placeFirst ? [opened, ...remaining] : [...remaining, opened]
+}
 
 export interface OwnedGitStatus {
   cwd?: string

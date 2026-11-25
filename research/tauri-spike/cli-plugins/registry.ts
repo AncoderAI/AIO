@@ -88,6 +88,7 @@ async function validatedExecutable(path: string | null | undefined): Promise<str
 }
 
 export class CodingCliPluginRegistry {
+  private readonly executablePaths = new Map<TerminalAgent, string>()
   private state = emptyState()
   private stateExists = false
   private loaded = false
@@ -149,7 +150,7 @@ export class CodingCliPluginRegistry {
       if (!plugin?.installed || !await this.installedManifest(id)) throw new Error(`${definition.name} plugin is not installed`)
       if (!plugin.enabled) throw new Error(`${definition.name} plugin is disabled`)
       if (!this.compatible(definition)) throw new Error(`${definition.name} plugin is incompatible with this AIO version`)
-      const executable = await this.detect(id).then(validatedExecutable, () => undefined)
+      const executable = await validatedExecutable(this.executablePaths.get(id)) ?? await this.detectExecutable(id)
       if (!executable) throw new Error(`${definition.name} CLI is not installed or configured`)
       return executable
     })
@@ -180,6 +181,13 @@ export class CodingCliPluginRegistry {
     return definition.minHostApi <= HOST_API_VERSION && (definition.maxHostApi === undefined || definition.maxHostApi >= HOST_API_VERSION)
   }
 
+  private async detectExecutable(id: TerminalAgent): Promise<string | undefined> {
+    const executable = await this.detect(id).then(validatedExecutable, () => undefined)
+    if (executable) this.executablePaths.set(id, executable)
+    else this.executablePaths.delete(id)
+    return executable
+  }
+
   private async statuses(): Promise<CodingCliPluginStatus[]> {
     return Promise.all(IDS.map(async (id) => {
       const definition = MANIFESTS.get(id)!
@@ -187,7 +195,7 @@ export class CodingCliPluginRegistry {
       const installed = persisted?.installed === true && Boolean(await this.installedManifest(id))
       const enabled = installed && persisted?.enabled === true
       const compatible = this.compatible(definition)
-      const available = Boolean(await this.detect(id).then(validatedExecutable, () => undefined))
+      const available = Boolean(await this.detectExecutable(id))
       return {
         id, name: definition.name, version: definition.version,
         installed, enabled, compatible, available,

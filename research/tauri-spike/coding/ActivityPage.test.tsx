@@ -56,6 +56,20 @@ describe('Tauri Activity launch history', () => {
     ])
   })
 
+  it('refreshes previously saved sizes when Activity opens', async () => {
+    const cached = summary.map((project) => ({
+      ...project, entries: project.entries.map((entry) => ({ ...entry, bytes: 1024 })),
+    }))
+    invoke.mockImplementation(async (_command, input) => (
+      input.channel === 'app:list-coding-cli-history' ? cached : 4096
+    ))
+
+    await act(async () => root.render(<ActivityPage />))
+
+    expect(channels()).toEqual(['app:list-coding-cli-history', 'app:refresh-coding-cli-history'])
+    expect(container.querySelector('tbody tr td:last-child')?.textContent).toBe('4 KiB')
+  })
+
   it('keeps the summary visible when only the size refresh fails', async () => {
     invoke.mockImplementation(async (_command, input) => {
       if (input.channel === 'app:list-coding-cli-history') return summary

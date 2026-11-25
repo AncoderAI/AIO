@@ -8,7 +8,8 @@ import { createInterface } from 'node:readline'
 
 const local = (path) => fileURLToPath(new URL(path, import.meta.url))
 const defaultSidecar = local('sidecar/')
-const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2)
+const projectsOnly = process.argv.includes('--projects-only')
+const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).filter((argument) => argument !== '--projects-only')
 const node = nodeArgument ?? (process.platform === 'win32' ? join(defaultSidecar, 'node.exe') : process.execPath)
 const service = serviceArgument ?? join(defaultSidecar, 'workbench-service.cjs')
 const resources = resourceArgument ?? dirname(service)
@@ -157,6 +158,26 @@ async function supportsProjectsWithNoCodingPlugins() {
   assert.equal(projects[0].name, 'smoke-project')
   assert.equal(await client.request('projects:touch', projects[0].id, 'omp'), true)
   await client.close()
+}
+
+async function keepsImportedProjectsBeyondTheRecentLimit() {
+  const dataPath = join(profile, 'many-projects')
+  const client = new WireService({ dataPath })
+  const added = []
+  for (let index = 0; index < 21; index++) {
+    const folder = join(profile, `import-${index + 1}`)
+    await mkdir(folder)
+    added.push(await client.request('projects:add-selected', folder))
+  }
+  await client.close()
+
+  const reloaded = new WireService({ dataPath })
+  const library = await reloaded.request('projects:list-initial', 'omp')
+  const recent = await reloaded.request('projects:list-initial', 'omp', true, 20)
+  assert.equal(library.filter((item) => added.some(({ id }) => id === item.id)).length, 21)
+  assert.equal(recent.length, 20)
+  assert(recent.some((item) => item.id === added.at(-1).id))
+  await reloaded.close()
 }
 
 async function isolatesDisabledProviderFromReadyProvider() {
@@ -416,16 +437,21 @@ async function preservesDormantRestoreEntriesAcrossPluginLifecycle() {
 }
 
 try {
-  await comparesNewAndMigratedInstallations()
-  await preservesDormantRestoreEntriesAcrossPluginLifecycle()
-  await persistsPluginLifecycleAcrossRestart()
-  await supportsProjectsWithNoCodingPlugins()
-  await isolatesDisabledProviderFromReadyProvider()
-  await completesAndResumesEveryHeadlessPlugin()
-  await streamsIncrementalHeadlessUpdates()
-  await rejectsForeignResumeTokensAfterColdRestart()
-  await cancelsAHeadlessJob()
-  process.stdout.write('AIO coding CLI plugin and headless sidecar verification passed\n')
+  await keepsImportedProjectsBeyondTheRecentLimit()
+  if (projectsOnly) {
+    process.stdout.write('AIO sidecar imported and persisted 21 projects; recent list remains capped at 20\n')
+  } else {
+    await comparesNewAndMigratedInstallations()
+    await preservesDormantRestoreEntriesAcrossPluginLifecycle()
+    await persistsPluginLifecycleAcrossRestart()
+    await supportsProjectsWithNoCodingPlugins()
+    await isolatesDisabledProviderFromReadyProvider()
+    await completesAndResumesEveryHeadlessPlugin()
+    await streamsIncrementalHeadlessUpdates()
+    await rejectsForeignResumeTokensAfterColdRestart()
+    await cancelsAHeadlessJob()
+    process.stdout.write('AIO coding CLI plugin and headless sidecar verification passed\n')
+  }
 } finally {
   await Promise.allSettled([...services].map((client) => client.close()))
   await rm(profile, { recursive: true, force: true, maxRetries: 5 })

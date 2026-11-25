@@ -132,6 +132,7 @@ function readTerminalContent(terminal: Terminal): { content: string; contentTrun
 
 const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, sessionPath, shell, agent, fresh, projectId, restoreId, label, visible, onRestoreSettled, onStateChange, onSelectionChange, onError }, ref) {
   const { t } = useI18n()
+  const [starting, setStarting] = useState(Boolean(agent && cwd && window.prime))
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const terminalIdRef = useRef<string | null>(null)
@@ -261,10 +262,28 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     let offData: (() => void) | undefined
     let offExit: (() => void) | undefined
     let cancelled = false
+    let waitingForOutput = Boolean(agent && cwd && window.prime)
+    setStarting(waitingForOutput)
+    const finishStartup = () => {
+      if (!waitingForOutput || cancelled) return
+      waitingForOutput = false
+      setStarting(false)
+    }
+    const checkStartupOutput = () => {
+      if (!waitingForOutput || cancelled) return
+      const buffer = terminal.buffer.active
+      for (let row = buffer.viewportY; row < buffer.viewportY + terminal.rows; row++) {
+        if (buffer.getLine(row)?.translateToString(true).trim()) {
+          finishStartup()
+          return
+        }
+      }
+    }
     const bufferedData = new Map<string, string>()
     const bufferedExits = new Map<string, number>()
     let processName = agent ? AGENT_LABELS[agent] : shell?.split(/[\\/]/).at(-1) ?? 'terminal'
     const announceExit = (exitCode: number) => {
+      finishStartup()
       runningRef.current = false
       if (restoreId && exitCode !== 0) onRestoreSettledRef.current?.(restoreId, false)
       terminal.writeln(`\r\n\x1b[90m${tRef.current('terminal.processExited', { code: exitCode })}\x1b[0m`)
@@ -286,7 +305,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     if (window.prime && cwd) {
       // Subscribe before create resolves: a fast shell can emit its prompt or exit before the IPC reply.
       offData = window.prime.terminal.onData((event) => {
-        if (event.terminalId === terminalIdRef.current) terminal.write(event.data, scheduleActiveContext)
+        if (event.terminalId === terminalIdRef.current) terminal.write(event.data, () => {
+          checkStartupOutput()
+          scheduleActiveContext()
+        })
         else if (!terminalIdRef.current) {
           const next = `${bufferedData.get(event.terminalId) ?? ''}${event.data}`
           bufferedData.set(event.terminalId, next.slice(-256 * 1024))
@@ -308,7 +330,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
           if (sessionPathRef.current) await window.prime.terminal.bindSession(terminalId, sessionPathRef.current)
           scheduleActiveContext()
         }
-        if (initialOutput) terminal.write(initialOutput, () => { void bindCurrentSession().catch(() => undefined) })
+        if (initialOutput) terminal.write(initialOutput, () => {
+          checkStartupOutput()
+          void bindCurrentSession().catch(() => undefined)
+        })
         else void bindCurrentSession().catch(() => undefined)
         const earlyExit = bufferedExits.get(terminalId)
         bufferedData.clear()
@@ -316,6 +341,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
         if (earlyExit !== undefined) announceExit(earlyExit)
       }).catch((error: unknown) => {
         if (cancelled) return
+        finishStartup()
         if (restoreId) onRestoreSettledRef.current?.(restoreId, false)
         const message = error instanceof Error ? error.message : typeof error === 'string' && error ? error : tRef.current('terminal.unableToStart')
         terminal.writeln(`\x1b[31m${message}\x1b[0m`)
@@ -353,7 +379,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     }
   }, [cwd, shell, agent, fresh, projectId, restoreId])
 
-  return <div className="terminal-surface" ref={containerRef} hidden={!visible}/>
+  return <>
+    <div className="terminal-surface" ref={containerRef} hidden={!visible}/>
+    {visible && agent && starting ? <div className="terminal-startup" role="status">{t('terminal.startingAgent', { agent: AGENT_LABELS[agent] })}</div> : null}
+  </>
 })
 
 function createTab(number: number, launch: TerminalLaunch): TerminalTab {

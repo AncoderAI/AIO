@@ -5,6 +5,7 @@ import { basename, isAbsolute, parse, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
 import type { AppSettings, HeadlessJob, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
 import type { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
 import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
@@ -294,7 +295,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'projects:list': return listProjects(context)
     case 'projects:list-initial': {
       if (second !== true) return listProjects(context, false)
-      if (third !== undefined && third !== null) return context.store.getRecentProjects('omp', requireInteger(third, 'recent project limit', 1, 10)).map((project) => projectRecord(project))
+      if (third !== undefined && third !== null) return context.store.getRecentProjects('omp', requireInteger(third, 'recent project limit', 1, MAX_OPEN_PROJECTS)).map((project) => projectRecord(project))
       const project = context.store.getLastOpenedProject('omp')
       return project ? [projectRecord(project)] : []
     }

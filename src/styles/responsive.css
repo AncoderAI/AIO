@@ -20,14 +20,7 @@
   .composer-note { display: none; }
 }
 
-@media (max-width: 720px) {
-  .transcript.has-docked-changes { padding-bottom: 250px; }
-  .transcript.has-queued-messages { padding-bottom: 325px; }
-  .transcript.has-docked-changes.has-queued-messages { padding-bottom: 405px; }
-}
-
 @media (max-width: 1180px) {
-  .conversation-pane { min-width: 360px; }
   .changes-body { grid-template-columns: 155px minmax(0, 1fr); }
   .file-changes small { display: none; }
   .permissions-chip:not(.worktree-picker__trigger) { display: none; }
@@ -41,7 +34,6 @@
   .inspector { position: fixed; z-index: 80; top: 52px; right: 0; bottom: 0; width: min(620px, 88vw); min-width: 0; flex-basis: auto; box-shadow: -12px 0 30px rgba(0,0,0,.14); }
   .panel-scrim--inspector { z-index: 70; }
   .session-workspace > .resize-handle--vertical { display: none; }
-  .conversation-pane { min-width: 0; }
   .title-toolbar__identity { justify-content: center; }
   .directory-list { grid-template-columns: 1fr; }
   @keyframes sidebar-in { from { opacity: 0; transform: translateX(-8px); } }
@@ -58,7 +50,7 @@
   .inspector { top: 52px; left: 0; width: 100vw; max-width: none; }
   .inspector__tabs { height: 45px; padding-left: 6px; overflow-x: auto; }
   .inspector__tabs > button:not(.icon-button) { min-width: 60px; min-height: 44px; padding-inline: 5px; }
-  .transcript { padding-top: 20px; padding-bottom: 184px; }
+  .transcript { padding-top: 20px; }
   .transcript__inner { padding-inline: 15px; }
   .message--assistant { grid-template-columns: 24px minmax(0, 1fr); gap: 9px; }
   .message__content, .user-bubble { font-size: 13.5px; }
@@ -74,7 +66,6 @@
   .composer__actions .icon-button { display: none; }
   .worktree-picker__menu, .menu-select__menu { position: fixed; right: 9px; bottom: 58px; left: 9px; width: auto; max-width: none; }
   .composer-note { display: none; }
-  .terminal-drawer { height: var(--terminal-height, 46vh); flex-basis: var(--terminal-height, 46vh); }
   .terminal-toolbar .icon-button { width: 32px; height: 32px; }
   .terminal-actions .icon-button:nth-of-type(-n+2) { display: none; }
   .page-container, .settings-content__inner { padding: 25px 18px 55px; }

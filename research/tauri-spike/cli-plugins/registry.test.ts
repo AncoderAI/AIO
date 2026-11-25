@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -43,4 +43,30 @@ test('runs lazy legacy discovery once before queued registry reads', async (t) =
 
   assert.equal(migrations, 1)
   assert.deepEqual(listed, initial)
+})
+
+test('launches with the detected CLI path and discovers again when it disappears', async (t) => {
+  const files = await fixture()
+  t.after(files.cleanup)
+  await mkdir(dirname(files.file), { recursive: true })
+  let executable = join(files.root, 'claude.exe')
+  await writeFile(executable, '', { mode: 0o700 })
+  let scans = 0
+  const registry = new CodingCliPluginRegistry(files.file, async (id) => {
+    if (id !== 'claude') return undefined
+    scans += 1
+    return executable
+  })
+  await registry.initialize(['claude'])
+
+  const initial = await realpath(executable)
+  assert.equal(await registry.requireReady('claude'), initial)
+  assert.equal(await registry.requireReady('claude'), initial)
+  assert.equal(scans, 1)
+
+  await unlink(executable)
+  executable = join(files.root, 'replacement.exe')
+  await writeFile(executable, '', { mode: 0o700 })
+  assert.equal(await registry.requireReady('claude'), await realpath(executable))
+  assert.equal(scans, 2)
 })

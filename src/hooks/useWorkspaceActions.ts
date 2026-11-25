@@ -7,7 +7,7 @@ import type { MessageKey } from '@/lib/i18n'
 import { parseMcpAuthenticationCommand } from '@/lib/mcp-policy'
 import { parseSessionActionSnapshot } from '@/lib/session-actions'
 import type { DEFAULT_SETTINGS } from '@/lib/data'
-import { type createSingleFlightAdmission, findProjectForSession, findRuntimeForWorkspace, newSessionProject, projectContainsPath, workspaceCwd } from '@/lib/workspace'
+import { type createSingleFlightAdmission, findProjectForSession, findRuntimeForWorkspace, newSessionProject, projectContainsPath, rememberOpenedProject, setSidebarProjectsClosed, workspaceCwd } from '@/lib/workspace'
 import type { CapabilityMutationInput, ExtensionInstallInput, GitStatus, HarnessId, McpConnectionInput, McpStateInput, PrimeWorkApi, ProjectRecord, PromptDeliveryIntent, PromptImage, SessionRecord, TranscriptMessage, WorkspaceView } from '@/types/api'
 import type { useAppSettings } from '@/hooks/useAppSettings'
 import type { usePanelLayout } from '@/hooks/usePanelLayout'
@@ -116,15 +116,11 @@ export function parseMcpCommand(prompt: string, harness: HarnessId): McpCommand 
  * dependencies, mirroring useStableCallback/useSidebarActions semantics.
  */
 export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
-  const openProjectRecord = (project: ProjectRecord) => {
+  const openProjectRecord = (project: ProjectRecord, newlyImported = false) => {
     const { keepOpenProjects, setProjects } = getDeps()
-    setProjects((current) => {
-      if (!keepOpenProjects) return [project]
-      const index = current.findIndex((item) => item.id === project.id)
-      if (index < 0) return [...current, project]
-      if (current[index] === project) return current
-      return current.map((item, position) => position === index ? project : item)
-    })
+    const lastOpenedAt = new Date().toISOString()
+    if (keepOpenProjects) setSidebarProjectsClosed([project.id], false)
+    setProjects((current) => keepOpenProjects ? rememberOpenedProject(current, project, lastOpenedAt, newlyImported) : [project])
   }
   const grantProject = async (project: ProjectRecord): Promise<ProjectRecord> => {
     const { bridge, workspace, setProjects, gitRequestRef, setGitSnapshot } = getDeps()
@@ -171,10 +167,10 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     }
     persistPanel({ terminalOpen: !settingsState.terminalOpen })
   }
-  const selectProject = async (project: ProjectRecord) => {
+  const selectProject = async (project: ProjectRecord, newlyImported = false) => {
     const { bridge, layout, settingsState, workspace, setView, reportError } = getDeps()
     if (layout.compactLayout) { layout.setSmallestSidebarAllowed(false); settingsState.setSidebarOpen(false) }
-    if (bridge) openProjectRecord(project)
+    if (bridge) openProjectRecord(project, newlyImported)
     const generation = workspace.activateWorkspace(project)
     setView('session')
     try {
@@ -242,7 +238,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     if (!bridge) { setToast(t('toast.projectPickerDesktopOnly')); return null }
     try {
       const project = await bridge.projects.add(settingsState.settings.activeHarness)
-      if (project) { openProjectRecord(project); workspace.activateWorkspace(project); setView('session') }
+      if (project) { openProjectRecord(project, true); workspace.activateWorkspace(project); setView('session') }
       return project ?? null
     } catch (error) { reportError(error); return null }
   }

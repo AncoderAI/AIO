@@ -12,7 +12,8 @@ describe('renderer bundle boundaries', () => {
   })
 
   it('continues to lazy-load the terminal dependency graph', () => {
-    expect(appSource).toContain("const TerminalDrawer = lazy(() => import('@/components/TerminalDrawer')")
+    expect(appSource).toContain("const loadTerminalDrawer = () => import('@/components/TerminalDrawer')")
+    expect(appSource).toContain('const TerminalDrawer = lazy(loadTerminalDrawer)')
     expect(appSource).not.toContain("import { TerminalDrawer } from '@/components/TerminalDrawer'")
   })
 

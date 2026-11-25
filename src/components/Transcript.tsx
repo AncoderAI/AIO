@@ -50,8 +50,6 @@ interface TranscriptProps {
   /** Render the pinned changes card here; the app docks it beside the composer when false. */
   showPinnedChanges?: boolean
   /** Reserve room for bottom-docked changes and queued-message affordances. */
-  bottomDockHasChanges?: boolean
-  queuedMessageCount?: number
   onOpenSessionReference?(sessionId: string, harness: HarnessId): void
   /** Discovered skills used for best-effort skill-hit detection on completed assistant turns. */
   skills?: SkillRecord[]
@@ -85,7 +83,7 @@ function ActiveAssistantMessage({ message, harness, showReasoning, showTools }: 
 
 
 
-export function Transcript({ messages, git, harness = 'omp', loading, active = false, showReasoning = true, showTools = true, onOpenChanges, onSuggestion, suggestionsDisabled, showPinnedChanges = true, bottomDockHasChanges = false, queuedMessageCount = 0, onOpenSessionReference, skills = [], showWelcome = true }: TranscriptProps) {
+export function Transcript({ messages, git, harness = 'omp', loading, active = false, showReasoning = true, showTools = true, onOpenChanges, onSuggestion, suggestionsDisabled, showPinnedChanges = true, onOpenSessionReference, skills = [], showWelcome = true }: TranscriptProps) {
   const { t } = useI18n()
   const groupedMessages = useMemo(() => coalesceAssistantTurns(messages), [messages])
   const { announcement, hiddenCount, scrollRef, showEarlier, updatePinnedState, visibleMessages } = useTranscriptScroll(groupedMessages)
@@ -94,8 +92,6 @@ export function Transcript({ messages, git, harness = 'omp', loading, active = f
     'transcript',
     'scroll-area',
     showPinnedChanges && git.files.length ? 'has-pinned-changes' : '',
-    bottomDockHasChanges ? 'has-docked-changes' : '',
-    queuedMessageCount > 0 ? 'has-queued-messages' : '',
   ].filter(Boolean).join(' ')
 
   return <>

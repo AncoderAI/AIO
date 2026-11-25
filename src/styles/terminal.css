@@ -1,8 +1,9 @@
 /* Terminal */
 .terminal-drawer[hidden] { display: none; }
-.terminal-drawer { position: relative; z-index: 1; height: var(--terminal-height, clamp(260px, 34vh, 390px)); flex: 0 0 var(--terminal-height, clamp(260px, 34vh, 390px)); display: flex; flex-direction: column; min-height: 0; background: var(--terminal-bg); animation: drawer-in 180ms ease-out; }
+.terminal-drawer { position: relative; z-index: 1; flex: 0 1 var(--terminal-height, clamp(260px, 34vh, 390px)); display: flex; flex-direction: column; min-height: 0; background: var(--terminal-bg); animation: drawer-in 180ms ease-out; }
 .terminal-drawer--loading { align-items: center; justify-content: center; color: var(--terminal-control); font-size: 11px; animation: none; }
-.terminal-drawer.is-maximized { position: absolute; z-index: 60; inset: 0; height: auto; flex-basis: auto; }
+.terminal-drawer.is-maximized:not([hidden]) { flex: 1 1 0; }
+.terminal-drawer.is-maximized:not([hidden]) ~ :is(.conversation-pane, .workbench-page) { display: none; }
 .terminal-control-bar { height: 37px; flex: 0 0 37px; display: flex; align-items: center; min-width: 0; border-top: 1px solid var(--terminal-border); color: var(--terminal-control); background: var(--terminal-toolbar-bg); }
 .terminal-tabs, .terminal-actions { height: 100%; display: flex; align-items: center; gap: 2px; }
 .terminal-tabs { flex: 1 1 auto; min-width: 0; padding-left: 7px; overflow-x: auto; scrollbar-width: none; }
@@ -21,6 +22,7 @@
 .terminal-views { position: relative; flex: 1; min-height: 0; }
 .terminal-surface { position: absolute; inset: 0; padding: 8px 7px 4px; overflow: hidden; }
 .terminal-surface[hidden] { display: none; }
+.terminal-startup { position: absolute; z-index: 2; top: 12px; left: 12px; padding: 4px 8px; border-radius: 6px; color: var(--terminal-control-active); background: var(--terminal-toolbar-bg); font-size: 12px; pointer-events: none; }
 .terminal-surface .xterm { height: 100%; background: var(--terminal-bg); }
 .terminal-surface .xterm .xterm-viewport { background-color: var(--terminal-bg); scrollbar-width: thin; }
 .terminal-surface .xterm .xterm-helpers { left: 0; }
