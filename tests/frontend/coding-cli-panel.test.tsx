@@ -112,11 +112,12 @@ describe('CodingCliPanel', () => {
     expect(container.textContent).not.toContain('wrong project')
 
     const connecting: CodingSession = { id: 'claude-1', provider: 'claude', cwd: 'C:\\Project', status: 'running', progress: 'connecting', revision: 2, messages: [{ role: 'user', text: 'Review this' }, { role: 'assistant', text: '' }] }
-    await act(async () => eventHandler?.({ payload: { event: 'coding:changed', payload: connecting } }))
+    const admittedListener = eventHandler
+    await act(async () => admittedListener?.({ payload: { event: 'coding:changed', payload: connecting } }))
     expect(container.textContent).toContain('Connecting to Claude Code')
     const newer: CodingSession = { ...connecting, progress: undefined, revision: 3, messages: [{ role: 'user', text: 'Review this' }, { role: 'assistant', text: 'first ' }] }
     const firstDelta = { id: newer.id, provider: newer.provider, cwd: newer.cwd, revision: 3, messageIndex: 1, offset: 0, chunk: 'first ' }
-    await act(async () => eventHandler?.({ payload: { event: 'coding:delta', payload: firstDelta } }))
+    await act(async () => admittedListener?.({ payload: { event: 'coding:delta', payload: firstDelta } }))
     expect(container.textContent).toContain('first ')
     expect(container.textContent).toContain('Claude Code is responding')
     expect(container.querySelector('.coding-cli-message.is-assistant.is-streaming p')?.textContent).toBe('first ')

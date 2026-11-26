@@ -36,7 +36,7 @@ export interface WorkspaceActionsDeps {
   setProjects: Dispatch<SetStateAction<ProjectRecord[]>>
   setSessions: Dispatch<SetStateAction<SessionRecord[]>>
   setGitSnapshot: Dispatch<SetStateAction<{ cwd: string | undefined; status: GitStatus }>>
-  setView: Dispatch<SetStateAction<WorkspaceView>>
+  setView(view: WorkspaceView): void
   setPaletteOpen: Dispatch<SetStateAction<boolean>>
   setToast: Dispatch<SetStateAction<string | null>>
   setSubmitting: Dispatch<SetStateAction<boolean>>

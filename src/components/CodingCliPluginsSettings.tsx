@@ -1,5 +1,5 @@
-import { Bot, RefreshCw } from 'lucide-react'
-import { useState } from 'react'
+import { Bot, FolderOpen, RefreshCw } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import type { CodingCliPluginAction, CodingCliPluginStatus, TerminalAgent } from '@/types/api'
 import { errorMessage } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
@@ -8,9 +8,12 @@ interface CodingCliPluginsSettingsProps {
   plugins: readonly CodingCliPluginStatus[]
   onChange(id: TerminalAgent, action: CodingCliPluginAction): Promise<void>
   onRefresh?(): Promise<void>
+  onSetExecutable?(id: TerminalAgent, path: string | null): Promise<void>
+  onChooseExecutable?(): Promise<string | null>
+  executableConfiguration?: boolean
 }
 
-export function CodingCliPluginsSettings({ plugins, onChange, onRefresh }: CodingCliPluginsSettingsProps) {
+export function CodingCliPluginsSettings({ plugins, onChange, onRefresh, onSetExecutable, onChooseExecutable, executableConfiguration = false }: CodingCliPluginsSettingsProps) {
   const { locale } = useI18n()
   const copy = locale === 'zh-CN'
     ? {
@@ -18,15 +21,37 @@ export function CodingCliPluginsSettings({ plugins, onChange, onRefresh }: Codin
       install: '安装', uninstall: '卸载', enable: '启用', disable: '禁用', refresh: '重新检测', refreshing: '检测中…',
       ready: '已就绪', disabled: '已禁用', missing: '未检测到 CLI，请将它加入 PATH 或配置可执行文件路径。',
       incompatible: '插件与当前 AIO 版本不兼容。', available: 'CLI 已检测', notInstalled: '未安装插件',
+      executablePath: '可执行文件路径', choose: '选择文件', save: '保存路径', automatic: '恢复自动检测',
+      invalidPath: '配置的可执行文件路径无效。', cannotRun: '找到了 CLI，但运行版本检查失败。',
+      scriptOnly: '仅检测到启动脚本，请选择原生 claude.exe。', overrideInvalid: '环境变量配置的路径无效，已继续自动检测。',
+      source: '来源', cliVersion: 'CLI 版本',
     }
     : {
       title: 'Coding agent plugins', description: 'Installed and enabled agents appear in the composer and terminal menus.',
       install: 'Install', uninstall: 'Uninstall', enable: 'Enable', disable: 'Disable', refresh: 'Detect again', refreshing: 'Detecting…',
       ready: 'Ready', disabled: 'Disabled', missing: 'CLI was not detected. Add it to PATH or configure its executable path.',
       incompatible: 'Plugin is incompatible with this AIO version.', available: 'CLI detected', notInstalled: 'Plugin not installed',
+      executablePath: 'Executable path', choose: 'Choose file', save: 'Save path', automatic: 'Use automatic detection',
+      invalidPath: 'The configured executable path is invalid.', cannotRun: 'The CLI was found but its version check failed.',
+      scriptOnly: 'Only a launcher script was found. Select the native claude.exe.', overrideInvalid: 'The environment override is invalid. Automatic detection continued.',
+      source: 'Source', cliVersion: 'CLI version',
     }
   const [busy, setBusy] = useState<string>()
   const [failure, setFailure] = useState('')
+  const [paths, setPaths] = useState<Record<string, string>>({})
+  const sourceLabel = (source: CodingCliPluginStatus['executableSource']): string => {
+    const labels = locale === 'zh-CN'
+      ? { configured: '手动配置', environment: '环境变量', path: '进程 PATH', 'windows-path': 'Windows PATH', native: '原生安装', winget: 'WinGet', npm: 'npm' }
+      : { configured: 'Manual configuration', environment: 'Environment variable', path: 'Process PATH', 'windows-path': 'Windows PATH', native: 'Native installation', winget: 'WinGet', npm: 'npm' }
+    return source ? labels[source] : ''
+  }
+
+  useEffect(() => {
+    setPaths((current) => Object.fromEntries(plugins.map((plugin) => [
+      plugin.id,
+      current[plugin.id] === undefined ? plugin.executablePath ?? '' : current[plugin.id],
+    ])))
+  }, [plugins])
 
   const mutate = async (id: TerminalAgent, action: CodingCliPluginAction) => {
     if (busy) return
@@ -44,6 +69,27 @@ export function CodingCliPluginsSettings({ plugins, onChange, onRefresh }: Codin
     catch (error) { setFailure(errorMessage(error)) }
     finally { setBusy(undefined) }
   }
+  const configureExecutable = async (id: TerminalAgent, path: string | null) => {
+    if (!onSetExecutable || busy) return
+    setBusy(`${id}:executable`)
+    setFailure('')
+    try { await onSetExecutable(id, path) }
+    catch (error) { setFailure(errorMessage(error)) }
+    finally { setBusy(undefined) }
+  }
+  const chooseExecutable = async (id: TerminalAgent) => {
+    if (!onChooseExecutable || busy) return
+    setBusy(`${id}:choose`)
+    setFailure('')
+    try {
+      const path = await onChooseExecutable()
+      if (path) {
+        setPaths((current) => ({ ...current, [id]: path }))
+        await onSetExecutable?.(id, path)
+      }
+    } catch (error) { setFailure(errorMessage(error)) }
+    finally { setBusy(undefined) }
+  }
 
   return <section className="settings-group" aria-labelledby="coding-cli-plugins-heading">
     <div className="settings-group__heading">
@@ -55,14 +101,27 @@ export function CodingCliPluginsSettings({ plugins, onChange, onRefresh }: Codin
     <p className="settings-group__description">{copy.description}</p>
     {failure ? <p className="settings-error" role="alert">{failure}</p> : null}
     {plugins.map((plugin) => {
+      const issue = plugin.executableIssue === 'invalid-path' ? copy.invalidPath
+        : plugin.executableIssue === 'cannot-run' ? copy.cannotRun
+          : plugin.executableIssue === 'script-only' ? copy.scriptOnly
+            : plugin.executableIssue === 'override-invalid' ? copy.overrideInvalid : undefined
       const status = !plugin.installed ? copy.notInstalled
         : !plugin.compatible ? copy.incompatible
           : !plugin.enabled ? copy.disabled
-            : !plugin.available ? copy.missing
+            : !plugin.available ? issue ?? copy.missing
               : plugin.ready ? copy.ready : copy.available
-      return <div className="runtime-card" key={plugin.id}>
+      const isClaude = executableConfiguration && plugin.id === 'claude' && Boolean(onSetExecutable)
+      const path = paths[plugin.id] ?? ''
+      const configured = plugin.executableSource === 'configured' || plugin.executableIssue === 'invalid-path'
+      return <div className={`runtime-card${isClaude ? ' runtime-card--configurable' : ''}`} key={plugin.id}>
         <span className={plugin.ready ? 'is-online' : ''}><Bot size={17} /></span>
-        <div><strong>{plugin.name}</strong><small>{status}</small></div>
+        <div><strong>{plugin.name}</strong><small>{status}</small>
+          {plugin.executablePath ? <small title={plugin.executablePath}>{plugin.executablePath}</small> : null}
+          {plugin.executableVersion || plugin.executableSource ? <small>{[
+            plugin.executableVersion ? `${copy.cliVersion}: ${plugin.executableVersion}` : '',
+            plugin.executableSource ? `${copy.source}: ${sourceLabel(plugin.executableSource)}` : '',
+          ].filter(Boolean).join(' · ')}</small> : null}
+        </div>
         <code>v{plugin.version}</code>
         {!plugin.installed
           ? <button type="button" className="button button--compact" disabled={Boolean(busy)} onClick={() => { void mutate(plugin.id, 'install') }}>{copy.install}</button>
@@ -70,6 +129,21 @@ export function CodingCliPluginsSettings({ plugins, onChange, onRefresh }: Codin
             <button type="button" className="button button--compact" disabled={Boolean(busy)} onClick={() => { void mutate(plugin.id, plugin.enabled ? 'disable' : 'enable') }}>{plugin.enabled ? copy.disable : copy.enable}</button>
             <button type="button" className="button button--compact" disabled={Boolean(busy)} onClick={() => { void mutate(plugin.id, 'uninstall') }}>{copy.uninstall}</button>
           </>}
+        {isClaude ? <div className="runtime-card__executable">
+          <label><span>{copy.executablePath}</span><input value={path} disabled={Boolean(busy)} onChange={(event) => {
+            setPaths((current) => ({ ...current, [plugin.id]: event.target.value }))
+          }} onKeyDown={(event) => {
+            if (event.key === 'Enter' && path.trim()) { event.preventDefault(); void configureExecutable(plugin.id, path.trim()) }
+          }} /></label>
+          {onChooseExecutable ? <button type="button" className="button button--compact" disabled={Boolean(busy)} onClick={() => { void chooseExecutable(plugin.id) }}>
+            <FolderOpen size={13} /> {copy.choose}
+          </button> : null}
+          <button type="button" className="button button--compact" disabled={Boolean(busy) || !path.trim()} onClick={() => { void configureExecutable(plugin.id, path.trim()) }}>{copy.save}</button>
+          <button type="button" className="button button--compact" disabled={Boolean(busy) || !configured} onClick={() => {
+            setPaths((current) => ({ ...current, [plugin.id]: '' }))
+            void configureExecutable(plugin.id, null)
+          }}>{copy.automatic}</button>
+        </div> : null}
       </div>
     })}
   </section>

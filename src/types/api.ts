@@ -773,6 +773,10 @@ export interface CodingCliPluginStatus {
   compatible: boolean
   available: boolean
   ready: boolean
+  executablePath?: string
+  executableVersion?: string
+  executableIssue?: 'not-found' | 'invalid-path' | 'cannot-run' | 'script-only' | 'override-invalid'
+  executableSource?: 'configured' | 'environment' | 'path' | 'windows-path' | 'native' | 'winget' | 'npm'
 }
 
 export interface HeadlessStartOptions {
@@ -802,6 +806,8 @@ export interface PrimeWorkApi {
   codingPlugins?: {
     list(detectAgain?: boolean): Promise<CodingCliPluginStatus[]>
     set(id: TerminalAgent, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>
+    setExecutable(id: TerminalAgent, path: string | null): Promise<CodingCliPluginStatus[]>
+    chooseExecutable(): Promise<string | null>
   }
   headless?: {
     run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void): Promise<HeadlessTask>

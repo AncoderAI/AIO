@@ -21,6 +21,8 @@ interface AgentBrowserLayerProps {
   rect: AgentSlotRect | null
   pointerEvent: StampedPointerEvent | null
   onAttach(tabId: string, webContentsId: number): void
+  onPointerEnter?(): void
+  onPointerLeave?(): void
 }
 
 const CURSOR_EASING = 'cubic-bezier(.32,.72,.35,1)'
@@ -34,10 +36,10 @@ const CURSOR_IDLE_MS = 3_500
  * an agent tab, and kept laid out but invisible otherwise (display:none would
  * tear down the guest).
  */
-export function AgentBrowserLayer({ tabs, visibleTabId, rect, pointerEvent, onAttach }: AgentBrowserLayerProps) {
+export function AgentBrowserLayer({ tabs, visibleTabId, rect, pointerEvent, onAttach, onPointerEnter, onPointerLeave }: AgentBrowserLayerProps) {
   const style = rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height } : undefined
   return (
-    <div className={`agent-browser-layer ${rect ? 'is-visible' : ''}`} style={style} aria-hidden={rect ? undefined : true}>
+    <div className={`agent-browser-layer ${rect ? 'is-visible' : ''}`} style={style} aria-hidden={rect ? undefined : true} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave}>
       {tabs.map((tab) => (
         <AgentTabView
           key={tab.tabId}

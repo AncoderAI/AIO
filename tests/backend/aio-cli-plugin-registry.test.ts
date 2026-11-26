@@ -53,6 +53,43 @@ describe('CodingCliPluginRegistry', () => {
     await expect(stat(manifestPath)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
+  it('validates and persists a Claude executable override without replacing it after a failed choice', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-cli-plugins-'))
+    directories.push(directory)
+    const statePath = join(directory, 'plugins.json')
+    const selected = join(directory, 'claude.exe')
+    await writeFile(selected, 'fixture')
+    let moved = false
+    const detect = vi.fn(async (_id: TerminalAgent, options?: { refresh?: boolean; explicitPath?: string }) => {
+      if (options?.explicitPath === selected && !moved) return { path: selected, version: '2.1.321', source: 'configured' as const }
+      if (options?.explicitPath) return { issue: 'invalid-path' as const }
+      return { path: process.execPath, version: '2.1.321', source: 'path' as const }
+    })
+    const registry = new CodingCliPluginRegistry(statePath, detect)
+
+    const configured = await registry.setExecutable('claude', selected)
+    expect(configured.find(({ id }) => id === 'claude')).toMatchObject({
+      executablePath: await stat(selected).then(() => selected),
+      executableVersion: '2.1.321',
+      executableSource: 'configured',
+    })
+    await expect(registry.setExecutable('claude', join(directory, 'missing.exe'))).rejects.toThrow('invalid')
+    expect(JSON.parse(await readFile(statePath, 'utf8')).plugins.claude.executablePath).toBe(selected)
+
+    const reopened = new CodingCliPluginRegistry(statePath, detect)
+    expect((await reopened.list()).find(({ id }) => id === 'claude')).toMatchObject({
+      executablePath: selected,
+      executableSource: 'configured',
+    })
+    moved = true
+    expect((await reopened.list()).find(({ id }) => id === 'claude')).toMatchObject({
+      available: false, executablePath: selected, executableIssue: 'invalid-path', executableSource: 'configured',
+    })
+    const automatic = await reopened.setExecutable('claude', null)
+    expect(automatic.find(({ id }) => id === 'claude')).toMatchObject({ executableSource: 'path' })
+    expect(JSON.parse(await readFile(statePath, 'utf8')).plugins.claude).not.toHaveProperty('executablePath')
+  })
+
   it('serializes concurrent updates without dropping either plugin', async () => {
     const { registry, statePath } = await setup()
     await Promise.all([

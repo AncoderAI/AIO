@@ -8,7 +8,7 @@ import type {
 } from '@/types/api'
 
 export const DEFAULT_SETTINGS: AppSettings = {
-  theme: 'system',
+  theme: 'dark',
   locale: 'zh-CN',
   interfaceFontScale: 110,
   activeHarness: 'omp',

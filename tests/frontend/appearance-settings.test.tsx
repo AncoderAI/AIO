@@ -23,6 +23,16 @@ describe('AppearanceSettings', () => {
     container.remove()
   })
 
+  it('selects Dark by default and lets the user switch to Light', () => {
+    const update = vi.fn()
+    act(() => root.render(<AppearanceSettings settings={DEFAULT_SETTINGS} onUpdate={update} />))
+
+    const choices = container.querySelectorAll<HTMLButtonElement>('.theme-options button')
+    expect(container.querySelector('.theme-options .is-active')?.textContent).toBe('Dark')
+    act(() => [...choices].find((choice) => choice.textContent === 'Light')!.click())
+    expect(update).toHaveBeenCalledWith({ theme: 'light' })
+  })
+
   it('offers only the bounded interface text sizes and persists the selected choice', () => {
     const update = vi.fn()
     act(() => root.render(<AppearanceSettings settings={DEFAULT_SETTINGS} onUpdate={update} />))

@@ -30,7 +30,7 @@ export function createSidebarActionProxy(initialActions: SidebarActions): Sideba
       onNewSession: (project) => current.onNewSession(project),
       onAddProject: () => current.onAddProject(),
       onRemoveProject: (project) => current.onRemoveProject(project),
-      onClose: () => current.onClose(),
+      onClose: () => current.onClose?.(),
       onOpenPalette: () => current.onOpenPalette(),
       onRenameSession: (session, title) => current.onRenameSession(session, title),
       onArchiveSession: (session) => current.onArchiveSession(session),

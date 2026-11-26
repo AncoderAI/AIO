@@ -21,6 +21,7 @@ import { CodingCliService } from './coding/service'
 import { CodingActivityHistoryService } from './coding/activity-history'
 import { CodingCliLaunchLedger } from './coding/launch-ledger'
 import type { CodingCliLaunchObserver } from './coding/types'
+import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { HeadlessService } from './headless-service'
 import { createOmpMetadataCache } from './omp-metadata-cache'
@@ -240,7 +241,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         await context.initialDiscovery
         await context.discovery.refresh().catch((error) => diagnostic('[workbench-service] OMP discovery: ' + errorMessage(error)))
       }
-      return context.codingPlugins.list()
+      return context.codingPlugins.list(first === true)
     case 'coding-plugins:set': {
       const plugins = await context.codingPlugins.set(first, second)
       if ((second === 'disable' || second === 'uninstall') && (first === 'omp' || first === 'claude' || first === 'codex')) {
@@ -252,6 +253,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       }
       return plugins
     }
+    case 'coding-plugins:set-executable':
+      return context.codingPlugins.setExecutable(first, second)
     case 'headless:start': return context.headless.start(first)
     case 'headless:get': return context.headless.get(first)
     case 'headless:cancel': return context.headless.cancel(first)
@@ -266,8 +269,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'coding:read': return context.coding.read(first, second)
     case 'coding:send':
       if (!isRecord(first) || (first.provider !== 'claude' && first.provider !== 'codex')) throw new TypeError('Invalid coding CLI provider')
-      await context.codingPlugins.requireReady(first.provider)
-      return context.coding.send(first)
+      return context.coding.send(first, undefined, await context.codingPlugins.requireReady(first.provider))
     case 'coding:cancel': return context.coding.cancel(first)
     case 'app:list-coding-cli-processes': return listCodingCliProcesses(new Map([
       ...(context.terminals?.taskSummaries() ?? []), ...context.agents.taskSummaries(), ...context.coding.taskSummaries(),
@@ -512,14 +514,16 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     terminalRestores: () => store.getTerminalRestores(),
     codingSessionsPath: resolve(appDataPath, 'coding-sessions.json'),
   })
+  const windowsClaudeDiscovery = new WindowsClaudeDiscovery()
   const codingPlugins = new CodingCliPluginRegistry(
     resolve(appDataPath, 'coding-cli-plugins.json'),
-    async (id) => {
+    async (id, options) => {
       if (smoke && !liveCli) return process.execPath
       if (id === 'omp') {
         await initialDiscovery
         return discovery.executable('omp')
       }
+      if (id === 'claude' && process.platform === 'win32') return windowsClaudeDiscovery.detect(options)
       return coding.resolveExecutable(id)
     },
   )
@@ -528,9 +532,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   headless = new HeadlessService({
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => codingPlugins.requireReady(id),
-    startCoding: (pluginId, cwd, prompt, resume, onAdmitted) => coding.send(
+    startCoding: async (pluginId, cwd, prompt, resume, onAdmitted) => coding.send(
       { provider: pluginId, cwd, prompt, sessionId: resume },
       onAdmitted,
+      await codingPlugins.requireReady(pluginId),
     ),
     cancelCoding: (id) => coding.cancel(id),
     startOmp: async (cwd, prompt, resume) => {
@@ -621,7 +626,9 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       id,
       available: Boolean(await (id === 'omp'
         ? initialDiscovery.then(() => discovery.executable('omp'))
-        : coding.resolveExecutable(id))),
+        : id === 'claude' && process.platform === 'win32'
+          ? windowsClaudeDiscovery.detect({ refresh: true }).then((result) => result.path)
+          : coding.resolveExecutable(id))),
     })))
     return statuses.filter(({ available }) => available).map(({ id }) => id)
   }).catch((error) => diagnostic(`[workbench-service] coding plugin migration: ${errorMessage(error)}`))

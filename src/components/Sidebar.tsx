@@ -60,7 +60,7 @@ export interface SidebarProps {
   onNewSession(project?: ProjectRecord): void
   onAddProject(): void
   onRemoveProject(project: ProjectRecord): void
-  onClose(): void
+  onClose?(): void
   onOpenPalette(): void
   onRenameSession(session: SessionRecord, title: string): Promise<void>
   onArchiveSession(session: SessionRecord): Promise<void>
@@ -274,9 +274,9 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           </DevCorner>
           <span className="brand-switcher__name"><strong>{cliPlugins ? 'AIO' : HARNESS_SHORT_NAMES[activeHarness]}</strong>{cliPlugins ? null : <small>Work</small>}</span>
         </div>
-        <div className="sidebar__title-actions no-drag">
+        {onClose ? <div className="sidebar__title-actions no-drag">
           <IconButton label={t('layout.hideSidebar', { shortcut: sidebarShortcut })} onClick={onClose}><PanelLeftClose size={16} /></IconButton>
-        </div>
+        </div> : null}
       </div>
 
       <nav className="sidebar__primary" aria-label={t('sidebar.nav.primaryAria')}>

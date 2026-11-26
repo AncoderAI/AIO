@@ -2,7 +2,7 @@
 
 安装包 `AIO_1.0.0_x64-setup.exe` 的默认入口是 React 工作台。编程智能体菜单位于输入框底部 `+` 的右侧。早期名为 `AncoderWork Tauri Spike` 的安装包打开的是诊断页。诊断探针现在通过调试参数运行。
 
-会话工作区的运行时选择框提供 OMP、Claude Code 和 Codex。Claude Code 和 Codex 使用本机已安装的 CLI 和对应账号。Windows 查找原生 EXE。如果 CLI 已安装但启动环境没有把它放在 PATH，可为 AIO 设置绝对路径 `AIO_CLAUDE_BINARY` 或 `AIO_CODEX_BINARY` 后重新启动。Codex 使用读沙箱，Claude Code 的首版工具范围为 Read、Glob、Grep。 [设计与开发计划](coding-clis-plan.md)
+会话工作区的运行时选择框提供 OMP、Claude Code 和 Codex。Claude Code 和 Codex 使用本机已安装的 CLI 和对应账号。Windows 下 AIO 会为 Claude Code 检查进程与系统保存的 PATH、原生安装目录 `%USERPROFILE%\.local\bin`、WinGet 和 npm 包的原生入口。打开「能力」中的 Claude Code 插件卡片，可以重新检测、选择 `claude.exe` 或恢复自动检测。卡片显示检测到的路径、版本及失败原因。`AIO_CLAUDE_BINARY` 仍可提供优先自动候选。Codex 可用 `AIO_CODEX_BINARY` 指定绝对路径后重启 AIO。Codex 使用读沙箱，Claude Code 的首版工具范围为 Read、Glob、Grep。 [设计与开发计划](coding-clis-plan.md)
 
 原型的应用标识为 `ai.ancoder.work.spike`。它使用固定的外部页面和终端命令，覆盖迁移计划 M1 的三个起点。通过私有标准输入输出与随包 Node 握手，在原生 PTY 上读取输出并调整尺寸，以及在主窗口内创建和隐藏独立 WebView。
 

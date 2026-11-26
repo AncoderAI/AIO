@@ -702,6 +702,11 @@ fn main() {
                                         agentTerminalOutputs.delete(terminalId);
                                     };
                                     if (!liveProvider) await verifyAgentTerminal('OMP', 'OMP');
+                                    const sidebarPanel = document.querySelector('.auto-hide-panel--sidebar');
+                                    if (sidebarPanel && !sidebarPanel.hasAttribute('data-collapsed')) {
+                                        sidebarPanel.querySelector('button:has(.lucide-panel-left-close)')?.click();
+                                    }
+                                    await waitFor(() => !sidebarPanel || getComputedStyle(sidebarPanel).visibility === 'hidden', 'Sidebar did not finish hiding');
                                     const originalPane = document.querySelector('.conversation-pane').getBoundingClientRect();
                                     if (!liveProvider && expectedFolder) {
                                         const toggle = document.querySelector('button[aria-label^="Toggle terminal"],button[aria-label^="\u5207\u6362\u7ec8\u7aef"]');
@@ -804,7 +809,7 @@ fn main() {
                                         if (Math.abs(pane.width - originalPane.width) > 1 || Math.abs(pane.height - originalPane.height) > 1
                                             || Math.abs(bounds.top - pane.top) > 1 || Math.abs(bounds.bottom - pane.bottom) > 1
                                             || composer.bottom > pane.bottom || pane.bottom - composer.bottom > 32) {
-                                            throw new Error('Switching coding runtimes changed the workspace geometry');
+                                            throw new Error('Switching coding runtimes changed the workspace geometry: ' + JSON.stringify({ originalPane, pane, bounds, composer }));
                                         }
                                     };
                                     const clickSend = async (panel, prompt, expected, real = false) => {

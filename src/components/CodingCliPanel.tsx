@@ -130,6 +130,8 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   const [terminalSending, setTerminalSending] = useState(false)
   const [requestError, setRequestError] = useState('')
   const [pendingTurn, setPendingTurn] = useState<PendingTurn>()
+  const activeIdRef = useRef(activeId)
+  activeIdRef.current = activeId
   const submitting = useRef(false)
   const terminalSubmitting = useRef(false)
   const pendingTurnRef = useRef<PendingTurn | undefined>(undefined)
@@ -208,7 +210,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
           catchUp = result.needsRefresh
           return result.sessions
         })
-        if (catchUp && activeId === (payload.payload as CodingDelta).id) {
+        if (catchUp && activeIdRef.current === (payload.payload as CodingDelta).id) {
           queueMicrotask(() => { if (!disposed) void readSession((payload.payload as CodingDelta).id) })
         }
         return
@@ -227,7 +229,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
       setSessions((current) => replaceSession(current, session))
     }).then((dispose) => { if (disposed) dispose(); else unlisten = dispose }).catch(onError)
     return () => { disposed = true; unlisten?.() }
-  }, [activeId, cwd, enabled, onError, provider, readSession, rememberPath])
+  }, [enabled, onError, readSession, rememberPath])
   useEffect(() => {
     sessionReadRef.current += 1
     setActiveId(null)

@@ -220,6 +220,12 @@ pub async fn desktop_request(
                 args = vec![json!(path)];
                 "projects:add-selected"
             }
+            "coding-plugins:choose-executable" => {
+                if !args.is_empty() {
+                    return Err("Invalid executable picker request".into());
+                }
+                return pick_executable().map(|path| json!(path));
+            }
             other => other,
         };
         let service = app.state::<DesktopService>();
@@ -243,21 +249,46 @@ pub async fn desktop_request(
 
 #[cfg(windows)]
 fn pick_folder() -> Result<Option<String>, String> {
-    use std::os::windows::process::CommandExt;
-    let root = std::env::var_os("SystemRoot").ok_or("Windows system directory is unavailable")?;
-    let output = Command::new(PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-        .args(["-NoProfile", "-STA", "-Command", concat!(
-            "Add-Type -AssemblyName System.Windows.Forms; ",
-            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; ",
+    pick_windows_path(
+        concat!(
             "$picker = New-Object System.Windows.Forms.FolderBrowserDialog; ",
             "$picker.ShowNewFolderButton = $false; ",
             "try { if ($picker.ShowDialog() -eq 'OK') { [Console]::Write($picker.SelectedPath) } } ",
             "finally { $picker.Dispose() }"
-        )])
-        .creation_flags(0x08000000)
-        .output().map_err(|err| err.to_string())?;
+        ),
+        "The project folder dialog could not open",
+    )
+}
+
+#[cfg(windows)]
+fn pick_executable() -> Result<Option<String>, String> {
+    pick_windows_path(
+        concat!(
+            "$picker = New-Object System.Windows.Forms.OpenFileDialog; ",
+            "$picker.Filter = 'Windows executables (*.exe)|*.exe'; ",
+            "$picker.CheckFileExists = $true; ",
+            "try { if ($picker.ShowDialog() -eq 'OK') { [Console]::Write($picker.FileName) } } ",
+            "finally { $picker.Dispose() }"
+        ),
+        "The executable file dialog could not open",
+    )
+}
+
+#[cfg(windows)]
+fn pick_windows_path(script: &str, failure: &str) -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var_os("SystemRoot").ok_or("Windows system directory is unavailable")?;
+    let command = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [Text.Encoding]::UTF8; {script}"
+    );
+    let output =
+        Command::new(PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+            .args(["-NoProfile", "-STA", "-Command", &command])
+            .creation_flags(0x08000000)
+            .output()
+            .map_err(|err| err.to_string())?;
     if !output.status.success() {
-        return Err("The project folder dialog could not open".into());
+        return Err(failure.into());
     }
     let path = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
     Ok((!path.is_empty()).then_some(path))
@@ -266,4 +297,9 @@ fn pick_folder() -> Result<Option<String>, String> {
 #[cfg(not(windows))]
 fn pick_folder() -> Result<Option<String>, String> {
     Err("Project selection in this Tauri preview is available on Windows".into())
+}
+
+#[cfg(not(windows))]
+fn pick_executable() -> Result<Option<String>, String> {
+    Err("Executable selection is available on Windows".into())
 }

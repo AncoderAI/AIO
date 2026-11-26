@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent } from 'react'
 import { Sidebar } from '@/components/Sidebar'
 import { TitleToolbar } from '@/components/TitleToolbar'
 import { ChangesCard } from '@/components/ChangesCard'
@@ -55,6 +55,11 @@ const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((module) => 
 const hasBridge = () => typeof window !== 'undefined' && typeof window.prime !== 'undefined'
 // Stable fallback identity keeps memoized children from re-rendering while the catalog loads.
 const EMPTY_PROVIDERS: PrimeProviderDescriptor[] = []
+const panelKeepsFocus = (panel: HTMLElement) => {
+  const focused = document.activeElement
+  return focused instanceof HTMLElement && panel.contains(focused)
+    && (focused.matches(':focus-visible') || focused.matches('input, textarea, select, [contenteditable="true"]'))
+}
 // PoC-only: mirrors assets/vault-samples/code-review/command.md. Exercises
 // the vault_read decryption tool end to end from the real Composer/agent-rpc
 // path instead of a CLI probe. Remove once a real command-list UI ships.
@@ -113,7 +118,15 @@ export default function App() {
   const [worktrees, setWorktrees] = useState<GitWorktree[]>([])
   const [worktreesLoading, setWorktreesLoading] = useState(false)
   const [projectLibrary, setProjectLibrary] = useState<ProjectRecord[]>([])
-  const [view, setView] = useState<WorkspaceView>('session')
+  const [pageHistory, setPageHistory] = useState<Exclude<WorkspaceView, 'session'>[]>([])
+  const view: WorkspaceView = pageHistory.at(-1) ?? 'session'
+  const setView = useCallback((nextView: WorkspaceView) => {
+    setPageHistory((history) => {
+      if (nextView === 'session') return history.length ? [] : history
+      return history.at(-1) === nextView ? history : [...history, nextView]
+    })
+  }, [])
+  const closePage = useCallback(() => setPageHistory((history) => history.slice(0, -1)), [])
   const [codingChoice, setCodingChoice] = useState<CodingChoice>('omp')
   const [settingsSectionRequest, setSettingsSectionRequest] = useState<{ section: 'general' | 'agent'; id: number }>({ section: 'general', id: 0 })
   const [noHarnessPromptDismissed, setNoHarnessPromptDismissed] = useState(false)
@@ -224,6 +237,12 @@ export default function App() {
     const plugins = await registry.set(id, action)
     if (registryRevision.current === revision) setCliPlugins(plugins)
   }, [registry])
+  const setCliPluginExecutable = useCallback(async (id: TerminalAgent, path: string | null) => {
+    if (!registry) return
+    const revision = ++registryRevision.current
+    const plugins = await registry.setExecutable(id, path)
+    if (registryRevision.current === revision) setCliPlugins(plugins)
+  }, [registry])
   useEffect(() => {
     void refreshCliPlugins().catch(reportError)
     return () => { registryRevision.current += 1 }
@@ -264,6 +283,7 @@ export default function App() {
   const [hiddenTerminalProject, setHiddenTerminalProject] = useState<string>()
   const activeTerminalGroup = terminalProjectKey ? projectTerminals[terminalProjectKey] : undefined
   const terminalOpen = Boolean(activeTerminalGroup && hiddenTerminalProject !== terminalProjectKey)
+  const terminalVisible = terminalOpen && view === 'session'
   const compactTerminalWorkspace = terminalOpen && !workspace.loadingSession && workspace.messages.length === 0
   const openingTerminalsRef = useRef(new Set<string>())
   useEffect(() => { setHiddenTerminalProject(undefined) }, [terminalProjectKey])
@@ -276,14 +296,48 @@ export default function App() {
     if (patch.inspectorOpen === false) settingsState.setInspectorOpen(false)
     if (patch.sidebarOpen === false) void settingsState.updateSettings({ sidebarOpen: false })
   }, [settingsState.setInspectorOpen, settingsState.updateSettings])
+  const autoHidePanels = codingSelectorAvailable
   const layout = usePanelLayout({
-    sidebarOpen: settingsState.sidebarOpen,
-    inspectorOpen: settingsState.inspectorOpen, setInspectorOpen: settingsState.setInspectorOpen,
+    sidebarOpen: autoHidePanels ? false : settingsState.sidebarOpen,
+    inspectorOpen: autoHidePanels ? false : settingsState.inspectorOpen, setInspectorOpen: settingsState.setInspectorOpen,
     closeSmallestPanels,
-    terminalOpen, terminalCompact: compactTerminalWorkspace, composerRuntime: codingChoice, view,
+    terminalOpen: terminalVisible, terminalCompact: compactTerminalWorkspace, composerRuntime: codingChoice, view,
   })
-  const sidebarVisible = settingsState.sidebarOpen && !layout.sidebarSuppressed
-  const inspectorVisible = settingsState.inspectorOpen && !layout.inspectorSuppressed
+  const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>('automatic')
+  const hideAutomaticSidebar = useCallback(() => {
+    setSidebarVisibility((current) => current === 'automatic' ? 'hidden' : current)
+  }, [])
+  const revealAutomaticSidebar = () => {
+    setSidebarVisibility((current) => current === 'hidden' ? 'automatic' : current)
+  }
+  const [inspectorRevealed, setInspectorRevealed] = useState(false)
+  const sidebarIntroElapsedRef = useRef(false)
+  const sidebarPointerInsideRef = useRef(false)
+  const sidebarPinned = autoHidePanels && view !== 'session'
+  const sidebarVisible = autoHidePanels ? sidebarPinned || sidebarVisibility !== 'hidden' : settingsState.sidebarOpen && !layout.sidebarSuppressed
+  const inspectorVisible = view === 'session' && (autoHidePanels ? inspectorRevealed : settingsState.inspectorOpen && !layout.inspectorSuppressed)
+  useEffect(() => {
+    if (!autoHidePanels) return
+    const timer = window.setTimeout(() => {
+      sidebarIntroElapsedRef.current = true
+      const panel = document.querySelector<HTMLElement>('.auto-hide-panel--sidebar')
+      const panelIsInteractive = Boolean(panel?.matches(':hover') || (panel && panelKeepsFocus(panel))
+        || document.querySelector('.panel-edge-trigger--sidebar:focus-visible'))
+      if (!sidebarPointerInsideRef.current && !panelIsInteractive) hideAutomaticSidebar()
+    }, 4_000)
+    return () => window.clearTimeout(timer)
+  }, [autoHidePanels, hideAutomaticSidebar])
+  const handlePanelBlur = (event: ReactFocusEvent, panel: 'sidebar' | 'inspector') => {
+    if (!autoHidePanels || (panel === 'sidebar' && !sidebarIntroElapsedRef.current)) return
+    const regions = panel === 'sidebar'
+      ? ['.panel-edge-trigger--sidebar', '.auto-hide-panel--sidebar']
+      : ['.panel-edge-trigger--inspector', '.auto-hide-panel--inspector', '.floating-inspector-resize', '.agent-browser-layer.is-visible']
+    const next = event.relatedTarget
+    if (next instanceof Element && next.closest(regions.join(', '))) return
+    if (regions.some((region) => document.querySelector(region + ':hover'))) return
+    if (panel === 'sidebar') hideAutomaticSidebar()
+    else setInspectorRevealed(false)
+  }
   const [sidebarPainted, setSidebarPainted] = useState(!codingSelectorAvailable)
   useEffect(() => {
     if (sidebarPainted) return
@@ -382,8 +436,8 @@ export default function App() {
   const terminalDrawerRef = useRef<TerminalDrawerHandle>(null)
   const terminalOwnsKeyboard = useRef(false)
   useEffect(() => {
-    if (!terminalOpen) terminalOwnsKeyboard.current = false
-  }, [terminalOpen])
+    if (!terminalVisible) terminalOwnsKeyboard.current = false
+  }, [terminalVisible])
   const [projectTerminalSelection, setProjectTerminalSelection] = useState<{ key: string; value: TerminalSelectionContext }>()
   const terminalSelection = terminalOpen && projectTerminalSelection?.key === terminalProjectKey ? projectTerminalSelection?.value : undefined
   const terminalAgent = activeTerminalGroup?.activeAgent
@@ -411,20 +465,21 @@ export default function App() {
     if (!activity) return
     if (activity.sessionFile !== activeRuntimeSessionFile && activity.sessionFile !== activeSessionFilePath) return
     setAgentPreviewSelected(activity.tabId === 'preview')
+    setInspectorRevealed(true)
     settingsState.setInspectorOpen(true)
     settingsState.selectInspectorTab('browser')
   }, [agentBrowser.activityEvent, activeRuntimeSessionFile, activeSessionFilePath, settingsState.setInspectorOpen, settingsState.selectInspectorTab])
   useEffect(() => { if (!activeAgentTabs.length) setAgentPreviewSelected(true) }, [activeAgentTabs.length])
-  const agentTabVisible = view === 'session' && settingsState.inspectorOpen && settingsState.inspectorTab === 'browser' && !agentPreviewSelected && activeAgentTabId !== null
+  const agentTabVisible = inspectorVisible && settingsState.inspectorTab === 'browser' && !agentPreviewSelected && activeAgentTabId !== null
   const pluginScope = activeProject?.primaryFolder && !activeProject.inferred ? activeProject.primaryFolder : undefined
   const pluginSkills = usePluginSkills({ bridge: ompReady ? bridge : null, harness: activeHarness, scope: pluginScope, generation: workspace.workspaceGeneration, initialSkills: bridge ? [] : SAMPLE_SKILLS, reportError })
   useEffect(() => () => { demoTimerRef.current.forEach(window.clearTimeout) }, [])
 
   const {
-    toggleSidebar, toggleInspector, grantProject,
+    toggleSidebar: persistToggleSidebar, toggleInspector: persistToggleInspector, grantProject,
     selectProject, selectSession, newSession, navigate, renameSession, setSessionArchived,
     addProject, removeProject: removeWorkspaceProject, sendPrompt, stopRuntime, installSkill, installExtension, connectMcp, setMcpEnabled, mutateCapability,
-    openBrowser, openChanges,
+    openBrowser: openBrowserAction, openChanges: openChangesAction,
   } = useWorkspaceActions({
     bridge, initialized: workspaceReady, projects, sessions, activeProject, keepOpenProjects: codingSelectorAvailable,
     workspace, settingsState, layout, provider, pluginSkills,
@@ -433,6 +488,36 @@ export default function App() {
     resetBrowserView: () => setBrowserGeneration((value) => value + 1),
     clearSessionAttention, reportError, t,
   })
+  const toggleSidebar = useCallback(() => {
+    if (sidebarPinned) return
+    if (!autoHidePanels) { persistToggleSidebar(); return }
+    setSidebarVisibility((current) => current === 'hidden' ? 'manual' : 'hidden')
+  }, [autoHidePanels, persistToggleSidebar, sidebarPinned])
+  const toggleInspector = useCallback(() => {
+    if (!autoHidePanels) { persistToggleInspector(); return }
+    setInspectorRevealed((current) => !current)
+  }, [autoHidePanels, persistToggleInspector])
+  const openBrowser = useCallback(() => {
+    setInspectorRevealed(true)
+    openBrowserAction()
+  }, [openBrowserAction])
+  const openChanges = useCallback(() => {
+    setInspectorRevealed(true)
+    openChangesAction()
+  }, [openChangesAction])
+  const hideSidebarOnExit = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    if (!autoHidePanels) return
+    if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--sidebar, .panel-edge-trigger--sidebar')) return
+    sidebarPointerInsideRef.current = false
+    if (sidebarIntroElapsedRef.current && !panelKeepsFocus(event.currentTarget)) hideAutomaticSidebar()
+  }, [autoHidePanels, hideAutomaticSidebar])
+  const hideInspectorOnExit = useCallback((event?: ReactPointerEvent<HTMLElement>) => {
+    if (!autoHidePanels) return
+    if (event?.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--inspector, .panel-edge-trigger--inspector, .floating-inspector-resize, .agent-browser-layer.is-visible')) return
+    if (document.querySelector('.auto-hide-panel--inspector:hover, .agent-browser-layer.is-visible:hover, .floating-inspector-resize:hover')) return
+    if (event && (panelKeepsFocus(event.currentTarget) || event.currentTarget.querySelector('[data-resizing="true"]'))) return
+    setInspectorRevealed(false)
+  }, [autoHidePanels])
   const closeProjectTerminals = useCallback((key: string) => {
     setProjectTerminals((current) => {
       if (!current[key]) return current
@@ -614,7 +699,7 @@ export default function App() {
     } finally {
       opening.delete(key)
     }
-  }, [activeProject, cliPlugins, registry, reportError, resolveTerminalLaunch, t, workspace.workspaceRef])
+  }, [activeProject, cliPlugins, registry, reportError, resolveTerminalLaunch, setView, t, workspace.workspaceRef])
   const startNewSession = useStableCallback(async (project?: ProjectRecord) => {
     if (!workspaceReady) return
     if (!newSession(project)) {
@@ -626,12 +711,23 @@ export default function App() {
     }
   })
   const toggleTerminal = useCallback(async () => {
+    if (view !== 'session') {
+      if (terminalOpen) {
+        setView('session')
+        return
+      }
+      if (activeTerminalGroup || await openTerminal()) {
+        setHiddenTerminalProject(undefined)
+        setView('session')
+      }
+      return
+    }
     if (activeTerminalGroup) {
       setHiddenTerminalProject(terminalOpen ? terminalProjectKey : undefined)
       return
     }
     await openTerminal()
-  }, [activeTerminalGroup, openTerminal, terminalOpen, terminalProjectKey])
+  }, [activeTerminalGroup, openTerminal, setView, terminalOpen, terminalProjectKey, view])
   useEffect(() => {
     settingsState.setTerminalOpen(terminalOpen)
   }, [settingsState.setTerminalOpen, terminalOpen])
@@ -659,7 +755,7 @@ export default function App() {
   }))
 
   const onTerminalKeyDown = useStableCallback((event: KeyboardEvent) => {
-    if (!terminalOpen || event.defaultPrevented || event.isComposing || isOverlayOpen()) return
+    if (!terminalVisible || event.defaultPrevented || event.isComposing || isOverlayOpen()) return
     if (event.target instanceof Element && event.target.closest(
       'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="menu"], [role="separator"], [aria-haspopup][aria-expanded="true"]',
     )) return
@@ -744,8 +840,9 @@ export default function App() {
       reportError(error)
     })
   }, [openTerminal, reportError, restoredTerminals, selectProject, terminalRestoreSettled, workspace.workspaceRef])
-  const manageCliPlugins = useCallback(() => { setView('plugins') }, [])
-  const cliSettings = registry ? <CodingCliPluginsSettings plugins={cliPlugins} onChange={changeCliPlugin} onRefresh={redetectCliPlugins} /> : null
+  const manageCliPlugins = useCallback(() => { setView('plugins') }, [setView])
+  const cliSettings = registry ? <CodingCliPluginsSettings plugins={cliPlugins} onChange={changeCliPlugin} onRefresh={redetectCliPlugins}
+    onSetExecutable={setCliPluginExecutable} onChooseExecutable={() => registry.chooseExecutable()} executableConfiguration={platform === 'win32'} /> : null
   const page = view === 'projects' ? <ProjectsPage projects={bridge ? projectLibrary : projects} onAdd={() => void addProject()} onOpen={selectProject} onRemove={async (project) => {
     if (await removeProject(project)) setProjectLibrary((items) => items.filter((item) => item.id !== project.id))
   }} />
@@ -759,22 +856,29 @@ export default function App() {
         setBrowserGeneration((value) => value + 1)
       }} onOpenDocs={() => openExternal(HARNESS_PROVIDER_DOCS[activeHarness])} onDiagnosticsSummary={() => bridge ? bridge.diagnostics.summary() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onExportDiagnostics={() => bridge ? bridge.diagnostics.export() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onRevealDiagnostics={() => bridge ? bridge.diagnostics.reveal() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} /> : null
 
-  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-ready={workspaceReady ? 'true' : 'false'}
+  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
+    onPointerOverCapture={(event) => {
+      if (autoHidePanels && sidebarVisible && event.target instanceof Element
+        && event.target.closest('.composer-input, .coding-cli-composer, .terminal-surface:not([hidden])')) {
+        setSidebarVisibility('hidden')
+      }
+    }}
     onPointerDownCapture={(event) => {
-      terminalOwnsKeyboard.current = terminalOpen && event.target instanceof Element && Boolean(event.target.closest('.terminal-surface:not([hidden])'))
+      terminalOwnsKeyboard.current = terminalVisible && event.target instanceof Element && Boolean(event.target.closest('.terminal-surface:not([hidden])'))
     }}
     onFocusCapture={(event) => {
-      if (!terminalOpen || !(event.target instanceof Element)) return
+      if (!terminalVisible || !(event.target instanceof Element)) return
       if (event.target.closest('.terminal-surface:not([hidden])')) {
         terminalOwnsKeyboard.current = true
       } else if (terminalOwnsKeyboard.current && event.target.matches('.coding-cli-composer textarea, .composer textarea') && !isOverlayOpen()) {
         terminalDrawerRef.current?.focus()
       }
     }}>
-    {sidebarVisible ? <Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} overlay={layout.compactLayout} platform={platform} /> : null}
-    {sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
-    <div className="workbench" aria-busy={!workspaceReady} inert={layout.compactLayout && sidebarVisible ? true : undefined}>
-      <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} terminalOpen={terminalOpen} onToggleSidebar={toggleSidebar} onToggleInspector={toggleInspector} onToggleTerminal={toggleTerminal} platform={platform} />
+    {autoHidePanels ? <button type="button" className="panel-edge-trigger panel-edge-trigger--sidebar" onPointerLeave={hideSidebarOnExit} aria-label={t('layout.revealSidebarEdge')} onPointerEnter={() => { sidebarPointerInsideRef.current = true; revealAutomaticSidebar() }} onBlur={(event) => handlePanelBlur(event, 'sidebar')} onFocus={revealAutomaticSidebar} onClick={revealAutomaticSidebar} /> : null}
+    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={() => { sidebarPointerInsideRef.current = true }} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
+    {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
+    <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
+      <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} terminalOpen={terminalVisible} onToggleSidebar={sidebarPinned ? undefined : toggleSidebar} onToggleInspector={toggleInspector} onToggleTerminal={toggleTerminal} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
         <NightTaskList
           tasks={nightTasks}
@@ -788,11 +892,12 @@ export default function App() {
         />
       </div>
       <div className="workbench__content"><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
+        {autoHidePanels && view === 'session' ? <button type="button" className="panel-edge-trigger panel-edge-trigger--inspector" onPointerLeave={hideInspectorOnExit} aria-label={t('layout.revealInspectorEdge')} onPointerEnter={() => setInspectorRevealed(true)} onBlur={(event) => handlePanelBlur(event, 'inspector')} onFocus={() => setInspectorRevealed(true)} onClick={() => setInspectorRevealed(true)} /> : null}
         <div ref={layout.sessionWorkspaceRef} className="conversation-column">
-          <Suspense fallback={terminalOpen ? <TerminalLoadingPanel /> : null}>
+          <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
             {Object.entries(projectTerminals).map(([key, group]) => {
               const isCurrent = key === terminalProjectKey
-              const visible = isCurrent && terminalOpen
+              const visible = isCurrent && terminalVisible
               return <TerminalDrawer key={key} ref={isCurrent ? terminalDrawerRef : null} visible={visible}
                 initialLaunch={group.initialLaunch} workspaceGeneration={isCurrent ? workspace.workspaceGeneration : -1}
                 sessionPath={isCurrent ? activeTerminalSessionPath : undefined}
@@ -849,9 +954,9 @@ export default function App() {
           </main> : <div className="workbench-page"><Suspense fallback={<LoadingPanel label={view} />}>{page}</Suspense></div>}
 
         </div>
-          {view === 'session' && inspectorVisible ? <ResizeHandle orientation="vertical" label={t('app.resizeInspectorAria')} value={layout.inspectorWidth} min={INSPECTOR_MIN} max={layout.inspectorMax} defaultValue={INSPECTOR_DEFAULT} onChange={layout.setInspectorWidth} /> : null}
-          {view === 'session' && inspectorVisible ? <Suspense fallback={<LoadingPanel label="inspector" />}><Inspector key={`inspector-${browserGeneration}`} activeTab={settingsState.inspectorTab} onTabChange={settingsState.selectInspectorTab} onClose={toggleInspector} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} project={activeProject} cwd={activeCwd} runtime={workspace.runtime} messages={workspace.messages} git={git} browserHome={settingsState.settings.browserHome} browserAnnotations={browserAnnotations} agentBrowserTabs={activeAgentTabs} activeAgentTabId={activeAgentTabId} agentPreviewSelected={agentPreviewSelected} onSelectAgentTab={(tabId) => { setAgentPreviewSelected(false); agentBrowser.select(tabId) }} onCloseAgentTab={agentBrowser.close} onShowBrowserPreview={() => setAgentPreviewSelected(true)} onAgentSlotRect={setAgentSlotRect} agentSessionKey={activeRuntimeSessionFile ?? activeSessionFilePath} onPreviewContext={(webContentsId, sessionFile) => { if (bridge) void bridge.browser.setPreviewContext(webContentsId, sessionFile).catch(() => undefined) }} previewPointerEvent={agentBrowser.pointerEvent?.tabId === 'preview' ? agentBrowser.pointerEvent : null} onNavigateAgentTab={(tabId, action) => { if (bridge) void bridge.browser.navigateTab(tabId, action).catch(reportError) }} onRefreshGit={refreshGit} onOpenExternal={openExternal} onRevealPath={revealInFileManager} overlay={layout.compactLayout} platform={platform} /></Suspense> : null}
-          {view === 'session' && inspectorVisible ? <button type="button" className="panel-scrim panel-scrim--inspector" aria-label={t('app.closeInspectorAria')} onClick={toggleInspector} /> : null}
+          {inspectorVisible && !layout.compactLayout ? <div className="floating-inspector-resize" onPointerEnter={() => setInspectorRevealed(true)} onPointerLeave={hideInspectorOnExit}><ResizeHandle orientation="vertical" label={t('app.resizeInspectorAria')} value={layout.inspectorWidth} min={INSPECTOR_MIN} max={layout.inspectorMax} defaultValue={INSPECTOR_DEFAULT} onChange={layout.setInspectorWidth} /></div> : null}
+          {inspectorVisible ? <div className="auto-hide-panel auto-hide-panel--inspector" onPointerEnter={() => setInspectorRevealed(true)} onPointerLeave={hideInspectorOnExit} onBlur={(event) => handlePanelBlur(event, 'inspector')}><Suspense fallback={<LoadingPanel label="inspector" />}><Inspector key={`inspector-${browserGeneration}`} activeTab={settingsState.inspectorTab} onTabChange={settingsState.selectInspectorTab} onClose={toggleInspector} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} project={activeProject} cwd={activeCwd} runtime={workspace.runtime} messages={workspace.messages} git={git} browserHome={settingsState.settings.browserHome} browserAnnotations={browserAnnotations} agentBrowserTabs={activeAgentTabs} activeAgentTabId={activeAgentTabId} agentPreviewSelected={agentPreviewSelected} onSelectAgentTab={(tabId) => { setAgentPreviewSelected(false); agentBrowser.select(tabId) }} onCloseAgentTab={agentBrowser.close} onShowBrowserPreview={() => setAgentPreviewSelected(true)} onAgentSlotRect={setAgentSlotRect} agentSessionKey={activeRuntimeSessionFile ?? activeSessionFilePath} onPreviewContext={(webContentsId, sessionFile) => { if (bridge) void bridge.browser.setPreviewContext(webContentsId, sessionFile).catch(() => undefined) }} previewPointerEvent={agentBrowser.pointerEvent?.tabId === 'preview' ? agentBrowser.pointerEvent : null} onNavigateAgentTab={(tabId, action) => { if (bridge) void bridge.browser.navigateTab(tabId, action).catch(reportError) }} onRefreshGit={refreshGit} onOpenExternal={openExternal} onRevealPath={revealInFileManager} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></Suspense></div> : null}
+          {!autoHidePanels && inspectorVisible ? <button type="button" className="panel-scrim panel-scrim--inspector" aria-label={t('app.closeInspectorAria')} onClick={toggleInspector} /> : null}
       </div></div>
     </div>
     {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={startNewSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} onVaultDemo={() => { void sendPrompt(ANCODER_VAULT_DEMO_PROMPT).catch(() => undefined) }} platform={platform} /></Suspense> : null}
@@ -883,6 +988,6 @@ export default function App() {
       />
     ) : null}
     {toast ? <div className="toast" role="status">{toast}<button type="button" aria-label={t('common.dismiss')} onClick={() => setToast(null)}>×</button></div> : null}
-    {bridge ? <AgentBrowserLayer tabs={agentBrowser.tabs} visibleTabId={agentTabVisible ? activeAgentTabId : null} rect={agentTabVisible ? agentSlotRect : null} pointerEvent={agentBrowser.pointerEvent} onAttach={agentBrowser.attach} /> : null}
+    {bridge ? <AgentBrowserLayer tabs={agentBrowser.tabs} visibleTabId={agentTabVisible ? activeAgentTabId : null} rect={agentTabVisible ? agentSlotRect : null} pointerEvent={agentBrowser.pointerEvent} onAttach={agentBrowser.attach} onPointerEnter={() => setInspectorRevealed(true)} onPointerLeave={() => hideInspectorOnExit()} /> : null}
   </div></I18nProvider>
 }

@@ -203,14 +203,18 @@ export class CodingCliService {
     return snapshot(session)
   }
 
-  async send(request: unknown, onAdmitted?: (session: CodingSession) => void): Promise<CodingSession> {
+  async send(
+    request: unknown,
+    onAdmitted?: (session: CodingSession) => void,
+    resolvedExecutable?: string,
+  ): Promise<CodingSession> {
     if (this.closing) throw new Error('Coding CLI service is shutting down')
     if (!isRecord(request) || !isProvider(request.provider)) throw new TypeError('Invalid coding CLI provider')
     const provider = request.provider
     const prompt = requireString(request.prompt, 'prompt', { min: 1, max: MAX_PROMPT_CHARS, trim: true })
     if (Buffer.byteLength(prompt) > MAX_MESSAGE_BYTES) throw new TypeError('Prompt exceeds the 8 MiB message limit')
     const cwd = await this.requireCwd(request.cwd)
-    const executable = await this.resolveExecutable(provider)
+    const executable = resolvedExecutable ?? await this.resolveExecutable(provider)
     if (!executable) throw new Error(provider === 'codex' ? 'Codex CLI is not installed' : 'Claude Code CLI is not installed')
     await this.restore()
     const id = request.sessionId === undefined || request.sessionId === null

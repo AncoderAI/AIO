@@ -27,8 +27,22 @@ interface PluginManifest {
 
 interface PluginState {
   version: 1
-  plugins: Partial<Record<TerminalAgent, { installed: boolean; enabled: boolean }>>
+  plugins: Partial<Record<TerminalAgent, { installed: boolean; enabled: boolean; executablePath?: string }>>
 }
+
+export type CodingCliExecutableIssue = 'not-found' | 'invalid-path' | 'cannot-run' | 'script-only' | 'override-invalid'
+export type CodingCliExecutableSource = 'configured' | 'environment' | 'path' | 'windows-path' | 'native' | 'winget' | 'npm'
+export interface CodingCliExecutableDetection {
+  path?: string
+  version?: string
+  issue?: CodingCliExecutableIssue
+  source?: CodingCliExecutableSource
+}
+type ExecutableDetector = (
+  id: TerminalAgent,
+  options?: { refresh?: boolean; explicitPath?: string },
+) => Promise<string | null | undefined | CodingCliExecutableDetection>
+type RecordedDetection = CodingCliExecutableDetection & { detailed?: boolean }
 
 function manifest(value: unknown): PluginManifest {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Coding CLI plugin manifest must be an object')
@@ -62,7 +76,14 @@ function parseState(value: unknown): PluginState | undefined {
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue
     const state = candidate as Record<string, unknown>
     if (typeof state.installed !== 'boolean' || typeof state.enabled !== 'boolean') continue
-    result.plugins[id] = { installed: state.installed, enabled: state.installed && state.enabled }
+    const executablePath = typeof state.executablePath === 'string' && state.executablePath.length <= 4096
+      ? state.executablePath
+      : undefined
+    result.plugins[id] = {
+      installed: state.installed,
+      enabled: state.installed && state.enabled,
+      ...(executablePath ? { executablePath } : {}),
+    }
   }
   return result
 }
@@ -89,6 +110,7 @@ async function validatedExecutable(path: string | null | undefined): Promise<str
 
 export class CodingCliPluginRegistry {
   private readonly executablePaths = new Map<TerminalAgent, string>()
+  private readonly executableDetections = new Map<TerminalAgent, RecordedDetection>()
   private state = emptyState()
   private stateExists = false
   private loaded = false
@@ -96,7 +118,7 @@ export class CodingCliPluginRegistry {
 
   constructor(
     private readonly statePath: string,
-    private readonly detect: (id: TerminalAgent) => Promise<string | null | undefined>,
+    private readonly detect: ExecutableDetector,
   ) {}
 
   async initialize(existingIds: TerminalAgent[] | (() => Promise<TerminalAgent[]>)): Promise<CodingCliPluginStatus[]> {
@@ -116,8 +138,38 @@ export class CodingCliPluginRegistry {
     })
   }
 
-  async list(): Promise<CodingCliPluginStatus[]> {
-    return this.serial(() => this.statuses())
+  async list(refresh = false): Promise<CodingCliPluginStatus[]> {
+    return this.serial(() => this.statuses(refresh))
+  }
+
+  async setExecutable(idValue: unknown, pathValue: unknown): Promise<CodingCliPluginStatus[]> {
+    const id = pluginId(idValue)
+    if (id !== 'claude') throw new TypeError('Only the Claude Code executable can be configured')
+    if (pathValue !== null && (typeof pathValue !== 'string' || !pathValue.trim() || pathValue.length > 4096)) {
+      throw new TypeError('Claude Code executable path must be an absolute file path')
+    }
+    return this.serial(async () => {
+      const configuredPath = typeof pathValue === 'string' ? pathValue.trim() : undefined
+      if (configuredPath) {
+        const detection = await this.runDetection(id, { refresh: true, explicitPath: configuredPath })
+        if (!detection.path || detection.source !== 'configured') {
+          throw new Error(this.issueMessage(detection.issue))
+        }
+      }
+      const draft = structuredClone(this.state)
+      const current = draft.plugins[id] ?? { installed: false, enabled: false }
+      draft.plugins[id] = {
+        installed: current.installed,
+        enabled: current.enabled,
+        ...(configuredPath ? { executablePath: configuredPath } : {}),
+      }
+      await this.persist(draft)
+      this.state = draft
+      this.stateExists = true
+      // A successful explicit validation is cached by the detector. Resetting to
+      // automatic detection deliberately refreshes the current Windows PATH.
+      return this.statuses(configuredPath === undefined)
+    })
   }
 
   async set(idValue: unknown, actionValue: unknown): Promise<CodingCliPluginStatus[]> {
@@ -150,7 +202,9 @@ export class CodingCliPluginRegistry {
       if (!plugin?.installed || !await this.installedManifest(id)) throw new Error(`${definition.name} plugin is not installed`)
       if (!plugin.enabled) throw new Error(`${definition.name} plugin is disabled`)
       if (!this.compatible(definition)) throw new Error(`${definition.name} plugin is incompatible with this AIO version`)
-      const executable = await validatedExecutable(this.executablePaths.get(id)) ?? await this.detectExecutable(id)
+      const executable = id === 'claude'
+        ? await this.detectExecutable(id)
+        : await validatedExecutable(this.executablePaths.get(id)) ?? await this.detectExecutable(id)
       if (!executable) throw new Error(`${definition.name} CLI is not installed or configured`)
       return executable
     })
@@ -181,25 +235,59 @@ export class CodingCliPluginRegistry {
     return definition.minHostApi <= HOST_API_VERSION && (definition.maxHostApi === undefined || definition.maxHostApi >= HOST_API_VERSION)
   }
 
-  private async detectExecutable(id: TerminalAgent): Promise<string | undefined> {
-    const executable = await this.detect(id).then(validatedExecutable, () => undefined)
-    if (executable) this.executablePaths.set(id, executable)
-    else this.executablePaths.delete(id)
-    return executable
+  private async runDetection(
+    id: TerminalAgent,
+    options: { refresh?: boolean; explicitPath?: string } = {},
+  ): Promise<RecordedDetection> {
+    try {
+      const detected = await this.detect(id, options)
+      const result = typeof detected === 'string'
+        ? { path: detected }
+        : detected && typeof detected === 'object' ? { ...detected, detailed: true } : { issue: 'not-found' as const }
+      const executable = await validatedExecutable(result.path)
+      if (executable) return { ...result, path: executable }
+      const { path: _path, ...metadata } = result
+      return { ...metadata, issue: result.issue ?? 'not-found' }
+    } catch { return { issue: 'cannot-run' } }
   }
 
-  private async statuses(): Promise<CodingCliPluginStatus[]> {
+  private async detectExecutable(id: TerminalAgent, refresh = false): Promise<string | undefined> {
+    const configuredPath = this.state.plugins[id]?.executablePath
+    const result = await this.runDetection(id, { refresh, ...(configuredPath ? { explicitPath: configuredPath } : {}) })
+    const detection: RecordedDetection = configuredPath && !result.source
+      ? { ...result, source: 'configured' }
+      : result
+    this.executableDetections.set(id, detection)
+    if (detection.path) this.executablePaths.set(id, detection.path)
+    else this.executablePaths.delete(id)
+    return detection.path
+  }
+
+  private issueMessage(issue: CodingCliExecutableIssue | undefined): string {
+    if (issue === 'invalid-path') return 'The selected Claude Code executable path is invalid'
+    if (issue === 'cannot-run') return 'The selected Claude Code executable could not run --version'
+    if (issue === 'script-only') return 'This Claude Code installation only exposes a launcher script; select claude.exe'
+    return 'Claude Code was not found at the selected path'
+  }
+
+  private async statuses(refresh = false): Promise<CodingCliPluginStatus[]> {
     return Promise.all(IDS.map(async (id) => {
       const definition = MANIFESTS.get(id)!
       const persisted = this.state.plugins[id]
       const installed = persisted?.installed === true && Boolean(await this.installedManifest(id))
       const enabled = installed && persisted?.enabled === true
       const compatible = this.compatible(definition)
-      const available = Boolean(await this.detectExecutable(id))
+      const available = Boolean(await this.detectExecutable(id, refresh))
+      const detection = this.executableDetections.get(id)
+      const executablePath = detection?.path ?? (detection?.source === 'configured' ? persisted?.executablePath : undefined)
       return {
         id, name: definition.name, version: definition.version,
         installed, enabled, compatible, available,
         ready: installed && enabled && compatible && available,
+        ...(detection?.detailed && executablePath ? { executablePath } : {}),
+        ...(detection?.detailed && detection.version ? { executableVersion: detection.version } : {}),
+        ...(detection?.detailed && detection.issue ? { executableIssue: detection.issue } : {}),
+        ...(detection?.detailed && detection.source ? { executableSource: detection.source } : {}),
       }
     }))
   }

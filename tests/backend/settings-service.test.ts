@@ -62,6 +62,7 @@ describe('SettingsService.update', () => {
   it('leaves unrelated settings untouched on a partial patch', async () => {
     const service = makeService()
     const before = service.get()
+    expect(before.theme).toBe('dark')
     const next = await service.update({ theme: 'light' })
     expect(next.theme).toBe('light')
     expect(next.sidebarOpen).toBe(before.sidebarOpen)

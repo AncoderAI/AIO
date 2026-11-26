@@ -45,6 +45,11 @@
 .runtime-card strong { font-size: 12px; font-weight: 540; }
 .runtime-card small { overflow: hidden; color: var(--text-tertiary); font: 9.5px/1.4 "SFMono-Regular", Menlo, monospace; white-space: nowrap; text-overflow: ellipsis; }
 .runtime-card code { font-size: 9.5px; }
+.runtime-card--configurable { flex-wrap: wrap; }
+.runtime-card__executable { flex: 1 0 100% !important; display: flex !important; flex-direction: row !important; align-items: end; gap: 7px; padding-left: 44px; }
+.runtime-card__executable label { min-width: 160px; flex: 1; display: flex; flex-direction: column; gap: 4px; color: var(--text-tertiary); font-size: 10px; }
+.runtime-card__executable input { box-sizing: border-box; width: 100%; height: 28px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; outline: none; color: var(--text); background: var(--surface-raised); font: 10px "SFMono-Regular", Menlo, monospace; }
+.runtime-card__executable input:focus { border-color: var(--focus); }
 .info-row { display: flex; align-items: flex-start; gap: 9px; padding: 15px 0; border-bottom: 1px solid var(--border); color: var(--text-secondary); }
 .info-row > div { display: flex; flex-direction: column; }
 .info-row strong { color: var(--text); font-size: 12px; font-weight: 540; }

@@ -121,7 +121,7 @@ export function defaultSettings(): AppSettings {
     ? (process.env.ComSpec && isAbsolute(process.env.ComSpec) ? process.env.ComSpec : 'C:\\Windows\\System32\\cmd.exe')
     : (process.env.SHELL?.startsWith('/') ? process.env.SHELL : '/bin/zsh')
   return {
-    theme: 'system',
+    theme: 'dark',
     locale: 'zh-CN',
     interfaceFontScale: 110,
     sidebarOpen: true,

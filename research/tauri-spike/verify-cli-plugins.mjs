@@ -348,11 +348,42 @@ async function cancelsAHeadlessJob() {
 async function comparesNewAndMigratedInstallations() {
   const home = join(profile, 'vendor-home')
   await mkdir(home, { recursive: true })
+  let claude = node
+  if (process.platform === 'win32') {
+    const folder = join(home, '.local', 'bin')
+    await mkdir(folder, { recursive: true })
+    claude = join(folder, 'claude.exe')
+    const source = join(profile, 'ClaudeVersionFixture.cs')
+    await writeFile(source, `public static class ClaudeVersionFixture {
+      public static int Main(string[] args) {
+        if (args.Length != 1 || args[0] != "--version") return 1;
+        System.Console.WriteLine("2.1.302 (Claude Code)");
+        return 0;
+      }
+    }`)
+    const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const compiler = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference='Stop'; Add-Type -Path $env:AIO_FIXTURE_SOURCE -OutputAssembly $env:AIO_FIXTURE_BINARY -OutputType ConsoleApplication"], {
+      env: { ...process.env, AIO_FIXTURE_SOURCE: source, AIO_FIXTURE_BINARY: claude },
+      timeout: 15_000, windowsHide: true,
+    })
+    if (compiler.error) throw compiler.error
+    assert.equal(compiler.status, 0, compiler.stderr?.toString())
+  }
   const env = { ...process.env, HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,
-    AIO_CLAUDE_BINARY: node, AIO_CODEX_BINARY: join(home, 'missing-codex.exe') }
+    AIO_CLAUDE_BINARY: process.platform === 'win32' ? join(home, 'missing-claude.exe') : claude,
+    AIO_CODEX_BINARY: join(home, 'missing-codex.exe') }
   // Only executable discovery runs here. No vendor receives a prompt.
   const fresh = new WireService({ dataPath: join(profile, 'new-user'), smoke: false, env })
   assert((await fresh.request('coding-plugins:list')).every((plugin) => !plugin.installed && !plugin.ready))
+  if (process.platform === 'win32') {
+    const installed = byId(await fresh.request('coding-plugins:set', 'claude', 'install'), 'claude')
+    assert(installed.ready, 'An invalid legacy environment override must not prevent detection of an installed native CLI')
+    const selected = byId(await fresh.request('coding-plugins:set-executable', 'claude', claude), 'claude')
+    assert.equal(selected.executablePath, claude)
+    assert.equal(selected.executableVersion, '2.1.302')
+    assert.equal(selected.executableSource, 'configured')
+  }
   const gitDirectory = join(profile, 'fresh-git-project')
   await mkdir(gitDirectory)
   const initialized = spawnSync('git', ['init', '-q'], { cwd: gitDirectory, windowsHide: true })

@@ -39,6 +39,37 @@ afterEach(() => {
 })
 
 describe('app keyboard shortcuts lifecycle', () => {
+  it('keeps the Tauri sidebar visible on pages and restores automatic hiding on return', async () => {
+    const tauriWindow = window as typeof window & { __TAURI__?: unknown }
+    tauriWindow.__TAURI__ = {
+      core: { invoke: async () => ({ claude: { available: false }, codex: { available: false } }) },
+      event: { listen: async () => () => undefined },
+    }
+    const container = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(container)
+    const click = async (selector: string) => {
+      await act(async () => container.querySelector<HTMLButtonElement>(selector)!.click())
+    }
+    try {
+      await act(async () => { root.render(<App />) })
+      const sidebar = container.querySelector('.auto-hide-panel--sidebar')!
+      await click('.sidebar__title-actions button')
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
+      await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true })) })
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
+      await click('.sidebar__footer button[title="插件"]')
+      const close = '.title-toolbar button[aria-label="关闭页面"]'
+      await click(close)
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
+      await click(close)
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
+      delete tauriWindow.__TAURI__
+    }
+  })
+
   it('opens a fresh OMP terminal when starting a new session from an active OMP terminal', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
     const tauriWindow = window as typeof window & { __TAURI__?: unknown }
@@ -87,24 +118,39 @@ describe('app keyboard shortcuts lifecycle', () => {
     }
   })
 
-  it('preserves the terminal surface across project clicks, settings and toggling visibility', async () => {
+  it('gives sidebar pages the workspace and restores the same terminal when they close', async () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
     const container = document.body.appendChild(document.createElement('div'))
     const root = createRoot(container)
     const click = async (selector: string) => {
       const button = container.querySelector<HTMLButtonElement>(selector)
-      expect(button).not.toBeNull()
+      expect(button, selector).not.toBeNull()
       await act(async () => button!.click())
     }
     const toggle = '.title-toolbar button[aria-label^="切换终端"]'
+    const closePage = '.title-toolbar button[aria-label="关闭页面"]'
     try {
       await act(async () => { root.render(<App />) })
       await click(toggle)
       await vi.waitFor(() => expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).not.toBeNull())
       const surface = container.querySelector('.terminal-surface')
-      await click('.project-row:not(.is-selected) .project-row__main')
-      expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
+      for (const title of ['项目', '动态', '插件', '技能', '设置']) {
+        await click(`.sidebar__footer button[title="${title}"]`)
+        expect(container.querySelector('.workbench-page')).not.toBeNull()
+        expect(container.querySelector('.terminal-drawer:not([hidden])')).toBeNull()
+        expect(container.querySelector('.terminal-drawer[hidden] .terminal-surface')).toBe(surface)
+        await click(closePage)
+        expect(container.querySelector('.workbench-page')).toBeNull()
+        expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
+      }
+      await click('.sidebar__footer button[title="插件"]')
       await click('.sidebar__footer button[title="设置"]')
+      await click('.sidebar__footer button[title="设置"]')
+      await click(closePage)
+      expect(container.querySelector('.sidebar__footer button[title="插件"].is-active')).not.toBeNull()
+      expect(container.querySelector('.terminal-drawer[hidden] .terminal-surface')).toBe(surface)
+      await click(toggle)
+      expect(container.querySelector('.workbench-page')).toBeNull()
       expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
       await click(toggle)
       expect(container.querySelector('.terminal-drawer[hidden] .terminal-surface')).toBe(surface)
