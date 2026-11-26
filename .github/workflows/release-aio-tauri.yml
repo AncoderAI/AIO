@@ -98,7 +98,6 @@ jobs:
           $portable = Join-Path $bundle "AIO_${version}_x64-portable.exe"
           $checksums = Join-Path $bundle 'SHA256SUMS.txt'
           gh release create $env:GITHUB_REF_NAME $setup $portable $checksums `
-            --repo AncoderAI/AIO `
             --verify-tag `
             --title "AIO $version" `
             --notes-from-tag

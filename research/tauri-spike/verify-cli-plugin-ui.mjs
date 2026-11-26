@@ -321,7 +321,11 @@ async function verifySidebarTerminalResize(browser, catalog) {
       await sidebar.waitFor({ state: 'hidden' })
       await page.locator('[data-testid="coding-runtime-select"] button').click()
       await page.getByRole('menuitemradio', { name: entry.name }).click()
-      await page.locator('.terminal-live-dot.is-connected').waitFor()
+      const drawer = page.locator('.terminal-drawer:not([hidden])')
+      await drawer.locator('.terminal-live-dot.is-connected').waitFor()
+      await drawer.evaluate(async (node) => {
+        await Promise.all(node.getAnimations().map((animation) => animation.finished))
+      })
       const readResizes = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
         .filter(({ channel }) => channel === 'terminal:resize').length)
       const settle = () => page.locator('.auto-hide-panel--sidebar').evaluate(async (panel) => {
