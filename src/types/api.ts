@@ -448,10 +448,12 @@ export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessF
 
 export type TerminalAgent = 'omp' | 'claude' | 'codex'
 export interface CodingCliProcess { agent: TerminalAgent; pid: number; taskSummary?: string }
-export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean; projectId?: string; restoreId?: string }
+export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean; projectId?: string; restoreId?: string; role?: 'bot' }
 export interface TerminalRestoreEntry { id: string; agent: TerminalAgent; cwd: string; selectionRequired?: boolean }
 export interface TerminalDataEvent { terminalId: string; data: string }
 export interface TerminalExitEvent { terminalId: string; exitCode: number; signal?: number }
+export interface TerminalCreatedEvent { terminalId: string; shell: string; agent: TerminalAgent; cwd: string; projectId?: string }
+export interface TerminalReplay { data: string; exit?: TerminalExitEvent }
 export interface TerminalSelectionContext { tabId: string; label: string; text: string; truncated: boolean }
 export interface TerminalPromptContext extends TerminalSelectionContext { cwd?: string }
 export interface TerminalActiveContext { label: string; content: string; truncated: boolean }
@@ -892,12 +894,15 @@ export interface PrimeWorkApi {
     create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>
     bindSession(terminalId: string, sessionPath: string): Promise<boolean>
     input(terminalId: string, data: string, isTask?: boolean): void | Promise<void>
+    submitTask?(terminalId: string, text: string): Promise<void>
     resize(terminalId: string, cols: number, rows: number): void
     setActiveContext(terminalId: string, context: TerminalActiveContext): void
     clearActiveContext(terminalId: string): void
     kill(terminalId: string): Promise<boolean>
     onData(callback: (event: TerminalDataEvent) => void): () => void
     onExit(callback: (event: TerminalExitEvent) => void): () => void
+    onCreated?(callback: (event: TerminalCreatedEvent) => void): () => void
+    adopt?(terminalId: string): Promise<TerminalReplay>
   }
   git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
   plugins: {

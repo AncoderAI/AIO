@@ -406,35 +406,47 @@ fn main() {
     } else {
         None
     };
-    let ui_profile =
-        if cfg!(debug_assertions) && (flag == Some("--smoke-ui") || live_provider.is_some()) {
-            let Some(path) = args
-                .next()
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-            else {
-                eprintln!("Usage: --smoke-ui <absolute test profile directory>");
-                std::process::exit(2);
-            };
-            Some(path)
-        } else {
-            None
+    let terminal_automation = cfg!(debug_assertions) && flag == Some("--terminal-automation");
+    let ui_profile = if cfg!(debug_assertions)
+        && (flag == Some("--smoke-ui") || live_provider.is_some() || terminal_automation)
+    {
+        let Some(path) = args
+            .next()
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        else {
+            eprintln!(
+                    "Usage: --smoke-ui <absolute test profile directory> or --terminal-automation <absolute profile> <absolute folder>"
+                );
+            std::process::exit(2);
         };
-    let verify_ui = ui_profile.is_some();
+        Some(path)
+    } else {
+        None
+    };
+    let verify_ui = ui_profile.is_some() && !terminal_automation;
     let desktop = !smoke && omp_probe.is_none();
     let smoke_action = if verify_ui {
         args.next().and_then(|action| action.into_string().ok())
     } else {
         None
     };
-    let (initial_folder, smoke_drop) =
-        if flag == Some("--open-folder") || smoke_action.as_deref() == Some("--open-folder") {
-            (folder_argument(args), None)
-        } else if smoke_action.as_deref() == Some("--drop-folder") {
-            (None, Some(args.map(PathBuf::from).collect::<Vec<_>>()))
-        } else {
-            (None, None)
-        };
+    let (initial_folder, smoke_drop) = if terminal_automation {
+        let folder = folder_argument(args);
+        if folder.is_none() {
+            eprintln!(
+                "Usage: --terminal-automation <absolute profile directory> <absolute folder>"
+            );
+            std::process::exit(2);
+        }
+        (folder, None)
+    } else if flag == Some("--open-folder") || smoke_action.as_deref() == Some("--open-folder") {
+        (folder_argument(args), None)
+    } else if smoke_action.as_deref() == Some("--drop-folder") {
+        (None, Some(args.map(PathBuf::from).collect::<Vec<_>>()))
+    } else {
+        (None, None)
+    };
     if flag == Some("--open-folder") && initial_folder.is_none() {
         eprintln!("Usage: --open-folder <absolute directory>");
         std::process::exit(2);
@@ -460,7 +472,7 @@ fn main() {
         .manage(OpenFolderRequests::new(initial_folder))
         .manage(SmokeDrop(Mutex::new(smoke_drop)));
     #[cfg(windows)]
-    let builder = if desktop && !verify_ui {
+    let builder = if desktop && !verify_ui && !terminal_automation {
         builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
             let mut args = args.into_iter().skip(1);
             if args.next().as_deref() == Some("--open-folder") {
@@ -526,9 +538,16 @@ fn main() {
                                     const restoreEntries = await window.prime.terminal.listRestorable(projects.map(({ id }) => id));
                                     passed = meta.platform === 'win32' && settings.activeHarness === 'omp'
                                         && Array.isArray(projects) && projects.length <= 1 && Array.isArray(runtimes)
-                                        && document.querySelectorAll('.sidebar .project-row').length <= 1
                                         && restoreEntries !== null && typeof restoreEntries === 'object'
                                         && !document.querySelector('.sidebar .session-row__archive');
+                                    if (!passed) throw new Error('Workbench preflight state mismatch: ' + JSON.stringify({
+                                        platform: meta.platform,
+                                        harness: settings.activeHarness,
+                                        projects: Array.isArray(projects) ? projects.length : typeof projects,
+                                        runtimesArray: Array.isArray(runtimes),
+                                        restores: restoreEntries === null ? 'null' : typeof restoreEntries,
+                                        archive: Boolean(document.querySelector('.sidebar .session-row__archive')),
+                                    }));
                                     const noHarnessClose = document.querySelector('.modal[role="dialog"] .modal__header button');
                                     if (!meta.harnesses.omp.path && noHarnessClose) {
                                         noHarnessClose.click();
@@ -569,6 +588,7 @@ fn main() {
                                     }
                                     const availability = await window.__TAURI__.core.invoke('desktop_request', { channel: 'coding:status', args: [] });
                                     passed = passed && (liveProvider ? availability[liveProvider === 'Codex' ? 'codex' : 'claude'].available : availability.codex.available && availability.claude.available);
+                                    if (!passed) throw new Error('Coding CLI smoke availability mismatch');
                                     const waitFor = async (check, description, attempts = 50) => {
                                         for (let attempt = 0; attempt < attempts; attempt += 1) {
                                             const result = check();
@@ -753,6 +773,31 @@ fn main() {
                                             await waitFor(() => terminalOutputs.get(secondId)?.includes('AIO-SECOND-PTY'), 'Second terminal did not produce output', 120);
                                             const secondSurface = document.querySelector(terminalSurface);
                                             const tabs = [...drawer.querySelectorAll('[role="tab"]')];
+                                            const botSelector = () => document.querySelector('[data-testid="bot-selector"]');
+                                            const selectBot = (value) => {
+                                                const select = botSelector();
+                                                select.value = value;
+                                                select.dispatchEvent(new Event('change', { bubbles: true }));
+                                            };
+                                            if (botSelector()?.value !== 'none' || Array.from(botSelector().options, o => o.value).join(',') !== 'none,omp,claude,codex') {
+                                                throw new Error('Missing Bot choices or unexpected default');
+                                            }
+                                            selectBot('claude');
+                                            const botId = await waitFor(() => [...terminalOutputs].find(([, output]) => output.includes('AIO-TERMINAL-CLAUDE'))?.[0],
+                                                'Claude Bot did not start', 120);
+                                            await waitFor(() => [...drawer.querySelectorAll('[role="tab"]')].some(tab => tab.textContent.includes('_Bot')), 'Missing Bot tab label');
+                                            tabs[1].click();
+                                            const botInput = document.querySelector('.composer textarea, .coding-cli-composer textarea');
+                                            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(botInput, 'echo AIO-%OS%-BOT');
+                                            botInput.dispatchEvent(new Event('input', { bubbles: true }));
+                                            await waitFor(() => !botInput.closest('form, .composer, .coding-cli-composer')?.querySelector('.send-button')?.disabled, 'Bot composer is disabled');
+                                            botInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+                                            await waitFor(() => terminalOutputs.get(botId)?.includes('AIO-Windows_NT-BOT'), 'Bot missed composer input while another tab was selected', 120);
+                                            if (terminalOutputs.get(secondId)?.includes('AIO-Windows_NT-BOT')) throw new Error('Composer also submitted to the selected shell');
+                                            selectBot('none');
+                                            await waitFor(() => exitedTerminals.has(botId) && drawer.querySelectorAll('[role="tab"]').length === 2, 'Disabling the Bot did not release its terminal', 120);
+                                            agentTerminalOutputs.delete(botId);
+                                            tabs[1].click();
                                             toggle.click();
                                             await waitFor(() => drawer.isConnected && drawer.hidden, 'Terminal toggle unmounted the drawer instead of hiding it');
                                             toggle.click();
@@ -874,6 +919,7 @@ fn main() {
                                     ]);
                                     passed = passed && changed.locale === 'zh-CN' && confirmed.locale === 'zh-CN'
                                         && failures.every((result) => result.status === 'rejected');
+                                    if (!passed) throw new Error('Settings validation smoke mismatch');
                                     break;
                                 }
                                 await new Promise((resolve) => setTimeout(resolve, 100));

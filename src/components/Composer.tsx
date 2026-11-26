@@ -33,6 +33,8 @@ import { IconButton, MenuSelect, type MenuSelectGroup } from './ui'
 
 interface ComposerProps {
   runtimePicker?: ReactNode
+  botPicker?: ReactNode
+  terminalTarget?: string
   busy: boolean
   submitting?: boolean
   loading?: boolean
@@ -119,6 +121,8 @@ const noop = () => undefined
 
 export const Composer = memo(function Composer({
   runtimePicker,
+  botPicker,
+  terminalTarget,
   busy,
   submitting = false,
   loading = false,
@@ -590,7 +594,7 @@ export const Composer = memo(function Composer({
             value={value}
             disabled={disabled || loading}
             rows={2}
-            placeholder={disabled ? t('composer.placeholder.disabled') : loading ? t('composer.placeholder.loading') : submitting ? t('composer.placeholder.starting', { shortName }) : terminalMode ? t('composer.placeholder.ompTerminal') : t('composer.placeholder.default', { shortName })}
+            placeholder={disabled ? t('composer.placeholder.disabled') : loading ? t('composer.placeholder.loading') : submitting ? t('composer.placeholder.starting', { shortName }) : terminalMode ? t('composer.placeholder.agentTerminal', { agent: terminalTarget ?? shortName }) : t('composer.placeholder.default', { shortName })}
             aria-label={t('composer.input.aria', { shortName })}
             role="combobox"
             aria-autocomplete="list"
@@ -798,6 +802,7 @@ export const Composer = memo(function Composer({
               <Plus size={17} />
             </IconButton>
             {runtimePicker}
+            {botPicker}
             <input
               ref={fileInputRef}
               className="sr-only"

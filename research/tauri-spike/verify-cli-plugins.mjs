@@ -9,7 +9,8 @@ import { createInterface } from 'node:readline'
 const local = (path) => fileURLToPath(new URL(path, import.meta.url))
 const defaultSidecar = local('sidecar/')
 const projectsOnly = process.argv.includes('--projects-only')
-const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).filter((argument) => argument !== '--projects-only')
+const botOnly = process.argv.includes('--bot-only')
+const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).filter((argument) => !['--projects-only', '--bot-only'].includes(argument))
 const node = nodeArgument ?? (process.platform === 'win32' ? join(defaultSidecar, 'node.exe') : process.execPath)
 const service = serviceArgument ?? join(defaultSidecar, 'workbench-service.cjs')
 const resources = resourceArgument ?? dirname(service)
@@ -113,6 +114,15 @@ async function waitForEvent(client, predicate, message, timeoutMs = 12_000) {
   while (Date.now() < deadline) {
     const event = client.events.find(predicate)
     if (event) return event
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  throw new Error(message)
+}
+
+async function waitForFile(path, message, timeoutMs = 12_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await readFile(path, 'utf8').then((value) => value.includes('ready'), () => false)) return
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
   throw new Error(message)
@@ -467,9 +477,46 @@ async function preservesDormantRestoreEntriesAcrossPluginLifecycle() {
   await reopened.close()
 }
 
+async function controlsWorkerFromPackagedBotTerminal() {
+  const client = new WireService({ dataPath: join(profile, 'bot-control') })
+  const [project] = await client.request('projects:list-initial', 'omp', true)
+  const bot = await client.request('terminal:create', { cwd: project.primaryFolder, projectId: project.id, agent: 'claude', role: 'bot' })
+  const output = (id) => client.events.filter(e => e.event === 'terminal:data' && e.payload.terminalId === id).map(e => e.payload.data).join('')
+  await waitForEvent(client, () => output(bot.terminalId).includes('AIO-TERMINAL-CLAUDE'), 'Missing Bot PTY')
+  const run = (command) => client.request('terminal:input', bot.terminalId, command + '\r')
+  const cli = '"%AIO_BOT_NODE%" "%AIO_BOT_CLI%"'
+  const receiptPath = join(project.primaryFolder, 'worker.json')
+  await run('echo NATIVE-FIRST-TASK|' + cli + ' create codex --stdin --json > "' + receiptPath + '" && echo CREATE-%OS%-OK')
+  await waitForEvent(client, () => output(bot.terminalId).includes('CREATE-Windows_NT-OK'), 'Bundled Bot CLI failed to create a worker')
+  const { terminalId } = JSON.parse(await readFile(receiptPath, 'utf8'))
+  assert.equal(typeof terminalId, 'string')
+  await waitForEvent(client, () => output(terminalId).includes('AIO-TERMINAL-CODEX'), 'Missing worker PTY')
+  await waitForEvent(client, () => output(terminalId).includes('NATIVE-FIRST-TASK'), 'Codex did not receive its native initial prompt')
+  await run(cli + ' send ' + terminalId + ' "echo WORKER-%COMPUTERNAME%-OK"')
+  await waitForEvent(client, () => output(terminalId).includes('WORKER-' + process.env.COMPUTERNAME + '-OK'), 'Worker did not receive Bot prompt')
+  const reportPath = join(project.primaryFolder, 'report.ready')
+  const reportResultPath = join(project.primaryFolder, 'report.json')
+  await client.request('terminal:input', terminalId, cli + ' report done "smoke check passed" --json > "' + reportResultPath + '" && echo ready > "' + reportPath + '"\r')
+  await waitForFile(reportPath, 'Worker failed to report task completion')
+  const reportResult = JSON.parse(await readFile(reportResultPath, 'utf8'))
+  const eventsPath = join(project.primaryFolder, 'events.json')
+  const eventsReadyPath = join(project.primaryFolder, 'events.ready')
+  await run(cli + ' events --json > "' + eventsPath + '" && echo ready > "' + eventsReadyPath + '"')
+  await waitForFile(eventsReadyPath, 'Bot failed to read events')
+  const { events } = JSON.parse(await readFile(eventsPath, 'utf8'))
+  assert(events.some(e => e.terminalId === terminalId && e.event?.status === 'done' && e.event.summary === 'smoke check passed'), JSON.stringify({ reportResult, events }))
+  await run(cli + ' close ' + terminalId)
+  await waitForEvent(client, e => e.event === 'terminal:exit' && e.payload.terminalId === terminalId, 'Worker failed to close')
+  await client.request('terminal:kill', bot.terminalId)
+  await client.close()
+}
+
 try {
-  await keepsImportedProjectsBeyondTheRecentLimit()
-  if (projectsOnly) {
+  if (!botOnly) await keepsImportedProjectsBeyondTheRecentLimit()
+  if (botOnly) {
+    await controlsWorkerFromPackagedBotTerminal()
+    process.stdout.write('AIO packaged Bot CLI created, instructed and closed a worker PTY\n')
+  } else if (projectsOnly) {
     process.stdout.write('AIO sidecar imported and persisted 21 projects; recent list remains capped at 20\n')
   } else {
     await comparesNewAndMigratedInstallations()

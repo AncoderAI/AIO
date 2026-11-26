@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { copyFile } from 'node:fs/promises'
+import { copyFile, readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -23,7 +23,11 @@ if (process.platform === 'win32') {
 await viteBuild({ configFile: local('workbench-vite.config.ts') })
 await copyFile(local('ui/preview-fixture.html'), local('workbench-dist/preview-fixture.html'))
 await esbuild.build({
-  entryPoints: [local('workbench-service.ts'), local('omp-metadata-worker.ts')],
+  entryPoints: {
+    'workbench-service': local('workbench-service.ts'),
+    'omp-metadata-worker': local('omp-metadata-worker.ts'),
+    'aio-bot-cli': local('bot-cli.ts'),
+  },
   outdir: local('sidecar/'),
   outExtension: { '.js': '.cjs' },
   bundle: true,
@@ -31,6 +35,9 @@ await esbuild.build({
   platform: 'node',
   target: 'node24',
   format: 'cjs',
+  define: {
+    AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/omp-skills/skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
+  },
   plugins: [{
     name: 'omp-model-metadata',
     setup(builder) {

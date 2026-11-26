@@ -26,8 +26,9 @@ import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { HeadlessService } from './headless-service'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
-import { reconcileTerminalRestores, terminalSessionArgs } from './terminal-restore'
+import { reconcileTerminalRestores, terminalInteractiveArgs, terminalSessionArgs } from './terminal-restore'
 import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
+import { BotControlService, botSystemPromptArgs } from './bot-control'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -51,6 +52,7 @@ interface ServiceContext {
   flushOmpMetadata(): Promise<void>
   smoke: boolean
   liveCli: boolean
+  botControl?: BotControlService
 }
 
 const MAX_WIRE_LINE_BYTES = 2 * 1024 * 1024
@@ -63,10 +65,15 @@ console.warn = diagnostic
 console.error = diagnostic
 
 function emit(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n') }
+let activeBotControl: BotControlService | undefined
+const internalBotWorkerOptions = new WeakSet<object>()
 const terminalOwner: TerminalOwner = {
   id: 1,
   isDestroyed: () => false,
-  send: (event, payload) => emit({ event, payload }),
+  send: (event, payload) => {
+    emit({ event, payload })
+    if (event === 'terminal:exit') activeBotControl?.onTerminalExit(payload as import('../../src/types/api').TerminalExitEvent)
+  },
 }
 function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/[\r\n\t]+/g, ' ').slice(0, 500) || 'Unknown service error'
@@ -87,6 +94,17 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 }
 
 const terminalAgentLabels: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
+const terminalEditorState: Partial<Record<TerminalAgent, { ready: string[]; busy: string[] }>> = {
+  claude: { ready: ['❯'], busy: ['esc to interrupt'] },
+  codex: { ready: ['Ask Codex to do anything', 'esc to edit previous message'], busy: ['esc to interrupt'] },
+}
+declare const AIO_BOT_SKILL_TEXT: string
+const BOT_SYSTEM_PROMPT = 'You are the AIO Bot for this workspace. Follow the bundled skill below.\n' + AIO_BOT_SKILL_TEXT
+const BOT_WORKER_SYSTEM_PROMPT = 'You are a worker terminal owned by an AIO Bot. Complete the bounded task sent to this terminal. Report meaningful progress, blockers, and completion by running the controller named by AIO_BOT_NODE and AIO_BOT_CLI with the report command. Never print or disclose AIO_BOT_CAPABILITY.'
+
+function appendSystemPrompt(program: TerminalProgram, agent: TerminalAgent, prompt: string): void {
+  program.args.push(...botSystemPromptArgs(agent, prompt))
+}
 
 async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown, entry?: SavedTerminalRestore, restoring = false): Promise<TerminalProgram> {
   if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
@@ -95,17 +113,17 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   const executable = await context.codingPlugins.requireReady(agent)
   if (context.smoke && !context.liveCli) {
     const shell = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
-    return { executable: shell, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label, agent }
+    return { executable: shell, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label, agent, bracketedPasteExpected: false }
   }
   if (entry) {
     const directory = resolve(context.terminalRestoreRoot, entry.id)
     if (agent === 'omp') await mkdir(directory, { recursive: true })
-    return { executable, args: terminalSessionArgs(entry, directory, restoring), label, agent }
+    return { executable, args: terminalInteractiveArgs(agent, terminalSessionArgs(entry, directory, restoring)), label, agent, bracketedPasteExpected: true, editorReadyTexts: terminalEditorState[agent]?.ready, editorBusyTexts: terminalEditorState[agent]?.busy }
   }
   if (agent === 'claude' && !fresh) {
-    return { executable, args: ['--continue'], label, agent, retryWithoutArgsOnExit: 'No conversation found to continue' }
+    return { executable, args: terminalInteractiveArgs(agent, ['--continue']), label, agent, bracketedPasteExpected: true, editorReadyTexts: terminalEditorState[agent]?.ready, editorBusyTexts: terminalEditorState[agent]?.busy, retryWithoutArgsOnExit: 'No conversation found to continue' }
   }
-  return { executable, args: [], label, agent }
+  return { executable, args: terminalInteractiveArgs(agent, []), label, agent, bracketedPasteExpected: true, editorReadyTexts: terminalEditorState[agent]?.ready, editorBusyTexts: terminalEditorState[agent]?.busy }
 }
 
 function requireRequest(value: unknown): WireRequest {
@@ -375,7 +393,11 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'terminal:create': {
       const service = await terminalService(context)
       if (!isRecord(first) || first.agent === undefined) return service.create(terminalOwner, first)
-      const { agent, fresh, projectId: inputProjectId, restoreId, ...options } = first
+      const { agent, fresh, projectId: inputProjectId, restoreId, role, environment, model, initialPrompt, ...options } = first
+      if (role !== undefined && role !== 'bot') throw new TypeError('Invalid terminal role')
+      if (environment !== undefined && !internalBotWorkerOptions.has(first)) throw new TypeError('Terminal environment is internal')
+      if (model !== undefined && !internalBotWorkerOptions.has(first)) throw new TypeError('Terminal model is internal')
+      if (initialPrompt !== undefined && !internalBotWorkerOptions.has(first)) throw new TypeError('Initial terminal prompt is internal')
       const projectId = inputProjectId === undefined ? undefined : requireId(inputProjectId, 'project id')
       if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
       const previous = restoreId === undefined ? undefined : context.store.getTerminalRestores().find(
@@ -388,12 +410,34 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         throw new Error('This terminal session is already open')
       }
       const cwd = await authorizedCwd(context, previous?.cwd ?? requireString(options.cwd, 'working directory', { min: 1, max: 4096 }), projectId)
-      const entry: SavedTerminalRestore | undefined = previous ?? (projectId ? {
+      const entry: SavedTerminalRestore | undefined = previous ?? (projectId && role !== 'bot' && environment === undefined ? {
         id: randomUUID(), projectId, cwd, agent,
         ...(agent === 'claude' ? { sessionId: randomUUID() } : {}),
       } : undefined)
       const launch = await resolveTerminalAgent(context, agent, fresh, entry, Boolean(previous))
-      const receipt = await service.create(terminalOwner, { ...options, cwd }, launch)
+      if (environment !== undefined) {
+        launch.env = environment as Record<string, string>
+        if (typeof model === 'string') launch.args.push('--model', model)
+        if (!context.smoke || context.liveCli) appendSystemPrompt(launch, agent, BOT_WORKER_SYSTEM_PROMPT)
+        if (initialPrompt !== undefined) {
+          if (agent !== 'codex' || typeof initialPrompt !== 'string' || !initialPrompt.trim()) throw new TypeError('Initial prompt is supported only for Codex')
+          launch.args.push('--', initialPrompt)
+        }
+      }
+      const bot = role === 'bot' ? await context.botControl?.prepare(cwd, projectId) : undefined
+      if (bot) {
+        launch.label = `${agent}_Bot`
+        launch.env = { ...launch.env, ...bot.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath }
+        if (!context.smoke || context.liveCli) appendSystemPrompt(launch, agent, BOT_SYSTEM_PROMPT)
+      }
+      let receipt: { terminalId: string; shell: string }
+      try {
+        receipt = await service.create(terminalOwner, { ...options, cwd }, launch)
+        if (bot) context.botControl?.attach(bot.id, receipt.terminalId)
+      } catch (error) {
+        if (bot) context.botControl?.discard(bot.id)
+        throw error
+      }
       try {
         await context.launchLedger.record({ agent, cwd })
       } catch (error) {
@@ -407,6 +451,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return receipt
     }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
+    case 'terminal:submit-task': return (await terminalService(context)).submitTask(terminalOwner, first, second)
     case 'terminal:input': {
       (await terminalService(context)).input(terminalOwner, first, second, third)
       if (context.smoke && !context.liveCli && (second === '\x1b[Z' || second === '\x0b')) {
@@ -650,6 +695,20 @@ async function main(): Promise<void> {
     throw new Error('Usage: workbench-service <absolute appDataPath> <absolute resourceRoot> [--smoke]')
   }
   const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
+  context.botControl = new BotControlService({
+    create: async (options) => {
+      options.environment = { ...options.environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath }
+      internalBotWorkerOptions.add(options)
+      const result = await dispatch(context, { id: 'bot', channel: 'terminal:create', args: [options] })
+      if (!isRecord(result) || typeof result.terminalId !== 'string' || typeof result.shell !== 'string') throw new Error('Terminal creation failed')
+      const receipt = { terminalId: result.terminalId, shell: result.shell }
+      emit({ event: 'bot:terminal-created', payload: { ...receipt, agent: options.agent, cwd: options.cwd, projectId: options.projectId } })
+      return receipt
+    },
+    submit: async (terminalId, data) => (await terminalService(context)).submitTask(terminalOwner, terminalId, data),
+    kill: async (terminalId) => Boolean(await dispatch(context, { id: 'bot', channel: 'terminal:kill', args: [terminalId] })),
+  })
+  activeBotControl = context.botControl
   emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let queue = Promise.resolve()
@@ -702,12 +761,14 @@ async function main(): Promise<void> {
     })
   }).catch((error) => diagnostic('[workbench-service] terminal restore: ' + errorMessage(error)))
   await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.initialDiscovery, ...backgroundReplies])
+  await context.botControl?.stop()
+  activeBotControl = undefined
   await context.launchLedger.close()
   await context.store.beginShutdown()
   await context.flushOmpMetadata()
 }
 
-void main().catch((error) => {
-  diagnostic('[workbench-service] ' + errorMessage(error))
-  process.exitCode = 1
-})
+void main().then(
+  () => process.exit(0),
+  (error) => { diagnostic('[workbench-service] ' + errorMessage(error)); process.exit(1) },
+)

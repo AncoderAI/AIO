@@ -29,6 +29,32 @@ describe('CodingCliPanel', () => {
     vi.restoreAllMocks()
   })
 
+  it('names the active Bot when terminal delivery overrides the selected CLI', async () => {
+    ;(window as typeof window & { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke: vi.fn() },
+      event: { listen: vi.fn(async () => () => undefined) },
+    }
+    const plugins: CodingCliPluginStatus[] = [{
+      id: 'claude', name: 'Claude Code', version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true,
+    }]
+    await act(async () => root.render(
+      <I18nProvider preference="en">
+        <CodingCliPanel
+          cwd="C:/project"
+          selected="claude"
+          cliPlugins={plugins}
+          onSelect={vi.fn()}
+          onSendToTerminal={vi.fn(async () => undefined)}
+          terminalTarget="Codex Bot"
+          renderOmp={() => null}
+          onError={vi.fn()}
+        />
+      </I18nProvider>,
+    ))
+    expect(container.querySelector<HTMLTextAreaElement>('.coding-cli-composer textarea')?.placeholder)
+      .toBe('Send text to the Codex Bot terminal')
+  })
+
   it('selects an installed CLI and keeps a newer streaming revision', async () => {
     let resolveSend!: (session: CodingSession) => void
     let sendCount = 0

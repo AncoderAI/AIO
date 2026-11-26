@@ -5,6 +5,7 @@ import { TitleToolbar } from '@/components/TitleToolbar'
 import { ChangesCard } from '@/components/ChangesCard'
 import { Composer } from '@/components/Composer'
 import { CodingCliPanel, type CodingChoice } from '@/components/CodingCliPanel'
+import { BotSelector, type BotChoice } from '@/components/BotSelector'
 import { LongRunSummary } from '@/components/LongRunSummary'
 import { NightTaskList } from '@/components/NightTaskList'
 import type { TerminalDrawerHandle, TerminalLaunch, TerminalLaunchRequest } from '@/components/TerminalDrawer'
@@ -35,7 +36,7 @@ import { useStableCallback } from '@/hooks/useStableCallback'
 import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
-import { HARNESS_IDS, type CodingCliPluginAction, type CodingCliPluginStatus, type TerminalAgent, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import { HARNESS_IDS, type CodingCliPluginAction, type CodingCliPluginStatus, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -105,6 +106,12 @@ interface ProjectTerminalGroup {
 
 function projectTerminalKey(project?: ProjectRecord): string | undefined {
   return project && JSON.stringify([project.harness, project.id])
+}
+
+const BOT_AGENT_LABELS: Record<Exclude<BotChoice, 'none'>, string> = {
+  omp: 'OMP Bot',
+  claude: 'Claude Code Bot',
+  codex: 'Codex Bot',
 }
 
 export default function App() {
@@ -280,8 +287,45 @@ export default function App() {
   const activeTerminalSessionPath = workspace.runtime?.sessionFile ?? activeSession?.filePath
   const terminalProjectKey = projectTerminalKey(activeProject)
   const [projectTerminals, setProjectTerminals] = useState<Record<string, ProjectTerminalGroup>>({})
+  const [projectBots, setProjectBots] = useState<Record<string, BotChoice>>({})
+  const pendingProjectBotsRef = useRef(new Map<string, Exclude<BotChoice, 'none'>>())
+  const adoptedTerminalIdsRef = useRef(new Set<string>())
   const [hiddenTerminalProject, setHiddenTerminalProject] = useState<string>()
   const activeTerminalGroup = terminalProjectKey ? projectTerminals[terminalProjectKey] : undefined
+  const botChoice = terminalProjectKey ? projectBots[terminalProjectKey] ?? 'none' : 'none'
+  useEffect(() => {
+    if (!bridge) return
+    return bridge.terminal.onCreated?.((event: TerminalCreatedEvent) => {
+      if (adoptedTerminalIdsRef.current.has(event.terminalId)) {
+        void bridge.terminal.adopt?.(event.terminalId)
+        return
+      }
+      const project = projects.find((candidate) => candidate.id === event.projectId)
+      const key = projectTerminalKey(project)
+      if (!key) {
+        const release = bridge.terminal.adopt?.(event.terminalId) ?? Promise.resolve({ data: '' })
+        void release.then(() => bridge.terminal.kill(event.terminalId)).catch(reportError)
+        return
+      }
+      adoptedTerminalIdsRef.current.add(event.terminalId)
+      const launch: TerminalLaunch = {
+        cwd: event.cwd,
+        agent: event.agent,
+        projectId: event.projectId,
+        workspaceGeneration: workspace.workspaceRef.current.project?.id === event.projectId ? workspace.workspaceRef.current.generation : -1,
+        adoptedTerminalId: event.terminalId,
+        adoptedShell: event.shell,
+      }
+      const request = { id: event.terminalId, launch }
+      setProjectTerminals((current) => {
+        const group = current[key]
+        return {
+          ...current,
+          [key]: group ? { ...group, launches: [...group.launches, request] } : { initialLaunch: launch, launches: [] },
+        }
+      })
+    })
+  }, [bridge, projects, reportError, workspace.workspaceRef])
   const terminalOpen = Boolean(activeTerminalGroup && hiddenTerminalProject !== terminalProjectKey)
   const terminalVisible = terminalOpen && view === 'session'
   const compactTerminalWorkspace = terminalOpen && !workspace.loadingSession && workspace.messages.length === 0
@@ -446,6 +490,10 @@ export default function App() {
     if (!terminalDrawerRef.current || !terminalAgent) throw new Error(t('terminal.agentNotReady'))
     await terminalDrawerRef.current.submitToAgent(terminalAgent, prompt)
   }, [terminalAgent, t])
+  const sendComposerToBot = useCallback(async (prompt: string) => {
+    if (!terminalDrawerRef.current || botChoice === 'none') throw new Error(t('terminal.agentNotReady'))
+    await terminalDrawerRef.current.submitToBot(botChoice, prompt)
+  }, [botChoice, t])
   const [agentPreviewSelected, setAgentPreviewSelected] = useState(true)
   const [agentSlotRect, setAgentSlotRect] = useState<AgentSlotRect | null>(null)
   const activeRuntimeSessionFile = workspace.runtime?.sessionFile
@@ -526,6 +574,13 @@ export default function App() {
       return next
     })
     setProjectTerminalSelection((current) => current?.key === key ? undefined : current)
+    pendingProjectBotsRef.current.delete(key)
+    setProjectBots((current) => {
+      if (!(key in current)) return current
+      const next = { ...current }
+      delete next[key]
+      return next
+    })
   }, [])
   const removeProject = useCallback(async (project: ProjectRecord) => {
     if (!await removeWorkspaceProject(project)) return false
@@ -647,7 +702,7 @@ export default function App() {
     const session = sessions.find((candidate) => candidate.filePath === filePath)
     if (session) void selectSession(session)
   }, [selectSession, sessions])
-  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry): Promise<TerminalLaunch | undefined> => {
+  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot'): Promise<TerminalLaunch | undefined> => {
     const current = workspace.workspaceRef.current
     const project = current.project ?? activeProject
     const cwd = restore?.cwd ?? current.cwd ?? activeCwd
@@ -665,9 +720,10 @@ export default function App() {
       restoreId: restore?.id,
       agent,
       fresh,
+      role,
     }
   }, [activeCwd, activeProject, activeTerminalSessionPath, codingSelectorAvailable, grantProject, reportError, settingsState.settings.terminalShell, workspace.workspaceGeneration, workspace.workspaceRef])
-  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry) => {
+  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot') => {
     if (agent && registry && !cliPlugins.some((plugin) => plugin.id === agent && plugin.ready)) {
       setView('plugins')
       return
@@ -681,7 +737,7 @@ export default function App() {
     if (opening.has(key)) return
     opening.add(key)
     try {
-      const launch = await resolveTerminalLaunch(key, agent, fresh, restore)
+      const launch = await resolveTerminalLaunch(key, agent, fresh, restore, role)
       if (!launch) return
       const request = { id: crypto.randomUUID(), launch }
       setProjectTerminals((current) => {
@@ -700,6 +756,23 @@ export default function App() {
       opening.delete(key)
     }
   }, [activeProject, cliPlugins, registry, reportError, resolveTerminalLaunch, setView, t, workspace.workspaceRef])
+  const changeBot = useCallback(async (next: BotChoice) => {
+    const key = terminalProjectKey
+    if (!key || next === botChoice) return
+    if (botChoice !== 'none') terminalDrawerRef.current?.closeBot()
+    if (next === 'none') {
+      pendingProjectBotsRef.current.delete(key)
+      setProjectBots((current) => ({ ...current, [key]: 'none' }))
+      return
+    }
+    pendingProjectBotsRef.current.set(key, next)
+    setProjectBots((current) => ({ ...current, [key]: next }))
+    const opened = await openTerminal(next, true, undefined, 'bot')
+    if (!opened) {
+      pendingProjectBotsRef.current.delete(key)
+      setProjectBots((current) => ({ ...current, [key]: 'none' }))
+    }
+  }, [botChoice, openTerminal, terminalProjectKey])
   const startNewSession = useStableCallback(async (project?: ProjectRecord) => {
     if (!workspaceReady) return
     if (!newSession(project)) {
@@ -909,14 +982,26 @@ export default function App() {
                   if (!terminalGroup) return current
                   return { ...current, [key]: { ...terminalGroup, launches: terminalGroup.launches.filter((request) => !ids.includes(request.id)) } }
                 })}
-                onActiveAgentChange={(agent) => {
+                onActiveAgentChange={(agent, role) => {
                   if (!visible) return
                   setProjectTerminals((current) => {
                     const terminalGroup = current[key]
                     if (!terminalGroup || terminalGroup.activeAgent === agent) return current
                     return { ...current, [key]: { ...terminalGroup, activeAgent: agent } }
                   })
-                  if (agent) setCodingChoice(agent)
+                  if (agent && role !== 'bot') setCodingChoice(agent)
+                }}
+                onBotChange={(agent) => {
+                  const pending = pendingProjectBotsRef.current.get(key)
+                  if (pending && agent !== pending) return
+                  if (pending === agent) pendingProjectBotsRef.current.delete(key)
+                  setProjectBots((current) => ({ ...current, [key]: agent ?? 'none' }))
+                }}
+                onBotTerminated={(agent) => {
+                  const pending = pendingProjectBotsRef.current.get(key)
+                  if (pending && pending !== agent) return
+                  if (pending === agent) pendingProjectBotsRef.current.delete(key)
+                  setProjectBots((current) => ({ ...current, [key]: 'none' }))
                 }}
                 height={layout.terminalHeight} minHeight={TERMINAL_MIN} maxHeight={layout.terminalMax}
                 defaultHeight={compactTerminalWorkspace ? layout.terminalMax : TERMINAL_DEFAULT} onHeightChange={layout.setTerminalHeight}
@@ -929,7 +1014,9 @@ export default function App() {
           </Suspense>
           {view === 'session' ? <main className={`conversation-pane ${terminalOpen && compactTerminalWorkspace ? 'conversation-pane--terminal-compact' : ''}`}>
             <CodingCliPanel onPrepareTerminal={preloadTerminalDrawer} onRefreshCliPlugins={registry && !ompReady ? redetectCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={setCodingChoice}
-              onLaunch={(agent, fresh) => { void openTerminal(agent, fresh) }} onSendToTerminal={terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
+              botPicker={<BotSelector value={botChoice} disabled={!activeProject} onChange={(choice) => { void changeBot(choice) }} />}
+              terminalTarget={botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : undefined}
+              onLaunch={(agent, fresh) => { void openTerminal(agent, fresh) }} onSendToTerminal={botChoice !== 'none' ? sendComposerToBot : terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
               onError={reportError} renderOmp={(runtimePicker, visible) => (
             <div className="omp-conversation-runtime" hidden={!visible}>
             <div className="conversation-body"><Suspense fallback={<LoadingPanel label="conversation" />}><Transcript key={workspace.activeSessionId ?? 'new-session'} messages={workspace.messages} git={git} harness={activeHarness} loading={workspace.loadingSession} active={busy || activeSession?.status === 'running'} showReasoning={settingsState.settings.showReasoningSummaries} showTools={settingsState.settings.showToolCalls} onOpenChanges={openChanges} onSuggestion={(prompt) => { void sendPrompt(prompt).catch(() => undefined) }} suggestionsDisabled={!activeProject || workspace.loadingSession || submitting} showPinnedChanges={false} showWelcome={!terminalOpen} onOpenSessionReference={(sessionId, harness) => { const session = sessions.find((candidate) => candidate.id === sessionId && candidate.harness === harness && !candidate.archived && candidate.depth === 0); if (session) void selectSession(session); else setToast(t('app.toast.referencedSessionUnavailable')) }} skills={pluginSkills.skills} /></Suspense></div>
@@ -947,7 +1034,7 @@ export default function App() {
                 } : undefined}
               /> : null}
               {!terminalOpen && !activeLongRun && git.files.length && settingsState.settings.showFileChangesPopup && !changesCardDismissed ? <ChangesCard git={git} onOpenChanges={openChanges} onClose={() => setChangesCardDismissed(true)} /> : null}
-              <Composer runtimePicker={runtimePicker} key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy && !ompTerminalActive} submitting={submitting && !ompTerminalActive} loading={workspace.loadingSession && !ompTerminalActive} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} nightTasksAvailable={Boolean(bridge && activeProject && !activeProject.inferred && worktrees.length > 0)} onCreateNightTask={bridge ? createNightTask : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={terminalSelection} getTerminalContext={() => terminalDrawerRef.current?.readSelectionContext()} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendPrompt} onSendToTerminal={ompTerminalActive ? sendComposerToTerminal : undefined} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={() => { terminalDrawerRef.current?.clearSelection() }} />
+              <Composer runtimePicker={runtimePicker} botPicker={<BotSelector value={botChoice} disabled={!activeProject} onChange={(choice) => { void changeBot(choice) }} />} terminalTarget={botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : ompTerminalActive ? 'OMP' : undefined} key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy && botChoice === 'none' && !ompTerminalActive} submitting={submitting && botChoice === 'none' && !ompTerminalActive} loading={workspace.loadingSession && botChoice === 'none' && !ompTerminalActive} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} nightTasksAvailable={Boolean(bridge && activeProject && !activeProject.inferred && worktrees.length > 0)} onCreateNightTask={bridge ? createNightTask : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={terminalSelection} getTerminalContext={() => terminalDrawerRef.current?.readSelectionContext()} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendPrompt} onSendToTerminal={botChoice !== 'none' ? sendComposerToBot : ompTerminalActive ? sendComposerToTerminal : undefined} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={() => { terminalDrawerRef.current?.clearSelection() }} />
             </div>
             </div>
             )} />

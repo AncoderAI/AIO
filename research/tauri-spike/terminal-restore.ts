@@ -1,6 +1,13 @@
 import type { TerminalAgent } from '../../src/types/api'
 import type { SavedTerminalRestore } from '../../electron/main/store'
 
+export function terminalInteractiveArgs(agent: TerminalAgent, args: readonly string[]): string[] {
+  // WebView input crosses an async IPC boundary before reaching ConPTY. Codex can
+  // otherwise classify ordinary typing followed by Enter as one paste burst and
+  // insert a newline instead of submitting the prompt.
+  return agent === 'codex' ? ['-c', 'disable_paste_burst=true', ...args] : [...args]
+}
+
 export function terminalSessionArgs(entry: SavedTerminalRestore, sessionDirectory: string, restoring: boolean): string[] {
   if (entry.agent === 'omp') return ['--session-dir', sessionDirectory, ...(restoring ? ['--continue'] : [])]
   if (entry.agent === 'claude' && entry.sessionId) return [restoring ? '--resume' : '--session-id', entry.sessionId]

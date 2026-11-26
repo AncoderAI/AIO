@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$Installer, [switch]$Trial)
+param([string]$Installer, [switch]$Trial, [ValidatePattern('^[a-z0-9]+(?:-[a-z0-9]+)*$')][string]$DeliveryTag)
 
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'AIO Windows packaging requires Windows.' }
@@ -88,9 +88,12 @@ $releaseStagingName = '.aio-release-' + $buildId
 $releaseStagingPath = Join-Path $releaseDirectory $releaseStagingName
 $releaseStaging = New-Item -ItemType Directory -Path $releaseStagingPath
 $releaseSetupName = $setup.Name
+if ($DeliveryTag) { $releaseSetupName = $releaseSetupName -replace '-setup\.exe$', "-$DeliveryTag-setup.exe" }
 if ($Trial -and $releaseSetupName -notmatch '-trial-') { $releaseSetupName = $releaseSetupName -replace '-setup\.exe$', '-trial-setup.exe' }
 $releasePortableName = $releaseSetupName -replace '-setup\.exe$', '-portable.exe'
-$releaseChecksumName = if ($Trial) { 'SHA256SUMS-trial.txt' } else { 'SHA256SUMS.txt' }
+$checksumSuffix = if ($DeliveryTag) { "-$DeliveryTag" } else { '' }
+if ($Trial) { $checksumSuffix += '-trial' }
+$releaseChecksumName = "SHA256SUMS$checksumSuffix.txt"
 $published = [Collections.Generic.List[object]]::new()
 try {
     $stagedSetup = Join-Path $releaseStaging.FullName $releaseSetupName

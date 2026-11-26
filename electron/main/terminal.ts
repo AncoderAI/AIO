@@ -21,6 +21,10 @@ export interface TerminalProgram {
   args: string[]
   label: string
   agent?: TerminalAgent
+  env?: Record<string, string>
+  bracketedPasteExpected?: boolean
+  editorReadyTexts?: string[]
+  editorBusyTexts?: string[]
   retryWithoutArgsOnExit?: string
 }
 
@@ -32,6 +36,14 @@ interface OwnedTerminal {
   shell: string
   agent?: TerminalAgent
   taskSummary?: string
+  taskSubmission?: Promise<void>
+  bracketedPasteExpected: boolean
+  bracketedPasteMode: boolean
+  editorReadyTexts: string[]
+  editorBusyTexts: string[]
+  editorReady: boolean
+  editorOutputWindow: string
+  modeScanTail: string
   sessionPath?: string
   activeContext?: TerminalActiveContext
   outputWindowStartedAt: number
@@ -68,6 +80,30 @@ const MAX_TERMINAL_OUTPUT_BYTES_PER_SECOND = 16 * 1024 * 1024
 const MAX_TOTAL_TERMINAL_OUTPUT_BYTES_PER_SECOND = 32 * 1024 * 1024
 const MAX_TERMINAL_IPC_CHUNK_BYTES = 1024 * 1024
 const MAX_TERMINAL_CONTEXT_CHARS = 48 * 1024
+const BRACKETED_PASTE_ON = `${String.fromCharCode(27)}[?2004h`
+const BRACKETED_PASTE_OFF = `${String.fromCharCode(27)}[?2004l`
+const WINDOWS_COMMAND_LINE_LIMIT = 32_767
+
+function windowsArgumentLength(value: string): number {
+  if (value && !/[\s"]/.test(value)) return value.length
+  let length = 2
+  let backslashes = 0
+  for (const character of value) {
+    if (character === '\\') { backslashes++; continue }
+    if (character === '"') {
+      length += backslashes * 2 + 2
+      backslashes = 0
+      continue
+    }
+    length += backslashes + character.length
+    backslashes = 0
+  }
+  return length + backslashes * 2
+}
+
+export function windowsCommandLineLength(executable: string, args: readonly string[]): number {
+  return windowsArgumentLength(executable) + args.reduce((length, argument) => length + 1 + windowsArgumentLength(argument), 0) + 1
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -157,17 +193,25 @@ export class TerminalService {
       // Also keep Claude attached when the user launches it from a plain shell.
       ...(process.platform === 'win32' ? { CLAUDE_CODE_DISABLE_AGENT_VIEW: '1' } : {}),
     }, { interactive: true })
-    const environment = program ? executableChildEnvironment(shell, childEnv) : childEnv
+    const environment = program ? executableChildEnvironment(shell, { ...childEnv, ...program.env }) : childEnv
     const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
     // The bundled ConPTY closes its handles without a separate console attachment probe.
-    const spawnTerminal = (args: string[], currentCols: number, currentRows: number) => pty.spawn(this.terminalHost ?? shell, this.terminalHost ? [shell, ...args] : args, {
+    const spawnTerminal = (args: string[], currentCols: number, currentRows: number) => {
+      const executable = this.terminalHost ?? shell
+      const spawnArgs = this.terminalHost ? [shell, ...args] : args
+      if (process.platform === 'win32' && windowsCommandLineLength(executable, spawnArgs) > WINDOWS_COMMAND_LINE_LIMIT) {
+        throw new TypeError(`terminal command line exceeds the Windows ${WINDOWS_COMMAND_LINE_LIMIT.toLocaleString('en-US')} UTF-16 code-unit limit`)
+      }
+      return pty.spawn(executable, spawnArgs, {
       cwd, cols: currentCols, rows: currentRows, name: 'xterm-256color', env,
       ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
-    })
+      })
+    }
     const terminal = spawnTerminal(program?.args ?? shellArguments(shell), cols, rows)
     if (owner.isDestroyed()) { try { terminal.kill() } catch { /* owner closed during spawn */ }; throw new Error('Terminal owner was closed') }
     const terminalId = randomUUID()
-    const owned: OwnedTerminal = { terminal, owner, ownerId: owner.id, cwd, shell, agent: program?.agent, sessionPath, outputWindowStartedAt: Date.now(), outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, terminating: false, exited: false }
+    const editorReadyTexts = program?.editorReadyTexts ?? []
+    const owned: OwnedTerminal = { terminal, owner, ownerId: owner.id, cwd, shell, agent: program?.agent, sessionPath, outputWindowStartedAt: Date.now(), outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, bracketedPasteExpected: program?.bracketedPasteExpected === true, bracketedPasteMode: false, editorReadyTexts, editorBusyTexts: program?.editorBusyTexts ?? [], editorReady: editorReadyTexts.length === 0, editorOutputWindow: '', modeScanTail: '', terminating: false, exited: false }
     this.terminals.set(terminalId, owned)
     const finish = ({ exitCode, signal }: { exitCode: number; signal?: number }) => {
       owned.exited = true
@@ -182,6 +226,18 @@ export class TerminalService {
       let recentOutput = ''
       const dataListener = child.onData((data) => {
         if (retryMessage) recentOutput = (recentOutput + data).slice(-4096)
+        const modeScan = owned.modeScanTail + data
+        const enabledAt = modeScan.lastIndexOf(BRACKETED_PASTE_ON)
+        const disabledAt = modeScan.lastIndexOf(BRACKETED_PASTE_OFF)
+        if (enabledAt >= 0 || disabledAt >= 0) owned.bracketedPasteMode = enabledAt > disabledAt
+        owned.modeScanTail = modeScan.slice(-16)
+        if (owned.editorReadyTexts.length) {
+          owned.editorOutputWindow = (owned.editorOutputWindow + data).slice(-16 * 1024)
+          const output = stripVTControlCharacters(owned.editorOutputWindow)
+          const readyAt = Math.max(...owned.editorReadyTexts.map((marker) => output.lastIndexOf(marker)))
+          const busyAt = Math.max(-1, ...owned.editorBusyTexts.map((marker) => output.lastIndexOf(marker)))
+          if (readyAt >= 0 || busyAt >= 0) owned.editorReady = readyAt > busyAt
+        }
         this.forwardOutput(terminalId, owned, data)
       })
       child.onExit((event) => {
@@ -190,6 +246,10 @@ export class TerminalService {
           && stripVTControlCharacters(recentOutput).split(/[\r\n]+/).some((line) => line.trim() === retryMessage)) {
           try {
             owned.taskSummary = undefined
+            owned.bracketedPasteMode = false
+            owned.editorReady = owned.editorReadyTexts.length === 0
+            owned.editorOutputWindow = ''
+            owned.modeScanTail = ''
             owned.terminal = spawnTerminal([], child.cols, child.rows)
             this.forwardOutput(terminalId, owned, '\x1bc')
             watch(owned.terminal)
@@ -212,6 +272,55 @@ export class TerminalService {
     const taskSummary = isTaskValue && terminal.agent ? summarizeCodingTask(taskInputText(data)) : undefined
     terminal.terminal.write(data)
     if (isTaskValue && terminal.agent) terminal.taskSummary = taskSummary || undefined
+  }
+
+  submitTask(owner: TerminalOwner, idValue: unknown, textValue: unknown): Promise<void> {
+    const terminal = this.owned(owner, idValue)
+    const text = requireString(textValue, 'terminal task', { min: 1, max: 64 * 1024 })
+    const normalized = text.replace(/\r\n?|\n/g, '\r')
+    for (const character of normalized) {
+      const code = character.charCodeAt(0)
+      if ((code < 32 && code !== 9 && code !== 13) || (code >= 127 && code <= 159)) {
+        throw new TypeError('terminal task contains control characters')
+      }
+    }
+    const summary = summarizeCodingTask(normalized.replaceAll('\r', '\n'))
+    const deadline = Date.now() + 8_000
+    const previous = terminal.taskSubmission ?? Promise.resolve()
+    const submission = previous.catch(() => undefined).then(async () => {
+      if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
+      await this.waitForTerminalReady(terminal, deadline)
+      if (!terminal.bracketedPasteMode && /[\r\t]/.test(normalized)) {
+        throw new TypeError('terminal task requires bracketed paste mode for multiline input')
+      }
+      if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
+      // Right Arrow is a no-op at the end of the composer, while providing an
+      // explicit key event that terminates Codex/Claude's paste-burst state.
+      // The following Enter is therefore parsed as Submit even when ConPTY
+      // delivers a long Unicode paste and the key bytes in one input chunk.
+      terminal.terminal.write(terminal.bracketedPasteMode
+        ? `\x1b[200~${normalized}\x1b[201~\x1b[C\r`
+        : `${normalized}\r`)
+      terminal.taskSummary = summary || undefined
+      await new Promise<void>((resolve) => setTimeout(resolve, 100))
+    })
+    const queued = submission.finally(() => {
+      if (terminal.taskSubmission === queued) terminal.taskSubmission = undefined
+    })
+    terminal.taskSubmission = queued
+    return queued
+  }
+
+  private async waitForTerminalReady(terminal: OwnedTerminal, deadline: number): Promise<void> {
+    if (terminal.bracketedPasteExpected) {
+      while ((!terminal.bracketedPasteMode || !terminal.editorReady) && !terminal.terminating && !terminal.exited && Date.now() < deadline) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 20))
+      }
+      if (!terminal.bracketedPasteMode || !terminal.editorReady) {
+        if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
+        throw new Error('Coding CLI did not become ready for terminal input')
+      }
+    }
   }
 
   runningTerminalIds(): Set<string> {

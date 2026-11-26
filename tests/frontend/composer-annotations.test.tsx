@@ -74,9 +74,11 @@ interface RenderOptions {
   getTerminalContext?: () => TerminalPromptContext | undefined
   onClearTerminalSelection?: Mock<() => void>
   sessions?: SessionRecord[]
+  terminalTarget?: string
+  onSendToTerminal?: Mock<(prompt: string) => Promise<void>>
 }
 
-function renderComposer({ annotations = [], sendSignal = 0, onSend = vi.fn(async () => undefined), onRemoveAnnotation = vi.fn(), onClearAnnotations = vi.fn(), terminalSelection, getTerminalContext, onClearTerminalSelection = vi.fn(), sessions = [] }: RenderOptions = {}) {
+function renderComposer({ annotations = [], sendSignal = 0, onSend = vi.fn(async () => undefined), onRemoveAnnotation = vi.fn(), onClearAnnotations = vi.fn(), terminalSelection, getTerminalContext, onClearTerminalSelection = vi.fn(), sessions = [], terminalTarget, onSendToTerminal }: RenderOptions = {}) {
   act(() =>
     root.render(
       <Composer
@@ -93,6 +95,7 @@ function renderComposer({ annotations = [], sendSignal = 0, onSend = vi.fn(async
         messageEnterAction="queue"
         skills={[]}
         sessions={sessions}
+        terminalTarget={terminalTarget}
         annotations={annotations}
         terminalSelection={terminalSelection}
         getTerminalContext={getTerminalContext}
@@ -101,6 +104,7 @@ function renderComposer({ annotations = [], sendSignal = 0, onSend = vi.fn(async
         onEffortChange={vi.fn()}
         onFastChange={vi.fn()}
         onSend={onSend}
+        onSendToTerminal={onSendToTerminal}
         onStop={vi.fn()}
         onRemoveAnnotation={onRemoveAnnotation}
         onClearAnnotations={onClearAnnotations}
@@ -110,6 +114,13 @@ function renderComposer({ annotations = [], sendSignal = 0, onSend = vi.fn(async
   )
   return { onSend, onRemoveAnnotation, onClearAnnotations, onClearTerminalSelection }
 }
+
+describe('Composer terminal delivery', () => {
+  it('names the selected Bot in its input placeholder', () => {
+    renderComposer({ terminalTarget: 'Claude Code Bot', onSendToTerminal: vi.fn(async () => undefined) })
+    expect(container.querySelector('textarea')?.placeholder).toBe('Send text to the Claude Code Bot terminal')
+  })
+})
 
 const setDraft = async (value: string) => {
   const textarea = container.querySelector('textarea') as HTMLTextAreaElement

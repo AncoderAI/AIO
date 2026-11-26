@@ -1,5 +1,6 @@
 import { runHeadlessTask } from '../../src/lib/headless-task'
-import type { HeadlessJob, HeadlessStartOptions, PrimeWorkApi } from '../../src/types/api'
+import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
+import type { HeadlessJob, HeadlessStartOptions, PrimeWorkApi, TerminalCreatedEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
 interface TauriEvent<T> {
   payload: T
@@ -69,30 +70,60 @@ function request<T>(channel: string, args: unknown[]): Promise<T> {
 const terminalListeners = new Map([
   ['terminal:data', new Set<(payload: unknown) => void>()],
   ['terminal:exit', new Set<(payload: unknown) => void>()],
+  ['bot:terminal-created', new Set<(payload: unknown) => void>()],
 ])
 let terminalListenerReady: Promise<() => void> | undefined
 let terminalInput = Promise.resolve()
+const terminalReplay = new TerminalReplayBuffer()
+
+function rememberTerminalEvent(event: string, payload: unknown): void {
+  if (event === 'bot:terminal-created') {
+    terminalReplay.pause((payload as TerminalCreatedEvent).terminalId)
+    return
+  }
+  if (event !== 'terminal:data' && event !== 'terminal:exit') return
+  terminalReplay.remember(payload as TerminalDataEvent | TerminalExitEvent)
+}
+
+function dispatchTerminalEvent(event: string, payload: unknown): void {
+  rememberTerminalEvent(event, payload)
+  const terminalId = event === 'terminal:data' || event === 'terminal:exit'
+    ? (payload as TerminalDataEvent | TerminalExitEvent).terminalId
+    : undefined
+  if (terminalId && !terminalReplay.shouldForward(terminalId)) return
+  terminalListeners.get(event)?.forEach((listener) => { listener(payload) })
+}
 
 function terminalBridgeMethod(property: string): ((...args: never[]) => unknown) | undefined {
   switch (property) {
     case 'onData':
     case 'onExit':
+    case 'onCreated':
       return (callback: (payload: unknown) => void) => {
-        const listeners = terminalListeners.get(property === 'onData' ? 'terminal:data' : 'terminal:exit')!
+        const eventName = property === 'onData' ? 'terminal:data' : property === 'onExit' ? 'terminal:exit' : 'bot:terminal-created'
+        const listeners = terminalListeners.get(eventName)!
         listeners.add(callback)
         return () => { listeners.delete(callback) }
       }
     case 'create':
       return async (...args: unknown[]) => {
         terminalListenerReady ??= tauri.event.listen<DesktopEvent>('desktop-event', ({ payload }) => {
-          terminalListeners.get(payload.event)?.forEach((listener) => { listener(payload.payload) })
+          dispatchTerminalEvent(payload.event, payload.payload)
         }).catch((error) => {
           terminalListenerReady = undefined
           throw error
         })
         await terminalListenerReady
-        return request('terminal:create', args)
+        const receipt = await request<{ terminalId: string; shell: string }>('terminal:create', args)
+        terminalReplay.finishRendererCreate(receipt.terminalId)
+        return receipt
       }
+    case 'adopt':
+      return async (terminalId: string) => {
+        return terminalReplay.adopt(terminalId)
+      }
+    case 'submitTask':
+      return (...args: unknown[]) => request<void>('terminal:submit-task', args)
     case 'input':
       return (...args: unknown[]) => {
         // Separate Tauri invokes are asynchronous. Preserve the order of keystrokes and paste events.

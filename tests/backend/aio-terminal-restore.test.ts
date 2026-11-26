@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { JsonStateStore, type SavedTerminalRestore } from '../../electron/main/store'
-import { terminalSessionArgs } from '../../research/tauri-spike/terminal-restore'
+import { terminalInteractiveArgs, terminalSessionArgs } from '../../research/tauri-spike/terminal-restore'
 
 const terminalId = '00000000-0000-4000-8000-000000000001'
 const nativeId = '00000000-0000-4000-8000-000000000002'
@@ -42,4 +42,13 @@ it('targets the original terminal session rather than the most recently used CLI
   expect(terminalSessionArgs({ ...claude, agent: 'omp' }, sessionDirectory, true)).toEqual(['--session-dir', sessionDirectory, '--continue'])
   expect(terminalSessionArgs({ ...claude, agent: 'codex' }, sessionDirectory, true)).toEqual(['resume', nativeId])
   expect(terminalSessionArgs({ ...claude, agent: 'codex', sessionId: undefined }, sessionDirectory, true)).toEqual(['resume'])
+})
+
+it('disables paste-burst detection only for Codex terminal sessions', () => {
+  expect(terminalInteractiveArgs('codex', ['resume', 'thread-id']))
+    .toEqual(['-c', 'disable_paste_burst=true', 'resume', 'thread-id'])
+  expect(terminalInteractiveArgs('claude', ['--resume', 'session-id']))
+    .toEqual(['--resume', 'session-id'])
+  expect(terminalInteractiveArgs('omp', ['--continue']))
+    .toEqual(['--continue'])
 })

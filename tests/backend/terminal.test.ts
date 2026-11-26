@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { WebContents } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { TerminalService } from '../../electron/main/terminal'
+import { TerminalService, windowsCommandLineLength } from '../../electron/main/terminal'
 
 const dirs: string[] = []
 const testShell = ['/bin/zsh', '/bin/bash', '/bin/sh'].find((shell) => {
@@ -17,6 +17,21 @@ const waitFor = async (predicate: () => boolean, timeout = 4_000) => {
 }
 
 describe('TerminalService', () => {
+  it('measures quoted Windows argv without truncating UTF-16 prompt units', () => {
+    expect(windowsCommandLineLength('C:\\Program Files\\Codex\\codex.exe', ['--', 'line one\nline "two"'])).toBe(62)
+    expect(windowsCommandLineLength('codex.exe', ['--', '😀'.repeat(16_384)])).toBeGreaterThan(32_767)
+  })
+
+  it.skipIf(process.platform !== 'win32')('rejects an oversized terminal argv before spawning', async () => {
+    const service = new TerminalService(async (cwd) => cwd, () => process.execPath, async (path) => path, 'C:\\fake\\aio-terminal-host.exe')
+    await expect(service.create({ id: 98, isDestroyed: () => false, send: vi.fn() }, { cwd: process.cwd() }, {
+      executable: process.execPath,
+      args: ['--', 'x'.repeat(33_000)],
+      label: 'Codex',
+      agent: 'codex',
+    })).rejects.toThrow(/32,767 UTF-16/)
+  })
+
   it('restarts a missing Claude conversation in the same terminal', async () => {
     const cwd = process.cwd()
     const owner = { id: 39, isDestroyed: () => false, send: vi.fn() }
@@ -71,6 +86,92 @@ describe('TerminalService', () => {
       await service.kill(owner, terminalId)
     }
     expect(service.taskSummaries()).toEqual(new Map())
+  }, 15_000)
+
+  it('submits Bot tasks with an explicit key boundary after each paste', async () => {
+    const cwd = process.cwd()
+    const owner = { id: 35, isDestroyed: () => false, send: vi.fn() }
+    const service = new TerminalService(async () => cwd, () => testShell)
+    const program = [
+      "process.stdin.setRawMode?.(true)",
+      "process.stdin.resume()",
+      "process.stdout.write('\\x1b[?2004hREADY')",
+      "let enters = 0",
+      "process.stdin.on('data', (chunk) => {",
+      "  process.stdout.write('CHUNK:' + chunk.toString('hex') + '\\n')",
+      "  for (const byte of chunk) if (byte === 13) enters++",
+      "  if (chunk.includes(13) && enters === 1) {",
+      "    process.stdout.write('BUSY')",
+      "    setTimeout(() => process.stdout.write('READY'), 200)",
+      "  }",
+      "  if (enters === 2) setTimeout(() => process.exit(0), 30)",
+      "})",
+    ].join(';')
+    const { terminalId } = await service.create(owner, { cwd }, {
+      executable: process.execPath,
+      args: ['-e', program],
+      label: 'Codex',
+      agent: 'codex',
+      bracketedPasteExpected: true,
+      editorReadyTexts: ['READY'],
+      editorBusyTexts: ['BUSY'],
+    })
+    const longTask = '@\n这是一个用于验证 AIO Bot 提交路径的长多行中文请求。\n第一段要求分析终端输入是否真正执行。\n第二段包含较长内容，并保留多个换行。\n第三段要求完整保留头尾符号。\n@\n'
+    try {
+      await Promise.all([
+        service.submitTask(owner, terminalId, longTask),
+        service.submitTask(owner, terminalId, 'second task'),
+      ])
+      await vi.waitFor(() => {
+        const output = owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
+          .map(([, event]) => event.data).join('')
+        const chunks = [...output.matchAll(/CHUNK:([0-9a-f]+)/g)].map((match) => match[1])
+        expect(chunks).toEqual([
+          Buffer.from(`\x1b[200~${longTask.replaceAll('\n', '\r')}\x1b[201~\x1b[C\r`).toString('hex'),
+          Buffer.from('\x1b[200~second task\x1b[201~\x1b[C\r').toString('hex'),
+        ])
+        expect(output.indexOf(chunks[1])).toBeGreaterThan(output.lastIndexOf('READY'))
+      }, 4_000)
+    } finally {
+      await service.kill(owner, terminalId)
+    }
+  }, 15_000)
+
+  it('submits plain text and a separate Enter when bracketed paste is disabled', async () => {
+    const cwd = process.cwd()
+    const owner = { id: 34, isDestroyed: () => false, send: vi.fn() }
+    const service = new TerminalService(async () => cwd, () => testShell)
+    const program = [
+      "process.stdin.setRawMode?.(true)",
+      "process.stdin.resume()",
+      "process.stdout.write('READY')",
+      "process.stdin.on('data', (chunk) => {",
+      "  process.stdout.write('CHUNK:' + chunk.toString('hex') + '\\n')",
+      "  if (chunk.includes(13)) setTimeout(() => process.exit(0), 30)",
+      "})",
+    ].join(';')
+    const { terminalId } = await service.create(owner, { cwd }, {
+      executable: process.execPath,
+      args: ['-e', program],
+      label: 'Codex',
+      agent: 'codex',
+    })
+    try {
+      await vi.waitFor(() => {
+        const output = owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
+          .map(([, event]) => event.data).join('')
+        expect(output).toContain('READY')
+      }, 4_000)
+      await service.submitTask(owner, terminalId, 'plain task')
+      await vi.waitFor(() => {
+        const output = owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
+          .map(([, event]) => event.data).join('')
+        const chunks = [...output.matchAll(/CHUNK:([0-9a-f]+)/g)].map((match) => match[1])
+        expect(chunks).toEqual([Buffer.from('plain task\r').toString('hex')])
+      }, 4_000)
+    } finally {
+      await service.kill(owner, terminalId)
+    }
   }, 15_000)
 
   it('clears a task summary when a missing Claude conversation retries', async () => {

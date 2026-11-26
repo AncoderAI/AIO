@@ -147,6 +147,10 @@
 .field-help.is-error { color: var(--danger); }
 .long-run-panel__submit { width: 100%; margin-top: 10px; }
 .long-run-panel__error { margin: 8px 0 0; color: var(--danger); font-size: 10.5px; }
+.bot-selector { height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); background: var(--surface-subtle); }
+.bot-selector:focus-within, .bot-selector:hover { color: var(--text); background: var(--surface-hover); }
+.bot-selector select { max-width: 116px; border: 0; outline: 0; color: inherit; background: transparent; font: inherit; font-size: 10.5px; cursor: pointer; }
+.bot-selector select:disabled { cursor: not-allowed; opacity: .55; }
 .fast-mode-toggle { height: 26px; display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); background: var(--surface-subtle); font-size: 10.5px; }
 .fast-mode-toggle:hover:not(:disabled) { color: var(--text); background: var(--surface-hover); }
 .fast-mode-toggle.is-active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); background: color-mix(in srgb, var(--accent) 10%, var(--surface-subtle)); }

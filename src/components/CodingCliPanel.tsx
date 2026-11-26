@@ -30,6 +30,8 @@ interface CodingCliPanelProps {
   onPrepareTerminal?(): void
   onLaunch?(choice: CodingChoice, fresh?: boolean): void
   onSendToTerminal?(prompt: string): Promise<void>
+  terminalTarget?: string
+  botPicker?: ReactNode
   renderOmp(picker: ReactNode, visible: boolean): ReactNode
   onError(error: unknown): void
 }
@@ -115,7 +117,7 @@ function matchesPendingTurn(session: CodingSession, pending: PendingTurn): boole
   return session.messages.some((message) => message.role === 'user' && message.text === pending.prompt)
 }
 
-export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSelect, onManageCliPlugins, onRefreshCliPlugins, onPrepareTerminal, onLaunch, onSendToTerminal, renderOmp, onError }: CodingCliPanelProps) {
+export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSelect, onManageCliPlugins, onRefreshCliPlugins, onPrepareTerminal, onLaunch, onSendToTerminal, terminalTarget, botPicker, renderOmp, onError }: CodingCliPanelProps) {
   const { locale, t } = useI18n()
   const copy = labels[locale]
   const pluginCopy = locale === 'zh-CN'
@@ -360,7 +362,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
       <form className="coding-cli-composer" onSubmit={submit}>
         {requestError ? <p className="coding-cli-panel__error" role="alert">{requestError}</p> : null}
         {!cwd ? <p className="coding-cli-composer__hint">{copy.noProject}</p> : null}
-        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={onSendToTerminal ? t('composer.placeholder.agentTerminal', { agent: providerName }) : copy.placeholder} disabled={!cwd || rpcRunning} rows={3} onKeyDown={(event) => {
+        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={onSendToTerminal ? t('composer.placeholder.agentTerminal', { agent: terminalTarget ?? providerName }) : copy.placeholder} disabled={!cwd || rpcRunning} rows={3} onKeyDown={(event) => {
           if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
             || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
           event.preventDefault()
@@ -377,6 +379,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
               <Plus size={17} />
             </IconButton>
             {picker}
+            {botPicker}
           </div>
           {rpcRunning ? <button type="button" className="button button--danger" onClick={() => void cancel()}>{copy.stop}</button> : <button type="submit" className="button button--primary" disabled={!cwd || !prompt.trim() || sending}>{sending ? sendingText : copy.send}</button>}
         </div>
