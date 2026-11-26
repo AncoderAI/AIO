@@ -47,7 +47,23 @@ jobs:
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           if ($LASTEXITCODE -ne 0) { throw 'The tagged commit must be merged into main before release.' }
       - name: Install dependencies
-        run: npm ci
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $npmPackage = (Get-Content package.json -Raw | ConvertFrom-Json).packageManager
+          npm exec --yes --package=$npmPackage -- npm ci
+          if ($LASTEXITCODE -ne 0) { throw "Dependency installation with $npmPackage failed." }
+      - name: Stage verified Windows Node runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+          $version = ((Get-Content .nvmrc -Raw).Trim() -replace '^v', '')
+          $checksums = (Invoke-WebRequest "https://nodejs.org/dist/v$version/SHASUMS256.txt").Content
+          $entry = [regex]::Match($checksums, '(?m)^([a-f0-9]{64})  win-x64/node\.exe\r?$')
+          if (-not $entry.Success) { throw "Missing Windows x64 Node checksum for v$version." }
+          & $node research/tauri-spike/stage-node.mjs $node $entry.Groups[1].Value
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage verified Windows Node runtime.' }
       - name: Build and validate Windows installers
         run: powershell -NoProfile -File .\research\tauri-spike\package-windows.ps1
       - name: Verify archives and create checksums
@@ -55,7 +71,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:GITHUB_REF_NAME -replace '^v', ''
-          $bundle = 'research/tauri-spike/src-tauri/target/release/bundle/nsis'
+          $bundle = 'release'
           $assets = @(
             (Join-Path $bundle "AIO_${version}_x64-setup.exe"),
             (Join-Path $bundle "AIO_${version}_x64-portable.exe")
@@ -77,7 +93,7 @@ jobs:
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME -replace '^v', ''
-          $bundle = 'research/tauri-spike/src-tauri/target/release/bundle/nsis'
+          $bundle = 'release'
           $setup = Join-Path $bundle "AIO_${version}_x64-setup.exe"
           $portable = Join-Path $bundle "AIO_${version}_x64-portable.exe"
           $checksums = Join-Path $bundle 'SHA256SUMS.txt'
@@ -85,4 +101,4 @@ jobs:
             --repo AncoderAI/AIO `
             --verify-tag `
             --title "AIO $version" `
-            --notes "AIO $version for Windows with independently managed OMP, Claude Code, and Codex CLI plugins and headless task support. Verify downloads with SHA256SUMS.txt."
+            --notes-from-tag

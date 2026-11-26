@@ -1,6 +1,6 @@
 # AIO
 
-AIO 2.0.1 的 Windows Tauri 预览版使用现有工作台界面。构建和自动验证见 [Tauri 预览版说明](research/tauri-spike/README.md)。
+AIO 2.0.2 的 Windows Tauri 预览版使用现有工作台界面。构建和自动验证见 [Tauri 预览版说明](research/tauri-spike/README.md)。
 
 **一个 [oh-my-pi (omp)](https://github.com/can1357/oh-my-pi) 的桌面客户端，把「技能」做成主界面。**
 
