@@ -81,7 +81,7 @@ export async function detectCodingExecutable(
       maxBytes: 64 * 1024,
     })
     if (result.code !== 0 || result.timedOut || result.outputExceeded) return { issue: 'cannot-run' }
-    const version = /\b(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\b/.exec(result.stdout + '\n' + result.stderr)?.[1]
+    const version = /\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\b/.exec(result.stdout + '\n' + result.stderr)?.[1]
     if (!version) return { issue: 'cannot-run' }
     return { path, version, source: 'configured' }
   } catch {

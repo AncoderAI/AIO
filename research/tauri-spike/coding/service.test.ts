@@ -30,7 +30,7 @@ const testService = async (run: CodingRunner, opts: { available?: boolean } = {}
   return { file, directory, cwd, updates, deltas, timeline, terminal, make, cleanup }
 }
 
-test('validates an explicitly configured native CLI with its version command', { skip: process.platform === 'win32' }, async () => {
+test('validates an explicitly configured native CLI with its version command', async () => {
   const detected = await detectCodingExecutable('claude', { explicitPath: process.execPath })
   assert.equal(detected?.path, await realpath(process.execPath), JSON.stringify(detected))
   assert.equal(detected?.source, 'configured')

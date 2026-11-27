@@ -56,6 +56,9 @@ async function verifySettings() {
   try {
     for await (const line of lines) {
       const message = JSON.parse(line)
+      if (message.id !== undefined && typeof message.error === 'string') {
+        throw new Error(`Workbench request ${message.id} failed: ${message.error}`)
+      }
       if (message.event === 'workbench:ready') {
         ready = true
         child.stdin.write('{"id":1,"channel":"settings:get","args":[]}\n')
