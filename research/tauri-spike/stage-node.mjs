@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto'
-import { chmod, cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const windowsPtySource = new URL('../../node_modules/node-pty/', import.meta.url)
-const windowsPtyEntries = ['lib/', 'LICENSE', 'package.json', `prebuilds/win32-${process.arch}/`]
+const ptySource = new URL('../../node_modules/node-pty/', import.meta.url)
+
+function ptyEntries(platform, architecture) {
+  return ['lib/', 'LICENSE', 'package.json', 'prebuilds/' + platform + '-' + architecture + '/']
+}
 
 async function ptyFiles(directory, relative = '') {
   const paths = []
@@ -17,18 +20,23 @@ async function ptyFiles(directory, relative = '') {
   return paths
 }
 
-async function verifyWindowsPty(directory) {
-  const source = fileURLToPath(windowsPtySource)
+async function verifyPtyInventory(directory, platform, architecture) {
+  const source = fileURLToPath(ptySource)
   const expected = []
-  for (const entry of windowsPtyEntries) {
+  for (const entry of ptyEntries(platform, architecture)) {
     if (entry.endsWith('/')) expected.push(...await ptyFiles(source, entry.slice(0, -1)))
     else expected.push(entry)
   }
   const expectedFiles = expected.filter((file) => !file.endsWith('.pdb')).sort()
   const actualFiles = (await ptyFiles(directory)).sort()
   if (JSON.stringify(expectedFiles) !== JSON.stringify(actualFiles)) {
-    throw new Error('node-pty resource list does not match the selected Windows prebuild')
+    throw new Error('node-pty resource list does not match the selected ' + platform + '-' + architecture + ' prebuild')
   }
+  return { source, expectedFiles }
+}
+
+async function verifyPty(directory, platform, architecture) {
+  const { source, expectedFiles } = await verifyPtyInventory(directory, platform, architecture)
   for (const file of expectedFiles) {
     const [original, packaged] = await Promise.all([
       readFile(resolve(source, file)),
@@ -40,8 +48,26 @@ async function verifyWindowsPty(directory) {
 
 const [, , source, expectedHash] = process.argv
 if (source === '--verify-windows-pty') {
-  await verifyWindowsPty(resolve(expectedHash))
+  await verifyPty(resolve(expectedHash), 'win32', process.arch)
   console.log('Verified staged Windows node-pty resource inventory and content')
+  process.exit(0)
+}
+if (source === '--verify-pty-inventory') {
+  const [, , , platform, architecture, directory] = process.argv
+  if (!platform || !architecture || !directory) {
+    throw new Error('Usage: node stage-node.mjs --verify-pty-inventory <platform> <architecture> <node-pty directory>')
+  }
+  await verifyPtyInventory(resolve(directory), platform, architecture)
+  console.log('Verified packaged ' + platform + '-' + architecture + ' node-pty resource inventory')
+  process.exit(0)
+}
+if (source === '--verify-pty') {
+  const [, , , platform, architecture, directory] = process.argv
+  if (!platform || !architecture || !directory) {
+    throw new Error('Usage: node stage-node.mjs --verify-pty <platform> <architecture> <node-pty directory>')
+  }
+  await verifyPty(resolve(directory), platform, architecture)
+  console.log('Verified staged ' + platform + '-' + architecture + ' node-pty resource inventory and content')
   process.exit(0)
 }
 if (!source || !/^[a-f\d]{64}$/i.test(expectedHash ?? '')) {
@@ -61,20 +87,22 @@ if (!current?.equals(bytes)) await writeFile(destination, bytes)
 if (process.platform !== 'win32') await chmod(destination, 0o755)
 console.log(`Staged ${name} (SHA-256 ${actualHash})`)
 
-if (process.platform === 'win32') {
-  const vendorRoot = new URL('./sidecar/node_modules/node-pty/', import.meta.url)
-  const alreadyStaged = await verifyWindowsPty(fileURLToPath(vendorRoot)).then(() => true, () => false)
-  if (alreadyStaged) {
-    console.log('Verified existing Windows node-pty prebuilds')
-    process.exit(0)
-  }
-  await mkdir(new URL('prebuilds/', vendorRoot), { recursive: true })
-  for (const entry of windowsPtyEntries) {
-    await cp(new URL(entry, windowsPtySource), new URL(entry, vendorRoot), {
-      recursive: true,
-      filter: (path) => !path.endsWith('.pdb'),
-    })
-  }
-  await verifyWindowsPty(fileURLToPath(vendorRoot))
-  console.log(`Staged node-pty Windows prebuilds for ${process.arch}`)
+const vendorRoot = new URL('./sidecar/node_modules/node-pty/', import.meta.url)
+const alreadyStaged = await verifyPty(fileURLToPath(vendorRoot), process.platform, process.arch).then(() => true, () => false)
+if (alreadyStaged) {
+  console.log('Verified existing ' + process.platform + '-' + process.arch + ' node-pty prebuilds')
+  process.exit(0)
 }
+await rm(vendorRoot, { recursive: true, force: true })
+await mkdir(new URL('prebuilds/', vendorRoot), { recursive: true })
+for (const entry of ptyEntries(process.platform, process.arch)) {
+  await cp(new URL(entry, ptySource), new URL(entry, vendorRoot), {
+    recursive: true,
+    filter: (path) => !path.endsWith('.pdb'),
+  })
+}
+if (process.platform !== 'win32') {
+  await chmod(new URL('prebuilds/' + process.platform + '-' + process.arch + '/spawn-helper', vendorRoot), 0o755)
+}
+await verifyPty(fileURLToPath(vendorRoot), process.platform, process.arch)
+console.log('Staged node-pty ' + process.platform + '-' + process.arch + ' prebuilds')

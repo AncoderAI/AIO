@@ -1,3 +1,6 @@
+import { homedir } from 'node:os'
+import { delimiter, posix, win32 } from 'node:path'
+
 import type { TerminalAgent } from '../../../src/types/api'
 import type { CodingProvider } from '../../../src/types/coding'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../coding/types'
@@ -99,4 +102,32 @@ export interface CodingCliAdapter {
 
 export function bracketedSubmission(text: string, bracketedPasteMode: boolean): string {
   return bracketedPasteMode ? `\x1b[200~${text}\x1b[201~\x1b[C\r` : `${text}\r`
+}
+
+export function executableSearchDirectories(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const paths = platform === 'win32' ? win32 : posix
+  const values = (env.PATH ?? '').split(delimiter)
+  if (platform !== 'win32') {
+    const home = env.HOME && paths.isAbsolute(env.HOME) ? env.HOME : homedir()
+    values.push(
+      env.NVM_BIN ?? '',
+      env.PNPM_HOME ?? '',
+      env.BUN_INSTALL ? paths.join(env.BUN_INSTALL, 'bin') : '',
+      env.VOLTA_HOME ? paths.join(env.VOLTA_HOME, 'bin') : '',
+      paths.join(home, '.local', 'bin'),
+      paths.join(home, '.bun', 'bin'),
+      paths.join(home, '.volta', 'bin'),
+      paths.join(home, 'Library', 'pnpm'),
+      paths.join(home, 'Library', 'pnpm', 'bin'),
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      '/usr/bin',
+    )
+  }
+  return [...new Set(values.filter((value) => paths.isAbsolute(value)))]
+}
+
+export function codingCliExecutableCandidates(name: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const paths = platform === 'win32' ? win32 : posix
+  return executableSearchDirectories(env, platform).map((directory) => paths.join(directory, name))
 }

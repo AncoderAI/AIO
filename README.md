@@ -1,105 +1,97 @@
 # AIO
 
-AIO 2.0.2 的 Windows Tauri 预览版使用现有工作台界面。构建和自动验证见 [Tauri 预览版说明](research/tauri-spike/README.md)。
+[简体中文](#zh) · [English](#en) · [GitHub Releases](https://github.com/AncoderAI/AIO/releases)
 
-**一个 [oh-my-pi (omp)](https://github.com/can1357/oh-my-pi) 的桌面客户端，把「技能」做成主界面。**
+<a id="zh"></a>
 
-- 面向**有技能资产、想分发给团队**的人：技能库（按项目/个人/内置分组浏览，同名冲突诚实提示，
-  而不是假装能判断哪个生效）、技能详情（frontmatter、正文渲染、非递归发现校验）、
-  会话内「可能命中的技能」提示。
-- 面向**不熟悉终端**的人：首启向导——自动检测/下载 omp（校验官方 SHA256SUMS.txt）、
-  图形化选工作目录、审批模式用大白话解释、登录引导直接带你打开终端。
+## 简体中文
 
-> 状态：**S1–S6 已完成，0.2.0 已发布**（macOS 已签名公证，Windows 为免签名 beta，Linux 待补）。
-> 开发计划与每个 Sprint 的实际完成情况见 [`docs/ancoder/ITERATION_PLAN.md`](docs/ancoder/ITERATION_PLAN.md)。
+AIO 是一个基于 Tauri 的桌面编程工作台。你可以在同一个界面里打开项目、切换 OMP、Claude Code 和 Codex，或让其中一个 CLI 作为 Bot，协调其他 CLI 完成任务。
 
----
+### 下载和安装
 
-## 为什么是 omp
+打开 [GitHub 最新正式版](https://github.com/AncoderAI/AIO/releases/latest)，在 **Assets** 中按系统和架构选文件。
 
-- 技能体系完整：`SKILL.md` 目录发现（`~/.omp/skills`、项目内 `.omp/skills`、omp plugin
-  内置技能），模型侧按需读取正文。**没有跨来源优先级判定**——omp 按 `kind:realpath` 去重，
-  两个不同文件即使同名也会一起出现；AncoderWork 如实标注「重名」而不是编造一个仲裁结果。
-- 原生兼容 Claude Code 的技能格式——已有的 `~/.claude/skills` 开箱即用。
-- 嵌入接口完备：`omp --mode rpc` 是有完整规范的 NDJSON over stdio 协议，不需要 pty 抓屏。
-- MIT 协议，官方提供各平台单文件二进制。
+| 平台 | 下载文件 | 操作 |
+| --- | --- | --- |
+| Windows x64 安装版 | `AIO_<版本>_x64-setup.exe` | 运行安装程序，再从开始菜单打开 AIO。需要 Microsoft Edge WebView2 Runtime。 |
+| Windows x64 便携版 | `AIO_<版本>_x64-portable.exe` | 双击直接运行。界面设置保存在当前 Windows 用户的数据目录。 |
+| macOS 13.5 或更新版本 | `AIO_<版本>_macos_arm64.dmg` 或 `AIO_<版本>_macos_x64.dmg` | 在「关于本机」查看芯片类型。Apple Silicon 选 arm64，Intel 选 x64。打开映像，将 AIO 拖到「应用程序」。 |
 
-## 项目关系
+有需要时可用发布页的 `SHA256SUMS.txt` 检查下载。Windows 使用 `Get-FileHash -Algorithm SHA256 <文件>`，macOS 使用 `shasum -a 256 <文件>`。将输出与清单中的同名条目比较。
 
-本项目 fork 自 [am-will/gooey-pi](https://github.com/am-will/gooey-pi)（MIT），
-上游是「Pi / OMP / Prime Agent 三后端通用工作台」，我们收敛为 **omp 单后端 + 技能优先**。
-详见 [`NOTICE.md`](NOTICE.md)。
+当前 macOS 包使用临时签名，尚未通过 Apple 公证。macOS 可能在首次打开时提示验证开发者身份。
 
-视觉参考 [DeepSeek Harness Desktop](https://github.com/anywhere-labs/deepseek-harness-desktop)，
-设计规范见 [`docs/ancoder/design-system.md`](docs/ancoder/design-system.md)。
+### 快速上手
 
----
+1. **准备 CLI。** 在本机安装并登录你要用的 OMP、Claude Code 或 Codex。三者可独立使用。安装 AIO 插件和安装厂商 CLI 是两个步骤。
+2. **打开项目。** 在 AIO 中使用「项目」页面或文件夹选择器添加工作目录。Windows 安装版也可在资源管理器里用 **Open with AIO** 打开文件夹。
+3. **启用插件。** 在「插件」页安装并启用需要的插件。CLI 未就绪时点「重新检测」，并检查终端中能否运行对应命令。Claude Code 的插件卡片还可选择原生可执行文件。
+4. **选择 CLI 并运行。** 打开项目，在底部输入区域的运行时菜单选择插件。可以从输入框发送任务，也可以在终端标签内直接交互。隐藏终端面板会保留运行中的任务，关闭终端标签会结束该终端的进程。
+5. **切换语言。** 进入「设置 → 外观 → 界面语言」，选择「跟随系统」「简体中文」或「English」。新配置默认跟随系统。
 
-## 开发
+### 当前功能
 
-### 环境要求
+- **独立 CLI 插件**。OMP、Claude Code 和 Codex 分别管理安装、启用、禁用和卸载。各插件负责自己的启动、交互和会话恢复规则。
+- **项目和会话工作台**。可切换项目、查看会话历史、使用多个终端标签，以及查看 Git 状态、差异和已有 worktree。终端恢复使用对应 CLI 的原生会话能力。
+- **Bot 派工**。在底部选择某个 CLI 作为 Bot 后，底部输入会发给 Bot。Bot 可在同一项目下创建工作终端、选择支持的模型、发送任务、收取进度和结果，再决定复查、继续派工或结束。并行写入的 worktree 分配目前属于设计。
+- **技能界面**。工作台提供技能浏览、详情和生成入口。实际发现和执行能力随桌面平台及运行时而异。命令行输出、模型回复和项目文件使用各自的内容语言。
 
-需要 Node.js 24.15.0 or newer and npm 12.0.2 or newer。仓库在 `.nvmrc` 里锁定了 24.15.0，配合
-[nvm](https://github.com/nvm-sh/nvm) 可以直接选中：
+### 使用 Bot
 
-```bash
-nvm install && nvm use
-npm run toolchain:bootstrap
-```
+在底部的 Bot 选择器选 **OMP Bot**、**Claude Code Bot** 或 **Codex Bot**，然后输入目标和验收要求。工作终端会在标签中出现，可随时查看。工作 CLI 或其 hook 可主动汇报进度、阻塞或完成，Bot 据此验收或继续派工。结束时可关闭 Bot 及其创建的工作终端。控制命令、Bash 和 PowerShell 示例见 [Bot 技能](assets/aio-skills/aio-bot/SKILL.md)。
 
-`toolchain:bootstrap` 会校验仓库内置 npm 归档的大小与 SHA-512，install-time lifecycle scripts disabled
-离线装进 invoked npm's configured global prefix，再核对 CLI 与两个工具版本是否与 `package.json`、
-`.nvmrc` 一致。这一步只在 CI 或需要固定 npm 版本时必要；本地开发通常直接用系统里已装好的 npm 即可跳过。
+### 开发和反馈
 
-```bash
-npm install
-npm run dev
-```
+- 需要 Node.js 24.15.0 或更新版本和 npm 12.0.2 或更新版本。用 `npm ci` 安装依赖，再按 [Tauri 构建与验证说明](research/tauri-spike/README.md) 准备桌面资源及工具链。
+- 运行 `npm run typecheck`、`npm test` 和 `npm run check`。插件架构和独立启停验收见 [CLI 插件设计](research/tauri-spike/coding-cli-plugin-design.md)。
+- 安全问题请按 [安全政策](.github/SECURITY.md) 报告。
 
-另需一份已安装并登录的 omp：
+<a id="en"></a>
 
-```bash
-curl -fsSL https://omp.sh/install | sh
-```
+## English
 
-### 常用命令
+AIO is a Tauri desktop workspace for coding with OMP, Claude Code, and Codex. Open a project, switch between the CLIs, or select one CLI as a Bot to coordinate work across the others.
 
-| 命令 | 说明 |
-| --- | --- |
-| `npm run dev` | 启动开发环境（electron-vite） |
-| `npm run typecheck` | 4 个 tsconfig 的类型检查 |
-| `npm test` | vitest 单元与集成测试 |
-| `npm run check` | lint + 格式检查 |
-| `npm run package:mac` | 产出 macOS 安装包 |
+### Download and install
 
-### 提交前
+Open the [latest GitHub release](https://github.com/AncoderAI/AIO/releases/latest) and choose a file under **Assets** for your platform and architecture.
 
-```bash
-npm run typecheck && npm test && npm run check
-```
+| Platform | File | What to do |
+| --- | --- | --- |
+| Windows x64 installer | `AIO_<version>_x64-setup.exe` | Run the installer, then launch AIO from the Start menu. Requires Microsoft Edge WebView2 Runtime. |
+| Windows x64 portable | `AIO_<version>_x64-portable.exe` | Run the executable directly. AIO stores its settings in your Windows user data directory. |
+| macOS 13.5 or later | `AIO_<version>_macos_arm64.dmg` or `AIO_<version>_macos_x64.dmg` | Check **About This Mac** for your chip type. Choose arm64 for Apple Silicon or x64 for Intel, open the disk image, and drag AIO to **Applications**. |
 
----
+To verify a download against `SHA256SUMS.txt`, run `Get-FileHash -Algorithm SHA256 <file>` on Windows or `shasum -a 256 <file>` on macOS. Compare the result with the line for the downloaded filename.
 
-## 文档
+The current macOS builds use ad-hoc signing and have no Apple notarization. macOS may show a developer verification prompt on first launch.
 
-| 文档 | 内容 |
-| --- | --- |
-| [使用指南](docs/user-guide-zh.md) | 面向最终用户：首启向导、日常使用、常见问题 FAQ |
-| [开发迭代实施计划](docs/ancoder/ITERATION_PLAN.md) | Sprint 划分、验收条件、每个 Sprint 的实际完成情况 |
-| [发布配置指南](docs/ancoder/RELEASE_SETUP.md) | 打 tag 自动发布流程、签名证书与 secrets 配置清单 |
-| [本地构建与手动发布](docs/ancoder/LOCAL_BUILD_AND_RELEASE.md) | CI 跑不了时的应急路径：本机签名公证、跨平台交叉构建、手动发布 |
-| [设计规范](docs/ancoder/design-system.md) | 配色、布局、组件规则（DSH 风格取样） |
-| [裁剪方案](docs/ancoder/trim-plan.md) | 三后端收敛为 omp 单后端的执行方案 |
-| [上游 README](docs/ancoder/upstream-README.md) | 保留的 gooey-pi 原始说明，供对照 |
+### Quick start
 
-`docs/` 下其余文件为上游文档，逐步替换中；我们自己的文档统一放在 `docs/ancoder/`，
-以便与上游做 cherry-pick 时不冲突。
+1. **Set up a CLI.** Install and sign in to OMP, Claude Code, or Codex on your machine. You can use any one independently. Installing an AIO plugin and installing its vendor CLI are separate steps.
+2. **Open a project.** Use the **Projects** page or the folder picker to add a working directory. The Windows installer also adds **Open with AIO** to the File Explorer context menu.
+3. **Enable the plugin.** Install and enable it on the **Plugins** page. If the CLI is unavailable, refresh detection and confirm that the command works in a terminal. The Claude Code plugin also lets you select its native executable.
+4. **Choose and run a CLI.** Use the runtime menu beside the composer. Send a task from the composer or interact directly in a terminal tab. Hiding the terminal panel keeps its tasks running. Closing a tab ends that terminal's process.
+5. **Choose your language.** Go to **Settings → Appearance → Interface language** and select **System default**, **Simplified Chinese**, or **English**. New profiles follow the system language.
 
-## 安全
+### Current features
 
-疑似安全漏洞请遵循[security policy](.github/SECURITY.md)，不要公开发布敏感细节；
-完整技术安全模型见 [docs/security.md](docs/security.md)。
+- **Independent CLI plugins.** Install, enable, disable, and uninstall OMP, Claude Code, and Codex separately. Each adapter owns its CLI's launch, interaction, and session recovery rules.
+- **Project and session workspace.** Switch projects, browse session history, open multiple terminal tabs, and view Git status, diffs, and existing worktrees. Terminal recovery uses each CLI's native session capabilities.
+- **Bot delegation.** Select a CLI as a Bot to route composer input to it. The Bot can start workers in the same project, select supported models, send tasks, receive progress and results, and decide whether to review, delegate further, or finish. Worktree allocation for parallel edits is documented as a design.
+- **Skills interface.** Browse skills, inspect details, and open the skill generation form. Skill discovery and execution depend on the desktop platform and runtime. CLI output, model replies, and project files keep their own content languages.
 
-## License
+### Use a Bot
 
-MIT，见 [`LICENSE`](LICENSE) 与 [`NOTICE.md`](NOTICE.md)。
+Choose **OMP Bot**, **Claude Code Bot**, or **Codex Bot** at the bottom of the workspace, then describe the goal and acceptance criteria. You can inspect the resulting worker tabs. A worker CLI or its hook can report progress, blockers, or completion so the Bot can review or continue the work. You can close the Bot and its worker terminals when finished. See the [AIO Bot skill](assets/aio-skills/aio-bot/SKILL.md) for control commands and Bash and PowerShell examples.
+
+### Development and feedback
+
+- Install Node.js 24.15.0 or later and npm 12.0.2 or later. Run `npm ci`, then follow the [Tauri build and verification guide](research/tauri-spike/README.md) for native tooling and bundled resources.
+- Run `npm run typecheck`, `npm test`, and `npm run check`. See the [CLI plugin design](research/tauri-spike/coding-cli-plugin-design.md) for adapter boundaries and plugin isolation checks.
+- Follow the [security policy](.github/SECURITY.md) to report security issues.
+
+## 许可证 · License
+
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE.md).

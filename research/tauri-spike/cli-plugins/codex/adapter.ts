@@ -1,6 +1,6 @@
-import { delimiter, isAbsolute, join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
-import { bracketedSubmission, type CodingCliAdapter } from '../adapter'
+import { bracketedSubmission, codingCliExecutableCandidates, type CodingCliAdapter } from '../adapter'
 
 const withInteractiveConfig = (args: readonly string[]) => ['-c', 'disable_paste_burst=true', ...args]
 const systemPromptArgs = (prompt: string) => ['-c', `developer_instructions=${JSON.stringify(prompt)}`]
@@ -16,12 +16,12 @@ export const codexAdapter: CodingCliAdapter = {
       const override = env.AIO_CODEX_BINARY
       if (override) return [override]
       const name = platform === 'win32' ? 'codex.exe' : 'codex'
-      const directories = (env.PATH ?? '').split(delimiter).filter(isAbsolute)
+      const candidates = codingCliExecutableCandidates(name, env, platform)
       if (platform === 'win32' && env.LOCALAPPDATA && isAbsolute(env.LOCALAPPDATA)) {
-        directories.push(join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'))
-        directories.push(join(env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin'))
+        candidates.push(join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', name))
+        candidates.push(join(env.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin', name))
       }
-      return directories.map((directory) => join(directory, name))
+      return candidates
     },
     async createRunner(onLaunch) {
       return (await import('./coding')).createCodexRunner({ onLaunch })

@@ -84,13 +84,12 @@ function unavailable(channel: string): never { throw new Error(channel + ' is no
 
 async function terminalService(context: ServiceContext): Promise<TerminalService> {
   if (context.terminals) return context.terminals
-  if (process.platform !== 'win32') throw new Error('The Tauri workbench terminal is currently packaged for Windows only')
   const { TerminalService } = await import('../../electron/main/terminal')
   context.terminals = new TerminalService(
     (cwd) => authorizedCwd(context, cwd),
     () => context.store.getSettings().terminalShell,
     (path) => context.sessions.requireSessionPath(path),
-    resolve(__dirname, 'aio-terminal-host.exe'),
+    process.platform === 'win32' ? resolve(__dirname, 'aio-terminal-host.exe') : undefined,
   )
   return context.terminals
 }
@@ -105,8 +104,17 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   const adapter = codingCliAdapter(agent)
   const executable = await context.codingPlugins.requireReady(agent)
   if (context.smoke && !context.liveCli) {
-    const shell = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
-    return { executable: shell, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label: adapter.label, agent }
+    const marker = `AIO-TERMINAL-${agent.toUpperCase()}`
+    if (process.platform === 'win32') {
+      const shell = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
+      return { executable: shell, args: ['/D', '/Q', '/K', `echo ${marker}`], label: adapter.label, agent }
+    }
+    return {
+      executable: '/bin/sh',
+      args: ['-c', `printf '\\n${marker}\\n'; exec "${process.env.SHELL || '/bin/sh'}"`],
+      label: adapter.label,
+      agent,
+    }
   }
   const sessionDirectory = entry ? resolve(context.terminalRestoreRoot, entry.id) : undefined
   if (sessionDirectory && adapter.sessionDirectoryRequired) await mkdir(sessionDirectory, { recursive: true })

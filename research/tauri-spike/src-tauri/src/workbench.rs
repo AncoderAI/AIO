@@ -294,12 +294,40 @@ fn pick_windows_path(script: &str, failure: &str) -> Result<Option<String>, Stri
     Ok((!path.is_empty()).then_some(path))
 }
 
-#[cfg(not(windows))]
-fn pick_folder() -> Result<Option<String>, String> {
-    Err("Project selection in this Tauri preview is available on Windows".into())
+#[cfg(target_os = "macos")]
+fn macos_picker(script: &str) -> Result<Option<String>, String> {
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        let path = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
+        let path = path.trim_end_matches(['\r', '\n']);
+        return Ok((!path.is_empty()).then(|| path.to_owned()));
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    if error.contains("-128") || error.contains("User canceled") {
+        return Ok(None);
+    }
+    Err(error.trim().to_owned())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn pick_folder() -> Result<Option<String>, String> {
+    macos_picker("POSIX path of (choose folder)")
+}
+
+#[cfg(target_os = "macos")]
 fn pick_executable() -> Result<Option<String>, String> {
-    Err("Executable selection is available on Windows".into())
+    macos_picker("POSIX path of (choose file)")
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn pick_folder() -> Result<Option<String>, String> {
+    Err("Project selection is unavailable on this platform".into())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn pick_executable() -> Result<Option<String>, String> {
+    Err("Executable selection is unavailable on this platform".into())
 }

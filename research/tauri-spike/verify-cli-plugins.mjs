@@ -16,6 +16,10 @@ const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).
 const node = nodeArgument ?? (process.platform === 'win32' ? join(defaultSidecar, 'node.exe') : process.execPath)
 const service = serviceArgument ?? join(defaultSidecar, 'workbench-service.cjs')
 const resources = resourceArgument ?? dirname(service)
+const terminalPlatform = process.platform === 'win32' ? 'Windows_NT' : process.platform === 'darwin' ? 'Darwin' : 'Linux'
+const terminalEcho = (prefix, suffix) => process.platform === 'win32'
+  ? `echo ${prefix}-%OS%-${suffix}\r`
+  : `echo ${prefix}-$(uname -s)-${suffix}\r`
 for (const [label, path] of [['node executable', node], ['workbench service', service], ['resource root', resources]]) {
   if (!isAbsolute(path)) throw new Error(`${label} must be an absolute path: ${path}`)
 }
@@ -259,11 +263,11 @@ async function preservesPeerPluginsAcrossEveryPluginLifecycle() {
         byId(originalStatuses, peerId),
         `${pluginId} uninstall changed ${peerId} plugin status`,
       )
-      const marker = `PEER-Windows_NT-${pluginId.toUpperCase()}-${peerId.toUpperCase()}`
+      const marker = `PEER-${terminalPlatform}-${pluginId.toUpperCase()}-${peerId.toUpperCase()}`
       await client.request(
         'terminal:input',
         existingPeerTerminals[index].terminalId,
-        `echo PEER-%OS%-${pluginId.toUpperCase()}-${peerId.toUpperCase()}\r`,
+        terminalEcho('PEER', `${pluginId.toUpperCase()}-${peerId.toUpperCase()}`),
       )
       await waitForEvent(
         client,
@@ -292,11 +296,11 @@ async function preservesPeerPluginsAcrossEveryPluginLifecycle() {
       )
     }
     for (const [index, peerId] of peerIds.entries()) {
-      const marker = `REINSTALLED-Windows_NT-${pluginId.toUpperCase()}-${peerId.toUpperCase()}`
+      const marker = `REINSTALLED-${terminalPlatform}-${pluginId.toUpperCase()}-${peerId.toUpperCase()}`
       await client.request(
         'terminal:input',
         existingPeerTerminals[index].terminalId,
-        `echo REINSTALLED-%OS%-${pluginId.toUpperCase()}-${peerId.toUpperCase()}\r`,
+        terminalEcho('REINSTALLED', `${pluginId.toUpperCase()}-${peerId.toUpperCase()}`),
       )
       await waitForEvent(
         client,

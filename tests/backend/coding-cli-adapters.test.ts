@@ -66,4 +66,16 @@ describe('coding CLI adapters', () => {
     expect(codingCliAdapter('codex').workerArgs({ model: 'codex', systemPrompt: 'work', initialPrompt: 'first' })).toEqual(['--model', 'codex', '-c', 'developer_instructions="work"', '--', 'first'])
     expect(() => codingCliAdapter('claude').workerArgs({ initialPrompt: 'unsupported' })).toThrow(/only for Codex/)
   })
+
+  it('finds native coding CLIs from common macOS desktop-app locations', () => {
+    const environment = { HOME: '/Users/example', PATH: '/usr/bin' }
+    const claude = codingCliAdapter('claude').headless
+    const codex = codingCliAdapter('codex').headless
+    if (claude.transport !== 'coding-service' || codex.transport !== 'coding-service') throw new Error('Missing coding adapters')
+
+    expect(claude.executableCandidates(environment, 'darwin')).toContain('/Users/example/.local/bin/claude')
+    expect(claude.executableCandidates(environment, 'darwin')).toContain('/opt/homebrew/bin/claude')
+    expect(codex.executableCandidates(environment, 'darwin')).toContain('/Users/example/.local/bin/codex')
+    expect(codex.executableCandidates(environment, 'darwin')).toContain('/usr/local/bin/codex')
+  })
 })

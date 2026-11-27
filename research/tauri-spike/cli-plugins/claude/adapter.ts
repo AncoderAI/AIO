@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
-import { bracketedSubmission, type CodingCliAdapter } from '../adapter'
+import { bracketedSubmission, codingCliExecutableCandidates, type CodingCliAdapter } from '../adapter'
 
 const systemPromptArgs = (prompt: string) => ['--append-system-prompt', prompt]
 
@@ -16,11 +16,11 @@ export const claudeAdapter: CodingCliAdapter = {
       const override = env.AIO_CLAUDE_BINARY
       if (override) return [override]
       const name = platform === 'win32' ? 'claude.exe' : 'claude'
-      const directories = (env.PATH ?? '').split(delimiter).filter(isAbsolute)
+      const candidates = codingCliExecutableCandidates(name, env, platform)
       if (platform === 'win32' && env.LOCALAPPDATA && isAbsolute(env.LOCALAPPDATA)) {
-        directories.push(join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'))
+        candidates.push(join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', name))
       }
-      return directories.map((directory) => join(directory, name))
+      return candidates
     },
     async createRunner(onLaunch) {
       return (await import('./coding')).createClaudeRunner({ onLaunch })
