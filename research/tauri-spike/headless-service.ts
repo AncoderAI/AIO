@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import type { CodingDelta, CodingSession } from '../../src/types/coding'
-import type { HeadlessJob, HeadlessStartOptions, PrimeEventEnvelope, RuntimeInfo, TerminalAgent } from '../../src/types/api'
+import type { HeadlessJob, HeadlessStartOptions, RuntimeInfo, TerminalAgent } from '../../src/types/api'
 import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
 import { isRecord, requireId, requireString } from '../../electron/main/validation'
+import { codingCliAdapter } from './cli-plugins/adapters'
 
 const MAX_JOBS = 200
 const MAX_TEXT_CHARS = 8 * 1024 * 1024
 
-interface OmpStartReceipt {
+export type HeadlessTextUpdate = { kind: 'append' | 'replace'; text: string }
+
+export interface OmpStartReceipt {
   runtime: RuntimeInfo
   done: Promise<{ outcome: PromptExecutionOutcome; text: string }>
 }
@@ -93,7 +96,8 @@ export class HeadlessService {
     this.retain(job)
     this.publish(job)
     try {
-      if (options.pluginId === 'omp') {
+      const adapter = codingCliAdapter(options.pluginId)
+      if (adapter.headless.transport === 'omp-rpc') {
         const receipt = await this.dependencies.startOmp(cwd, options.prompt, options.resume)
         job.resume = receipt.runtime.sessionFile
         this.reserveResume(job)
@@ -120,7 +124,7 @@ export class HeadlessService {
           this.codingJobs.set(session.id, job.id)
           this.onCodingSession(session)
         }
-        const session = await this.dependencies.startCoding(options.pluginId, cwd, options.prompt, options.resume, attach)
+        const session = await this.dependencies.startCoding(adapter.headless.provider, cwd, options.prompt, options.resume, attach)
         if (!admitted) attach(session)
       }
       return snapshot(job)
@@ -175,27 +179,15 @@ export class HeadlessService {
     this.publish(job)
   }
 
-  onOmpEvent(envelope: PrimeEventEnvelope): void {
-    const jobId = this.ompJobs.get(envelope.runtimeId)
+  onPluginTextUpdate(runtimeId: string, update: HeadlessTextUpdate): void {
+    const jobId = this.ompJobs.get(runtimeId)
     if (!jobId) return
     const job = this.jobs.get(jobId)
     if (!job || job.status !== 'running') return
-    const event = envelope.event
-    if (event.type === 'message_update') {
-      const delta = isRecord(event.assistantMessageEvent) ? event.assistantMessageEvent
-        : isRecord(event.delta) ? event.delta : undefined
-      if (delta?.type === 'text_delta' && typeof delta.delta === 'string') {
-        job.text = (job.text + delta.delta).slice(0, MAX_TEXT_CHARS)
-        this.publish(job)
-      } else if (delta?.type === 'text_end' && typeof delta.content === 'string') {
-        job.text = delta.content.slice(0, MAX_TEXT_CHARS)
-        this.publish(job)
-      }
-    } else if (event.type === 'message_end' && isRecord(event.message)
-      && event.message.role === 'assistant' && typeof event.message.content === 'string') {
-      job.text = event.message.content.slice(0, MAX_TEXT_CHARS)
-      this.publish(job)
-    }
+    job.text = update.kind === 'append'
+      ? (job.text + update.text).slice(0, MAX_TEXT_CHARS)
+      : update.text.slice(0, MAX_TEXT_CHARS)
+    this.publish(job)
   }
 
   private retain(job: HeadlessJob): void {

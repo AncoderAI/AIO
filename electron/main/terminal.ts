@@ -22,10 +22,15 @@ export interface TerminalProgram {
   label: string
   agent?: TerminalAgent
   env?: Record<string, string>
-  bracketedPasteExpected?: boolean
-  editorReadyTexts?: string[]
-  editorBusyTexts?: string[]
+  interaction?: TerminalInteractionPolicy
   retryWithoutArgsOnExit?: string
+}
+
+export interface TerminalInteractionPolicy {
+  bracketedPasteExpected: boolean
+  readyTexts: readonly string[]
+  busyTexts: readonly string[]
+  formatSubmission(text: string, bracketedPasteMode: boolean): string
 }
 
 interface OwnedTerminal {
@@ -44,6 +49,7 @@ interface OwnedTerminal {
   editorReady: boolean
   editorOutputWindow: string
   modeScanTail: string
+  formatSubmission(text: string, bracketedPasteMode: boolean): string
   sessionPath?: string
   activeContext?: TerminalActiveContext
   outputWindowStartedAt: number
@@ -210,8 +216,10 @@ export class TerminalService {
     const terminal = spawnTerminal(program?.args ?? shellArguments(shell), cols, rows)
     if (owner.isDestroyed()) { try { terminal.kill() } catch { /* owner closed during spawn */ }; throw new Error('Terminal owner was closed') }
     const terminalId = randomUUID()
-    const editorReadyTexts = program?.editorReadyTexts ?? []
-    const owned: OwnedTerminal = { terminal, owner, ownerId: owner.id, cwd, shell, agent: program?.agent, sessionPath, outputWindowStartedAt: Date.now(), outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, bracketedPasteExpected: program?.bracketedPasteExpected === true, bracketedPasteMode: false, editorReadyTexts, editorBusyTexts: program?.editorBusyTexts ?? [], editorReady: editorReadyTexts.length === 0, editorOutputWindow: '', modeScanTail: '', terminating: false, exited: false }
+    const interaction = program?.interaction
+    const editorReadyTexts = [...(interaction?.readyTexts ?? [])]
+    const formatSubmission = interaction?.formatSubmission ?? ((text: string) => `${text}\r`)
+    const owned: OwnedTerminal = { terminal, owner, ownerId: owner.id, cwd, shell, agent: program?.agent, sessionPath, outputWindowStartedAt: Date.now(), outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, bracketedPasteExpected: interaction?.bracketedPasteExpected === true, bracketedPasteMode: false, editorReadyTexts, editorBusyTexts: [...(interaction?.busyTexts ?? [])], editorReady: editorReadyTexts.length === 0, editorOutputWindow: '', modeScanTail: '', formatSubmission, terminating: false, exited: false }
     this.terminals.set(terminalId, owned)
     const finish = ({ exitCode, signal }: { exitCode: number; signal?: number }) => {
       owned.exited = true
@@ -294,13 +302,7 @@ export class TerminalService {
         throw new TypeError('terminal task requires bracketed paste mode for multiline input')
       }
       if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
-      // Right Arrow is a no-op at the end of the composer, while providing an
-      // explicit key event that terminates Codex/Claude's paste-burst state.
-      // The following Enter is therefore parsed as Submit even when ConPTY
-      // delivers a long Unicode paste and the key bytes in one input chunk.
-      terminal.terminal.write(terminal.bracketedPasteMode
-        ? `\x1b[200~${normalized}\x1b[201~\x1b[C\r`
-        : `${normalized}\r`)
+      terminal.terminal.write(terminal.formatSubmission(normalized, terminal.bracketedPasteMode))
       terminal.taskSummary = summary || undefined
       await new Promise<void>((resolve) => setTimeout(resolve, 100))
     })

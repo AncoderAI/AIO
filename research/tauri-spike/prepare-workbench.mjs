@@ -17,7 +17,14 @@ if (process.platform === 'win32') {
   const terminalHost = local('terminal-host/')
   const terminalHostTarget = join(terminalHost, 'target')
   await execFileAsync('cargo', ['build', '--release', '--locked', '--target-dir', terminalHostTarget], { cwd: terminalHost, windowsHide: true })
-  await copyFile(join(terminalHostTarget, 'release/aio-terminal-host.exe'), local('sidecar/aio-terminal-host.exe'))
+  const terminalHostSource = join(terminalHostTarget, 'release/aio-terminal-host.exe')
+  const terminalHostDestination = local('sidecar/aio-terminal-host.exe')
+  try {
+    await copyFile(terminalHostSource, terminalHostDestination)
+  } catch (error) {
+    if (error?.code !== 'EBUSY'
+      || !Buffer.from(await readFile(terminalHostSource)).equals(await readFile(terminalHostDestination))) throw error
+  }
 }
 
 await viteBuild({ configFile: local('workbench-vite.config.ts') })
@@ -36,7 +43,7 @@ await esbuild.build({
   target: 'node24',
   format: 'cjs',
   define: {
-    AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/omp-skills/skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
+    AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
   },
   plugins: [{
     name: 'omp-model-metadata',

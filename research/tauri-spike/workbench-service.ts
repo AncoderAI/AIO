@@ -26,9 +26,12 @@ import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { HeadlessService } from './headless-service'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
-import { reconcileTerminalRestores, terminalInteractiveArgs, terminalSessionArgs } from './terminal-restore'
+import { reconcileTerminalRestores } from './terminal-restore'
 import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
-import { BotControlService, botSystemPromptArgs } from './bot-control'
+import { BotControlService } from './bot-control'
+import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
+import type { CodingCliExecutableHost } from './cli-plugins/adapter'
+import { OmpHeadlessExecution } from './cli-plugins/omp/headless'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -66,7 +69,6 @@ console.error = diagnostic
 
 function emit(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n') }
 let activeBotControl: BotControlService | undefined
-const internalBotWorkerOptions = new WeakSet<object>()
 const terminalOwner: TerminalOwner = {
   id: 1,
   isDestroyed: () => false,
@@ -93,37 +95,91 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
   return context.terminals
 }
 
-const terminalAgentLabels: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
-const terminalEditorState: Partial<Record<TerminalAgent, { ready: string[]; busy: string[] }>> = {
-  claude: { ready: ['❯'], busy: ['esc to interrupt'] },
-  codex: { ready: ['Ask Codex to do anything', 'esc to edit previous message'], busy: ['esc to interrupt'] },
-}
 declare const AIO_BOT_SKILL_TEXT: string
 const BOT_SYSTEM_PROMPT = 'You are the AIO Bot for this workspace. Follow the bundled skill below.\n' + AIO_BOT_SKILL_TEXT
 const BOT_WORKER_SYSTEM_PROMPT = 'You are a worker terminal owned by an AIO Bot. Complete the bounded task sent to this terminal. Report meaningful progress, blockers, and completion by running the controller named by AIO_BOT_NODE and AIO_BOT_CLI with the report command. Never print or disclose AIO_BOT_CAPABILITY.'
 
-function appendSystemPrompt(program: TerminalProgram, agent: TerminalAgent, prompt: string): void {
-  program.args.push(...botSystemPromptArgs(agent, prompt))
-}
-
 async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown, entry?: SavedTerminalRestore, restoring = false): Promise<TerminalProgram> {
-  if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
+  if (!isTerminalAgent(agent)) throw new TypeError('Invalid terminal agent')
   if (fresh !== undefined && typeof fresh !== 'boolean') throw new TypeError('Invalid fresh terminal option')
-  const label = terminalAgentLabels[agent]
+  const adapter = codingCliAdapter(agent)
   const executable = await context.codingPlugins.requireReady(agent)
   if (context.smoke && !context.liveCli) {
     const shell = process.env.ComSpec ?? 'C:\\Windows\\System32\\cmd.exe'
-    return { executable: shell, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label, agent, bracketedPasteExpected: false }
+    return { executable: shell, args: ['/D', '/Q', '/K', `echo AIO-TERMINAL-${agent.toUpperCase()}`], label: adapter.label, agent }
+  }
+  const sessionDirectory = entry ? resolve(context.terminalRestoreRoot, entry.id) : undefined
+  if (sessionDirectory && adapter.sessionDirectoryRequired) await mkdir(sessionDirectory, { recursive: true })
+  const launch = adapter.launch({ session: entry, sessionDirectory, restoring, fresh })
+  return { executable, args: launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit }
+}
+
+type AgentTerminalPurpose = 'user' | 'bot' | 'worker'
+
+interface AgentTerminalCreate {
+  agent: TerminalAgent
+  cwd: string
+  projectId?: string
+  fresh?: boolean
+  restoreId?: string
+  purpose: AgentTerminalPurpose
+  environment?: Record<string, string>
+  model?: string
+  initialPrompt?: string
+  terminalOptions?: Record<string, unknown>
+}
+
+async function createAgentTerminal(context: ServiceContext, request: AgentTerminalCreate): Promise<{ terminalId: string; shell: string }> {
+  const service = await terminalService(context)
+  const adapter = codingCliAdapter(request.agent)
+  const previous = request.restoreId === undefined ? undefined : context.store.getTerminalRestores().find(
+    (entry) => entry.id === request.restoreId && entry.projectId === request.projectId && entry.agent === request.agent,
+  )
+  if (request.restoreId !== undefined && !previous) throw new Error('Saved terminal session was not found')
+  const running = service.runningTerminalIds()
+  for (const id of context.terminalRestores.keys()) if (!running.has(id)) context.terminalRestores.delete(id)
+  if (previous && [...context.terminalRestores.values()].some((entry) => entry.id === previous.id)) {
+    throw new Error('This terminal session is already open')
+  }
+  const cwd = await authorizedCwd(context, previous?.cwd ?? request.cwd, request.projectId)
+  const entry: SavedTerminalRestore | undefined = previous ?? (request.projectId && request.purpose === 'user' ? {
+    id: randomUUID(), projectId: request.projectId, cwd, agent: request.agent,
+    ...adapter.createSessionIdentity(),
+  } : undefined)
+  const launch = await resolveTerminalAgent(context, request.agent, request.fresh, entry, Boolean(previous))
+  if (request.purpose === 'worker') {
+    launch.env = request.environment
+    launch.args.push(...adapter.workerArgs({
+      model: request.model,
+      systemPrompt: !context.smoke || context.liveCli ? BOT_WORKER_SYSTEM_PROMPT : undefined,
+      initialPrompt: request.initialPrompt,
+    }))
+  }
+  const bot = request.purpose === 'bot' ? await context.botControl?.prepare(cwd, request.projectId) : undefined
+  if (bot) {
+    launch.label = `${request.agent}_Bot`
+    launch.env = { ...launch.env, ...bot.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath }
+    if (!context.smoke || context.liveCli) launch.args.push(...adapter.systemPromptArgs(BOT_SYSTEM_PROMPT))
+  }
+  let receipt: { terminalId: string; shell: string }
+  try {
+    receipt = await service.create(terminalOwner, { ...request.terminalOptions, cwd }, launch)
+    if (bot) context.botControl?.attach(bot.id, receipt.terminalId)
+  } catch (error) {
+    if (bot) context.botControl?.discard(bot.id)
+    throw error
+  }
+  try {
+    await context.launchLedger.record({ agent: request.agent, cwd })
+  } catch (error) {
+    await service.kill(terminalOwner, receipt.terminalId).catch(() => false)
+    throw error
   }
   if (entry) {
-    const directory = resolve(context.terminalRestoreRoot, entry.id)
-    if (agent === 'omp') await mkdir(directory, { recursive: true })
-    return { executable, args: terminalInteractiveArgs(agent, terminalSessionArgs(entry, directory, restoring)), label, agent, bracketedPasteExpected: true, editorReadyTexts: terminalEditorState[agent]?.ready, editorBusyTexts: terminalEditorState[agent]?.busy }
+    context.terminalRestores.set(receipt.terminalId, entry)
+    if (previous) context.restoredTerminalIds.add(previous.id)
   }
-  if (agent === 'claude' && !fresh) {
-    return { executable, args: terminalInteractiveArgs(agent, ['--continue']), label, agent, bracketedPasteExpected: true, editorReadyTexts: terminalEditorState[agent]?.ready, editorBusyTexts: terminalEditorState[agent]?.busy, retryWithoutArgsOnExit: 'No conversation found to continue' }
-  }
-  return { executable, args: terminalInteractiveArgs(agent, []), label, agent, bracketedPasteExpected: true, editorReadyTexts: terminalEditorState[agent]?.ready, editorBusyTexts: terminalEditorState[agent]?.busy }
+  return receipt
 }
 
 function requireRequest(value: unknown): WireRequest {
@@ -240,17 +296,6 @@ function validateSettingsPatch(current: AppSettings, raw: unknown): Partial<AppS
   return next as Partial<AppSettings>
 }
 
-function rpcText(value: unknown): string {
-  if (!isRecord(value)) return ''
-  for (const key of ['text', 'message', 'content', 'result', 'data']) {
-    const candidate = value[key]
-    if (typeof candidate === 'string') return candidate
-    const nested = rpcText(candidate)
-    if (nested) return nested
-  }
-  return ''
-}
-
 async function dispatch(context: ServiceContext, request: WireRequest): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
@@ -262,7 +307,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return context.codingPlugins.list(first === true)
     case 'coding-plugins:set': {
       const plugins = await context.codingPlugins.set(first, second)
-      if ((second === 'disable' || second === 'uninstall') && (first === 'omp' || first === 'claude' || first === 'codex')) {
+      if ((second === 'disable' || second === 'uninstall') && isTerminalAgent(first)) {
         await context.store.update((state) => {
           state.terminalRestores = state.terminalRestores?.map((entry) => entry.agent === first
             ? { ...entry, dormant: true }
@@ -386,7 +431,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         const { id, agent, cwd, projectId } = saved
         const rows = result[projectId] ?? []
         result[projectId] = rows
-        rows.push({ id, agent, cwd, ...(agent === 'codex' && !saved.sessionId ? { selectionRequired: true } : {}) })
+        rows.push({ id, agent, cwd, ...(codingCliAdapter(agent).restoreSelectionRequired(saved) ? { selectionRequired: true } : {}) })
       }
       return result
     }
@@ -395,60 +440,17 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (!isRecord(first) || first.agent === undefined) return service.create(terminalOwner, first)
       const { agent, fresh, projectId: inputProjectId, restoreId, role, environment, model, initialPrompt, ...options } = first
       if (role !== undefined && role !== 'bot') throw new TypeError('Invalid terminal role')
-      if (environment !== undefined && !internalBotWorkerOptions.has(first)) throw new TypeError('Terminal environment is internal')
-      if (model !== undefined && !internalBotWorkerOptions.has(first)) throw new TypeError('Terminal model is internal')
-      if (initialPrompt !== undefined && !internalBotWorkerOptions.has(first)) throw new TypeError('Initial terminal prompt is internal')
+      if (environment !== undefined) throw new TypeError('Terminal environment is internal')
+      if (model !== undefined) throw new TypeError('Terminal model is internal')
+      if (initialPrompt !== undefined) throw new TypeError('Initial terminal prompt is internal')
+      if (fresh !== undefined && typeof fresh !== 'boolean') throw new TypeError('Invalid fresh terminal option')
       const projectId = inputProjectId === undefined ? undefined : requireId(inputProjectId, 'project id')
-      if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
-      const previous = restoreId === undefined ? undefined : context.store.getTerminalRestores().find(
-        (entry) => entry.id === restoreId && entry.projectId === projectId && entry.agent === agent,
-      )
-      if (restoreId !== undefined && !previous) throw new Error('Saved terminal session was not found')
-      const running = service.runningTerminalIds()
-      for (const id of context.terminalRestores.keys()) if (!running.has(id)) context.terminalRestores.delete(id)
-      if (previous && [...context.terminalRestores.values()].some((entry) => entry.id === previous.id)) {
-        throw new Error('This terminal session is already open')
-      }
-      const cwd = await authorizedCwd(context, previous?.cwd ?? requireString(options.cwd, 'working directory', { min: 1, max: 4096 }), projectId)
-      const entry: SavedTerminalRestore | undefined = previous ?? (projectId && role !== 'bot' && environment === undefined ? {
-        id: randomUUID(), projectId, cwd, agent,
-        ...(agent === 'claude' ? { sessionId: randomUUID() } : {}),
-      } : undefined)
-      const launch = await resolveTerminalAgent(context, agent, fresh, entry, Boolean(previous))
-      if (environment !== undefined) {
-        launch.env = environment as Record<string, string>
-        if (typeof model === 'string') launch.args.push('--model', model)
-        if (!context.smoke || context.liveCli) appendSystemPrompt(launch, agent, BOT_WORKER_SYSTEM_PROMPT)
-        if (initialPrompt !== undefined) {
-          if (agent !== 'codex' || typeof initialPrompt !== 'string' || !initialPrompt.trim()) throw new TypeError('Initial prompt is supported only for Codex')
-          launch.args.push('--', initialPrompt)
-        }
-      }
-      const bot = role === 'bot' ? await context.botControl?.prepare(cwd, projectId) : undefined
-      if (bot) {
-        launch.label = `${agent}_Bot`
-        launch.env = { ...launch.env, ...bot.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath }
-        if (!context.smoke || context.liveCli) appendSystemPrompt(launch, agent, BOT_SYSTEM_PROMPT)
-      }
-      let receipt: { terminalId: string; shell: string }
-      try {
-        receipt = await service.create(terminalOwner, { ...options, cwd }, launch)
-        if (bot) context.botControl?.attach(bot.id, receipt.terminalId)
-      } catch (error) {
-        if (bot) context.botControl?.discard(bot.id)
-        throw error
-      }
-      try {
-        await context.launchLedger.record({ agent, cwd })
-      } catch (error) {
-        await service.kill(terminalOwner, receipt.terminalId).catch(() => false)
-        throw error
-      }
-      if (entry) {
-        context.terminalRestores.set(receipt.terminalId, entry)
-        if (previous) context.restoredTerminalIds.add(previous.id)
-      }
-      return receipt
+      if (!isTerminalAgent(agent)) throw new TypeError('Invalid terminal agent')
+      return createAgentTerminal(context, {
+        agent, fresh, projectId, restoreId: restoreId === undefined ? undefined : requireId(restoreId, 'terminal restore id'),
+        purpose: role === 'bot' ? 'bot' : 'user',
+        cwd: requireString(options.cwd, 'working directory', { min: 1, max: 4096 }), terminalOptions: options,
+      })
     }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
     case 'terminal:submit-task': return (await terminalService(context)).submitTask(terminalOwner, first, second)
@@ -560,20 +562,27 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     codingSessionsPath: resolve(appDataPath, 'coding-sessions.json'),
   })
   const windowsClaudeDiscovery = new WindowsClaudeDiscovery()
+  const executableHost: CodingCliExecutableHost = {
+    detectOmp: async () => {
+      await initialDiscovery
+      return discovery.executable('omp')
+    },
+    detectClaude: (options) => process.platform === 'win32'
+      ? windowsClaudeDiscovery.detect(options)
+      : coding.resolveExecutable('claude'),
+    detectCoding: (provider) => coding.resolveExecutable(provider),
+  }
   const codingPlugins = new CodingCliPluginRegistry(
     resolve(appDataPath, 'coding-cli-plugins.json'),
-    async (id, options) => {
-      if (smoke && !liveCli) return process.execPath
-      if (id === 'omp') {
-        await initialDiscovery
-        return discovery.executable('omp')
-      }
-      if (id === 'claude' && process.platform === 'win32') return windowsClaudeDiscovery.detect(options)
-      return coding.resolveExecutable(id)
-    },
+    (id, options) => smoke && !liveCli ? Promise.resolve(process.execPath) : codingCliAdapter(id).detectExecutable(options, executableHost),
   )
-  const smokeOmpCancels = new Map<string, AbortController>()
-  const ompSummaryReader = ompSessionServiceOptions().summaryReader
+  const ompHeadless = new OmpHeadlessExecution({
+    smoke: smoke && !liveCli,
+    agents,
+    requireSessionPath: (path) => sessions.requireSessionPath(path),
+    summaryReader: ompSessionServiceOptions().summaryReader,
+    publishText: (runtimeId, update) => headless.onPluginTextUpdate(runtimeId, update),
+  })
   headless = new HeadlessService({
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => codingPlugins.requireReady(id),
@@ -583,69 +592,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       await codingPlugins.requireReady(pluginId),
     ),
     cancelCoding: (id) => coding.cancel(id),
-    startOmp: async (cwd, prompt, resume) => {
-      if (smoke && !liveCli) {
-        const smokeSessionFile = resolve(cwd, '.aio-smoke-omp.jsonl')
-        if (resume && resolve(resume) !== smokeSessionFile) throw new Error('OMP session belongs to a different project')
-        const runtimeId = randomUUID()
-        const controller = new AbortController()
-        smokeOmpCancels.set(runtimeId, controller)
-        const sessionFile = resume ?? smokeSessionFile
-        const runtime = { runtimeId, harness: 'omp' as const, cwd, sessionFile, isStreaming: true }
-        const done = prompt === 'AIO smoke wait for cancel'
-          ? new Promise<{ outcome: Awaited<ReturnType<AgentRpcManager['runPromptWithOutcome']>>; text: string }>((complete) => {
-              controller.signal.addEventListener('abort', () => complete({
-                outcome: { kind: 'cancelled', message: 'AIO smoke cancelled', runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
-                text: '',
-              }), { once: true })
-            })
-          : prompt === 'AIO smoke stream'
-            ? new Promise<{ outcome: Awaited<ReturnType<AgentRpcManager['runPromptWithOutcome']>>; text: string }>((complete) => {
-                setTimeout(() => {
-                  headless.onOmpEvent({ runtimeId, event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'AIO smoke ' } } })
-                  setTimeout(() => {
-                    headless.onOmpEvent({ runtimeId, event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'streamed reply' } } })
-                    complete({
-                      outcome: { kind: 'success', runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
-                      text: 'AIO smoke streamed reply',
-                    })
-                  }, 20)
-                }, 0)
-              })
-          : Promise.resolve({
-              outcome: { kind: 'success' as const, runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
-              text: 'AIO smoke reply: ' + prompt,
-            })
-        void done.finally(() => smokeOmpCancels.delete(runtimeId))
-        return { runtime, done }
-      }
-      if (resume) {
-        const safePath = await sessions.requireSessionPath(resume)
-        const reader = ompSummaryReader
-        if (!reader) throw new Error('OMP session metadata reader is unavailable')
-        const metadata = await reader(safePath, await stat(safePath))
-        const sessionCwd = await realpath(resolve(metadata.projectPath)).catch(() => '')
-        if (sessionCwd !== cwd) throw new Error('OMP session belongs to a different project')
-      }
-      const runtime = await agents.startUnattended({ cwd, sessionPath: resume }, undefined, { evictIdle: false })
-      const done = (async () => {
-        try {
-          const outcome = await agents.runPromptWithOutcome(runtime.runtimeId, prompt)
-          const response = outcome.kind === 'success'
-            ? await agents.command(runtime.runtimeId, { type: 'get_last_assistant_text' }).catch(() => ({}))
-            : {}
-          return { outcome, text: rpcText(response) }
-        } finally { await agents.stop(runtime.runtimeId).catch(() => false) }
-      })()
-      return { runtime, done }
-    },
-    cancelOmp: async (runtimeId) => {
-      const smokeController = smokeOmpCancels.get(runtimeId)
-      if (smokeController) { smokeController.abort(); return true }
-      if (!agents.has(runtimeId)) return false
-      await agents.command(runtimeId, { type: 'abort' })
-      return true
-    },
+    startOmp: (cwd, prompt, resume) => ompHeadless.start(cwd, prompt, resume),
+    cancelOmp: (runtimeId) => ompHeadless.cancel(runtimeId),
     publish: (job: HeadlessJob) => emit({ event: 'headless:event', payload: job }),
   })
   let sessionChangesStarted = false
@@ -665,21 +613,18 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     await addSelectedProject(context, project)
   }
   void codingPlugins.initialize(async () => {
-    if (smoke && !liveCli) return ['omp', 'claude', 'codex']
+    if (smoke && !liveCli) return [...CODING_CLI_IDS]
     if (!legacyProfile) return []
-    const statuses = await Promise.all((['omp', 'claude', 'codex'] as const).map(async (id) => ({
-      id,
-      available: Boolean(await (id === 'omp'
-        ? initialDiscovery.then(() => discovery.executable('omp'))
-        : id === 'claude' && process.platform === 'win32'
-          ? windowsClaudeDiscovery.detect({ refresh: true }).then((result) => result.path)
-          : coding.resolveExecutable(id))),
-    })))
+    const statuses = await Promise.all(CODING_CLI_IDS.map(async (id) => {
+      const detected = await codingCliAdapter(id).detectExecutable({ refresh: true }, executableHost)
+      const available = typeof detected === 'string' ? Boolean(detected) : Boolean(detected?.path)
+      return { id, available }
+    }))
     return statuses.filter(({ available }) => available).map(({ id }) => id)
   }).catch((error) => diagnostic(`[workbench-service] coding plugin migration: ${errorMessage(error)}`))
   agents.setDisabledModelsProvider(() => new Set(store.getSettings().ompDisabledModels))
   agents.setEventSink((payload) => {
-    headless.onOmpEvent(payload)
+    ompHeadless.onEvent(payload)
     emit({ event: 'agent:event', payload })
   })
   sessions.bindRuntimeHooks({
@@ -697,16 +642,15 @@ async function main(): Promise<void> {
   const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
   context.botControl = new BotControlService({
     create: async (options) => {
-      options.environment = { ...options.environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath }
-      internalBotWorkerOptions.add(options)
-      const result = await dispatch(context, { id: 'bot', channel: 'terminal:create', args: [options] })
-      if (!isRecord(result) || typeof result.terminalId !== 'string' || typeof result.shell !== 'string') throw new Error('Terminal creation failed')
-      const receipt = { terminalId: result.terminalId, shell: result.shell }
+      const receipt = await createAgentTerminal(context, {
+        ...options, purpose: 'worker',
+        environment: { ...options.environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
+      })
       emit({ event: 'bot:terminal-created', payload: { ...receipt, agent: options.agent, cwd: options.cwd, projectId: options.projectId } })
       return receipt
     },
     submit: async (terminalId, data) => (await terminalService(context)).submitTask(terminalOwner, terminalId, data),
-    kill: async (terminalId) => Boolean(await dispatch(context, { id: 'bot', channel: 'terminal:kill', args: [terminalId] })),
+    kill: (terminalId) => terminalService(context).then((service) => service.kill(terminalOwner, terminalId)),
   })
   activeBotControl = context.botControl
   emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
@@ -748,7 +692,7 @@ async function main(): Promise<void> {
     for (const plugin of await Promise.race([context.codingPlugins.list(), timeout])) {
       if (!plugin.ready) unavailablePlugins.add(plugin.id)
     }
-  } catch { unavailablePlugins.add('omp').add('claude').add('codex') }
+  } catch { for (const id of CODING_CLI_IDS) unavailablePlugins.add(id) }
   finally { if (pluginStatusTimeout) clearTimeout(pluginStatusTimeout) }
   await context.store.update((state) => {
     const projects = new Set(state.projects.map(({ id }) => id))

@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 
 import type { TerminalAgent, TerminalExitEvent } from '../../src/types/api'
+import { codingCliAdapter } from './cli-plugins/adapters'
 
 const MAX_BODY_BYTES = 128 * 1024
 
@@ -32,12 +33,6 @@ export interface BotControlOperations {
   create(options: BotTerminalCreate): Promise<{ terminalId: string; shell: string }>
   submit(terminalId: string, data: string): Promise<void> | void
   kill(terminalId: string): Promise<boolean>
-}
-
-export function botSystemPromptArgs(agent: TerminalAgent, prompt: string): string[] {
-  if (agent === 'omp') return [`--append-system-prompt=${prompt}`]
-  if (agent === 'claude') return ['--append-system-prompt', prompt]
-  return ['-c', `developer_instructions=${JSON.stringify(prompt)}`]
 }
 
 function json(response: ServerResponse, status: number, value: unknown): void {
@@ -201,12 +196,12 @@ export class BotControlService {
       }
       if (request.method === 'POST' && url.pathname === '/v1/terminals') {
         const data = await body(request)
-        const agent = data.agent
-        if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') throw new TypeError('Invalid terminal agent')
+        const adapter = codingCliAdapter(data.agent)
+        const agent = adapter.id
         const model = data.model
         if (model !== undefined && (typeof model !== 'string' || !model.trim() || model.length > 256 || hasControlCharacter(model))) throw new TypeError('Invalid model')
         const initialPrompt = data.initialPrompt
-        if (initialPrompt !== undefined && (agent !== 'codex' || typeof initialPrompt !== 'string' || !initialPrompt.trim() || initialPrompt.includes('\0'))) {
+        if (initialPrompt !== undefined && (!adapter.supportsInitialPrompt || typeof initialPrompt !== 'string' || !initialPrompt.trim() || initialPrompt.includes('\0'))) {
           throw new TypeError('Initial prompt is supported only for Codex and must not be empty')
         }
         const workerToken = randomBytes(32).toString('hex')

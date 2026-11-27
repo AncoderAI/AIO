@@ -1,3 +1,5 @@
+import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
+
 type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report'
 
 interface ParsedCommand {
@@ -52,8 +54,8 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
       values.splice(modelIndex, 2)
     }
     const agent = values.shift()
-    if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex') fail('create requires omp, claude, or codex')
-    if (stdin && agent !== 'codex') fail('create --stdin is supported only for Codex')
+    if (!isTerminalAgent(agent)) fail('create requires omp, claude, or codex')
+    if (stdin && !codingCliAdapter(agent).supportsInitialPrompt) fail('create --stdin is supported only for Codex')
     if (values.length) fail('create accepts one agent name')
     return { command, args: { agent, ...(model ? { model } : {}), ...(stdin ? { stdin: true } : {}) }, json }
   }

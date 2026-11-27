@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { BotControlService, botSystemPromptArgs, type BotTerminalCreate } from '../../research/tauri-spike/bot-control'
+import { BotControlService, type BotTerminalCreate } from '../../research/tauri-spike/bot-control'
 
 const active: BotControlService[] = []
 afterEach(async () => { await Promise.all(active.splice(0).map((service) => service.stop())) })
@@ -33,12 +33,6 @@ describe('BotControlService', () => {
     expect(first.env.AIO_BOT_CAPABILITY).not.toBe(second.env.AIO_BOT_CAPABILITY)
     expect((await request(first.env, '/v1/terminals')).status).toBe(200)
     expect((await request(second.env, '/v1/terminals')).status).toBe(200)
-  })
-
-  it('provides a valid system-prompt launch shape for every Bot CLI', () => {
-    expect(botSystemPromptArgs('omp', 'coordinate')).toEqual(['--append-system-prompt=coordinate'])
-    expect(botSystemPromptArgs('claude', 'coordinate')).toEqual(['--append-system-prompt', 'coordinate'])
-    expect(botSystemPromptArgs('codex', 'coordinate')).toEqual(['-c', 'developer_instructions="coordinate"'])
   })
 
   it('scopes worker terminal lifecycle commands to the Bot token', async () => {

@@ -28,6 +28,20 @@ cargo build --locked --manifest-path research/tauri-spike/src-tauri/Cargo.toml -
 
 每次打包请按 [Windows Tauri 打包手册](windows-packaging.md) 执行构建、验收和清理。
 
+## 编程 CLI 插件隔离验证
+
+OMP、Claude Code 和 Codex 是三个独立插件。每次修改任一插件的安装、启动、恢复、终端交互或任务执行逻辑时，运行以下 Windows 验证：
+
+```powershell
+node research/tauri-spike/prepare-workbench.mjs
+$node = (Get-Command node.exe).Source
+$service = (Resolve-Path research/tauri-spike/sidecar/workbench-service.cjs).Path
+$resources = (Resolve-Path research/tauri-spike/sidecar).Path
+& $node research/tauri-spike/verify-cli-plugins.mjs --isolation-only $node $service $resources
+```
+
+矩阵依次卸载并重装三个插件。每一轮都会确认另外两个插件的状态不变、已运行终端继续接收输入、新终端可以启动、新任务可以完成，并确认目标插件重装后恢复终端与任务能力。验证使用隔离的临时配置和 smoke CLI，不读取或修改用户插件状态。Windows CI 会执行同一入口。
+
 准备好上节所需的 Node 和 `node-pty` 资源后，从仓库根目录运行 `powershell -NoProfile -File .\research\tauri-spike\package-windows.ps1`。需要在 PATH 中提供 `7z.exe`。构建会在 `src-tauri/target/release/bundle/nsis/` 同时生成 `AIO_<版本>_<架构>-setup.exe` 和 `AIO_<版本>_<架构>-portable.exe`。
 
 双击绿色版 EXE 即可启动。它会把程序和 Node 终端组件解包到临时目录，在 AIO 退出后清理。应用设置仍保存在 Windows 用户数据目录。系统需要安装 WebView2 Runtime。已生成安装包时，可以用 `-Installer <安装包路径>` 单独生成同一构建的绿色版。旧绿色版正在运行并锁定文件时，新版会以带后缀的文件名生成。

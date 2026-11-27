@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # AIO Bot
 
-Use this skill when the terminal label ends in `_Bot` and AIO asks you to coordinate coding CLIs.
+Use this skill when AIO starts OMP, Claude Code, or Codex as a Bot and asks you to coordinate coding CLIs.
 
 ## Control command
 

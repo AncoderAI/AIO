@@ -1,9 +1,9 @@
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { TerminalAgent } from '../../src/types/api'
 import { CodingCliPluginRegistry } from '../../research/tauri-spike/cli-plugins/registry'
+import type { TerminalAgent } from '../../src/types/api'
 
 const directories: string[] = []
 
@@ -69,7 +69,7 @@ describe('CodingCliPluginRegistry', () => {
 
     const configured = await registry.setExecutable('claude', selected)
     expect(configured.find(({ id }) => id === 'claude')).toMatchObject({
-      executablePath: await stat(selected).then(() => selected),
+      executablePath: await realpath(selected),
       executableVersion: '2.1.321',
       executableSource: 'configured',
     })
@@ -78,7 +78,7 @@ describe('CodingCliPluginRegistry', () => {
 
     const reopened = new CodingCliPluginRegistry(statePath, detect)
     expect((await reopened.list()).find(({ id }) => id === 'claude')).toMatchObject({
-      executablePath: selected,
+      executablePath: await realpath(selected),
       executableSource: 'configured',
     })
     moved = true

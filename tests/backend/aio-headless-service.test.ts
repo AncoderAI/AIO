@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CodingSession } from '../../src/types/coding'
 import type { HeadlessJob, RuntimeInfo } from '../../src/types/api'
+import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
 
 const runningSession = (id = 'coding-session'): CodingSession => ({
@@ -9,6 +10,12 @@ const runningSession = (id = 'coding-session'): CodingSession => ({
 })
 
 describe('headless coding CLI service', () => {
+  it('takes the execution transport from each independent plugin adapter', () => {
+    expect(codingCliAdapter('omp').headless).toEqual({ transport: 'omp-rpc' })
+    expect(codingCliAdapter('claude').headless).toMatchObject({ transport: 'coding-service', provider: 'claude' })
+    expect(codingCliAdapter('codex').headless).toMatchObject({ transport: 'coding-service', provider: 'codex' })
+  })
+
   it('scopes starts to the selected project and publishes a resumable completed job', async () => {
     const events: HeadlessJob[] = []
     const authorize = vi.fn(async (projectId: string, cwd: string) => {
@@ -102,10 +109,7 @@ describe('headless coding CLI service', () => {
     })
     const job = await service.start({ pluginId: 'omp', projectId: 'project-1', cwd: '/project', prompt: 'task' })
     expect(job.resume).toBe('/sessions/one.jsonl')
-    service.onOmpEvent({
-      runtimeId: 'omp-runtime',
-      event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'live answer' } },
-    })
+    service.onPluginTextUpdate('omp-runtime', { kind: 'append', text: 'live answer' })
     expect(service.get(job.id).text).toBe('live answer')
     expect(await service.cancel(job.id)).toBe(true)
     expect(cancelOmp).toHaveBeenCalledWith('omp-runtime')

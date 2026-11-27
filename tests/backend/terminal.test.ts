@@ -112,9 +112,12 @@ describe('TerminalService', () => {
       args: ['-e', program],
       label: 'Codex',
       agent: 'codex',
-      bracketedPasteExpected: true,
-      editorReadyTexts: ['READY'],
-      editorBusyTexts: ['BUSY'],
+      interaction: {
+        bracketedPasteExpected: true,
+        readyTexts: ['READY'],
+        busyTexts: ['BUSY'],
+        formatSubmission: (text, bracketed) => bracketed ? `\x1b[200~${text}\x1b[201~\x1b[C\r` : `${text}\r`,
+      },
     })
     const longTask = '@\n这是一个用于验证 AIO Bot 提交路径的长多行中文请求。\n第一段要求分析终端输入是否真正执行。\n第二段包含较长内容，并保留多个换行。\n第三段要求完整保留头尾符号。\n@\n'
     try {

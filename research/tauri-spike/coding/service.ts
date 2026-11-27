@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
 import type { TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
 import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
+import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
+import type { CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
 
 const MAX_SESSIONS = 200
@@ -26,12 +28,6 @@ interface ActiveTurn {
   cwd: string
 }
 
-interface RunnerPool {
-  close(): Promise<void>
-  closeProject(roots: readonly string[]): Promise<void>
-  taskSummaries(): Map<number, { agent: TerminalAgent; summary: string }>
-}
-
 interface PendingDelta {
   session: StoredSession
   messageIndex: number
@@ -43,19 +39,11 @@ interface PendingDelta {
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
 
 function isProvider(value: unknown): value is CodingProvider {
-  return value === 'codex' || value === 'claude'
+  return isCodingServiceProvider(value)
 }
 
 async function findExecutable(provider: CodingProvider): Promise<string | undefined> {
-  const override = process.env[provider === 'codex' ? 'AIO_CODEX_BINARY' : 'AIO_CLAUDE_BINARY']
-  const executableName = process.platform === 'win32' ? provider + '.exe' : provider
-  const directories = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)
-  const localAppData = process.env.LOCALAPPDATA
-  if (process.platform === 'win32' && localAppData && isAbsolute(localAppData)) {
-    directories.push(join(localAppData, 'Microsoft', 'WinGet', 'Links'))
-    if (provider === 'codex') directories.push(join(localAppData, 'Programs', 'OpenAI', 'Codex', 'bin'))
-  }
-  const candidates = override ? [override] : directories.map((directory) => join(directory, executableName))
+  const candidates = codingServiceAdapter(provider).headless.executableCandidates(process.env, process.platform)
   for (const candidate of candidates) {
     if (!isAbsolute(candidate) || (process.platform === 'win32' && !candidate.toLowerCase().endsWith('.exe'))) continue
     try {
@@ -95,7 +83,7 @@ export class CodingCliService {
   private readonly deltas = new Map<string, PendingDelta>()
   private readonly streamed = new Set<string>()
   private readonly run: Record<CodingProvider, CodingRunner>
-  private readonly pools: RunnerPool[] = []
+  private readonly pools: CodingHeadlessRunnerPool[] = []
   private writeQueue = Promise.resolve()
   private restoreRequest?: Promise<void>
   private closing = false
@@ -109,8 +97,8 @@ export class CodingCliService {
     private readonly publishDelta: (delta: CodingDelta) => void = () => undefined,
     private readonly onCliLaunch?: CodingCliLaunchObserver,
   ) {
-    const lazyRunner = (load: () => Promise<RunnerPool & { run: CodingRunner }>): CodingRunner => {
-      let loading: Promise<RunnerPool & { run: CodingRunner }> | undefined
+    const lazyRunner = (load: () => Promise<CodingHeadlessRunnerPool>): CodingRunner => {
+      let loading: Promise<CodingHeadlessRunnerPool> | undefined
       return async (turn) => {
         loading ??= load().then((pool) => {
           this.pools.push(pool)
@@ -119,10 +107,10 @@ export class CodingCliService {
         return (await loading).run(turn)
       }
     }
-    this.run = run ?? {
-      codex: lazyRunner(async () => (await import('./codex')).createCodexRunner({ onLaunch: this.onCliLaunch })),
-      claude: lazyRunner(async () => (await import('./claude')).createClaudeRunner({ onLaunch: this.onCliLaunch })),
-    }
+    this.run = run ?? Object.fromEntries(CODING_CLI_IDS.filter(isCodingServiceProvider).map((provider) => [
+      provider,
+      lazyRunner(() => codingServiceAdapter(provider).headless.createRunner(this.onCliLaunch)),
+    ])) as Record<CodingProvider, CodingRunner>
   }
 
   async restore(): Promise<void> {
@@ -215,7 +203,7 @@ export class CodingCliService {
     if (Buffer.byteLength(prompt) > MAX_MESSAGE_BYTES) throw new TypeError('Prompt exceeds the 8 MiB message limit')
     const cwd = await this.requireCwd(request.cwd)
     const executable = resolvedExecutable ?? await this.resolveExecutable(provider)
-    if (!executable) throw new Error(provider === 'codex' ? 'Codex CLI is not installed' : 'Claude Code CLI is not installed')
+    if (!executable) throw new Error(codingServiceAdapter(provider).headless.unavailableMessage)
     await this.restore()
     const id = request.sessionId === undefined || request.sessionId === null
       ? randomUUID()

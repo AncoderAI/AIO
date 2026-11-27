@@ -1,0 +1,128 @@
+import { randomUUID } from 'node:crypto'
+import type { Stats } from 'node:fs'
+import { realpath, stat } from 'node:fs/promises'
+import { resolve } from 'node:path'
+
+import type { AgentRpcManager } from '../../../../electron/main/agent-rpc/manager'
+import type { PrimeEventEnvelope } from '../../../../src/types/api'
+import { isRecord } from '../../../../electron/main/validation'
+import type { HeadlessTextUpdate, OmpStartReceipt } from '../../headless-service'
+
+interface OmpSessionMetadata { projectPath: string }
+
+export interface OmpHeadlessOptions {
+  smoke: boolean
+  agents: Pick<AgentRpcManager, 'startUnattended' | 'runPromptWithOutcome' | 'command' | 'stop' | 'has'>
+  requireSessionPath(path: string): Promise<string>
+  summaryReader?: (path: string, stat: Stats) => Promise<OmpSessionMetadata>
+  publishText(runtimeId: string, update: HeadlessTextUpdate): void
+}
+
+function responseText(value: unknown): string {
+  if (!isRecord(value)) return ''
+  for (const key of ['text', 'message', 'content', 'result', 'data']) {
+    const candidate = value[key]
+    if (typeof candidate === 'string') return candidate
+    const nested = responseText(candidate)
+    if (nested) return nested
+  }
+  return ''
+}
+
+export class OmpHeadlessExecution {
+  private readonly smokeCancels = new Map<string, AbortController>()
+
+  constructor(private readonly options: OmpHeadlessOptions) {}
+
+  async start(cwd: string, prompt: string, resume?: string): Promise<OmpStartReceipt> {
+    if (this.options.smoke) return this.startSmoke(cwd, prompt, resume)
+    await this.validateResume(cwd, resume)
+    const runtime = await this.options.agents.startUnattended(
+      { cwd, sessionPath: resume }, undefined, { evictIdle: false },
+    )
+    const done = (async () => {
+      try {
+        const outcome = await this.options.agents.runPromptWithOutcome(runtime.runtimeId, prompt)
+        const response = outcome.kind === 'success'
+          ? await this.options.agents.command(runtime.runtimeId, { type: 'get_last_assistant_text' }).catch(() => ({}))
+          : {}
+        return { outcome, text: responseText(response) }
+      } finally {
+        await this.options.agents.stop(runtime.runtimeId).catch(() => false)
+      }
+    })()
+    return { runtime, done }
+  }
+
+  async cancel(runtimeId: string): Promise<boolean> {
+    const smokeController = this.smokeCancels.get(runtimeId)
+    if (smokeController) { smokeController.abort(); return true }
+    if (!this.options.agents.has(runtimeId)) return false
+    await this.options.agents.command(runtimeId, { type: 'abort' })
+    return true
+  }
+
+  onEvent(envelope: PrimeEventEnvelope): void {
+    const update = decodeTextUpdate(envelope.event)
+    if (update) this.options.publishText(envelope.runtimeId, update)
+  }
+
+  private async validateResume(cwd: string, resume?: string): Promise<void> {
+    if (!resume) return
+    const safePath = await this.options.requireSessionPath(resume)
+    const reader = this.options.summaryReader
+    if (!reader) throw new Error('OMP session metadata reader is unavailable')
+    const metadata = await reader(safePath, await stat(safePath))
+    const sessionCwd = await realpath(resolve(metadata.projectPath)).catch(() => '')
+    if (sessionCwd !== cwd) throw new Error('OMP session belongs to a different project')
+  }
+
+  private startSmoke(cwd: string, prompt: string, resume?: string): OmpStartReceipt {
+    const smokeSessionFile = resolve(cwd, '.aio-smoke-omp.jsonl')
+    if (resume && resolve(resume) !== smokeSessionFile) throw new Error('OMP session belongs to a different project')
+    const runtimeId = randomUUID()
+    const controller = new AbortController()
+    this.smokeCancels.set(runtimeId, controller)
+    const sessionFile = resume ?? smokeSessionFile
+    const runtime = { runtimeId, harness: 'omp' as const, cwd, sessionFile, isStreaming: true }
+    const done = prompt === 'AIO smoke wait for cancel'
+      ? new Promise<Awaited<OmpStartReceipt['done']>>((complete) => {
+          controller.signal.addEventListener('abort', () => complete({
+            outcome: { kind: 'cancelled', message: 'AIO smoke cancelled', runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
+            text: '',
+          }), { once: true })
+        })
+      : prompt === 'AIO smoke stream'
+        ? new Promise<Awaited<OmpStartReceipt['done']>>((complete) => {
+            setTimeout(() => {
+              this.onEvent({ runtimeId, event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'AIO smoke ' } } })
+              setTimeout(() => {
+                this.onEvent({ runtimeId, event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'streamed reply' } } })
+                complete({
+                  outcome: { kind: 'success', runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
+                  text: 'AIO smoke streamed reply',
+                })
+              }, 20)
+            }, 0)
+          })
+        : Promise.resolve({
+            outcome: { kind: 'success' as const, runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
+            text: 'AIO smoke reply: ' + prompt,
+          })
+    void done.finally(() => this.smokeCancels.delete(runtimeId))
+    return { runtime, done }
+  }
+}
+
+function decodeTextUpdate(event: PrimeEventEnvelope['event']): HeadlessTextUpdate | undefined {
+  if (event.type === 'message_update') {
+    const delta = isRecord(event.assistantMessageEvent) ? event.assistantMessageEvent
+      : isRecord(event.delta) ? event.delta : undefined
+    if (delta?.type === 'text_delta' && typeof delta.delta === 'string') return { kind: 'append', text: delta.delta }
+    if (delta?.type === 'text_end' && typeof delta.content === 'string') return { kind: 'replace', text: delta.content }
+  }
+  if (event.type === 'message_end' && isRecord(event.message)
+    && event.message.role === 'assistant' && typeof event.message.content === 'string') {
+    return { kind: 'replace', text: event.message.content }
+  }
+}

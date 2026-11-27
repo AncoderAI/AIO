@@ -3,6 +3,8 @@ import { constants } from 'node:fs'
 import { access, lstat, mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { CodingCliPluginStatus, TerminalAgent } from '../../../src/types/api'
+import { CODING_CLI_IDS as IDS, codingCliAdapter } from './adapters'
+import type { CodingCliExecutableDetection, CodingCliExecutableOptions } from './adapter'
 import claudeManifest from './claude/manifest.json'
 import codexManifest from './codex/manifest.json'
 import ompManifest from './omp/manifest.json'
@@ -10,7 +12,6 @@ import ompManifest from './omp/manifest.json'
 const HOST_API_VERSION = 1
 const STATE_VERSION = 1
 const MAX_STATE_BYTES = 64 * 1024
-const IDS: readonly TerminalAgent[] = ['omp', 'claude', 'codex']
 const ACTIONS = ['install', 'enable', 'disable', 'uninstall'] as const
 type PluginAction = typeof ACTIONS[number]
 
@@ -30,17 +31,10 @@ interface PluginState {
   plugins: Partial<Record<TerminalAgent, { installed: boolean; enabled: boolean; executablePath?: string }>>
 }
 
-export type CodingCliExecutableIssue = 'not-found' | 'invalid-path' | 'cannot-run' | 'script-only' | 'override-invalid'
-export type CodingCliExecutableSource = 'configured' | 'environment' | 'path' | 'windows-path' | 'native' | 'winget' | 'npm'
-export interface CodingCliExecutableDetection {
-  path?: string
-  version?: string
-  issue?: CodingCliExecutableIssue
-  source?: CodingCliExecutableSource
-}
+export type { CodingCliExecutableDetection, CodingCliExecutableIssue, CodingCliExecutableSource } from './adapter'
 type ExecutableDetector = (
   id: TerminalAgent,
-  options?: { refresh?: boolean; explicitPath?: string },
+  options?: CodingCliExecutableOptions,
 ) => Promise<string | null | undefined | CodingCliExecutableDetection>
 type RecordedDetection = CodingCliExecutableDetection & { detailed?: boolean }
 
@@ -144,16 +138,18 @@ export class CodingCliPluginRegistry {
 
   async setExecutable(idValue: unknown, pathValue: unknown): Promise<CodingCliPluginStatus[]> {
     const id = pluginId(idValue)
-    if (id !== 'claude') throw new TypeError('Only the Claude Code executable can be configured')
+    const adapter = codingCliAdapter(id)
+    const policy = adapter.executable
+    if (!policy.configurable) throw new TypeError(`${adapter.label} executable cannot be configured manually`)
     if (pathValue !== null && (typeof pathValue !== 'string' || !pathValue.trim() || pathValue.length > 4096)) {
-      throw new TypeError('Claude Code executable path must be an absolute file path')
+      throw new TypeError(policy.configuredPathMessage)
     }
     return this.serial(async () => {
       const configuredPath = typeof pathValue === 'string' ? pathValue.trim() : undefined
       if (configuredPath) {
         const detection = await this.runDetection(id, { refresh: true, explicitPath: configuredPath })
         if (!detection.path || detection.source !== 'configured') {
-          throw new Error(this.issueMessage(detection.issue))
+          throw new Error(policy.issueMessage(detection.issue))
         }
       }
       const draft = structuredClone(this.state)
@@ -202,9 +198,10 @@ export class CodingCliPluginRegistry {
       if (!plugin?.installed || !await this.installedManifest(id)) throw new Error(`${definition.name} plugin is not installed`)
       if (!plugin.enabled) throw new Error(`${definition.name} plugin is disabled`)
       if (!this.compatible(definition)) throw new Error(`${definition.name} plugin is incompatible with this AIO version`)
-      const executable = id === 'claude'
-        ? await this.detectExecutable(id)
-        : await validatedExecutable(this.executablePaths.get(id)) ?? await this.detectExecutable(id)
+      const policy = codingCliAdapter(id).executable
+      const executable = policy.preferCached
+        ? await validatedExecutable(this.executablePaths.get(id)) ?? await this.detectExecutable(id)
+        : await this.detectExecutable(id)
       if (!executable) throw new Error(`${definition.name} CLI is not installed or configured`)
       return executable
     })
@@ -261,13 +258,6 @@ export class CodingCliPluginRegistry {
     if (detection.path) this.executablePaths.set(id, detection.path)
     else this.executablePaths.delete(id)
     return detection.path
-  }
-
-  private issueMessage(issue: CodingCliExecutableIssue | undefined): string {
-    if (issue === 'invalid-path') return 'The selected Claude Code executable path is invalid'
-    if (issue === 'cannot-run') return 'The selected Claude Code executable could not run --version'
-    if (issue === 'script-only') return 'This Claude Code installation only exposes a launcher script; select claude.exe'
-    return 'Claude Code was not found at the selected path'
   }
 
   private async statuses(refresh = false): Promise<CodingCliPluginStatus[]> {

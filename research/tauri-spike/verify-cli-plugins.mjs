@@ -10,7 +10,9 @@ const local = (path) => fileURLToPath(new URL(path, import.meta.url))
 const defaultSidecar = local('sidecar/')
 const projectsOnly = process.argv.includes('--projects-only')
 const botOnly = process.argv.includes('--bot-only')
-const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).filter((argument) => !['--projects-only', '--bot-only'].includes(argument))
+const isolationOnly = process.argv.includes('--isolation-only')
+const modeArguments = new Set(['--projects-only', '--bot-only', '--isolation-only'])
+const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).filter((argument) => !modeArguments.has(argument))
 const node = nodeArgument ?? (process.platform === 'win32' ? join(defaultSidecar, 'node.exe') : process.execPath)
 const service = serviceArgument ?? join(defaultSidecar, 'workbench-service.cjs')
 const resources = resourceArgument ?? dirname(service)
@@ -206,6 +208,115 @@ async function isolatesDisabledProviderFromReadyProvider() {
   const completed = started.status === 'completed' ? started : await waitForJob(client, started.id, 'completed')
   assert.equal(completed.text, 'AIO smoke reply: provider isolation')
   await client.close()
+}
+
+async function preservesPeerPluginsAcrossEveryPluginLifecycle() {
+  const pluginIds = ['omp', 'claude', 'codex']
+  for (const pluginId of pluginIds) {
+    const client = new WireService({ dataPath: join(profile, `isolation-${pluginId}`) })
+    await installsAllOfficialPluginsInSmokeMode(client)
+    const [project] = await client.request('projects:list-initial', 'omp', true, 10)
+    const peerIds = pluginIds.filter((candidate) => candidate !== pluginId)
+    const originalStatuses = await client.request('coding-plugins:list')
+    const output = (terminalId) => client.events
+      .filter(({ event, payload }) => event === 'terminal:data' && payload.terminalId === terminalId)
+      .map(({ payload }) => payload.data)
+      .join('')
+    const openTerminal = async (agent) => {
+      const terminal = await client.request('terminal:create', {
+        agent, projectId: project.id, cwd: project.primaryFolder,
+      })
+      await waitForEvent(
+        client,
+        () => output(terminal.terminalId).includes(`AIO-TERMINAL-${agent.toUpperCase()}`),
+        `${agent} terminal did not start while testing ${pluginId} isolation`,
+      )
+      return terminal
+    }
+    const existingPeerTerminals = await Promise.all(peerIds.map(openTerminal))
+
+    const uninstalled = await client.request('coding-plugins:set', pluginId, 'uninstall')
+    assert.equal(byId(uninstalled, pluginId).installed, false)
+    await assert.rejects(
+      openTerminal(pluginId),
+      /not installed/i,
+      `${pluginId} should reject new terminals after uninstall`,
+    )
+    await assert.rejects(
+      client.request('headless:start', {
+        pluginId,
+        projectId: project.id,
+        cwd: project.primaryFolder,
+        prompt: `${pluginId} must reject tasks while uninstalled`,
+      }),
+      /not installed/i,
+      `${pluginId} should reject new tasks after uninstall`,
+    )
+
+    for (const [index, peerId] of peerIds.entries()) {
+      assert.deepEqual(
+        byId(uninstalled, peerId),
+        byId(originalStatuses, peerId),
+        `${pluginId} uninstall changed ${peerId} plugin status`,
+      )
+      const marker = `PEER-Windows_NT-${pluginId.toUpperCase()}-${peerId.toUpperCase()}`
+      await client.request(
+        'terminal:input',
+        existingPeerTerminals[index].terminalId,
+        `echo PEER-%OS%-${pluginId.toUpperCase()}-${peerId.toUpperCase()}\r`,
+      )
+      await waitForEvent(
+        client,
+        () => output(existingPeerTerminals[index].terminalId).includes(marker),
+        `${peerId} existing terminal stopped after uninstalling ${pluginId}`,
+      )
+      await openTerminal(peerId)
+      const started = await client.request('headless:start', {
+        pluginId: peerId,
+        projectId: project.id,
+        cwd: project.primaryFolder,
+        prompt: `${pluginId} uninstall must preserve ${peerId}`,
+      })
+      const completed = started.status === 'completed' ? started : await waitForJob(client, started.id, 'completed')
+      assert.equal(completed.status, 'completed')
+      assert.equal(completed.text, `AIO smoke reply: ${pluginId} uninstall must preserve ${peerId}`)
+    }
+
+    const reinstalled = await client.request('coding-plugins:set', pluginId, 'install')
+    assert.equal(byId(reinstalled, pluginId).ready, true)
+    for (const peerId of peerIds) {
+      assert.deepEqual(
+        byId(reinstalled, peerId),
+        byId(originalStatuses, peerId),
+        `${pluginId} reinstall changed ${peerId} plugin status`,
+      )
+    }
+    for (const [index, peerId] of peerIds.entries()) {
+      const marker = `REINSTALLED-Windows_NT-${pluginId.toUpperCase()}-${peerId.toUpperCase()}`
+      await client.request(
+        'terminal:input',
+        existingPeerTerminals[index].terminalId,
+        `echo REINSTALLED-%OS%-${pluginId.toUpperCase()}-${peerId.toUpperCase()}\r`,
+      )
+      await waitForEvent(
+        client,
+        () => output(existingPeerTerminals[index].terminalId).includes(marker),
+        `${peerId} existing terminal stopped after reinstalling ${pluginId}`,
+      )
+    }
+    await openTerminal(pluginId)
+    const restoredJob = await client.request('headless:start', {
+      pluginId,
+      projectId: project.id,
+      cwd: project.primaryFolder,
+      prompt: `${pluginId} reinstalled`,
+    })
+    const restored = restoredJob.status === 'completed' ? restoredJob : await waitForJob(client, restoredJob.id, 'completed')
+    assert.equal(restored.status, 'completed')
+    assert.equal(restored.text, `AIO smoke reply: ${pluginId} reinstalled`)
+    await client.close()
+    process.stdout.write(`${pluginId} plugin lifecycle preserved both peer plugins\n`)
+  }
 }
 
 async function completesAndResumesEveryHeadlessPlugin() {
@@ -480,6 +591,10 @@ async function preservesDormantRestoreEntriesAcrossPluginLifecycle() {
 async function controlsWorkerFromPackagedBotTerminal() {
   const client = new WireService({ dataPath: join(profile, 'bot-control') })
   const [project] = await client.request('projects:list-initial', 'omp', true)
+  await assert.rejects(
+    client.request('terminal:create', { cwd: project.primaryFolder, projectId: project.id, agent: 'codex', model: 'renderer-spoof' }),
+    /model is internal/i,
+  )
   const bot = await client.request('terminal:create', { cwd: project.primaryFolder, projectId: project.id, agent: 'claude', role: 'bot' })
   const output = (id) => client.events.filter(e => e.event === 'terminal:data' && e.payload.terminalId === id).map(e => e.payload.data).join('')
   await waitForEvent(client, () => output(bot.terminalId).includes('AIO-TERMINAL-CLAUDE'), 'Missing Bot PTY')
@@ -512,8 +627,11 @@ async function controlsWorkerFromPackagedBotTerminal() {
 }
 
 try {
-  if (!botOnly) await keepsImportedProjectsBeyondTheRecentLimit()
-  if (botOnly) {
+  if (!botOnly && !isolationOnly) await keepsImportedProjectsBeyondTheRecentLimit()
+  if (isolationOnly) {
+    await preservesPeerPluginsAcrossEveryPluginLifecycle()
+    process.stdout.write('AIO coding CLI plugin isolation matrix passed\n')
+  } else if (botOnly) {
     await controlsWorkerFromPackagedBotTerminal()
     process.stdout.write('AIO packaged Bot CLI created, instructed and closed a worker PTY\n')
   } else if (projectsOnly) {
@@ -524,6 +642,7 @@ try {
     await persistsPluginLifecycleAcrossRestart()
     await supportsProjectsWithNoCodingPlugins()
     await isolatesDisabledProviderFromReadyProvider()
+    await preservesPeerPluginsAcrossEveryPluginLifecycle()
     await completesAndResumesEveryHeadlessPlugin()
     await streamsIncrementalHeadlessUpdates()
     await rejectsForeignResumeTokensAfterColdRestart()
