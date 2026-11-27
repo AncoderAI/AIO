@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
-import { lstat, mkdir, realpath, stat } from 'node:fs/promises'
-import { basename, isAbsolute, parse, resolve } from 'node:path'
+import { lstat, mkdir, readdir, realpath, stat } from 'node:fs/promises'
+import { basename, isAbsolute, parse, relative, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
-import type { AppSettings, HeadlessJob, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import type { AppSettings, HeadlessJob, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
 import type { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
@@ -12,6 +12,7 @@ import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
 import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
 import { GitService, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
+import { CodeReaderService } from '../../electron/main/code-reader'
 import { SessionService } from '../../electron/main/sessions'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
@@ -42,6 +43,7 @@ interface ServiceContext {
   catalog: OmpModelCatalogService
   agents: AgentRpcManager
   git: GitService
+  codeReader: CodeReaderService
   coding: CodingCliService
   codingCliHistory: CodingActivityHistoryService
   launchLedger: CodingCliLaunchLedger
@@ -59,6 +61,9 @@ interface ServiceContext {
 }
 
 const MAX_WIRE_LINE_BYTES = 2 * 1024 * 1024
+const MAX_PROJECT_FILE_ENTRIES = 50_000
+const MAX_PROJECT_DIRECTORY_ENTRIES = 5_000
+const IGNORED_PROJECT_DIRECTORIES = new Set(['.git', 'node_modules', 'vendor', 'out', 'dist', 'build', 'release', 'coverage', '.next', '.venv'])
 const diagnostic = (...values: unknown[]): void => {
   process.stderr.write(values.map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' ') + '\n')
 }
@@ -81,6 +86,54 @@ function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/[\r\n\t]+/g, ' ').slice(0, 500) || 'Unknown service error'
 }
 function unavailable(channel: string): never { throw new Error(channel + ' is not available in the Tauri workbench yet') }
+
+async function visibleProjectChildren(directory: string) {
+  try {
+    const children = await readdir(directory, { withFileTypes: true })
+    return children
+      .filter((entry) => !entry.isSymbolicLink()
+        && (entry.isDirectory() || entry.isFile())
+        && !(entry.isDirectory() && IGNORED_PROJECT_DIRECTORIES.has(entry.name)))
+      .sort((left, right) => Number(right.isDirectory()) - Number(left.isDirectory()) || left.name.localeCompare(right.name))
+  } catch { return null }
+}
+
+function relativeProjectPath(root: string, absolutePath: string): string {
+  const path = relative(root, absolutePath)
+  return process.platform === 'win32' ? path.split('\\').join('/') : path
+}
+
+async function listProjectDirectory(context: ServiceContext, rootValue: unknown, directoryValue: unknown): Promise<ProjectFileListing> {
+  const root = await authorizedCwd(context, requireString(rootValue, 'project root', { min: 1, max: 4_096 }))
+  const directory = await authorizedCwd(context, requireString(directoryValue, 'project directory', { min: 1, max: 4_096 }))
+  if (!isPathWithin(root, directory) && root !== directory) throw new TypeError('directory must be inside project root')
+  const children = await visibleProjectChildren(directory)
+  if (!children) return { entries: [], skipped: 1, truncated: false }
+  const entries: ProjectFileEntry[] = children.slice(0, MAX_PROJECT_DIRECTORY_ENTRIES).map((entry) => ({
+    path: relativeProjectPath(root, resolve(directory, entry.name)),
+    type: entry.isDirectory() ? 'directory' : 'file',
+  }))
+  return { entries, skipped: 0, truncated: children.length > entries.length }
+}
+
+async function listProjectFiles(context: ServiceContext, rootValue: unknown): Promise<ProjectFileListing> {
+  const root = await authorizedCwd(context, requireString(rootValue, 'project root', { min: 1, max: 4_096 }))
+  const entries: ProjectFileEntry[] = []
+  let skipped = 0
+  const visit = async (directory: string): Promise<void> => {
+    if (entries.length >= MAX_PROJECT_FILE_ENTRIES) return
+    const children = await visibleProjectChildren(directory)
+    if (!children) { skipped += 1; return }
+    for (const entry of children) {
+      if (entries.length >= MAX_PROJECT_FILE_ENTRIES) break
+      const absolutePath = resolve(directory, entry.name)
+      entries.push({ path: relativeProjectPath(root, absolutePath), type: entry.isDirectory() ? 'directory' : 'file' })
+      if (entry.isDirectory()) await visit(absolutePath)
+    }
+  }
+  await visit(root)
+  return { entries, skipped, truncated: entries.length >= MAX_PROJECT_FILE_ENTRIES }
+}
 
 async function terminalService(context: ServiceContext): Promise<TerminalService> {
   if (context.terminals) return context.terminals
@@ -375,6 +428,12 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const project = context.store.getLastOpenedProject('omp')
       return project ? [projectRecord(project)] : []
     }
+    case 'projects:list-files': return listProjectFiles(context, first)
+    case 'projects:list-directory': return listProjectDirectory(context, first, second)
+    case 'projects:open-code-file': return context.codeReader.openCodeFile(first, second)
+    case 'projects:read-code-lines': return context.codeReader.readCodeLines(first, second, third)
+    case 'projects:read-code-text': return context.codeReader.readCodeText(first)
+    case 'projects:close-code-file': return context.codeReader.closeCodeFile(first)
     case 'projects:add-selected': return addSelectedProject(context, first)
     case 'projects:touch': {
       const id = requireString(first, 'project id', { min: 1, max: 128 })
@@ -392,6 +451,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       await context.coding.stopForProject(project.folders)
       await context.agents.stopForProjectRoots(project.folders)
       await context.terminals?.killForProjectRoots(project.folders)
+      await context.codeReader.closeForRoots(project.folders)
       return context.store.update((state) => {
         const previousLength = state.projects.length
         state.projects = state.projects.filter((candidate) => candidate.id !== id)
@@ -527,6 +587,12 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     () => store.getSettings().ompApprovalMode === 'inherit' ? undefined : store.getSettings().ompApprovalMode,
   )
   const git = new GitService((cwd) => authorizedCwd(context, cwd))
+  const codeReader = new CodeReaderService(async (rootValue, pathValue) => {
+    const root = await authorizedCwd(context, rootValue)
+    const path = await authorizedCwd(context, pathValue)
+    if (!isPathWithin(root, path) || path === root) throw new TypeError('code file must be inside project root')
+    return { root, path }
+  })
   const smokeRunner = async ({ prompt, nativeId, signal, onDelta }: {
     prompt: string
     nativeId?: string
@@ -608,7 +674,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     publish: (job: HeadlessJob) => emit({ event: 'headless:event', payload: job }),
   })
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, coding, codingCliHistory, launchLedger, codingPlugins, headless, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, coding, codingCliHistory, launchLedger, codingPlugins, headless, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
@@ -670,7 +736,8 @@ async function main(): Promise<void> {
   const backgroundReplies = new Set<Promise<void>>()
   const backgroundReads = new Set([
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
-    'projects:list', 'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable',
+    'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text',
+    'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable',
   ])
   lines.on('line', (line) => {
     queue = queue.then(async () => {
@@ -715,7 +782,7 @@ async function main(): Promise<void> {
       projects,
     })
   }).catch((error) => diagnostic('[workbench-service] terminal restore: ' + errorMessage(error)))
-  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.initialDiscovery, ...backgroundReplies])
+  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.initialDiscovery, ...backgroundReplies])
   await context.botControl?.stop()
   activeBotControl = undefined
   await context.launchLedger.close()

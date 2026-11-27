@@ -10,11 +10,13 @@ import {
   Search,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { codeFileKind } from '@/lib/code-file-kind'
 import { basename } from '@/lib/data'
 import { errorMessage } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
 import type { GitStatus, ProjectFileEntry, ProjectRecord } from '@/types/api'
 import { EmptyState, IconButton } from '../ui'
+import { ReadOnlyCodeViewer } from './ReadOnlyCodeViewer'
 
 export interface FileTreeNode {
   id: string
@@ -41,6 +43,10 @@ export function getFileIcon(filename: string) {
     return <Code2 size={13} />
   }
   return <FileText size={13} />
+}
+
+export function isReadOnlyPreviewFile(filename: string): boolean {
+  return codeFileKind(filename) !== undefined
 }
 
 function compareNodes(a: FileTreeNode, b: FileTreeNode): number {
@@ -296,6 +302,7 @@ export function FilesPanel({
   const [searchError, setSearchError] = useState('')
   const [searchTruncated, setSearchTruncated] = useState(false)
   const loadToken = useRef(0)
+  const [selectedFile, setSelectedFile] = useState<{ root: string; path: string; relativePath: string }>()
 
   const load = async () => {
     const token = ++loadToken.current
@@ -463,6 +470,10 @@ export function FilesPanel({
     )
   }
 
+  if (selectedFile) {
+    return <ReadOnlyCodeViewer root={selectedFile.root} path={selectedFile.path} relativePath={selectedFile.relativePath} onClose={() => setSelectedFile(undefined)} />
+  }
+
   const contentLoading = isSearching ? searchLoading : loading
   const contentError = isSearching ? searchError : error
 
@@ -582,7 +593,11 @@ export function FilesPanel({
                   className="file-tree__item is-file"
                   style={{ paddingLeft: `${8 + node.depth * 14}px` }}
                   title={node.path}
-                  onClick={() => onReveal(node.fullPath)}
+                  onClick={() => {
+                    if (isReadOnlyPreviewFile(node.name) && typeof (window.prime?.projects as { openCodeFile?: unknown } | undefined)?.openCodeFile === 'function') setSelectedFile({ root: node.root, path: node.fullPath, relativePath: node.path })
+                    else onReveal(node.fullPath)
+                  }}
+                  onDoubleClick={() => onReveal(node.fullPath)}
                 >
                   <span className="file-tree__expander-placeholder" />
                   <span className="file-tree__icon">{getFileIcon(node.name)}</span>

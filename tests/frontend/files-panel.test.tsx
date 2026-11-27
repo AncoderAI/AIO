@@ -345,10 +345,8 @@ describe('FilesPanel component', () => {
     expect(agentProgressButton.querySelector('.file-tree__name')?.textContent).toBe('AgentProgress.tsx')
     expect(agentProgressButton.style.paddingLeft).toBe('50px') // depth 3
 
-    // Clicking file reveals file
-    act(() => {
-      agentProgressButton.click()
-    })
+    // Double clicking file reveals it in the system file manager. A single click is reserved for preview.
+    act(() => agentProgressButton.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })))
     expect(onReveal).toHaveBeenCalledWith('/workspace/test-project/src/components/chat/AgentProgress.tsx')
 
     // Double clicking folder reveals folder
@@ -356,6 +354,105 @@ describe('FilesPanel component', () => {
       componentsButton.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
     })
     expect(onReveal).toHaveBeenCalledWith('/workspace/test-project/src/components')
+  })
+
+  it('opens a read-only range viewer and closes its backend handle', async () => {
+    const listDirectory = makeListDirectory(sampleEntries)
+    const openCodeFile = vi.fn(async () => ({ id: 'file-1', fileName: 'package.json', byteLength: 40, totalLines: 3, kind: 'json' as const }))
+    const readCodeLines = vi.fn(async () => ({ start: 0, lines: ['x'.repeat(5_000), '  "name": "test"', '}'] }))
+    const closeCodeFile = vi.fn(async () => undefined)
+    const readCodeText = vi.fn(async () => '{"name":"test"}')
+    Object.defineProperty(window, 'prime', {
+      configurable: true,
+      value: { projects: { listDirectory, openCodeFile, readCodeLines, closeCodeFile, readCodeText } },
+    })
+
+    await act(async () => {
+      root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
+      await flush()
+    })
+    await act(async () => {
+      findTreeItem(container, 'package.json').click()
+      await flush()
+    })
+
+    expect(openCodeFile).toHaveBeenCalledWith('/workspace/test-project', '/workspace/test-project/package.json')
+    expect(readCodeLines).toHaveBeenCalledWith('file-1', 0, 96)
+    expect(container.querySelector('[data-testid="read-only-code-viewer"][data-ready="true"]')).not.toBeNull()
+    expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('"name": "test"')
+    expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('904 columns omitted')
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-viewer-mode="preview"]')!.click()
+      await flush()
+    })
+    expect(container.querySelector('.code-viewer__json')?.textContent).toContain('"name": "test"')
+
+    await act(async () => container.querySelector<HTMLButtonElement>('.code-viewer__toolbar button')!.click())
+    expect(closeCodeFile).toHaveBeenCalledWith('file-1')
+  })
+
+  it('renders Markdown without loading images or creating network links', async () => {
+    const listDirectory = makeListDirectory(sampleEntries)
+    const markdown = '# Guide\n\n[external](https://example.test)\n\n![image](https://example.test/image.png)\n\n<img src="https://example.test/raw.png">'
+    Object.defineProperty(window, 'prime', {
+      configurable: true,
+      value: { projects: {
+        listDirectory,
+        openCodeFile: vi.fn(async () => ({ id: 'readme', fileName: 'README.md', byteLength: markdown.length, totalLines: 7, kind: 'markdown' as const })),
+        readCodeLines: vi.fn(async () => ({ start: 0, lines: markdown.split('\n') })),
+        readCodeText: vi.fn(async () => markdown),
+        closeCodeFile: vi.fn(async () => undefined),
+      } },
+    })
+    await act(async () => {
+      root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
+      await flush()
+    })
+    await act(async () => {
+      findTreeItem(container, 'README.md').click()
+      await flush()
+    })
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-viewer-mode="preview"]')!.click()
+      await flush()
+    })
+
+    const preview = container.querySelector('.code-viewer__document')!
+    expect(preview.textContent).toContain('Guide')
+    expect(preview.textContent).toContain('external')
+    expect(preview.querySelector('img')).toBeNull()
+    expect(preview.querySelector('a')).toBeNull()
+  })
+
+  it('does not load a Markdown rendered preview above the conservative memory cap', async () => {
+    const listDirectory = makeListDirectory(sampleEntries)
+    const readCodeText = vi.fn(async () => '# should not be read')
+    Object.defineProperty(window, 'prime', {
+      configurable: true,
+      value: { projects: {
+        listDirectory,
+        openCodeFile: vi.fn(async () => ({ id: 'large-readme', fileName: 'README.md', byteLength: 17 * 1024, totalLines: 600, kind: 'markdown' as const })),
+        readCodeLines: vi.fn(async () => ({ start: 0, lines: ['# Guide'] })),
+        readCodeText,
+        closeCodeFile: vi.fn(async () => undefined),
+      } },
+    })
+    await act(async () => {
+      root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
+      await flush()
+    })
+    await act(async () => {
+      findTreeItem(container, 'README.md').click()
+      await flush()
+    })
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-viewer-mode="preview"]')!.click()
+      await flush()
+    })
+
+    expect(readCodeText).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('16 KiB for Markdown')
   })
 
   it('does not refetch a folder that is collapsed and re-expanded', async () => {

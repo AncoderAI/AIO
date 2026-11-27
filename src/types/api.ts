@@ -408,6 +408,15 @@ export interface ExtensionInstallInput {
 
 export interface ProjectFileEntry { path: string; type: 'file' | 'directory' }
 export interface ProjectFileListing { entries: ProjectFileEntry[]; skipped: number; truncated: boolean }
+export type CodeFileKind = 'source' | 'markdown' | 'json'
+export interface CodeFileHandle {
+  id: string
+  fileName: string
+  byteLength: number
+  totalLines: number
+  kind: CodeFileKind
+}
+export interface CodeLinePage { start: number; lines: string[] }
 
 export interface GitWorktree {
   path: string
@@ -830,6 +839,10 @@ export interface PrimeWorkApi {
     listInitial?(harness?: HarnessId, currentOnly?: boolean, recentLimit?: number): Promise<ProjectRecord[]>
     listFiles(root: string, harness?: HarnessId): Promise<ProjectFileListing>
     listDirectory(root: string, directory: string, harness?: HarnessId): Promise<ProjectFileListing>
+    openCodeFile?(root: string, path: string, harness?: HarnessId): Promise<CodeFileHandle>
+    readCodeLines?(id: string, start: number, count: number): Promise<CodeLinePage>
+    readCodeText?(id: string): Promise<string>
+    closeCodeFile?(id: string): Promise<void>
     listWorktrees(cwd: string, harness?: HarnessId): Promise<GitWorktree[]>
     openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>
     createWorktree(cwd: string, branch: string, harness?: HarnessId): Promise<ProjectRecord | null>
