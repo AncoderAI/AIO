@@ -2,8 +2,9 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { I18nProvider } from '../../src/lib/i18n'
 import { SkillsPage } from '../../src/pages/SkillsPage'
-import type { SkillDocument, SkillRecord } from '../../src/types/api'
+import type { LocalePreference, SkillDocument, SkillRecord } from '../../src/types/api'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -26,8 +27,8 @@ describe('SkillsPage', () => {
   })
   afterEach(() => { act(() => root.unmount()); container.remove() })
 
-  const render = (props: Partial<Parameters<typeof SkillsPage>[0]> = {}) => act(async () => {
-    root.render(<SkillsPage
+  const render = (props: Partial<Parameters<typeof SkillsPage>[0]> = {}, preference: LocalePreference = 'en') => act(async () => {
+    root.render(<I18nProvider preference={preference}><SkillsPage
       harness="omp"
       skills={props.skills ?? []}
       warnings={props.warnings ?? []}
@@ -35,7 +36,7 @@ describe('SkillsPage', () => {
       onRefresh={props.onRefresh ?? (async () => undefined)}
       onReveal={props.onReveal ?? (() => undefined)}
       onReadDocument={props.onReadDocument ?? (async () => ({ frontmatter: {}, body: '', truncated: false, baseDir: '', files: [] }))}
-    />)
+    /></I18nProvider>)
   })
 
   it('groups skills by location and hides non-skill capabilities', async () => {
@@ -96,6 +97,14 @@ describe('SkillsPage', () => {
     await render({ skills: [] })
     expect(container.textContent).toContain('No skills found')
     expect(container.textContent).toContain('Generate skill')
+  })
+
+  it('localizes the skill generation form in Simplified Chinese', async () => {
+    await render({}, 'zh-CN')
+    const generate = [...container.querySelectorAll('button')].find((button) => button.textContent?.trim() === '生成技能')!
+    await act(async () => generate.click())
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('这个技能应该完成什么？')
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('启动技能任务')
   })
 
   it('opens a skill detail with frontmatter, body, nested-skill warning, and reveal action', async () => {

@@ -9,6 +9,12 @@ describe('i18n', () => {
     expect(resolveLocale('system', ['fr-FR', 'zh-SG'])).toBe('zh-CN')
   })
 
+  it('uses the first supported system language', () => {
+    expect(resolveLocale('system', ['en-US', 'zh-CN'])).toBe('en')
+    expect(resolveLocale('system', ['zh-CN', 'en-US'])).toBe('zh-CN')
+    expect(resolveLocale('system', ['fr-FR'])).toBe('en')
+  })
+
   it('honors an explicit locale preference over the system locale', () => {
     expect(resolveLocale('en', ['zh-CN'])).toBe('en')
     expect(resolveLocale('zh-CN', ['en-US'])).toBe('zh-CN')

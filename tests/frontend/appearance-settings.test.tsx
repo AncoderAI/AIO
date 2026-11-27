@@ -21,6 +21,37 @@ describe('AppearanceSettings', () => {
   afterEach(() => {
     act(() => root.unmount())
     container.remove()
+    vi.restoreAllMocks()
+  })
+
+  it('follows system language changes and retains explicit language selections', () => {
+    const languages = vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['en-US', 'zh-CN'])
+    const update = vi.fn()
+    const render = (locale = DEFAULT_SETTINGS.locale) => {
+      act(() => root.render(
+        <I18nProvider preference={locale}>
+          <AppearanceSettings settings={{ ...DEFAULT_SETTINGS, locale }} onUpdate={update} />
+        </I18nProvider>,
+      ))
+    }
+    const changeSystemLanguage = (systemLanguage: string) => {
+      languages.mockReturnValue([systemLanguage])
+      act(() => window.dispatchEvent(new Event('languagechange')))
+    }
+
+    render()
+    expect(container.querySelector<HTMLSelectElement>('select')?.value).toBe('system')
+    expect(container.querySelector('h1')?.textContent).toBe('Appearance')
+
+    changeSystemLanguage('zh-CN')
+    expect(container.querySelector('h1')?.textContent).toBe('外观')
+    expect(document.documentElement.lang).toBe('zh-CN')
+
+    render('en')
+    changeSystemLanguage('zh-CN')
+    expect(container.querySelector('h1')?.textContent).toBe('Appearance')
+    expect(document.documentElement.lang).toBe('en')
+    expect(update).not.toHaveBeenCalled()
   })
 
   it('selects Dark by default and lets the user switch to Light', () => {

@@ -119,7 +119,7 @@ function SkillDetailModal({ skill, onClose, onReveal, onReadDocument, onImprove 
   const nestedWarnings = document?.files.filter((file) => file.hasNestedSkill) ?? []
 
   return (
-    <Modal title={skill.name} onClose={onClose} footer={<>{skill.path ? <button type="button" className="button" onClick={() => onReveal(skill.path!)}><FolderOpen size={13}/> {t('page.skills.detail.reveal')}</button> : null}<button type="button" className="button button--primary" onClick={() => { void onImprove().then(onClose).catch((thrown) => setError(thrown instanceof Error ? thrown.message : t('page.skills.detail.readError'))) }}>Improve this skill</button></>}>
+    <Modal title={skill.name} onClose={onClose} footer={<>{skill.path ? <button type="button" className="button" onClick={() => onReveal(skill.path!)}><FolderOpen size={13}/> {t('page.skills.detail.reveal')}</button> : null}<button type="button" className="button button--primary" onClick={() => { void onImprove().then(onClose).catch((thrown) => setError(thrown instanceof Error ? thrown.message : t('page.skills.detail.readError'))) }}>{t('skillRun.improve')}</button></>}>
       {loading ? <p className="settings-empty">{t('common.loading')}</p>
         : error ? <p className="page-inline-error" role="alert"><AlertTriangle size={13}/> {error}</p>
         : document ? (

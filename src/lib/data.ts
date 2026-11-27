@@ -9,7 +9,7 @@ import type {
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
-  locale: 'zh-CN',
+  locale: 'system',
   interfaceFontScale: 110,
   activeHarness: 'omp',
   ompApprovalMode: 'inherit',

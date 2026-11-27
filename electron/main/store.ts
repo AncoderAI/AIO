@@ -122,7 +122,7 @@ export function defaultSettings(): AppSettings {
     : (process.env.SHELL?.startsWith('/') ? process.env.SHELL : '/bin/zsh')
   return {
     theme: 'dark',
-    locale: 'zh-CN',
+    locale: 'system',
     interfaceFontScale: 110,
     sidebarOpen: true,
     inspectorOpen: false,

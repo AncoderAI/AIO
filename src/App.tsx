@@ -15,7 +15,7 @@ import { createAppKeydownHandler, isOverlayOpen } from '@/lib/app-shortcuts'
 import { detectRendererPlatform } from '@/lib/platform-shortcuts'
 import { readClearedAttention, sessionCompanionNotificationSignature } from '@/app/session-attention'
 import { errorMessage } from '@/lib/errors'
-import { I18nProvider, resolveLocale, translate, useI18n, type MessageKey } from '@/lib/i18n'
+import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
 import { openExternalUrl, revealPath } from '@/lib/desktop-actions'
 import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
 import { SAMPLE_GIT, SAMPLE_PROJECTS, SAMPLE_SESSIONS, SAMPLE_SKILLS, SAMPLE_TRANSCRIPT } from '@/lib/data'
@@ -211,7 +211,7 @@ export default function App() {
   // App itself renders I18nProvider rather than living beneath it, so its own
   // callbacks translate directly against the resolved locale instead of
   // reading useI18n() (which would otherwise see only the context default).
-  const locale = resolveLocale(settingsState.settings.locale)
+  const locale = useResolvedLocale(settingsState.settings.locale)
   const t = useCallback<Translate>((key, values) => translate(locale, key, values), [locale])
   const activeHarness = settingsState.settings.activeHarness
   const selectHarness = useCallback((harness: HarnessId) => {

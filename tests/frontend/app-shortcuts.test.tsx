@@ -24,6 +24,7 @@ vi.mock('@xterm/xterm', () => ({
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 beforeEach(() => {
+  vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['zh-CN'])
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
     value: () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }),

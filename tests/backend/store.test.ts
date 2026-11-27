@@ -57,12 +57,13 @@ describe('JsonStateStore', () => {
   it('defaults, persists, and validates the locale preference', async () => {
     const dir = makeDirectory()
     const path = join(dir, 'state.json')
+    expect(new JsonStateStore(path).getSettings().locale).toBe('system')
     const settings = { ...defaultSettings(), locale: 'zh-CN' as const }
     writeFileSync(path, JSON.stringify({ version: 4, projects: [], settings, archivedSessions: [], dismissedProjectPaths: [], schedules: [] }))
     expect(new JsonStateStore(path).getSettings().locale).toBe('zh-CN')
 
     writeFileSync(path, JSON.stringify({ version: 4, projects: [], settings: { ...settings, locale: 'fr' }, archivedSessions: [], dismissedProjectPaths: [], schedules: [] }))
-    expect(new JsonStateStore(path).getSettings().locale).toBe('zh-CN')
+    expect(new JsonStateStore(path).getSettings().locale).toBe('system')
   })
 
   it('serializes concurrent updates without losing data', async () => {

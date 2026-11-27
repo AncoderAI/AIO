@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react'
 import type { LocalePreference } from '@/types/api'
 
 type Message = string | { one: string; other: string }
@@ -295,6 +295,39 @@ const englishCatalog = {
   'page.skills.detail.noFile': 'This skill has no readable file on disk.',
   'page.skills.detail.readError': 'Could not read this skill.',
   'page.skills.detail.reveal': 'Reveal in file manager',
+  'skillRun.improve': 'Improve this skill',
+  'skillRun.generate': 'Generate skill',
+  'skillRun.generateTitle': 'Generate a skill',
+  'skillRun.improveTitle': 'Improve {name}',
+  'skillRun.improveObjective': 'Improve the {name} skill.',
+  'skillRun.title': 'Skill run',
+  'skillRun.draftReady': 'Skill draft ready for review',
+  'skillRun.running': 'Generating and verifying a skill',
+  'skillRun.samplesPassed': '{passed}/{total} acceptance samples passed',
+  'skillRun.candidateProgress': 'Candidate {current}/{maximum}',
+  'skillRun.spend': 'Known spend ${cost}',
+  'skillRun.unpriced': 'Some usage is unpriced',
+  'skillRun.stop': 'Stop',
+  'skillRun.viewReport': 'View report',
+  'skillRun.installDraft': 'Install draft',
+  'skillRun.reportTitle': 'Skill verification report',
+  'skillRun.candidate': 'Candidate {number}',
+  'skillRun.staticPassed': 'Static checks passed.',
+  'skillRun.readReportError': 'Could not read the verification report.',
+  'skillRun.startError': 'Could not start the skill run.',
+  'skillRun.starting': 'Starting…',
+  'skillRun.start': 'Start skill run',
+  'skillRun.description': 'AIO will create a draft, test it against fixed acceptance samples, and preserve the original skill.',
+  'skillRun.objective': 'What should this skill do?',
+  'skillRun.objectivePlaceholder': 'Describe the users, outcomes, constraints, and tools the skill needs.',
+  'skillRun.examples': 'Real examples (optional, one per line)',
+  'skillRun.examplesPlaceholder': 'Add an input the skill must handle',
+  'skillRun.maxCost': 'Maximum spend (USD)',
+  'skillRun.maxCostHint': 'Default $10. Usage without pricing appears in the report and the task can continue.',
+  'skillRun.advanced': 'Advanced settings',
+  'skillRun.hideAdvanced': 'Hide advanced settings',
+  'skillRun.maxMinutes': 'Maximum running time (minutes)',
+  'skillRun.maxCandidates': 'Maximum candidate versions',
   'page.skills.detail.description': 'Description',
   'page.skills.detail.globs': 'Globs',
   'page.skills.detail.alwaysApply': 'Always apply',
@@ -1274,6 +1307,39 @@ const simplifiedChineseCatalog: Partial<Record<MessageKey, Message>> = {
   'page.skills.detail.noFile': '此技能在磁盘上没有可读取的文件。',
   'page.skills.detail.readError': '无法读取此技能。',
   'page.skills.detail.reveal': '在文件管理器中显示',
+  'skillRun.improve': '改进此技能',
+  'skillRun.generate': '生成技能',
+  'skillRun.generateTitle': '生成技能',
+  'skillRun.improveTitle': '改进 {name}',
+  'skillRun.improveObjective': '改进 {name} 技能。',
+  'skillRun.title': '技能任务',
+  'skillRun.draftReady': '技能草稿可以审阅了',
+  'skillRun.running': '正在生成并验证技能',
+  'skillRun.samplesPassed': '通过 {passed}/{total} 个验收样本',
+  'skillRun.candidateProgress': '候选版本 {current}/{maximum}',
+  'skillRun.spend': '已知费用 ${cost}',
+  'skillRun.unpriced': '部分用量暂无价格',
+  'skillRun.stop': '停止',
+  'skillRun.viewReport': '查看报告',
+  'skillRun.installDraft': '安装草稿',
+  'skillRun.reportTitle': '技能验证报告',
+  'skillRun.candidate': '候选版本 {number}',
+  'skillRun.staticPassed': '静态检查已通过。',
+  'skillRun.readReportError': '无法读取验证报告。',
+  'skillRun.startError': '无法启动技能任务。',
+  'skillRun.starting': '正在启动…',
+  'skillRun.start': '启动技能任务',
+  'skillRun.description': 'AIO 会生成草稿，用固定的验收样本进行验证，并保留原技能。',
+  'skillRun.objective': '这个技能应该完成什么？',
+  'skillRun.objectivePlaceholder': '描述目标用户、预期结果、约束和所需工具。',
+  'skillRun.examples': '真实示例（可选，每行一个）',
+  'skillRun.examplesPlaceholder': '添加一条技能需要处理的输入',
+  'skillRun.maxCost': '费用上限（美元）',
+  'skillRun.maxCostHint': '默认 10 美元。暂无价格的用量会列在报告中，任务可继续运行。',
+  'skillRun.advanced': '高级设置',
+  'skillRun.hideAdvanced': '隐藏高级设置',
+  'skillRun.maxMinutes': '最长运行时间（分钟）',
+  'skillRun.maxCandidates': '候选版本数上限',
   'page.skills.detail.description': '描述',
   'page.skills.detail.globs': 'Globs',
   'page.skills.detail.alwaysApply': '始终应用',
@@ -1968,9 +2034,24 @@ export function resolveLocale(preference: LocalePreference, languages: readonly 
   if (preference !== 'system') return preference
   for (const language of languages) {
     const normalized = language.toLowerCase()
+    if (normalized === 'en' || normalized.startsWith('en-')) return 'en'
     if (normalized === 'zh' || normalized === 'zh-cn' || normalized === 'zh-sg' || normalized === 'zh-hans' || normalized.startsWith('zh-hans-')) return 'zh-CN'
   }
   return 'en'
+}
+
+function subscribeToLanguageChange(listener: () => void): () => void {
+  if (typeof window === 'undefined') return () => {}
+  window.addEventListener('languagechange', listener)
+  return () => window.removeEventListener('languagechange', listener)
+}
+
+export function useResolvedLocale(preference: LocalePreference): ResolvedLocale {
+  return useSyncExternalStore(
+    subscribeToLanguageChange,
+    () => resolveLocale(preference),
+    () => resolveLocale(preference, []),
+  )
 }
 
 export function translate(locale: ResolvedLocale, key: MessageKey, values: MessageValues = {}): string {
@@ -1990,7 +2071,7 @@ interface I18nContextValue {
 const I18nContext = createContext<I18nContextValue>({ locale: 'en', t: (key, values) => translate('en', key, values) })
 
 export function I18nProvider({ preference, children }: { preference: LocalePreference; children: ReactNode }) {
-  const locale = resolveLocale(preference)
+  const locale = useResolvedLocale(preference)
   const value = useMemo<I18nContextValue>(() => ({ locale, t: (key, values) => translate(locale, key, values) }), [locale])
   useEffect(() => {
     document.documentElement.lang = locale

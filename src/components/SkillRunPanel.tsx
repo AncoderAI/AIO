@@ -1,5 +1,6 @@
 import { CheckCircle2, CircleStop, FileCheck2, LoaderCircle, Sparkles } from 'lucide-react'
 import { useState } from 'react'
+import { useI18n } from '@/lib/i18n'
 import type { SkillRecord, SkillRunReport, SkillRunSnapshot, SkillRunStartOptions } from '@/types/api'
 import { Modal } from './ui'
 
@@ -14,8 +15,9 @@ interface SkillRunPanelProps {
 }
 
 export function SkillRunPanel({ snapshot, sourceSkill, onStart, onStop, onContinue, onInstall, onReport }: SkillRunPanelProps) {
+  const { t } = useI18n()
   const [open, setOpen] = useState(false)
-  const [objective, setObjective] = useState(sourceSkill ? `Improve the ${sourceSkill.name} skill.` : '')
+  const [objective, setObjective] = useState(sourceSkill ? t('skillRun.improveObjective', { name: sourceSkill.name }) : '')
   const [examples, setExamples] = useState('')
   const [budget, setBudget] = useState('120')
   const [cost, setCost] = useState('10')
@@ -39,37 +41,37 @@ export function SkillRunPanel({ snapshot, sourceSkill, onStart, onStop, onContin
         maxCostUsd: cost.trim() ? Number.parseFloat(cost) : null,
       })
       setOpen(false)
-    } catch (thrown) { setError(thrown instanceof Error ? thrown.message : 'Could not start the skill run.') }
+    } catch (thrown) { setError(thrown instanceof Error ? thrown.message : t('skillRun.startError')) }
     finally { setBusy(false) }
   }
   if (snapshot) return <>
     <section className="skill-run-card" aria-live="polite">
-      <div><span className="eyebrow">Skill run</span><h2>{snapshot.stopReason ? 'Skill draft ready for review' : 'Generating and verifying a skill'}</h2>
-        <p>{snapshot.message ?? `${snapshot.samplesPassed}/${snapshot.samplesTotal} acceptance samples passed`} · candidate {snapshot.candidate}/{snapshot.maxCandidates}</p>
-        <small>Known spend ${snapshot.costUsd.toFixed(2)}{snapshot.unpricedRequests ? ' · some usage is unpriced' : ''}</small>
+      <div><span className="eyebrow">{t('skillRun.title')}</span><h2>{t(snapshot.stopReason ? 'skillRun.draftReady' : 'skillRun.running')}</h2>
+        <p>{snapshot.message ?? t('skillRun.samplesPassed', { passed: snapshot.samplesPassed, total: snapshot.samplesTotal })} · {t('skillRun.candidateProgress', { current: snapshot.candidate, maximum: snapshot.maxCandidates })}</p>
+        <small>{t('skillRun.spend', { cost: snapshot.costUsd.toFixed(2) })}{snapshot.unpricedRequests ? ` · ${t('skillRun.unpriced')}` : ''}</small>
       </div>
       <div className="skill-run-card__actions">
-        {running ? <button type="button" className="button" onClick={() => void onStop()}><CircleStop size={13}/> Stop</button> : null}
-        <button type="button" className="button" onClick={() => { void onReport(snapshot.runId).then(setReport).catch((thrown) => setError(thrown instanceof Error ? thrown.message : 'Could not read the verification report.')) }}>View report</button>
-        {snapshot.stopReason === 'completed' ? <button type="button" className="button button--primary" onClick={() => void onInstall(snapshot.runId)}><CheckCircle2 size={13}/> Install draft</button> : null}
-        {snapshot.stopReason && snapshot.stopReason !== 'completed' ? <button type="button" className="button" onClick={() => void onContinue(snapshot.runId)}><LoaderCircle size={13}/> Continue</button> : null}
+        {running ? <button type="button" className="button" onClick={() => void onStop()}><CircleStop size={13}/> {t('skillRun.stop')}</button> : null}
+        <button type="button" className="button" onClick={() => { void onReport(snapshot.runId).then(setReport).catch((thrown) => setError(thrown instanceof Error ? thrown.message : t('skillRun.readReportError'))) }}>{t('skillRun.viewReport')}</button>
+        {snapshot.stopReason === 'completed' ? <button type="button" className="button button--primary" onClick={() => void onInstall(snapshot.runId)}><CheckCircle2 size={13}/> {t('skillRun.installDraft')}</button> : null}
+        {snapshot.stopReason && snapshot.stopReason !== 'completed' ? <button type="button" className="button" onClick={() => void onContinue(snapshot.runId)}><LoaderCircle size={13}/> {t('common.continue')}</button> : null}
       </div>
     </section>
-    {report ? <Modal title="Skill verification report" onClose={() => setReport(null)}><div className="skill-run-form"><p>Candidate {report.candidate} · ${report.costUsd.toFixed(2)} known spend</p><p>{report.staticCheck.passed ? 'Static checks passed.' : report.staticCheck.issues.join('; ')}</p>{report.evidence.map((entry) => <p key={entry.sampleId}><strong>{entry.sampleId}: {entry.status}</strong><br/>{entry.summary}</p>)}</div></Modal> : null}
+    {report ? <Modal title={t('skillRun.reportTitle')} onClose={() => setReport(null)}><div className="skill-run-form"><p>{t('skillRun.candidate', { number: report.candidate })} · {t('skillRun.spend', { cost: report.costUsd.toFixed(2) })}</p><p>{report.staticCheck.passed ? t('skillRun.staticPassed') : report.staticCheck.issues.join('; ')}</p>{report.evidence.map((entry) => <p key={entry.sampleId}><strong>{entry.sampleId}: {entry.status}</strong><br/>{entry.summary}</p>)}</div></Modal> : null}
   </>
   return <>
-    <button type="button" className="button button--primary" onClick={() => setOpen(true)}><Sparkles size={13}/> {sourceSkill ? 'Improve this skill' : 'Generate skill'}</button>
-    {open ? <Modal title={sourceSkill ? `Improve ${sourceSkill.name}` : 'Generate a skill'} onClose={() => { if (!busy) setOpen(false) }} footer={<>
-      <button type="button" className="button" disabled={busy} onClick={() => setOpen(false)}>Cancel</button>
-      <button type="button" className="button button--primary" disabled={busy || !objective.trim()} onClick={() => void start()}>{busy ? 'Starting…' : 'Start skill run'}</button>
+    <button type="button" className="button button--primary" onClick={() => setOpen(true)}><Sparkles size={13}/> {t(sourceSkill ? 'skillRun.improve' : 'skillRun.generate')}</button>
+    {open ? <Modal title={sourceSkill ? t('skillRun.improveTitle', { name: sourceSkill.name }) : t('skillRun.generateTitle')} onClose={() => { if (!busy) setOpen(false) }} footer={<>
+      <button type="button" className="button" disabled={busy} onClick={() => setOpen(false)}>{t('common.cancel')}</button>
+      <button type="button" className="button button--primary" disabled={busy || !objective.trim()} onClick={() => void start()}>{t(busy ? 'skillRun.starting' : 'skillRun.start')}</button>
     </>}>
       <div className="skill-run-form">
-        <p>AIO will create a draft, test it against fixed acceptance samples, and keep the original skill unchanged.</p>
-        <label className="field"><span>What should this skill do?</span><textarea autoFocus value={objective} onChange={(event) => setObjective(event.target.value)} rows={5} placeholder="Describe the users, outcomes, constraints, and tools the skill needs." /></label>
-        <label className="field"><span>Real examples (optional, one per line)</span><textarea value={examples} onChange={(event) => setExamples(event.target.value)} rows={3} placeholder="Add an input the skill must handle" /></label>
-        <label className="field"><span>Maximum spend (USD)</span><input type="number" min="0" step="1" value={cost} onChange={(event) => setCost(event.target.value)} /><small>Default $10. Unpriced model usage is shown but does not stop the task.</small></label>
-        <button type="button" className="button button--quiet" onClick={() => setAdvanced((value) => !value)}><FileCheck2 size={13}/> {advanced ? 'Hide advanced settings' : 'Advanced settings'}</button>
-        {advanced ? <><label className="field"><span>Maximum running time (minutes)</span><input type="number" min="5" max="720" value={budget} onChange={(event) => setBudget(event.target.value)} /></label><label className="field"><span>Maximum candidate versions</span><input type="number" min="1" max="50" value={candidates} onChange={(event) => setCandidates(event.target.value)} /></label></> : null}
+        <p>{t('skillRun.description')}</p>
+        <label className="field"><span>{t('skillRun.objective')}</span><textarea autoFocus value={objective} onChange={(event) => setObjective(event.target.value)} rows={5} placeholder={t('skillRun.objectivePlaceholder')} /></label>
+        <label className="field"><span>{t('skillRun.examples')}</span><textarea value={examples} onChange={(event) => setExamples(event.target.value)} rows={3} placeholder={t('skillRun.examplesPlaceholder')} /></label>
+        <label className="field"><span>{t('skillRun.maxCost')}</span><input type="number" min="0" step="1" value={cost} onChange={(event) => setCost(event.target.value)} /><small>{t('skillRun.maxCostHint')}</small></label>
+        <button type="button" className="button button--quiet" onClick={() => setAdvanced((value) => !value)}><FileCheck2 size={13}/> {t(advanced ? 'skillRun.hideAdvanced' : 'skillRun.advanced')}</button>
+        {advanced ? <><label className="field"><span>{t('skillRun.maxMinutes')}</span><input type="number" min="5" max="720" value={budget} onChange={(event) => setBudget(event.target.value)} /></label><label className="field"><span>{t('skillRun.maxCandidates')}</span><input type="number" min="1" max="50" value={candidates} onChange={(event) => setCandidates(event.target.value)} /></label></> : null}
         {error ? <p className="page-inline-error" role="alert">{error}</p> : null}
       </div>
     </Modal> : null}
