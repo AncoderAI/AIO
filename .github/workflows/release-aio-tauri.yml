@@ -163,8 +163,6 @@ jobs:
           test -n "$app"
           codesign --verify --deep --strict "$app"
           node research/tauri-spike/verify-macos-package.mjs "$app"
-          hdiutil detach "$mount"
-          trap - EXIT
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: aio-tauri-macos-${{ matrix.arch }}
