@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, mkdtemp, rm, stat } from 'node:fs/promises'
+import { access, mkdtemp, realpath, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
-const app = resolve(process.argv[2] ?? '')
-if (process.platform !== 'darwin' || !process.argv[2] || !isAbsolute(app) || !app.endsWith('.app')) {
+const inputApp = process.argv[2] ?? ''
+const app = resolve(inputApp)
+if (process.platform !== 'darwin' || !inputApp || !isAbsolute(inputApp) || !app.endsWith('.app')) {
   throw new Error('Usage on macOS: node research/tauri-spike/verify-macos-package.mjs <mounted AIO.app>')
 }
 if (!(await stat(app)).isDirectory()) throw new Error('AIO.app was not found')
@@ -41,7 +42,7 @@ assert.match(handshake.node, /^v24\./)
 
 async function verifySettings() {
   const profile = await mkdtemp(join(tmpdir(), 'aio-macos-package-'))
-  const child = spawn(node, [service, profile, resources, '--smoke'], {
+  const child = spawn(node, [service, profile, resources], {
     stdio: ['pipe', 'pipe', 'pipe'],
   })
   let stderr = ''
@@ -50,6 +51,7 @@ async function verifySettings() {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
   const exited = new Promise((resolveExit) => child.once('exit', (...args) => resolveExit(args)))
   let ready = false
+  let configured = false
   const timeout = setTimeout(() => child.kill(), 20_000)
   try {
     for await (const line of lines) {
@@ -59,12 +61,22 @@ async function verifySettings() {
         child.stdin.write('{"id":1,"channel":"settings:get","args":[]}\n')
       } else if (message.id === 1) {
         assert.equal(message.result.locale, 'system')
+        child.stdin.write('{"id":2,"channel":"coding-plugins:set","args":["claude","install"]}\n')
+      } else if (message.id === 2) {
+        child.stdin.write(JSON.stringify({ id: 3, channel: 'coding-plugins:set-executable', args: ['claude', node] }) + '\n')
+      } else if (message.id === 3) {
+        const claude = message.result.find((plugin) => plugin.id === 'claude')
+        assert.equal(claude.executablePath, await realpath(node))
+        assert.equal(claude.executableSource, 'configured')
+        assert.match(claude.executableVersion, /^\d+\.\d+\.\d+/)
+        configured = true
         child.stdin.end()
       }
     }
     const [code] = await exited
     assert.equal(code, 0, stderr)
     assert.equal(ready, true)
+    assert.equal(configured, true)
   } finally {
     clearTimeout(timeout)
     if (child.exitCode === null) child.kill()
@@ -90,4 +102,4 @@ run(node, [
   resources,
 ])
 
-console.log('Verified packaged macOS Node ' + handshake.node + ', System-default settings, ' + process.arch + ' node-pty, PTY, and CLI plugin isolation')
+console.log('Verified packaged macOS Node ' + handshake.node + ', System-default settings, configured CLI path, ' + process.arch + ' node-pty, PTY, and CLI plugin isolation')

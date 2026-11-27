@@ -87,6 +87,8 @@ if (!current?.equals(bytes)) await writeFile(destination, bytes)
 if (process.platform !== 'win32') await chmod(destination, 0o755)
 console.log(`Staged ${name} (SHA-256 ${actualHash})`)
 
+if (process.platform !== 'win32' && process.platform !== 'darwin') process.exit(0)
+
 const vendorRoot = new URL('./sidecar/node_modules/node-pty/', import.meta.url)
 const alreadyStaged = await verifyPty(fileURLToPath(vendorRoot), process.platform, process.arch).then(() => true, () => false)
 if (alreadyStaged) {

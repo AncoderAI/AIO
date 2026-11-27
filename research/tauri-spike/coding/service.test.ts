@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { CodingDelta, CodingSession } from '../../../src/types/coding'
-import { CodingCliService, type CodingRunner } from './service'
+import { CodingCliService, detectCodingExecutable, type CodingRunner } from './service'
 
 const testService = async (run: CodingRunner, opts: { available?: boolean } = {}) => {
   const directory = await mkdtemp(join(tmpdir(), 'aio-coding-'))
@@ -29,6 +29,20 @@ const testService = async (run: CodingRunner, opts: { available?: boolean } = {}
   const cleanup = async () => { await rm(file, { force: true }); await rmdir(directory) }
   return { file, directory, cwd, updates, deltas, timeline, terminal, make, cleanup }
 }
+
+test('validates an explicitly configured native CLI with its version command', { skip: process.platform === 'win32' }, async () => {
+  const detected = await detectCodingExecutable('claude', { explicitPath: process.execPath })
+  assert.equal(detected?.path, await realpath(process.execPath), JSON.stringify(detected))
+  assert.equal(detected?.source, 'configured')
+  assert.match(detected?.version ?? '', /^\d+\.\d+\.\d+/)
+})
+
+test('rejects a missing explicitly configured CLI', async () => {
+  assert.deepEqual(
+    await detectCodingExecutable('claude', { explicitPath: join(tmpdir(), 'missing-claude') }),
+    { issue: 'invalid-path' },
+  )
+})
 
 test('streams replies and resumes the original provider session after restart', async (t) => {
   const inputs: (string | undefined)[] = []

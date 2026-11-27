@@ -17,7 +17,7 @@ import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
 import { isPathWithin, isRecord, requireId, requireInteger, requireString } from '../../electron/main/validation'
-import { CodingCliService } from './coding/service'
+import { CodingCliService, detectCodingExecutable } from './coding/service'
 import { CodingActivityHistoryService } from './coding/activity-history'
 import { CodingCliLaunchLedger } from './coding/launch-ledger'
 import type { CodingCliLaunchObserver } from './coding/types'
@@ -84,6 +84,9 @@ function unavailable(channel: string): never { throw new Error(channel + ' is no
 
 async function terminalService(context: ServiceContext): Promise<TerminalService> {
   if (context.terminals) return context.terminals
+  if (process.platform !== 'win32' && process.platform !== 'darwin') {
+    throw new Error('The Tauri workbench terminal is currently packaged for Windows and macOS')
+  }
   const { TerminalService } = await import('../../electron/main/terminal')
   context.terminals = new TerminalService(
     (cwd) => authorizedCwd(context, cwd),
@@ -577,8 +580,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     },
     detectClaude: (options) => process.platform === 'win32'
       ? windowsClaudeDiscovery.detect(options)
-      : coding.resolveExecutable('claude'),
-    detectCoding: (provider) => coding.resolveExecutable(provider),
+      : detectCodingExecutable('claude', options),
+    detectCoding: (provider, options) => detectCodingExecutable(provider, options),
   }
   const codingPlugins = new CodingCliPluginRegistry(
     resolve(appDataPath, 'coding-cli-plugins.json'),

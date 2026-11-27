@@ -121,23 +121,39 @@ jobs:
           node_binary="$RUNNER_TEMP/node-v${node_version}-darwin-${{ matrix.node_arch }}/bin/node"
           binary_hash="$(shasum -a 256 "$node_binary" | awk '{print $1}')"
           node research/tauri-spike/stage-node.mjs "$node_binary" "$binary_hash"
-      - name: Prepare and build macOS DMG
+      - name: Prepare and build macOS application
         env:
           APPLE_SIGNING_IDENTITY: "-"
         run: |
           set -euo pipefail
           node research/tauri-spike/prepare-workbench.mjs
           cd research/tauri-spike
-          npm exec --yes --package=@tauri-apps/cli@2.12.6 -- tauri build --target '${{ matrix.rust_target }}' --bundles dmg --ci
-      - name: Normalize and verify DMG
+          npm exec --yes --package=@tauri-apps/cli@2.12.6 -- tauri build --target '${{ matrix.rust_target }}' --bundles app --ci
+      - name: Create and verify macOS DMG
         run: |
           set -euo pipefail
           version='${{ needs.validate.outputs.version }}'
-          source="$(find research/tauri-spike/src-tauri/target/'${{ matrix.rust_target }}'/release/bundle/dmg -maxdepth 1 -type f -name '*.dmg' -print -quit)"
-          test -n "$source"
+          source_app="$(find research/tauri-spike/src-tauri/target/'${{ matrix.rust_target }}'/release/bundle/macos -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$source_app"
           mkdir -p release
           destination="release/AIO_${version}_macos_${{ matrix.arch }}.dmg"
-          cp "$source" "$destination"
+          staging="$RUNNER_TEMP/aio-dmg-root"
+          rm -rf "$staging"
+          mkdir -p "$staging"
+          ditto "$source_app" "$staging/AIO.app"
+          ln -s /Applications "$staging/Applications"
+          for attempt in 1 2 3; do
+            rm -f "$destination"
+            if hdiutil create -volname AIO -srcfolder "$staging" -format UDZO -ov "$destination" 2>"$RUNNER_TEMP/hdiutil-create.log"; then
+              break
+            fi
+            cat "$RUNNER_TEMP/hdiutil-create.log" >&2
+            if ! grep -Fq 'Resource busy' "$RUNNER_TEMP/hdiutil-create.log" || test "$attempt" -eq 3; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          test -s "$destination"
           hdiutil verify "$destination"
           mount="$RUNNER_TEMP/aio-dmg"
           mkdir -p "$mount"

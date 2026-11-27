@@ -6,8 +6,9 @@ import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession, Co
 import type { TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
 import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
+import { runProcess } from '../../../electron/main/process-utils'
 import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
-import type { CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
+import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
 
 const MAX_SESSIONS = 200
@@ -55,6 +56,37 @@ async function findExecutable(provider: CodingProvider): Promise<string | undefi
     } catch { /* Continue looking for an installed binary. */ }
   }
   return undefined
+}
+
+export async function detectCodingExecutable(
+  provider: CodingProvider,
+  options: CodingCliExecutableOptions = {},
+): Promise<CodingCliExecutableDetection | undefined> {
+  if (!options.explicitPath) {
+    const path = await findExecutable(provider)
+    return path ? { path } : undefined
+  }
+  if (!isAbsolute(options.explicitPath)) return { issue: 'invalid-path' }
+  let path: string
+  try {
+    path = await realpath(options.explicitPath)
+    if (!(await stat(path)).isFile()) return { issue: 'invalid-path' }
+    await access(path, constants.X_OK)
+  } catch {
+    return { issue: 'invalid-path' }
+  }
+  try {
+    const result = await runProcess(path, ['--version'], {
+      timeoutMs: 5_000,
+      maxBytes: 64 * 1024,
+    })
+    if (result.code !== 0 || result.timedOut || result.outputExceeded) return { issue: 'cannot-run' }
+    const version = /\b(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\b/.exec(result.stdout + '\n' + result.stderr)?.[1]
+    if (!version) return { issue: 'cannot-run' }
+    return { path, version, source: 'configured' }
+  } catch {
+    return { issue: 'cannot-run' }
+  }
 }
 
 function snapshot(session: StoredSession): CodingSession {

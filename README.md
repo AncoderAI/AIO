@@ -30,6 +30,8 @@ AIO 是一个基于 Tauri 的桌面编程工作台。你可以在同一个界面
 4. **选择 CLI 并运行。** 打开项目，在底部输入区域的运行时菜单选择插件。可以从输入框发送任务，也可以在终端标签内直接交互。隐藏终端面板会保留运行中的任务，关闭终端标签会结束该终端的进程。
 5. **切换语言。** 进入「设置 → 外观 → 界面语言」，选择「跟随系统」「简体中文」或「English」。新配置默认跟随系统。
 
+**macOS 的 CLI 路径。** 从 Finder 启动的 AIO 会检查 `PATH`、`~/.local/bin`、Apple Silicon 的 `/opt/homebrew/bin`、Intel Mac 常用的 `/usr/local/bin`，以及 Bun、Volta 和 pnpm 的常见位置。CLI 安装在自定义目录时，可在 Claude Code 插件卡片选择可执行文件，在智能体设置中填写 OMP 可执行文件路径，或在启动 AIO 的环境中用 `AIO_CODEX_BINARY` 指定 Codex 的绝对路径。
+
 ### 当前功能
 
 - **独立 CLI 插件**。OMP、Claude Code 和 Codex 分别管理安装、启用、禁用和卸载。各插件负责自己的启动、交互和会话恢复规则。
@@ -74,6 +76,8 @@ The current macOS builds use ad-hoc signing and have no Apple notarization. macO
 3. **Enable the plugin.** Install and enable it on the **Plugins** page. If the CLI is unavailable, refresh detection and confirm that the command works in a terminal. The Claude Code plugin also lets you select its native executable.
 4. **Choose and run a CLI.** Use the runtime menu beside the composer. Send a task from the composer or interact directly in a terminal tab. Hiding the terminal panel keeps its tasks running. Closing a tab ends that terminal's process.
 5. **Choose your language.** Go to **Settings → Appearance → Interface language** and select **System default**, **Simplified Chinese**, or **English**. New profiles follow the system language.
+
+**CLI paths on macOS.** When launched from Finder, AIO checks `PATH`, `~/.local/bin`, `/opt/homebrew/bin` on Apple Silicon, `/usr/local/bin` commonly used on Intel Macs, and standard Bun, Volta, and pnpm locations. For a custom installation, select the executable on the Claude Code plugin card, set the OMP executable path in agent settings, or set `AIO_CODEX_BINARY` to the absolute path in the environment that launches AIO.
 
 ### Current features
 
