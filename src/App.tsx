@@ -60,6 +60,21 @@ const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((module) => 
 const hasBridge = () => typeof window !== 'undefined' && typeof window.prime !== 'undefined'
 // Stable fallback identity keeps memoized children from re-rendering while the catalog loads.
 const EMPTY_PROVIDERS: PrimeProviderDescriptor[] = []
+const FILES_DOCK_DEFAULT = 680
+const FILES_DOCK_MIN = 320
+const FILES_TREE_DEFAULT = 220
+const FILES_TREE_MIN = 120
+const readStoredPaneSize = (key: string, fallback: number) => {
+  if (typeof window === 'undefined') return fallback
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (raw === null) return fallback
+    const stored = Number(raw)
+    return Number.isFinite(stored) && stored > 0 ? stored : fallback
+  } catch {
+    return fallback
+  }
+}
 const panelKeepsFocus = (panel: HTMLElement) => {
   const focused = document.activeElement
   return focused instanceof HTMLElement && panel.contains(focused)
@@ -353,6 +368,8 @@ export default function App() {
   })
   const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>('hidden')
   const [filesOpen, setFilesOpen] = useState(false)
+  const [filesDockWidth, setFilesDockWidth] = useState(() => readStoredPaneSize('aio.files-dock-width.v1', FILES_DOCK_DEFAULT))
+  const [filesTreeWidth, setFilesTreeWidth] = useState(() => readStoredPaneSize('aio.files-tree-width.v1', FILES_TREE_DEFAULT))
   const hideAutomaticSidebar = useCallback(() => {
     setSidebarVisibility((current) => current === 'automatic' ? 'hidden' : current)
   }, [])
@@ -966,7 +983,9 @@ export default function App() {
         setBrowserGeneration((value) => value + 1)
       }} onOpenDocs={() => openExternal(HARNESS_PROVIDER_DOCS[activeHarness])} onDiagnosticsSummary={() => bridge ? bridge.diagnostics.summary() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onExportDiagnostics={() => bridge ? bridge.diagnostics.export() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onRevealDiagnostics={() => bridge ? bridge.diagnostics.reveal() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} /> : null
 
-  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
+  const filesDockMax = Math.max(FILES_DOCK_MIN, window.innerWidth - 44 - (sidebarVisible ? 280 : 0) - 80)
+  const boundedFilesDockWidth = Math.min(filesDockMax, Math.max(FILES_DOCK_MIN, filesDockWidth))
+  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" style={{ '--files-pane-user-width': `${boundedFilesDockWidth}px` } as CSSProperties} data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
     onPointerOverCapture={(event) => {
       if (autoHidePanels && sidebarVisible && event.target instanceof Element
         && event.target.closest('.composer-input, .coding-cli-composer, .terminal-surface:not([hidden])')) {
@@ -992,8 +1011,9 @@ export default function App() {
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={() => { sidebarPointerInsideRef.current = true }} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     {filesOpen ? <aside id="inspector-panel-files" className="workbench-files-pane" aria-labelledby="workbench-files-button">
-      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} onReveal={revealInFileManager} /></Suspense>
+      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} treeWidth={Math.max(FILES_TREE_MIN, filesTreeWidth)} onTreeWidthChange={(value) => { setFilesTreeWidth(value); try { window.localStorage.setItem('aio.files-tree-width.v1', String(value)) } catch {} }} onReveal={revealInFileManager} /></Suspense>
     </aside> : null}
+    {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t('inspector.files.resizeDock')} value={boundedFilesDockWidth} min={FILES_DOCK_MIN} max={filesDockMax} defaultValue={FILES_DOCK_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={(value) => { setFilesDockWidth(value); try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {} }} /> : null}
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
       <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} terminalOpen={terminalVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} onToggleTerminal={toggleTerminal} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">

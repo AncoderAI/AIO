@@ -12,12 +12,15 @@ interface ResizeHandleProps {
   max: number
   defaultValue: number
   inverted?: boolean
+  containerSelector?: string
+  cssVariable?: string
+  testId?: string
   onChange(value: number): void
 }
 
 const clamp = (value: number, min: number, max: number) => Math.round(Math.min(Math.max(min, max), Math.max(min, value)))
 
-export function ResizeHandle({ orientation, label, value, min, max, defaultValue, inverted = false, onChange }: ResizeHandleProps) {
+export function ResizeHandle({ orientation, label, value, min, max, defaultValue, inverted = false, containerSelector = '.session-workspace', cssVariable, testId, onChange }: ResizeHandleProps) {
   const { t } = useI18n()
   const cleanupRef = useRef<(() => void) | null>(null)
   const safeMax = Math.max(min, max)
@@ -30,8 +33,9 @@ export function ResizeHandle({ orientation, label, value, min, max, defaultValue
     let next: number | undefined
     if (event.key === 'Home') next = min
     if (event.key === 'End') next = safeMax
-    if (orientation === 'vertical' && event.key === 'ArrowLeft') next = value + step
-    if (orientation === 'vertical' && event.key === 'ArrowRight') next = value - step
+    const direction = inverted ? 1 : -1
+    if (orientation === 'vertical' && event.key === 'ArrowLeft') next = value - direction * step
+    if (orientation === 'vertical' && event.key === 'ArrowRight') next = value + direction * step
     if (orientation === 'horizontal' && event.key === 'ArrowUp') next = value + (inverted ? -step : step)
     if (orientation === 'horizontal' && event.key === 'ArrowDown') next = value + (inverted ? step : -step)
     if (next === undefined) return
@@ -47,8 +51,8 @@ export function ResizeHandle({ orientation, label, value, min, max, defaultValue
     const pointerId = event.pointerId
     const startCoordinate = readCoordinate(event.nativeEvent)
     const startValue = value
-    const workspace = target.closest<HTMLElement>('.session-workspace')
-    const cssVariable = orientation === 'vertical' ? '--inspector-width' : '--terminal-height'
+    const workspace = target.closest<HTMLElement>(containerSelector)
+    const targetVariable = cssVariable ?? (orientation === 'vertical' ? '--inspector-width' : '--terminal-height')
     let latestValue = startValue
     target.dataset.resizing = 'true'
     document.body.classList.add(`is-resizing-${orientation}`)
@@ -59,7 +63,7 @@ export function ResizeHandle({ orientation, label, value, min, max, defaultValue
       moveEvent.preventDefault()
       const direction = inverted ? 1 : -1
       latestValue = clamp(startValue + direction * (readCoordinate(moveEvent) - startCoordinate), min, safeMax)
-      workspace?.style.setProperty(cssVariable, `${latestValue}px`)
+      workspace?.style.setProperty(targetVariable, `${latestValue}px`)
     }
     const finish = (finishEvent?: PointerEvent, commit = true) => {
       if (finishEvent && finishEvent.pointerId !== pointerId) return
@@ -71,7 +75,7 @@ export function ResizeHandle({ orientation, label, value, min, max, defaultValue
       window.removeEventListener('pointercancel', cancel)
       cleanupRef.current = null
       if (commit && latestValue !== startValue) onChange(latestValue)
-      else if (!commit) workspace?.style.setProperty(cssVariable, `${startValue}px`)
+      else if (!commit) workspace?.style.setProperty(targetVariable, `${startValue}px`)
     }
     const cancel = (cancelEvent: PointerEvent) => finish(cancelEvent, false)
     cleanupRef.current = () => finish(undefined, false)
@@ -83,6 +87,7 @@ export function ResizeHandle({ orientation, label, value, min, max, defaultValue
   return (
     <div
       className={`resize-handle resize-handle--${orientation}`}
+      data-testid={testId}
       role="separator"
       aria-label={label}
       aria-orientation={orientation}

@@ -6,14 +6,16 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { codeFileKind } from '@/lib/code-file-kind'
 import { basename } from '@/lib/data'
 import { errorMessage } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
 import type { GitStatus, ProjectFileEntry, ProjectRecord } from '@/types/api'
 import { EmptyState, IconButton } from '../ui'
+import { ResizeHandle } from '../ResizeHandle'
 import { ReadOnlyCodeViewer } from './ReadOnlyCodeViewer'
+import './FilesPanelInteractions.css'
 
 export interface FileTreeNode {
   id: string
@@ -285,10 +287,14 @@ export function collectDirectoryIds(nodes: FileTreeNode[]): Set<string> {
 export function FilesPanel({
   project,
   git,
+  treeWidth = 220,
+  onTreeWidthChange = () => undefined,
   onReveal,
 }: {
   project?: ProjectRecord
   git: GitStatus
+  treeWidth?: number
+  onTreeWidthChange?(value: number): void
   onReveal(path: string): void
 }) {
   const { t } = useI18n()
@@ -518,8 +524,11 @@ export function FilesPanel({
   const contentLoading = isSearching ? searchLoading : loading
   const contentError = isSearching ? searchError : error
 
+  const treeMax = Math.max(120, Math.min(520, window.innerWidth - 480))
+  const boundedTreeWidth = Math.min(treeMax, Math.max(120, treeWidth))
   return (
-    <div className={preview ? 'files-panel files-panel--preview' : 'files-panel'}>
+    <div className={preview ? 'files-panel files-panel--preview' : 'files-panel'} style={{ '--files-tree-width': `${boundedTreeWidth}px` } as CSSProperties}>
+      <div className="files-panel__left">
       <div className="files-search">
         <Search size={13} />
         <div className="project-search-modes" role="group" aria-label={t('inspector.files.searchModeAria')}>
@@ -717,6 +726,8 @@ export function FilesPanel({
 
         {!isSearching && !contentLoading && !contentError && treeRoots.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
       </div>
+      </div>
+      {preview ? <ResizeHandle orientation="vertical" inverted label={t('inspector.files.resizeTree')} value={boundedTreeWidth} min={120} max={treeMax} defaultValue={220} containerSelector=".files-panel" cssVariable="--files-tree-width" testId="files-tree-resize" onChange={onTreeWidthChange} /> : null}
       {preview ? (
         <ReadOnlyCodeViewer
           key={`${preview.root}\0${preview.path}`}

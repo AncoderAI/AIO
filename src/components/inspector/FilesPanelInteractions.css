@@ -1,0 +1,17 @@
+.files-panel--preview {
+  grid-template-columns: minmax(120px, min(var(--files-tree-width, 220px), calc(100% - 108px))) 7px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.files-panel__left {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.files-panel--preview .files-panel__left { grid-column: 1; grid-row: 1; }
+.files-panel--preview > .resize-handle { grid-column: 2; grid-row: 1; height: 100%; margin: 0 -3px; }
+.files-panel--preview > .code-viewer { grid-column: 3; grid-row: 1; min-height: 0; }
