@@ -9,6 +9,8 @@
 .desktop-ide-menu__mark { width: 21px; height: 21px; display: grid; place-items: center; flex: 0 0 21px; }
 .desktop-ide-menu__mark img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .desktop-ide-menu__mark.is-vscode img { width: 17px; height: 17px; }
+:root[data-theme="dark"] .desktop-ide-menu > .icon-button .desktop-ide-menu__mark.is-vscode { opacity: .68; transition: opacity 130ms ease-out; }
+:root[data-theme="dark"] .desktop-ide-menu > .icon-button:is(:hover, :focus-visible) .desktop-ide-menu__mark.is-vscode { opacity: .9; }
 .desktop-ide-menu__mark .desktop-ide-menu__mark-dark, :root[data-theme="dark"] .desktop-ide-menu__mark .desktop-ide-menu__mark-light { display: none; }
 :root[data-theme="dark"] .desktop-ide-menu__mark .desktop-ide-menu__mark-dark { display: block; }
 .desktop-ide-menu__mark.is-trae { border-radius: 5px; color: #fff; background: #6254e7; font-size: 10px; font-weight: 750; }
