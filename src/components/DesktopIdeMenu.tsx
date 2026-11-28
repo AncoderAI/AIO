@@ -1,5 +1,8 @@
 import { AppWindow, LoaderCircle } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import cursorDarkIcon from '@/assets/desktop-ides/cursor-dark.png'
+import cursorLightIcon from '@/assets/desktop-ides/cursor-light.png'
+import vscodeIcon from '@/assets/desktop-ides/vscode.svg'
 import type { DesktopIde, DesktopIdeId } from '@/types/api'
 import { errorMessage } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
@@ -35,6 +38,17 @@ export function sortDesktopIdes(ides: readonly DesktopIde[], usage: UsageCounts)
     .map((ide, index) => ({ ide, index }))
     .sort((left, right) => (usage[right.ide.id] ?? 0) - (usage[left.ide.id] ?? 0) || left.index - right.index)
     .map(({ ide }) => ide)
+}
+
+function DesktopIdeMark({ ide }: { ide: DesktopIde }) {
+  return <span className={`desktop-ide-menu__mark is-${ide.id}`} data-ide-icon={ide.id} aria-hidden="true">
+    {ide.id === 'vscode' ? <img src={vscodeIcon} alt="" draggable={false} /> : null}
+    {ide.id === 'cursor' ? <>
+      <img src={cursorLightIcon} className="desktop-ide-menu__mark-light" alt="" draggable={false} />
+      <img src={cursorDarkIcon} className="desktop-ide-menu__mark-dark" alt="" draggable={false} />
+    </> : null}
+    {ide.id === 'trae' ? ide.name.slice(0, 1).toUpperCase() : null}
+  </span>
 }
 
 function focusMenuItem(menu: HTMLElement | null, direction: 'first' | 'last' | 'next' | 'previous'): void {
@@ -163,7 +177,7 @@ export function DesktopIdeMenu({ projectRoot }: { projectRoot?: string }) {
       {loading ? <p className="desktop-ide-menu__state"><LoaderCircle className="spin" size={14} />{t('desktopIde.scanning')}</p> : null}
       {!loading && ordered.length === 0 && !failure ? <p className="desktop-ide-menu__state">{t('desktopIde.empty')}</p> : null}
       {!loading ? ordered.map((ide) => <button type="button" role="menuitem" key={ide.id} disabled={launching !== undefined} onClick={() => void launch(ide)}>
-        <span className={`desktop-ide-menu__mark is-${ide.id}`} aria-hidden="true">{ide.name.slice(0, 1).toUpperCase()}</span>
+        <DesktopIdeMark ide={ide} />
         <span>{ide.name}</span>{launching === ide.id ? <LoaderCircle className="spin" size={13} /> : null}
       </button>) : null}
       {failure ? <p className="desktop-ide-menu__error" role="alert">{t('desktopIde.error', { message: failure })}</p> : null}

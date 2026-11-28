@@ -6,9 +6,11 @@
 .desktop-ide-menu__popup > button:hover, .desktop-ide-menu__popup > button:focus-visible { color: var(--text); background: var(--surface-hover); outline: none; }
 .desktop-ide-menu__popup > button:disabled { opacity: .6; cursor: wait; }
 .desktop-ide-menu__popup > button > svg { margin-left: auto; }
-.desktop-ide-menu__mark { width: 21px; height: 21px; display: grid; place-items: center; flex: 0 0 21px; border-radius: 5px; color: #fff; background: #5b5b66; font-size: 10px; font-weight: 750; }
-.desktop-ide-menu__mark.is-vscode { background: #1473e6; }
-.desktop-ide-menu__mark.is-cursor { color: #fff; background: #111; }
-.desktop-ide-menu__mark.is-trae { background: #6254e7; }
+.desktop-ide-menu__mark { width: 21px; height: 21px; display: grid; place-items: center; flex: 0 0 21px; }
+.desktop-ide-menu__mark img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.desktop-ide-menu__mark.is-vscode img { width: 17px; height: 17px; }
+.desktop-ide-menu__mark .desktop-ide-menu__mark-dark, :root[data-theme="dark"] .desktop-ide-menu__mark .desktop-ide-menu__mark-light { display: none; }
+:root[data-theme="dark"] .desktop-ide-menu__mark .desktop-ide-menu__mark-dark { display: block; }
+.desktop-ide-menu__mark.is-trae { border-radius: 5px; color: #fff; background: #6254e7; font-size: 10px; font-weight: 750; }
 .desktop-ide-menu__state, .desktop-ide-menu__error { display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 7px; color: var(--text-tertiary); font-size: 10.5px; line-height: 1.4; }
 .desktop-ide-menu__error { color: var(--danger); overflow-wrap: anywhere; }

@@ -62,8 +62,11 @@ describe('DesktopIdeMenu', () => {
 
     expect(api.listDesktopIdes).toHaveBeenCalledTimes(1)
     expect([...container.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((button) => button.textContent)).toEqual([
-      'VVisual Studio Code', 'CCursor', 'TTRAE',
+      'Visual Studio Code', 'Cursor', 'TTRAE',
     ])
+    for (const ide of ['vscode', 'cursor']) {
+      expect(container.querySelector(`[role="menuitem"] [data-ide-icon="${ide}"] img`)?.getAttribute('src')).toBeTruthy()
+    }
 
     await act(async () => {
       container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')[1]?.click()
@@ -74,7 +77,7 @@ describe('DesktopIdeMenu', () => {
 
     await openMenu()
     expect(api.listDesktopIdes).toHaveBeenCalledTimes(2)
-    expect(container.querySelector<HTMLElement>('[role="menuitem"]')?.textContent).toBe('CCursor')
+    expect(container.querySelector<HTMLElement>('[role="menuitem"]')?.textContent).toBe('Cursor')
   })
 
   it('counts an enabled IDE click even when launch fails and leaves the error visible', async () => {
