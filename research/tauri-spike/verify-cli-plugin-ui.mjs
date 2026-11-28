@@ -11,6 +11,7 @@ const workspaceOnly = process.argv.includes('--workspace-only')
 const pluginOnly = process.argv.includes('--plugin-only')
 const sidebarOnly = process.argv.includes('--sidebar-only')
 const dualOnly = process.argv.includes('--dual-only')
+const dualTyping = process.argv.includes('--dual-typing')
 const distArgument = process.argv.find((argument) => argument.startsWith('--dist='))?.slice('--dist='.length)
 const root = distArgument ? resolve(distArgument) : resolve(import.meta.dirname, 'workbench-dist')
 const browserPath = process.env.AIO_TEST_BROWSER ?? 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
@@ -149,13 +150,19 @@ async function installBridge(page, fixture) {
         case 'headless:start': {
           const turn = args[0]
           const id = 'headless-' + ++state.jobSequence
-          const hold = turn.prompt === 'Right Bot remains active while folded'
-          const job = { id, pluginId: turn.pluginId, role: turn.role, resume: turn.resume ?? id, status: hold ? 'running' : 'completed', text: hold ? '' : 'Fixture Bot reply: ' + turn.prompt }
+          const hold = /^Fixture (?:streaming|load) /.test(turn.prompt)
+          const job = { id, pluginId: turn.pluginId, role: turn.role, prompt: turn.prompt, resume: turn.resume ?? id, status: hold ? 'running' : 'completed', text: hold ? '' : 'Fixture Bot reply: ' + turn.prompt }
           state.jobs[id] = job
           return job
         }
         case 'headless:get': return state.jobs[args[0]]
-        case 'headless:cancel': return false
+        case 'headless:cancel': {
+          const job = state.jobs[args[0]]
+          if (!job || job.status !== 'running') return false
+          job.status = 'cancelled'
+          for (const entry of state.listeners) entry.listener({ payload: { event: 'headless:event', payload: job } })
+          return true
+        }
         default: throw new Error(`Unexpected test bridge request: ${channel}`)
       }
     }
@@ -791,66 +798,189 @@ async function verifyDualWorkspaces(browser, catalog) {
       channel === 'terminal:submit-task' && args[0] === id && args[1] === 'Left Codex Bot command'), 'layout-terminal-' + launches)
     await leftInput.fill('Independent left draft')
 
-    const ompInput = right.locator('.composer textarea:visible')
-    await ompInput.fill('Right OMP command')
-    await ompInput.press('Enter')
-    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) => channel === 'agent:command' && args[1]?.type === 'prompt' && args[1]?.message === 'Right OMP command'))
+    const rightTabs = right.getByTestId('headless-workspace-tabs')
+    const rightInput = right.locator('[data-testid="headless-bot-input"]:visible')
+    const currentTab = right.getByRole('tab', { selected: true })
+    const openTab = async (id, role) => {
+      await rightTabs.getByTestId(role === 'bot' ? 'headless-new-bot' : 'headless-new-runtime').selectOption(id)
+      await rightInput.waitFor()
+      return (await currentTab.textContent()).trim()
+    }
+    const selectTab = (name) => right.getByRole('tab', { name, exact: true }).click()
+    const send = async (prompt) => {
+      await rightInput.fill(prompt)
+      await rightInput.press('Enter')
+      await waitForCall('headless:start', { prompt })
+    }
+    const emit = (prompt, status, body) => page.evaluate(({ prompt, status, body }) => {
+      const state = window.__AIO_PLUGIN_TEST__
+      const job = Object.values(state.jobs).find((candidate) => candidate.status === 'running' && candidate.prompt === prompt)
+      if (!job) throw new Error('No pending headless job: ' + prompt)
+      job.status = status
+      job.text = body
+      for (const entry of state.listeners) entry.listener({ payload: { event: 'headless:event', payload: job } })
+    }, { prompt, status, body })
     await assertBottomDock(left, '.terminal-workspace-input')
     await assertBottomDock(right, '.conversation-bottom-dock:visible')
-    for (const plugin of plugins.filter(({ id }) => id !== 'omp')) {
-      await right.locator('[data-testid="coding-runtime-select"]:visible button').click()
-      await right.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
-      const input = right.locator('.coding-cli-composer textarea:visible')
-      await input.fill('Right normal ' + plugin.id)
-      await input.press('Enter')
-      await waitForCall('coding:send', { provider: plugin.id, prompt: 'Right normal ' + plugin.id })
-      await assertBottomDock(right, '.coding-cli-composer:visible')
+
+    const names = new Map()
+    for (const role of [undefined, 'bot']) for (const plugin of plugins) {
+      const prompt = 'Fixture streaming ' + plugin.id + ' ' + (role ?? 'ordinary')
+      names.set(prompt, await openTab(plugin.id, role))
+      await send(prompt)
+      await waitForCall('headless:start', { pluginId: plugin.id, role, prompt })
     }
-    for (const plugin of plugins) {
-      await right.locator('[data-testid="bot-selector"]:visible').selectOption(plugin.id)
-      const input = right.getByTestId('headless-bot-input')
-      await input.fill('Right Bot ' + plugin.id)
-      await input.press('Enter')
-      await waitForCall('headless:start', { role: 'bot', pluginId: plugin.id, prompt: 'Right Bot ' + plugin.id })
-      await right.getByText('Fixture Bot reply: Right Bot ' + plugin.id, { exact: true }).waitFor()
-    }
-    assert.equal(await terminalCount(), launches, 'Right pane must not start a terminal controller')
-    assert.equal(await leftInput.inputValue(), 'Independent left draft')
-    const rightInput = right.getByTestId('headless-bot-input')
+    assert.equal(await page.evaluate(() => Object.values(window.__AIO_PLUGIN_TEST__.jobs).filter(({ status }) => status === 'running').length), 6)
+    const omp = 'Fixture streaming omp ordinary'
+    const claude = 'Fixture streaming claude ordinary'
+    const codex = 'Fixture streaming codex ordinary'
+    await emit(omp, 'running', 'OMP output while Claude has focus')
+    await selectTab(names.get(claude))
+    await emit(claude, 'running', 'Claude partial output')
+    await right.getByText('Claude partial output', { exact: true }).waitFor()
+    await emit(omp, 'completed', 'OMP completed in background')
+    await selectTab(names.get(omp))
+    await right.getByText('OMP completed in background', { exact: true }).waitFor()
+    assert.equal(await right.getByText('Claude partial output', { exact: true }).isVisible(), false)
+
+    await selectTab(names.get(codex))
+    await rightInput.fill('Codex follow-up draft')
+    await rightInput.press('Enter')
+    assert.equal(await rightInput.inputValue(), 'Codex follow-up draft')
+    const secondCodex = await openTab('codex')
+    assert.notEqual(secondCodex, names.get(codex))
+    assert.equal(await rightInput.inputValue(), '')
+    await send('Fixture second Codex')
+    await emit(codex, 'completed', 'First Codex completed in background')
+    await selectTab(names.get(codex))
+    await right.getByText('First Codex completed in background', { exact: true }).waitFor()
+    assert.equal(await rightInput.inputValue(), 'Codex follow-up draft')
+    const resume = await page.evaluate((prompt) => Object.values(window.__AIO_PLUGIN_TEST__.jobs).find((job) => job.prompt === prompt).id, codex)
+    await rightInput.press('Enter')
+    await waitForCall('headless:start', { prompt: 'Codex follow-up draft', resume })
+    await selectTab(secondCodex)
+    await right.getByText('Fixture Bot reply: Fixture second Codex', { exact: true }).waitFor()
+    assert.equal(await right.getByText('First Codex completed in background', { exact: true }).isVisible(), false)
+
+    const cmp = 'Fixture streaming claude bot'
+    await selectTab(names.get(cmp))
+    await right.getByTestId('headless-bot-cancel').click()
+    await selectTab(names.get(claude))
+    assert.equal(await right.getByTestId('headless-bot-cancel').isVisible(), true)
+    await emit(claude, 'completed', 'Claude completed separately')
+    await emit('Fixture streaming omp bot', 'completed', 'OMP Bot complete')
+    await emit('Fixture streaming codex bot', 'completed', 'Codex Bot complete')
+    await selectTab(names.get(cmp))
+    await right.getByRole('button', { name: new RegExp('^Close ' + names.get(cmp)) }).click()
+    assert.equal(await right.getByRole('tab', { name: names.get(cmp), exact: true }).count(), 0)
+
+    const stable = await openTab('omp')
     await rightInput.fill('Independent right draft')
     await page.getByTestId('toggle-terminal-workspace').click()
     assert.equal(await leftInput.isVisible(), false)
     assert.equal(await rightInput.inputValue(), 'Independent right draft')
     await page.getByTestId('toggle-terminal-workspace').click()
     assert.equal(await leftInput.inputValue(), 'Independent left draft')
+    const folded = 'Fixture streaming folded'
+    await openTab('claude', 'bot')
+    await send(folded)
     await page.getByTestId('toggle-headless-workspace').click()
     assert.equal(await rightInput.isVisible(), false)
-    assert.equal(await leftInput.inputValue(), 'Independent left draft')
+    await emit(folded, 'completed', 'Fixture completed while folded')
     await page.getByTestId('toggle-headless-workspace').click()
+    await right.getByText('Fixture completed while folded', { exact: true }).waitFor()
+    await assertBottomDock(right, '.headless-bot-workspace__composer:visible')
+    await selectTab(stable)
     assert.equal(await rightInput.inputValue(), 'Independent right draft')
-    await rightInput.fill('Right Bot remains active while folded')
-    await rightInput.press('Enter')
-    await right.getByTestId('headless-bot-cancel').waitFor()
-    await page.getByTestId('toggle-headless-workspace').click()
-    await page.evaluate(() => {
-      const state = window.__AIO_PLUGIN_TEST__
-      const job = Object.values(state.jobs).find(({ status }) => status === 'running')
-      job.status = 'completed'
-      job.text = 'Fixture Bot completed while folded'
-      for (const entry of state.listeners) entry.listener({ payload: { event: 'headless:event', payload: job } })
-    })
-    await page.getByTestId('toggle-headless-workspace').click()
-    await right.getByText('Fixture Bot completed while folded', { exact: true }).waitFor()
-    await assertBottomDock(left, '.terminal-workspace-input')
-    await assertBottomDock(right, '.headless-bot-workspace__composer')
-    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'headless:cancel')), false)
+    assert.equal(await terminalCount(), launches, 'Right pane must not create PTYs')
     await page.getByTestId('sidebar-hover-trigger').hover()
     await page.locator('.sidebar .project-row__main').getByText('Second project', { exact: true }).click()
     await page.locator('.title-toolbar__identity strong').getByText('Second project', { exact: true }).waitFor()
-    assert.equal(await leftInput.inputValue(), '', 'A draft must not carry over to a different project folder')
-    console.log('Dual workspace panes: 6 PTY selections, 6 headless routes, isolated drafts and uninterrupted collapse verified')
+    assert.equal(await leftInput.inputValue(), '')
+    assert.equal(await right.getByRole('tab').count(), 1, 'New project must not inherit the previous tabs')
+    await page.locator('.sidebar .project-row__main').getByText('First project', { exact: true }).click()
+    await right.getByRole('tab', { name: stable, exact: true }).waitFor()
+    await selectTab(stable)
+    assert.equal(await rightInput.inputValue(), 'Independent right draft')
+    console.log('Dual workspaces: repeated PTYs, six headless routes, parallel streams, resume, cancellation, folding and project isolation verified')
   } finally {
     await page.close()
+  }
+}
+
+async function verifyDualTyping(browser, catalog) {
+  const sample = (values) => {
+    const sorted = [...values].sort((a, b) => a - b)
+    const percentile = (p) => Number(sorted[Math.ceil(sorted.length * p) - 1].toFixed(2))
+    return { p50: percentile(.5), p95: percentile(.95), max: percentile(1) }
+  }
+  for (const count of [0, 5, 10, 15, 20]) {
+    const page = await openScenario(browser, catalog.map((item) => ({ ...item, installed: true, enabled: true, ready: true })), undefined, false)
+    const right = page.locator('[data-workspace-pane="headless"]')
+    const input = right.locator('[data-testid="headless-bot-input"]:visible')
+    try {
+      const tabNames = []
+      for (let index = 0; index < Math.max(1, count); index++) {
+        const toggle = index % 2 ? 'headless-new-bot' : 'headless-new-runtime'
+        await right.getByTestId(toggle).selectOption(catalog[index % catalog.length].id)
+        tabNames.push((await right.getByRole('tab', { selected: true }).textContent()).trim())
+        if (count) {
+          await input.fill('Fixture load ' + index)
+          await input.press('Enter')
+        }
+      }
+      await page.waitForFunction((count) => Object.values(window.__AIO_PLUGIN_TEST__.jobs).filter(({ status }) => status === 'running').length === count, count)
+      await input.focus()
+      await page.evaluate(() => {
+        const state = window.__AIO_PLUGIN_TEST__
+        const jobs = Object.values(state.jobs)
+        const timings = { input: [], frame: [], ticks: 0 }
+        const draft = document.querySelector('[data-testid="headless-bot-input"]')
+        let start
+        draft.addEventListener('keydown', (event) => { if (event.key.length === 1) start = performance.now() })
+        draft.addEventListener('input', () => {
+          if (start === undefined) return
+          const keydown = start
+          start = undefined
+          timings.input.push(performance.now() - keydown)
+          requestAnimationFrame(() => requestAnimationFrame(() => timings.frame.push(performance.now() - keydown)))
+        })
+        const timer = setInterval(() => {
+          timings.ticks++
+          for (const job of jobs) {
+            job.text = (job.text + '### Streaming Markdown\n\n- **Chunk** ' + timings.ticks + '\n\n').slice(-4096)
+            for (const entry of state.listeners) entry.listener({ payload: { event: 'headless:event', payload: job } })
+          }
+        }, 50)
+        state.typingBenchmark = { timings, timer }
+      })
+      const text = 'abcdefghijklmnopqrstuvwxyz0123456789'
+      for (const key of text) {
+        await page.keyboard.press(key)
+        await page.waitForFunction((expected) => window.__AIO_PLUGIN_TEST__.typingBenchmark.timings.frame.length >= expected,
+          text.indexOf(key) + 1)
+      }
+      assert.equal(await input.inputValue(), text, 'All typed characters must reach the draft')
+      const measurements = await page.evaluate(() => {
+        const state = window.__AIO_PLUGIN_TEST__
+        clearInterval(state.typingBenchmark.timer)
+        for (const job of Object.values(state.jobs)) {
+          job.status = 'completed'
+          job.text = 'Completed isolated ' + job.prompt
+          for (const entry of state.listeners) entry.listener({ payload: { event: 'headless:event', payload: job } })
+        }
+        return state.typingBenchmark.timings
+      })
+      assert.equal(measurements.input.length, text.length)
+      assert.equal(measurements.frame.length, text.length)
+      console.log('Headless typing', JSON.stringify({ concurrent: count, keys: text.length, streamTicks: measurements.ticks, keydownToInputMs: sample(measurements.input), keydownToNextPaintUpperBoundMs: sample(measurements.frame) }))
+      for (let index = 0; index < count; index++) {
+        await right.getByRole('tab', { name: tabNames[index], exact: true }).click()
+        await right.getByText('Completed isolated Fixture load ' + index, { exact: true }).waitFor()
+      }
+      await right.getByRole('tab', { name: tabNames.at(-1), exact: true }).click()
+      assert.equal(await input.inputValue(), text, 'The draft must survive tab switches and job completion')
+    } finally { await page.close() }
   }
 }
 
@@ -877,6 +1007,8 @@ try {
 
   if (dualOnly) {
     await verifyDualWorkspaces(browser, catalog)
+  } else if (dualTyping) {
+    await verifyDualTyping(browser, catalog)
   } else if (sidebarOnly) {
     await verifySidebarTerminalResize(browser, catalog)
   } else if (pluginOnly) {

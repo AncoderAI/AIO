@@ -1,10 +1,10 @@
 import { Square, Send } from 'lucide-react'
-import { useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import type { BotChoice } from './BotSelector'
 import { MarkdownText } from './MarkdownText'
 import { errorMessage } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
-import type { HeadlessJob, HeadlessTask } from '@/types/api'
+import type { HeadlessJob, HeadlessTask, MessageEnterAction } from '@/types/api'
 import './HeadlessBotWorkspace.css'
 
 interface HeadlessBotMessage {
@@ -23,8 +23,8 @@ interface HeadlessBotScope {
 
 type ScopeMap = Record<string, HeadlessBotScope>
 
-function scopeKey(projectId: string | undefined, cwd: string | undefined, choice: BotChoice): string | undefined {
-  return projectId && cwd && choice !== 'none' ? `${projectId}\0${cwd}\0${choice}` : undefined
+function scopeKey(projectId: string | undefined, cwd: string | undefined, choice: BotChoice, role: 'bot' | 'ordinary'): string | undefined {
+  return projectId && cwd && choice !== 'none' ? `${projectId}\0${cwd}\0${choice}\0${role}` : undefined
 }
 
 function updateAssistant(messages: HeadlessBotMessage[], text: string): HeadlessBotMessage[] {
@@ -35,30 +35,52 @@ function updateAssistant(messages: HeadlessBotMessage[], text: string): Headless
   return next
 }
 
-export function HeadlessBotWorkspace({
-  projectId,
-  cwd,
-  choice,
-  botPicker,
-  available = true,
-  messageEnterAction = 'send',
-}: {
+export interface HeadlessBotWorkspaceHandle {
+  cancel(): Promise<boolean>
+}
+
+const PROVIDER_NAMES = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' } as const
+
+export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   projectId?: string
   cwd?: string
   choice: BotChoice
-  botPicker: ReactNode
+  role?: 'bot' | 'ordinary'
+  botPicker?: ReactNode
   available?: boolean
-  messageEnterAction?: 'send' | 'newline'
-}) {
-  const { t } = useI18n()
+  messageEnterAction?: MessageEnterAction | 'send' | 'newline'
+  visible?: boolean
+  onRunningChange?(running: boolean): void
+}>(function HeadlessBotWorkspace({
+  projectId,
+  cwd,
+  choice,
+  role = 'ordinary',
+  botPicker,
+  available = true,
+  messageEnterAction = 'send',
+  visible = true,
+  onRunningChange,
+}, forwardedRef) {
+  const { locale, t } = useI18n()
   const [scopes, setScopes] = useState<ScopeMap>({})
   const tasks = useRef(new Map<string, HeadlessTask>())
   const inFlight = useRef(new Set<string>())
-  const key = scopeKey(projectId, cwd, choice)
+  const pendingCancels = useRef(new Map<string, { promise: Promise<boolean>; resolve(value: boolean): void }>())
+  const runningChangeRef = useRef(onRunningChange)
+  runningChangeRef.current = onRunningChange
+  const key = scopeKey(projectId, cwd, choice, role)
   const scope = key ? scopes[key] ?? { draft: '', messages: [] } : undefined
   const running = scope?.job?.status === 'running'
   const busy = Boolean(scope?.starting || running)
-  const providerName = choice === 'none' ? '' : t(`bot.option.${choice}`)
+  const providerName = choice === 'none' ? '' : role === 'bot' ? t(`bot.option.${choice}`) : PROVIDER_NAMES[choice]
+  const ordinaryCopy = locale === 'zh-CN' ? {
+    aria: '无头编程工作区', select: '选择编程智能体。', empty: `向 ${providerName} 发送任务。`, noProject: '请先打开项目。',
+    unavailable: `${providerName} 当前不可用。`, placeholder: `向 ${providerName} 提问…`, failed: '无头任务失败。', starting: '正在连接…', running: '已接收，正在等待回复…',
+  } : {
+    aria: 'Headless coding workspace', select: 'Select a coding agent.', empty: `Send a task to ${providerName}.`, noProject: 'Open a project first.',
+    unavailable: `${providerName} is unavailable.`, placeholder: `Ask ${providerName}…`, failed: 'The headless task failed.', starting: 'Connecting…', running: 'Accepted, waiting for a reply…',
+  }
   const canSubmit = Boolean(key && available && window.prime?.headless?.run && scope?.draft.trim() && !busy)
 
   const patch = (target: string, change: (current: HeadlessBotScope) => HeadlessBotScope) => {
@@ -81,25 +103,29 @@ export function HeadlessBotWorkspace({
     }))
     try {
       const run = window.prime?.headless?.run
-      if (!run) throw new Error(t('headlessBot.unavailable', { bot: providerName }))
+      if (!run) throw new Error(role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable)
       const task = await run({
         pluginId: choice,
         projectId,
         cwd,
         prompt,
         resume: scope.resume,
-        role: 'bot',
+        ...(role === 'bot' ? { role: 'bot' as const } : {}),
       }, (job) => {
         patch(key, (current) => ({
           ...current,
           job,
           resume: job.resume ?? current.resume,
-          error: job.status === 'failed' ? job.error ?? t('headlessBot.failed') : undefined,
+          error: job.status === 'failed' ? job.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed) : undefined,
           messages: updateAssistant(current.messages, job.text),
         }))
       })
       admitted = true
       tasks.current.set(key, task)
+      const pendingCancel = pendingCancels.current.get(key)
+      if (pendingCancel) {
+        void task.cancel().then(pendingCancel.resolve, () => pendingCancel.resolve(false)).finally(() => pendingCancels.current.delete(key))
+      }
       patch(key, (current) => ({ ...current, starting: false }))
       const final = await task.result
       patch(key, (current) => ({
@@ -107,13 +133,15 @@ export function HeadlessBotWorkspace({
         job: final,
         starting: false,
         resume: final.resume ?? current.resume,
-        error: final.status === 'failed' ? final.error ?? t('headlessBot.failed') : undefined,
+        error: final.status === 'failed' ? final.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed) : undefined,
         messages: updateAssistant(current.messages, final.text),
       }))
     } catch (error) {
+      pendingCancels.current.get(key)?.resolve(false)
+      pendingCancels.current.delete(key)
       patch(key, (current) => ({
         ...current,
-        draft: admitted ? current.draft : current.draft || prompt,
+        draft: admitted ? current.draft : current.draft ? `${prompt}\n${current.draft}` : prompt,
         messages: admitted ? current.messages : current.messages.slice(0, -2),
         error: errorMessage(error),
         job: undefined,
@@ -127,38 +155,52 @@ export function HeadlessBotWorkspace({
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
-      || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || messageEnterAction !== 'send') return
+      || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || messageEnterAction === 'newline') return
     event.preventDefault()
     if (!event.repeat) event.currentTarget.form?.requestSubmit()
   }
 
-  const cancel = async () => {
-    if (!key) return
+  const cancel = async (): Promise<boolean> => {
+    if (!key) return false
     const task = tasks.current.get(key)
-    if (!task) return
-    try { await task.cancel() }
-    catch (error) { patch(key, (current) => ({ ...current, error: errorMessage(error) })) }
+    if (!task && inFlight.current.has(key)) {
+      const existing = pendingCancels.current.get(key)
+      if (existing) return existing.promise
+      let resolve!: (value: boolean) => void
+      const promise = new Promise<boolean>((done) => { resolve = done })
+      pendingCancels.current.set(key, { promise, resolve })
+      return promise
+    }
+    if (!task) return false
+    try { return await task.cancel() }
+    catch (error) { patch(key, (current) => ({ ...current, error: errorMessage(error) })); return false }
   }
 
+  useImperativeHandle(forwardedRef, () => ({ cancel }), [key])
+  useEffect(() => { runningChangeRef.current?.(busy) }, [busy])
+
   const displayedMessages = useMemo(() => scope?.messages ?? [], [scope?.messages])
-  return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} aria-label={t('headlessBot.aria')}>
+  if (!visible) return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} data-role={role} hidden />
+  const selectCopy = role === 'bot' ? t('headlessBot.select') : ordinaryCopy.select
+  return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} data-role={role} aria-label={role === 'bot' ? t('headlessBot.aria') : ordinaryCopy.aria}>
     <div className="headless-bot-workspace__messages scroll-area" aria-live="polite">
       {displayedMessages.map((message, index) => <article className={`headless-bot-message is-${message.role}`} key={`${message.role}:${index}`}>
         <strong>{message.role === 'user' ? t('headlessBot.you') : providerName}</strong>
         {message.role === 'assistant' ? <MarkdownText text={message.text} streaming={running && index === displayedMessages.length - 1} /> : <p>{message.text}</p>}
       </article>)}
-      {!displayedMessages.length ? <p className="headless-bot-workspace__empty">{choice === 'none' ? t('headlessBot.select') : t('headlessBot.empty', { bot: providerName })}</p> : null}
+      {!displayedMessages.length ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
     </div>
     <form className="headless-bot-workspace__composer" onSubmit={(event) => void submit(event)}>
       {scope?.error ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}
-      {!projectId || !cwd ? <p className="headless-bot-workspace__hint">{t('headlessBot.noProject')}</p> : null}
-      {!available && choice !== 'none' ? <p className="headless-bot-workspace__hint">{t('headlessBot.unavailable', { bot: providerName })}</p> : null}
+      {busy ? <p className="headless-bot-workspace__status" role="status">{scope?.starting ? ordinaryCopy.starting : ordinaryCopy.running}</p> : null}
+      {!projectId || !cwd ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.noProject') : ordinaryCopy.noProject}</p> : null}
+      {!available && choice !== 'none' ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable}</p> : null}
       <textarea
         data-testid="headless-bot-input"
         value={scope?.draft ?? ''}
         rows={3}
-        disabled={!key || !available || busy}
-        placeholder={choice === 'none' ? t('headlessBot.select') : t('headlessBot.placeholder', { bot: providerName })}
+        disabled={!key || !available}
+        placeholder={choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.placeholder', { bot: providerName }) : ordinaryCopy.placeholder}
         onChange={(event) => { if (key) patch(key, (current) => ({ ...current, draft: event.target.value })) }}
         onKeyDown={onKeyDown}
       />
@@ -169,4 +211,4 @@ export function HeadlessBotWorkspace({
       </footer>
     </form>
   </section>
-}
+})

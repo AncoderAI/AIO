@@ -605,6 +605,12 @@ fn main() {
                                             omp.click();
                                             const surface = await waitForDual(() => terminal.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])'), 'The OMP terminal surface did not open');
                                             await waitForDual(() => terminal.querySelector('.terminal-live-dot.is-connected'), 'The OMP terminal did not connect');
+                                            const firstTerminalCount = terminal.querySelectorAll('.terminal-drawer [role="tab"]').length;
+                                            terminalPicker.click();
+                                            const secondOmp = await waitForDual(() => [...terminal.querySelectorAll('[role="menuitemradio"]')].find((option) => option.textContent.trim() === 'OMP'), 'Second OMP terminal choice is missing');
+                                            secondOmp.click();
+                                            await waitForDual(() => terminal.querySelectorAll('.terminal-drawer [role="tab"]').length === firstTerminalCount + 1, 'Selecting OMP again did not create an independent terminal tab');
+                                            await waitForDual(() => terminal.querySelectorAll('.terminal-live-dot.is-connected').length >= 2, 'Both OMP terminal tabs are not connected');
                                             const terminalToggle = dualWorkspace.querySelector('[data-testid="toggle-terminal-workspace"]');
                                             terminalToggle.click();
                                             await waitForDual(() => terminalContent.hidden, 'The terminal pane did not fold');
@@ -617,6 +623,43 @@ fn main() {
                                                     const result = await task.result;
                                                     if (result.status !== 'completed' || !result.text.includes(marker)) throw new Error(pluginId + ' headless route did not complete: ' + (result.error ?? result.status));
                                                 }
+                                            }
+                                            const headlessTabs = await waitForDual(() => headless.querySelector('[data-testid="headless-workspace-tabs"]'), 'Headless workspace tabs are missing');
+                                            const createHeadlessTab = async (pluginId, role, prompt) => {
+                                                const menu = headlessTabs.querySelector('[data-testid="' + (role === 'bot' ? 'headless-new-bot' : 'headless-new-runtime') + '"]');
+                                                menu.value = pluginId;
+                                                menu.dispatchEvent(new Event('change', { bubbles: true }));
+                                                await waitForDual(() => headlessTabs.querySelector('.headless-workspace-tab[data-provider="' + pluginId + '"][data-role="' + role + '"]'), 'Headless tab was not created for ' + pluginId + ' ' + role);
+                                                const page = await waitForDual(() => [...headlessTabs.querySelectorAll('[data-headless-tab]')].find((candidate) => !candidate.hidden
+                                                    && candidate.querySelector('[data-testid="headless-bot-workspace"][data-choice="' + pluginId + '"][data-role="' + role + '"]')), 'Headless tab page is missing');
+                                                const input = page.querySelector('[data-testid="headless-bot-input"]');
+                                                Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, prompt);
+                                                input.dispatchEvent(new Event('input', { bubbles: true }));
+                                                input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+                                                await waitForDual(() => page.querySelector('.headless-bot-message.is-assistant')?.textContent.includes(prompt), 'Headless tab did not render its own result for ' + prompt);
+                                            };
+                                            await createHeadlessTab('claude', 'ordinary', 'AIO right Claude tab one');
+                                            await createHeadlessTab('claude', 'ordinary', 'AIO right Claude tab two');
+                                            if (headlessTabs.querySelectorAll('.headless-workspace-tab[data-provider="claude"][data-role="ordinary"]').length < 2) {
+                                                throw new Error('Two independent Claude headless tabs were not retained');
+                                            }
+                                            await createHeadlessTab('codex', 'bot', 'AIO right Codex Bot tab');
+                                            const interactiveRuntimeIds = (await window.prime.agent.list()).map((runtime) => runtime.runtimeId).sort().join(',');
+                                            for (const pluginId of ['omp', 'claude', 'codex']) {
+                                                const options = { pluginId, projectId: project.id, cwd: project.primaryFolder, prompt: 'AIO smoke wait for cancel' };
+                                                const [firstTask, secondTask] = await Promise.all([
+                                                    window.prime.headless.run(options),
+                                                    window.prime.headless.run(options),
+                                                ]);
+                                                if (firstTask.id === secondTask.id) throw new Error(pluginId + ' concurrent headless jobs shared an identity');
+                                                const visibleRuntimeIds = (await window.prime.agent.list()).map((runtime) => runtime.runtimeId).sort().join(',');
+                                                if (pluginId === 'omp' && visibleRuntimeIds !== interactiveRuntimeIds) {
+                                                    throw new Error('Unattended OMP runtime leaked into interactive discovery');
+                                                }
+                                                const cancelled = await Promise.all([firstTask.cancel(), secondTask.cancel()]);
+                                                if (cancelled.some((value) => value !== true)) throw new Error(pluginId + ' concurrent headless cancellation failed');
+                                                const results = await Promise.all([firstTask.result, secondTask.result]);
+                                                if (results.some((result) => result.status !== 'cancelled')) throw new Error(pluginId + ' concurrent headless jobs did not settle independently');
                                             }
                                             const changed = await window.prime.settings.update({ locale: 'zh-CN' });
                                             const confirmed = await window.prime.settings.get();

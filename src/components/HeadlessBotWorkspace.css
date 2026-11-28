@@ -9,6 +9,7 @@
 .headless-bot-workspace__composer textarea { width: 100%; min-height: 62px; resize: none; border: 0; outline: 0; color: var(--text); background: transparent; line-height: 1.45; }
 .headless-bot-workspace__composer footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
 .headless-bot-workspace__composer footer > div { min-width: 0; }
-.headless-bot-workspace__hint, .headless-bot-workspace__error { margin: 0 0 7px; font-size: 10.5px; }
+.headless-bot-workspace__hint, .headless-bot-workspace__error, .headless-bot-workspace__status { margin: 0 0 7px; font-size: 10.5px; }
 .headless-bot-workspace__hint { color: var(--text-tertiary); }
 .headless-bot-workspace__error { color: var(--danger); }
+.headless-bot-workspace__status { color: var(--accent); }

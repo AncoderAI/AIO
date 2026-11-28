@@ -47,7 +47,7 @@ describe('HeadlessBotWorkspace', () => {
   })
 
   const render = async (projectId = 'project-a', cwd = '/repo') => {
-    await act(async () => root.render(<I18nProvider preference="en"><HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} botPicker={<span>Picker</span>} /></I18nProvider>))
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role="bot" botPicker={<span>Picker</span>} /></I18nProvider>))
   }
 
   const typeAndSend = async (value: string) => {
@@ -108,7 +108,7 @@ describe('HeadlessBotWorkspace', () => {
     await render()
     await typeAndSend('keep this draft')
     const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
-    expect(input.disabled).toBe(true)
+    expect(input.disabled).toBe(false)
     await act(async () => input.form!.requestSubmit())
     expect(run).toHaveBeenCalledTimes(1)
     await act(async () => rejectStart(new Error('admission rejected')))

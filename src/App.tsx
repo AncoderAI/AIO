@@ -10,7 +10,7 @@ import { Composer } from '@/components/Composer'
 import { CodingCliPanel, type CodingChoice } from '@/components/CodingCliPanel'
 import { DualWorkspace } from '@/components/DualWorkspace'
 import { TerminalWorkspaceInput } from '@/components/TerminalWorkspaceInput'
-import { HeadlessBotWorkspace } from '@/components/HeadlessBotWorkspace'
+import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '@/components/HeadlessWorkspaceTabs'
 import './styles/dual-workspace-integration.css'
 import { BotSelector, type BotChoice } from '@/components/BotSelector'
 import { LongRunSummary } from '@/components/LongRunSummary'
@@ -317,13 +317,12 @@ export default function App() {
   const terminalProjectKey = projectTerminalKey(activeProject)
   const [projectTerminals, setProjectTerminals] = useState<Record<string, ProjectTerminalGroup>>({})
   const [projectBots, setProjectBots] = useState<Record<string, BotChoice>>({})
-  const [headlessBots, setHeadlessBots] = useState<Record<string, BotChoice>>({})
+  const headlessTabsRef = useRef<HeadlessWorkspaceTabsHandle>(null)
   const pendingProjectBotsRef = useRef(new Map<string, Exclude<BotChoice, 'none'>>())
   const adoptedTerminalIdsRef = useRef(new Set<string>())
   const [hiddenTerminalProject, setHiddenTerminalProject] = useState<string>()
   const activeTerminalGroup = terminalProjectKey ? projectTerminals[terminalProjectKey] : undefined
   const botChoice = terminalProjectKey ? projectBots[terminalProjectKey] ?? 'none' : 'none'
-  const headlessBotChoice = terminalProjectKey ? headlessBots[terminalProjectKey] ?? 'none' : 'none'
   const dualWorkspaceEnabled = codingSelectorAvailable && typeof bridge?.headless?.run === 'function'
   useEffect(() => {
     if (!bridge) return
@@ -880,7 +879,7 @@ export default function App() {
     void changeBot(choice).catch(reportError)
   }
   const selectHeadlessBot = (choice: BotChoice) => {
-    if (terminalProjectKey) setHeadlessBots((current) => ({ ...current, [terminalProjectKey]: choice }))
+    if (choice !== 'none') headlessTabsRef.current?.openTab(choice, 'bot')
   }
   const submitTerminalWorkspaceInput = async (prompt: string) => {
     if (botChoice !== 'none') return sendComposerToBot(prompt)
@@ -895,6 +894,8 @@ export default function App() {
       if (!await addProject()) return
       setPaletteOpen(false)
     }
+    const current = workspace.workspaceRef.current
+    headlessTabsRef.current?.showConversation(current.project?.id, current.cwd)
     if (!dualWorkspaceEnabled && codingSelectorAvailable && (codingChoice !== 'omp' || ompTerminalActive)) {
       await openTerminal(codingChoice, true)
     }
@@ -930,9 +931,15 @@ export default function App() {
   useEffect(() => {
     settingsState.setTerminalOpen(terminalOpen)
   }, [settingsState.setTerminalOpen, terminalOpen])
+  const selectWorkspaceSession = (session: SessionRecord) => {
+    const selection = selectSession(session)
+    const current = workspace.workspaceRef.current
+    headlessTabsRef.current?.showConversation(current.project?.id, current.cwd)
+    return selection
+  }
   const sidebarActions = useSidebarActions({
     onSelectProject: selectProject,
-    onSelectSession: selectSession,
+    onSelectSession: selectWorkspaceSession,
     onNavigate: navigate,
     onNewSession: startNewSession,
     onAddProject: () => { void addProject() },
@@ -1074,7 +1081,7 @@ export default function App() {
     try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {}
   }
   const terminalBotPicker = <BotSelector value={botChoice} disabled={!activeProject} onChange={selectTerminalBot} />
-  const headlessBotPicker = <BotSelector value={headlessBotChoice} disabled={!activeProject} onChange={selectHeadlessBot} />
+  const headlessBotPicker = <BotSelector value="none" disabled={!activeProject} onChange={selectHeadlessBot} />
   const terminalDock = (
     <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
       {Object.entries(projectTerminals).map(([key, group]) => {
@@ -1124,7 +1131,7 @@ export default function App() {
   )
   const ordinaryConversation = (
     <main className={`conversation-pane ${!dualWorkspaceEnabled && terminalOpen && compactTerminalWorkspace ? 'conversation-pane--terminal-compact' : ''}`}>
-      <CodingCliPanel onPrepareTerminal={dualWorkspaceEnabled ? undefined : preloadTerminalDrawer} onRefreshCliPlugins={registry && !ompReady ? redetectCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={setCodingChoice}
+      <CodingCliPanel onPrepareTerminal={dualWorkspaceEnabled ? undefined : preloadTerminalDrawer} onRefreshCliPlugins={registry && !ompReady ? redetectCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={dualWorkspaceEnabled ? (agent) => headlessTabsRef.current?.openTab(agent) : setCodingChoice}
         botPicker={dualWorkspaceEnabled ? headlessBotPicker : terminalBotPicker}
         terminalTarget={!dualWorkspaceEnabled && botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : undefined}
         onLaunch={dualWorkspaceEnabled ? undefined : (agent, fresh) => { void openTerminal(agent, fresh) }} onSendToTerminal={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? sendComposerToBot : terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
@@ -1229,18 +1236,14 @@ export default function App() {
                   targetLabel={botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : undefined}
                   onSend={submitTerminalWorkspaceInput}
                 /></>}
-                headless={<div className="dual-workspace-conversations">
-                  <div className="dual-workspace-conversation" hidden={headlessBotChoice !== 'none'}>{ordinaryConversation}</div>
-                  <div className="dual-workspace-conversation" hidden={headlessBotChoice === 'none'}>
-                    <HeadlessBotWorkspace
-                      projectId={activeProject?.id}
-                      cwd={activeCwd}
-                      choice={headlessBotChoice}
-                      botPicker={headlessBotPicker}
-                      available={!registry || cliPlugins.some((plugin) => plugin.id === headlessBotChoice && plugin.ready)}
-                    />
-                  </div>
-                </div>}
+                headless={<HeadlessWorkspaceTabs
+                  ref={headlessTabsRef}
+                  projectId={activeProject?.id}
+                  cwd={activeCwd}
+                  cliPlugins={registry ? cliPlugins : undefined}
+                  legacy={ordinaryConversation}
+                  messageEnterAction={settingsState.settings.messageEnterAction}
+                />}
                 terminalCollapsed={terminalPaneCollapsed}
                 headlessCollapsed={headlessPaneCollapsed}
                 onToggleTerminal={() => setTerminalPaneCollapsed((collapsed) => !collapsed)}
