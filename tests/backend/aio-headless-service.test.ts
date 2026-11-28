@@ -204,4 +204,30 @@ describe('headless coding CLI service', () => {
       .rejects.toThrow('start failed')
     expect(closeBot).toHaveBeenCalledWith('bot-failed')
   })
+
+  it('closes a Bot scope after cancellation reaches its terminal session state', async () => {
+    const closeBot = vi.fn(async () => undefined)
+    const cancelCoding = vi.fn(() => true)
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/codex',
+      startCoding: async (_plugin, _cwd, _prompt, _resume, admitted) => {
+        const session = { ...runningSession('cancel-bot'), provider: 'codex' as const, role: 'bot' as const }
+        admitted(session)
+        return session
+      },
+      cancelCoding,
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      prepareBot: async () => ({ id: 'bot-cancel', environment: {}, systemPrompt: 'bot' }),
+      closeBot,
+      publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'codex', projectId: 'project-1', cwd: '/project', prompt: 'task', role: 'bot' })
+    expect(await service.cancel(job.id)).toBe(true)
+    expect(cancelCoding).toHaveBeenCalledWith('cancel-bot')
+    service.onCodingSession({ ...runningSession('cancel-bot'), provider: 'codex', role: 'bot', status: 'cancelled', revision: 2 })
+    await vi.waitFor(() => expect(closeBot).toHaveBeenCalledWith('bot-cancel'))
+    expect(service.get(job.id).status).toBe('cancelled')
+  })
 })

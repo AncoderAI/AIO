@@ -642,7 +642,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       headless?.onCodingDelta(delta)
       if (delta.role !== 'bot') emit({ event: 'coding:delta', payload: delta })
     },
-    recordCodingLaunch)
+    recordCodingLaunch,
+    smoke && !liveCli ? async () => ({
+      run: smokeRunner,
+      close: async () => undefined,
+      closeProject: async () => undefined,
+      taskSummaries: () => new Map(),
+    }) : undefined)
   const terminalSessionsRoot = resolve(appDataPath, 'terminal-sessions')
   const codingCliHistory = new CodingActivityHistoryService({
     projects: () => listProjects(context, false),
