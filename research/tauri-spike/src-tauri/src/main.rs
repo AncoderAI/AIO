@@ -603,7 +603,7 @@ fn main() {
                                             terminalPicker.click();
                                             const omp = await waitForDual(() => [...terminal.querySelectorAll('[role="menuitemradio"]')].find((option) => option.textContent.trim() === 'OMP'), 'OMP terminal choice is missing');
                                             omp.click();
-                                            const surface = await waitForDual(() => terminal.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])'), 'The OMP terminal surface did not open');
+                                            const firstSurface = await waitForDual(() => terminal.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])'), 'The OMP terminal surface did not open');
                                             await waitForDual(() => terminal.querySelector('.terminal-live-dot.is-connected'), 'The OMP terminal did not connect');
                                             const firstTerminalCount = terminal.querySelectorAll('.terminal-drawer [role="tab"]').length;
                                             terminalPicker.click();
@@ -611,6 +611,10 @@ fn main() {
                                             secondOmp.click();
                                             await waitForDual(() => terminal.querySelectorAll('.terminal-drawer [role="tab"]').length === firstTerminalCount + 1, 'Selecting OMP again did not create an independent terminal tab');
                                             await waitForDual(() => terminal.querySelectorAll('.terminal-live-dot.is-connected').length >= 2, 'Both OMP terminal tabs are not connected');
+                                            const surface = await waitForDual(() => {
+                                                const active = terminal.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])');
+                                                return active && active !== firstSurface ? active : undefined;
+                                            }, 'The second OMP terminal surface did not open');
                                             const terminalToggle = dualWorkspace.querySelector('[data-testid="toggle-terminal-workspace"]');
                                             terminalToggle.click();
                                             await waitForDual(() => terminalContent.hidden, 'The terminal pane did not fold');
@@ -660,6 +664,21 @@ fn main() {
                                                 if (cancelled.some((value) => value !== true)) throw new Error(pluginId + ' concurrent headless cancellation failed');
                                                 const results = await Promise.all([firstTask.result, secondTask.result]);
                                                 if (results.some((result) => result.status !== 'cancelled')) throw new Error(pluginId + ' concurrent headless jobs did not settle independently');
+                                            }
+                                            for (const count of [5, 10, 15, 20]) {
+                                                const work = Array.from({ length: count }, (_, index) => ({
+                                                    pluginId: ['omp', 'claude', 'codex'][index % 3],
+                                                    projectId: project.id,
+                                                    cwd: project.primaryFolder,
+                                                    role: index % 2 === 0 ? undefined : 'bot',
+                                                    prompt: 'AIO Windows batch ' + count + ' index ' + index,
+                                                }));
+                                                const jobs = await Promise.all(work.map((options) => window.prime.headless.run(options)));
+                                                if (new Set(jobs.map((task) => task.id)).size !== count) throw new Error('Duplicate native jobs in batch ' + count);
+                                                const results = await Promise.all(jobs.map((task) => task.result));
+                                                if (results.some((result, index) => result.status !== 'completed' || !result.text.includes(work[index].prompt))) {
+                                                    throw new Error('Native headless output mixed or failed in batch ' + count);
+                                                }
                                             }
                                             const changed = await window.prime.settings.update({ locale: 'zh-CN' });
                                             const confirmed = await window.prime.settings.get();

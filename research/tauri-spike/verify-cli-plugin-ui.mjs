@@ -12,6 +12,7 @@ const pluginOnly = process.argv.includes('--plugin-only')
 const sidebarOnly = process.argv.includes('--sidebar-only')
 const dualOnly = process.argv.includes('--dual-only')
 const dualTyping = process.argv.includes('--dual-typing')
+const dualPlugins = process.argv.includes('--dual-plugins')
 const distArgument = process.argv.find((argument) => argument.startsWith('--dist='))?.slice('--dist='.length)
 const root = distArgument ? resolve(distArgument) : resolve(import.meta.dirname, 'workbench-dist')
 const browserPath = process.env.AIO_TEST_BROWSER ?? 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
@@ -984,6 +985,38 @@ async function verifyDualTyping(browser, catalog) {
   }
 }
 
+async function verifyDualPluginIsolation(browser, catalog) {
+  for (const missing of catalog) for (const installed of [true, false]) {
+    const plugins = catalog.map((item) => item.id === missing.id
+      ? { ...item, installed, enabled: false, ready: false }
+      : { ...item, installed: true, enabled: true, ready: true })
+    const page = await openScenario(browser, plugins, undefined, false)
+    const left = page.locator('[data-workspace-pane="terminal"]')
+    const right = page.locator('[data-workspace-pane="headless"]')
+    try {
+      for (const plugin of plugins.filter(({ ready }) => ready)) {
+        await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
+        assert(await left.getByRole('menuitemradio', { name: new RegExp('^' + missing.name) }).isDisabled())
+        await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
+        await page.waitForFunction((id) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+          channel === 'terminal:create' && args[0]?.agent === id), plugin.id)
+        for (const selector of ['headless-new-runtime', 'headless-new-bot']) {
+          const menu = right.getByTestId(selector)
+          const unavailable = await menu.locator(`option[value="${missing.id}"]`).evaluate((option) => option.disabled)
+          assert.equal(unavailable, true, `${missing.id} must be unavailable in ${selector} (${installed ? 'disabled' : 'uninstalled'})`)
+          await menu.selectOption(plugin.id)
+          const input = right.getByTestId('headless-bot-input')
+          const prompt = 'Available ' + plugin.id + ' ' + selector
+          await input.fill(prompt)
+          await input.press('Enter')
+          await right.getByText('Fixture Bot reply: ' + prompt, { exact: true }).waitFor()
+        }
+      }
+    } finally { await page.close() }
+  }
+  console.log('Six independent plugin disable/uninstall scenarios passed in both workspaces')
+}
+
 await stat(join(root, 'index.html'))
 const indexHtml = await readFile(join(root, 'index.html'), 'utf8')
 assert.match(indexHtml, /<html[^>]+data-theme=["']dark["']/, 'built workbench should render a dark first frame')
@@ -1009,6 +1042,8 @@ try {
     await verifyDualWorkspaces(browser, catalog)
   } else if (dualTyping) {
     await verifyDualTyping(browser, catalog)
+  } else if (dualPlugins) {
+    await verifyDualPluginIsolation(browser, catalog)
   } else if (sidebarOnly) {
     await verifySidebarTerminalResize(browser, catalog)
   } else if (pluginOnly) {
