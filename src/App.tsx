@@ -1026,9 +1026,9 @@ export default function App() {
       <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
       <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => { setFilesPaneMounted(true); setFilesOpen(!filesOpen) }}>
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-          <g data-folder-level="1"><path d="M2 8V3a1 1 0 0 1 1-1h3.3L8 3.7h3a1 1 0 0 1 1 1V8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z" /></g>
+          <g data-folder-level="1"><path d="M8.5 14H4a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 4 3.5h3l1.7 1.7H13a1.5 1.5 0 0 1 1.5 1.5v3.4" /></g>
           <g data-folder-level="2">
-            <path d="M11.5 21v-4a1 1 0 0 1 1-1h3l1.5 1.5h4a1 1 0 0 1 1 1V21a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1Z" />
+            <path d="M8.5 19.3v-9.1A1.5 1.5 0 0 1 10 8.7h3.1l1.7 1.7H20a1.5 1.5 0 0 1 1.5 1.5v7.4a1.5 1.5 0 0 1-1.5 1.5H10a1.5 1.5 0 0 1-1.5-1.5Z" />
           </g>
         </svg>
       </IconButton>
