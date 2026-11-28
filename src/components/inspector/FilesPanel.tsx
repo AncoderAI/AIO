@@ -717,7 +717,7 @@ export function FilesPanel({
       </div>
       {preview ? <ResizeHandle orientation="vertical" inverted label={t('inspector.files.resizeTree')} value={boundedTreeWidth} min={120} max={treeMax} defaultValue={220} containerSelector=".files-panel" cssVariable="--files-tree-width" testId="files-tree-resize" onChange={onTreeWidthChange} /> : null}
       {preview ? <div className="files-panel__preview">
-        <FilePreviewTabs tabs={previewTabs.tabs} activePath={preview.path} onSelect={previewTabs.select} onClose={previewTabs.close} />
+        <FilePreviewTabs tabs={previewTabs.tabs} activePath={preview.path} onSelect={previewTabs.select} onClose={previewTabs.close} onCloseToRight={previewTabs.closeToRight} />
         <ReadOnlyCodeViewer
           key={`${preview.root}\0${preview.path}`}
           root={preview.root}

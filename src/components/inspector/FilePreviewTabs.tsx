@@ -1,5 +1,6 @@
 import { X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import type { CodeViewerTarget } from './ReadOnlyCodeViewer'
 import { useI18n } from '@/lib/i18n'
 import './FilePreviewTabs.css'
@@ -17,6 +18,7 @@ export interface FilePreviewTabsState {
   open(tab: FilePreviewTab): void
   select(path: string): void
   close(path: string): void
+  closeToRight(path: string): void
 }
 
 export function useFilePreviewTabs(projectId?: string): FilePreviewTabsState {
@@ -61,12 +63,23 @@ export function useFilePreviewTabs(projectId?: string): FilePreviewTabsState {
     })
   }, [])
 
+  const closeToRight = useCallback((path: string) => {
+    setState((current) => {
+      const index = current.tabs.findIndex((tab) => tab.path === path)
+      if (index < 0 || index === current.tabs.length - 1) return current
+      const tabs = current.tabs.slice(0, index + 1)
+      const activePath = tabs.some((tab) => tab.path === current.activePath) ? current.activePath : path
+      return { tabs, activePath }
+    })
+  }, [])
+
   return {
     tabs: state.tabs,
     active: state.tabs.find((tab) => tab.path === state.activePath),
     open,
     select,
     close,
+    closeToRight,
   }
 }
 
@@ -75,16 +88,49 @@ export function FilePreviewTabs({
   activePath,
   onSelect,
   onClose,
+  onCloseToRight,
 }: {
   tabs: readonly FilePreviewTab[]
   activePath?: string
   onSelect(path: string): void
   onClose(path: string): void
+  onCloseToRight(path: string): void
 }) {
   const { t } = useI18n()
-  if (!tabs.length) return null
+  const rootRef = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [menu, setMenu] = useState<{ path: string; x: number; y: number }>()
 
-  return <div className="file-preview-tabs" data-testid="file-preview-tabs">
+  useEffect(() => {
+    if (!menu) return
+    const closeMenu = (event: PointerEvent) => {
+      if (event.target instanceof Node && (rootRef.current?.contains(event.target) || menuRef.current?.contains(event.target))) return
+      setMenu(undefined)
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenu(undefined)
+    }
+    document.addEventListener('pointerdown', closeMenu, true)
+    document.addEventListener('keydown', closeOnEscape, true)
+    return () => {
+      document.removeEventListener('pointerdown', closeMenu, true)
+      document.removeEventListener('keydown', closeOnEscape, true)
+    }
+  }, [menu])
+
+  const openMenu = (event: ReactMouseEvent, path: string) => {
+    event.preventDefault()
+    setMenu({
+      path,
+      x: Math.max(0, Math.min(event.clientX, window.innerWidth - 190)),
+      y: Math.max(0, Math.min(event.clientY, window.innerHeight - 42)),
+    })
+  }
+
+  if (!tabs.length) return null
+  const menuIndex = menu ? tabs.findIndex((tab) => tab.path === menu.path) : -1
+
+  return <div className="file-preview-tabs" ref={rootRef} data-testid="file-preview-tabs">
     <div className="file-preview-tabs__list" role="tablist" aria-label={t('inspector.codeViewer.openFiles')}>
       {tabs.map((tab) => {
         const active = tab.path === activePath
@@ -93,11 +139,23 @@ export function FilePreviewTabs({
           className={active ? 'file-preview-tab is-active' : 'file-preview-tab'}
           key={tab.path}
           title={tab.path}
+          onContextMenu={(event) => openMenu(event, tab.path)}
         >
           <button type="button" className="file-preview-tab__select" role="tab" aria-selected={active} tabIndex={active ? 0 : -1} onClick={() => onSelect(tab.path)}>{name}</button>
           <button type="button" className="file-preview-tab__close" aria-label={t('inspector.codeViewer.closeTab', { name })} onClick={() => onClose(tab.path)}><X size={13} /></button>
         </div>
       })}
     </div>
+    {menu ? createPortal(<div ref={menuRef} className="file-preview-tabs__menu" role="menu" style={{ left: menu.x, top: menu.y }}>
+      <button
+        type="button"
+        role="menuitem"
+        disabled={menuIndex < 0 || menuIndex === tabs.length - 1}
+        onClick={() => {
+          onCloseToRight(menu.path)
+          setMenu(undefined)
+        }}
+      >{t('inspector.codeViewer.closeFilesToRight')}</button>
+    </div>, document.body) : null}
   </div>
 }
