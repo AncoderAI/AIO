@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,12 +10,13 @@ const roots: string[] = []
 const managers: TrackedAgentRpcManager[] = []
 type Ledger = Pick<CodingCliLaunchLedger, 'record'>
 
-function fakeOmp(): { cwd: string; script: string } {
+function fakeOmp(statsDelay = 0): { cwd: string; script: string } {
   const cwd = mkdtempSync(join(tmpdir(), 'aio-tracked-omp-'))
   roots.push(cwd)
   const script = join(cwd, 'fake-omp.cjs')
   writeFileSync(script, `#!/usr/bin/env node
 const readline = require('node:readline')
+const fs = require('node:fs')
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const command = JSON.parse(line)
@@ -23,7 +24,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   else if (command.type === 'get_state') send({ id: command.id, type: 'response', command: command.type, success: true, data: {
     sessionId: 'tracked-session', isStreaming: false,
   } })
-  else if (command.type === 'get_session_stats') send({ id: command.id, type: 'response', command: command.type, success: true, data: {} })
+  else if (command.type === 'get_session_stats') {
+    fs.appendFileSync('stats-requests.txt', 'stats\\n')
+    setTimeout(() => send({ id: command.id, type: 'response', command: command.type, success: true, data: {} }), ${statsDelay})
+  }
   else if (command.type === 'abort') send({ id: command.id, type: 'response', command: command.type, success: true })
 })
 `)
@@ -51,6 +55,19 @@ afterEach(async () => {
 })
 
 describe('TrackedAgentRpcManager', () => {
+  it('skips UI statistics before prompt-only startup while preserving the full handshake elsewhere', async () => {
+    const fake = fakeOmp(200)
+    const agents = manager(fake.script, ledger())
+    const startAt = performance.now()
+    await agents.startUnattended({ cwd: fake.cwd }, undefined, { evictIdle: false })
+    const baseline = performance.now() - startAt
+    const promptOnlyAt = performance.now()
+    await agents.startUnattended({ cwd: fake.cwd }, undefined, { evictIdle: false, promptOnly: true })
+    const promptOnly = performance.now() - promptOnlyAt
+    expect(readFileSync(join(fake.cwd, 'stats-requests.txt'), 'utf8')).toBe('stats\n')
+    console.info('OMP startup with delayed stats fixture', { baselineMs: Math.round(baseline), promptOnlyMs: Math.round(promptOnly) })
+  })
+
   it('records each successful interactive and unattended OMP runtime with only its cwd', async () => {
     const fake = fakeOmp()
     const launchLedger = ledger()

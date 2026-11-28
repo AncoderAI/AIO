@@ -200,7 +200,7 @@ export class RpcRuntime {
 
   get pid(): number | undefined { return this.child.pid }
 
-  async handshake(): Promise<RuntimeInfo> {
+  async handshake({ includeContextUsage = true }: { includeContextUsage?: boolean } = {}): Promise<RuntimeInfo> {
     // Harnesses with a versioned protocol must agree on the version before any
     // other request; unsolicited frames (ready, available_commands_update) may
     // arrive before or after this and are simply forwarded.
@@ -214,6 +214,7 @@ export class RpcRuntime {
     }
     const response = await this.request({ type: 'get_state' }, 60_000)
     this.updateFromState(response.data)
+    if (!includeContextUsage) return this.snapshot()
     const contextDeadline = new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, 250)
       timer.unref()

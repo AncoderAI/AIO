@@ -24,6 +24,7 @@ export interface ProviderCatalog {
 export interface UnattendedStartExtras {
   noTitle?: boolean
   appendSystemPromptPath?: string
+  promptOnly?: boolean
   /** Trusted, same-process-only environment additions. Never renderer input. */
   environment?: NodeJS.ProcessEnv
   /**
@@ -278,8 +279,8 @@ export class AgentRpcManager {
         return created
       }, extras?.evictIdle !== false)
       if (runtimeEnvironmentRevision < this.runtimeEnvironmentRevision) void this.retireWhenIdle(runtime)
-      await runtime.handshake()
-      await this.decorate(runtime)
+      await runtime.handshake({ includeContextUsage: !extras?.promptOnly })
+      if (!extras?.promptOnly) await this.decorate(runtime)
       if (runtime.snapshot().fastModeSupported && options.fast === true) await runtime.setServiceTier('priority', true)
       try { this.runtimeStartListener(runtimeEnvironment, runtime.snapshot()) } catch { /* capability binding must never fail a start */ }
       this.startingRuntimes.delete(runtime.runtimeId)

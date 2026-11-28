@@ -16,6 +16,26 @@ describe('headless coding CLI service', () => {
     expect(codingCliAdapter('codex').headless).toMatchObject({ transport: 'coding-service', provider: 'codex' })
   })
 
+  it('delivers OMP text emitted before the startup receipt returns', async () => {
+    const runtime = { runtimeId: 'fast-omp', harness: 'omp', cwd: '/project', isStreaming: true } as const
+    const done = new Promise<never>(() => {})
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/omp',
+      startCoding: vi.fn(),
+      cancelCoding: vi.fn(),
+      startOmp: async (_cwd, _prompt, _resume, _environment, ready) => {
+        ready?.(runtime)
+        service.onPluginTextUpdate(runtime.runtimeId, { kind: 'append', text: 'First visible words' })
+        return { runtime, done }
+      },
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    await expect(service.start({ pluginId: 'omp', projectId: 'project-1', cwd: '/project', prompt: 'task' }))
+      .resolves.toMatchObject({ status: 'running', text: 'First visible words' })
+  })
+
   it('scopes starts to the selected project and publishes a resumable completed job', async () => {
     const events: HeadlessJob[] = []
     const authorize = vi.fn(async (projectId: string, cwd: string) => {
@@ -37,7 +57,7 @@ describe('headless coding CLI service', () => {
       .rejects.toThrow('outside project')
     const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
     expect(job).toMatchObject({ pluginId: 'claude', status: 'running', resume: 'coding-session' })
-    expect(startCoding).toHaveBeenCalledWith('claude', '/project', 'task', undefined, expect.any(Function))
+    expect(startCoding).toHaveBeenCalledWith('claude', '/project', 'task', undefined, expect.any(Function), undefined, '/bin/claude')
 
     service.onCodingDelta({
       id: 'coding-session', provider: 'claude', cwd: '/project', revision: 2,

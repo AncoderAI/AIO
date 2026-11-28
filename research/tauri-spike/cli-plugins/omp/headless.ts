@@ -4,7 +4,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 
 import type { AgentRpcManager } from '../../../../electron/main/agent-rpc/manager'
-import type { PrimeEventEnvelope } from '../../../../src/types/api'
+import type { PrimeEventEnvelope, RuntimeInfo } from '../../../../src/types/api'
 import { isRecord } from '../../../../electron/main/validation'
 import type { HeadlessTextUpdate, OmpStartReceipt } from '../../headless-service'
 
@@ -34,12 +34,17 @@ export class OmpHeadlessExecution {
 
   constructor(private readonly options: OmpHeadlessOptions) {}
 
-  async start(cwd: string, prompt: string, resume?: string, environment?: NodeJS.ProcessEnv): Promise<OmpStartReceipt> {
+  async start(cwd: string, prompt: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt> {
     if (this.options.smoke) return this.startSmoke(cwd, prompt, resume)
     await this.validateResume(cwd, resume)
     const runtime = await this.options.agents.startUnattended(
-      { cwd, sessionPath: resume }, undefined, { evictIdle: false, ...(environment ? { environment } : {}) },
+      { cwd, sessionPath: resume }, undefined, { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}) },
     )
+    try { onReady?.(runtime) }
+    catch (error) {
+      await this.options.agents.stop(runtime.runtimeId).catch(() => false)
+      throw error
+    }
     const done = (async () => {
       try {
         const outcome = await this.options.agents.runPromptWithOutcome(runtime.runtimeId, prompt)
@@ -122,8 +127,12 @@ function decodeTextUpdate(event: PrimeEventEnvelope['event']): HeadlessTextUpdat
     if (delta?.type === 'text_delta' && typeof delta.delta === 'string') return { kind: 'append', text: delta.delta }
     if (delta?.type === 'text_end' && typeof delta.content === 'string') return { kind: 'replace', text: delta.content }
   }
-  if (event.type === 'message_end' && isRecord(event.message)
-    && event.message.role === 'assistant' && typeof event.message.content === 'string') {
-    return { kind: 'replace', text: event.message.content }
+  if (event.type === 'message_end' && isRecord(event.message) && event.message.role === 'assistant') {
+    const { content } = event.message
+    if (typeof content === 'string' && content) return { kind: 'replace', text: content }
+    if (Array.isArray(content)) {
+      const text = content.flatMap((block) => isRecord(block) && block.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('')
+      if (text) return { kind: 'replace', text }
+    }
   }
 }

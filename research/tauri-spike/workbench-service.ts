@@ -682,14 +682,14 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   headless = new HeadlessService({
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => codingPlugins.requireReady(id),
-    startCoding: async (pluginId, cwd, prompt, resume, onAdmitted, environment) => coding.send(
+    startCoding: (pluginId, cwd, prompt, resume, onAdmitted, environment, executable) => coding.send(
       { provider: pluginId, cwd, prompt, sessionId: resume },
       onAdmitted,
-      await codingPlugins.requireReady(pluginId),
+      executable,
       { environment, role: environment ? 'bot' : undefined },
     ),
     cancelCoding: (id) => coding.cancel(id),
-    startOmp: (cwd, prompt, resume, environment) => ompHeadless.start(cwd, prompt, resume, environment),
+    startOmp: (cwd, prompt, resume, environment, onReady) => ompHeadless.start(cwd, prompt, resume, environment, onReady),
     cancelOmp: (runtimeId) => ompHeadless.cancel(runtimeId),
     prepareBot: async (cwd, projectId) => {
       const bot = await context.botControl?.prepare(cwd, projectId)

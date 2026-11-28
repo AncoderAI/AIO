@@ -25,9 +25,10 @@ export interface HeadlessServiceDependencies {
     resume: string | undefined,
     onAdmitted: (session: CodingSession) => void,
     environment?: NodeJS.ProcessEnv,
+    executable?: string,
   ): Promise<CodingSession>
   cancelCoding(id: string): boolean
-  startOmp(cwd: string, prompt: string, resume?: string, environment?: NodeJS.ProcessEnv): Promise<OmpStartReceipt>
+  startOmp(cwd: string, prompt: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
   prepareBot?(cwd: string, projectId: string): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
   closeBot?(id: string): Promise<void>
@@ -95,8 +96,10 @@ export class HeadlessService {
     if (this.jobs.size >= MAX_JOBS && ![...this.jobs.values()].some((job) => job.status !== 'running')) {
       throw new Error('Headless task history is full')
     }
-    await this.dependencies.requireReady(options.pluginId)
-    const cwd = await this.dependencies.authorize(options.projectId, options.cwd)
+    const [executable, cwd] = await Promise.all([
+      this.dependencies.requireReady(options.pluginId),
+      this.dependencies.authorize(options.projectId, options.cwd),
+    ])
     const bot = options.role === 'bot'
       ? await this.dependencies.prepareBot?.(cwd, options.projectId) ?? (() => { throw new Error('Headless Bot control is unavailable') })()
       : undefined
@@ -107,14 +110,15 @@ export class HeadlessService {
     try {
       const adapter = codingCliAdapter(options.pluginId)
       if (adapter.headless.transport === 'omp-rpc') {
-        const receipt = bot
-          ? await this.dependencies.startOmp(cwd, prompt, options.resume, bot.environment)
-          : await this.dependencies.startOmp(cwd, prompt, options.resume)
-        job.resume = receipt.runtime.sessionFile
-        this.reserveResume(job)
-        this.active.set(job.id, { ompRuntimeId: receipt.runtime.runtimeId, ...(bot ? { botId: bot.id } : {}) })
-        this.ompJobs.set(receipt.runtime.runtimeId, job.id)
-        this.publish(job)
+        const attach = (runtime: RuntimeInfo): void => {
+          job.resume = runtime.sessionFile
+          this.reserveResume(job)
+          this.active.set(job.id, { ompRuntimeId: runtime.runtimeId, ...(bot ? { botId: bot.id } : {}) })
+          this.ompJobs.set(runtime.runtimeId, job.id)
+          this.publish(job)
+        }
+        const receipt = await this.dependencies.startOmp(cwd, prompt, options.resume, bot?.environment, attach)
+        if (!this.ompJobs.has(receipt.runtime.runtimeId)) attach(receipt.runtime)
         void receipt.done.then(({ outcome, text }) => {
           if (text) job.text = text.slice(0, MAX_TEXT_CHARS)
           job.resume = outcome.runtime?.sessionFile ?? job.resume
@@ -136,9 +140,7 @@ export class HeadlessService {
           this.codingJobs.set(session.id, job.id)
           this.onCodingSession(session)
         }
-        const session = bot
-          ? await this.dependencies.startCoding(adapter.headless.provider, cwd, prompt, options.resume, attach, bot.environment)
-          : await this.dependencies.startCoding(adapter.headless.provider, cwd, prompt, options.resume, attach)
+        const session = await this.dependencies.startCoding(adapter.headless.provider, cwd, prompt, options.resume, attach, bot?.environment, executable)
         if (!admitted) attach(session)
       }
       return snapshot(job)

@@ -51,7 +51,7 @@ describe('OMP plugin headless execution', () => {
     })
     expect(options.requireSessionPath).toHaveBeenCalledWith(sessionFile)
     expect(agents.startUnattended).toHaveBeenCalledWith(
-      { cwd: project, sessionPath: sessionFile }, undefined, { evictIdle: false },
+      { cwd: project, sessionPath: sessionFile }, undefined, { evictIdle: false, promptOnly: true },
     )
     expect(agents.command).toHaveBeenCalledWith('omp-runtime', { type: 'get_last_assistant_text' })
     expect(agents.stop).toHaveBeenCalledWith('omp-runtime')
@@ -78,7 +78,7 @@ describe('OMP plugin headless execution', () => {
     const receipt = await execution.start(project, 'inspect', undefined, environment)
     await receipt.done
     expect(agents.startUnattended).toHaveBeenCalledWith(
-      { cwd: project, sessionPath: undefined }, undefined, { evictIdle: false, environment },
+      { cwd: project, sessionPath: undefined }, undefined, { evictIdle: false, promptOnly: true, environment },
     )
   })
 
@@ -93,7 +93,15 @@ describe('OMP plugin headless execution', () => {
       runtimeId: 'omp-runtime',
       event: { type: 'message_end', message: { role: 'assistant', content: 'complete' } },
     })
+    execution.onEvent({
+      runtimeId: 'omp-runtime',
+      event: { type: 'message_end', message: { role: 'assistant', content: [
+        { type: 'thinking', thinking: 'hidden' },
+        { type: 'text', text: 'Visible answer' },
+      ] } },
+    })
     expect(publishText).toHaveBeenNthCalledWith(1, 'omp-runtime', { kind: 'append', text: 'partial' })
     expect(publishText).toHaveBeenNthCalledWith(2, 'omp-runtime', { kind: 'replace', text: 'complete' })
+    expect(publishText).toHaveBeenNthCalledWith(3, 'omp-runtime', { kind: 'replace', text: 'Visible answer' })
   })
 })
