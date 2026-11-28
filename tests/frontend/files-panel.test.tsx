@@ -539,11 +539,12 @@ describe('FilesPanel component', () => {
   it('searches files and opens path:line:column results in the preview', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
     const searchProjectFiles = vi.fn(async () => ({ paths: ['src/components/chat/AgentProgress.tsx'], truncated: false }))
+    const searchProjectCode = vi.fn(async () => ({ matches: [], truncated: false }))
     const openCodeFile = vi.fn(async () => ({ id: 'match', fileName: 'AgentProgress.tsx', byteLength: 30, totalLines: 50, kind: 'source' as const }))
     const readCodeLines = vi.fn(async () => ({ start: 16, lines: ['line 17', 'target value', 'line 19'] }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listDirectory, searchProjectFiles, openCodeFile, readCodeLines, closeCodeFile: vi.fn(async () => undefined) } },
+      value: { projects: { listDirectory, searchProjectFiles, searchProjectCode, openCodeFile, readCodeLines, closeCodeFile: vi.fn(async () => undefined) } },
     })
 
     await act(async () => {
@@ -573,11 +574,13 @@ describe('FilesPanel component', () => {
 
   it('searches repository content, navigates to a match, and flags truncated results', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
+    const searchProjectFiles = vi.fn(async () => ({ paths: [], truncated: false }))
     const searchProjectCode = vi.fn(async () => ({ matches: [{ path: 'src/App.tsx', line: 42, column: 7, preview: 'const targetValue = true' }], truncated: true }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
       value: { projects: {
         listDirectory,
+        searchProjectFiles,
         searchProjectCode,
         openCodeFile: vi.fn(async () => ({ id: 'code-match', fileName: 'App.tsx', byteLength: 80, totalLines: 80, kind: 'source' as const })),
         readCodeLines: vi.fn(async (_id: string, start: number) => ({ start, lines: Array.from({ length: 60 }, (_, index) => index === 24 ? 'const targetValue = true' : `line ${start + index + 1}`) })),
@@ -590,7 +593,6 @@ describe('FilesPanel component', () => {
       await flush()
     })
 
-    await act(async () => container.querySelector<HTMLButtonElement>('[data-search-mode="code"]')!.click())
     const searchInput = container.querySelector<HTMLInputElement>('[data-testid="project-search-input"]')!
     await enter(searchInput, 'targetValue')
     await act(async () => {

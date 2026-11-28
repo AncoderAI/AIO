@@ -32,7 +32,6 @@ export interface FileTreeNode {
   depth: number
 }
 
-type SearchMode = 'files' | 'code'
 interface FileSearchResult { root: string; path: string }
 interface CodeSearchResult extends FileSearchResult { line: number; column: number; preview: string }
 
@@ -301,7 +300,6 @@ export function FilesPanel({
 }) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
-  const [searchMode, setSearchMode] = useState<SearchMode>('files')
   const [treeRoots, setTreeRoots] = useState<FileTreeNode[]>([])
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
   const [loading, setLoading] = useState(false)
@@ -381,27 +379,36 @@ export function FilesPanel({
       const location = fileLocationQuery(trimmed)
       setSearchLoading(true)
       setSearchError('')
-      const requests = roots.map(async (root) => {
-        const requestId = crypto.randomUUID()
-        requestIds.push(requestId)
-        if (searchMode === 'files' && api.searchProjectFiles) {
-          return { root, result: await api.searchProjectFiles(root, location.query, requestId) }
+      const run = async () => {
+        const files: FileSearchResult[] = []
+        const code: CodeSearchResult[] = []
+        let truncated = false
+        for (const root of roots) {
+          if (!api.searchProjectFiles || !api.searchProjectCode) throw new Error(t('inspector.files.searchUnavailable'))
+          const fileRequestId = crypto.randomUUID()
+          const codeRequestId = crypto.randomUUID()
+          requestIds.push(fileRequestId, codeRequestId)
+          const [fileResult, codeResult] = await Promise.all([
+            api.searchProjectFiles(root, location.query, fileRequestId),
+            api.searchProjectCode(root, location.query, codeRequestId),
+          ])
+          truncated ||= fileResult.truncated || codeResult.truncated
+          files.push(...fileResult.paths.map((path) => ({ root, path })))
+          code.push(...codeResult.matches.map((match) => ({ root, ...match })))
         }
-        if (searchMode === 'code' && api.searchProjectCode) {
-          return { root, result: await api.searchProjectCode(root, trimmed, requestId) }
-        }
-        throw new Error(t('inspector.files.searchUnavailable'))
-      })
-      void Promise.all(requests).then((groups) => {
+        return { files, code, truncated }
+      }
+      void run().then(({ files, code, truncated }) => {
         if (searchRevision.current !== revision) return
-        setSearchTruncated(groups.some(({ result }) => result.truncated))
-        if (searchMode === 'files') {
-          setFileResults(groups.flatMap(({ root, result }) => 'paths' in result ? result.paths.map((path) => ({ root, path })) : []))
-          setCodeResults([])
-        } else {
-          setCodeResults(groups.flatMap(({ root, result }) => 'matches' in result ? result.matches.map((match) => ({ root, ...match })) : []))
-          setFileResults([])
-        }
+        setSearchTruncated(truncated)
+        setFileResults(files)
+        const seen = new Set<string>()
+        setCodeResults(code.filter((match) => {
+          const key = `${match.root}\0${match.path}\0${match.line}\0${match.column}`
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        }))
       }).catch((reason) => {
         if (searchRevision.current === revision) setSearchError(errorMessage(reason))
       }).finally(() => {
@@ -413,7 +420,7 @@ export function FilesPanel({
       searchRevision.current += 1
       for (const requestId of requestIds) void api.cancelProjectSearch?.(requestId).catch(() => undefined)
     }
-  }, [project, query, searchMode, t])
+  }, [project, query, t])
 
   useEffect(() => {
     if (!contextMenu) return
@@ -560,21 +567,18 @@ export function FilesPanel({
       <div className="files-panel__left">
       <div className="files-search">
         <Search size={13} />
-        <div className="project-search-modes" role="group" aria-label={t('inspector.files.searchModeAria')}>
-          <button type="button" data-testid="project-search-mode" data-search-mode="files" className={searchMode === 'files' ? 'is-active' : ''} onClick={() => setSearchMode('files')}>{t('inspector.files.searchFiles')}</button>
-          <button type="button" data-testid="project-search-mode" data-search-mode="code" className={searchMode === 'code' ? 'is-active' : ''} onClick={() => setSearchMode('code')}>{t('inspector.files.searchCode')}</button>
-        </div>
         <input
           data-testid="project-search-input"
           value={query}
           onChange={(event) => handleQueryChange(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key !== 'Enter' || searchMode !== 'files' || fileResults.length === 0) return
+            if (event.key !== 'Enter' || (fileResults.length === 0 && codeResults.length === 0)) return
             const location = fileLocationQuery(query)
             const exact = fileResults.find(({ path }) => path.toLowerCase() === location.query.toLowerCase()) ?? fileResults[0]
-            openSearchResult(exact.root, exact.path, location.line, location.column)
+            if (exact) openSearchResult(exact.root, exact.path, location.line, location.column)
+            else if (codeResults[0]) openSearchResult(codeResults[0].root, codeResults[0].path, codeResults[0].line, codeResults[0].column)
           }}
-          placeholder={t(searchMode === 'files' ? 'inspector.files.fileSearchPlaceholder' : 'inspector.files.codeSearchPlaceholder')}
+          placeholder={t('inspector.files.unifiedSearchPlaceholder')}
         />
         {!isSearching && allDirIds.size > 0 ? (
           expandedIds.size > 0 ? (
@@ -718,23 +722,18 @@ export function FilesPanel({
             })
           : null}
 
-        {!contentLoading && !contentError && isSearching && searchMode === 'files'
-          ? fileResults.map((result) => {
-              const location = fileLocationQuery(query)
-              return <button type="button" data-testid="project-search-result" className="project-search-result" key={`${result.root}\0${result.path}`} onClick={() => openSearchResult(result.root, result.path, location.line, location.column)}>
-                <span>{result.path}</span>
-                {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
-              </button>
-            })
-          : null}
-
-        {!contentLoading && !contentError && isSearching && searchMode === 'code'
-          ? codeResults.map((result, index) => <button type="button" data-testid="project-search-result" className="project-search-result project-search-result--code" key={`${result.root}\0${result.path}:${result.line}:${result.column}:${index}`} onClick={() => openSearchResult(result.root, result.path, result.line, result.column)}>
-              <span>{result.path}:{result.line}:{result.column}</span>
-              <code>{result.preview}</code>
-              {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
-            </button>)
-          : null}
+        {!contentLoading && !contentError && isSearching ? fileResults.map((result) => {
+          const location = fileLocationQuery(query)
+          return <button type="button" data-testid="project-search-result" data-search-kind="file" className="project-search-result" key={`file:${result.root}\0${result.path}`} onClick={() => openSearchResult(result.root, result.path, location.line, location.column)}>
+            <span>{result.path}</span>
+            {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
+          </button>
+        }) : null}
+        {!contentLoading && !contentError && isSearching ? codeResults.map((result, index) => <button type="button" data-testid="project-search-result" data-search-kind="code" className="project-search-result project-search-result--code" key={`code:${result.root}\0${result.path}:${result.line}:${result.column}:${index}`} onClick={() => openSearchResult(result.root, result.path, result.line, result.column)}>
+          <span>{result.path}:{result.line}:{result.column}</span>
+          <code>{result.preview}</code>
+          {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
+        </button>) : null}
 
         {!isSearching && !contentLoading && !contentError && visibleNodes.length > displayedNodes.length ? (
           <button
