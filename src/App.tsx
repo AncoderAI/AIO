@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent } from 'react'
 import { FolderTree, PanelLeft } from 'lucide-react'
 import { Sidebar } from '@/components/Sidebar'
+import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
 import { IconButton } from '@/components/ui'
 import { ChangesCard } from '@/components/ChangesCard'
@@ -954,6 +955,7 @@ export default function App() {
     <div className="sidebar-rail" onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
       <IconButton label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
       <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => setFilesOpen((open) => !open)}><FolderTree size={17} /></IconButton>
+      <DesktopIdeMenu projectRoot={activeProject?.primaryFolder} />
       {autoHidePanels ? <button type="button" className="panel-edge-trigger panel-edge-trigger--sidebar" tabIndex={-1} aria-label={t('layout.revealSidebarEdge')} onPointerEnter={() => { sidebarPointerInsideRef.current = true; revealAutomaticSidebar() }} onClick={revealAutomaticSidebar} /> : null}
     </div>
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={() => { sidebarPointerInsideRef.current = true }} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}

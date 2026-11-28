@@ -185,10 +185,16 @@ async function runScenario(fixture, iteration) {
     const fileSelector = '(() => [...document.querySelectorAll(".file-tree__item.is-file")].some((node) => node.textContent.includes(' + JSON.stringify(fixture.name) + ')))()'
     await waitFor(() => evaluate(fileSelector), 'fixture listing ' + fixture.name)
     assert.equal(await evaluate('document.querySelectorAll(".file-tree__item.is-file svg").length'), 0, 'File rows must render without file-type icons')
-    await evaluate('document.querySelector(".title-toolbar button:has(.lucide-panel-right)").focus()')
-    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 72, y: 32 })
+    const toolbarPoint = await evaluate(`(() => {
+      const terminalButton = document.querySelector('.title-toolbar button:has(.lucide-terminal)')
+      terminalButton.focus()
+      const rect = terminalButton.getBoundingClientRect()
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+    })()`)
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...toolbarPoint })
     assert.equal(await evaluate('document.getElementById("workbench-files-button").getAttribute("aria-expanded")'), 'true')
     assert.equal(await evaluate(fileSelector), true, 'The file tree must stay open after pointer and focus leave')
+    await waitFor(() => evaluate('!document.querySelector(".panel-edge-trigger--sidebar") || Boolean(document.querySelector(".auto-hide-panel--sidebar[data-collapsed]"))'), 'sidebar startup transition to settle')
     await sleep(750)
     const baseline = processTreeMemory(child.pid)
     const openedAt = Date.now()
@@ -283,6 +289,21 @@ async function runScenario(fixture, iteration) {
     const dom = await evaluate('(() => { const viewer = document.querySelector("[data-testid=\\"read-only-code-viewer\\"]"); return { mode: document.querySelector("button[data-viewer-mode].is-active")?.dataset.viewerMode, nodes: viewer?.querySelectorAll("*").length ?? 0, textLength: viewer?.textContent.length ?? 0 } })()')
     if (fixture.navigation) {
       const rail = 'document.getElementById("workbench-files-button")'
+      const ideMenu = 'document.querySelector(".sidebar-rail [data-testid=desktop-ide-menu-trigger]")'
+      if (await evaluate(`Boolean(${ideMenu})`)) {
+        const detected = await evaluate('window.prime.app.listDesktopIdes()')
+        await evaluate(`${ideMenu}.click()`)
+        await waitFor(() => evaluate(`(() => {
+          const menu = document.querySelector('.sidebar-rail [role=menu]')
+          return Boolean(menu && !menu.querySelector('.spin'))
+        })()`), 'desktop IDE menu scan')
+        const displayed = await evaluate('Array.from(document.querySelectorAll(".sidebar-rail [role=menuitem]"), (item) => item.innerText.trim())')
+        assert.equal(displayed.length, detected.length)
+        for (const ide of detected) assert(displayed.some((label) => label.includes(ide.name)))
+        assert.equal(await evaluate(`${rail}.getAttribute("aria-expanded")`), 'true')
+        await evaluate(`${ideMenu}.click()`)
+        dom.detectedIdes = detected.map(({ id }) => id)
+      }
       await evaluate(`${rail}.click()`)
       await waitFor(() => evaluate('!document.getElementById("inspector-panel-files")'), 'files panel closed by the left rail')
       assert.equal(await evaluate(`${rail}.getAttribute("aria-expanded")`), 'false')

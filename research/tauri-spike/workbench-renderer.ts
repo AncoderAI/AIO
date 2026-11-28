@@ -190,6 +190,15 @@ function domainApi(domain: DesktopDomain): object {
       if (domain === 'app' && property === 'setTitleBarTheme') {
         return (theme: 'light' | 'dark') => tauri.core.invoke('set_title_bar_theme', { theme })
       }
+      if (domain === 'app' && property === 'listDesktopIdes') {
+        return () => request('app:list-desktop-ides', [])
+      }
+      if (domain === 'app' && property === 'openDesktopIde') {
+        return (id: string, projectRoot?: string) => request(
+          'app:open-desktop-ide',
+          projectRoot === undefined ? [id] : [id, projectRoot],
+        )
+      }
       if (domain === 'diagnostics' && property === 'log') return () => undefined
       const eventName = eventMethods.get(domain + '.' + property)
       if (eventName) {

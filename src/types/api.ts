@@ -421,6 +421,9 @@ export interface ProjectCodeSearchMatch { path: string; line: number; column: nu
 export interface ProjectCodeSearchResult { matches: ProjectCodeSearchMatch[]; truncated: boolean }
 export interface ProjectFileSearchResult { paths: string[]; truncated: boolean }
 
+export type DesktopIdeId = 'vscode' | 'cursor' | 'trae'
+export interface DesktopIde { id: DesktopIdeId; name: string }
+
 export interface GitWorktree {
   path: string
   name: string
@@ -830,7 +833,7 @@ export interface PrimeWorkApi {
     cancel(id: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
   }
-  app: { getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void }
+  app: { getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
   updates: {
     getState(): Promise<AppUpdateState>
     check(): Promise<AppUpdateState>

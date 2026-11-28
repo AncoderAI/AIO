@@ -13,7 +13,7 @@
   border: 0;
   background: transparent;
 }
-.sidebar-rail .panel-edge-trigger--sidebar { position: absolute; inset: 88px 0 0; width: auto; z-index: auto; }
+.sidebar-rail .panel-edge-trigger--sidebar { position: relative; inset: auto; flex: 1 1 auto; width: 100%; z-index: auto; }
 .app-shell[data-native-titlebar] .terminal-drawer { z-index: 2; }
 .panel-edge-trigger--inspector { right: var(--files-pane-width); }
 .panel-edge-trigger:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }

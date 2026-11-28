@@ -14,6 +14,7 @@ import { GitService, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
+import { DesktopIdeService } from '../../electron/main/desktop-ides'
 import { SessionService } from '../../electron/main/sessions'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
@@ -46,6 +47,7 @@ interface ServiceContext {
   git: GitService
   codeReader: CodeReaderService
   projectSearch: ProjectSearchService
+  desktopIdes: DesktopIdeService
   coding: CodingCliService
   codingCliHistory: CodingActivityHistoryService
   launchLedger: CodingCliLaunchLedger
@@ -403,6 +405,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'app:list-coding-cli-processes': return listCodingCliProcesses(new Map([
       ...(context.terminals?.taskSummaries() ?? []), ...context.agents.taskSummaries(), ...context.coding.taskSummaries(),
     ]))
+    case 'app:list-desktop-ides': return context.desktopIdes.list()
+    case 'app:open-desktop-ide': return context.desktopIdes.open(first, second)
     case 'app:list-coding-cli-history': return context.codingCliHistory.list()
     case 'app:refresh-coding-cli-history': {
       const cwd = requireString(first, 'working directory', { min: 1, max: 4096 })
@@ -599,6 +603,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     return { root, path }
   })
   const projectSearch = new ProjectSearchService((rootValue) => authorizedCwd(context, rootValue))
+  const desktopIdes = new DesktopIdeService((rootValue) => authorizedCwd(context, rootValue))
   const smokeRunner = async ({ prompt, nativeId, signal, onDelta }: {
     prompt: string
     nativeId?: string
@@ -680,7 +685,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     publish: (job: HeadlessJob) => emit({ event: 'headless:event', payload: job }),
   })
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, coding, codingCliHistory, launchLedger, codingPlugins, headless, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, coding, codingCliHistory, launchLedger, codingPlugins, headless, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
@@ -741,7 +746,7 @@ async function main(): Promise<void> {
   let queue = Promise.resolve()
   const backgroundReplies = new Set<Promise<void>>()
   const backgroundReads = new Set([
-    'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
+    'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable',
   ])

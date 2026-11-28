@@ -4,9 +4,8 @@
 .app-shell[data-platform='darwin']:not([data-native-titlebar]) .sidebar-rail { padding-top: 32px; }
 .sidebar-rail > .icon-button { width: 32px; height: 32px; }
 .sidebar-rail > .icon-button:disabled { opacity: .5; }
-.app-shell:has(.workbench-files-pane) { --files-pane-width: min(clamp(320px, 43vw, 660px), calc(100vw - var(--sidebar-rail-width) - 80px)); }
-.app-shell:has(.workbench-files-pane .files-panel--preview) { --files-pane-width: min(clamp(320px, 52vw, 760px), calc(100vw - var(--sidebar-rail-width) - 80px)); }
-.workbench-files-pane { position: relative; z-index: 20; min-width: 0; height: 100%; flex: 0 0 var(--files-pane-width); border-left: 1px solid var(--border); background: var(--canvas); }
+.app-shell:has(.workbench-files-pane) { --files-pane-width: min(clamp(320px, 48vw, 680px), calc(100vw - var(--sidebar-rail-width) - 80px)); }
+.workbench-files-pane { position: relative; z-index: 20; min-width: 0; height: 100%; flex: 0 0 var(--files-pane-width); contain: layout paint; border-left: 1px solid var(--border); background: var(--canvas); }
 .workbench { position: relative; display: flex; flex: 1 1 auto; min-width: 0; height: 100%; flex-direction: column; }
 .title-toolbar { display: flex; flex: 0 0 52px; min-width: 0; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--canvas); position: relative; z-index: 15; }
 .app-shell[data-platform='linux'] .title-toolbar { padding-right: max(12px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 12px)); }
