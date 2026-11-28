@@ -1,13 +1,11 @@
-.file-search-split, .file-search-split__tree { min-height: 0; min-width: 0; flex: 1; display: flex; flex-direction: column; }
+.file-search-split, .file-search-split__tree, .file-search-split__tree-body, .file-search-split__results { min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.file-search-split, .file-search-split__tree, .file-search-split__tree-body { flex: 1; }
+.file-search-split__results { flex: 0 0 calc(var(--files-search-results-height, 220px) + 26px); max-height: max(26px, calc(100% - 105px)); }
 .file-search-split [hidden] { display: none; }
-.files-search-results { min-height: 0; flex: 0 0 var(--files-search-results-height, 220px); max-height: max(0px, calc(100% - 94px)); overflow: auto; padding: 6px; }
+.files-search-results { min-height: 0; flex: 1; overflow: auto; padding: 6px; }
 .files-search-results > p { padding: 10px; color: var(--text-tertiary); font-size: 10.5px; }
-.file-search-split[data-collapsed="tree"] .files-search-results { flex: 1; max-height: none; }
-.file-search-split__divider { position: relative; z-index: 15; height: 22px; flex: 0 0 22px; display: grid; place-items: center; background: var(--surface-subtle); }
-.file-search-split__divider > .resize-handle { position: absolute; inset: 0; height: 100%; width: 100%; margin: 0; }
-.file-search-split__divider > .resize-handle span { top: 50%; }
-.file-search-split__divider > .icon-button { z-index: 13; width: 24px; height: 18px; background: var(--surface-subtle); }
-.file-search-split__divider > .icon-button:hover { background: var(--surface-hover); }
-.file-search-split__menu { position: absolute; z-index: 16; top: 100%; right: 4px; width: min(174px, calc(100% - 8px)); padding: 4px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
-.file-search-split__menu > button { width: 100%; min-height: 30px; padding: 4px 7px; border-radius: 4px; color: var(--text-secondary); background: transparent; text-align: left; }
-.file-search-split__menu > button:hover, .file-search-split__menu > button:focus-visible { color: var(--text); background: var(--surface-hover); }
+.file-search-split[data-tree-collapsed]:not([data-results-collapsed]) .file-search-split__results { flex: 1; max-height: none; }
+.file-search-split[data-results-collapsed] .file-search-split__results, .file-search-split[data-tree-collapsed] .file-search-split__tree { flex: 0 0 26px; }
+.file-search-split__heading { display: flex; flex: 0 0 26px; align-items: center; gap: 5px; width: 100%; padding: 0 8px; border-block: 1px solid var(--border); color: var(--text-secondary); background: var(--surface-subtle); text-align: left; font: 600 11.5px/1 var(--vscode-ui-font, system-ui, sans-serif); }
+.file-search-split__heading:hover, .file-search-split__heading:focus-visible { color: var(--text); background: var(--surface-hover); }
+.file-search-split > .resize-handle { flex: 0 0 7px; margin: 0; }

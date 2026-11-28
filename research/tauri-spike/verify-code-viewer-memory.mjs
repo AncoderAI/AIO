@@ -303,15 +303,12 @@ async function runScenario(fixture, iteration) {
       await waitFor(() => evaluate('Boolean(document.querySelector("[data-testid=project-search-results] [data-search-kind=file]") && document.querySelector("[data-testid=project-search-results] [data-search-kind=code]"))'), 'combined file and content results')
       assert.equal(await evaluate(fileSelector), true, 'Search results must leave the file tree visible')
       await drag('[data-testid=files-search-resize]', '.files-search-results', 'height')
-      const splitControl = 'document.querySelector("[data-testid=files-search-split-toggle]")'
-      const splitModel = 'document.querySelector(".file-search-split").dataset.collapsed'
-      for (const [action, pane] of [['collapse-search-results', 'results'], ['collapse-file-tree', 'tree']]) {
-        await evaluate(`${splitControl}.click()`)
-        await waitFor(() => evaluate(`Boolean(document.querySelector('[data-testid=${action}]'))`), 'split menu')
-        await evaluate(`document.querySelector('[data-testid=${action}]').click()`)
-        await waitFor(() => evaluate(`${splitModel} === ${JSON.stringify(pane)}`), 'collapse ' + pane)
-        await evaluate(`${splitControl}.click()`)
-        await waitFor(() => evaluate(`${splitModel} === undefined`), 'restore ' + pane)
+      for (const [toggle, pane] of [['search-results-toggle', 'results'], ['file-tree-toggle', 'tree']]) {
+        const heading = `document.querySelector('[data-testid=${toggle}]')`
+        await evaluate(`${heading}.click()`)
+        await waitFor(() => evaluate(`${heading}.getAttribute('aria-expanded') === 'false'`), 'collapse ' + pane)
+        await evaluate(`${heading}.click()`)
+        await waitFor(() => evaluate(`${heading}.getAttribute('aria-expanded') === 'true'`), 'restore ' + pane)
       }
       await fill('project-search-input', 'AIO_CODE_NAV_NEEDLE')
       await waitFor(() => clickResult('nav-target.ts', 'code'), 'repository search result')

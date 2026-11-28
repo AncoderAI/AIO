@@ -27,18 +27,17 @@ it('resizes the split and restores either collapsed region without replacing the
     act(() => { separator.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })) })
     expect(separator.getAttribute('aria-valuenow')).toBe('208')
 
-    await click('files-search-split-toggle')
-    await click('collapse-search-results')
+    await click('search-results-toggle')
     expect(results.hidden).toBe(true)
     expect(tree.parentElement?.hidden).toBe(false)
-    await click('files-search-split-toggle')
+    await click('search-results-toggle')
     expect(results.hidden).toBe(false)
     expect(byId('files-search-resize').getAttribute('aria-valuenow')).toBe('208')
 
-    await click('files-search-split-toggle')
-    await click('collapse-file-tree')
+    await click('file-tree-toggle')
     expect(tree.parentElement?.hidden).toBe(true)
-    await click('files-search-split-toggle')
+    expect(results.hidden).toBe(false)
+    await click('file-tree-toggle')
     expect(tree.parentElement?.hidden).toBe(false)
 
     await render(false)
