@@ -44,7 +44,7 @@ export async function runCodex(turn: CodingTurn): Promise<CodingReceipt> {
   validateTurn(turn)
   if (turn.signal.aborted) throw new CodexAdapterError('aborted', abortMessage(turn.signal))
   await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)])
-  const client = await spawnClient(turn.executable, turn.cwd)
+  const client = await spawnClient(turn.executable, turn.cwd, turn.environment)
   try {
     await client.initialize(turn)
     const nativeId = await client.openThread(turn)
@@ -128,7 +128,7 @@ export function createCodexRunner(options: {
       let retained = true
       if (!runtime) {
         await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)])
-        const client = await spawnClient(turn.executable, turn.cwd)
+        const client = await spawnClient(turn.executable, turn.cwd, turn.environment)
         try {
           await options.onLaunch?.({ agent: 'codex', cwd: turn.cwd })
           await client.initialize(turn)
@@ -183,10 +183,10 @@ export function createCodexRunner(options: {
   }
 }
 
-async function spawnClient(executable: string, cwd: string): Promise<CodexRpcClient> {
+async function spawnClient(executable: string, cwd: string, environment?: NodeJS.ProcessEnv): Promise<CodexRpcClient> {
   const child = spawn(executable, ['app-server', '--disable', 'unbounded_connection_retries', '--listen', 'stdio://'], {
     cwd,
-    env: sanitizedEnvironment(),
+    env: sanitizedEnvironment(environment),
     shell: false,
     windowsHide: true,
     detached: process.platform !== 'win32',
@@ -593,8 +593,8 @@ async function requireDirectory(path: string): Promise<void> {
   if (!info?.isDirectory()) throw new CodexAdapterError('invalid-input', 'Codex cwd was not found')
 }
 
-function sanitizedEnvironment(): NodeJS.ProcessEnv {
-  const environment = { ...process.env }
+function sanitizedEnvironment(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const environment = { ...process.env, ...extra }
   delete environment.NODE_OPTIONS
   delete environment.NODE_PATH
   return environment

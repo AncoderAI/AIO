@@ -1,0 +1,96 @@
+import { Send, SquareTerminal } from 'lucide-react'
+import { useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import type { CodingCliPluginStatus } from '@/types/api'
+import { useI18n, type MessageKey } from '@/lib/i18n'
+import type { CodingChoice } from './CodingCliPanel'
+import { MenuSelect } from './ui'
+import './TerminalWorkspaceInput.css'
+
+export interface TerminalWorkspaceInputProps {
+  cwd?: string
+  agent: CodingChoice
+  cliPlugins?: readonly CodingCliPluginStatus[]
+  onSelect(agent: CodingChoice): void
+  botPicker: ReactNode
+  targetLabel?: string
+  onSend(prompt: string): Promise<void>
+  messageEnterAction?: 'send' | 'newline'
+}
+
+const choices: CodingChoice[] = ['omp', 'claude', 'codex']
+const agentLabelKeys: Record<CodingChoice, MessageKey> = {
+  omp: 'dualWorkspace.agent.omp',
+  claude: 'dualWorkspace.agent.claude',
+  codex: 'dualWorkspace.agent.codex',
+}
+
+export function TerminalWorkspaceInput({ cwd, agent, cliPlugins, onSelect, botPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
+  const { t } = useI18n()
+  const [draft, setDraft] = useState('')
+  const [sending, setSending] = useState(false)
+  const [error, setError] = useState('')
+  const inFlight = useRef(false)
+  const plugin = cliPlugins?.find(({ id }) => id === agent)
+  const options = useMemo(() => choices.map((choice) => {
+    const candidate = cliPlugins?.find(({ id }) => id === choice)
+    const unavailable = cliPlugins !== undefined && !candidate?.ready
+    return {
+      value: choice,
+      label: candidate?.name ?? t(agentLabelKeys[choice]),
+      disabled: unavailable,
+      hint: unavailable ? t('dualWorkspace.agent.unavailable') : undefined,
+    }
+  }), [cliPlugins, t])
+
+  const submit = async (event?: FormEvent) => {
+    event?.preventDefault()
+    const prompt = draft.trim()
+    if (!cwd || !prompt || inFlight.current) return
+    inFlight.current = true
+    setSending(true)
+    setError('')
+    try {
+      await onSend(prompt)
+      setDraft((current) => current === draft ? '' : current)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      inFlight.current = false
+      setSending(false)
+    }
+  }
+
+  return <form className="terminal-workspace-input" data-testid="terminal-workspace-input" onSubmit={submit}>
+    <textarea
+      data-testid="terminal-workspace-draft"
+      rows={3}
+      value={draft}
+      disabled={!cwd || sending}
+      placeholder={cwd ? t('dualWorkspace.terminal.placeholder', { agent: targetLabel ?? plugin?.name ?? t(agentLabelKeys[agent]) }) : t('dualWorkspace.noProject')}
+      onChange={(event) => setDraft(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.key !== 'Enter' || event.shiftKey || event.altKey) return
+        const modified = event.ctrlKey || event.metaKey
+        const shouldSend = messageEnterAction === 'send' ? !modified : modified
+        if (!shouldSend) return
+        event.preventDefault()
+        if (!event.repeat) event.currentTarget.form?.requestSubmit()
+      }}
+    />
+    {error ? <p className="terminal-workspace-input__error" role="alert">{error}</p> : null}
+    <div className="terminal-workspace-input__controls">
+      <MenuSelect
+        compact
+        label={t('dualWorkspace.terminal.selectAgent')}
+        icon={<SquareTerminal size={13} />}
+        value={agent}
+        valueLabel={plugin?.name ?? t(agentLabelKeys[agent])}
+        groups={[{ key: 'terminal-agents', options }]}
+        disabled={!cwd}
+        onChange={(value) => onSelect(value as CodingChoice)}
+      />
+      {botPicker}
+      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || sending}><Send size={14} /></button>
+    </div>
+  </form>
+}

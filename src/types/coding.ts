@@ -9,6 +9,7 @@ export interface CodingSession {
   error?: string
   progress?: 'connecting' | 'waiting' | 'reconnecting'
   revision: number
+  role?: 'bot'
 }
 
 export interface CodingSessionSummary {
@@ -31,6 +32,7 @@ export interface CodingDelta {
   messageIndex: number
   offset: number
   chunk: string
+  role?: 'bot'
 }
 
 export type CodingAvailability = Record<CodingProvider, { available: boolean }>

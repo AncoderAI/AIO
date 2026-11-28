@@ -117,4 +117,15 @@ describe('BotControlService', () => {
     expect(Date.now() - startedAt).toBeLessThan(1_000)
     expect((await waiting).status).toBe(200)
   })
+
+  it('closes a headless Bot scope and all worker terminals without a controller terminal', async () => {
+    const { service, kill } = fixture()
+    const bot = await service.prepare('D:\\workspace')
+    await request(bot.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'codex' }) })
+
+    await service.close(bot.id)
+
+    expect(kill).toHaveBeenCalledWith('worker-1')
+    expect((await request(bot.env, '/v1/terminals')).status).toBe(401)
+  })
 })

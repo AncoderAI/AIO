@@ -1,0 +1,6 @@
+.dual-workspace-viewport, .dual-workspace-conversations, .dual-workspace-conversation { display: flex; min-width: 0; min-height: 0; flex: 1; }
+.dual-workspace-viewport[hidden], .dual-workspace-conversation[hidden] { display: none; }
+.dual-workspace-conversation { flex-direction: column; }
+.dual-workspace-conversation > .conversation-pane { min-height: 0; }
+.dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer:not([hidden]) { flex: 1 1 auto; }
+.dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer > .resize-handle--horizontal { display: none; }

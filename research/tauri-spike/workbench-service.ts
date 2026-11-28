@@ -501,7 +501,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'agent:command': return context.agents.command(first, second)
     case 'agent:stop': return context.agents.stop(first)
-    case 'agent:list': return context.agents.list()
+    case 'agent:list': return context.agents.listInteractive()
     case 'terminal:list-restorable': {
       if (!Array.isArray(first)) throw new TypeError('Project IDs must be an array')
       const ids = new Set(first.map((id) => requireId(id, 'project id')))
@@ -634,13 +634,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     (cwd) => authorizedCwd(context, cwd),
     (payload) => {
       headless?.onCodingSession(payload)
-      emit({ event: 'coding:changed', payload })
+      if (payload.role !== 'bot') emit({ event: 'coding:changed', payload })
     },
     smoke && !liveCli ? async () => process.execPath : undefined,
     smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
     (delta) => {
       headless?.onCodingDelta(delta)
-      emit({ event: 'coding:delta', payload: delta })
+      if (delta.role !== 'bot') emit({ event: 'coding:delta', payload: delta })
     },
     recordCodingLaunch)
   const terminalSessionsRoot = resolve(appDataPath, 'terminal-sessions')
@@ -676,14 +676,25 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   headless = new HeadlessService({
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => codingPlugins.requireReady(id),
-    startCoding: async (pluginId, cwd, prompt, resume, onAdmitted) => coding.send(
+    startCoding: async (pluginId, cwd, prompt, resume, onAdmitted, environment) => coding.send(
       { provider: pluginId, cwd, prompt, sessionId: resume },
       onAdmitted,
       await codingPlugins.requireReady(pluginId),
+      { environment, role: environment ? 'bot' : undefined },
     ),
     cancelCoding: (id) => coding.cancel(id),
-    startOmp: (cwd, prompt, resume) => ompHeadless.start(cwd, prompt, resume),
+    startOmp: (cwd, prompt, resume, environment) => ompHeadless.start(cwd, prompt, resume, environment),
     cancelOmp: (runtimeId) => ompHeadless.cancel(runtimeId),
+    prepareBot: async (cwd, projectId) => {
+      const bot = await context.botControl?.prepare(cwd, projectId)
+      if (!bot) throw new Error('Bot control service is unavailable')
+      return {
+        id: bot.id,
+        environment: { ...bot.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
+        systemPrompt: BOT_SYSTEM_PROMPT,
+      }
+    },
+    closeBot: (id) => context.botControl?.close(id) ?? Promise.resolve(),
     publish: (job: HeadlessJob) => emit({ event: 'headless:event', payload: job }),
   })
   let sessionChangesStarted = false

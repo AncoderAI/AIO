@@ -1,0 +1,134 @@
+// @vitest-environment jsdom
+
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
+import { I18nProvider } from '../../src/lib/i18n'
+import type { HeadlessJob, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
+import type { BotChoice } from '../../src/components/BotSelector'
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+describe('HeadlessBotWorkspace', () => {
+  let container: HTMLDivElement
+  let root: Root
+  let choice: BotChoice
+  let run: ReturnType<typeof vi.fn>
+  const pending = new Map<string, { update?: (job: HeadlessJob) => void; result: ReturnType<typeof deferred<HeadlessJob>>; cancel: ReturnType<typeof vi.fn> }>()
+
+  beforeEach(() => {
+    choice = 'claude'
+    container = document.body.appendChild(document.createElement('div'))
+    root = createRoot(container)
+    run = vi.fn(async (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void): Promise<HeadlessTask> => {
+      const id = `job-${options.pluginId}-${pending.size}`
+      const result = deferred<HeadlessJob>()
+      const cancel = vi.fn(async () => true)
+      pending.set(id, { update, result, cancel })
+      update?.({ id, pluginId: options.pluginId, role: 'bot', status: 'running', text: '' })
+      return { id, result: result.promise, cancel }
+    })
+    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
+  })
+
+  afterEach(() => {
+    act(() => root.unmount())
+    container.remove()
+    pending.clear()
+    Reflect.deleteProperty(window, 'prime')
+    vi.restoreAllMocks()
+  })
+
+  const render = async (projectId = 'project-a', cwd = '/repo') => {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} botPicker={<span>Picker</span>} /></I18nProvider>))
+  }
+
+  const typeAndSend = async (value: string) => {
+    const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.form!.requestSubmit())
+  }
+
+  it('starts a headless Bot turn, streams only its scope and resumes it', async () => {
+    await render()
+    await typeAndSend('inspect this')
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ pluginId: 'claude', projectId: 'project-a', cwd: '/repo', prompt: 'inspect this', role: 'bot' }), expect.any(Function))
+    const first = pending.get('job-claude-0')!
+    await act(async () => first.update?.({ id: 'job-claude-0', pluginId: 'claude', role: 'bot', status: 'running', text: 'partial' }))
+    expect(container.textContent).toContain('partial')
+    await act(async () => first.result.resolve({ id: 'job-claude-0', pluginId: 'claude', role: 'bot', status: 'completed', text: 'complete', resume: 'resume-1' }))
+    await vi.waitFor(() => expect(container.textContent).toContain('complete'))
+
+    await typeAndSend('continue')
+    expect(run.mock.calls[1][0]).toEqual(expect.objectContaining({ resume: 'resume-1', role: 'bot' }))
+  })
+
+  it('keeps drafts and transcripts separate by project and provider', async () => {
+    await render()
+    const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'claude draft')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    choice = 'codex'
+    await render()
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('')
+    choice = 'claude'
+    await render()
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('claude draft')
+    await render('project-b', '/other')
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('')
+  })
+
+  it('keeps late stream events inside the provider scope that started them', async () => {
+    await render()
+    await typeAndSend('claude task')
+    choice = 'codex'
+    await render()
+    await act(async () => pending.get('job-claude-0')!.update?.({ id: 'job-claude-0', pluginId: 'claude', role: 'bot', status: 'running', text: 'claude-only update' }))
+    expect(container.textContent).not.toContain('claude-only update')
+    choice = 'claude'
+    await render()
+    expect(container.textContent).toContain('claude-only update')
+  })
+
+  it('keeps one pending start per scope and restores a draft if admission fails', async () => {
+    let rejectStart!: (error: Error) => void
+    run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
+    await render()
+    await typeAndSend('keep this draft')
+    const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    expect(input.disabled).toBe(true)
+    await act(async () => input.form!.requestSubmit())
+    expect(run).toHaveBeenCalledTimes(1)
+    await act(async () => rejectStart(new Error('admission rejected')))
+    expect(input.value).toBe('keep this draft')
+    expect(input.disabled).toBe(false)
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('admission rejected')
+  })
+
+  it('cancels only the selected running scope', async () => {
+    await render()
+    await typeAndSend('wait')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="headless-bot-cancel"]')!.click())
+    expect(pending.get('job-claude-0')!.cancel).toHaveBeenCalledOnce()
+  })
+
+  it('does not create a PTY and disables input until a Bot and project exist', async () => {
+    choice = 'none'
+    await render(undefined, undefined)
+    expect(container.querySelector('textarea')?.disabled).toBe(true)
+    expect(container.textContent).toContain('Select a Bot')
+    expect(run).not.toHaveBeenCalled()
+  })
+})

@@ -10,6 +10,7 @@ const layoutOnly = process.argv.includes('--layout-only')
 const workspaceOnly = process.argv.includes('--workspace-only')
 const pluginOnly = process.argv.includes('--plugin-only')
 const sidebarOnly = process.argv.includes('--sidebar-only')
+const dualOnly = process.argv.includes('--dual-only')
 const distArgument = process.argv.find((argument) => argument.startsWith('--dist='))?.slice('--dist='.length)
 const root = distArgument ? resolve(distArgument) : resolve(import.meta.dirname, 'workbench-dist')
 const browserPath = process.env.AIO_TEST_BROWSER ?? 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
@@ -60,7 +61,7 @@ async function installBridge(page, fixture) {
   await page.addInitScript(({ initialPlugins, settings, projects }) => {
     const state = {
       plugins: structuredClone(initialPlugins), settings: structuredClone(settings), projects: structuredClone(projects),
-      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalCount: 0,
+      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalCount: 0, jobs: {}, jobSequence: 0,
     }
     const reply = async (channel, args) => {
       state.calls.push({ channel, args: structuredClone(args) })
@@ -111,7 +112,7 @@ async function installBridge(page, fixture) {
         case 'terminal:create':
           if (state.holdTerminalLaunch) await new Promise((resolve) => { state.releaseTerminalLaunch = resolve })
           return { terminalId: ++state.terminalCount === 1 ? 'layout-terminal' : 'layout-terminal-' + state.terminalCount, shell: args[0].agent ?? 'cmd' }
-        case 'terminal:input': case 'terminal:resize': case 'terminal:kill': case 'terminal:set-active-context': case 'terminal:clear-active-context': return true
+        case 'terminal:submit-task': case 'terminal:input': case 'terminal:resize': case 'terminal:kill': case 'terminal:set-active-context': case 'terminal:clear-active-context': return true
         case 'app:get-meta': return { version: 'test', platform: 'win32', homeDir: 'C:\\fixtures', harnesses: { omp: { path: 'C:\\fixtures\\omp.exe', version: 'test' } } }
         case 'app:list-coding-cli-history': return [{
           projectId: 'project-one', projectName: 'First project', projectPath: 'C:\\fixtures\\first',
@@ -124,6 +125,8 @@ async function installBridge(page, fixture) {
         case 'app:refresh-harnesses': return { meta: await reply('app:get-meta', []), settings: structuredClone(state.settings) }
         case 'agent:start': return { runtimeId: 'fixture-runtime', harness: 'omp', cwd: args[0].cwd, isStreaming: false }
         case 'agent:list': return []
+        case 'agent:command': return {}
+        case 'sessions:list': return []
         case 'long-run:get': case 'skill-runs:get': return null
         case 'updates:get-state': return { phase: 'unsupported' }
         case 'git:status': return { isRepo: false, files: [] }
@@ -132,6 +135,24 @@ async function installBridge(page, fixture) {
         case 'providers:catalog': return { primeVersion: 'test', refreshedAt: new Date().toISOString(), models: [], providers: [] }
         case 'coding:status': return { codex: { available: true }, claude: { available: true } }
         case 'coding:list': return []
+        case 'coding:send': {
+          const turn = args[0]
+          return {
+            id: turn.sessionId ?? 'coding-' + ++state.jobSequence, provider: turn.provider, cwd: turn.cwd,
+            revision: 1, status: 'idle', nativeId: 'fixture-native-' + state.jobSequence,
+            messages: [{ role: 'user', text: turn.prompt }, { role: 'assistant', text: 'Fixture coding reply: ' + turn.prompt }],
+          }
+        }
+        case 'headless:start': {
+          const turn = args[0]
+          const id = 'headless-' + ++state.jobSequence
+          const hold = turn.prompt === 'Right Bot remains active while folded'
+          const job = { id, pluginId: turn.pluginId, role: turn.role, resume: turn.resume ?? id, status: hold ? 'running' : 'completed', text: hold ? '' : 'Fixture Bot reply: ' + turn.prompt }
+          state.jobs[id] = job
+          return job
+        }
+        case 'headless:get': return state.jobs[args[0]]
+        case 'headless:cancel': return false
         default: throw new Error(`Unexpected test bridge request: ${channel}`)
       }
     }
@@ -666,6 +687,95 @@ async function verifyToolbarPanelToggles(browser, catalog) {
   console.log('Tauri toolbar keeps the sidebar open after startup and toggles the inspector')
 }
 
+async function verifyDualWorkspaces(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
+  const page = await openScenario(browser, plugins, undefined, false)
+  const left = page.locator('[data-workspace-pane="terminal"]')
+  const right = page.locator('[data-workspace-pane="headless"]')
+  const leftInput = left.getByTestId('terminal-workspace-draft')
+  const terminalCount = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.filter(({ channel }) => channel === 'terminal:create').length)
+  const waitForCall = (channel, expected) => page.waitForFunction(({ channel, expected }) => window.__AIO_PLUGIN_TEST__.calls.some((call) =>
+    call.channel === channel && Object.entries(expected).every(([key, value]) => call.args[0]?.[key] === value)), { channel, expected })
+  try {
+    await page.getByTestId('dual-workspace').waitFor()
+    const [terminalBox, headlessBox] = await Promise.all([left.boundingBox(), right.boundingBox()])
+    assert(terminalBox && headlessBox && headlessBox.x > terminalBox.x, 'Workspaces should be side by side')
+    for (const plugin of plugins) {
+      await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
+      await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
+      await waitForCall('terminal:create', { agent: plugin.id })
+    }
+    await left.locator('.terminal-live-dot.is-connected').first().waitFor()
+    await leftInput.fill('Left PTY command')
+    await left.getByRole('button', { name: 'Send to terminal', exact: true }).click()
+    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) => channel === 'terminal:submit-task' && args[1] === 'Left PTY command'))
+
+    for (const plugin of plugins) {
+      await left.getByTestId('bot-selector').selectOption(plugin.id)
+      await waitForCall('terminal:create', { agent: plugin.id, role: 'bot' })
+    }
+    const launches = await terminalCount()
+    await left.getByRole('tab', { name: /Codex_Bot/ }).locator('.terminal-live-dot.is-connected').waitFor()
+    await leftInput.fill('Left Codex Bot command')
+    await left.getByRole('button', { name: 'Send to terminal', exact: true }).click()
+    await page.waitForFunction((id) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+      channel === 'terminal:submit-task' && args[0] === id && args[1] === 'Left Codex Bot command'), 'layout-terminal-' + launches)
+    await leftInput.fill('Independent left draft')
+
+    const ompInput = right.locator('.composer textarea:visible')
+    await ompInput.fill('Right OMP command')
+    await ompInput.press('Enter')
+    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) => channel === 'agent:command' && args[1]?.type === 'prompt' && args[1]?.message === 'Right OMP command'))
+    for (const plugin of plugins.filter(({ id }) => id !== 'omp')) {
+      await right.locator('[data-testid="coding-runtime-select"]:visible button').click()
+      await right.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
+      const input = right.locator('.coding-cli-composer textarea:visible')
+      await input.fill('Right normal ' + plugin.id)
+      await input.press('Enter')
+      await waitForCall('coding:send', { provider: plugin.id, prompt: 'Right normal ' + plugin.id })
+    }
+    for (const plugin of plugins) {
+      await right.locator('[data-testid="bot-selector"]:visible').selectOption(plugin.id)
+      const input = right.getByTestId('headless-bot-input')
+      await input.fill('Right Bot ' + plugin.id)
+      await input.press('Enter')
+      await waitForCall('headless:start', { role: 'bot', pluginId: plugin.id, prompt: 'Right Bot ' + plugin.id })
+      await right.getByText('Fixture Bot reply: Right Bot ' + plugin.id, { exact: true }).waitFor()
+    }
+    assert.equal(await terminalCount(), launches, 'Right pane must not start a terminal controller')
+    assert.equal(await leftInput.inputValue(), 'Independent left draft')
+    const rightInput = right.getByTestId('headless-bot-input')
+    await rightInput.fill('Independent right draft')
+    await page.getByTestId('toggle-terminal-workspace').click()
+    assert.equal(await leftInput.isVisible(), false)
+    assert.equal(await rightInput.inputValue(), 'Independent right draft')
+    await page.getByTestId('toggle-terminal-workspace').click()
+    assert.equal(await leftInput.inputValue(), 'Independent left draft')
+    await page.getByTestId('toggle-headless-workspace').click()
+    assert.equal(await rightInput.isVisible(), false)
+    assert.equal(await leftInput.inputValue(), 'Independent left draft')
+    await page.getByTestId('toggle-headless-workspace').click()
+    assert.equal(await rightInput.inputValue(), 'Independent right draft')
+    await rightInput.fill('Right Bot remains active while folded')
+    await rightInput.press('Enter')
+    await right.getByTestId('headless-bot-cancel').waitFor()
+    await page.getByTestId('toggle-headless-workspace').click()
+    await page.evaluate(() => {
+      const state = window.__AIO_PLUGIN_TEST__
+      const job = Object.values(state.jobs).find(({ status }) => status === 'running')
+      job.status = 'completed'
+      job.text = 'Fixture Bot completed while folded'
+      for (const entry of state.listeners) entry.listener({ payload: { event: 'headless:event', payload: job } })
+    })
+    await page.getByTestId('toggle-headless-workspace').click()
+    await right.getByText('Fixture Bot completed while folded', { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'headless:cancel')), false)
+    console.log('Dual workspace panes: 6 PTY selections, 6 headless routes, isolated drafts and uninterrupted collapse verified')
+  } finally {
+    await page.close()
+  }
+}
+
 await stat(join(root, 'index.html'))
 const indexHtml = await readFile(join(root, 'index.html'), 'utf8')
 assert.match(indexHtml, /<html[^>]+data-theme=["']dark["']/, 'built workbench should render a dark first frame')
@@ -687,7 +797,9 @@ const browser = await chromium.launch({ executablePath: browserPath, headless: t
 try {
   const catalog = [plugin('omp', 'OMP'), plugin('claude', 'Claude Code'), plugin('codex', 'Codex')]
 
-  if (sidebarOnly) {
+  if (dualOnly) {
+    await verifyDualWorkspaces(browser, catalog)
+  } else if (sidebarOnly) {
     await verifySidebarTerminalResize(browser, catalog)
   } else if (pluginOnly) {
     await verifyClaudeExecutableConfiguration(browser, catalog)

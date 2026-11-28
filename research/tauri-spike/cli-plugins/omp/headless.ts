@@ -34,11 +34,11 @@ export class OmpHeadlessExecution {
 
   constructor(private readonly options: OmpHeadlessOptions) {}
 
-  async start(cwd: string, prompt: string, resume?: string): Promise<OmpStartReceipt> {
+  async start(cwd: string, prompt: string, resume?: string, environment?: NodeJS.ProcessEnv): Promise<OmpStartReceipt> {
     if (this.options.smoke) return this.startSmoke(cwd, prompt, resume)
     await this.validateResume(cwd, resume)
     const runtime = await this.options.agents.startUnattended(
-      { cwd, sessionPath: resume }, undefined, { evictIdle: false },
+      { cwd, sessionPath: resume }, undefined, { evictIdle: false, ...(environment ? { environment } : {}) },
     )
     const done = (async () => {
       try {

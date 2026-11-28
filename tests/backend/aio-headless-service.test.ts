@@ -146,4 +146,62 @@ describe('headless coding CLI service', () => {
     finish(running)
     await starting
   })
+
+  it('runs a Bot controller headlessly with scoped credentials and revokes them at completion', async () => {
+    const prepareBot = vi.fn(async () => ({
+      id: 'bot-scope',
+      environment: { AIO_BOT_CAPABILITY: 'secret', AIO_BOT_API_URL: 'http://127.0.0.1:1' },
+      systemPrompt: 'Bot system instructions',
+    }))
+    const closeBot = vi.fn(async () => undefined)
+    const startCoding = vi.fn(async (_pluginId, _cwd, prompt, _resume, onAdmitted, environment) => {
+      expect(prompt).toBe('Bot system instructions\n\nUser task:\ncoordinate workers')
+      expect(environment).toEqual({ AIO_BOT_CAPABILITY: 'secret', AIO_BOT_API_URL: 'http://127.0.0.1:1' })
+      const session = runningSession('bot-session')
+      onAdmitted(session)
+      return session
+    })
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding,
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      prepareBot,
+      closeBot,
+      publish: vi.fn(),
+    })
+
+    const job = await service.start({
+      pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'coordinate workers', role: 'bot',
+    })
+    expect(job).toMatchObject({ pluginId: 'claude', role: 'bot', status: 'running', resume: 'bot-session' })
+    expect(JSON.stringify(job)).not.toContain('secret')
+    service.onCodingSession({
+      ...runningSession('bot-session'), status: 'idle', revision: 2,
+      messages: [{ role: 'user', text: 'coordinate workers' }, { role: 'assistant', text: 'done' }],
+    })
+    await vi.waitFor(() => expect(closeBot).toHaveBeenCalledWith('bot-scope'))
+    expect(service.get(job.id)).toMatchObject({ role: 'bot', status: 'completed', text: 'done' })
+  })
+
+  it('closes a prepared Bot scope when a headless start fails', async () => {
+    const closeBot = vi.fn(async () => undefined)
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/omp',
+      startCoding: vi.fn(),
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(async () => { throw new Error('start failed') }),
+      cancelOmp: vi.fn(),
+      prepareBot: async () => ({ id: 'bot-failed', environment: {}, systemPrompt: 'bot' }),
+      closeBot,
+      publish: vi.fn(),
+    })
+
+    await expect(service.start({ pluginId: 'omp', projectId: 'project-1', cwd: '/project', prompt: 'task', role: 'bot' }))
+      .rejects.toThrow('start failed')
+    expect(closeBot).toHaveBeenCalledWith('bot-failed')
+  })
 })

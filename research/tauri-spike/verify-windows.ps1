@@ -214,16 +214,13 @@ try {
     $report.checks.workbenchUi = $true
     $report.checks.recentProjectsAndTerminalRestoreBridge = $true
     $report.checks.explorerFolderOpened = $true
-    $report.checks.workbenchTerminal = $true
-    $report.checks.terminalWorkingDirectory = $true
-    $report.checks.terminalTabsSurviveHide = $true
-    $report.checks.codingSelector = $true
-    $report.checks.codingTerminalLaunch = $true
-    $report.checks.terminalOwnsKeyboardShortcuts = $true
-    $report.checks.ompComposerTerminalRouting = $true
-    $report.checks.claudeComposerTerminalRouting = $true
-    $report.checks.codexComposerTerminalRouting = $true
-    $report.checks.codingSendAndLayout = $true
+    $report.checks.dualWorkspaceLayout = $true
+    $report.checks.independentWorkspaceCollapse = $true
+    $report.checks.leftTerminalLaunch = $true
+    $report.checks.terminalSurfaceSurvivesFold = $true
+    $report.checks.ompHeadlessAndBot = $true
+    $report.checks.claudeHeadlessAndBot = $true
+    $report.checks.codexHeadlessAndBot = $true
     Assert-NoBundledNode
 
     $report.stage = 'folder-drop'

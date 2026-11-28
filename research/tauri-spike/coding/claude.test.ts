@@ -69,6 +69,22 @@ it('lets restricted Claude read only the chosen user settings path for login', a
   }
 })
 
+it('grants Bash and scoped environment only to a trusted Bot turn', async () => {
+  fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'bot' }])
+  await runClaude({
+    executable: process.execPath,
+    cwd: tmpdir(),
+    prompt: 'bot',
+    environment: { AIO_BOT_CAPABILITY: 'secret' },
+    signal: new AbortController().signal,
+    onDelta: () => undefined,
+  })
+  const args = start.mock.calls[0][1] as string[]
+  const options = start.mock.calls[0][2]
+  expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Bash')
+  expect(options?.env?.AIO_BOT_CAPABILITY).toBe('secret')
+})
+
 it('keeps one process warm and preserves distinct public assistant messages', async () => {
   const fixture = fakeClaude((turn) => turn === 0 ? [
     { type: 'system', subtype: 'init', session_id: sessionId },

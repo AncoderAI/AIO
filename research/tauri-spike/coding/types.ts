@@ -3,6 +3,8 @@ export interface CodingTurn {
   cwd: string
   prompt: string
   nativeId?: string
+  /** Trusted, same-process-only environment additions for an isolated run. */
+  environment?: NodeJS.ProcessEnv
   signal: AbortSignal
   onDelta(text: string): void
   onProgress?(phase: 'connecting' | 'waiting' | 'reconnecting'): void

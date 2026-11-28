@@ -808,6 +808,7 @@ export interface HeadlessStartOptions {
   cwd: string
   prompt: string
   resume?: string
+  role?: 'bot'
 }
 
 export interface HeadlessJob {
@@ -816,6 +817,7 @@ export interface HeadlessJob {
   status: 'running' | 'completed' | 'failed' | 'cancelled'
   text: string
   resume?: string
+  role?: 'bot'
   error?: string
 }
 

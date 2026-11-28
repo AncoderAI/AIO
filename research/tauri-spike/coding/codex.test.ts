@@ -18,6 +18,7 @@ const fakeServer = [
   "  const frame = JSON.parse(line)",
   "  if (frame.method === 'initialize') {",
   "    appendFileSync('events.log', 'initialize\n')",
+  "    if (process.env.AIO_BOT_CAPABILITY) appendFileSync('events.log', 'bot-environment\n')",
   "    if (frame.params.capabilities.experimentalApi !== true) process.exit(9)",
   "    send({ id: frame.id, result: { userAgent: 'fake' } })",
   "  } else if (frame.method === 'initialized') {",
@@ -78,6 +79,7 @@ async function fixture(): Promise<{ cwd: string; executable: string }> {
   fixtureDirectories.push(cwd)
   const script = fakeServer
     .replaceAll("'initialize" + String.fromCharCode(10) + "'", "'initialize' + String.fromCharCode(10)")
+    .replaceAll("'bot-environment" + String.fromCharCode(10) + "'", "'bot-environment' + String.fromCharCode(10)")
     .replaceAll("'thread/start" + String.fromCharCode(10) + "'", "'thread/start' + String.fromCharCode(10)")
     .replaceAll("'thread/resume" + String.fromCharCode(10) + "'", "'thread/resume' + String.fromCharCode(10)")
     .replaceAll("'turn/start" + String.fromCharCode(10) + "'", "'turn/start' + String.fromCharCode(10)")
@@ -101,6 +103,19 @@ describe('Codex app-server adapter', () => {
     expect(receipt).toEqual({ nativeId: 'thread-new', text: 'hello world' })
     expect(deltas).toEqual(['hello ', 'world'])
     expect(progress).toEqual(['connecting', 'waiting', 'reconnecting'])
+  })
+
+  it('passes trusted Bot environment to an isolated app server', async () => {
+    const { cwd, executable } = await fixture()
+    await runCodex({
+      executable,
+      cwd,
+      prompt: 'completed-only',
+      environment: { AIO_BOT_CAPABILITY: 'secret' },
+      signal: new AbortController().signal,
+      onDelta: () => undefined,
+    })
+    expect(await readFile(join(cwd, 'events.log'), 'utf8')).toContain('bot-environment')
   })
 
   it('resumes the requested native thread id', async () => {

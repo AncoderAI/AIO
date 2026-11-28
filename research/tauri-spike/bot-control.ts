@@ -111,6 +111,14 @@ export class BotControlService {
     for (const wake of session.waiters) wake()
   }
 
+  async close(id: string): Promise<void> {
+    const session = this.sessions.get(id)
+    if (!session) return
+    const workers = [...session.workers]
+    this.discard(id)
+    await Promise.all(workers.map((terminalId) => this.operations.kill(terminalId).catch(() => false)))
+  }
+
   onTerminalExit(event: TerminalExitEvent): void {
     const session = this.workerOwners.get(event.terminalId)
     if (session) {
@@ -122,9 +130,7 @@ export class BotControlService {
     }
     for (const bot of this.sessions.values()) {
       if (bot.terminalId === event.terminalId) {
-        const workers = [...bot.workers]
-        this.discard(bot.id)
-        void Promise.all(workers.map((terminalId) => this.operations.kill(terminalId).catch(() => false)))
+        void this.close(bot.id)
         return
       }
     }

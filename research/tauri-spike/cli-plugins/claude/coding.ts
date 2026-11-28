@@ -4,6 +4,7 @@ import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
+import { safeChildEnvironment } from '../../../../electron/main/process-utils'
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
 
@@ -55,13 +56,14 @@ function validateTurn(turn: CodingTurn): void {
   }
 }
 
-async function commandArgs(nativeId?: string): Promise<string[]> {
+async function commandArgs(nativeId?: string, bot = false): Promise<string[]> {
+  const tools = bot ? 'Read,Glob,Grep,Bash' : 'Read,Glob,Grep'
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--verbose',
     '--permission-mode', 'plan', '--permission-prompts', 'none',
     '--safe-mode', '--restricted',
-    '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep',
+    '--tools', tools, '--allowedTools', tools,
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     '--disable-slash-commands',
   ]
@@ -217,11 +219,11 @@ class ClaudeConnection {
   }
 
   static async start(turn: CodingTurn, onLaunch?: CodingCliLaunchObserver): Promise<ClaudeConnection> {
-    const args = await commandArgs(turn.nativeId)
+    const args = await commandArgs(turn.nativeId, Boolean(turn.environment?.AIO_BOT_CAPABILITY))
     if (turn.signal.aborted) throw abortError()
     turn.onProgress?.('connecting')
     const child = spawn(turn.executable, args, {
-      cwd: turn.cwd, env: process.env, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: turn.cwd, env: safeChildEnvironment(turn.environment), shell: false, stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, detached: process.platform !== 'win32',
     })
     await new Promise<void>((resolveSpawn, reject) => {

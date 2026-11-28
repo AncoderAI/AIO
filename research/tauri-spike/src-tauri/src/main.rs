@@ -553,6 +553,83 @@ fn main() {
                                         noHarnessClose.click();
                                         await new Promise((resolve) => setTimeout(resolve, 50));
                                     }
+                                    const dualWorkspace = document.querySelector('[data-testid="dual-workspace"]');
+                                    if (dualWorkspace) {
+                                        const waitForDual = async (check, label) => {
+                                            for (let attempt = 0; attempt < 120; attempt++) {
+                                                const result = check();
+                                                if (result) return result;
+                                                await new Promise((resolve) => setTimeout(resolve, 50));
+                                            }
+                                            throw new Error(label);
+                                        };
+                                        const terminal = dualWorkspace.querySelector('[data-workspace-pane="terminal"]');
+                                        const headless = dualWorkspace.querySelector('[data-workspace-pane="headless"]');
+                                        if (!terminal || !headless || terminal.getBoundingClientRect().right > headless.getBoundingClientRect().left + 1) {
+                                            throw new Error('Terminal and headless workspaces are not side by side');
+                                        }
+                                        const terminalContent = terminal.querySelector('#dual-workspace-terminal-content');
+                                        const headlessContent = headless.querySelector('#dual-workspace-headless-content');
+                                        for (const [lane, content, other] of [['terminal', terminalContent, headlessContent], ['headless', headlessContent, terminalContent]]) {
+                                            const toggle = dualWorkspace.querySelector('[data-testid="toggle-' + lane + '-workspace"]');
+                                            toggle.click();
+                                            await waitForDual(() => content.hidden && !other.hidden, 'Could not collapse only the ' + lane + ' workspace');
+                                            toggle.click();
+                                            await waitForDual(() => !content.hidden && !other.hidden, 'Could not restore the ' + lane + ' workspace');
+                                        }
+                                        const project = projects[0];
+                                        if (project && liveProvider) {
+                                            const pluginId = liveProvider === 'Codex' ? 'codex' : 'claude';
+                                            const nonce = crypto.randomUUID();
+                                            const expected = Array.from({ length: 8 }, (_, n) => 'AIO-' + (n + 1) + '-' + nonce).join('\n');
+                                            const liveTurn = async (prompt, expectedText, resume) => {
+                                                const start = performance.now();
+                                                let firstTextMs;
+                                                const task = await window.prime.headless.run({ pluginId, projectId: project.id, cwd: project.primaryFolder, prompt, resume }, (job) => {
+                                                    if (job.text && firstTextMs === undefined) firstTextMs = performance.now() - start;
+                                                });
+                                                const result = await task.result;
+                                                if (result.status !== 'completed' || result.text.trim().replaceAll('\r\n', '\n') !== expectedText) {
+                                                    throw new Error(liveProvider + ' headless smoke did not return the expected text: ' + (result.error ?? result.status));
+                                                }
+                                                timings.push(firstTextMs ?? performance.now() - start);
+                                                return result.resume;
+                                            };
+                                            const resume = await liveTurn('Output exactly the following eight lines as plain text, without tools or code fences:\n' + expected, expected);
+                                            if (!resume) throw new Error(liveProvider + ' did not return a resume token');
+                                            await liveTurn('Repeat the same eight lines from your last reply, replacing only AIO with WARM. No tools or code fences.', expected.replaceAll('AIO-', 'WARM-'), resume);
+                                        } else if (project) {
+                                            const terminalPicker = terminal.querySelector('.terminal-workspace-input button[aria-haspopup="menu"]');
+                                            terminalPicker.click();
+                                            const omp = await waitForDual(() => [...terminal.querySelectorAll('[role="menuitemradio"]')].find((option) => option.textContent.trim() === 'OMP'), 'OMP terminal choice is missing');
+                                            omp.click();
+                                            const surface = await waitForDual(() => terminal.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])'), 'The OMP terminal surface did not open');
+                                            await waitForDual(() => terminal.querySelector('.terminal-live-dot.is-connected'), 'The OMP terminal did not connect');
+                                            const terminalToggle = dualWorkspace.querySelector('[data-testid="toggle-terminal-workspace"]');
+                                            terminalToggle.click();
+                                            await waitForDual(() => terminalContent.hidden, 'The terminal pane did not fold');
+                                            terminalToggle.click();
+                                            await waitForDual(() => !terminalContent.hidden && terminal.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])') === surface, 'Folding replaced the terminal surface');
+                                            for (const pluginId of ['omp', 'claude', 'codex']) {
+                                                for (const role of [undefined, 'bot']) {
+                                                    const marker = ['AIO dual-workspace smoke', pluginId, role ?? 'normal'].join(' ');
+                                                    const task = await window.prime.headless.run({ pluginId, projectId: project.id, cwd: project.primaryFolder, role, prompt: marker });
+                                                    const result = await task.result;
+                                                    if (result.status !== 'completed' || !result.text.includes(marker)) throw new Error(pluginId + ' headless route did not complete: ' + (result.error ?? result.status));
+                                                }
+                                            }
+                                            const changed = await window.prime.settings.update({ locale: 'zh-CN' });
+                                            const confirmed = await window.prime.settings.get();
+                                            const failures = await Promise.allSettled([
+                                                window.prime.settings.update({ locale: 'invalid-locale' }),
+                                                window.__TAURI__.core.invoke('desktop_request', { channel: 'projects:add-selected', args: [meta.homeDir] }),
+                                            ]);
+                                            if (changed.locale !== 'zh-CN' || confirmed.locale !== 'zh-CN' || failures.some((result) => result.status !== 'rejected')) {
+                                                throw new Error('Settings validation smoke mismatch');
+                                            }
+                                        }
+                                        break;
+                                    }
                                     const picker = document.querySelector('[data-testid="coding-runtime-select"]');
                                     const plus = picker?.previousElementSibling;
                                     const trigger = picker?.querySelector('button');

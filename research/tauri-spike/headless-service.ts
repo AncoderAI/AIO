@@ -24,16 +24,20 @@ export interface HeadlessServiceDependencies {
     prompt: string,
     resume: string | undefined,
     onAdmitted: (session: CodingSession) => void,
+    environment?: NodeJS.ProcessEnv,
   ): Promise<CodingSession>
   cancelCoding(id: string): boolean
-  startOmp(cwd: string, prompt: string, resume?: string): Promise<OmpStartReceipt>
+  startOmp(cwd: string, prompt: string, resume?: string, environment?: NodeJS.ProcessEnv): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
+  prepareBot?(cwd: string, projectId: string): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  closeBot?(id: string): Promise<void>
   publish(job: HeadlessJob): void
 }
 
 interface ActiveJob {
   codingSessionId?: string
   ompRuntimeId?: string
+  botId?: string
 }
 
 function pluginId(value: unknown): TerminalAgent {
@@ -50,6 +54,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
     cwd: requireString(value.cwd, 'project directory', { min: 1, max: 4096 }),
     prompt: requireString(value.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
     resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
+    role: value.role === undefined ? undefined : value.role === 'bot' ? 'bot' : (() => { throw new TypeError('Invalid headless role') })(),
   }
 }
 
@@ -92,16 +97,22 @@ export class HeadlessService {
     }
     await this.dependencies.requireReady(options.pluginId)
     const cwd = await this.dependencies.authorize(options.projectId, options.cwd)
-    const job: HeadlessJob = { id: randomUUID(), pluginId: options.pluginId, status: 'running', text: '' }
+    const bot = options.role === 'bot'
+      ? await this.dependencies.prepareBot?.(cwd, options.projectId) ?? (() => { throw new Error('Headless Bot control is unavailable') })()
+      : undefined
+    const prompt = bot ? `${bot.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
+    const job: HeadlessJob = { id: randomUUID(), pluginId: options.pluginId, status: 'running', text: '', ...(options.role ? { role: options.role } : {}) }
     this.retain(job)
     this.publish(job)
     try {
       const adapter = codingCliAdapter(options.pluginId)
       if (adapter.headless.transport === 'omp-rpc') {
-        const receipt = await this.dependencies.startOmp(cwd, options.prompt, options.resume)
+        const receipt = bot
+          ? await this.dependencies.startOmp(cwd, prompt, options.resume, bot.environment)
+          : await this.dependencies.startOmp(cwd, prompt, options.resume)
         job.resume = receipt.runtime.sessionFile
         this.reserveResume(job)
-        this.active.set(job.id, { ompRuntimeId: receipt.runtime.runtimeId })
+        this.active.set(job.id, { ompRuntimeId: receipt.runtime.runtimeId, ...(bot ? { botId: bot.id } : {}) })
         this.ompJobs.set(receipt.runtime.runtimeId, job.id)
         this.publish(job)
         void receipt.done.then(({ outcome, text }) => {
@@ -112,6 +123,7 @@ export class HeadlessService {
           this.active.delete(job.id)
           this.ompJobs.delete(receipt.runtime.runtimeId)
           this.releaseResume(job.id)
+          void this.closeBot(bot?.id)
           this.publish(job)
         }, (error) => this.fail(job, error))
       } else {
@@ -120,15 +132,18 @@ export class HeadlessService {
           admitted = true
           job.resume = session.id
           this.reserveResume(job)
-          this.active.set(job.id, { codingSessionId: session.id })
+          this.active.set(job.id, { codingSessionId: session.id, ...(bot ? { botId: bot.id } : {}) })
           this.codingJobs.set(session.id, job.id)
           this.onCodingSession(session)
         }
-        const session = await this.dependencies.startCoding(adapter.headless.provider, cwd, options.prompt, options.resume, attach)
+        const session = bot
+          ? await this.dependencies.startCoding(adapter.headless.provider, cwd, prompt, options.resume, attach, bot.environment)
+          : await this.dependencies.startCoding(adapter.headless.provider, cwd, prompt, options.resume, attach)
         if (!admitted) attach(session)
       }
       return snapshot(job)
     } catch (error) {
+      await this.closeBot(bot?.id)
       this.fail(job, error)
       throw error
     }
@@ -156,6 +171,7 @@ export class HeadlessService {
     if (!jobId) return
     const job = this.jobs.get(jobId)
     if (!job) return
+    const active = this.active.get(job.id)
     job.text = assistantText(session)
     job.resume = session.id
     if (session.status === 'idle') job.status = 'completed'
@@ -165,6 +181,7 @@ export class HeadlessService {
       this.active.delete(job.id)
       this.codingJobs.delete(session.id)
       this.releaseResume(job.id)
+      void this.closeBot(active?.botId)
     }
     this.publish(job)
   }
@@ -206,7 +223,12 @@ export class HeadlessService {
     if (active?.ompRuntimeId) this.ompJobs.delete(active.ompRuntimeId)
     if (job.resume) this.codingJobs.delete(job.resume)
     this.releaseResume(job.id)
+    void this.closeBot(active?.botId)
     this.publish(job)
+  }
+
+  private async closeBot(id?: string): Promise<void> {
+    if (id) await this.dependencies.closeBot?.(id).catch(() => undefined)
   }
 
   private reserveResume(job: HeadlessJob): void {

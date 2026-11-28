@@ -59,6 +59,16 @@ describe('OMP plugin headless execution', () => {
     expect(agents.command).toHaveBeenCalledWith('omp-runtime', { type: 'abort' })
   })
 
+  it('passes trusted Bot environment only through the unattended internal start', async () => {
+    const { execution, agents } = fixture()
+    const environment = { AIO_BOT_CAPABILITY: 'secret' }
+    const receipt = await execution.start(project, 'inspect', undefined, environment)
+    await receipt.done
+    expect(agents.startUnattended).toHaveBeenCalledWith(
+      { cwd: project, sessionPath: undefined }, undefined, { evictIdle: false, environment },
+    )
+  })
+
   it('decodes native OMP deltas and completed assistant messages inside the plugin', () => {
     const publishText = vi.fn()
     const { execution } = fixture({ publishText })

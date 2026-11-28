@@ -38,6 +38,8 @@ interface PendingDelta {
 }
 
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
+export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot' }
+export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
 function isProvider(value: unknown): value is CodingProvider {
   return isCodingServiceProvider(value)
@@ -103,6 +105,7 @@ function storedSession(value: unknown): value is StoredSession {
     && ['running', 'idle', 'failed', 'cancelled'].includes(String(value.status))
     && (value.error === undefined || typeof value.error === 'string')
     && (value.nativeId === undefined || typeof value.nativeId === 'string')
+    && (value.role === undefined || value.role === 'bot')
     && Array.isArray(value.messages) && value.messages.length <= MAX_MESSAGES_PER_SESSION
     && value.messages.every((message) => isRecord(message)
       && (message.role === 'user' || message.role === 'assistant')
@@ -128,6 +131,7 @@ export class CodingCliService {
     run?: Record<CodingProvider, CodingRunner>,
     private readonly publishDelta: (delta: CodingDelta) => void = () => undefined,
     private readonly onCliLaunch?: CodingCliLaunchObserver,
+    private readonly createIsolatedRunner: IsolatedCodingRunnerFactory = (provider) => codingServiceAdapter(provider).headless.createRunner(this.onCliLaunch),
   ) {
     const lazyRunner = (load: () => Promise<CodingHeadlessRunnerPool>): CodingRunner => {
       let loading: Promise<CodingHeadlessRunnerPool> | undefined
@@ -189,7 +193,7 @@ export class CodingCliService {
   async list(path: unknown): Promise<CodingSession[]> {
     const cwd = await this.requireCwd(path)
     await this.restore()
-    return [...this.sessions.values()].filter((session) => session.cwd === cwd).reverse().map(snapshot)
+    return [...this.sessions.values()].filter((session) => session.cwd === cwd && session.role !== 'bot').reverse().map(snapshot)
   }
 
   async listSummaries(path: unknown, providerValue: unknown): Promise<CodingSessionSummary[]> {
@@ -197,7 +201,7 @@ export class CodingCliService {
     if (!isProvider(providerValue)) throw new TypeError('Invalid coding CLI provider')
     await this.restore()
     return [...this.sessions.values()]
-      .filter((session) => session.cwd === cwd && session.provider === providerValue)
+      .filter((session) => session.cwd === cwd && session.provider === providerValue && session.role !== 'bot')
       .reverse()
       .map((session) => {
         const firstPrompt = session.messages.find((message) => message.role === 'user')?.text ?? ''
@@ -219,7 +223,7 @@ export class CodingCliService {
     const id = requireString(idValue, 'coding session id', { min: 1, max: 128 })
     await this.restore()
     const session = this.sessions.get(id)
-    if (!session || session.cwd !== cwd) throw new Error('Coding session was not found')
+    if (!session || session.cwd !== cwd || session.role === 'bot') throw new Error('Coding session was not found')
     return snapshot(session)
   }
 
@@ -227,6 +231,7 @@ export class CodingCliService {
     request: unknown,
     onAdmitted?: (session: CodingSession) => void,
     resolvedExecutable?: string,
+    trusted?: TrustedCodingOptions,
   ): Promise<CodingSession> {
     if (this.closing) throw new Error('Coding CLI service is shutting down')
     if (!isRecord(request) || !isProvider(request.provider)) throw new TypeError('Invalid coding CLI provider')
@@ -241,14 +246,15 @@ export class CodingCliService {
       ? randomUUID()
       : requireString(request.sessionId, 'session id', { min: 1, max: 128 })
     const previous = this.sessions.get(id)
-    if (request.sessionId != null && (!previous || previous.cwd !== cwd || previous.provider !== provider)) {
+    const role = trusted?.role
+    if (request.sessionId != null && (!previous || previous.cwd !== cwd || previous.provider !== provider || previous.role !== role)) {
       throw new Error('This coding session belongs to a different project or provider')
     }
     if (this.active.has(id) || previous?.status === 'running') throw new Error('A turn is already running for this session')
     if (previous && !previous.nativeId) throw new Error('This session has no native resume point. Start a new session.')
     if (!previous && this.sessions.size >= MAX_SESSIONS) throw new Error('AIO coding CLI history has reached its session limit')
     const session: StoredSession = {
-      id, provider, cwd,
+      id, provider, cwd, ...(role ? { role } : {}),
       status: 'running',
       nativeId: previous?.nativeId,
       revision: (previous?.revision ?? 0) + 1,
@@ -269,7 +275,7 @@ export class CodingCliService {
     const controller = new AbortController()
     try { onAdmitted?.(snapshot(session)) } catch { /* Admission observers cannot break an accepted turn. */ }
     this.publish(snapshot(session))
-    const done = Promise.resolve().then(() => this.execute(session, executable, prompt, controller.signal))
+    const done = Promise.resolve().then(() => this.execute(session, executable, prompt, controller.signal, trusted?.environment))
     this.active.set(id, { controller, done, cwd })
     return snapshot(session)
   }
@@ -302,12 +308,14 @@ export class CodingCliService {
     return this.authorizeCwd(path)
   }
 
-  private async execute(session: StoredSession, executable: string, prompt: string, signal: AbortSignal): Promise<void> {
+  private async execute(session: StoredSession, executable: string, prompt: string, signal: AbortSignal, environment?: NodeJS.ProcessEnv): Promise<void> {
     const answer = session.messages[session.messages.length - 1]
     let answerBytes = Buffer.byteLength(answer.text)
+    let isolatedPool: CodingHeadlessRunnerPool | undefined
     try {
-      const receipt = await this.run[session.provider]({
-        executable, cwd: session.cwd, prompt, nativeId: session.nativeId, signal,
+      if (environment) isolatedPool = await this.createIsolatedRunner(session.provider)
+      const receipt = await (isolatedPool?.run ?? this.run[session.provider])({
+        executable, cwd: session.cwd, prompt, nativeId: session.nativeId, signal, environment,
         onProgress: (phase) => {
           if (signal.aborted || session.progress === phase) return
           this.flushDelta(session.id)
@@ -339,6 +347,7 @@ export class CodingCliService {
       session.status = signal.aborted ? 'cancelled' : 'failed'
       if (!signal.aborted) session.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
     } finally {
+      await isolatedPool?.close().catch(() => undefined)
       this.flushDelta(session.id)
       this.streamed.delete(session.id)
       delete session.progress
@@ -387,6 +396,7 @@ export class CodingCliService {
       messageIndex: pending.messageIndex,
       offset: pending.offset,
       chunk: pending.chunk,
+      ...(pending.session.role ? { role: pending.session.role } : {}),
     })
   }
 

@@ -24,6 +24,8 @@ export interface ProviderCatalog {
 export interface UnattendedStartExtras {
   noTitle?: boolean
   appendSystemPromptPath?: string
+  /** Trusted, same-process-only environment additions. Never renderer input. */
+  environment?: NodeJS.ProcessEnv
   /**
    * When false, a new unattended runtime will not stop an existing idle
    * interactive session. Defaults to true for ordinary `start()` so the
@@ -120,6 +122,7 @@ export class AgentRpcManager {
   private readonly runtimes = new Map<string, RpcRuntime>()
   private readonly startingRuntimes = new Set<string>()
   private readonly runtimeEnvironmentRevisions = new Map<string, number>()
+  private readonly unattendedRuntimeIds = new Set<string>()
   private runtimeEnvironmentRevision = 0
   private disabledModels: () => ReadonlySet<string> = () => new Set()
   private eventSink: (envelope: PrimeEventEnvelope) => void = () => undefined
@@ -225,7 +228,10 @@ export class AgentRpcManager {
     if (options.fast !== undefined && typeof options.fast !== 'boolean') throw new TypeError('fast must be a boolean')
     this.requireOpen()
     const runtimeEnvironmentRevision = this.runtimeEnvironmentRevision
-    const runtimeEnvironment = this.runtimeEnvironmentProvider({ cwd, sessionPath, interactive })
+    const runtimeEnvironment = {
+      ...this.runtimeEnvironmentProvider({ cwd, sessionPath, interactive }),
+      ...extras?.environment,
+    }
     let runtime: RpcRuntime | undefined
     let environmentEnded = false
     const notifyRuntimeEnd = (info?: RuntimeInfo): void => {
@@ -255,6 +261,7 @@ export class AgentRpcManager {
             this.startingRuntimes.delete(closed.runtimeId)
             this.runtimes.delete(closed.runtimeId)
             this.runtimeEnvironmentRevisions.delete(closed.runtimeId)
+            this.unattendedRuntimeIds.delete(closed.runtimeId)
             this.taskByRuntime.delete(closed.runtimeId)
             notifyRuntimeEnd(closed.snapshot())
           },
@@ -267,6 +274,7 @@ export class AgentRpcManager {
         // Record the environment generation before admission resolves so a
         // concurrent settings refresh cannot mistake this child for a new one.
         this.runtimeEnvironmentRevisions.set(created.runtimeId, runtimeEnvironmentRevision)
+        if (!interactive) this.unattendedRuntimeIds.add(created.runtimeId)
         return created
       }, extras?.evictIdle !== false)
       if (runtimeEnvironmentRevision < this.runtimeEnvironmentRevision) void this.retireWhenIdle(runtime)
@@ -567,12 +575,18 @@ export class AgentRpcManager {
 
   list(): RuntimeInfo[] { return [...this.runtimes.values()].map((runtime) => runtime.snapshot()) }
 
+  listInteractive(): RuntimeInfo[] {
+    return [...this.runtimes.values()]
+      .filter((runtime) => !this.unattendedRuntimeIds.has(runtime.runtimeId))
+      .map((runtime) => runtime.snapshot())
+  }
+
   /** Cheap ownership probe for IPC routing; requireRuntime keeps the authoritative not-found error. */
   has(runtimeId: string): boolean { return this.runtimes.has(runtimeId) }
 
   getForSession(filePath: string): RuntimeInfo | undefined {
     const wanted = canonicalSessionPath(filePath)
-    return this.list().find((runtime) => runtime.sessionFile && canonicalSessionPath(runtime.sessionFile) === wanted)
+    return this.listInteractive().find((runtime) => runtime.sessionFile && canonicalSessionPath(runtime.sessionFile) === wanted)
   }
 
   async stopForSession(filePath: string): Promise<void> {
