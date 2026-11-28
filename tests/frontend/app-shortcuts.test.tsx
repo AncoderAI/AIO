@@ -56,6 +56,7 @@ describe('app keyboard shortcuts lifecycle', () => {
       const explorer = container.querySelector('#workbench-files-button')
       expect(explorer?.querySelectorAll('[data-folder-level="1"] path')).toHaveLength(1)
       expect(explorer?.querySelectorAll('[data-folder-level="2"] path')).toHaveLength(1)
+      expect(explorer?.querySelectorAll('svg path')).toHaveLength(2)
 
       await act(async () => {
         container.querySelector('.sidebar-rail')?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
