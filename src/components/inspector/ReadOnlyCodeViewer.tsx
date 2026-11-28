@@ -1,4 +1,4 @@
-import { Clipboard, Code2, FileJson2, FileText, LocateFixed, X } from 'lucide-react'
+import { Clipboard, LocateFixed, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -52,12 +52,6 @@ function markdownWorkloadTooLarge(text: string): boolean {
     if ('#*_`[]()>|~-'.includes(character) && ++tokens > MARKDOWN_TOKEN_LIMIT) return true
   }
   return false
-}
-
-function fileIcon(kind: CodeFileHandle['kind']) {
-  if (kind === 'json') return <FileJson2 size={14} />
-  if (kind === 'markdown') return <FileText size={14} />
-  return <Code2 size={14} />
 }
 
 export function ReadOnlyCodeViewer({
@@ -290,7 +284,6 @@ export function ReadOnlyCodeViewer({
   return <section className="code-viewer" data-testid="read-only-code-viewer" data-ready={handle ? 'true' : 'false'}>
     <header className="code-viewer__toolbar">
       <IconButton size="small" label={t('inspector.codeViewer.close')} onClick={onClose}><X size={14} /></IconButton>
-      <span className="code-viewer__file-icon">{handle ? fileIcon(handle.kind) : <FileText size={14} />}</span>
       <strong title={path}>{handle?.fileName ?? relativePath}</strong>
       {handle ? <small>{t('inspector.codeViewer.metadata', { lines: handle.totalLines, bytes: handle.byteLength })}</small> : null}
       <form className="code-viewer__jump" style={{ display: 'flex', marginLeft: 'auto' }} onSubmit={(event) => { event.preventDefault(); submitJump() }}>

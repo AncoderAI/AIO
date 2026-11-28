@@ -1,11 +1,12 @@
-.app-shell { --sidebar-rail-width: 44px; --files-pane-width: 0px; display: flex; width: 100%; height: 100%; min-width: 0; background: var(--canvas); isolation: isolate; }
+.app-shell { --sidebar-rail-width: 44px; --files-pane-width: 0px; --files-dock-sidebar-width: 0px; display: flex; width: 100%; height: 100%; min-width: 0; background: var(--canvas); isolation: isolate; }
 .app-shell[data-platform='win32']:not([data-native-titlebar]) { padding-top: env(titlebar-area-height, 32px); }
 .sidebar-rail { position: relative; z-index: 85; flex: 0 0 var(--sidebar-rail-width); display: flex; flex-direction: column; align-items: center; gap: 5px; padding-block: 9px; border-right: 1px solid var(--border); background: var(--sidebar); }
 .app-shell[data-platform='darwin']:not([data-native-titlebar]) .sidebar-rail { padding-top: 32px; }
 .sidebar-rail > .icon-button { width: 32px; height: 32px; }
 .sidebar-rail > .icon-button:disabled { opacity: .5; }
-.app-shell:has(.workbench-files-pane) { --files-pane-width: min(clamp(320px, 48vw, 680px), calc(100vw - var(--sidebar-rail-width) - 80px)); }
-.workbench-files-pane { position: relative; z-index: 20; min-width: 0; height: 100%; flex: 0 0 var(--files-pane-width); contain: layout paint; border-left: 1px solid var(--border); background: var(--canvas); }
+.app-shell:has(.workbench-files-pane) { --files-pane-width: min(clamp(300px, 48vw, 680px), max(0px, calc(100vw - var(--sidebar-rail-width) - var(--files-dock-sidebar-width) - 80px))); }
+.app-shell:has(.workbench-files-pane):has(.auto-hide-panel--sidebar:not([data-collapsed])) { --files-dock-sidebar-width: 280px; }
+.workbench-files-pane { position: relative; z-index: 20; min-width: 0; height: 100%; flex: 0 0 var(--files-pane-width); contain: layout paint; border-right: 1px solid var(--border); background: var(--canvas); }
 .workbench { position: relative; display: flex; flex: 1 1 auto; min-width: 0; height: 100%; flex-direction: column; }
 .title-toolbar { display: flex; flex: 0 0 52px; min-width: 0; align-items: center; gap: 10px; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--canvas); position: relative; z-index: 15; }
 .app-shell[data-platform='linux'] .title-toolbar { padding-right: max(12px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 12px)); }

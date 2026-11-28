@@ -195,6 +195,20 @@ async function runScenario(fixture, iteration) {
     assert.equal(await evaluate('document.getElementById("workbench-files-button").getAttribute("aria-expanded")'), 'true')
     assert.equal(await evaluate(fileSelector), true, 'The file tree must stay open after pointer and focus leave')
     await waitFor(() => evaluate('!document.querySelector(".panel-edge-trigger--sidebar") || Boolean(document.querySelector(".auto-hide-panel--sidebar[data-collapsed]"))'), 'sidebar startup transition to settle')
+    if (fixture.navigation) {
+      const sidebarToggle = 'document.querySelector(".sidebar-rail button[aria-controls=workbench-sidebar]")'
+      const checkDock = (sidebarOpen) => evaluate(`(() => {
+        const sidebar = document.querySelector(${JSON.stringify(sidebarOpen ? '#workbench-sidebar' : '.sidebar-rail')})?.getBoundingClientRect()
+        const files = document.querySelector('.workbench-files-pane')?.getBoundingClientRect()
+        const workbench = document.querySelector('.workbench')?.getBoundingClientRect()
+        return Boolean(sidebar?.width && files?.width && workbench?.width && Math.abs(files.left - sidebar.right) <= 1 && Math.abs(workbench.left - files.right) <= 1)
+      })()`)
+      await waitFor(() => checkDock(false), 'file pane next to the collapsed sidebar rail')
+      await evaluate(`${sidebarToggle}.click()`)
+      await waitFor(() => checkDock(true), 'file pane next to the expanded project sidebar')
+      await evaluate(`${sidebarToggle}.click()`)
+      await waitFor(() => checkDock(false), 'file pane stays next to the collapsed sidebar rail')
+    }
     await sleep(750)
     const baseline = processTreeMemory(child.pid)
     const openedAt = Date.now()
@@ -206,6 +220,7 @@ async function runScenario(fixture, iteration) {
       const preview = document.querySelector('[data-testid=read-only-code-viewer]')?.getBoundingClientRect()
       return Boolean(tree?.width && tree.height && preview?.width && preview.height && preview.left >= tree.right - 1)
     })()`), true, 'The file tree and preview must remain visible side by side')
+    assert.equal(await evaluate('document.querySelector(".code-viewer__toolbar strong")?.previousElementSibling?.tagName'), 'BUTTON', 'Only the close button can precede the preview file name')
     const previewPoint = await evaluate(`(() => {
       const rect = document.querySelector('[data-testid=read-only-code-viewer]').getBoundingClientRect()
       return { x: rect.left + rect.width / 2, y: rect.top + Math.min(rect.height / 2, 180) }

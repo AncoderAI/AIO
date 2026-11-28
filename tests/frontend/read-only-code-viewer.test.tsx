@@ -71,6 +71,9 @@ describe('ReadOnlyCodeViewer navigation', () => {
   it('accepts direct line and column navigation', async () => {
     await render()
     await vi.waitFor(() => expect(container.querySelector('[data-testid="code-viewer-jump-line"]')).not.toBeNull())
+    const title = container.querySelector('.code-viewer__toolbar strong')
+    expect(title?.textContent).toBe('reader.ts')
+    expect(title?.previousElementSibling?.tagName).toBe('BUTTON')
     const input = container.querySelector<HTMLInputElement>('[data-testid="code-viewer-jump-line"]')!
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, '7:2')

@@ -15,7 +15,7 @@
 }
 .sidebar-rail .panel-edge-trigger--sidebar { position: relative; inset: auto; flex: 1 1 auto; width: 100%; z-index: auto; }
 .app-shell[data-native-titlebar] .terminal-drawer { z-index: 2; }
-.panel-edge-trigger--inspector { right: var(--files-pane-width); }
+.panel-edge-trigger--inspector { right: 0; }
 .panel-edge-trigger:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .auto-hide-panel, .floating-inspector-resize { display: contents; }
 .app-shell[data-native-titlebar] .auto-hide-panel--sidebar {
@@ -41,20 +41,20 @@
 }
 /* Keep the terminal grid fixed when the sidebar appears over the workbench. */
 .app-shell[data-native-titlebar][data-terminal-visible] { position: relative; }
-.app-shell[data-native-titlebar][data-terminal-visible] .auto-hide-panel--sidebar {
+.app-shell[data-native-titlebar][data-terminal-visible]:not(:has(.workbench-files-pane)) .auto-hide-panel--sidebar {
   position: absolute;
   inset: 0 auto 0 var(--sidebar-rail-width);
   margin-left: 0;
 }
 .app-shell[data-native-titlebar] .auto-hide-panel--sidebar > .sidebar { position: relative; inset: auto; width: 100%; height: 100%; flex-basis: auto; box-shadow: none; animation: none; }
-.app-shell[data-native-titlebar] .session-workspace { --floating-inspector-width: min(var(--inspector-width, 520px), calc(100vw - var(--sidebar-rail-width) - var(--files-pane-width))); }
-.app-shell[data-native-titlebar] .auto-hide-panel--inspector { display: block; position: fixed; z-index: 80; top: 52px; right: var(--files-pane-width); bottom: 0; width: var(--floating-inspector-width); box-shadow: -12px 0 30px color-mix(in srgb, #000 18%, transparent); animation: panel-in 150ms ease-out; }
+.app-shell[data-native-titlebar] .session-workspace { --floating-inspector-width: min(var(--inspector-width, 520px), calc(100vw - var(--sidebar-rail-width) - var(--files-dock-sidebar-width) - var(--files-pane-width))); }
+.app-shell[data-native-titlebar] .auto-hide-panel--inspector { display: block; position: fixed; z-index: 80; top: 52px; right: 0; bottom: 0; width: var(--floating-inspector-width); box-shadow: -12px 0 30px color-mix(in srgb, #000 18%, transparent); animation: panel-in 150ms ease-out; }
 .app-shell[data-native-titlebar] .auto-hide-panel--inspector > .inspector { position: relative; inset: auto; width: 100%; min-width: 0; height: 100%; flex-basis: auto; box-shadow: none; }
-.app-shell[data-native-titlebar] .floating-inspector-resize { display: block; position: fixed; z-index: 90; top: 52px; bottom: 0; left: calc(100vw - var(--files-pane-width) - var(--floating-inspector-width) - 3px); width: 7px; }
+.app-shell[data-native-titlebar] .floating-inspector-resize { display: block; position: fixed; z-index: 90; top: 52px; bottom: 0; left: calc(100vw - var(--floating-inspector-width) - 3px); width: 7px; }
 .app-shell[data-native-titlebar] .floating-inspector-resize > .resize-handle--vertical { width: 7px; height: 100%; margin: 0; }
 
 @media (max-width: 720px) {
-  .app-shell[data-native-titlebar] .auto-hide-panel--inspector { left: var(--sidebar-rail-width); width: auto; max-width: none; }
+  .app-shell[data-native-titlebar] .auto-hide-panel--inspector { left: calc(var(--sidebar-rail-width) + var(--files-dock-sidebar-width) + var(--files-pane-width)); width: auto; max-width: none; }
 }
 
 @container (max-width: 620px) {
@@ -83,16 +83,15 @@
 }
 
 @media (max-width: 980px) {
-  .app-shell[data-native-titlebar]:has(.workbench-files-pane) { position: relative; }
+  .app-shell:has(.workbench-files-pane):has(.auto-hide-panel--sidebar:not([data-collapsed])) { --files-dock-sidebar-width: min(268px, 29vw); }
   .app-shell[data-native-titlebar]:has(.workbench-files-pane) .auto-hide-panel--sidebar {
-    position: absolute;
-    inset: 0 auto 0 var(--sidebar-rail-width);
-    margin-left: 0;
+    --sidebar-width: min(268px, 29vw);
   }
   .sidebar { position: fixed; inset: 0 auto 0 var(--sidebar-rail-width); width: 268px; flex-basis: 268px; box-shadow: 12px 0 30px rgba(0,0,0,.13); animation: sidebar-in 160ms ease-out; }
+  .app-shell:not([data-native-titlebar]):has(.workbench-files-pane) .sidebar { position: relative; inset: auto; width: var(--files-dock-sidebar-width); flex-basis: var(--files-dock-sidebar-width); }
   .panel-scrim { position: fixed; z-index: 20; inset: 52px 0 0; display: block; padding: 0; background: rgba(10,10,9,.18); }
   .panel-scrim--sidebar { inset: 0; z-index: 19; }
-  .inspector { position: fixed; z-index: 80; top: 52px; right: var(--files-pane-width); bottom: 0; width: min(620px, calc(100vw - var(--sidebar-rail-width) - var(--files-pane-width))); min-width: 0; flex-basis: auto; box-shadow: -12px 0 30px rgba(0,0,0,.14); }
+  .inspector { position: fixed; z-index: 80; top: 52px; right: 0; bottom: 0; width: min(620px, calc(100vw - var(--sidebar-rail-width) - var(--files-dock-sidebar-width) - var(--files-pane-width))); min-width: 0; flex-basis: auto; box-shadow: -12px 0 30px rgba(0,0,0,.14); }
   .panel-scrim--inspector { z-index: 70; }
   .session-workspace > .resize-handle--vertical { display: none; }
   .title-toolbar__identity { justify-content: center; }

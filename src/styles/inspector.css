@@ -191,7 +191,6 @@
 .code-viewer__toolbar { min-height: 42px; display: flex; align-items: center; gap: 7px; padding: 0 8px; border-bottom: 1px solid var(--border); }
 .code-viewer__toolbar strong { min-width: 0; flex: 1; overflow: hidden; font: 11px/1.2 "SFMono-Regular", Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
 .code-viewer__toolbar small { color: var(--text-tertiary); font-size: 9.5px; white-space: nowrap; }
-.code-viewer__file-icon { color: var(--text-tertiary); display: grid; place-items: center; }
 .code-viewer__modes { display: flex; gap: 4px; padding: 5px 8px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
 .code-viewer__modes button { min-height: 25px; padding: 0 8px; border: 0; border-radius: 5px; color: var(--text-secondary); background: transparent; font-size: 10px; cursor: pointer; }
 .code-viewer__modes button:hover, .code-viewer__modes button.is-active { color: var(--text); background: var(--surface-hover); }
