@@ -13,6 +13,7 @@ import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
 import { GitService, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { CodeReaderService } from '../../electron/main/code-reader'
+import { ProjectSearchService } from '../../electron/main/project-search'
 import { SessionService } from '../../electron/main/sessions'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
@@ -44,6 +45,7 @@ interface ServiceContext {
   agents: AgentRpcManager
   git: GitService
   codeReader: CodeReaderService
+  projectSearch: ProjectSearchService
   coding: CodingCliService
   codingCliHistory: CodingActivityHistoryService
   launchLedger: CodingCliLaunchLedger
@@ -434,6 +436,9 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'projects:read-code-lines': return context.codeReader.readCodeLines(first, second, third)
     case 'projects:read-code-text': return context.codeReader.readCodeText(first)
     case 'projects:close-code-file': return context.codeReader.closeCodeFile(first)
+    case 'projects:search-project-code': return context.projectSearch.searchCode(first, second, third)
+    case 'projects:search-project-files': return context.projectSearch.searchFiles(first, second, third)
+    case 'projects:cancel-project-search': return context.projectSearch.cancel(first)
     case 'projects:add-selected': return addSelectedProject(context, first)
     case 'projects:touch': {
       const id = requireString(first, 'project id', { min: 1, max: 128 })
@@ -593,6 +598,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     if (!isPathWithin(root, path) || path === root) throw new TypeError('code file must be inside project root')
     return { root, path }
   })
+  const projectSearch = new ProjectSearchService((rootValue) => authorizedCwd(context, rootValue))
   const smokeRunner = async ({ prompt, nativeId, signal, onDelta }: {
     prompt: string
     nativeId?: string
@@ -674,7 +680,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     publish: (job: HeadlessJob) => emit({ event: 'headless:event', payload: job }),
   })
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, coding, codingCliHistory, launchLedger, codingPlugins, headless, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, coding, codingCliHistory, launchLedger, codingPlugins, headless, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
@@ -736,7 +742,7 @@ async function main(): Promise<void> {
   const backgroundReplies = new Set<Promise<void>>()
   const backgroundReads = new Set([
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
-    'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text',
+    'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable',
   ])
   lines.on('line', (line) => {
@@ -782,6 +788,7 @@ async function main(): Promise<void> {
       projects,
     })
   }).catch((error) => diagnostic('[workbench-service] terminal restore: ' + errorMessage(error)))
+  context.projectSearch.cancelAll()
   await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.initialDiscovery, ...backgroundReplies])
   await context.botControl?.stop()
   activeBotControl = undefined

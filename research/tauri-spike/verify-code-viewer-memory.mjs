@@ -23,6 +23,7 @@ const fixtures = [
   { name: 'data.json', mode: 'preview', bytes: 32 * 1024, marker: 'AIO_JSON_END' },
   { name: '.gitignore', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_IGNORE_TOP', marker: 'AIO_IGNORE_END' },
   { name: 'Legacy.sln', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_SOLUTION_TOP', marker: 'AIO_SOLUTION_END', encoding: 'utf16le' },
+  { name: 'navigation.ts', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_NAVIGATION_TOP', marker: 'AIO_NAVIGATION_END', navigation: true },
 ]
 const selectedFixtures = caseFilter ? fixtures.filter((fixture) => fixture.name === caseFilter || fixture.mode === caseFilter) : fixtures
 if (!selectedFixtures.length || !Number.isInteger(iterations) || iterations < 1 || iterations > 10) {
@@ -66,8 +67,14 @@ function processTreeMemory(rootPid) {
   return powerShellJson(script)
 }
 
-async function createFixture({ name, bytes, topMarker, marker, encoding }) {
+async function createFixture({ name, bytes, topMarker, marker, encoding, navigation }) {
   const path = join(project, name)
+  if (navigation) {
+    await mkdir(join(project, 'src'), { recursive: true })
+    const lines = Array.from({ length: 240 }, (_, index) => `const value${index + 1} = ${index + 1}`)
+    lines[159] = 'const selected = "😀中文 AIO_CODE_NAV_NEEDLE"'
+    await writeFile(join(project, 'src', 'nav-target.ts'), lines.join('\n'))
+  }
   if (encoding === 'utf16le') {
     const prefix = '\ufeffMicrosoft Visual Studio Solution File, Format Version 12.00\r\n# ' + topMarker + '\r\n'
     const suffix = '# ' + marker + '\r\n'
@@ -168,6 +175,7 @@ async function runScenario(fixture, iteration) {
       if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text)
       return reply.result.value
     }
+    await cdp('Emulation.setFocusEmulationEnabled', { enabled: true })
     await waitFor(() => evaluate('Boolean(window.prime && document.querySelector(".app-shell[data-ready=true]"))'), 'workbench readiness')
     await sleep(750)
     await evaluate('(async () => { await window.prime.settings.update({ locale: "en" }); document.querySelector(".title-toolbar button:has(.lucide-panel-right)")?.click() })()')
@@ -175,17 +183,27 @@ async function runScenario(fixture, iteration) {
     await evaluate('document.querySelector("button[aria-controls=\\"inspector-panel-files\\"]").click()')
     const fileSelector = '(() => [...document.querySelectorAll(".file-tree__item.is-file")].some((node) => node.textContent.includes(' + JSON.stringify(fixture.name) + ')))()'
     await waitFor(() => evaluate(fileSelector), 'fixture listing ' + fixture.name)
+    const inspectorPoint = await evaluate(`(() => {
+      const rect = document.querySelector('#inspector-panel-files').getBoundingClientRect()
+      return { x: rect.right - 24, y: rect.top + 24 }
+    })()`)
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...inspectorPoint })
     await sleep(750)
     const baseline = processTreeMemory(child.pid)
     const openedAt = Date.now()
-    const openFile = '(() => { const button = [...document.querySelectorAll(".file-tree__item.is-file")].find((node) => node.textContent.includes(' + JSON.stringify(fixture.name) + ')); button.click(); return true })()'
-    await evaluate(openFile)
+    const openFile = '(() => { const button = [...document.querySelectorAll(".file-tree__item.is-file")].find((node) => node.textContent.includes(' + JSON.stringify(fixture.name) + ')); if (!button) return false; button.focus(); button.click(); return true })()'
+    await waitFor(() => evaluate(openFile), 'opening fixture ' + fixture.name)
     await waitFor(() => evaluate('Boolean(document.querySelector("[data-testid=\\"read-only-code-viewer\\"][data-ready=\\"true\\"]"))'), 'code viewer readiness', 60_000)
     assert.equal(await evaluate(`(() => {
       const tree = document.querySelector('.file-tree')?.getBoundingClientRect()
       const preview = document.querySelector('[data-testid=read-only-code-viewer]')?.getBoundingClientRect()
       return Boolean(tree?.width && tree.height && preview?.width && preview.height && preview.left >= tree.right - 1)
     })()`), true, 'The file tree and preview must remain visible side by side')
+    const previewPoint = await evaluate(`(() => {
+      const rect = document.querySelector('[data-testid=read-only-code-viewer]').getBoundingClientRect()
+      return { x: rect.left + rect.width / 2, y: rect.top + Math.min(rect.height / 2, 180) }
+    })()`)
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...previewPoint })
     await evaluate('(() => { const button = document.querySelector("button[data-viewer-mode=' + fixture.mode + ']"); button?.focus(); button?.click() })()')
     if (fixture.mode === 'range' || fixture.mode === 'whole') {
       await waitFor(() => evaluate('document.querySelector("[data-testid=\\"read-only-code-viewer\\"]")?.textContent.includes(' + JSON.stringify(fixture.topMarker) + ')'), fixture.mode + ' viewer top marker ' + fixture.topMarker, 60_000)
@@ -204,6 +222,43 @@ async function runScenario(fixture, iteration) {
     if (fixture.mode === 'range' || fixture.mode === 'whole') {
       await evaluate('new Promise((resolve) => { const viewer = document.querySelector("[data-testid=\\"code-viewer-scroll\\"]"); viewer.scrollTop = viewer.scrollHeight; requestAnimationFrame(() => requestAnimationFrame(resolve)) })')
       await waitFor(() => evaluate('document.querySelector("[data-testid=\\"read-only-code-viewer\\"]")?.textContent.includes(' + JSON.stringify(fixture.marker) + ')'), fixture.mode + ' viewer marker ' + fixture.marker, 60_000)
+    }
+    if (fixture.navigation) {
+      const fill = (testId, value) => evaluate(`(() => {
+        const input = document.querySelector('[data-testid=' + ${JSON.stringify(testId)} + ']')
+        if (!(input instanceof HTMLInputElement)) throw new Error('Missing input ' + ${JSON.stringify(testId)})
+        input.focus()
+        const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+        inputSetter.call(input, ${JSON.stringify(value)})
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })()`)
+      const clickResult = (filename) => evaluate(`(() => {
+        const result = [...document.querySelectorAll('[data-testid=project-search-result]')]
+          .find((entry) => entry.textContent.includes(${JSON.stringify(filename)}))
+        if (!result) return false
+        result.focus()
+        result.click()
+        return true
+      })()`)
+      const currentLine = (snippet) => evaluate(`document.querySelector('.code-viewer__line[aria-current=true]')?.textContent.includes(${JSON.stringify(snippet)})`)
+      await evaluate('document.querySelector("[data-search-mode=files]").click()')
+      await fill('project-search-input', 'nav-target.ts:160')
+      await waitFor(() => clickResult('nav-target.ts'), 'file search result')
+      await waitFor(() => currentLine('AIO_CODE_NAV_NEEDLE'), 'path and line navigation')
+      memorySamples.push(processTreeMemory(child.pid))
+
+      await fill('code-viewer-jump-line', '12')
+      await evaluate('document.querySelector("[data-testid=code-viewer-jump-submit]").click()')
+      await waitFor(() => currentLine('const value12 = 12'), 'go to line')
+      memorySamples.push(processTreeMemory(child.pid))
+
+      await evaluate('document.querySelector("[data-search-mode=code]").click()')
+      await fill('project-search-input', 'AIO_CODE_NAV_NEEDLE')
+      await waitFor(() => clickResult('nav-target.ts'), 'repository search result')
+      await waitFor(() => currentLine('AIO_CODE_NAV_NEEDLE'), 'repository result navigation')
+      await waitFor(() => evaluate('document.querySelector(".code-viewer__line[aria-current=true] .code-viewer__located-column")?.textContent === "A"'), 'repository target column after emoji')
+      await waitFor(() => evaluate('Boolean(document.querySelector(".code-viewer__line[aria-current=true] .code-highlight--keyword"))'), 'syntax highlighting on target line')
+      memorySamples.push(processTreeMemory(child.pid))
     }
     const afterScroll = processTreeMemory(child.pid)
     memorySamples.push(afterScroll)

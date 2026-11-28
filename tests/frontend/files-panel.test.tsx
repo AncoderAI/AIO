@@ -547,56 +547,53 @@ describe('FilesPanel component', () => {
     expect(statuses).toEqual(['M', 'A'])
   })
 
-  it('searches the full project tree via a separate recursive fetch, not just loaded folders', async () => {
+  it('searches files and opens path:line:column results in the preview', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
-    const listFiles = vi.fn(async () => ({ entries: sampleEntries, skipped: 0, truncated: false }))
+    const searchProjectFiles = vi.fn(async () => ({ paths: ['src/components/chat/AgentProgress.tsx'], truncated: false }))
+    const openCodeFile = vi.fn(async () => ({ id: 'match', fileName: 'AgentProgress.tsx', byteLength: 30, totalLines: 50, kind: 'source' as const }))
+    const readCodeLines = vi.fn(async () => ({ start: 16, lines: ['line 17', 'target value', 'line 19'] }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listDirectory, listFiles } },
+      value: { projects: { listDirectory, searchProjectFiles, openCodeFile, readCodeLines, closeCodeFile: vi.fn(async () => undefined) } },
     })
 
     await act(async () => {
       root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
       await flush()
     })
-    expect(listFiles).not.toHaveBeenCalled()
+    expect(searchProjectFiles).not.toHaveBeenCalled()
 
-    const searchInput = container.querySelector<HTMLInputElement>('.files-search input')!
-    await enter(searchInput, 'Progress')
+    const searchInput = container.querySelector<HTMLInputElement>('[data-testid="project-search-input"]')!
+    await enter(searchInput, 'src/components/chat/AgentProgress.tsx:18:4')
     await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 220))
       await flush()
     })
 
-    expect(listFiles).toHaveBeenCalledWith('/workspace/test-project', 'omp')
-    const filteredNames = [
-      ...container.querySelectorAll<HTMLButtonElement>('.file-tree__item'),
-    ].map((el) => el.querySelector('.file-tree__name')?.textContent)
-    expect(filteredNames).toEqual(['src', 'components', 'chat', 'AgentProgress.tsx'])
-
-    act(() => {
-      container.querySelector<HTMLButtonElement>('.file-tree__item.is-directory')?.click()
-    })
-    await enter(searchInput, '')
-
-    const namesAfterSearch = [
-      ...container.querySelectorAll<HTMLButtonElement>('.file-tree__item'),
-    ].map((el) => el.querySelector('.file-tree__name')?.textContent)
-    expect(namesAfterSearch).toEqual(['src', 'package.json', 'README.md'])
-
-    // Cached full listing is reused for a second search - no second fetch.
-    await enter(searchInput, 'ChatPanel')
+    expect(searchProjectFiles).toHaveBeenCalledWith('/workspace/test-project', 'src/components/chat/AgentProgress.tsx', expect.any(String))
+    const result = container.querySelector<HTMLButtonElement>('[data-testid="project-search-result"]')!
+    expect(result.textContent).toContain('AgentProgress.tsx')
     await act(async () => {
+      result.click()
       await flush()
     })
-    expect(listFiles).toHaveBeenCalledTimes(1)
+    expect(openCodeFile).toHaveBeenCalledWith('/workspace/test-project', '/workspace/test-project/src/components/chat/AgentProgress.tsx')
+    expect(readCodeLines).toHaveBeenCalledWith('match', 0, 96)
+    await vi.waitFor(() => expect(container.querySelector('.code-viewer__line[aria-current="true"]')).not.toBeNull())
   })
 
-  it('flags incomplete search results when the recursive scan is truncated', async () => {
+  it('searches repository content, navigates to a match, and flags truncated results', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
-    const listFiles = vi.fn(async () => ({ entries: sampleEntries, skipped: 0, truncated: true }))
+    const searchProjectCode = vi.fn(async () => ({ matches: [{ path: 'src/App.tsx', line: 42, column: 7, preview: 'const targetValue = true' }], truncated: true }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listDirectory, listFiles } },
+      value: { projects: {
+        listDirectory,
+        searchProjectCode,
+        openCodeFile: vi.fn(async () => ({ id: 'code-match', fileName: 'App.tsx', byteLength: 80, totalLines: 80, kind: 'source' as const })),
+        readCodeLines: vi.fn(async (_id: string, start: number) => ({ start, lines: Array.from({ length: 60 }, (_, index) => index === 24 ? 'const targetValue = true' : `line ${start + index + 1}`) })),
+        closeCodeFile: vi.fn(async () => undefined),
+      } },
     })
 
     await act(async () => {
@@ -604,15 +601,22 @@ describe('FilesPanel component', () => {
       await flush()
     })
 
-    const searchInput = container.querySelector<HTMLInputElement>('.files-search input')!
-    await enter(searchInput, 'Progress')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-search-mode="code"]')!.click())
+    const searchInput = container.querySelector<HTMLInputElement>('[data-testid="project-search-input"]')!
+    await enter(searchInput, 'targetValue')
     await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 220))
       await flush()
     })
-
+    expect(searchProjectCode).toHaveBeenCalledWith('/workspace/test-project', 'targetValue', expect.any(String))
+    const result = container.querySelector<HTMLButtonElement>('[data-testid="project-search-result"]')!
+    expect(result.textContent).toContain('src/App.tsx:42:7')
+    expect(result.textContent).toContain('targetValue')
     expect(container.textContent).toContain(
       'Search results are incomplete — this project has too many files to search in full.',
     )
+    await act(async () => { result.click(); await flush() })
+    await vi.waitFor(() => expect(container.querySelector('.code-viewer__line[aria-current="true"]')).not.toBeNull())
   })
 
   it('displays skipped folder message when skipped > 0', async () => {

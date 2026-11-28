@@ -31,6 +31,27 @@ export interface FileTreeNode {
   depth: number
 }
 
+type SearchMode = 'files' | 'code'
+interface FileSearchResult { root: string; path: string }
+interface CodeSearchResult extends FileSearchResult { line: number; column: number; preview: string }
+
+type ProjectSearchApi = typeof window.prime.projects & {
+  searchProjectFiles?(root: string, query: string, requestId: string): Promise<{ paths: string[]; truncated: boolean }>
+  searchProjectCode?(root: string, query: string, requestId: string): Promise<{ matches: Array<{ path: string; line: number; column: number; preview: string }>; truncated: boolean }>
+  cancelProjectSearch?(requestId: string): Promise<void>
+}
+
+function absoluteProjectPath(root: string, path: string): string {
+  const separator = root.includes('\\') ? '\\' : '/'
+  return `${root.replace(/[\\/]$/, '')}${separator}${path.split('/').join(separator)}`
+}
+
+function fileLocationQuery(value: string): { query: string; line?: number; column?: number } {
+  const match = /^(.*?):(\d+)(?::(\d+))?$/.exec(value.trim())
+  if (!match?.[1]) return { query: value.trim() }
+  return { query: match[1], line: Number(match[2]), column: match[3] ? Number(match[3]) : undefined }
+}
+
 export function getFileIcon(filename: string) {
   if (filename.endsWith('.json')) {
     return <FileJson2 size={13} />
@@ -289,6 +310,7 @@ export function FilesPanel({
 }) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
+  const [searchMode, setSearchMode] = useState<SearchMode>('files')
   const [treeRoots, setTreeRoots] = useState<FileTreeNode[]>([])
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
   const [loading, setLoading] = useState(false)
@@ -297,12 +319,15 @@ export function FilesPanel({
   const [visibleLimit, setVisibleLimit] = useState(1_000)
   const [loadingIds, setLoadingIds] = useState<Set<string>>(() => new Set())
   const [expandErrors, setExpandErrors] = useState<Map<string, string>>(() => new Map())
-  const [searchTree, setSearchTree] = useState<FileTreeNode[] | null>(null)
+  const [fileResults, setFileResults] = useState<FileSearchResult[]>([])
+  const [codeResults, setCodeResults] = useState<CodeSearchResult[]>([])
   const [searchLoading, setSearchLoading] = useState(false)
   const [searchError, setSearchError] = useState('')
   const [searchTruncated, setSearchTruncated] = useState(false)
   const loadToken = useRef(0)
-  const [selectedFile, setSelectedFile] = useState<{ projectId: string; root: string; path: string; relativePath: string }>()
+  const searchRevision = useRef(0)
+  const navigationRevision = useRef(0)
+  const [selectedFile, setSelectedFile] = useState<{ projectId: string; root: string; path: string; relativePath: string; target?: { line: number; column?: number; revision: number } }>()
 
   const load = async () => {
     const token = ++loadToken.current
@@ -313,7 +338,8 @@ export function FilesPanel({
     setVisibleLimit(1_000)
     setLoadingIds(new Set())
     setExpandErrors(new Map())
-    setSearchTree(null)
+    setFileResults([])
+    setCodeResults([])
     setSearchError('')
     setSearchTruncated(false)
     setSearchLoading(false)
@@ -344,6 +370,58 @@ export function FilesPanel({
       loadToken.current += 1
     }
   }, [project?.id, project?.primaryFolder, project?.folders.join('\0'), project?.harness])
+
+  useEffect(() => {
+    const trimmed = query.trim()
+    const api = window.prime?.projects as ProjectSearchApi | undefined
+    if (!project || !api || !trimmed) {
+      setSearchLoading(false)
+      setSearchError('')
+      setSearchTruncated(false)
+      setFileResults([])
+      setCodeResults([])
+      return
+    }
+    const revision = ++searchRevision.current
+    const requestIds: string[] = []
+    const timer = window.setTimeout(() => {
+      const roots = project.folders.length ? project.folders : [project.primaryFolder]
+      const location = fileLocationQuery(trimmed)
+      setSearchLoading(true)
+      setSearchError('')
+      const requests = roots.map(async (root) => {
+        const requestId = crypto.randomUUID()
+        requestIds.push(requestId)
+        if (searchMode === 'files' && api.searchProjectFiles) {
+          return { root, result: await api.searchProjectFiles(root, location.query, requestId) }
+        }
+        if (searchMode === 'code' && api.searchProjectCode) {
+          return { root, result: await api.searchProjectCode(root, trimmed, requestId) }
+        }
+        throw new Error(t('inspector.files.searchUnavailable'))
+      })
+      void Promise.all(requests).then((groups) => {
+        if (searchRevision.current !== revision) return
+        setSearchTruncated(groups.some(({ result }) => result.truncated))
+        if (searchMode === 'files') {
+          setFileResults(groups.flatMap(({ root, result }) => 'paths' in result ? result.paths.map((path) => ({ root, path })) : []))
+          setCodeResults([])
+        } else {
+          setCodeResults(groups.flatMap(({ root, result }) => 'matches' in result ? result.matches.map((match) => ({ root, ...match })) : []))
+          setFileResults([])
+        }
+      }).catch((reason) => {
+        if (searchRevision.current === revision) setSearchError(errorMessage(reason))
+      }).finally(() => {
+        if (searchRevision.current === revision) setSearchLoading(false)
+      })
+    }, 180)
+    return () => {
+      window.clearTimeout(timer)
+      searchRevision.current += 1
+      for (const requestId of requestIds) void api.cancelProjectSearch?.(requestId).catch(() => undefined)
+    }
+  }, [project, query, searchMode, t])
 
   const loadChildren = async (node: FileTreeNode) => {
     if (!project || !window.prime) return
@@ -382,42 +460,15 @@ export function FilesPanel({
     }
   }
 
-  const loadSearchTree = async () => {
-    if (!project || !window.prime) return
-    const token = loadToken.current
-    setSearchLoading(true)
-    setSearchError('')
-    try {
-      const roots = project.folders.length ? project.folders : [project.primaryFolder]
-      const groups = await Promise.all(
-        roots.map(async (root) => ({
-          root,
-          listing: await window.prime.projects.listFiles(root, project.harness),
-        })),
-      )
-      if (loadToken.current !== token) return
-      setSearchTruncated(groups.some((group) => group.listing.truncated))
-      setSearchTree(buildProjectTree(groups, project.primaryFolder))
-    } catch (reason) {
-      if (loadToken.current === token) setSearchError(errorMessage(reason))
-    } finally {
-      if (loadToken.current === token) setSearchLoading(false)
-    }
-  }
-
   const changed = useMemo(
     () => new Map(git.files.map((file) => [file.path, file.status])),
     [git.files],
   )
 
   const isSearching = Boolean(query.trim())
-  const filteredTree = useMemo(() => {
-    if (!isSearching) return treeRoots
-    return searchTree ? filterFileTree(searchTree, query) : []
-  }, [isSearching, treeRoots, searchTree, query])
   const visibleNodes = useMemo(
-    () => flattenVisibleTree(filteredTree, expandedIds, isSearching),
-    [filteredTree, expandedIds, isSearching],
+    () => flattenVisibleTree(treeRoots, expandedIds, false),
+    [treeRoots, expandedIds],
   )
   const displayedNodes = visibleNodes.slice(0, visibleLimit)
 
@@ -425,7 +476,17 @@ export function FilesPanel({
 
   const handleQueryChange = (value: string) => {
     setQuery(value)
-    if (value.trim() && searchTree === null && !searchLoading) void loadSearchTree()
+  }
+
+  const openSearchResult = (root: string, path: string, line?: number, column?: number) => {
+    if (!project) return
+    setSelectedFile({
+      projectId: project.id,
+      root,
+      path: absoluteProjectPath(root, path),
+      relativePath: path,
+      ...(line ? { target: { line, ...(column ? { column } : {}), revision: ++navigationRevision.current } } : {}),
+    })
   }
 
   const toggleExpand = (node: FileTreeNode) => {
@@ -478,10 +539,21 @@ export function FilesPanel({
     <div className={preview ? 'files-panel files-panel--preview' : 'files-panel'}>
       <div className="files-search">
         <Search size={13} />
+        <div className="project-search-modes" role="group" aria-label={t('inspector.files.searchModeAria')}>
+          <button type="button" data-testid="project-search-mode" data-search-mode="files" className={searchMode === 'files' ? 'is-active' : ''} onClick={() => setSearchMode('files')}>{t('inspector.files.searchFiles')}</button>
+          <button type="button" data-testid="project-search-mode" data-search-mode="code" className={searchMode === 'code' ? 'is-active' : ''} onClick={() => setSearchMode('code')}>{t('inspector.files.searchCode')}</button>
+        </div>
         <input
+          data-testid="project-search-input"
           value={query}
           onChange={(event) => handleQueryChange(event.target.value)}
-          placeholder={t('inspector.files.filterPlaceholder')}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' || searchMode !== 'files' || fileResults.length === 0) return
+            const location = fileLocationQuery(query)
+            const exact = fileResults.find(({ path }) => path.toLowerCase() === location.query.toLowerCase()) ?? fileResults[0]
+            openSearchResult(exact.root, exact.path, location.line, location.column)
+          }}
+          placeholder={t(searchMode === 'files' ? 'inspector.files.fileSearchPlaceholder' : 'inspector.files.codeSearchPlaceholder')}
         />
         {!isSearching && allDirIds.size > 0 ? (
           expandedIds.size > 0 ? (
@@ -525,7 +597,7 @@ export function FilesPanel({
           <p className="file-tree__skipped">{t('inspector.files.searchTruncated')}</p>
         ) : null}
 
-        {!contentLoading && !contentError
+        {!isSearching && !contentLoading && !contentError
           ? displayedNodes.map((node) => {
               const isDirectory = node.type === 'directory'
               const isExpanded = isSearching || expandedIds.has(node.id)
@@ -623,7 +695,25 @@ export function FilesPanel({
             })
           : null}
 
-        {!contentLoading && !contentError && visibleNodes.length > displayedNodes.length ? (
+        {!contentLoading && !contentError && isSearching && searchMode === 'files'
+          ? fileResults.map((result) => {
+              const location = fileLocationQuery(query)
+              return <button type="button" data-testid="project-search-result" className="project-search-result" key={`${result.root}\0${result.path}`} onClick={() => openSearchResult(result.root, result.path, location.line, location.column)}>
+                <span>{result.path}</span>
+                {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
+              </button>
+            })
+          : null}
+
+        {!contentLoading && !contentError && isSearching && searchMode === 'code'
+          ? codeResults.map((result, index) => <button type="button" data-testid="project-search-result" className="project-search-result project-search-result--code" key={`${result.root}\0${result.path}:${result.line}:${result.column}:${index}`} onClick={() => openSearchResult(result.root, result.path, result.line, result.column)}>
+              <span>{result.path}:{result.line}:{result.column}</span>
+              <code>{result.preview}</code>
+              {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
+            </button>)
+          : null}
+
+        {!isSearching && !contentLoading && !contentError && visibleNodes.length > displayedNodes.length ? (
           <button
             type="button"
             className="file-tree__show-more"
@@ -635,11 +725,15 @@ export function FilesPanel({
           </button>
         ) : null}
 
-        {!contentLoading && !contentError && treeRoots.length > 0 && visibleNodes.length === 0 ? (
+        {!contentLoading && !contentError && isSearching && fileResults.length === 0 && codeResults.length === 0 ? (
+          <p>{t('inspector.files.noMatch', { query })}</p>
+        ) : null}
+
+        {!isSearching && !contentLoading && !contentError && treeRoots.length > 0 && visibleNodes.length === 0 ? (
           <p>{query.trim() ? t('inspector.files.noMatch', { query }) : t('inspector.files.noProjectFiles')}</p>
         ) : null}
 
-        {!contentLoading && !contentError && treeRoots.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
+        {!isSearching && !contentLoading && !contentError && treeRoots.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
       </div>
       {preview ? (
         <ReadOnlyCodeViewer
@@ -647,6 +741,7 @@ export function FilesPanel({
           root={preview.root}
           path={preview.path}
           relativePath={preview.relativePath}
+          target={preview.target}
           onClose={() => setSelectedFile(undefined)}
         />
       ) : null}

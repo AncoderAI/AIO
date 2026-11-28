@@ -417,6 +417,9 @@ export interface CodeFileHandle {
   kind: CodeFileKind
 }
 export interface CodeLinePage { start: number; lines: string[] }
+export interface ProjectCodeSearchMatch { path: string; line: number; column: number; preview: string }
+export interface ProjectCodeSearchResult { matches: ProjectCodeSearchMatch[]; truncated: boolean }
+export interface ProjectFileSearchResult { paths: string[]; truncated: boolean }
 
 export interface GitWorktree {
   path: string
@@ -843,6 +846,9 @@ export interface PrimeWorkApi {
     readCodeLines?(id: string, start: number, count: number): Promise<CodeLinePage>
     readCodeText?(id: string): Promise<string>
     closeCodeFile?(id: string): Promise<void>
+    searchProjectCode?(root: string, query: string, requestId: string): Promise<ProjectCodeSearchResult>
+    searchProjectFiles?(root: string, query: string, requestId: string): Promise<ProjectFileSearchResult>
+    cancelProjectSearch?(requestId: string): Promise<boolean>
     listWorktrees(cwd: string, harness?: HarnessId): Promise<GitWorktree[]>
     openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>
     createWorktree(cwd: string, branch: string, harness?: HarnessId): Promise<ProjectRecord | null>

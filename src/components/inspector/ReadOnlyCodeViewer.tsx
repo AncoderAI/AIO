@@ -1,13 +1,15 @@
-import { Clipboard, Code2, FileJson2, FileText, X } from 'lucide-react'
+import { Clipboard, Code2, FileJson2, FileText, LocateFixed, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { errorMessage } from '@/lib/errors'
+import { highlightVisibleCode, type CodeHighlightToken } from '@/lib/code-viewer-syntax'
 import { useI18n } from '@/lib/i18n'
 import type { PrimeWorkApi } from '@/types/api'
 import { IconButton } from '../ui'
 
 export type CodeViewerMode = 'range' | 'whole' | 'preview'
+export interface CodeViewerTarget { line: number; column?: number; revision: number }
 
 interface CodeFileHandle {
   id: string
@@ -58,15 +60,27 @@ function fileIcon(kind: CodeFileHandle['kind']) {
   return <Code2 size={14} />
 }
 
+function highlightColor(kind: CodeHighlightToken['kind']): string | undefined {
+  if (kind === 'comment') return 'var(--text-tertiary)'
+  if (kind === 'string') return 'var(--success)'
+  if (kind === 'keyword' || kind === 'function') return 'var(--accent)'
+  if (kind === 'number') return 'var(--warning)'
+  if (kind === 'type' || kind === 'heading') return 'var(--annotation)'
+  if (kind === 'property' || kind === 'emphasis') return 'var(--text-secondary)'
+  return undefined
+}
+
 export function ReadOnlyCodeViewer({
   root,
   path,
   relativePath,
+  target,
   onClose,
 }: {
   root: string
   path: string
   relativePath: string
+  target?: CodeViewerTarget
   onClose(): void
 }) {
   const { t } = useI18n()
@@ -78,8 +92,13 @@ export function ReadOnlyCodeViewer({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
+  const [jumpInput, setJumpInput] = useState('')
+  const [currentLine, setCurrentLine] = useState<number>()
+  const [currentColumn, setCurrentColumn] = useState<number>()
   const requestRevision = useRef(0)
   const textRevision = useRef(0)
+  const targetRevision = useRef<number | undefined>(undefined)
+  const navigationRevision = useRef(0)
   const scroller = useRef<HTMLDivElement>(null)
 
   const api = useMemo(() => window.prime?.projects as CodeProjectApi | undefined, [])
@@ -93,6 +112,10 @@ export function ReadOnlyCodeViewer({
     setPage({ start: 0, lines: [] })
     setWholeText(undefined)
     setMode('range')
+    setCurrentLine(undefined)
+    setCurrentColumn(undefined)
+    targetRevision.current = undefined
+    navigationRevision.current += 1
     void api?.openCodeFile(root, path).then((next) => {
       opened = next
       if (!active) return api.closeCodeFile(next.id)
@@ -126,9 +149,46 @@ export function ReadOnlyCodeViewer({
     }
   }, [api, handle])
 
+  const scrollToLine = useCallback((line: number) => {
+    const element = scroller.current
+    if (!element || !handle) return
+    const zeroBased = Math.max(0, Math.min(line - 1, Math.max(0, handle.totalLines - 1)))
+    const directHeight = handle.totalLines * ROW_HEIGHT
+    element.scrollTop = directHeight <= MAX_SCROLL_HEIGHT
+      ? zeroBased * ROW_HEIGHT
+      : (zeroBased / Math.max(1, handle.totalLines - 1)) * Math.max(0, element.scrollHeight - element.clientHeight)
+  }, [handle])
+
+  const jumpTo = useCallback((lineValue: number, columnValue?: number) => {
+    if (!handle || !Number.isFinite(lineValue)) return
+    const line = Math.max(1, Math.min(Math.trunc(lineValue), Math.max(1, handle.totalLines)))
+    const column = columnValue === undefined || !Number.isFinite(columnValue)
+      ? undefined
+      : Math.max(1, Math.trunc(columnValue))
+    setMode('range')
+    setCurrentLine(line)
+    setCurrentColumn(column)
+    setJumpInput(column === undefined ? String(line) : `${line}:${column}`)
+    const revision = ++navigationRevision.current
+    void loadPage(Math.max(0, line - 1 - 24)).then(() => {
+      if (navigationRevision.current === revision) requestAnimationFrame(() => scrollToLine(line))
+    })
+  }, [handle, loadPage, scrollToLine])
+
   useEffect(() => {
-    if (handle && mode === 'range') void loadPage(0)
-  }, [handle, mode, loadPage])
+    if (!handle || !target || targetRevision.current === target.revision) return
+    targetRevision.current = target.revision
+    jumpTo(target.line, target.column)
+  }, [handle, target, jumpTo])
+
+  const submitJump = () => {
+    const match = /^\s*(\d+)(?::(\d+))?\s*$/.exec(jumpInput)
+    if (match) jumpTo(Number(match[1]), match[2] === undefined ? undefined : Number(match[2]))
+  }
+
+  useEffect(() => {
+    if (handle && mode === 'range' && currentLine === undefined && target === undefined) void loadPage(0)
+  }, [handle, mode, currentLine, target, loadPage])
 
   useEffect(() => {
     if (!api || !handle || mode === 'range' || wholeText !== undefined) return
@@ -150,6 +210,10 @@ export function ReadOnlyCodeViewer({
   const visiblePage = mode === 'whole'
     ? { start, lines: wholeLines.slice(start, start + WINDOW_LINES) }
     : page
+  const highlightedLines = useMemo(
+    () => highlightVisibleCode(relativePath, visiblePage.lines.map((line) => line.slice(0, MAX_RENDERED_COLUMNS))),
+    [relativePath, visiblePage.lines],
+  )
 
   const onScroll = () => {
     const element = scroller.current
@@ -207,9 +271,31 @@ export function ReadOnlyCodeViewer({
     return null
   }
 
-  const renderSourceLine = (line: string) => line.length <= MAX_RENDERED_COLUMNS
-    ? (line || ' ')
-    : <>{line.slice(0, MAX_RENDERED_COLUMNS)}<span className="code-viewer__truncated"> {t('inspector.codeViewer.lineTruncated', { count: line.length - MAX_RENDERED_COLUMNS })}</span></>
+  const renderHighlightedSourceLine = (line: string, tokens: CodeHighlightToken[], lineNumber: number) => {
+    const column = lineNumber === currentLine ? currentColumn : undefined
+    const locatedIndex = column === undefined ? undefined : Math.min(line.slice(0, MAX_RENDERED_COLUMNS).length, column - 1)
+    let offset = 0
+    const rendered = tokens.map((token, index) => {
+      const start = offset
+      const end = start + token.text.length
+      offset = end
+      const style = { color: highlightColor(token.kind) }
+      if (locatedIndex === undefined || locatedIndex < start || locatedIndex >= end) {
+        return <span className={`code-highlight code-highlight--${token.kind}`} style={style} key={`${index}:${start}`}>{token.text}</span>
+      }
+      const local = locatedIndex - start
+      return <span className={`code-highlight code-highlight--${token.kind}`} style={style} key={`${index}:${start}`}>
+        {token.text.slice(0, local)}
+        <mark className="code-viewer__located-column">{token.text[local]}</mark>
+        {token.text.slice(local + 1)}
+      </span>
+    })
+    if (locatedIndex === offset) rendered.push(<mark className="code-viewer__located-column" key="located-eol"> </mark>)
+    return <>
+      {rendered.length ? rendered : ' '}
+      {line.length > MAX_RENDERED_COLUMNS ? <span className="code-viewer__truncated"> {t('inspector.codeViewer.lineTruncated', { count: line.length - MAX_RENDERED_COLUMNS })}</span> : null}
+    </>
+  }
 
   return <section className="code-viewer" data-testid="read-only-code-viewer" data-ready={handle ? 'true' : 'false'}>
     <header className="code-viewer__toolbar">
@@ -217,6 +303,18 @@ export function ReadOnlyCodeViewer({
       <span className="code-viewer__file-icon">{handle ? fileIcon(handle.kind) : <FileText size={14} />}</span>
       <strong title={path}>{handle?.fileName ?? relativePath}</strong>
       {handle ? <small>{t('inspector.codeViewer.metadata', { lines: handle.totalLines, bytes: handle.byteLength })}</small> : null}
+      <form className="code-viewer__jump" style={{ display: 'flex', marginLeft: 'auto' }} onSubmit={(event) => { event.preventDefault(); submitJump() }}>
+        <input
+          data-testid="code-viewer-jump-line"
+          aria-label={t('inspector.codeViewer.jumpLabel')}
+          inputMode="numeric"
+          placeholder={t('inspector.codeViewer.jumpPlaceholder')}
+          style={{ width: 78 }}
+          value={jumpInput}
+          onChange={(event) => setJumpInput(event.target.value)}
+        />
+        <IconButton size="small" label={t('inspector.codeViewer.jump')} type="submit" data-testid="code-viewer-jump-submit"><LocateFixed size={13} /></IconButton>
+      </form>
       <IconButton size="small" label={copied ? t('inspector.codeViewer.copied') : t('inspector.codeViewer.copyReference')} onClick={() => void copyReference()}><Clipboard size={13} /></IconButton>
     </header>
     <nav className="code-viewer__modes" aria-label={t('inspector.codeViewer.modeAria')}>
@@ -229,7 +327,10 @@ export function ReadOnlyCodeViewer({
     {!error && !loading && mode !== 'preview' && handle && (mode !== 'whole' || wholeText !== undefined) ? <div ref={scroller} className="code-viewer__source scroll-area" data-testid="code-viewer-scroll" data-loaded-start={visiblePage.start} data-loaded-end={visiblePage.start + visiblePage.lines.length} onScroll={onScroll}>
       <div className="code-viewer__spacer" style={{ height: `${scrollHeight}px` }}>
         <div className="code-viewer__rows" style={{ transform: `translateY(${rowOffset}px)` }}>
-          {visiblePage.lines.map((line, index) => <div className="code-viewer__line" style={{ height: ROW_HEIGHT }} key={`${visiblePage.start + index}:${line.length}`}><span>{visiblePage.start + index + 1}</span><code>{renderSourceLine(line)}</code></div>)}
+          {visiblePage.lines.map((line, index) => {
+            const lineNumber = visiblePage.start + index + 1
+            return <div className="code-viewer__line" aria-current={lineNumber === currentLine ? 'true' : undefined} style={{ height: ROW_HEIGHT, background: lineNumber === currentLine ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : undefined }} key={`${visiblePage.start + index}:${line.length}`}><span>{lineNumber}</span><code>{renderHighlightedSourceLine(line, highlightedLines[index] ?? [], lineNumber)}</code></div>
+          })}
         </div>
       </div>
     </div> : null}

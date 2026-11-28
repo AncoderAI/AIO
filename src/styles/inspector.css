@@ -157,6 +157,14 @@
 .file-tree__item.is-previewed { background: var(--surface-hover); color: var(--text); }
 .files-search { height: 43px; flex: 0 0 43px; display: flex; align-items: center; gap: 6px; padding: 0 12px; border-bottom: 1px solid var(--border); color: var(--text-tertiary); }
 .files-search input { min-width: 0; flex: 1; width: auto; height: 28px; border: 0; outline: 0; background: transparent; font-size: 11.5px; }
+.project-search-modes { display: flex; flex: 0 0 auto; padding: 2px; border-radius: 5px; background: var(--surface-subtle); }
+.project-search-modes button { min-width: 34px; height: 23px; padding: 0 6px; border: 0; border-radius: 4px; color: var(--text-tertiary); background: transparent; font-size: 9.5px; cursor: pointer; }
+.project-search-modes button.is-active { color: var(--text); background: var(--surface); box-shadow: 0 0 0 1px var(--border); }
+.project-search-result { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; padding: 7px 8px; border: 0; border-radius: 6px; color: var(--text-secondary); background: transparent; text-align: left; cursor: pointer; }
+.project-search-result:hover { color: var(--text); background: var(--surface-hover); }
+.project-search-result > span, .project-search-result > code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 10.5px/1.35 "SFMono-Regular", Menlo, monospace; }
+.project-search-result > code { grid-column: 1 / 3; color: var(--text-tertiary); }
+.project-search-result > small { color: var(--text-tertiary); font-size: 9px; }
 .file-tree { flex: 1; overflow: auto; padding: 7px; }
 .tree-root { width: 100%; height: 30px; display: flex; align-items: center; gap: 6px; padding: 0 7px; border: 0; border-radius: 6px; color: var(--text); background: transparent; text-align: left; cursor: pointer; }
 .tree-root:hover { background: var(--surface-hover); }
@@ -200,6 +208,16 @@
 .code-viewer__document { font-size: 12px; line-height: 1.55; }
 .code-viewer__document pre, .code-viewer__json { font: 11px/1.55 "SFMono-Regular", Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .code-viewer__document img { display: none; }
+.code-highlight--comment { color: #5f8f59; font-style: italic; }
+.code-highlight--string { color: #b45f4d; }
+.code-highlight--keyword { color: #8157b8; font-weight: 600; }
+.code-highlight--number { color: #3d74a5; }
+.code-highlight--type { color: #9a6a28; }
+.code-highlight--property { color: #296f88; }
+.code-highlight--function { color: #855b22; }
+.code-highlight--operator, .code-highlight--punctuation { color: var(--text-secondary); }
+.code-highlight--heading { color: var(--accent); font-weight: 650; }
+.code-highlight--emphasis { color: #9a5f21; font-weight: 600; }
 
 
 
