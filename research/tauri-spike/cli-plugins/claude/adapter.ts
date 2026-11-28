@@ -1,0 +1,61 @@
+import { randomUUID } from 'node:crypto'
+import { isAbsolute, join } from 'node:path'
+
+import { bracketedSubmission, codingCliExecutableCandidates, type CodingCliAdapter } from '../adapter'
+
+const systemPromptArgs = (prompt: string) => ['--append-system-prompt', prompt]
+
+export const claudeAdapter: CodingCliAdapter = {
+  id: 'claude',
+  label: 'Claude Code',
+  headless: {
+    transport: 'coding-service',
+    provider: 'claude',
+    unavailableMessage: 'Claude Code CLI is not installed',
+    executableCandidates(env, platform) {
+      const override = env.AIO_CLAUDE_BINARY
+      if (override) return [override]
+      const name = platform === 'win32' ? 'claude.exe' : 'claude'
+      const candidates = codingCliExecutableCandidates(name, env, platform)
+      if (platform === 'win32' && env.LOCALAPPDATA && isAbsolute(env.LOCALAPPDATA)) {
+        candidates.push(join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', name))
+      }
+      return candidates
+    },
+    async createRunner(onLaunch) {
+      return (await import('./coding')).createClaudeRunner({ onLaunch })
+    },
+  },
+  executable: {
+    configurable: true,
+    preferCached: false,
+    configuredPathMessage: 'Claude Code executable path must be an absolute file path',
+    issueMessage: (issue) => {
+      if (issue === 'invalid-path') return 'The selected Claude Code executable path is invalid'
+      if (issue === 'cannot-run') return 'The selected Claude Code executable could not run --version'
+      if (issue === 'script-only') return 'This Claude Code installation only exposes a launcher script; select claude.exe'
+      return 'Claude Code was not found at the selected path'
+    },
+  },
+  sessionDirectoryRequired: false,
+  supportsInitialPrompt: false,
+  interaction: {
+    bracketedPasteExpected: true,
+    readyTexts: ['❯'],
+    busyTexts: ['esc to interrupt'],
+    formatSubmission: bracketedSubmission,
+  },
+  createSessionIdentity: () => ({ sessionId: randomUUID() }),
+  restoreSelectionRequired: () => false,
+  detectExecutable: (options, host) => host.detectClaude(options),
+  launch: ({ session, restoring, fresh }) => {
+    if (session?.sessionId) return { args: [restoring ? '--resume' : '--session-id', session.sessionId] }
+    if (restoring) return { args: ['--resume'] }
+    return fresh ? { args: [] } : { args: ['--continue'], retryWithoutArgsOnExit: 'No conversation found to continue' }
+  },
+  systemPromptArgs,
+  workerArgs: ({ model, systemPrompt, initialPrompt }) => {
+    if (initialPrompt !== undefined) throw new TypeError('Initial prompt is supported only for Codex')
+    return [...(model ? ['--model', model] : []), ...(systemPrompt ? systemPromptArgs(systemPrompt) : [])]
+  },
+}

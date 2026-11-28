@@ -1,0 +1,12 @@
+{
+  "identifier": "main",
+  "webviews": ["main"],
+  "permissions": [
+    "allow-desktop-request",
+    "allow-desktop-ui-ready",
+    "allow-desktop-ui-drop",
+    "allow-set-title-bar-theme",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

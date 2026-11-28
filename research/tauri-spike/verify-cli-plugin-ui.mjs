@@ -1,0 +1,766 @@
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { readFile, stat } from 'node:fs/promises'
+import { extname, join, normalize, resolve, sep } from 'node:path'
+import { chromium } from 'playwright'
+
+const mode = process.argv.includes('--baseline') ? 'baseline' : 'current'
+const activityOnly = process.argv.includes('--activity-only')
+const layoutOnly = process.argv.includes('--layout-only')
+const workspaceOnly = process.argv.includes('--workspace-only')
+const pluginOnly = process.argv.includes('--plugin-only')
+const sidebarOnly = process.argv.includes('--sidebar-only')
+const distArgument = process.argv.find((argument) => argument.startsWith('--dist='))?.slice('--dist='.length)
+const root = distArgument ? resolve(distArgument) : resolve(import.meta.dirname, 'workbench-dist')
+const browserPath = process.env.AIO_TEST_BROWSER ?? 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
+
+const contentTypes = new Map([
+  ['.css', 'text/css'], ['.html', 'text/html'], ['.js', 'text/javascript'], ['.json', 'application/json'],
+  ['.svg', 'image/svg+xml'], ['.woff2', 'font/woff2'],
+])
+
+function safeAsset(url) {
+  const pathname = decodeURIComponent(new URL(url, 'http://localhost').pathname)
+  const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '')
+  const path = resolve(root, normalize(relative))
+  if (path !== root && !path.startsWith(root + sep)) throw new Error('Asset escaped the renderer root')
+  return path
+}
+
+function plugin(id, name, state = {}) {
+  return {
+    id, name, version: '1.0.0', installed: false, enabled: false,
+    compatible: true, available: true, ready: false, ...state,
+  }
+}
+
+const project = (id, name, path) => ({
+  id, harness: 'omp', name, path, folders: [path], primaryFolder: path, pinned: false,
+  createdAt: '2026-01-01T00:00:00.000Z', lastOpenedAt: '2026-01-01T00:00:00.000Z', sessionCount: 0,
+})
+
+const defaultSettings = {
+  theme: 'dark', locale: 'en', interfaceFontScale: 110, activeHarness: 'omp', ompApprovalMode: 'inherit',
+  onboardingCompleted: true, sidebarOpen: true, inspectorOpen: false, showFileChangesPopup: false,
+  keepRunningInBackground: false, launchAtLogin: false, terminalOpen: false, defaultInspectorTab: 'summary',
+  browserHome: 'about:blank', browserAskForDownloads: true, terminalShell: process.platform === 'win32'
+    ? 'C:\\Windows\\System32\\cmd.exe' : '/bin/sh', reduceMotion: true, showReasoningSummaries: true,
+  showToolCalls: true, messageEnterAction: 'queue', runtimePaths: { omp: '' }, enabledHarnesses: ['omp'],
+  telemetry: false, askUserEnabled: false, browserEnabled: false, ompDisabledProviders: [], ompDisabledModels: [],
+}
+
+function bridgeFixture(initialPlugins) {
+  return ({ initialPlugins, settings: defaultSettings, projects: [
+    project('project-one', 'First project', 'C:\\fixtures\\first'),
+    project('project-two', 'Second project', 'C:\\fixtures\\second'),
+  ] })
+}
+
+async function installBridge(page, fixture) {
+  await page.addInitScript(({ initialPlugins, settings, projects }) => {
+    const state = {
+      plugins: structuredClone(initialPlugins), settings: structuredClone(settings), projects: structuredClone(projects),
+      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalCount: 0,
+    }
+    const reply = async (channel, args) => {
+      state.calls.push({ channel, args: structuredClone(args) })
+      switch (channel) {
+        case 'coding-plugins:list': return structuredClone(state.plugins)
+        case 'coding-plugins:set': {
+          const [id, action] = args
+          const target = state.plugins.find((entry) => entry.id === id)
+          if (!target) throw new Error('Unknown plugin')
+          if (action === 'install') target.installed = true
+          if (action === 'uninstall') { target.installed = false; target.enabled = false }
+          if (action === 'enable') target.enabled = true
+          if (action === 'disable') target.enabled = false
+          target.ready = target.installed && target.enabled && target.compatible && target.available
+          return structuredClone(state.plugins)
+        }
+        case 'coding-plugins:choose-executable': return 'C:\\fixtures\\claude.exe'
+        case 'coding-plugins:set-executable': {
+          const [id, path] = args
+          const target = state.plugins.find((entry) => entry.id === id)
+          if (!target) throw new Error('Unknown plugin')
+          if (path) {
+            target.available = true
+            target.executablePath = path
+            target.executableVersion = '2.1.321'
+            target.executableSource = 'configured'
+            delete target.executableIssue
+          } else {
+            target.executablePath = 'C:\\Users\\fixture\\.local\\bin\\claude.exe'
+            target.executableVersion = '2.1.321'
+            target.executableSource = 'native'
+          }
+          target.ready = target.installed && target.enabled && target.compatible && target.available
+          return structuredClone(state.plugins)
+        }
+        case 'settings:get': return structuredClone(state.settings)
+        case 'settings:update': state.settings = { ...state.settings, ...args[0] }; return structuredClone(state.settings)
+        case 'projects:list-initial': return structuredClone(args[1] === true ? state.projects.slice(0, args[2] ?? 1) : state.projects)
+        case 'projects:list': return structuredClone(state.projects)
+        case 'app:take-open-folder': {
+          const project = state.queuedProjects.shift()
+          if (project) state.projects.unshift(project)
+          return project ?? null
+        }
+        case 'projects:touch': return true
+        case 'projects:list-worktrees': return []
+        case 'terminal:list-restorable': return {}
+        case 'terminal:create':
+          if (state.holdTerminalLaunch) await new Promise((resolve) => { state.releaseTerminalLaunch = resolve })
+          return { terminalId: ++state.terminalCount === 1 ? 'layout-terminal' : 'layout-terminal-' + state.terminalCount, shell: args[0].agent ?? 'cmd' }
+        case 'terminal:input': case 'terminal:resize': case 'terminal:kill': case 'terminal:set-active-context': case 'terminal:clear-active-context': return true
+        case 'app:get-meta': return { version: 'test', platform: 'win32', homeDir: 'C:\\fixtures', harnesses: { omp: { path: 'C:\\fixtures\\omp.exe', version: 'test' } } }
+        case 'app:list-coding-cli-history': return [{
+          projectId: 'project-one', projectName: 'First project', projectPath: 'C:\\fixtures\\first',
+          entries: [{ agent: 'omp', cwd: 'C:\\fixtures\\first', launchCount: 1, bytes: null }],
+        }]
+        case 'app:refresh-coding-cli-history': {
+          if (args[0] !== 'C:\\fixtures\\first') throw new Error('Unexpected workspace')
+          return 4096
+        }
+        case 'app:refresh-harnesses': return { meta: await reply('app:get-meta', []), settings: structuredClone(state.settings) }
+        case 'agent:start': return { runtimeId: 'fixture-runtime', harness: 'omp', cwd: args[0].cwd, isStreaming: false }
+        case 'agent:list': return []
+        case 'long-run:get': case 'skill-runs:get': return null
+        case 'updates:get-state': return { phase: 'unsupported' }
+        case 'git:status': return { isRepo: false, files: [] }
+        case 'browser:state': return { tabs: [], selectedTabId: null }
+        case 'plugins:list': return { skills: [], warnings: [] }
+        case 'providers:catalog': return { primeVersion: 'test', refreshedAt: new Date().toISOString(), models: [], providers: [] }
+        case 'coding:status': return { codex: { available: true }, claude: { available: true } }
+        case 'coding:list': return []
+        default: throw new Error(`Unexpected test bridge request: ${channel}`)
+      }
+    }
+    Object.defineProperty(window, '__AIO_PLUGIN_TEST__', { value: state })
+    Object.defineProperty(window, '__TAURI__', { value: {
+      core: { invoke: (_command, { channel, args }) => reply(channel, args) },
+      event: { listen: async (name, listener) => {
+        const entry = { name, listener }
+        state.listeners.push(entry)
+        return () => { state.listeners = state.listeners.filter((candidate) => candidate !== entry) }
+      } },
+    } })
+  }, fixture)
+}
+
+async function openScenario(browser, plugins, projects, revealSidebar = true, settings = {}) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+  const fixture = bridgeFixture(plugins)
+  fixture.settings = { ...fixture.settings, ...settings }
+  if (projects) fixture.projects = projects
+  await installBridge(page, fixture)
+  await page.goto(baseUrl)
+  await page.locator('.app-shell[data-ready="true"]').waitFor()
+  if (revealSidebar) {
+    await page.locator('.sidebar').waitFor()
+    await page.locator('.sidebar').hover()
+  }
+  return page
+}
+
+async function verifyOpenProjects(browser, catalog) {
+  const projects = Array.from({ length: 21 }, (_, index) => ({
+    ...project(`workspace-${index}`, `Workspace ${index + 1}`, `C:\\fixtures\\workspace-${index}`),
+    lastOpenedAt: new Date(Date.UTC(2026, 0, 21 - index)).toISOString(),
+  }))
+  const plugins = catalog.map((entry) => ({ ...entry, installed: entry.id === 'omp', enabled: entry.id === 'omp', ready: entry.id === 'omp' }))
+  const page = await openScenario(browser, plugins, projects)
+  try {
+    const rows = page.locator('.sidebar .project-row__main')
+    const selectedProject = page.locator('.sidebar .project-row.is-selected .project-row__main')
+    assert.equal(await rows.count(), 20)
+    assert.equal(await selectedProject.textContent(), 'Workspace 1')
+    await rows.getByText('Workspace 20', { exact: true }).click()
+    assert.equal(await selectedProject.textContent(), 'Workspace 20')
+    assert.equal(await rows.count(), 20)
+    await page.getByRole('button', { name: 'Projects', exact: true }).click()
+    await page.locator('.project-item__open').filter({ has: page.getByRole('heading', { name: 'Workspace 21', exact: true }) }).click()
+    assert.equal(await selectedProject.textContent(), 'Workspace 21')
+    assert.equal(await rows.count(), 20)
+    assert.equal(await rows.getByText('Workspace 20', { exact: true }).count(), 1)
+    assert.equal(await rows.getByText('Workspace 19', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+  const imports = await openScenario(browser, plugins, [])
+  try {
+    await imports.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'app:take-open-folder'))
+    await imports.evaluate((projects) => {
+      const state = window.__AIO_PLUGIN_TEST__
+      state.queuedProjects.push(...projects)
+      for (const entry of state.listeners) entry.listener({ payload: { event: 'app:open-folder' } })
+    }, projects)
+    await imports.waitForFunction(() => document.querySelector('.sidebar .project-row.is-selected .project-row__main')?.textContent === 'Workspace 21')
+    assert.equal(await imports.locator('.sidebar .project-row__main').first().textContent(), 'Workspace 21')
+    await imports.getByRole('button', { name: 'Projects', exact: true }).click()
+    await imports.getByRole('heading', { name: 'Workspace 21', exact: true }).waitFor()
+    await imports.getByRole('heading', { name: 'Workspace 1', exact: true }).waitFor()
+    assert.equal(await imports.locator('.project-item__open').count(), 21)
+    assert.equal(await imports.locator('.sidebar .project-row__main').count(), 20)
+  } finally {
+    await imports.close()
+  }
+  const selection = await openScenario(browser, plugins, projects.slice(0, 3))
+  try {
+    const rows = selection.locator('.sidebar .project-row__main')
+    await rows.getByText('Workspace 1', { exact: true }).click()
+    await rows.getByText('Workspace 2', { exact: true }).click({ modifiers: ['Control'] })
+    assert.equal(await selection.locator('.sidebar .project-row__main[aria-pressed="true"]').count(), 2)
+    await selection.getByRole('button', { name: 'Remove from sidebar (2)', exact: true }).click()
+    assert.equal(await rows.count(), 1)
+    assert.equal(await selection.locator('.sidebar .project-row.is-selected .project-row__main').textContent(), 'Workspace 3')
+    await selection.reload()
+    await selection.locator('.app-shell[data-ready="true"]').waitFor()
+    assert.equal(await rows.count(), 1)
+    await selection.getByRole('button', { name: 'Projects', exact: true }).click()
+    const closedProject = selection.locator('.project-item__open').filter({ has: selection.getByRole('heading', { name: 'Workspace 1', exact: true }) })
+    await closedProject.waitFor()
+    assert.equal(await selection.locator('.project-item__open').count(), 3)
+    await closedProject.click()
+    assert.equal(await rows.count(), 2)
+    await rows.getByText('Workspace 1', { exact: true }).click({ button: 'right' })
+    await selection.getByRole('menuitem', { name: 'Hide from sidebar', exact: true }).click()
+    assert.equal(await rows.count(), 1)
+    await selection.getByRole('button', { name: 'Projects', exact: true }).click()
+    await closedProject.waitFor()
+    assert.equal(await selection.locator('.project-item__open').count(), 3)
+    await closedProject.click()
+    assert.equal(await rows.count(), 2)
+  } finally {
+    await selection.close()
+  }
+  console.log('Tauri imports 21 projects, keeps the latest import first, and allows bulk sidebar removal and reopening')
+}
+
+async function verifyTerminalLaunchFeedback(browser, catalog) {
+  for (const entry of catalog) {
+    const page = await openScenario(browser, [{ ...entry, installed: true, enabled: true, ready: true }])
+    try {
+      await page.locator('.sidebar').getByRole('button', { name: /Hide sidebar/ }).click()
+      await page.locator('.sidebar').waitFor({ state: 'hidden' })
+      await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.holdTerminalLaunch = true })
+      await page.locator('[data-testid="coding-runtime-select"]').getByRole('button').click()
+      const start = performance.now()
+      await page.getByRole('menuitemradio', { name: entry.name }).click()
+      const terminal = page.locator('.terminal-drawer:not([hidden])')
+      await terminal.getByRole('tab', { name: new RegExp(entry.name) }).waitFor()
+      const startup = terminal.locator('.terminal-startup')
+      await startup.waitFor()
+      console.log(`${entry.name} startup feedback visible after ${Math.round(performance.now() - start)} ms (mocked bridge)`)
+      assert.equal(await terminal.locator('.terminal-live-dot.is-connected').count(), 0)
+      await page.waitForFunction(() => typeof window.__AIO_PLUGIN_TEST__.releaseTerminalLaunch === 'function')
+      await page.evaluate(() => window.__AIO_PLUGIN_TEST__.releaseTerminalLaunch())
+      await terminal.locator('.terminal-live-dot.is-connected').waitFor()
+      assert(await startup.isVisible(), `${entry.name} should still show startup progress until the shell emits text`)
+      await page.evaluate(() => {
+        for (const { listener } of window.__AIO_PLUGIN_TEST__.listeners) {
+          listener({ payload: { event: 'terminal:data', payload: { terminalId: 'layout-terminal', data: 'AIO terminal fixture\r\n' } } })
+        }
+      })
+      await startup.waitFor({ state: 'hidden' })
+      if (entry.id === 'codex') {
+        const xterm = terminal.locator('.terminal-surface:not([hidden]) .xterm-helper-textarea')
+        const composer = page.locator('.coding-cli-composer textarea')
+        await xterm.focus()
+        await page.keyboard.type('demo')
+        await composer.focus()
+        assert(await xterm.evaluate((node) => node === document.activeElement))
+        await page.keyboard.press('Enter')
+        await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) => channel === 'terminal:input' && args[1] === '\r'))
+        const keys = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.filter(({ channel }) => channel === 'terminal:input').map(({ args }) => args[1]))
+        assert.deepEqual(keys, ['d', 'e', 'm', 'o', '\r'])
+        assert(await xterm.evaluate((node) => node === document.activeElement))
+        const cdp = await page.context().newCDPSession(page)
+        const terminalInputs = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
+          .filter(({ channel }) => channel === 'terminal:input').map(({ args }) => args[1]))
+        const compose = (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length })
+        const samples = [['nihao', '你好'], ['zhongwen ceshi', '中文测试'], ['qing jiancha', '请检查']]
+        for (let round = 0; round < 30; round++) {
+          const [pinyin, characters] = samples[round % samples.length]
+          const previousCount = (await terminalInputs()).length
+          await compose(pinyin)
+          await compose(characters)
+          // Windows reports candidate confirmation as VK_PROCESSKEY while the IME is active.
+          await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 })
+          await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 229 })
+          assert(!(await terminalInputs()).slice(previousCount).includes('\r'), `IME confirmation submitted on round ${round + 1}`)
+          await cdp.send('Input.insertText', { text: characters })
+          if (round % 2 === 1) await composer.focus()
+          assert(await xterm.evaluate((node) => node === document.activeElement), `IME focus lost before Enter on round ${round + 1}`)
+          await page.keyboard.press('Enter')
+          await page.waitForFunction((count) => window.__AIO_PLUGIN_TEST__.calls
+            .filter(({ channel }) => channel === 'terminal:input').slice(count).some(({ args }) => args[1] === '\r'), previousCount)
+          assert.equal((await terminalInputs()).slice(previousCount).join(''), `${characters}\r`, `IME text or Enter mismatch on round ${round + 1}`)
+          assert(await xterm.evaluate((node) => node === document.activeElement), `IME focus lost after Enter on round ${round + 1}`)
+        }
+        await cdp.detach()
+        console.log('Codex Chinese IME: 30 composition rounds passed, including 15 with attempted composer focus')
+        await composer.click()
+        await page.keyboard.type('bottom')
+        assert.equal(await composer.inputValue(), 'bottom')
+      }
+    } finally {
+      await page.close()
+    }
+  }
+  console.log('OMP, Claude Code, and Codex show their terminal tabs before the CLI connection resolves')
+}
+
+async function verifySidebarTerminalResize(browser, catalog) {
+  for (const entry of catalog.filter(({ id }) => id === 'omp' || id === 'codex')) {
+    const page = await openScenario(browser, [{ ...entry, installed: true, enabled: true, ready: true }], undefined, true, { reduceMotion: false })
+    try {
+      const sidebar = page.locator('.sidebar')
+      const hide = sidebar.getByRole('button', { name: /Hide sidebar/ })
+      const show = page.getByRole('button', { name: /Show sidebar/ })
+      await hide.click()
+      await sidebar.waitFor({ state: 'hidden' })
+      await page.locator('[data-testid="coding-runtime-select"] button').click()
+      await page.getByRole('menuitemradio', { name: entry.name }).click()
+      const drawer = page.locator('.terminal-drawer:not([hidden])')
+      await drawer.locator('.terminal-live-dot.is-connected').waitFor()
+      await drawer.evaluate(async (node) => {
+        await Promise.all(node.getAnimations().map((animation) => animation.finished))
+      })
+      const readResizes = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
+        .filter(({ channel }) => channel === 'terminal:resize').length)
+      const settle = () => page.locator('.auto-hide-panel--sidebar').evaluate(async (panel) => {
+        await new Promise(requestAnimationFrame)
+        await Promise.all(panel.getAnimations().map((animation) => animation.finished))
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
+      })
+      await settle()
+      const before = await readResizes()
+      const surface = page.locator('.terminal-surface:not([hidden])')
+      const bounds = await surface.boundingBox()
+      await show.click()
+      await settle()
+      assert.deepEqual(await surface.boundingBox(), bounds)
+      const afterShow = await readResizes()
+      await hide.click()
+      await settle()
+      assert.deepEqual(await surface.boundingBox(), bounds)
+      const afterHide = await readResizes()
+      console.log(`${entry.name} PTY resizes on sidebar show/hide: ${afterShow - before}/${afterHide - afterShow}`)
+      assert.equal(afterShow, before, `${entry.name} sidebar reveal should preserve the PTY size`)
+      assert.equal(afterHide, afterShow, `${entry.name} sidebar hide should preserve the PTY size`)
+
+      await page.locator('.panel-edge-trigger--sidebar').hover()
+      await sidebar.waitFor()
+      await settle()
+      await surface.hover()
+      await sidebar.waitFor({ state: 'hidden' })
+      await settle()
+      assert.deepEqual(await surface.boundingBox(), bounds)
+      assert.equal(await readResizes(), before, `${entry.name} edge reveal and auto-hide should preserve the PTY size`)
+    } finally {
+      await page.close()
+    }
+  }
+}
+
+async function verifyTerminalKeyboardPriority(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: entry.id === 'omp', enabled: entry.id === 'omp', ready: entry.id === 'omp' }))
+  const page = await openScenario(browser, plugins, undefined, false)
+  try {
+    await page.locator('.sidebar').waitFor({ state: 'hidden' })
+    const toolbarToggle = page.getByLabel(/Toggle terminal/)
+    await toolbarToggle.click()
+    const terminal = page.locator('.terminal-drawer:not([hidden])')
+    await terminal.locator('.terminal-tab.is-active .is-connected').waitFor()
+    await terminal.getByLabel('New terminal').click()
+    await page.waitForFunction(() => document.querySelector('.terminal-tab.is-active')?.textContent.includes('2'))
+    await terminal.locator('.terminal-tab.is-active .is-connected').waitFor()
+    const inputs = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
+      .filter((call) => call.channel === 'terminal:input').map((call) => call.args))
+    const expectInput = (key) => page.waitForFunction((key) => window.__AIO_PLUGIN_TEST__.calls.some(
+      ({ channel, args }) => channel === 'terminal:input' && args[0] === 'layout-terminal-2' && args[1] === key,
+    ), key)
+    await toolbarToggle.focus()
+    await page.keyboard.press('Escape')
+    await expectInput('\x1b')
+    await page.keyboard.down('Shift')
+    await toolbarToggle.focus()
+    await page.keyboard.press('Tab')
+    await page.keyboard.up('Shift')
+    await expectInput('\x1b[Z')
+    await toolbarToggle.focus()
+    await page.keyboard.press('a')
+    await expectInput('a')
+    await page.keyboard.down('Control')
+    await toolbarToggle.focus()
+    await page.keyboard.press('b')
+    await page.keyboard.up('Control')
+    await expectInput('\x02')
+    assert.equal(await page.locator('.sidebar').isVisible(), false, 'terminal Ctrl+B should not reveal the auto-hidden sidebar')
+    assert((await inputs()).every(([id]) => id === 'layout-terminal-2'))
+
+    const composer = page.locator('.composer textarea')
+    const sent = (await inputs()).length
+    await composer.click()
+    await page.keyboard.press('a')
+    assert.equal(await composer.inputValue(), 'a')
+    assert.equal((await inputs()).length, sent)
+    await toolbarToggle.click()
+    await terminal.waitFor({ state: 'hidden' })
+    await page.keyboard.press('Control+b')
+    await page.locator('.sidebar').waitFor()
+  } finally {
+    await page.close()
+  }
+  console.log('Tauri routes Escape, Shift+Tab, text and Ctrl+B to the active terminal and preserves explicit composer focus')
+}
+
+async function runtimeOptions(page) {
+  const sidebar = page.locator('.sidebar')
+  if (await sidebar.isVisible()) {
+    await sidebar.getByRole('button', { name: /Hide sidebar/ }).click()
+    await sidebar.waitFor({ state: 'hidden' })
+  }
+  const picker = page.locator('[data-testid="coding-runtime-select"]')
+  await picker.getByRole('button').click()
+  return picker.getByRole('menuitemradio').allTextContents()
+}
+
+async function managePlugins(page) {
+  await page.locator('[data-testid="manage-coding-plugins"]').click()
+  await page.getByRole('heading', { name: 'Coding agent plugins' }).waitFor()
+}
+
+async function verifyClaudeExecutableConfiguration(browser, catalog) {
+  const page = await openScenario(browser, catalog)
+  try {
+    await managePlugins(page)
+    const claudeCard = page.locator('.runtime-card').filter({ hasText: 'Claude Code' })
+    await claudeCard.getByRole('button', { name: 'Install' }).click()
+    await claudeCard.getByRole('button', { name: 'Enable' }).click()
+    await claudeCard.getByRole('button', { name: 'Choose file' }).click()
+    await claudeCard.getByText('CLI version: 2.1.321').waitFor()
+    assert.equal(await claudeCard.getByLabel('Executable path').inputValue(), 'C:\\fixtures\\claude.exe')
+    await claudeCard.getByRole('button', { name: 'Use automatic detection' }).click()
+    await claudeCard.getByText('Source: Native installation').waitFor()
+    await page.evaluate(() => {
+      const target = window.__AIO_PLUGIN_TEST__.plugins.find((entry) => entry.id === 'claude')
+      Object.assign(target, {
+        available: false,
+        ready: false,
+        executablePath: 'C:\\moved\\claude.exe',
+        executableIssue: 'invalid-path',
+        executableSource: 'configured',
+      })
+    })
+    await page.getByRole('button', { name: 'Detect again' }).click()
+    const restore = claudeCard.getByRole('button', { name: 'Use automatic detection' })
+    assert.equal(await restore.isEnabled(), true)
+    await restore.click()
+    await claudeCard.getByText('Source: Native installation').waitFor()
+  } finally {
+    await page.close()
+  }
+}
+
+async function codingHistoryCalls(page) {
+  return page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
+    .map(({ channel }) => channel)
+    .filter((channel) => channel === 'app:list-coding-cli-history' || channel === 'app:refresh-coding-cli-history'))
+}
+
+async function verifyLazyActivityHistory(browser, catalog) {
+  const activity = await openScenario(browser, catalog.map((entry) => ({
+    ...entry, installed: entry.id === 'omp', enabled: entry.id === 'omp', ready: entry.id === 'omp',
+  })))
+  await activity.evaluate(() => window.prime.agent.start({ cwd: 'C:\\fixtures\\first' }))
+  assert.deepEqual(await codingHistoryCalls(activity), [])
+  await activity.getByRole('button', { name: 'Projects', exact: true }).click()
+  await activity.getByRole('button', { name: 'Plugins', exact: true }).click()
+  assert.deepEqual(await codingHistoryCalls(activity), [])
+  const start = performance.now()
+  await activity.getByRole('button', { name: 'Activity', exact: true }).click()
+  const table = activity.getByRole('table', { name: 'First project' })
+  await table.getByRole('cell', { name: 'OMP', exact: true }).waitFor()
+  const firstRowMs = Math.round(performance.now() - start)
+  await activity.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'app:refresh-coding-cli-history'))
+  assert.deepEqual(await codingHistoryCalls(activity), ['app:list-coding-cli-history', 'app:refresh-coding-cli-history'])
+  await table.getByRole('columnheader', { name: 'Workspace size' }).waitFor()
+  await table.getByRole('cell', { name: '4 KiB', exact: true }).waitFor()
+  console.log(`Activity first row visible in ${firstRowMs} ms (test bridge); 0 history reads before navigation`)
+  await activity.close()
+}
+
+async function verifyComposerLayout(browser, catalog) {
+  const runtimes = [['omp', '.composer'], ['codex', '.coding-cli-composer']]
+  const viewports = [[2560, 1440], [1600, 900], [1024, 640], [960, 540], [720, 540], [400, 420]]
+  for (const [id, selector] of runtimes) {
+    const entry = catalog.find((plugin) => plugin.id === id)
+    const page = await openScenario(browser, [{ ...entry, installed: true, enabled: true, ready: true }], undefined, false, { reduceMotion: false })
+    try {
+      await page.setViewportSize({ width: 1600, height: 900 })
+      if (id === 'codex') {
+        await page.locator('[data-testid="coding-runtime-select"]').getByRole('button').click()
+        await page.getByRole('menuitemradio', { name: entry.name }).click()
+      } else {
+        await page.getByLabel(/Toggle terminal/).click()
+      }
+      const terminal = page.locator('.terminal-drawer:not([hidden])')
+      const composer = page.locator(selector)
+      await terminal.locator('.terminal-control-bar').waitFor()
+      await composer.waitFor()
+      const terminalSurface = terminal.locator('.terminal-surface:not([hidden])')
+      await terminalSurface.hover()
+      await page.locator('.sidebar').waitFor({ state: 'hidden' })
+      const fullWidth = (await composer.boundingBox()).width
+      const sidebarPanel = page.locator('.auto-hide-panel--sidebar')
+      const waitForSidebarReveal = () => page.waitForFunction(() => getComputedStyle(document.querySelector('.auto-hide-panel--sidebar')).opacity === '1')
+      await page.mouse.move(5, 898)
+      await waitForSidebarReveal()
+      const sidebarRight = await page.locator('.sidebar').evaluate((node) => node.getBoundingClientRect().right)
+      const columnLeft = await page.locator('.conversation-column').evaluate((node) => node.getBoundingClientRect().left)
+      assert(sidebarRight > columnLeft, `${id}: sidebar should overlay the conversation column while the terminal is open`)
+      assert.equal((await composer.boundingBox()).width, fullWidth, `${id}: sidebar should preserve the composer width`)
+      await terminalSurface.hover()
+      await page.locator('.sidebar').waitFor({ state: 'hidden' })
+      const surface = await terminalSurface.boundingBox()
+      const terminalY = surface.y + surface.height / 2
+      const terminalInput = terminalSurface.locator('.xterm-helper-textarea')
+      await terminalInput.focus()
+      const expectSidebarFade = async (movePointer) => {
+        await sidebarPanel.evaluate((node) => {
+          window.__sidebarFadeSample = null
+          function sampleFade(event) {
+            if (event.target !== node || event.propertyName !== 'opacity') return
+            node.removeEventListener('transitionstart', sampleFade)
+            const fade = node.getAnimations().find((item) => item.transitionProperty === 'opacity')
+            const duration = fade.effect.getTiming().duration
+            requestAnimationFrame(() => {
+              window.__sidebarFadeSample = { duration, opacity: Number(getComputedStyle(node).opacity) }
+            })
+          }
+          node.addEventListener('transitionstart', sampleFade)
+        })
+        await movePointer()
+        const sample = await page.waitForFunction(() => window.__sidebarFadeSample, undefined, { timeout: 2000 })
+        const { duration, opacity } = await sample.jsonValue()
+        assert(duration > 0 && duration <= 1000, id + ': sidebar fade should take at most one second')
+        assert(opacity > 0 && opacity < 1, id + ': sidebar should pass through partial opacity')
+      }
+      await expectSidebarFade(() => page.mouse.move(5, terminalY))
+      await waitForSidebarReveal()
+      assert(await terminalInput.evaluate((node) => document.activeElement === node), id + ': sidebar reveal should preserve terminal focus')
+      await expectSidebarFade(() => terminalSurface.hover())
+      await page.locator('.sidebar').waitFor({ state: 'hidden' })
+      await page.getByRole('button', { name: /Show sidebar/ }).click()
+      await page.locator('.sidebar').waitFor()
+      await composer.locator('textarea').hover()
+      await page.locator('.sidebar').waitFor({ state: 'hidden' })
+      await page.locator('.panel-edge-trigger--inspector').hover()
+      await page.locator('.inspector').waitFor()
+      assert.equal((await composer.boundingBox()).width, fullWidth, `${id}: inspector overlay should not reduce composer width`)
+      await page.mouse.move(800, 400)
+      await page.locator('.inspector').waitFor({ state: 'hidden' })
+
+      for (const [width, height] of viewports) {
+        await page.setViewportSize({ width, height })
+        const { left, right, belowTerminal, withinColumn, barHeight } = await composer.evaluate((node) => {
+          const box = node.getBoundingClientRect()
+          const pane = node.closest('.conversation-pane').getBoundingClientRect()
+          const column = node.closest('.conversation-column').getBoundingClientRect()
+          const bar = node.closest('.conversation-column').querySelector('.terminal-drawer:not([hidden]) .terminal-control-bar').getBoundingClientRect()
+          return { left: box.left - pane.left, right: pane.right - box.right, belowTerminal: box.top - bar.bottom, withinColumn: column.bottom - box.bottom, barHeight: bar.height }
+        })
+        assert(left >= 8 && right >= 8 && Math.abs(left - right) < 1, `${id} ${width}x${height}: composer should fit and center within its pane`)
+        assert(barHeight >= 37 && belowTerminal >= 0 && withinColumn >= 0, `${id} ${width}x${height}: expected composer below the terminal (${belowTerminal}px gap) and inside the column (${withinColumn}px clearance), with a visible terminal bar (${barHeight}px)`)
+      }
+      await page.setViewportSize({ width: 1600, height: 900 })
+      await terminal.getByLabel('Maximize terminal').click()
+      await composer.waitFor({ state: 'hidden' })
+      await terminal.getByLabel('Restore terminal').click()
+      await composer.waitFor()
+    } finally {
+      await page.close()
+    }
+  }
+  console.log('Tauri layout and sidebar suppression over chat and terminal inputs verified for OMP and Codex')
+}
+
+async function verifyPanelStartupGrace(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: entry.id === 'omp', enabled: entry.id === 'omp', ready: entry.id === 'omp' }))
+  const outside = await openScenario(browser, plugins, undefined, false)
+  try {
+    assert.equal(await outside.locator('html').getAttribute('data-theme'), 'dark', 'default settings should resolve to dark on startup')
+    const sidebar = outside.locator('.sidebar')
+    await sidebar.waitFor()
+    const panelBounds = () => outside.evaluate(() => {
+      const shell = document.querySelector('.app-shell').getBoundingClientRect()
+      const workbench = document.querySelector('.workbench').getBoundingClientRect()
+      const sidebar = document.querySelector('.sidebar')?.getBoundingClientRect()
+      return { shellLeft: shell.left, shellRight: shell.right, workbenchLeft: workbench.left, workbenchRight: workbench.right, sidebarRight: sidebar?.right }
+    })
+    const assertAligned = async () => {
+      const { shellLeft, shellRight, workbenchLeft, workbenchRight, sidebarRight } = await panelBounds()
+      assert(workbenchLeft > shellLeft, 'visible sidebar should reserve space in the workspace')
+      assert.equal(workbenchLeft, sidebarRight, 'workspace should start at the visible sidebar edge')
+      assert.equal(workbenchRight, shellRight, 'workspace should end at the window edge')
+    }
+    await assertAligned()
+    await outside.waitForTimeout(3500)
+    assert.equal(await sidebar.isVisible(), true, 'startup sidebar should remain visible before four seconds')
+    await outside.mouse.move(640, 400)
+    await sidebar.waitFor({ state: 'hidden', timeout: 1500 })
+    const { shellLeft, workbenchLeft } = await panelBounds()
+    assert.equal(workbenchLeft, shellLeft, 'workspace should recover the sidebar space after hiding')
+    await outside.setViewportSize({ width: 700, height: 600 })
+    await outside.locator('.panel-edge-trigger--sidebar').hover()
+    await outside.waitForFunction(() => getComputedStyle(document.querySelector('.auto-hide-panel--sidebar')).opacity === '1')
+    await assertAligned()
+    await outside.mouse.move(640, 400)
+    await sidebar.waitFor({ state: 'hidden' })
+  } finally {
+    await outside.close()
+  }
+
+  const inside = await openScenario(browser, plugins, undefined, false)
+  try {
+    const sidebar = inside.locator('.sidebar')
+    await sidebar.waitFor()
+    await sidebar.hover()
+    await inside.waitForTimeout(4200)
+    assert.equal(await sidebar.isVisible(), true, 'startup sidebar should remain while the pointer is inside')
+    await inside.mouse.move(640, 400)
+    await sidebar.waitFor({ state: 'hidden' })
+  } finally {
+    await inside.close()
+  }
+  console.log('Tauri sidebar alignment, hover reveal, and startup grace verified')
+}
+
+async function verifyToolbarPanelToggles(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: entry.id === 'omp', enabled: entry.id === 'omp', ready: entry.id === 'omp' }))
+  const page = await openScenario(browser, plugins)
+  try {
+    await page.locator('.project-row__main').first().click()
+    await page.locator('.session-workspace').waitFor()
+    await page.locator('.sidebar').getByRole('button', { name: /Hide sidebar/ }).click()
+    await page.locator('.sidebar').waitFor({ state: 'hidden' })
+    await page.getByRole('button', { name: /Show sidebar/ }).click()
+    await page.locator('.sidebar').waitFor()
+    await page.mouse.move(640, 400)
+    await page.waitForTimeout(4200)
+    assert.equal(await page.locator('.sidebar').isVisible(), true, 'toolbar-opened sidebar should stay open after the startup grace period')
+    const sidebarRight = await page.locator('.sidebar').evaluate((node) => node.getBoundingClientRect().right)
+    const workbenchLeft = await page.locator('.workbench').evaluate((node) => node.getBoundingClientRect().left)
+    assert.equal(workbenchLeft, sidebarRight, 'toolbar-opened sidebar should reserve space in the workbench')
+    await page.locator('.sidebar').getByRole('button', { name: /Hide sidebar/ }).click()
+    await page.locator('.sidebar').waitFor({ state: 'hidden' })
+    const inspectorToggle = page.getByLabel('Toggle inspector')
+    await inspectorToggle.click()
+    await page.locator('.inspector').waitFor()
+    await inspectorToggle.click()
+    await page.locator('.inspector').waitFor({ state: 'hidden' })
+  } finally {
+    await page.close()
+  }
+  console.log('Tauri toolbar keeps the sidebar open after startup and toggles the inspector')
+}
+
+await stat(join(root, 'index.html'))
+const indexHtml = await readFile(join(root, 'index.html'), 'utf8')
+assert.match(indexHtml, /<html[^>]+data-theme=["']dark["']/, 'built workbench should render a dark first frame')
+const server = createServer(async (request, response) => {
+  try {
+    const path = safeAsset(request.url ?? '/')
+    const body = await readFile(path)
+    response.writeHead(200, { 'content-type': contentTypes.get(extname(path)) ?? 'application/octet-stream' })
+    response.end(body)
+  } catch {
+    response.writeHead(404).end('Not found')
+  }
+})
+await new Promise((ready) => server.listen(0, '127.0.0.1', ready))
+const address = server.address()
+const baseUrl = `http://127.0.0.1:${address.port}/`
+const browser = await chromium.launch({ executablePath: browserPath, headless: true })
+
+try {
+  const catalog = [plugin('omp', 'OMP'), plugin('claude', 'Claude Code'), plugin('codex', 'Codex')]
+
+  if (sidebarOnly) {
+    await verifySidebarTerminalResize(browser, catalog)
+  } else if (pluginOnly) {
+    await verifyClaudeExecutableConfiguration(browser, catalog)
+    console.log('Claude executable selection, validation, and automatic detection recovery passed')
+  } else if (workspaceOnly) {
+    await verifyOpenProjects(browser, catalog)
+  } else if (layoutOnly) {
+    await verifyPanelStartupGrace(browser, catalog)
+    await verifyToolbarPanelToggles(browser, catalog)
+    await verifyComposerLayout(browser, catalog)
+    await verifySidebarTerminalResize(browser, catalog)
+    await verifyTerminalLaunchFeedback(browser, catalog)
+    await verifyTerminalKeyboardPriority(browser, catalog)
+  } else if (activityOnly) {
+    await verifyLazyActivityHistory(browser, catalog)
+    console.log('Tauri Activity history stays lazy until the Activity view opens')
+  } else if (mode === 'baseline') {
+    const baseline = await openScenario(browser, catalog)
+    assert.equal(await baseline.locator('[data-testid="manage-coding-plugins"]').count(), 0)
+    assert.deepEqual(await runtimeOptions(baseline), ['OMP', 'Claude Code', 'Codex'])
+    await baseline.locator('.panel-edge-trigger--sidebar').hover()
+    await baseline.locator('.sidebar').waitFor()
+    await baseline.locator('.project-row__main').filter({ hasText: 'Second project' }).click()
+    assert.equal(await baseline.locator('.project-row__main').first().textContent(), 'First project')
+    await baseline.close()
+    console.log('Baseline CLI UI verified: hardcoded OMP, Claude Code and Codex menu, no plugin management, stable project order')
+  } else {
+    const empty = await openScenario(browser, catalog)
+  assert.equal(await empty.locator('[data-testid="coding-runtime-select"]').count(), 0)
+  assert.equal(await empty.locator('[data-testid="manage-coding-plugins"]').count(), 1)
+  await managePlugins(empty)
+  assert.deepEqual(await empty.locator('.runtime-card strong').allTextContents(), ['OMP', 'Claude Code', 'Codex'])
+  await empty.locator('.runtime-card').filter({ hasText: 'Claude Code' }).getByRole('button', { name: 'Install' }).click()
+  await empty.locator('.runtime-card').filter({ hasText: 'Claude Code' }).getByRole('button', { name: 'Enable' }).click()
+  const claudeCard = empty.locator('.runtime-card').filter({ hasText: 'Claude Code' })
+  await claudeCard.getByRole('button', { name: 'Choose file' }).click()
+  await claudeCard.getByText('CLI version: 2.1.321').waitFor()
+  assert.equal(await claudeCard.getByLabel('Executable path').inputValue(), 'C:\\fixtures\\claude.exe')
+  await claudeCard.getByRole('button', { name: 'Use automatic detection' }).click()
+  await claudeCard.getByText('Source: Native installation').waitFor()
+  await empty.locator('.project-row__main').filter({ hasText: 'First project' }).click()
+  assert.deepEqual(await runtimeOptions(empty), ['Claude Code'])
+  await empty.locator('.panel-edge-trigger--sidebar').hover()
+  await empty.locator('.sidebar').waitFor()
+  await empty.locator('.project-row__main').filter({ hasText: 'Second project' }).click()
+  assert.equal(await empty.locator('.project-row__main').first().textContent(), 'First project')
+  await empty.close()
+
+  for (const readyId of ['omp', 'claude', 'codex']) {
+    const plugins = catalog.map((entry) => ({ ...entry, installed: entry.id === readyId, enabled: entry.id === readyId, ready: entry.id === readyId }))
+    const page = await openScenario(browser, plugins)
+    assert.deepEqual(await runtimeOptions(page), [plugins.find(({ id }) => id === readyId).name])
+    await page.close()
+  }
+
+  const disable = await openScenario(browser, catalog.map((entry) => ({ ...entry, installed: entry.id === 'codex', enabled: entry.id === 'codex', ready: entry.id === 'codex' })))
+  await disable.getByRole('button', { name: 'Plugins' }).click()
+  await disable.getByRole('heading', { name: 'Coding agent plugins' }).waitFor()
+  const codexCard = disable.locator('.runtime-card').filter({ hasText: 'Codex' })
+  await codexCard.getByRole('button', { name: 'Disable' }).click()
+  await disable.locator('.project-row__main').filter({ hasText: 'First project' }).click()
+  assert.equal(await disable.locator('[data-testid="manage-coding-plugins"]').count(), 1)
+  await disable.close()
+
+  await verifyLazyActivityHistory(browser, catalog)
+  await verifyComposerLayout(browser, catalog)
+  await verifyOpenProjects(browser, catalog)
+  await verifyTerminalLaunchFeedback(browser, catalog)
+  await verifyTerminalKeyboardPriority(browser, catalog)
+
+    console.log('CLI plugin UI acceptance passed: plugin states, project order, and lazy Activity history loading')
+  }
+} finally {
+  await browser.close()
+  await new Promise((done) => server.close(done))
+}

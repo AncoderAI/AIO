@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "macOS": {
+      "minimumSystemVersion": "13.5"
+    },
+    "resources": {
+      "../sidecar/node": "probe-sidecar/node",
+      "../sidecar/node_modules/node-pty/": "probe-sidecar/node_modules/node-pty/"
+    }
+  }
+}

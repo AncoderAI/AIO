@@ -1,0 +1,406 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import { Transcript } from '../../src/components/Transcript'
+import { replayPrimeEvents } from '../../src/lib/events/reduce'
+import type { SkillRecord, TranscriptMessage } from '../../src/types/api'
+
+vi.mock('../../src/components/ui', async () => {
+  const actual = await vi.importActual<typeof import('../../src/components/ui')>('../../src/components/ui')
+  const { createElement: element } = await import('react')
+  return { ...actual, OmpMark: ({ size = 24 }: { size?: number }) => element('span', { className: 'omp-mark', style: { width: size, height: size } }) }
+})
+
+const git = { isRepo: false, files: [] }
+const noop = () => undefined
+
+function render(messages: TranscriptMessage[], active = false, showTools = true, skills: SkillRecord[] = []): string {
+  return renderToStaticMarkup(createElement(Transcript, {
+    messages,
+    git,
+    active,
+    showTools,
+    skills,
+    onOpenChanges: noop,
+    onSuggestion: noop,
+  }))
+}
+
+describe('transcript rendering', () => {
+  it('streams reasoning inside a distinct process rail with animated thinking dots', () => {
+    const html = render([{
+      id: 'active',
+      role: 'assistant',
+      timestamp: 1_000,
+      startedAt: 1_000,
+      streaming: true,
+      parts: [{ type: 'thinking', text: 'Checking **the workspace** now.' }],
+    }])
+
+    expect(html).toContain('activity-line--reasoning')
+    expect(html).toContain('work-disclosure__rail')
+    expect(html).toContain('work-disclosure__status')
+    expect(html).toContain('role="status"><span>Thinking</span>')
+    expect(html).toContain('Checking <strong>the workspace</strong> now.')
+    expect(html).not.toContain('**the workspace**')
+    expect(html).not.toContain('Worked for')
+    expect(html).toContain('thinking-dots')
+    expect(html.match(/thinking-dots[\s\S]*?<span><\/span><span><\/span><span><\/span>/)).not.toBeNull()
+  })
+
+  it.each([
+    ['a running tool', true, 'read_file', { path: 'package.json' }],
+    ['a hidden running tool', false, 'read_file', { path: 'package.json' }],
+    ['an ask_user wait', true, 'ask_user', { question: 'Which release channel?' }],
+    ['a hidden ask_user wait', false, 'ask_user', { question: 'Which release channel?' }],
+  ])('announces Working when reasoning transitions to %s', (_description, showTools, name, args) => {
+    const html = render([{
+      id: 'active', role: 'assistant', timestamp: 1_000, streaming: true,
+      parts: [{ type: 'thinking', text: 'Checking the workspace.' }, { type: 'toolCall', id: 'tool-1', name, args }],
+    }], false, showTools)
+
+    expect(html).toContain('activity-line--reasoning')
+    expect(html.includes('activity-line--tool')).toBe(showTools)
+    expect(html).toContain('role="status"><span>Working</span>')
+  })
+
+  it.each([[true, 'Working'], [false, 'Thinking']] as const)(
+    'uses visible activity when showTools=%s for a completed generic tool',
+    (showTools, status) => {
+      const html = render([{
+        id: 'active', role: 'assistant', timestamp: 1_000, streaming: true,
+        parts: [
+          { type: 'thinking', text: 'Plan ready.' },
+          { type: 'toolCall', id: 'tool-1', name: 'read_file' },
+          { type: 'toolResult', name: 'read_file', text: 'done' },
+        ],
+      }], false, showTools)
+      expect(html).toContain(`role="status"><span>${status}</span>`)
+    },
+  )
+
+  it('keeps a hidden tool Working through partial updates, then restores visible reasoning', () => {
+    const updating = replayPrimeEvents([], [
+      { type: 'agent_start' },
+      { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'Plan ready.' } },
+      { type: 'tool_execution_start', toolCallId: 'tool-1', toolName: 'read_file' },
+      { type: 'tool_execution_update', toolCallId: 'tool-1', toolName: 'read_file', partialResult: 'halfway' },
+    ])
+    expect(render(updating, false, false)).toContain('role="status"><span>Working</span>')
+
+    const finished = replayPrimeEvents(updating, [
+      { type: 'tool_execution_end', toolCallId: 'tool-1', toolName: 'read_file', result: 'done' },
+    ])
+    expect(render(finished, false, false)).toContain('role="status"><span>Thinking</span>')
+  })
+
+  it('keeps late results at their call site and follows newer reasoning or narrative', () => {
+    const reasoning = replayPrimeEvents([], [
+      { type: 'agent_start' },
+      { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'First thought.' } },
+      { type: 'tool_execution_start', toolCallId: 'tool-1', toolName: 'read_file' },
+      { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'New thought.' } },
+      { type: 'tool_execution_end', toolCallId: 'tool-1', toolName: 'read_file', result: 'done' },
+    ])
+    expect(reasoning[0].parts.map((part) => part.type)).toEqual(['thinking', 'toolCall', 'toolResult', 'thinking'])
+    expect(render(reasoning)).toContain('role="status"><span>Thinking</span>')
+
+    const narrative = replayPrimeEvents(reasoning, [
+      { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Final answer.' } },
+    ])
+    expect(render(narrative, false, false)).toContain('role="status"><span>Working</span>')
+  })
+
+  it('keeps external active work readable until the whole agent turn is done', () => {
+    const html = render([{
+      id: 'external-active',
+      role: 'assistant',
+      timestamp: 1_000,
+      completedAt: 2_000,
+      parts: [
+        { type: 'thinking', text: 'Following the external session.' },
+        { type: 'text', text: 'Explaining the next step.' },
+        { type: 'toolCall', id: 'tool-1', name: 'read_file', args: { path: 'src/App.tsx' } },
+        { type: 'toolResult', name: 'read_file', text: 'read complete' },
+      ],
+    }], true)
+
+    expect(html).toContain('Following the external session.')
+    expect(html).toContain('Explaining the next step.')
+    expect(html).toContain('read_file')
+    expect(html).toContain('src/App.tsx')
+    expect(html).not.toContain('read complete')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).toContain('Agent work activity')
+    expect(html).not.toContain('Worked for')
+    expect(html).not.toContain('message-actions')
+  })
+
+  it('shows a fresh working placeholder instead of reopening the prior assistant after a user tail', () => {
+    const html = render([{
+      id: 'complete',
+      role: 'assistant',
+      timestamp: 1_000,
+      completedAt: 2_000,
+      parts: [{ type: 'thinking', text: 'Prior completed reasoning.' }],
+    }, {
+      id: 'new-user',
+      role: 'user',
+      timestamp: 3_000,
+      parts: [{ type: 'text', text: 'Continue externally' }],
+    }], true)
+
+    expect(html).toContain('Worked for 1s')
+    expect(html).not.toContain('Prior completed reasoning.')
+    expect(html).toContain('transcript-active-placeholder')
+    expect(html).toContain('OMP is working')
+  })
+
+  it.each([
+    ['omp', 'OMP'],
+  ] as const)('keeps an accepted %s steer in history without duplicating the working indicator', (harness, shortName) => {
+    const html = renderToStaticMarkup(createElement(Transcript, {
+      messages: [
+        { id: 'before', role: 'assistant', timestamp: 1_000, parts: [{ type: 'text', text: 'Current response' }] },
+        { id: 'user-queued-steer', role: 'user', steerState: 'accepted', timestamp: 2_000, parts: [{ type: 'text', text: 'Pick this up' }] },
+        { id: 'active', role: 'assistant', timestamp: 2_001, streaming: true, parts: [] },
+      ],
+      git,
+      harness,
+      active: true,
+      onOpenChanges: noop,
+      onSuggestion: noop,
+    }))
+
+    expect(html).toContain('Current response')
+    expect(html).toContain('Pick this up')
+    expect(html.match(new RegExp(`${shortName} is working`, 'g'))).toHaveLength(1)
+    expect(html).not.toContain('transcript-active-placeholder')
+  })
+
+  it('collapses all work behind the caret as soon as the response yields', () => {
+    const html = render([{
+      id: 'complete',
+      role: 'assistant',
+      timestamp: 1_000,
+      startedAt: 1_000,
+      completedAt: 4_000,
+      parts: [{ type: 'thinking', text: 'This stays collapsed until requested.' }],
+    }])
+
+    expect(html).toContain('Worked for 3s')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('This stays collapsed until requested.')
+    expect(html).not.toContain('thinking-dots')
+  })
+
+  it('renders adjacent assistant continuations as one work disclosure', () => {
+    const html = render([
+      {
+        id: 'first-segment', role: 'assistant', timestamp: 1_000, startedAt: 1_000, completedAt: 2_000,
+        parts: [{ type: 'thinking', text: 'First activity segment.' }],
+      },
+      {
+        id: 'second-segment', role: 'assistant', timestamp: 2_000, startedAt: 2_000, completedAt: 5_000,
+        parts: [{ type: 'toolCall', id: 'read', name: 'read_file', args: { path: 'next.ts' } }, { type: 'toolResult', name: 'read_file', text: 'done' }],
+      },
+    ])
+
+    expect(html.match(/class="message message--assistant"/g)).toHaveLength(1)
+    expect(html.match(/Worked for/g)).toHaveLength(1)
+    expect(html).toContain('Worked for 4s')
+  })
+
+
+  it('renders one file changes card in the pinned transcript footer', () => {
+    const html = renderToStaticMarkup(createElement(Transcript, {
+      messages: [{ id: 'assistant', role: 'assistant', parts: [{ type: 'text', text: 'Done' }] }],
+      git: { isRepo: true, files: [{ path: 'src/App.tsx', status: 'modified', additions: 2, deletions: 1, staged: false }] },
+      onOpenChanges: noop,
+      onSuggestion: noop,
+    }))
+    expect(html).toContain('transcript-changes-pin')
+    expect(html.match(/class="changes-card"/g)).toHaveLength(1)
+    expect(html).toContain('1 file changed')
+  })
+
+  it('renders valid user images and keeps truncated history as a safe placeholder', () => {
+    const html = render([{
+      id: 'user-image', role: 'user', parts: [
+        { type: 'text', text: 'See this' },
+        { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+        { type: 'image', mimeType: 'image/png', data: 'truncated', dataTruncated: true },
+      ],
+    }])
+
+    expect(html).toContain('src="data:image/png;base64,iVBORw0KGgo="')
+    expect(html).toContain('aria-label="Expand pasted image"')
+    expect(html).toContain('Image attachment unavailable')
+    expect(html).not.toContain('src="data:image/png;base64,truncated"')
+  })
+
+  it('hides model-only session UUID routing from the visible user transcript', () => {
+    const html = render([{
+      id: 'session-reference', role: 'user', parts: [{ type: 'text', text: 'Coordinate with @API owner.\n\n===== BEGIN GOOEYPI SESSION REFERENCES =====\n- "@API owner": prime session UUID secret-uuid. Use session_read.\n===== END GOOEYPI SESSION REFERENCES =====' }],
+    }])
+    expect(html).toContain('Coordinate with ')
+    expect(html).toContain('>@API owner</button>.')
+    expect(html).toContain('class="session-reference"')
+    expect(html).toContain('type="button"')
+    expect(html).toContain('aria-label="Open session API owner"')
+    expect(html).not.toContain('secret-uuid')
+    expect(html).not.toContain('GOOEYPI SESSION REFERENCES')
+  })
+
+  it('renders goal summaries as collapsed disclosures rather than system errors', () => {
+    const html = render([{
+      id: 'goal',
+      role: 'goal',
+      timestamp: 1_000,
+      parts: [{ type: 'text', text: 'Ship the blue goal summary.' }],
+    }])
+
+    expect(html).toContain('message--goal')
+    expect(html).toContain('aria-label="Goal summary"')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('Ship the blue goal summary.')
+    expect(html).not.toContain('message--system')
+  })
+  it('keeps a final answer visible and copyable when an agent message arrives late', () => {
+    const html = render([{
+      id: 'late-agent-message',
+      role: 'assistant',
+      timestamp: 1_000,
+      completedAt: 2_000,
+      parts: [
+        { type: 'thinking', text: 'Earlier reasoning.' },
+        { type: 'text', text: 'The final answer stays visible.' },
+        { type: 'agentMessage', agentName: 'late-reviewer', text: 'Late details.' },
+      ],
+    }])
+
+    expect(html).toContain('The final answer stays visible.')
+    expect(html).toContain('Message from agent')
+    expect(html).toContain('late-reviewer')
+    expect(html).not.toContain('Late details.')
+    expect(html).toContain('aria-label="Copy assistant message"')
+  })
+
+  it('nests agent messages in active work without opening their contents', () => {
+    const html = render([{
+      id: 'active-agent-message',
+      role: 'assistant',
+      streaming: true,
+      parts: [
+        { type: 'thinking', text: '**Coordinating agents**' },
+        { type: 'agentMessage', agentName: 'reviewer', text: 'Detailed child-agent response.' },
+        { type: 'toolCall', id: 'next', name: 'read_file', args: { path: 'src/App.tsx' } },
+      ],
+    }])
+
+    expect(html).toContain('activity-line--agent')
+    expect(html).toContain('Message from agent')
+    expect(html).toContain('reviewer')
+    expect(html).not.toContain('Detailed child-agent response.')
+    expect(html).not.toContain('message--agent')
+    expect(html.match(/aria-expanded="false"/g)).toHaveLength(2)
+  })
+
+  it('renders system failures as compact expandable activity instead of red boxes', () => {
+    const html = render([{ id: 'failure', role: 'system', parts: [{ type: 'text', text: 'Request failed with details.' }] }])
+    expect(html).toContain('message--activity')
+    expect(html).toContain('OMP message')
+    expect(html).toContain('failed')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('Request failed with details.')
+    expect(html).not.toContain('message--system')
+  })
+
+  it('renders compaction activity and completion separately from system failures', () => {
+    const html = render([{
+      id: 'compaction',
+      role: 'system',
+      parts: [{ type: 'compaction', status: 'done', reason: 'overflow', tokensBefore: 99_175, summary: 'The earlier work was summarized.' }],
+    }])
+    expect(html).toContain('activity-line--compaction')
+    expect(html).toContain('Context compacted')
+    expect(html).toContain('overflow recovery')
+    expect(html).toContain('99,175 tokens before')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('OMP message')
+  })
+
+  it('renders standalone informational output as a collapsed tool row', () => {
+    const html = render([{
+      id: 'ipython-state',
+      role: 'tool',
+      parts: [
+        { type: 'toolCall', id: 'ipython-state', name: 'IPython state restored' },
+        { type: 'toolResult', name: 'IPython state restored', text: 'Large diagnostic details.' },
+      ],
+    }])
+
+    expect(html).toContain('message--activity')
+    expect(html).toContain('IPython state restored')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('Large diagnostic details.')
+    expect(html).not.toContain('message--system')
+  })
+
+  it('flags a completed turn that touched a known skill file with a best-effort hit card', () => {
+    const skills: SkillRecord[] = [{
+      id: 'reviewer-skill', name: 'reviewer', description: '', kind: 'skill', location: 'user', enabled: true,
+      path: '/home/user/.omp/skills/reviewer/SKILL.md',
+    }]
+    const html = render([{
+      id: 'used-skill',
+      role: 'assistant',
+      timestamp: 1_000,
+      completedAt: 2_000,
+      parts: [
+        { type: 'toolCall', id: 'tool-1', name: 'read', args: { path: '/home/user/.omp/skills/reviewer/checklist.md' } },
+        { type: 'toolResult', name: 'read', text: 'done' },
+        { type: 'text', text: 'Applied the checklist.' },
+      ],
+    }], false, false, skills)
+
+    expect(html).toContain('skill-hit-card')
+    expect(html).toContain('Possibly used reviewer')
+  })
+
+  it('does not render a skill-hit card while a turn is still streaming or when nothing matched', () => {
+    const skills: SkillRecord[] = [{
+      id: 'reviewer-skill', name: 'reviewer', description: '', kind: 'skill', location: 'user', enabled: true,
+      path: '/home/user/.omp/skills/reviewer/SKILL.md',
+    }]
+    const streaming = render([{
+      id: 'active',
+      role: 'assistant',
+      timestamp: 1_000,
+      streaming: true,
+      parts: [{ type: 'toolCall', id: 'tool-1', name: 'read', args: { path: '/home/user/.omp/skills/reviewer/checklist.md' } }],
+    }], true, false, skills)
+    expect(streaming).not.toContain('skill-hit-card')
+
+    const noMatch = render([{
+      id: 'unrelated',
+      role: 'assistant',
+      timestamp: 1_000,
+      completedAt: 2_000,
+      parts: [{ type: 'toolCall', id: 'tool-1', name: 'read', args: { path: '/tmp/unrelated.txt' } }],
+    }], false, false, skills)
+    expect(noMatch).not.toContain('skill-hit-card')
+  })
+
+  it('explains an empty completed turn instead of showing the raw fallback string only', () => {
+    const html = render([{
+      id: 'empty',
+      role: 'assistant',
+      timestamp: 1_000,
+      completedAt: 2_000,
+      parts: [{ type: 'text', text: 'Completed without a text response.' }],
+    }])
+    expect(html).toContain('This turn finished without a reply')
+    expect(html).not.toContain('Completed without a text response.')
+  })
+})

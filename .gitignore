@@ -1,0 +1,17 @@
+node_modules
+/docs/
+/out/
+/dist/
+/release/
+/coverage/
+playwright-report
+test-results
+.DS_Store
+.env
+.env.*
+.prime-gui.log
+.superdesign/
+.claude/worktrees/
+__pycache__/
+.claude/settings.local.json
+.claude/launch.json

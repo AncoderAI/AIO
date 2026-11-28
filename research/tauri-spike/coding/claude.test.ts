@@ -1,0 +1,169 @@
+import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { beforeEach, expect, it, vi } from 'vitest'
+import { createClaudeRunner, runClaude } from './claude'
+
+vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
+const start = vi.mocked(spawn)
+const sessionId = 'df5c5a70-929e-44f0-a7a6-67bb056c5c47'
+
+function fakeClaude(frames: (turn: number) => unknown[]) {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null as number | null, signalCode: null, pid: 54321, kill: vi.fn(),
+  })
+  let input = ''
+  let pending = ''
+  let turn = 0
+  child.stdin.on('data', (buffer) => {
+    input += buffer.toString('utf8')
+    pending += buffer.toString('utf8')
+    while (pending.includes('\n')) {
+      const newline = pending.indexOf('\n')
+      const line = pending.slice(0, newline)
+      pending = pending.slice(newline + 1)
+      if (!line) continue
+      JSON.parse(line)
+      const output = frames(turn++)
+      setImmediate(() => {
+        for (const frame of output) child.stdout.write(JSON.stringify(frame) + '\n')
+      })
+    }
+  })
+  child.stdin.on('finish', () => {
+    child.exitCode = 0
+    child.emit('close', 0, null)
+  })
+  start.mockImplementation(() => {
+    setImmediate(() => child.emit('spawn'))
+    return child as unknown as ReturnType<typeof spawn>
+  })
+  return { input: () => input }
+}
+
+beforeEach(() => start.mockReset())
+
+it('lets restricted Claude read only the chosen user settings path for login', async () => {
+  const configDir = await mkdtemp(join(tmpdir(), 'aio-claude-settings-'))
+  const settings = join(configDir, 'settings.json')
+  await writeFile(settings, '{}')
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = configDir
+  try {
+    fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'test' }])
+    await runClaude({ executable: process.execPath, cwd: tmpdir(), prompt: 'test',
+      signal: new AbortController().signal, onDelta: () => undefined })
+    const args = start.mock.calls[0][1] as string[]
+    expect(args).toContain('--restricted')
+    expect(args).toContain('stream-json')
+    expect(args[args.indexOf('--settings') + 1]).toBe(settings)
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+    await unlink(settings)
+    await rmdir(configDir)
+  }
+})
+
+it('keeps one process warm and preserves distinct public assistant messages', async () => {
+  const fixture = fakeClaude((turn) => turn === 0 ? [
+    { type: 'system', subtype: 'init', session_id: sessionId },
+    { type: 'stream_event', session_id: sessionId, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'A' } } },
+    { type: 'assistant', uuid: 'a', session_id: sessionId, message: { content: [{ type: 'text', text: 'A' }, { type: 'tool_use', input: { secret: true } }] } },
+    { type: 'assistant', uuid: 'a', session_id: sessionId, message: { content: [{ type: 'text', text: 'A' }] } },
+    { type: 'assistant', uuid: 'b', session_id: sessionId, message: { content: [{ type: 'text', text: 'B' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, result: 'B' },
+  ] : [
+    { type: 'stream_event', session_id: sessionId, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'warm' } } },
+    { type: 'result', subtype: 'success', session_id: sessionId, result: 'warm' },
+  ])
+  const launches: unknown[] = []
+  const runner = createClaudeRunner({ onLaunch: (launch) => { launches.push(launch) } })
+  const deltas: string[] = []
+  const first = await runner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'first',
+    signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta) })
+  expect(first).toEqual({ nativeId: sessionId, text: 'A\n\nB' })
+  expect(deltas.join('')).toBe('A\n\nB')
+  expect(deltas.join('')).not.toContain('secret')
+  const second = await runner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'second',
+    nativeId: sessionId, signal: new AbortController().signal, onDelta: () => undefined })
+  expect(second.text).toBe('warm')
+  expect(start).toHaveBeenCalledTimes(1)
+  expect(launches).toEqual([{ agent: 'claude', cwd: tmpdir() }])
+  expect(fixture.input().trim().split('\n')).toHaveLength(2)
+  await runner.close()
+})
+
+it('uses native resume when a warm process is unavailable', async () => {
+  fakeClaude(() => [{ type: 'system', subtype: 'init', session_id: sessionId },
+    { type: 'result', subtype: 'success', session_id: sessionId, result: 'resumed' }])
+  const runner = createClaudeRunner()
+  await runner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'resume',
+    nativeId: sessionId, signal: new AbortController().signal, onDelta: () => undefined })
+  expect((start.mock.calls[0][1] as string[]).slice(-2)).toEqual(['--resume', sessionId])
+  await runner.close()
+})
+
+it('does not record a failed spawn and closes a process when recording fails', async () => {
+  const failedChild = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null as number | null, signalCode: null, pid: undefined, kill: vi.fn(),
+  })
+  start.mockImplementation(() => {
+    setImmediate(() => failedChild.emit('error', new Error('spawn denied')))
+    return failedChild as unknown as ReturnType<typeof spawn>
+  })
+  const failedLaunch = vi.fn()
+  const failedRunner = createClaudeRunner({ onLaunch: failedLaunch })
+  const failedRun = failedRunner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'failed spawn',
+    signal: new AbortController().signal, onDelta: () => undefined })
+  await expect(failedRun).rejects.toThrow('spawn denied')
+  expect(failedLaunch).not.toHaveBeenCalled()
+
+  const fixture = fakeClaude(() => [])
+  const rejectedRunner = createClaudeRunner({ onLaunch: async () => { throw new Error('history unavailable') } })
+  await expect(rejectedRunner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'record failure',
+    signal: new AbortController().signal, onDelta: () => undefined }))
+    .rejects.toThrow('history unavailable')
+  expect(fixture.input()).toBe('')
+  await rejectedRunner.close()
+})
+
+it('publishes only the active Claude task summary by its owned process id', async () => {
+  fakeClaude(() => [])
+  const runner = createClaudeRunner()
+  const controller = new AbortController()
+  const run = runner.run({ executable: process.execPath, cwd: tmpdir(), prompt: '  inspect   the project\ncarefully  ',
+    signal: controller.signal, onDelta: () => undefined })
+  await vi.waitFor(() => expect(runner.taskSummaries()).toEqual(new Map([
+    [54321, { agent: 'claude', summary: 'inspect the project carefully' }],
+  ])))
+  controller.abort()
+  await expect(run).rejects.toThrow()
+  expect(runner.taskSummaries()).toEqual(new Map())
+  await runner.close()
+})
+
+it('keeps a streamed message when the next assistant snapshot has different text', async () => {
+  fakeClaude(() => [
+    { type: 'system', subtype: 'init', session_id: sessionId },
+    { type: 'stream_event', session_id: sessionId, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'first' } } },
+    { type: 'assistant', uuid: 'next', session_id: sessionId, message: { content: [{ type: 'text', text: 'second' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, result: 'second' },
+  ])
+  const deltas: string[] = []
+  const receipt = await runClaude({ executable: process.execPath, cwd: tmpdir(), prompt: 'test',
+    signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta) })
+  expect(receipt.text).toBe('first\n\nsecond')
+  expect(deltas.join('')).toBe(receipt.text)
+})
+
+it('reports failed terminal results', async () => {
+  fakeClaude(() => [{ type: 'result', subtype: 'success', is_error: true, session_id: sessionId, result: 'denied' }])
+  await expect(runClaude({ executable: process.execPath, cwd: tmpdir(), prompt: 'test',
+    signal: new AbortController().signal, onDelta: () => undefined })).rejects.toThrow(/denied/)
+})

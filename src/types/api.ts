@@ -1,0 +1,967 @@
+/**
+ * Session partition shared by the in-app browser webviews. The renderer's
+ * webview attribute must match the main process's will-attach-webview gate
+ * exactly, or webview attach is silently blocked.
+ */
+export const BROWSER_PARTITION = 'persist:prime-work-browser'
+
+export type ThemeMode = 'system' | 'light' | 'dark'
+export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings'
+export type InspectorTab = 'summary' | 'changes' | 'browser' | 'files'
+export type SessionStatus = 'idle' | 'running' | 'waiting' | 'complete' | 'failed' | 'unknown'
+
+export const HARNESS_IDS = ['omp'] as const
+export type HarnessId = (typeof HARNESS_IDS)[number]
+
+/**
+ * OMP tool-approval preference. 'inherit' defers to OMP's own
+ * `~/.omp/agent/config.yml`; the other values are passed to the omp CLI as
+ * `--approval-mode` when starting an OMP runtime.
+ */
+export const OMP_APPROVAL_MODES = ['inherit', 'always-ask', 'write', 'yolo'] as const
+export type OmpApprovalMode = (typeof OMP_APPROVAL_MODES)[number]
+
+export interface HarnessStatus {
+  path: string | null
+  version: string | null
+}
+
+export interface AppMeta {
+  version: string
+  platform: NodeJS.Platform
+  homeDir: string
+  harnesses: Record<HarnessId, HarnessStatus>
+}
+
+export type OmpInstallPhase = 'checking' | 'downloading' | 'verifying' | 'installing'
+export interface InstalledOmp { path: string; version: string }
+
+export type ApplicationMenuName = 'file' | 'edit' | 'view' | 'window' | 'help'
+
+export type AppUpdatePhase = 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'not-available' | 'error' | 'unsupported'
+
+export interface AppUpdateState {
+  phase: AppUpdatePhase
+  version?: string
+  percent?: number
+  message?: string
+}
+
+export interface ProjectRecord {
+  id: string
+  /** Agent harness this project grant belongs to; grants never cross harnesses. */
+  harness: HarnessId
+  name: string
+  path: string
+  folders: string[]
+  primaryFolder: string
+  pinned: boolean
+  createdAt: string
+  lastOpenedAt: string
+  sessionCount: number
+  gitBranch?: string
+  inferred?: boolean
+}
+
+export interface SessionRecord {
+  id: string
+  /** Agent harness that owns this session; populated by the owning session service. */
+  harness: HarnessId
+  filePath: string
+  projectPath: string
+  title: string
+  createdAt: string
+  updatedAt: string
+  lastUserMessageAt?: string
+  status: SessionStatus
+  model?: string
+  provider?: string
+  thinkingLevel?: string
+  depth: number
+  pinned?: boolean
+  unread?: boolean
+  /** Monotonic renderer lifecycle revision used to distinguish attention events. */
+  eventRevision?: number
+  /** Lifecycle revision that authored the current status; absent when the catalog owns it. */
+  statusEventRevision?: number
+  preview?: string
+  archived?: boolean
+  syncRevision?: number
+  /** Present while this session is being driven by an unattended long-run task; absent for ordinary interactive sessions. */
+  longRun?: LongRunSessionSnapshot
+}
+
+export interface PromptImage {
+  type: 'image'
+  mimeType: string
+  data: string
+}
+
+export interface BrowserAnnotationRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/** Element info captured from the embedded browser page. Every field is untrusted page data: bounded on capture, rendered as plain text only. */
+export interface BrowserAnnotationElement {
+  selector: string
+  tagName: string
+  id: string
+  classes: string[]
+  text: string
+  href?: string
+  src?: string
+  rect: BrowserAnnotationRect
+}
+
+export interface BrowserAnnotation {
+  id: string
+  comment: string
+  element: BrowserAnnotationElement
+  pageUrl: string
+  pageTitle: string
+  /** True once the page navigated away after capture: the live marker is gone but the captured info remains valid. */
+  stale: boolean
+  createdAt: number
+}
+
+export type PrimeCompactionReason = 'manual' | 'threshold' | 'overflow' | 'requested'
+export type PrimeCompactionStatus = 'running' | 'done' | 'failed' | 'cancelled'
+export type PrimeCompactionOutcome = 'failed' | 'cancelled' | 'skipped'
+
+export type MessagePart =
+  | { type: 'text'; partId?: string; text: string }
+  | { type: 'thinking'; partId?: string; text: string }
+  | { type: 'toolCall'; partId?: string; id?: string; name: string; args?: unknown }
+  | { type: 'toolResult'; partId?: string; name?: string; text: string; isError?: boolean; streaming?: boolean }
+  | { type: 'agentMessage'; partId?: string; text: string; agentName?: string }
+  | { type: 'image'; partId?: string; mimeType?: string; data?: string; dataTruncated?: boolean }
+  | {
+      type: 'compaction'
+      partId?: string
+      status: PrimeCompactionStatus
+      reason?: PrimeCompactionReason
+      outcome?: PrimeCompactionOutcome
+      tokensBefore?: number
+      firstKeptEntryId?: string
+      summary?: string
+      error?: string
+      customInstructions?: string
+      willRetry?: boolean
+    }
+
+export interface TranscriptMessage {
+  id: string
+  role: 'user' | 'assistant' | 'agent' | 'goal' | 'tool' | 'system'
+  /** Renderer-local steering lifecycle. Persisted transcripts remain harness-owned. */
+  steerState?: 'accepted' | 'read'
+  /** Lightweight renderer-only boundary showing where an accepted steer was consumed. */
+  kind?: 'steer-read-marker'
+  timestamp?: string | number
+  agentName?: string
+  startedAt?: string | number
+  completedAt?: string | number
+  parts: MessagePart[]
+  streaming?: boolean
+}
+
+export interface PrimeContextUsage {
+  tokens: number | null
+  contextWindow: number
+  percent: number | null
+}
+
+export interface RuntimeInfo {
+  runtimeId: string
+  harness: HarnessId
+  sessionId?: string
+  sessionFile?: string
+  cwd: string
+  isStreaming: boolean
+  sessionActions?: SessionActionSnapshot
+  isCompacting?: boolean
+  model?: { provider?: string; id?: string; name?: string } | null
+  thinkingLevel?: string
+  availableThinkingLevels?: PrimeThinkingLevel[]
+  fastModeSupported?: boolean
+  imageInputSupported?: boolean
+  fastModeAvailable?: boolean
+  serviceTier?: PrimeServiceTier
+  contextUsage?: PrimeContextUsage
+}
+
+export const PRIME_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type PrimeThinkingLevel = (typeof PRIME_THINKING_LEVELS)[number]
+export type PrimeServiceTier = 'auto' | 'default' | 'flex' | 'scale' | 'priority' | null
+export type ProviderAuthMethod = 'oauth' | 'api_key' | 'external'
+export type ProviderAuthSource = 'stored' | 'runtime' | 'environment' | 'prime_cli' | 'fallback' | 'models_json_key' | 'models_json_command' | 'stale'
+
+export interface PrimeModelDescriptor {
+  key: string
+  provider: string
+  id: string
+  name: string
+  reasoning: boolean
+  input: Array<'text' | 'image'>
+  contextWindow: number
+  maxTokens: number
+  availableThinkingLevels: PrimeThinkingLevel[]
+  fastModeSupported: boolean
+  available: boolean
+  /** AncoderWork visibility policy for this harness; absent catalogs predate per-model controls. */
+  enabled?: boolean
+}
+
+export interface PrimeProviderDescriptor {
+  id: string
+  name: string
+  authMethod: ProviderAuthMethod
+  configured: boolean
+  authSource?: ProviderAuthSource
+  authLabel?: string
+  modelCount: number
+  availableModelCount: number
+  enabled: boolean
+}
+
+export interface PrimeModelCatalog {
+  primeVersion: string
+  refreshedAt: string
+  models: PrimeModelDescriptor[]
+  providers: PrimeProviderDescriptor[]
+  warning?: string
+}
+
+export interface PrimeEventEnvelope {
+  runtimeId: string
+  event: Record<string, unknown>
+}
+
+export interface SessionChangeEvent {
+  filePath?: string
+  /** Harness whose session catalog changed; absent events predate harness scoping. */
+  harness?: HarnessId
+}
+
+export interface SkillRecord {
+  id: string
+  name: string
+  description: string
+  kind: 'skill' | 'extension' | 'prompt' | 'package' | 'mcp'
+  location: 'bundled' | 'user' | 'project' | 'system'
+  path?: string
+  enabled: boolean
+  icon?: string
+  source?: string
+  /** MCP server ids this package exists to bridge. Used to collapse duplicate capability rows. */
+  associatedMcpServers?: string[]
+  associatedPackageSource?: string
+  /** Exact bounded map key used only for definition removal; never rendered as display copy. */
+  definitionKey?: string
+  /** False when an external definition key cannot be represented safely by the app removal API. */
+  definitionRemovalAvailable?: boolean
+  availability?: {
+    available: boolean
+    detail: string
+    actionUrl?: string
+  }
+}
+
+export interface PluginWarning {
+  scope: 'user' | 'project'
+  path: string
+  message: string
+}
+
+export interface SkillDocumentFile {
+  name: string
+  isDirectory: boolean
+  /** True when this subdirectory itself contains a SKILL.md that omp's non-recursive discovery will never see. */
+  hasNestedSkill: boolean
+}
+
+/** Full contents of one SKILL.md, read on demand for the skill detail view. */
+export interface SkillDocument {
+  frontmatter: {
+    name?: string
+    description?: string
+    globs?: string
+    alwaysApply?: string
+    disableModelInvocation?: string
+  }
+  body: string
+  truncated: boolean
+  baseDir: string
+  files: SkillDocumentFile[]
+}
+
+export type SkillRunPhase = 'planning' | 'generating' | 'static-check' | 'executing' | 'reviewing' | 'completed' | 'stopped'
+export type SkillRunStopReason = 'completed' | 'budget' | 'cost-budget' | 'no-improvement' | 'runtime-failure' | 'user-stopped' | 'interrupted'
+
+export interface SkillRunSample {
+  id: string
+  title: string
+  input: string
+  expected?: string
+  generated: boolean
+}
+
+export interface SkillRunEvidence {
+  sampleId: string
+  status: 'passed' | 'failed' | 'pending' | 'unavailable'
+  summary: string
+  outputPath?: string
+  reviewerPath?: string
+}
+
+export interface SkillRunReport {
+  runId: string
+  objective: string
+  draftPath: string
+  candidate: number
+  staticCheck: { passed: boolean; issues: string[] }
+  samples: SkillRunSample[]
+  evidence: SkillRunEvidence[]
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  unpricedRequests: number
+  completedAt?: string
+}
+
+export interface SkillRunSnapshot {
+  runId: string
+  phase: SkillRunPhase
+  objective: string
+  worktreePath: string
+  draftPath?: string
+  candidate: number
+  maxCandidates: number
+  startedAt: string
+  elapsedMs: number
+  budgetMs: number
+  maxCostUsd?: number
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  unpricedRequests: number
+  samplesPassed: number
+  samplesTotal: number
+  stopReason?: SkillRunStopReason
+  message?: string
+}
+
+export interface SkillRunStartOptions {
+  objective: string
+  examples?: Array<{ input: string; expected?: string }>
+  referencePaths?: string[]
+  sourceSkillPath?: string
+  model?: string
+  budgetMs?: number
+  maxCandidates?: number
+  maxCostUsd?: number | null
+}
+
+export interface PluginCatalog {
+  skills: SkillRecord[]
+  warnings: PluginWarning[]
+}
+
+export type McpConnectionInput = {
+  name: string
+  scope: 'user' | 'project'
+  projectPath?: string
+} & (
+  | { type: 'http'; url: string; auth?: 'none' | 'oauth' | 'bearer'; bearerTokenEnvVar?: string }
+  | { type: 'stdio'; command: string; args?: string[] }
+)
+
+export interface McpStateInput {
+  name: string
+  scope: 'user' | 'project'
+  projectPath?: string
+  enabled: boolean
+}
+
+export interface CapabilityMutationInput {
+  kind: 'package' | 'mcp'
+  action: 'enable' | 'disable' | 'remove'
+  name: string
+  /** Exact bounded MCP map key for definition-only removal. */
+  definitionKey?: string
+  source?: string
+  scope: 'user' | 'project'
+  projectPath?: string
+}
+
+export interface ExtensionInstallInput {
+  source: string
+  scope: 'user' | 'project'
+  projectPath?: string
+}
+
+export interface ProjectFileEntry { path: string; type: 'file' | 'directory' }
+export interface ProjectFileListing { entries: ProjectFileEntry[]; skipped: number; truncated: boolean }
+export type CodeFileKind = 'source' | 'markdown' | 'json'
+export interface CodeFileHandle {
+  id: string
+  fileName: string
+  byteLength: number
+  totalLines: number
+  kind: CodeFileKind
+}
+export interface CodeLinePage { start: number; lines: string[] }
+export interface ProjectCodeSearchMatch { path: string; line: number; column: number; preview: string }
+export interface ProjectCodeSearchResult { matches: ProjectCodeSearchMatch[]; truncated: boolean }
+export interface ProjectFileSearchResult { paths: string[]; truncated: boolean }
+
+export type DesktopIdeId = 'vscode' | 'cursor' | 'trae'
+export interface DesktopIde { id: DesktopIdeId; name: string }
+
+export interface GitWorktree {
+  path: string
+  name: string
+  branch?: string
+  head: string
+  current: boolean
+  detached: boolean
+}
+
+export interface GitFileChange {
+  path: string
+  status: string
+  staged: boolean
+  additions: number
+  deletions: number
+}
+export interface GitStatus {
+  isRepo: boolean
+  branch?: string
+  upstream?: string
+  ahead?: number
+  behind?: number
+  files: GitFileChange[]
+  truncated?: boolean
+  error?: string
+}
+export interface GitDiff { path?: string; staged: boolean; text: string; truncated: boolean; error?: string }
+export interface GitHistoryCommit { hash: string; parents: string[]; subject: string; author: string; date: string; refs: string[] }
+export interface GitHistoryBranch { name: string; ref: string; remote: boolean }
+export const GIT_HISTORY_MAX_LIMIT = 500
+export interface GitHistory { commits: GitHistoryCommit[]; branches: GitHistoryBranch[]; head?: string; truncated: boolean }
+export interface GitCommitFile { path: string; status: string; previousPath?: string }
+export interface GitCommitDetails { hash: string; subject: string; body: string; author: string; date: string; files: GitCommitFile[] }
+
+/**
+ * The one result shape for subprocess-backed operations (git commit, package
+ * install, MCP settings updates). `reason` classifies failures: the subprocess
+ * timed out, exceeded its output limit, exited non-zero, or the operation was
+ * blocked before or instead of running the subprocess.
+ */
+export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
+export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
+
+export type TerminalAgent = 'omp' | 'claude' | 'codex'
+export interface CodingCliProcess { agent: TerminalAgent; pid: number; taskSummary?: string }
+export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean; projectId?: string; restoreId?: string; role?: 'bot' }
+export interface TerminalRestoreEntry { id: string; agent: TerminalAgent; cwd: string; selectionRequired?: boolean }
+export interface TerminalDataEvent { terminalId: string; data: string }
+export interface TerminalExitEvent { terminalId: string; exitCode: number; signal?: number }
+export interface TerminalCreatedEvent { terminalId: string; shell: string; agent: TerminalAgent; cwd: string; projectId?: string }
+export interface TerminalReplay { data: string; exit?: TerminalExitEvent }
+export interface TerminalSelectionContext { tabId: string; label: string; text: string; truncated: boolean }
+export interface TerminalPromptContext extends TerminalSelectionContext { cwd?: string }
+export interface TerminalActiveContext { label: string; content: string; truncated: boolean }
+
+export type MessageEnterAction = 'queue' | 'steer'
+export type PromptDeliveryIntent = 'queue' | 'steer'
+
+export interface QueuedPrompt {
+  id: string
+  text: string
+  intent: PromptDeliveryIntent
+  /** Stable presentation data while a steer waits for the agent to pick it up. */
+  timestamp?: number
+  parts?: MessagePart[]
+}
+
+export interface SessionActionSnapshot {
+  queuedCount: number
+  steering: string[]
+  followUps: string[]
+  active?: {
+    kind: 'turn' | 'session_command'
+    phase: 'preparing' | 'committing' | 'running'
+    label?: string
+  }
+}
+
+/** Why a long-run task's loop stopped iterating. */
+export const LONG_RUN_STOP_REASONS = [
+  'completed', 'budget', 'cost-budget', 'no-progress', 'same-error', 'test-only-loop',
+  'runtime-failure', 'user-stopped', 'interrupted',
+] as const
+export type LongRunStopReason = (typeof LONG_RUN_STOP_REASONS)[number]
+export type LongRunBudgetKind = 'time' | 'iterations'
+
+/** Main-process-owned progress snapshot for the single active long-run task, if any. */
+export interface LongRunSessionSnapshot {
+  runId: string
+  iteration: number
+  maxIterations: number
+  startedAt: string
+  budgetMs: number
+  elapsedMs: number
+  /** Absent when the run has no verification: nothing was detected, or what was detected could not execute. */
+  verifyCommand?: string
+  worktreePath: string
+  branch: string
+  commits: number
+  lastVerifyPassed?: boolean
+  /** Absent while still running; set once the loop stops. */
+  stopReason?: LongRunStopReason
+  /** Set when stopReason is `budget` so the card can say time vs. rounds. */
+  budgetKind?: LongRunBudgetKind
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  unpricedRequests: number
+  /** Absent when the user cleared the spend cap. */
+  maxCostUsd?: number
+  /** Linear projection of spend to the wall-clock budget; absent until something has been spent. */
+  projectedCostUsd?: number
+  planChecked?: number
+  planTotal?: number
+  planExists?: boolean
+  /** Session file of the most recent iteration, so the card can jump to it. */
+  currentSessionFile?: string
+  executionModel?: string
+  model?: string
+}
+
+export interface LongRunStartOptions {
+  cwd: string
+  prompt: string
+  /** Omitted by the UI — the main process infers it from the project. Only set to pin an explicit command. */
+  verifyCommand?: string
+  budgetMs: number
+  maxIterations: number
+  /** Planner/first-iteration model; omitted or `auto` leaves OMP's default in charge. */
+  model?: string
+  /** Model for iteration 2+; omitted means the same as `model`. */
+  executionModel?: string
+  /**
+   * Spend cap in USD. `null` means no cap; omitted by the UI is treated as the
+   * default ($10). A model with no pricing (`unpricedRequests > 0`) cannot be
+   * stopped on this cap.
+   */
+  maxCostUsd?: number | null
+  harness?: HarnessId
+}
+
+export interface LongRunDiscardResult {
+  worktreePath: string
+}
+
+/** How an unattended task decides whether to schedule another work cycle. */
+export const NIGHT_TASK_MODES = ['goal', 'loop', 'interval-loop'] as const
+export type NightTaskMode = (typeof NIGHT_TASK_MODES)[number]
+
+/** The per-cycle playbook used by an unattended task. */
+export const NIGHT_TASK_WORKFLOWS = ['general', 'skill-audit'] as const
+export type NightTaskWorkflow = (typeof NIGHT_TASK_WORKFLOWS)[number]
+
+/** Main-process-owned lifecycle state for a scheduled unattended task. */
+export const NIGHT_TASK_STATUSES = [
+  'scheduled', 'queued', 'running', 'waiting_interval', 'waiting_quota',
+  'waiting_retry', 'paused', 'interrupted', 'needs_attention', 'completed',
+  'budget_exhausted', 'cancelled',
+] as const
+export type NightTaskStatus = (typeof NIGHT_TASK_STATUSES)[number]
+
+/**
+ * Creates one durable, scheduled long-run task. `startAt` is an absolute ISO
+ * timestamp so a task does not accidentally gain another delay after restart.
+ */
+export interface NightTaskCreateOptions {
+  /** The project checkout the task works in; its fixes are committed to the branch checked out there. */
+  cwd: string
+  prompt: string
+  mode: NightTaskMode
+  workflow: NightTaskWorkflow
+  startAt: string
+  /** Required for `interval-loop`; ignored for the other modes. */
+  repeatIntervalMs?: number
+  /** Project-relative audit target used by the skill-audit workflow. */
+  auditTargetPath?: string
+  /** The task's only budget: counted model rounds. Quota waits and failed attempts never consume one. */
+  maxIterations: number
+  /** Push each round's commits to the branch's remote. */
+  autoPush?: boolean
+  /** Command that must pass before a round is committed. `null` disables it; omitted infers one from the project. */
+  verifyCommand?: string | null
+  model?: string
+  executionModel?: string
+  /** Legacy caps, kept for API compatibility; the UI no longer sets them. */
+  budgetMs?: number
+  maxCostUsd?: number | null
+  harness?: HarnessId
+}
+
+/** Whether a task's commits have reached the remote. */
+export type NightTaskPushState = 'off' | 'idle' | 'pending' | 'pushed' | 'failed'
+
+/**
+ * Durable task projection sent to every renderer. The task scheduler owns
+ * these values; the renderer never derives or persists task state itself.
+ */
+export interface NightTaskSnapshot {
+  taskId: string
+  prompt: string
+  mode: NightTaskMode
+  workflow: NightTaskWorkflow
+  status: NightTaskStatus
+  cwd: string
+  worktreePath: string
+  branch: string
+  createdAt: string
+  startedAt?: string
+  /** The next eligible execution time for scheduled and waiting tasks. */
+  nextRunAt?: string
+  repeatIntervalMs?: number
+  /** Legacy execution-time cap; absent for tasks bounded only by rounds. */
+  budgetMs?: number
+  /** Time actually spent executing agent work; queued and wait time is excluded. */
+  executionElapsedMs: number
+  waitingQuotaMs: number
+  waitingIntervalMs: number
+  /** Counted rounds so far. */
+  iteration: number
+  maxIterations: number
+  /** Commits the task has made on its branch. */
+  commits: number
+  autoPush: boolean
+  pushState: NightTaskPushState
+  pushError?: string
+  /** Files that already had the user's uncommitted changes, which the task edited but did not commit. */
+  skippedPaths: string[]
+  verifyCommand?: string
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  unpricedRequests: number
+  maxCostUsd?: number
+  model?: string
+  executionModel?: string
+  currentSessionFile?: string
+  /** Output directory of the running round, else of the last counted one; every round has its own. */
+  roundDirectory?: string
+  /** Independent method audit of the last round that finished its work; its changes are committed only on a pass. */
+  methodAudit?: { round: number; verdict: 'pass' | 'fail' | 'unavailable' }
+  /** The scheduler's current phase, such as the skill-audit verification step. */
+  currentPhase?: string
+  latestError?: string
+  auditTargetPath?: string
+  auditIssueCount?: number
+  auditConfirmedCount?: number
+  auditRejectedCount?: number
+  auditInconclusiveCount?: number
+  stopReason?: LongRunStopReason
+}
+
+export const INTERFACE_FONT_SCALES = [105, 110, 115] as const
+export type InterfaceFontScale = typeof INTERFACE_FONT_SCALES[number]
+export const LOCALE_PREFERENCES = ['system', 'en', 'zh-CN'] as const
+export type LocalePreference = typeof LOCALE_PREFERENCES[number]
+
+export interface AppSettings {
+  theme: ThemeMode
+  locale: LocalePreference
+  /** Bounded interface text scale; 110 is the designed default. */
+  interfaceFontScale: InterfaceFontScale
+  sidebarOpen: boolean
+  inspectorOpen: boolean
+  showFileChangesPopup: boolean
+  /** Keep the desktop process available for scheduled work after its window closes. */
+  keepRunningInBackground: boolean
+  /** Ask the operating system to launch AncoderWork when the user signs in. */
+  launchAtLogin: boolean
+  terminalOpen: boolean
+  defaultInspectorTab: InspectorTab
+  browserHome: string
+  browserAskForDownloads: boolean
+  terminalShell: string
+  reduceMotion: boolean
+  showReasoningSummaries: boolean
+  showToolCalls: boolean
+  messageEnterAction: MessageEnterAction
+  /** Optional absolute executable overrides; blank keeps automatic discovery. */
+  runtimePaths: Record<HarnessId, string>
+  /** Legacy visibility preference retained for state compatibility; executable detection is authoritative. */
+  enabledHarnesses: HarnessId[]
+  /**
+   * Legacy diagnostics preference retained for persisted-state compatibility.
+   * The Privacy UI deliberately ignores this field; any reporting use needs separate review.
+   */
+  telemetry: boolean
+  /** AncoderWork-managed ask_user tool, shared by every interactive harness. */
+  askUserEnabled: boolean
+  /** Expose AncoderWork's thread-scoped in-app browser controls to new sessions. */
+  browserEnabled: boolean
+  /** Providers hidden from AncoderWork's OMP model picker; OMP config is untouched. */
+  ompDisabledProviders: string[]
+  /** Models hidden from AncoderWork's OMP model picker; OMP config is untouched. */
+  ompDisabledModels: string[]
+  /** Harness whose workspace the renderer shows; new installs default to 'omp'. */
+  activeHarness: HarnessId
+  /** OMP tool-approval override; 'inherit' leaves OMP's own config in charge. */
+  ompApprovalMode: OmpApprovalMode
+  /** True once the first-run wizard has been completed or explicitly skipped. */
+  onboardingCompleted: boolean
+}
+
+/** One agent-controlled browser tab. The registry lives in the main process; the renderer hosts the webview guests and mirrors this state. */
+export interface AgentBrowserTabRecord {
+  tabId: string
+  /** Canonical session file path of the thread this tab belongs to. */
+  sessionFile: string
+  url: string
+  title: string
+  /** Whether a live webview guest is currently bound to this tab. */
+  attached: boolean
+  /** Whether this is the session's currently targeted tab. */
+  active: boolean
+  canGoBack: boolean
+  canGoForward: boolean
+}
+
+export interface AgentBrowserState {
+  tabs: AgentBrowserTabRecord[]
+}
+
+/** Emitted for every agent browser action, so the UI can surface the Browser panel while the agent works. */
+export interface AgentBrowserActivityEvent {
+  sessionFile: string
+  tabId: string
+}
+
+/** Emitted when the agent moves the pointer in a tab, so the UI can animate a synthetic cursor along the same path on the same clock. */
+export interface AgentBrowserPointerEvent {
+  tabId: string
+  sessionFile: string
+  /** Previous pointer position, or null when the cursor first appears in a tab. */
+  from: { x: number; y: number } | null
+  to: { x: number; y: number }
+  action: 'move' | 'click' | 'scroll'
+  /** How long the glide takes; 0 means the cursor appears in place. */
+  durationMs: number
+}
+
+export type DiagnosticsLogLevel = 'debug' | 'info' | 'warn' | 'error'
+
+/** One log file on disk (the live file or a rotated one), oldest first. */
+export interface DiagnosticsLogFile {
+  name: string
+  bytes: number
+}
+
+export interface DiagnosticsSummary {
+  directory: string
+  files: DiagnosticsLogFile[]
+  totalBytes: number
+}
+
+export type DiagnosticsExportResult =
+  | { ok: true; path: string }
+  | { ok: false; canceled: true }
+  | { ok: false; reason: string }
+
+export type CodingCliPluginAction = 'install' | 'enable' | 'disable' | 'uninstall'
+export interface CodingCliPluginStatus {
+  id: TerminalAgent
+  name: string
+  version: string
+  installed: boolean
+  enabled: boolean
+  compatible: boolean
+  available: boolean
+  ready: boolean
+  executablePath?: string
+  executableVersion?: string
+  executableIssue?: 'not-found' | 'invalid-path' | 'cannot-run' | 'script-only' | 'override-invalid'
+  executableSource?: 'configured' | 'environment' | 'path' | 'windows-path' | 'native' | 'winget' | 'npm'
+}
+
+export interface HeadlessStartOptions {
+  pluginId: TerminalAgent
+  projectId: string
+  cwd: string
+  prompt: string
+  resume?: string
+}
+
+export interface HeadlessJob {
+  id: string
+  pluginId: TerminalAgent
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  text: string
+  resume?: string
+  error?: string
+}
+
+export interface HeadlessTask {
+  id: string
+  result: Promise<HeadlessJob>
+  cancel(): Promise<boolean>
+}
+
+export interface PrimeWorkApi {
+  codingPlugins?: {
+    list(detectAgain?: boolean): Promise<CodingCliPluginStatus[]>
+    set(id: TerminalAgent, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>
+    setExecutable(id: TerminalAgent, path: string | null): Promise<CodingCliPluginStatus[]>
+    chooseExecutable(): Promise<string | null>
+  }
+  headless?: {
+    run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void): Promise<HeadlessTask>
+    start(options: HeadlessStartOptions): Promise<HeadlessJob>
+    get(id: string): Promise<HeadlessJob>
+    cancel(id: string): Promise<boolean>
+    onEvent(callback: (job: HeadlessJob) => void): () => void
+  }
+  app: { getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
+  updates: {
+    getState(): Promise<AppUpdateState>
+    check(): Promise<AppUpdateState>
+    downloadAndInstall(): Promise<boolean>
+    onChanged(callback: (state: AppUpdateState) => void): () => void
+  }
+  projects: {
+    list(harness?: HarnessId): Promise<ProjectRecord[]>
+    listInitial?(harness?: HarnessId, currentOnly?: boolean, recentLimit?: number): Promise<ProjectRecord[]>
+    listFiles(root: string, harness?: HarnessId): Promise<ProjectFileListing>
+    listDirectory(root: string, directory: string, harness?: HarnessId): Promise<ProjectFileListing>
+    openCodeFile?(root: string, path: string, harness?: HarnessId): Promise<CodeFileHandle>
+    readCodeLines?(id: string, start: number, count: number): Promise<CodeLinePage>
+    readCodeText?(id: string): Promise<string>
+    closeCodeFile?(id: string): Promise<void>
+    searchProjectCode?(root: string, query: string, requestId: string): Promise<ProjectCodeSearchResult>
+    searchProjectFiles?(root: string, query: string, requestId: string): Promise<ProjectFileSearchResult>
+    cancelProjectSearch?(requestId: string): Promise<boolean>
+    listWorktrees(cwd: string, harness?: HarnessId): Promise<GitWorktree[]>
+    openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>
+    createWorktree(cwd: string, branch: string, harness?: HarnessId): Promise<ProjectRecord | null>
+    add(harness?: HarnessId): Promise<ProjectRecord | null>
+    grantInferred(path: string, harness?: HarnessId): Promise<ProjectRecord>
+    remove(id: string, harness?: HarnessId): Promise<boolean>
+    touch(id: string, harness?: HarnessId): Promise<boolean>
+  }
+  sessions: {
+    list(projectPath?: string, includeArchived?: boolean, harness?: HarnessId, force?: boolean): Promise<SessionRecord[]>
+    read(filePath: string): Promise<TranscriptMessage[]>
+    rename(filePath: string, title: string): Promise<boolean>
+    archive(filePath: string, archived?: boolean): Promise<boolean>
+    onChanged(callback: (event: SessionChangeEvent) => void): () => void
+  }
+  agent: {
+    start(options: { cwd: string; sessionPath?: string; model?: string; thinking?: string; fast?: boolean; harness?: HarnessId }): Promise<RuntimeInfo>
+    command(runtimeId: string, command: Record<string, unknown>): Promise<Record<string, unknown>>
+    stop(runtimeId: string): Promise<boolean>
+    list(): Promise<RuntimeInfo[]>
+    onEvent(callback: (envelope: PrimeEventEnvelope) => void): () => void
+  }
+  longRun: {
+    start(options: LongRunStartOptions): Promise<LongRunSessionSnapshot>
+    stop(): Promise<boolean>
+    get(): Promise<LongRunSessionSnapshot | undefined>
+    /** What `start` would verify with for this folder, so the panel can show it before committing to a run. */
+    detectVerify(cwd: string): Promise<string | undefined>
+    continue(runId: string): Promise<LongRunSessionSnapshot>
+    discard(runId: string): Promise<LongRunDiscardResult>
+    onChanged(callback: (snapshot: LongRunSessionSnapshot) => void): () => void
+    /** Queue a durable goal or loop task without displacing an active task. */
+    createTask(options: NightTaskCreateOptions): Promise<NightTaskSnapshot>
+    /** All durable scheduled tasks, including tasks from other projects. */
+    listTasks(): Promise<NightTaskSnapshot[]>
+    pauseTask(taskId: string): Promise<NightTaskSnapshot>
+    resumeTask(taskId: string): Promise<NightTaskSnapshot>
+    cancelTask(taskId: string): Promise<NightTaskSnapshot>
+    /** Re-query OMP quota immediately for a task waiting on quota. */
+    recheckTaskQuota(taskId: string): Promise<NightTaskSnapshot>
+    /** Forget a finished task's record; its round outputs and commits stay in the checkout. */
+    deleteTask(taskId: string): Promise<void>
+    onTasksChanged(callback: (tasks: NightTaskSnapshot[]) => void): () => void
+  }
+  skillRuns: {
+    start(options: SkillRunStartOptions): Promise<SkillRunSnapshot>
+    get(): Promise<SkillRunSnapshot | undefined>
+    stop(): Promise<boolean>
+    continue(runId: string, extraBudgetMs?: number): Promise<SkillRunSnapshot>
+    report(runId: string): Promise<SkillRunReport>
+    install(runId: string, name?: string): Promise<SkillRecord>
+    onChanged(callback: (snapshot: SkillRunSnapshot) => void): () => void
+  }
+  providers: {
+    catalog(force?: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
+    setEnabled(providerId: string, enabled: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
+    setDisabled(providerIds: string[], harness?: HarnessId): Promise<PrimeModelCatalog>
+    setModelEnabled(modelKey: string, enabled: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
+  }
+  terminal: {
+    listRestorable?(projectIds: string[]): Promise<Record<string, TerminalRestoreEntry[]>>
+    create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>
+    bindSession(terminalId: string, sessionPath: string): Promise<boolean>
+    input(terminalId: string, data: string, isTask?: boolean): void | Promise<void>
+    submitTask?(terminalId: string, text: string): Promise<void>
+    resize(terminalId: string, cols: number, rows: number): void
+    setActiveContext(terminalId: string, context: TerminalActiveContext): void
+    clearActiveContext(terminalId: string): void
+    kill(terminalId: string): Promise<boolean>
+    onData(callback: (event: TerminalDataEvent) => void): () => void
+    onExit(callback: (event: TerminalExitEvent) => void): () => void
+    onCreated?(callback: (event: TerminalCreatedEvent) => void): () => void
+    adopt?(terminalId: string): Promise<TerminalReplay>
+  }
+  git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; history?(cwd: string, options?: { limit?: number; branch?: string; includeRemotes?: boolean }): Promise<GitHistory>; commitDetails?(cwd: string, hash: string): Promise<GitCommitDetails>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
+  plugins: {
+    list(projectPath?: string, harness?: HarnessId): Promise<PluginCatalog>
+    install(source: string, harness?: HarnessId): Promise<ProcessOutcome>
+    installExtension(input: ExtensionInstallInput, harness?: HarnessId): Promise<ProcessOutcome>
+    connectMcp(input: McpConnectionInput, harness?: HarnessId): Promise<ProcessOutcome>
+    setMcpEnabled(input: McpStateInput, harness?: HarnessId): Promise<ProcessOutcome>
+    mutateCapability(input: CapabilityMutationInput, harness?: HarnessId): Promise<ProcessOutcome>
+    refresh(harness?: HarnessId): Promise<PluginCatalog>
+    readSkillDocument(path: string, harness?: HarnessId): Promise<SkillDocument>
+  }
+  settings: { get(): Promise<AppSettings>; update(patch: Partial<AppSettings>): Promise<AppSettings>; resetBrowserData(): Promise<boolean> }
+  browser: {
+    state(): Promise<AgentBrowserState>
+    attachTab(tabId: string, webContentsId: number): Promise<boolean>
+    selectTab(tabId: string): Promise<boolean>
+    closeTab(tabId: string): Promise<boolean>
+    setPreviewContext(webContentsId: number | null, sessionFile: string | null): Promise<boolean>
+    navigateTab(tabId: string, action: 'back' | 'forward' | 'reload' | 'url', url?: string): Promise<boolean>
+    onChanged(callback: (state: AgentBrowserState) => void): () => void
+    onPointer(callback: (event: AgentBrowserPointerEvent) => void): () => void
+    onActivity(callback: (event: AgentBrowserActivityEvent) => void): () => void
+  }
+  diagnostics: {
+    summary(): Promise<DiagnosticsSummary>
+    export(): Promise<DiagnosticsExportResult>
+    reveal(): Promise<boolean>
+    /** Fire-and-forget: forwards a renderer-originated record into the local diagnostics log. Never rejects. */
+    log(level: DiagnosticsLogLevel, message: string, detail?: Record<string, unknown>): void
+  }
+}
+
+declare global { interface Window { prime: PrimeWorkApi } }

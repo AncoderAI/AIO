@@ -1,0 +1,251 @@
+import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { CodexAdapterError, createCodexRunner, runCodex } from './codex'
+
+const fakeServer = [
+  "const { createInterface } = require('node:readline')",
+  "const { spawn } = require('node:child_process')",
+  "const { appendFileSync } = require('node:fs')",
+  "const input = createInterface({ input: process.stdin })",
+  "let prompt = ''",
+  "let threadId = ''",
+  "function send(value) { process.stdout.write(JSON.stringify(value) + '\\n') }",
+  "input.on('line', (line) => {",
+  "  const frame = JSON.parse(line)",
+  "  if (frame.method === 'initialize') {",
+  "    appendFileSync('events.log', 'initialize\n')",
+  "    if (frame.params.capabilities.experimentalApi !== true) process.exit(9)",
+  "    send({ id: frame.id, result: { userAgent: 'fake' } })",
+  "  } else if (frame.method === 'initialized') {",
+  "  } else if (frame.method === 'thread/start') {",
+  "    appendFileSync('events.log', 'thread/start\n')",
+  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== 'read-only') process.exit(10)",
+  "    send({ id: frame.id, result: { thread: { id: 'thread-new' } } })",
+  "  } else if (frame.method === 'thread/resume') {",
+  "    appendFileSync('events.log', 'thread/resume\n')",
+  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== 'read-only') process.exit(11)",
+  "    send({ id: frame.id, result: { thread: { id: frame.params.threadId } } })",
+  "  } else if (frame.method === 'turn/start') {",
+  "    appendFileSync('events.log', 'turn/start\n')",
+  "    prompt = frame.params.input[0].text",
+  "    threadId = frame.params.threadId",
+  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandboxPolicy.type !== 'readOnly') process.exit(12)",
+  "    send({ id: frame.id, result: { turn: { id: 'turn-1' } } })",
+  "    if (prompt === 'multiple-visible') {",
+  "      send({ method: 'item/completed', params: { item: { id: 'first', type: 'agentMessage', text: 'first answer' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/completed', params: { item: { id: 'hidden', type: 'reasoning', text: 'secret reasoning' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/agentMessage/delta', params: { delta: 'second ', itemId: 'second', threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/completed', params: { item: { id: 'second', type: 'agentMessage', text: 'second answer' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
+  "    } else if (prompt === 'completed-only') {",
+  "      send({ method: 'item/completed', params: { item: { id: 'final-only', type: 'agentMessage', text: 'only final' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
+  "    } else if (prompt === 'cancel') {",
+  "      const worker = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 5000)'], { stdio: 'ignore', windowsHide: true })",
+  "      send({ method: 'item/agentMessage/delta', params: { delta: String(worker.pid), itemId: 'i', threadId: frame.params.threadId, turnId: 'turn-1' } })",
+  "    } else {",
+  "      send({ id: 'approval-1', method: 'item/commandExecution/requestApproval', params: { itemId: 'tool', startedAtMs: 1, threadId: frame.params.threadId, turnId: 'turn-1' } })",
+  "    }",
+  "  } else if (frame.id === 'approval-1') {",
+  "    if (frame.result?.decision !== 'decline') process.exit(13)",
+  "    send({ method: 'error', params: { threadId, turnId: 'turn-1', willRetry: true, error: { message: 'Reconnecting... 2/5' } } })",
+  "    send({ method: 'item/agentMessage/delta', params: { delta: 'hello ', itemId: 'i', threadId, turnId: 'turn-1' } })",
+  "    send({ method: 'item/agentMessage/delta', params: { delta: 'world', itemId: 'i', threadId, turnId: 'turn-1' } })",
+  "    send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', items: [], status: 'completed' } } })",
+  "    if (prompt === 'exit-after') setTimeout(() => process.exit(0), 10)",
+  "  } else if (frame.method === 'turn/interrupt') {",
+  "    send({ id: frame.id, result: {} })",
+  "  }",
+  "})",
+].join('\n')
+
+const fixtureDirectories: string[] = []
+
+afterEach(async () => {
+  for (const cwd of fixtureDirectories.splice(0)) {
+    await rm(join(cwd, 'app-server'), { force: true })
+    await rm(join(cwd, 'events.log'), { force: true })
+    await rmdir(cwd)
+  }
+})
+
+async function fixture(): Promise<{ cwd: string; executable: string }> {
+  const cwd = await mkdtemp(join(tmpdir(), 'aio-codex-adapter-'))
+  fixtureDirectories.push(cwd)
+  const script = fakeServer
+    .replaceAll("'initialize" + String.fromCharCode(10) + "'", "'initialize' + String.fromCharCode(10)")
+    .replaceAll("'thread/start" + String.fromCharCode(10) + "'", "'thread/start' + String.fromCharCode(10)")
+    .replaceAll("'thread/resume" + String.fromCharCode(10) + "'", "'thread/resume' + String.fromCharCode(10)")
+    .replaceAll("'turn/start" + String.fromCharCode(10) + "'", "'turn/start' + String.fromCharCode(10)")
+  await writeFile(join(cwd, 'app-server'), script, 'utf8')
+  return { cwd, executable: process.execPath }
+}
+
+describe('Codex app-server adapter', () => {
+  it('starts a read-only thread, rejects approval, and streams text', async () => {
+    const { cwd, executable } = await fixture()
+    const deltas: string[] = []
+    const progress: string[] = []
+    const receipt = await runCodex({
+      executable,
+      cwd,
+      prompt: 'normal',
+      signal: new AbortController().signal,
+      onDelta: (delta) => deltas.push(delta),
+      onProgress: (phase) => progress.push(phase),
+    })
+    expect(receipt).toEqual({ nativeId: 'thread-new', text: 'hello world' })
+    expect(deltas).toEqual(['hello ', 'world'])
+    expect(progress).toEqual(['connecting', 'waiting', 'reconnecting'])
+  })
+
+  it('resumes the requested native thread id', async () => {
+    const { cwd, executable } = await fixture()
+    const receipt = await runCodex({
+      executable,
+      cwd,
+      prompt: 'normal',
+      nativeId: 'thread-existing',
+      signal: new AbortController().signal,
+      onDelta: () => undefined,
+    })
+    expect(receipt.nativeId).toBe('thread-existing')
+  })
+
+  it('publishes only the active Codex task summary by its owned process id', async () => {
+    const { cwd, executable } = await fixture()
+    const runner = createCodexRunner({ idleMs: 60_000 })
+    const controller = new AbortController()
+    const run = runner.run({
+      executable, cwd, prompt: 'cancel', signal: controller.signal, onDelta: () => undefined,
+    })
+    await expect.poll(() => [...runner.taskSummaries().values()]).toEqual([
+      { agent: 'codex', summary: 'cancel' },
+    ])
+    controller.abort()
+    await expect(run).rejects.toMatchObject({ code: 'aborted' })
+    expect(runner.taskSummaries()).toEqual(new Map())
+    await runner.close()
+  })
+
+  it('keeps one app-server and thread hot across turns, including completed-only text', async () => {
+    const { cwd, executable } = await fixture()
+    const launches: unknown[] = []
+    const runner = createCodexRunner({ idleMs: 60_000, onLaunch: (launch) => { launches.push(launch) } })
+    const first = await runner.run({
+      executable, cwd, prompt: 'normal',
+      signal: new AbortController().signal, onDelta: () => undefined,
+    })
+    const deltas: string[] = []
+    const second = await runner.run({
+      executable, cwd, prompt: 'completed-only', nativeId: first.nativeId,
+      signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta),
+    })
+    expect(second).toEqual({ nativeId: first.nativeId, text: 'only final' })
+    expect(deltas).toEqual(['only final'])
+    expect((await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')).toEqual([
+      'initialize', 'thread/start', 'turn/start', 'turn/start',
+    ])
+    expect(launches).toEqual([{ agent: 'codex', cwd }])
+    await runner.close()
+  })
+
+  it('delivers every visible assistant message while excluding reasoning internals', async () => {
+    const { cwd, executable } = await fixture()
+    const deltas: string[] = []
+    const receipt = await runCodex({
+      executable, cwd, prompt: 'multiple-visible', signal: new AbortController().signal,
+      onDelta: (delta) => deltas.push(delta),
+    })
+    expect(deltas).toEqual(['first answer', String.fromCharCode(10, 10) + 'second ', 'answer'])
+    expect(receipt.text).toBe('first answer' + String.fromCharCode(10, 10) + 'second answer')
+    expect(receipt.text).not.toContain('secret reasoning')
+  })
+
+  it('closes a newly spawned app-server when launch recording fails', async () => {
+    const { cwd, executable } = await fixture()
+    const runner = createCodexRunner({ onLaunch: async () => { throw new Error('history unavailable') } })
+    await expect(runner.run({
+      executable, cwd, prompt: 'normal',
+      signal: new AbortController().signal, onDelta: () => undefined,
+    })).rejects.toThrow('history unavailable')
+    await expect(readFile(join(cwd, 'events.log'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+    await runner.close()
+  })
+
+  it('expires an idle runtime and resumes its native thread in a new app-server', async () => {
+    const { cwd, executable } = await fixture()
+    const launches: unknown[] = []
+    const runner = createCodexRunner({ idleMs: 15, onLaunch: (launch) => { launches.push(launch) } })
+    const first = await runner.run({
+      executable, cwd, prompt: 'normal',
+      signal: new AbortController().signal, onDelta: () => undefined,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    await runner.run({
+      executable, cwd, prompt: 'normal', nativeId: first.nativeId,
+      signal: new AbortController().signal, onDelta: () => undefined,
+    })
+    const events = (await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')
+    expect(events.filter((event) => event === 'initialize')).toHaveLength(2)
+    expect(events).toContain('thread/resume')
+    expect(launches).toHaveLength(2)
+    expect(launches[1]).toEqual({ agent: 'codex', cwd })
+    await runner.close()
+  })
+
+  it('detects a dead cached app-server and resumes without replaying the prior turn', async () => {
+    const { cwd, executable } = await fixture()
+    const runner = createCodexRunner({ idleMs: 60_000 })
+    const first = await runner.run({
+      executable, cwd, prompt: 'exit-after', signal: new AbortController().signal, onDelta: () => undefined,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    await runner.run({
+      executable, cwd, prompt: 'normal', nativeId: first.nativeId,
+      signal: new AbortController().signal, onDelta: () => undefined,
+    })
+    const events = (await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')
+    expect(events.filter((event) => event === 'turn/start')).toHaveLength(2)
+    expect(events.filter((event) => event === 'initialize')).toHaveLength(2)
+    expect(events).toContain('thread/resume')
+    await runner.close()
+  })
+
+  it('cancels initialization without leaving the app-server running', async () => {
+    const { cwd, executable } = await fixture()
+    const controller = new AbortController()
+    controller.abort(new Error('cancel startup'))
+    await expect(runCodex({
+      executable, cwd, prompt: 'normal', signal: controller.signal, onDelta: () => undefined,
+    })).rejects.toMatchObject({ code: 'aborted' } satisfies Partial<CodexAdapterError>)
+  })
+
+  it('interrupts and cleans up a cancelled turn', async () => {
+    const { cwd, executable } = await fixture()
+    const controller = new AbortController()
+    let workerPid = 0
+    const result = runCodex({
+      executable,
+      cwd,
+      prompt: 'cancel',
+      signal: controller.signal,
+      onDelta: (delta) => {
+        workerPid = Number(delta)
+        controller.abort(new Error('cancelled by test'))
+      },
+    })
+    await expect(result).rejects.toMatchObject({
+      code: 'aborted',
+      message: expect.stringContaining('Codex turn cancelled'),
+    } satisfies Partial<CodexAdapterError>)
+    expect(workerPid).toBeGreaterThan(0)
+    if (process.platform === 'win32') {
+      expect(() => process.kill(workerPid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+    }
+  })
+})

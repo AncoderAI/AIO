@@ -1,0 +1,231 @@
+import { randomUUID } from 'node:crypto'
+import type { CodingDelta, CodingSession } from '../../src/types/coding'
+import type { HeadlessJob, HeadlessStartOptions, RuntimeInfo, TerminalAgent } from '../../src/types/api'
+import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
+import { isRecord, requireId, requireString } from '../../electron/main/validation'
+import { codingCliAdapter } from './cli-plugins/adapters'
+
+const MAX_JOBS = 200
+const MAX_TEXT_CHARS = 8 * 1024 * 1024
+
+export type HeadlessTextUpdate = { kind: 'append' | 'replace'; text: string }
+
+export interface OmpStartReceipt {
+  runtime: RuntimeInfo
+  done: Promise<{ outcome: PromptExecutionOutcome; text: string }>
+}
+
+export interface HeadlessServiceDependencies {
+  authorize(projectId: string, cwd: string): Promise<string>
+  requireReady(pluginId: TerminalAgent): Promise<string>
+  startCoding(
+    pluginId: 'claude' | 'codex',
+    cwd: string,
+    prompt: string,
+    resume: string | undefined,
+    onAdmitted: (session: CodingSession) => void,
+  ): Promise<CodingSession>
+  cancelCoding(id: string): boolean
+  startOmp(cwd: string, prompt: string, resume?: string): Promise<OmpStartReceipt>
+  cancelOmp(runtimeId: string): Promise<boolean>
+  publish(job: HeadlessJob): void
+}
+
+interface ActiveJob {
+  codingSessionId?: string
+  ompRuntimeId?: string
+}
+
+function pluginId(value: unknown): TerminalAgent {
+  if (value !== 'omp' && value !== 'claude' && value !== 'codex') throw new TypeError('Invalid headless plugin')
+  return value
+}
+
+function startOptions(value: unknown): HeadlessStartOptions {
+  if (!isRecord(value)) throw new TypeError('Headless options must be an object')
+  const id = pluginId(value.pluginId)
+  return {
+    pluginId: id,
+    projectId: requireId(value.projectId, 'project id'),
+    cwd: requireString(value.cwd, 'project directory', { min: 1, max: 4096 }),
+    prompt: requireString(value.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
+    resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
+  }
+}
+
+function snapshot(job: HeadlessJob): HeadlessJob {
+  return { ...job }
+}
+
+function assistantText(session: CodingSession): string {
+  return [...session.messages].reverse().find((message) => message.role === 'assistant')?.text ?? ''
+}
+
+export class HeadlessService {
+  private readonly jobs = new Map<string, HeadlessJob>()
+  private readonly active = new Map<string, ActiveJob>()
+  private readonly codingJobs = new Map<string, string>()
+  private readonly ompJobs = new Map<string, string>()
+  private readonly activeResumes = new Map<string, string>()
+  private readonly resumeKeys = new Map<string, string>()
+  private readonly pendingResumes = new Set<string>()
+
+  constructor(private readonly dependencies: HeadlessServiceDependencies) {}
+
+  async start(raw: unknown): Promise<HeadlessJob> {
+    const options = startOptions(raw)
+    const requestedResumeKey = options.resume ? `${options.pluginId}\0${options.resume}` : undefined
+    if (requestedResumeKey && (this.pendingResumes.has(requestedResumeKey) || this.activeResumes.has(requestedResumeKey))) {
+      throw new Error('This headless session is already running')
+    }
+    if (requestedResumeKey) this.pendingResumes.add(requestedResumeKey)
+    try {
+      return await this.startReserved(options)
+    } finally {
+      if (requestedResumeKey) this.pendingResumes.delete(requestedResumeKey)
+    }
+  }
+
+  private async startReserved(options: HeadlessStartOptions): Promise<HeadlessJob> {
+    if (this.jobs.size >= MAX_JOBS && ![...this.jobs.values()].some((job) => job.status !== 'running')) {
+      throw new Error('Headless task history is full')
+    }
+    await this.dependencies.requireReady(options.pluginId)
+    const cwd = await this.dependencies.authorize(options.projectId, options.cwd)
+    const job: HeadlessJob = { id: randomUUID(), pluginId: options.pluginId, status: 'running', text: '' }
+    this.retain(job)
+    this.publish(job)
+    try {
+      const adapter = codingCliAdapter(options.pluginId)
+      if (adapter.headless.transport === 'omp-rpc') {
+        const receipt = await this.dependencies.startOmp(cwd, options.prompt, options.resume)
+        job.resume = receipt.runtime.sessionFile
+        this.reserveResume(job)
+        this.active.set(job.id, { ompRuntimeId: receipt.runtime.runtimeId })
+        this.ompJobs.set(receipt.runtime.runtimeId, job.id)
+        this.publish(job)
+        void receipt.done.then(({ outcome, text }) => {
+          if (text) job.text = text.slice(0, MAX_TEXT_CHARS)
+          job.resume = outcome.runtime?.sessionFile ?? job.resume
+          job.status = outcome.kind === 'success' ? 'completed' : outcome.kind === 'cancelled' ? 'cancelled' : 'failed'
+          if (job.status === 'failed') job.error = outcome.message ?? `OMP ended with ${outcome.kind}`
+          this.active.delete(job.id)
+          this.ompJobs.delete(receipt.runtime.runtimeId)
+          this.releaseResume(job.id)
+          this.publish(job)
+        }, (error) => this.fail(job, error))
+      } else {
+        let admitted = false
+        const attach = (session: CodingSession): void => {
+          admitted = true
+          job.resume = session.id
+          this.reserveResume(job)
+          this.active.set(job.id, { codingSessionId: session.id })
+          this.codingJobs.set(session.id, job.id)
+          this.onCodingSession(session)
+        }
+        const session = await this.dependencies.startCoding(adapter.headless.provider, cwd, options.prompt, options.resume, attach)
+        if (!admitted) attach(session)
+      }
+      return snapshot(job)
+    } catch (error) {
+      this.fail(job, error)
+      throw error
+    }
+  }
+
+  get(value: unknown): HeadlessJob {
+    const id = requireId(value, 'headless job id')
+    const job = this.jobs.get(id)
+    if (!job) throw new Error('Headless job was not found')
+    return snapshot(job)
+  }
+
+  async cancel(value: unknown): Promise<boolean> {
+    const id = requireId(value, 'headless job id')
+    const job = this.jobs.get(id)
+    const active = this.active.get(id)
+    if (!job || job.status !== 'running' || !active) return false
+    if (active.codingSessionId) return this.dependencies.cancelCoding(active.codingSessionId)
+    if (active.ompRuntimeId) return this.dependencies.cancelOmp(active.ompRuntimeId)
+    return false
+  }
+
+  onCodingSession(session: CodingSession): void {
+    const jobId = this.codingJobs.get(session.id)
+    if (!jobId) return
+    const job = this.jobs.get(jobId)
+    if (!job) return
+    job.text = assistantText(session)
+    job.resume = session.id
+    if (session.status === 'idle') job.status = 'completed'
+    else if (session.status === 'failed') { job.status = 'failed'; job.error = session.error ?? 'Coding CLI task failed' }
+    else if (session.status === 'cancelled') job.status = 'cancelled'
+    if (job.status !== 'running') {
+      this.active.delete(job.id)
+      this.codingJobs.delete(session.id)
+      this.releaseResume(job.id)
+    }
+    this.publish(job)
+  }
+
+  onCodingDelta(delta: CodingDelta): void {
+    const jobId = this.codingJobs.get(delta.id)
+    if (!jobId) return
+    const job = this.jobs.get(jobId)
+    if (!job || job.status !== 'running') return
+    if (delta.offset < job.text.length) return
+    job.text = (job.text + delta.chunk).slice(0, MAX_TEXT_CHARS)
+    this.publish(job)
+  }
+
+  onPluginTextUpdate(runtimeId: string, update: HeadlessTextUpdate): void {
+    const jobId = this.ompJobs.get(runtimeId)
+    if (!jobId) return
+    const job = this.jobs.get(jobId)
+    if (!job || job.status !== 'running') return
+    job.text = update.kind === 'append'
+      ? (job.text + update.text).slice(0, MAX_TEXT_CHARS)
+      : update.text.slice(0, MAX_TEXT_CHARS)
+    this.publish(job)
+  }
+
+  private retain(job: HeadlessJob): void {
+    if (this.jobs.size >= MAX_JOBS) {
+      const completed = [...this.jobs].find(([, candidate]) => candidate.status !== 'running')
+      if (completed) this.jobs.delete(completed[0])
+    }
+    this.jobs.set(job.id, job)
+  }
+
+  private fail(job: HeadlessJob, error: unknown): void {
+    const active = this.active.get(job.id)
+    job.status = 'failed'
+    job.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
+    this.active.delete(job.id)
+    if (active?.ompRuntimeId) this.ompJobs.delete(active.ompRuntimeId)
+    if (job.resume) this.codingJobs.delete(job.resume)
+    this.releaseResume(job.id)
+    this.publish(job)
+  }
+
+  private reserveResume(job: HeadlessJob): void {
+    if (!job.resume) return
+    const key = `${job.pluginId}\0${job.resume}`
+    const owner = this.activeResumes.get(key)
+    if (owner && owner !== job.id) throw new Error('This headless session is already running')
+    this.activeResumes.set(key, job.id)
+    this.resumeKeys.set(job.id, key)
+  }
+
+  private releaseResume(jobId: string): void {
+    const key = this.resumeKeys.get(jobId)
+    if (!key) return
+    if (this.activeResumes.get(key) === jobId) this.activeResumes.delete(key)
+    this.resumeKeys.delete(jobId)
+  }
+
+  private publish(job: HeadlessJob): void {
+    this.dependencies.publish(snapshot(job))
+  }
+}

@@ -1,0 +1,409 @@
+import { randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
+import { access, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
+import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
+import type { TerminalAgent } from '../../../src/types/api'
+import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
+import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
+import { runProcess } from '../../../electron/main/process-utils'
+import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
+import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
+import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
+
+const MAX_SESSIONS = 200
+const MAX_MESSAGES_PER_SESSION = 10_000
+const MAX_MESSAGE_BYTES = 8 * 1024 * 1024
+const MAX_PROMPT_CHARS = 1024 * 1024
+// Leaves headroom for the transport envelope under the 32 MiB desktop frame limit.
+const MAX_PROFILE_BYTES = 24 * 1024 * 1024
+const DELTA_COALESCE_MS = 16
+
+interface StoredSession extends CodingSession {
+  nativeId?: string
+}
+
+interface ActiveTurn {
+  controller: AbortController
+  done: Promise<void>
+  cwd: string
+}
+
+interface PendingDelta {
+  session: StoredSession
+  messageIndex: number
+  offset: number
+  chunk: string
+  timer?: ReturnType<typeof setTimeout>
+}
+
+export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
+
+function isProvider(value: unknown): value is CodingProvider {
+  return isCodingServiceProvider(value)
+}
+
+async function findExecutable(provider: CodingProvider): Promise<string | undefined> {
+  const candidates = codingServiceAdapter(provider).headless.executableCandidates(process.env, process.platform)
+  for (const candidate of candidates) {
+    if (!isAbsolute(candidate) || (process.platform === 'win32' && !candidate.toLowerCase().endsWith('.exe'))) continue
+    try {
+      const path = await realpath(candidate)
+      if (process.platform === 'win32' && !path.toLowerCase().endsWith('.exe')) continue
+      if (!(await stat(path)).isFile()) continue
+      await access(path, constants.X_OK)
+      return path
+    } catch { /* Continue looking for an installed binary. */ }
+  }
+  return undefined
+}
+
+export async function detectCodingExecutable(
+  provider: CodingProvider,
+  options: CodingCliExecutableOptions = {},
+): Promise<CodingCliExecutableDetection | undefined> {
+  if (!options.explicitPath) {
+    const path = await findExecutable(provider)
+    return path ? { path } : undefined
+  }
+  if (!isAbsolute(options.explicitPath)) return { issue: 'invalid-path' }
+  let path: string
+  try {
+    path = await realpath(options.explicitPath)
+    if (!(await stat(path)).isFile()) return { issue: 'invalid-path' }
+    await access(path, constants.X_OK)
+  } catch {
+    return { issue: 'invalid-path' }
+  }
+  try {
+    const result = await runProcess(path, ['--version'], {
+      timeoutMs: 5_000,
+      maxBytes: 64 * 1024,
+    })
+    if (result.code !== 0 || result.timedOut || result.outputExceeded) return { issue: 'cannot-run' }
+    const version = /\bv?(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\b/.exec(result.stdout + '\n' + result.stderr)?.[1]
+    if (!version) return { issue: 'cannot-run' }
+    return { path, version, source: 'configured' }
+  } catch {
+    return { issue: 'cannot-run' }
+  }
+}
+
+function snapshot(session: StoredSession): CodingSession {
+  const { nativeId: _nativeId, ...publicSession } = session
+  return { ...publicSession, messages: session.messages.map((message) => ({ ...message })) }
+}
+
+function storedSession(value: unknown): value is StoredSession {
+  return isRecord(value)
+    && typeof value.id === 'string'
+    && isProvider(value.provider)
+    && typeof value.cwd === 'string' && isAbsolute(value.cwd)
+    && typeof value.revision === 'number' && Number.isSafeInteger(value.revision)
+    && ['running', 'idle', 'failed', 'cancelled'].includes(String(value.status))
+    && (value.error === undefined || typeof value.error === 'string')
+    && (value.nativeId === undefined || typeof value.nativeId === 'string')
+    && Array.isArray(value.messages) && value.messages.length <= MAX_MESSAGES_PER_SESSION
+    && value.messages.every((message) => isRecord(message)
+      && (message.role === 'user' || message.role === 'assistant')
+      && typeof message.text === 'string' && Buffer.byteLength(message.text) <= MAX_MESSAGE_BYTES)
+}
+
+export class CodingCliService {
+  private readonly sessions = new Map<string, StoredSession>()
+  private readonly active = new Map<string, ActiveTurn>()
+  private readonly deltas = new Map<string, PendingDelta>()
+  private readonly streamed = new Set<string>()
+  private readonly run: Record<CodingProvider, CodingRunner>
+  private readonly pools: CodingHeadlessRunnerPool[] = []
+  private writeQueue = Promise.resolve()
+  private restoreRequest?: Promise<void>
+  private closing = false
+
+  constructor(
+    private readonly file: string,
+    private readonly authorizeCwd: (path: string) => Promise<string>,
+    private readonly publish: (session: CodingSession) => void,
+    readonly resolveExecutable = findExecutable,
+    run?: Record<CodingProvider, CodingRunner>,
+    private readonly publishDelta: (delta: CodingDelta) => void = () => undefined,
+    private readonly onCliLaunch?: CodingCliLaunchObserver,
+  ) {
+    const lazyRunner = (load: () => Promise<CodingHeadlessRunnerPool>): CodingRunner => {
+      let loading: Promise<CodingHeadlessRunnerPool> | undefined
+      return async (turn) => {
+        loading ??= load().then((pool) => {
+          this.pools.push(pool)
+          return pool
+        }).catch((error) => { loading = undefined; throw error })
+        return (await loading).run(turn)
+      }
+    }
+    this.run = run ?? Object.fromEntries(CODING_CLI_IDS.filter(isCodingServiceProvider).map((provider) => [
+      provider,
+      lazyRunner(() => codingServiceAdapter(provider).headless.createRunner(this.onCliLaunch)),
+    ])) as Record<CodingProvider, CodingRunner>
+  }
+
+  async restore(): Promise<void> {
+    this.restoreRequest ??= this.loadStoredSessions()
+    return this.restoreRequest
+  }
+
+  private async loadStoredSessions(): Promise<void> {
+    let raw: string
+    try {
+      if ((await stat(this.file)).size > MAX_PROFILE_BYTES) throw new Error('Coding CLI history exceeds its size limit')
+      raw = await readFile(this.file, 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    const stored: unknown = JSON.parse(raw)
+    if (!Array.isArray(stored) || stored.length > MAX_SESSIONS || !stored.every(storedSession)) {
+      throw new Error('Coding CLI history has an unsupported format')
+    }
+    for (const session of stored) {
+      if (session.status === 'running') {
+        session.status = 'failed'
+        session.error = 'The previous AIO process closed before the turn completed.'
+        session.revision += 1
+      }
+      this.sessions.set(session.id, session)
+    }
+  }
+
+  async status(): Promise<CodingAvailability> {
+    const [codex, claude] = await Promise.all([this.resolveExecutable('codex'), this.resolveExecutable('claude')])
+    return { codex: { available: !!codex }, claude: { available: !!claude } }
+  }
+
+  taskSummaries(): Map<number, { agent: TerminalAgent; summary: string }> {
+    const summaries = new Map<number, { agent: TerminalAgent; summary: string }>()
+    for (const pool of this.pools) {
+      for (const [pid, task] of pool.taskSummaries()) summaries.set(pid, task)
+    }
+    return summaries
+  }
+
+  async list(path: unknown): Promise<CodingSession[]> {
+    const cwd = await this.requireCwd(path)
+    await this.restore()
+    return [...this.sessions.values()].filter((session) => session.cwd === cwd).reverse().map(snapshot)
+  }
+
+  async listSummaries(path: unknown, providerValue: unknown): Promise<CodingSessionSummary[]> {
+    const cwd = await this.requireCwd(path)
+    if (!isProvider(providerValue)) throw new TypeError('Invalid coding CLI provider')
+    await this.restore()
+    return [...this.sessions.values()]
+      .filter((session) => session.cwd === cwd && session.provider === providerValue)
+      .reverse()
+      .map((session) => {
+        const firstPrompt = session.messages.find((message) => message.role === 'user')?.text ?? ''
+        return {
+          id: session.id,
+          provider: session.provider,
+          cwd: session.cwd,
+          status: session.status,
+          ...(session.error === undefined ? {} : { error: session.error }),
+          ...(session.progress === undefined ? {} : { progress: session.progress }),
+          revision: session.revision,
+          title: summarizeCodingTask(firstPrompt) || 'Conversation',
+        }
+      })
+  }
+
+  async read(path: unknown, idValue: unknown): Promise<CodingSession> {
+    const cwd = await this.requireCwd(path)
+    const id = requireString(idValue, 'coding session id', { min: 1, max: 128 })
+    await this.restore()
+    const session = this.sessions.get(id)
+    if (!session || session.cwd !== cwd) throw new Error('Coding session was not found')
+    return snapshot(session)
+  }
+
+  async send(
+    request: unknown,
+    onAdmitted?: (session: CodingSession) => void,
+    resolvedExecutable?: string,
+  ): Promise<CodingSession> {
+    if (this.closing) throw new Error('Coding CLI service is shutting down')
+    if (!isRecord(request) || !isProvider(request.provider)) throw new TypeError('Invalid coding CLI provider')
+    const provider = request.provider
+    const prompt = requireString(request.prompt, 'prompt', { min: 1, max: MAX_PROMPT_CHARS, trim: true })
+    if (Buffer.byteLength(prompt) > MAX_MESSAGE_BYTES) throw new TypeError('Prompt exceeds the 8 MiB message limit')
+    const cwd = await this.requireCwd(request.cwd)
+    const executable = resolvedExecutable ?? await this.resolveExecutable(provider)
+    if (!executable) throw new Error(codingServiceAdapter(provider).headless.unavailableMessage)
+    await this.restore()
+    const id = request.sessionId === undefined || request.sessionId === null
+      ? randomUUID()
+      : requireString(request.sessionId, 'session id', { min: 1, max: 128 })
+    const previous = this.sessions.get(id)
+    if (request.sessionId != null && (!previous || previous.cwd !== cwd || previous.provider !== provider)) {
+      throw new Error('This coding session belongs to a different project or provider')
+    }
+    if (this.active.has(id) || previous?.status === 'running') throw new Error('A turn is already running for this session')
+    if (previous && !previous.nativeId) throw new Error('This session has no native resume point. Start a new session.')
+    if (!previous && this.sessions.size >= MAX_SESSIONS) throw new Error('AIO coding CLI history has reached its session limit')
+    const session: StoredSession = {
+      id, provider, cwd,
+      status: 'running',
+      nativeId: previous?.nativeId,
+      revision: (previous?.revision ?? 0) + 1,
+      messages: [
+        ...(previous?.messages ?? []),
+        { role: 'user', text: prompt },
+        { role: 'assistant', text: '' },
+      ],
+    }
+    this.sessions.set(id, session)
+    try {
+      await this.persist()
+    } catch (error) {
+      if (previous) this.sessions.set(id, previous)
+      else this.sessions.delete(id)
+      throw error
+    }
+    const controller = new AbortController()
+    try { onAdmitted?.(snapshot(session)) } catch { /* Admission observers cannot break an accepted turn. */ }
+    this.publish(snapshot(session))
+    const done = Promise.resolve().then(() => this.execute(session, executable, prompt, controller.signal))
+    this.active.set(id, { controller, done, cwd })
+    return snapshot(session)
+  }
+
+  cancel(id: unknown): boolean {
+    const active = this.active.get(requireString(id, 'session id', { min: 1, max: 128 }))
+    if (!active) return false
+    active.controller.abort()
+    return true
+  }
+
+  async stopForProject(roots: readonly string[]): Promise<void> {
+    const turns = [...this.active.values()].filter(({ cwd }) => roots.some((root) => root === cwd || isPathWithin(root, cwd)))
+    for (const turn of turns) turn.controller.abort()
+    await Promise.all(turns.map(({ done }) => done))
+    await Promise.all(this.pools.map((pool) => pool.closeProject(roots)))
+  }
+
+  async stopAll(): Promise<void> {
+    this.closing = true
+    const turns = [...this.active.values()]
+    for (const turn of turns) turn.controller.abort()
+    await Promise.all(turns.map(({ done }) => done))
+    await Promise.all(this.pools.map((pool) => pool.close()))
+  }
+
+  private async requireCwd(value: unknown): Promise<string> {
+    const path = requireString(value, 'project directory', { min: 1, max: 4096 })
+    if (!isAbsolute(path)) throw new TypeError('Project directory must be absolute')
+    return this.authorizeCwd(path)
+  }
+
+  private async execute(session: StoredSession, executable: string, prompt: string, signal: AbortSignal): Promise<void> {
+    const answer = session.messages[session.messages.length - 1]
+    let answerBytes = Buffer.byteLength(answer.text)
+    try {
+      const receipt = await this.run[session.provider]({
+        executable, cwd: session.cwd, prompt, nativeId: session.nativeId, signal,
+        onProgress: (phase) => {
+          if (signal.aborted || session.progress === phase) return
+          this.flushDelta(session.id)
+          session.progress = phase
+          session.revision += 1
+          this.publish(snapshot(session))
+        },
+        onDelta: (delta) => {
+          if (!delta || signal.aborted) return
+          delete session.progress
+          const offset = answer.text.length
+          const deltaBytes = Buffer.byteLength(delta)
+          if (answerBytes + deltaBytes > MAX_MESSAGE_BYTES) throw new Error('Assistant reply exceeds the 8 MiB message limit')
+          answer.text += delta
+          answerBytes += deltaBytes
+          this.queueDelta(session, session.messages.length - 1, offset, delta)
+        },
+      })
+      if (!receipt.nativeId || receipt.nativeId.length > 128 || (session.nativeId && session.nativeId !== receipt.nativeId)) {
+        throw new Error('The CLI returned an unexpected session identity')
+      }
+      session.nativeId = receipt.nativeId
+      if (receipt.text && Buffer.byteLength(receipt.text) > MAX_MESSAGE_BYTES) {
+        throw new Error('Assistant reply exceeds the 8 MiB message limit')
+      }
+      answer.text = receipt.text || answer.text
+      session.status = signal.aborted ? 'cancelled' : 'idle'
+    } catch (error) {
+      session.status = signal.aborted ? 'cancelled' : 'failed'
+      if (!signal.aborted) session.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
+    } finally {
+      this.flushDelta(session.id)
+      this.streamed.delete(session.id)
+      delete session.progress
+      session.revision += 1
+      try { await this.persist() }
+      catch { session.error = 'AIO could not save this coding CLI session.'; session.status = 'failed' }
+      this.active.delete(session.id)
+      this.publish(snapshot(session))
+    }
+  }
+
+  private queueDelta(session: StoredSession, messageIndex: number, offset: number, chunk: string): void {
+    const pending = this.deltas.get(session.id)
+    if (!pending) {
+      this.deltas.set(session.id, { session, messageIndex, offset, chunk })
+      if (!this.streamed.has(session.id)) {
+        this.streamed.add(session.id)
+        this.flushDelta(session.id)
+      } else {
+        const current = this.deltas.get(session.id)
+        if (current) {
+          current.timer = setTimeout(() => this.flushDelta(session.id), DELTA_COALESCE_MS)
+          current.timer.unref?.()
+        }
+      }
+      return
+    }
+    pending.chunk += chunk
+    if (!pending.timer) {
+      pending.timer = setTimeout(() => this.flushDelta(session.id), DELTA_COALESCE_MS)
+      pending.timer.unref?.()
+    }
+  }
+
+  private flushDelta(id: string): void {
+    const pending = this.deltas.get(id)
+    if (!pending) return
+    this.deltas.delete(id)
+    if (pending.timer) clearTimeout(pending.timer)
+    pending.session.revision += 1
+    this.publishDelta({
+      id,
+      provider: pending.session.provider,
+      cwd: pending.session.cwd,
+      revision: pending.session.revision,
+      messageIndex: pending.messageIndex,
+      offset: pending.offset,
+      chunk: pending.chunk,
+    })
+  }
+
+  private persist(): Promise<void> {
+    const data = JSON.stringify([...this.sessions.values()])
+    if (Buffer.byteLength(data) > MAX_PROFILE_BYTES) return Promise.reject(new Error('Coding CLI history exceeds its size limit'))
+    const next = this.writeQueue.then(async () => {
+      const temp = this.file + '.' + randomUUID() + '.tmp'
+      try {
+        await writeFile(temp, data, { flag: 'wx', mode: 0o600, flush: true })
+        await rename(temp, this.file)
+      } catch (error) {
+        await unlink(temp).catch(() => undefined)
+        throw error
+      }
+    })
+    this.writeQueue = next.catch(() => undefined)
+    return next
+  }
+}

@@ -1,0 +1,333 @@
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{BufRead, BufReader, Read, Write},
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tauri::{path::BaseDirectory, Emitter, Manager};
+
+type Reply = Result<Value, String>;
+type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Reply>>>>;
+const MAX_FRAME: u64 = 32 * 1024 * 1024;
+const MAX_REQUEST: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct DesktopService(Mutex<Option<Transport>>);
+
+pub struct OpenFolderRequests(Mutex<VecDeque<String>>);
+
+impl OpenFolderRequests {
+    pub fn new(initial: Option<String>) -> Self {
+        Self(Mutex::new(initial.into_iter().collect()))
+    }
+
+    pub fn push(&self, path: String) {
+        let mut queue = self.0.lock().expect("open folder queue lock");
+        if !queue.contains(&path) {
+            queue.push_back(path);
+        }
+    }
+
+    fn take(&self) -> Option<String> {
+        self.0.lock().expect("open folder queue lock").pop_front()
+    }
+}
+
+struct Transport {
+    child: Child,
+    input: Option<ChildStdin>,
+    pending: Pending,
+    next_id: u64,
+}
+
+impl Transport {
+    fn launch(
+        app: &tauri::AppHandle,
+        profile: PathBuf,
+        probe: Option<&str>,
+    ) -> Result<Self, String> {
+        let resource = app
+            .path()
+            .resolve("probe-sidecar", BaseDirectory::Resource)
+            .map_err(|err| err.to_string())?;
+        std::fs::create_dir_all(&profile).map_err(|err| err.to_string())?;
+        let node = resource.join(if cfg!(windows) { "node.exe" } else { "node" });
+        let mut command = Command::new(node);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        command
+            .current_dir(&resource)
+            .arg("./workbench-service.cjs")
+            .arg(profile)
+            .arg(&resource);
+        if let Some(flag) = probe {
+            command.arg(flag);
+        }
+        let mut child = command
+            .env("AIO_VERSION", app.package_info().version.to_string())
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|err| format!("Could not launch AIO service: {err}"))?;
+        let output = child.stdout.take().ok_or("Service stdout unavailable")?;
+        let input = child.stdin.take().ok_or("Service stdin unavailable")?;
+        let pending: Pending = Arc::default();
+        let responses = pending.clone();
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(output);
+            loop {
+                let mut bytes = Vec::new();
+                match reader
+                    .by_ref()
+                    .take(MAX_FRAME + 1)
+                    .read_until(b'\n', &mut bytes)
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(size) if size as u64 > MAX_FRAME => break,
+                    Ok(_) => {}
+                }
+                let Ok(message) = serde_json::from_slice::<Value>(&bytes) else {
+                    break;
+                };
+                if let Some(id) = message["id"].as_u64() {
+                    let response = message["error"]
+                        .as_str()
+                        .map_or_else(|| Ok(message["result"].clone()), |err| Err(err.to_owned()));
+                    if let Some(sender) =
+                        responses.lock().expect("pending replies lock").remove(&id)
+                    {
+                        let _ = sender.send(response);
+                    }
+                } else if let Some(event) = message["event"].as_str() {
+                    let channel = match event {
+                        "coding:changed" | "coding:delta" => "coding-event",
+                        _ => "desktop-event",
+                    };
+                    let _ = app.emit_to("main", channel, message);
+                }
+            }
+            for (_, sender) in responses.lock().expect("pending replies lock").drain() {
+                let _ = sender.send(Err("AIO service disconnected".into()));
+            }
+        });
+        Ok(Self {
+            child,
+            input: Some(input),
+            pending,
+            next_id: 1,
+        })
+    }
+
+    fn send(
+        &mut self,
+        channel: &str,
+        args: Vec<Value>,
+    ) -> Result<(u64, mpsc::Receiver<Reply>), String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut request =
+            serde_json::to_vec(&json!({ "id": id, "channel": channel, "args": args }))
+                .map_err(|err| err.to_string())?;
+        if request.len() > MAX_REQUEST {
+            return Err("Desktop request exceeds the frame limit".into());
+        }
+        request.push(b'\n');
+        let (sender, receiver) = mpsc::channel();
+        self.pending
+            .lock()
+            .expect("pending replies lock")
+            .insert(id, sender);
+        let delivery = self
+            .input
+            .as_mut()
+            .ok_or("Desktop service is stopping")?
+            .write_all(&request);
+        if let Err(err) = delivery {
+            self.pending
+                .lock()
+                .expect("pending replies lock")
+                .remove(&id);
+            return Err(err.to_string());
+        }
+        Ok((id, receiver))
+    }
+}
+
+impl DesktopService {
+    pub fn start(
+        &self,
+        app: &tauri::AppHandle,
+        profile: PathBuf,
+        probe: Option<&str>,
+    ) -> Result<(), String> {
+        *self.0.lock().map_err(|err| err.to_string())? =
+            Some(Transport::launch(app, profile, probe)?);
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let Some(mut transport) = self.0.lock().expect("desktop service lock").take() else {
+            return;
+        };
+        drop(transport.input.take());
+        let deadline = Instant::now() + Duration::from_secs(9);
+        while Instant::now() < deadline {
+            if matches!(transport.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = transport.child.kill();
+        let _ = transport.child.wait();
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_request(
+    app: tauri::AppHandle,
+    channel: String,
+    mut args: Vec<Value>,
+) -> Reply {
+    tauri::async_runtime::spawn_blocking(move || {
+        let routed_channel = match channel.as_str() {
+            "app:take-open-folder" => {
+                if !args.is_empty() {
+                    return Err("Invalid open folder request".into());
+                }
+                let Some(path) = app.state::<OpenFolderRequests>().take() else {
+                    return Ok(Value::Null);
+                };
+                args = vec![json!(path)];
+                "projects:add-selected"
+            }
+            "projects:add-selected" => {
+                return Err("Select a project folder through the desktop dialog".into())
+            }
+            "projects:add" => {
+                let Some(path) = pick_folder()? else {
+                    return Ok(Value::Null);
+                };
+                args = vec![json!(path)];
+                "projects:add-selected"
+            }
+            "coding-plugins:choose-executable" => {
+                if !args.is_empty() {
+                    return Err("Invalid executable picker request".into());
+                }
+                return pick_executable().map(|path| json!(path));
+            }
+            other => other,
+        };
+        let service = app.state::<DesktopService>();
+        let (id, response, pending) = {
+            let mut state = service.0.lock().map_err(|err| err.to_string())?;
+            let transport = state.as_mut().ok_or("AIO service is unavailable")?;
+            let (id, response) = transport.send(routed_channel, args)?;
+            (id, response, transport.pending.clone())
+        };
+        match response.recv_timeout(Duration::from_secs(90)) {
+            Ok(reply) => reply,
+            Err(err) => {
+                pending.lock().expect("pending replies lock").remove(&id);
+                Err(format!("No response from AIO service: {err}"))
+            }
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[cfg(windows)]
+fn pick_folder() -> Result<Option<String>, String> {
+    pick_windows_path(
+        concat!(
+            "$picker = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+            "$picker.ShowNewFolderButton = $false; ",
+            "try { if ($picker.ShowDialog() -eq 'OK') { [Console]::Write($picker.SelectedPath) } } ",
+            "finally { $picker.Dispose() }"
+        ),
+        "The project folder dialog could not open",
+    )
+}
+
+#[cfg(windows)]
+fn pick_executable() -> Result<Option<String>, String> {
+    pick_windows_path(
+        concat!(
+            "$picker = New-Object System.Windows.Forms.OpenFileDialog; ",
+            "$picker.Filter = 'Windows executables (*.exe)|*.exe'; ",
+            "$picker.CheckFileExists = $true; ",
+            "try { if ($picker.ShowDialog() -eq 'OK') { [Console]::Write($picker.FileName) } } ",
+            "finally { $picker.Dispose() }"
+        ),
+        "The executable file dialog could not open",
+    )
+}
+
+#[cfg(windows)]
+fn pick_windows_path(script: &str, failure: &str) -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var_os("SystemRoot").ok_or("Windows system directory is unavailable")?;
+    let command = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [Text.Encoding]::UTF8; {script}"
+    );
+    let output =
+        Command::new(PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+            .args(["-NoProfile", "-STA", "-Command", &command])
+            .creation_flags(0x08000000)
+            .output()
+            .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(failure.into());
+    }
+    let path = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
+    Ok((!path.is_empty()).then_some(path))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_picker(script: &str) -> Result<Option<String>, String> {
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        let path = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
+        let path = path.trim_end_matches(['\r', '\n']);
+        return Ok((!path.is_empty()).then(|| path.to_owned()));
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    if error.contains("-128") || error.contains("User canceled") {
+        return Ok(None);
+    }
+    Err(error.trim().to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder() -> Result<Option<String>, String> {
+    macos_picker("POSIX path of (choose folder)")
+}
+
+#[cfg(target_os = "macos")]
+fn pick_executable() -> Result<Option<String>, String> {
+    macos_picker("POSIX path of (choose file)")
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn pick_folder() -> Result<Option<String>, String> {
+    Err("Project selection is unavailable on this platform".into())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn pick_executable() -> Result<Option<String>, String> {
+    Err("Executable selection is unavailable on this platform".into())
+}

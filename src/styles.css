@@ -1,0 +1,14 @@
+@import './styles/base.css';
+@import './styles/workbench.css';
+@import './styles/sidebar.css';
+@import './styles/transcript.css';
+@import './styles/composer.css';
+@import './styles/coding-cli.css';
+@import './styles/inspector.css';
+@import './styles/code-viewer-vscode-fonts.css';
+@import './styles/terminal.css';
+@import './styles/pages.css';
+@import './styles/plugins.css';
+@import './styles/settings.css';
+@import './styles/overlays.css';
+@import './styles/responsive.css';

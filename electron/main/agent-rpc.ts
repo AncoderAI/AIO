@@ -1,0 +1,13 @@
+export type { AgentEventLimits } from './agent-rpc/events'
+export { AgentEventForwarder } from './agent-rpc/events'
+export type { HarnessRpcAdapter } from './agent-rpc/harness-adapter'
+export { OMP_RPC_ADAPTER } from './agent-rpc/harness-adapter'
+export type {
+  PromptExecutionOutcome,
+  PromptExecutionOutcomeKind,
+  PromptSubagentTrace,
+  PromptSubagentTraceValue,
+  ProviderCatalog,
+  UnattendedStartExtras,
+} from './agent-rpc/manager'
+export { AgentRpcManager } from './agent-rpc/manager'

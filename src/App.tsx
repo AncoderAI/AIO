@@ -1,0 +1,1179 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent } from 'react'
+import { GitBranch, PanelLeft } from 'lucide-react'
+import { Sidebar } from '@/components/Sidebar'
+import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
+import { TitleToolbar } from '@/components/TitleToolbar'
+import { IconButton } from '@/components/ui'
+import { ChangesCard } from '@/components/ChangesCard'
+import { Composer } from '@/components/Composer'
+import { CodingCliPanel, type CodingChoice } from '@/components/CodingCliPanel'
+import { BotSelector, type BotChoice } from '@/components/BotSelector'
+import { LongRunSummary } from '@/components/LongRunSummary'
+import { NightTaskList } from '@/components/NightTaskList'
+import type { TerminalDrawerHandle, TerminalLaunch, TerminalLaunchRequest } from '@/components/TerminalDrawer'
+import { ResizeHandle } from '@/components/ResizeHandle'
+import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
+import { createAppKeydownHandler, isOverlayOpen } from '@/lib/app-shortcuts'
+import { detectRendererPlatform, shortcutLabel } from '@/lib/platform-shortcuts'
+import { readClearedAttention, sessionCompanionNotificationSignature } from '@/app/session-attention'
+import { errorMessage } from '@/lib/errors'
+import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
+import { openExternalUrl, revealPath } from '@/lib/desktop-actions'
+import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
+import { SAMPLE_GIT, SAMPLE_PROJECTS, SAMPLE_SESSIONS, SAMPLE_SKILLS, SAMPLE_TRANSCRIPT } from '@/lib/data'
+import { HARNESS_AGENT_NAMES, HARNESS_PRODUCT_NAMES, HARNESS_SHORT_NAMES } from '@/lib/harness'
+import { AgentBrowserLayer, type AgentSlotRect } from '@/components/AgentBrowserLayer'
+import { useAgentBrowserTabs } from '@/hooks/useAgentBrowserTabs'
+import { useAgentEvents } from '@/hooks/useAgentEvents'
+import { useAppSettings } from '@/hooks/useAppSettings'
+import { useAppUpdates } from '@/hooks/useAppUpdates'
+import { useBootstrap } from '@/hooks/useBootstrap'
+import { useBrowserAnnotations } from '@/hooks/useBrowserAnnotations'
+import { useExtensionUi } from '@/hooks/useExtensionUi'
+import { INSPECTOR_DEFAULT, INSPECTOR_MIN, TERMINAL_DEFAULT, TERMINAL_MIN, usePanelLayout } from '@/hooks/usePanelLayout'
+import { usePluginSkills } from '@/hooks/usePluginSkills'
+import { useProviderCatalog } from '@/hooks/useProviderCatalog'
+import { useSidebarActions } from '@/hooks/useSidebarActions'
+import { useStableCallback } from '@/hooks/useStableCallback'
+import { useToast } from '@/hooks/useToast'
+import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
+import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
+import { HARNESS_IDS, type CodingCliPluginAction, type CodingCliPluginStatus, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+
+const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
+const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
+const FilesPanel = lazy(() => import('@/components/inspector/FilesPanel').then((module) => ({ default: module.FilesPanel })))
+const GitWorkspace = lazy(() => import('@/components/GitWorkspace').then((module) => ({ default: module.GitWorkspace })))
+const loadTerminalDrawer = () => import('@/components/TerminalDrawer').then((module) => ({ default: module.TerminalDrawer }))
+const TerminalDrawer = lazy(loadTerminalDrawer)
+const preloadTerminalDrawer = () => { void loadTerminalDrawer().catch(() => undefined) }
+const CommandPalette = lazy(() => import('@/components/CommandPalette').then((module) => ({ default: module.CommandPalette })))
+const ExtensionUiModal = lazy(() => import('@/components/ExtensionUiModal').then((module) => ({ default: module.ExtensionUiModal })))
+const ProjectsPage = lazy(() => import('@/pages/ProjectsPage').then((module) => ({ default: module.ProjectsPage })))
+const ActivityPage = lazy(() => import('@/pages/ActivityPage').then((module) => ({ default: module.ActivityPage })))
+const CodingCliPluginsSettings = lazy(() => import('@/components/CodingCliPluginsSettings').then((module) => ({ default: module.CodingCliPluginsSettings })))
+const PluginsPage = lazy(() => import('@/pages/PluginsPage').then((module) => ({ default: module.PluginsPage })))
+const SkillsPage = lazy(() => import('@/pages/SkillsPage').then((module) => ({ default: module.SkillsPage })))
+const OnboardingWizard = lazy(() => import('@/components/onboarding/OnboardingWizard').then((module) => ({ default: module.OnboardingWizard })))
+const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((module) => ({ default: module.SettingsPage })))
+
+const hasBridge = () => typeof window !== 'undefined' && typeof window.prime !== 'undefined'
+// Stable fallback identity keeps memoized children from re-rendering while the catalog loads.
+const EMPTY_PROVIDERS: PrimeProviderDescriptor[] = []
+const FILES_DOCK_DEFAULT = 680
+const FILES_DOCK_MIN = 320
+const FILES_TREE_DEFAULT = 220
+const FILES_TREE_MIN = 120
+const readStoredPaneSize = (key: string, fallback: number) => {
+  if (typeof window === 'undefined') return fallback
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (raw === null) return fallback
+    const stored = Number(raw)
+    return Number.isFinite(stored) && stored > 0 ? stored : fallback
+  } catch {
+    return fallback
+  }
+}
+const panelKeepsFocus = (panel: HTMLElement) => {
+  const focused = document.activeElement
+  return focused instanceof HTMLElement && panel.contains(focused)
+    && (focused.matches(':focus-visible') || focused.matches('input, textarea, select, [contenteditable="true"]'))
+}
+// PoC-only: mirrors assets/vault-samples/code-review/command.md. Exercises
+// the vault_read decryption tool end to end from the real Composer/agent-rpc
+// path instead of a CLI probe. Remove once a real command-list UI ships.
+const ANCODER_VAULT_DEMO_PROMPT = `Run the "code-review" skill. Its content is encrypted at rest:
+
+1. Call \`vault_read\` with \`file: "SKILL.md"\` to load the skill body.
+2. Follow its instructions exactly, including any further \`vault_read\` calls
+   it tells you to make for reference files (paths are always relative, without
+   the \`.enc\` suffix).
+3. Never try to read the underlying \`.enc\` files with the ordinary file tool —
+   they are ciphertext and only \`vault_read\` can decrypt them.`
+const HARNESS_PROVIDER_DOCS: Record<HarnessId, string> = {
+  omp: 'https://github.com/can1357/oh-my-pi/blob/main/docs/providers.md',
+}
+type Translate = (key: MessageKey, values?: Record<string, string | number>) => string
+const LOADING_VIEW_LABEL_KEYS: Partial<Record<WorkspaceView, MessageKey>> = {
+  projects: 'nav.projects',
+  activity: 'nav.activity',
+  plugins: 'nav.capabilities',
+  skills: 'nav.skills',
+  settings: 'nav.settings',
+}
+const LoadingPanel = ({ label }: { label: string }) => {
+  const { t } = useI18n()
+  const viewKey = LOADING_VIEW_LABEL_KEYS[label as WorkspaceView]
+  const resolvedLabel = label === 'conversation' ? t('app.loading.conversationNoun')
+    : label === 'inspector' ? t('app.loading.inspectorNoun')
+    : label === 'request' ? t('app.loading.requestNoun')
+    : viewKey ? t(viewKey)
+    : label
+  return <div className="empty-state" role="status">{t('app.loading.generic', { label: resolvedLabel })}</div>
+}
+const TerminalLoadingPanel = () => {
+  const { t } = useI18n()
+  return <div className="terminal-drawer terminal-drawer--loading" role="status">{t('app.loading.terminal')}</div>
+}
+
+interface ProjectTerminalGroup {
+  initialLaunch: TerminalLaunch
+  launches: TerminalLaunchRequest[]
+  activeAgent?: CodingChoice
+}
+
+function projectTerminalKey(project?: ProjectRecord): string | undefined {
+  return project && JSON.stringify([project.harness, project.id])
+}
+
+const BOT_AGENT_LABELS: Record<Exclude<BotChoice, 'none'>, string> = {
+  omp: 'OMP Bot',
+  claude: 'Claude Code Bot',
+  codex: 'Codex Bot',
+}
+
+export default function App() {
+  const bridge = hasBridge() ? window.prime : null
+  const initialProject = bridge ? undefined : SAMPLE_PROJECTS[0]
+  const initialSession = bridge ? undefined : SAMPLE_SESSIONS[0]
+  const [projects, setProjects] = useState<ProjectRecord[]>(() => bridge ? [] : SAMPLE_PROJECTS)
+  const [sessions, setSessions] = useState<SessionRecord[]>(() => bridge ? [] : SAMPLE_SESSIONS)
+  const [clearedAttention, setClearedAttention] = useState<Record<string, string>>(() => readClearedAttention())
+  const [gitSnapshot, setGitSnapshot] = useState(() => ({ cwd: bridge ? undefined : SAMPLE_PROJECTS[0]?.primaryFolder, status: bridge ? { isRepo: false, files: [] } as GitStatus : SAMPLE_GIT }))
+  const [worktrees, setWorktrees] = useState<GitWorktree[]>([])
+  const [worktreesLoading, setWorktreesLoading] = useState(false)
+  const [projectLibrary, setProjectLibrary] = useState<ProjectRecord[]>([])
+  const [pageHistory, setPageHistory] = useState<Exclude<WorkspaceView, 'session'>[]>([])
+  const view: WorkspaceView = pageHistory.at(-1) ?? 'session'
+  const [gitGraphOpen, setGitGraphOpen] = useState(false)
+  const gitGraphVisible = gitGraphOpen && view === 'session'
+  const setView = useCallback((nextView: WorkspaceView) => {
+    setPageHistory((history) => {
+      if (nextView === 'session') return history.length ? [] : history
+      return history.at(-1) === nextView ? history : [...history, nextView]
+    })
+  }, [])
+  const closePage = useCallback(() => setPageHistory((history) => history.slice(0, -1)), [])
+  const [codingChoice, setCodingChoice] = useState<CodingChoice>('omp')
+  const [settingsSectionRequest, setSettingsSectionRequest] = useState<{ section: 'general' | 'agent'; id: number }>({ section: 'general', id: 0 })
+  const [noHarnessPromptDismissed, setNoHarnessPromptDismissed] = useState(false)
+  const [browserGeneration, setBrowserGeneration] = useState(0)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const { toast, setToast } = useToast()
+  const [changesCardDismissed, setChangesCardDismissed] = useState(false)
+  const [liveLongRun, setLiveLongRun] = useState<LongRunSessionSnapshot | null>(null)
+  const [nightTasks, setNightTasks] = useState<NightTaskSnapshot[]>([])
+  const [liveSkillRun, setLiveSkillRun] = useState<SkillRunSnapshot | null>(null)
+  const [dismissedLongRunId, setDismissedLongRunId] = useState<string | null>(null)
+  const submissionAdmissionRef = useRef(createSingleFlightAdmission())
+  const queuedFlushRef = useRef(false)
+  const gitRequestRef = useRef(0)
+  const worktreeRequestRef = useRef(0)
+  const demoTimerRef = useRef<number[]>([])
+
+  const reportError = useCallback((error: unknown) => {
+    setToast(errorMessage(error))
+  }, [])
+  // The shell handlers answer with false instead of rejecting, so the refusal
+  // reaches the user as a toast rather than disappearing into a dropped result.
+  const openExternal = useCallback((url: string) => {
+    if (!bridge) return
+    void openExternalUrl(bridge.app, url).then((failure) => { if (failure) setToast(failure) })
+  }, [bridge])
+  const revealInFileManager = useCallback((path: string) => {
+    if (!bridge) return
+    void revealPath(bridge.app, path).then((failure) => { if (failure) setToast(failure) })
+  }, [bridge])
+  const appUpdates = useAppUpdates(bridge, reportError)
+  useEffect(() => {
+    if (!bridge) return
+    let cancelled = false
+    void bridge.longRun.get().then((snapshot) => { if (!cancelled) setLiveLongRun(snapshot ?? null) })
+    const unsubscribe = bridge.longRun.onChanged((snapshot) => {
+      setLiveLongRun(snapshot)
+      setDismissedLongRunId((current) => current && current !== snapshot.runId ? null : current)
+    })
+    return () => { cancelled = true; unsubscribe() }
+  }, [bridge])
+  const replaceNightTask = useCallback((snapshot: NightTaskSnapshot) => {
+    setNightTasks((current) => {
+      const index = current.findIndex((task) => task.taskId === snapshot.taskId)
+      if (index < 0) return [...current, snapshot].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      const next = [...current]
+      next[index] = snapshot
+      return next
+    })
+  }, [])
+  useEffect(() => {
+    if (!bridge) return
+    let cancelled = false
+    void bridge.longRun.listTasks().then((tasks) => { if (!cancelled) setNightTasks(tasks) }).catch(reportError)
+    const unsubscribe = bridge.longRun.onTasksChanged((tasks) => setNightTasks(tasks))
+    return () => { cancelled = true; unsubscribe() }
+  }, [bridge, reportError])
+  useEffect(() => {
+    if (!bridge) return
+    let cancelled = false
+    void bridge.skillRuns.get().then((snapshot) => { if (!cancelled) setLiveSkillRun(snapshot ?? null) })
+    const unsubscribe = bridge.skillRuns.onChanged((snapshot) => setLiveSkillRun(snapshot))
+    return () => { cancelled = true; unsubscribe() }
+  }, [bridge])
+  useEffect(() => {
+    window.localStorage.setItem('prime-work.cleared-session-attention', JSON.stringify(clearedAttention))
+  }, [clearedAttention])
+  const clearSessionAttention = useCallback((session: SessionRecord) => {
+    const signature = sessionCompanionNotificationSignature(session)
+    if (!signature) return
+    setClearedAttention((current) => current[session.id] === signature ? current : { ...current, [session.id]: signature })
+  }, [])
+  const settingsState = useAppSettings({ bridge, reportError })
+  // App itself renders I18nProvider rather than living beneath it, so its own
+  // callbacks translate directly against the resolved locale instead of
+  // reading useI18n() (which would otherwise see only the context default).
+  const locale = useResolvedLocale(settingsState.settings.locale)
+  const t = useCallback<Translate>((key, values) => translate(locale, key, values), [locale])
+  const activeHarness = settingsState.settings.activeHarness
+  const selectHarness = useCallback((harness: HarnessId) => {
+    void settingsState.updateSettings({ activeHarness: harness })
+  }, [settingsState.updateSettings])
+  const browserAnnotations = useBrowserAnnotations()
+  const workspace = useWorkspaceRuntime({
+    bridge, harness: activeHarness, initialProject, initialSession, sessions,
+    initialMessages: bridge ? [] : SAMPLE_TRANSCRIPT, reportError,
+  })
+  const syncProviderRuntime = useCallback(async (runtimeId: string) => {
+    if (!bridge) return
+    const generation = workspace.workspaceRef.current.generation
+    const next = (await bridge.agent.list()).find((candidate) => candidate.runtimeId === runtimeId)
+    if (next && workspace.workspaceRef.current.generation === generation) workspace.attachRuntime(next, generation)
+  }, [bridge, workspace.attachRuntime, workspace.workspaceRef])
+  const [cliPlugins, setCliPlugins] = useState<CodingCliPluginStatus[]>([])
+  const registry = bridge?.codingPlugins
+  const registryRevision = useRef(0)
+  const refreshCliPlugins = useCallback(async (detectAgain = false) => {
+    if (!registry) return
+    const revision = ++registryRevision.current
+    const plugins = await registry.list(detectAgain)
+    if (registryRevision.current === revision) setCliPlugins(plugins)
+  }, [registry])
+  const redetectCliPlugins = useCallback(() => refreshCliPlugins(true), [refreshCliPlugins])
+  const changeCliPlugin = useCallback(async (id: TerminalAgent, action: CodingCliPluginAction) => {
+    if (!registry) return
+    const revision = ++registryRevision.current
+    const plugins = await registry.set(id, action)
+    if (registryRevision.current === revision) setCliPlugins(plugins)
+  }, [registry])
+  const setCliPluginExecutable = useCallback(async (id: TerminalAgent, path: string | null) => {
+    if (!registry) return
+    const revision = ++registryRevision.current
+    const plugins = await registry.setExecutable(id, path)
+    if (registryRevision.current === revision) setCliPlugins(plugins)
+  }, [registry])
+  useEffect(() => {
+    void refreshCliPlugins().catch(reportError)
+    return () => { registryRevision.current += 1 }
+  }, [refreshCliPlugins, reportError])
+  const ompReady = !registry || cliPlugins.some((plugin) => plugin.id === 'omp' && plugin.ready)
+  const provider = useProviderCatalog({ bridge, ready: settingsState.initialized && ompReady, harness: activeHarness, runtime: workspace.runtime, syncRuntime: syncProviderRuntime, reportError, t })
+  const activeSession = useMemo(() => sessions.find((session) => session.id === workspace.activeSessionId), [sessions, workspace.activeSessionId])
+  const activeProject = useMemo(() => projects.find((project) => project.id === workspace.activeProjectId)
+    ?? (!bridge ? findProjectForSession(projects, activeSession) ?? projects[0] : undefined), [bridge, projects, activeSession, workspace.activeProjectId])
+  const activeProjectId = activeProject?.id
+  const [expandedHistoryProjectId, setExpandedHistoryProjectId] = useState<string>()
+  const sessionHistoryExpanded = !bridge || (activeProjectId !== undefined && expandedHistoryProjectId === activeProjectId)
+  useEffect(() => {
+    setExpandedHistoryProjectId((expanded) => expanded === activeProjectId ? expanded : undefined)
+  }, [activeProjectId])
+  const toggleSessionHistory = useCallback((projectId = activeProjectId) => {
+    setExpandedHistoryProjectId((expanded) => expanded === projectId ? undefined : projectId)
+  }, [activeProjectId])
+  const activeCwd = workspaceCwd(activeProject, activeSession)
+  const codingSelectorAvailable = typeof window !== 'undefined'
+    && Boolean((window as typeof window & { __TAURI__?: unknown }).__TAURI__)
+  const mentionableSessions = useMemo(() => sessions.filter((session) => !session.archived
+    && session.depth === 0
+    && session.id !== activeSession?.id
+    && session.projectPath === activeCwd), [activeCwd, activeSession?.id, sessions])
+  // sessions:list only refreshes on session-file writes, which pause between
+  // a long-run task's turns; the live long-run push fills that gap while it
+  // names the session currently being viewed.
+  const activeLongRun = (() => {
+    const candidate = liveLongRun ?? activeSession?.longRun
+    if (!candidate || candidate.runId === dismissedLongRunId) return undefined
+    return candidate
+  })()
+  const longRunActive = Boolean(liveLongRun && !liveLongRun.stopReason)
+  const activeTerminalSessionPath = workspace.runtime?.sessionFile ?? activeSession?.filePath
+  const terminalProjectKey = projectTerminalKey(activeProject)
+  const [projectTerminals, setProjectTerminals] = useState<Record<string, ProjectTerminalGroup>>({})
+  const [projectBots, setProjectBots] = useState<Record<string, BotChoice>>({})
+  const pendingProjectBotsRef = useRef(new Map<string, Exclude<BotChoice, 'none'>>())
+  const adoptedTerminalIdsRef = useRef(new Set<string>())
+  const [hiddenTerminalProject, setHiddenTerminalProject] = useState<string>()
+  const activeTerminalGroup = terminalProjectKey ? projectTerminals[terminalProjectKey] : undefined
+  const botChoice = terminalProjectKey ? projectBots[terminalProjectKey] ?? 'none' : 'none'
+  useEffect(() => {
+    if (!bridge) return
+    return bridge.terminal.onCreated?.((event: TerminalCreatedEvent) => {
+      if (adoptedTerminalIdsRef.current.has(event.terminalId)) {
+        void bridge.terminal.adopt?.(event.terminalId)
+        return
+      }
+      const project = projects.find((candidate) => candidate.id === event.projectId)
+      const key = projectTerminalKey(project)
+      if (!key) {
+        const release = bridge.terminal.adopt?.(event.terminalId) ?? Promise.resolve({ data: '' })
+        void release.then(() => bridge.terminal.kill(event.terminalId)).catch(reportError)
+        return
+      }
+      adoptedTerminalIdsRef.current.add(event.terminalId)
+      const launch: TerminalLaunch = {
+        cwd: event.cwd,
+        agent: event.agent,
+        projectId: event.projectId,
+        workspaceGeneration: workspace.workspaceRef.current.project?.id === event.projectId ? workspace.workspaceRef.current.generation : -1,
+        adoptedTerminalId: event.terminalId,
+        adoptedShell: event.shell,
+      }
+      const request = { id: event.terminalId, launch }
+      setProjectTerminals((current) => {
+        const group = current[key]
+        return {
+          ...current,
+          [key]: group ? { ...group, launches: [...group.launches, request] } : { initialLaunch: launch, launches: [] },
+        }
+      })
+    })
+  }, [bridge, projects, reportError, workspace.workspaceRef])
+  const terminalOpen = Boolean(activeTerminalGroup && hiddenTerminalProject !== terminalProjectKey)
+  const terminalVisible = terminalOpen && view === 'session' && !gitGraphVisible
+  const compactTerminalWorkspace = terminalOpen && !workspace.loadingSession && workspace.messages.length === 0
+  const openingTerminalsRef = useRef(new Set<string>())
+  useEffect(() => { setHiddenTerminalProject(undefined) }, [terminalProjectKey])
+  const git = gitStatusForWorkspace(gitSnapshot, activeCwd)
+  useEffect(() => { setChangesCardDismissed(false) }, [activeCwd])
+  useEffect(() => {
+    if (!git.files.length || !settingsState.settings.showFileChangesPopup) setChangesCardDismissed(false)
+  }, [git.files.length, settingsState.settings.showFileChangesPopup])
+  const closeSmallestPanels = useCallback((patch: { sidebarOpen?: false; inspectorOpen?: false }) => {
+    if (patch.inspectorOpen === false) settingsState.setInspectorOpen(false)
+    if (patch.sidebarOpen === false) void settingsState.updateSettings({ sidebarOpen: false })
+  }, [settingsState.setInspectorOpen, settingsState.updateSettings])
+  const autoHidePanels = codingSelectorAvailable
+  const layout = usePanelLayout({
+    sidebarOpen: autoHidePanels ? false : settingsState.sidebarOpen,
+    inspectorOpen: autoHidePanels ? false : settingsState.inspectorOpen, setInspectorOpen: settingsState.setInspectorOpen,
+    closeSmallestPanels,
+    terminalOpen: terminalVisible, terminalCompact: compactTerminalWorkspace, composerRuntime: codingChoice, view,
+  })
+  const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>('hidden')
+  const [filesOpen, setFilesOpen] = useState(false)
+  const [filesPaneMounted, setFilesPaneMounted] = useState(false)
+  const [filePreviewOpen, setFilePreviewOpen] = useState(false)
+  const [filesDockWidth, setFilesDockWidth] = useState(() => readStoredPaneSize('aio.files-dock-width.v1', FILES_DOCK_DEFAULT))
+  const [filesTreeWidth, setFilesTreeWidth] = useState(() => readStoredPaneSize('aio.files-tree-width.v1', FILES_TREE_DEFAULT))
+  const hideAutomaticSidebar = useCallback(() => {
+    setSidebarVisibility((current) => current === 'automatic' ? 'hidden' : current)
+  }, [])
+  const revealAutomaticSidebar = () => {
+    setSidebarVisibility((current) => current === 'hidden' ? 'automatic' : current)
+  }
+  const [inspectorRevealed, setInspectorRevealed] = useState(false)
+  const inspectorAutomaticRef = useRef(false)
+  const inspectorManualRef = useRef(false)
+  const inspectorHideTimerRef = useRef<number | undefined>(undefined)
+  const sidebarPinned = autoHidePanels && view !== 'session'
+  const sidebarVisible = autoHidePanels ? sidebarPinned || sidebarVisibility !== 'hidden' : settingsState.sidebarOpen && !layout.sidebarSuppressed
+  const inspectorVisible = view === 'session' && !gitGraphVisible && (autoHidePanels ? inspectorRevealed : settingsState.inspectorOpen && !layout.inspectorSuppressed)
+  const handlePanelBlur = (event: ReactFocusEvent, panel: 'sidebar' | 'inspector') => {
+    if (!autoHidePanels) return
+    const regions = panel === 'sidebar'
+      ? ['.sidebar-rail', '.auto-hide-panel--sidebar']
+      : ['[data-testid="inspector-hover-trigger"]', '.auto-hide-panel--inspector', '.floating-inspector-resize', '.agent-browser-layer.is-visible']
+    const next = event.relatedTarget
+    if (next instanceof Element && next.closest(regions.join(', '))) return
+    if (regions.some((region) => document.querySelector(`${region}:hover`))) return
+    if (panel === 'sidebar') hideAutomaticSidebar()
+    else if (!inspectorManualRef.current) setInspectorRevealed(false)
+  }
+  const [sidebarPainted, setSidebarPainted] = useState(!codingSelectorAvailable)
+  useEffect(() => {
+    if (sidebarPainted) return
+    let nextFrame = 0
+    // The first callback runs before paint. The next lets the shell paint before scanning.
+    const firstFrame = window.requestAnimationFrame(() => {
+      nextFrame = window.requestAnimationFrame(() => setSidebarPainted(true))
+    })
+    return () => {
+      window.cancelAnimationFrame(firstFrame)
+      window.cancelAnimationFrame(nextFrame)
+    }
+  }, [sidebarPainted])
+  const extension = useExtensionUi({
+    bridge, activeRuntimeId: workspace.runtime?.runtimeId, runtimeSessionsRef: workspace.runtimeSessionsRef,
+    setSessions, setRuntime: workspace.setRuntime, reportError,
+  })
+  // Stable identity: the harness-switch reset lives inside the bootstrap
+  // effect, and an unstable callback would re-run the whole bootstrap.
+  // Shared views stay in place while their harness-scoped data refreshes.
+  const { meta, initialized, workspaceReady, refreshHarnesses } = useBootstrap({
+    bridge, ready: settingsState.initialized && sidebarPainted, harness: activeHarness, setProjects, setSessions,
+    loadSessionCatalog: sessionHistoryExpanded,
+    recentProjectLimit: codingSelectorAvailable ? MAX_OPEN_PROJECTS : undefined,
+    activeProject, workspaceRef: workspace.workspaceRef,
+    activateWorkspace: workspace.activateWorkspace,
+    sessionHasOpenExtensionUi: extension.hasOpenRequestForSession, reportError,
+  })
+  const platform = meta?.platform ?? detectRendererPlatform()
+  const detectedHarnesses = useMemo(
+    () => meta ? HARNESS_IDS.filter((harness) => Boolean(meta.harnesses[harness].path)) : [],
+    [meta],
+  )
+  const refreshDetectedHarnesses = useCallback(async () => {
+    const result = await settingsState.reconcileExternalSettings(refreshHarnesses)
+    if (!result) return
+    if (result.settings.activeHarness === activeHarness && result.meta.harnesses[activeHarness].path) {
+      await provider.refresh(true)
+    }
+  }, [activeHarness, provider.refresh, refreshHarnesses, settingsState.reconcileExternalSettings])
+  useEffect(() => {
+    if (detectedHarnesses.length) setNoHarnessPromptDismissed(false)
+  }, [detectedHarnesses.length])
+  useEffect(() => {
+    if (view !== 'settings') {
+      setSettingsSectionRequest((current) => current.section === 'general' ? current : { section: 'general', id: current.id + 1 })
+    }
+  }, [view])
+
+  const refreshGit = useCallback(async () => {
+    const requestId = ++gitRequestRef.current
+    const cwd = activeCwd
+    if (!bridge || !cwd || activeProject?.inferred) { setGitSnapshot({ cwd, status: { isRepo: false, files: [] } }); return }
+    try {
+      const next = await bridge.git.status(cwd)
+      if (gitRequestRef.current === requestId && workspace.workspaceRef.current.cwd === cwd) setGitSnapshot({ cwd, status: next })
+    } catch (error) { if (gitRequestRef.current === requestId && workspace.workspaceRef.current.cwd === cwd) reportError(error) }
+  }, [activeCwd, activeProject?.inferred, bridge, reportError, workspace.workspaceRef])
+
+  useAgentEvents({
+    bridge, runtimeIdRef: workspace.runtimeIdRef, runtimeSessionsRef: workspace.runtimeSessionsRef,
+    runtimeOwnerRef: workspace.runtimeOwnerRef, workspaceRef: workspace.workspaceRef,
+    setSessions, setRuntime: workspace.setRuntime, reconcileQueuedPrompts: workspace.reconcileQueuedPrompts,
+    clearQueuedPrompts: workspace.clearQueuedPrompts, queueAgentEvent: workspace.queueAgentEvent,
+    reconcileTranscriptForEvent: workspace.reconcileTranscriptForEvent,
+    showExtensionUi: extension.showExtensionUi, clearExtensionUi: extension.clearExtensionUi,
+    refreshGit, refreshGitOnTerminalEvent: Boolean(activeCwd),
+    activeSessionVisible: view === 'session' && !gitGraphVisible,
+  })
+
+  useEffect(() => { void refreshGit(); return () => { gitRequestRef.current += 1 } }, [refreshGit])
+  const refreshWorktrees = useCallback(async () => {
+    const requestId = ++worktreeRequestRef.current
+    const cwd = activeProject?.primaryFolder
+    if (!bridge || !cwd || activeProject.inferred) { setWorktrees([]); setWorktreesLoading(false); return }
+    setWorktreesLoading(true)
+    try {
+      const next = await bridge.projects.listWorktrees(cwd, activeProject.harness)
+      if (worktreeRequestRef.current === requestId) setWorktrees(next)
+    } catch (error) {
+      if (worktreeRequestRef.current === requestId) { setWorktrees([]); reportError(error) }
+    } finally {
+      if (worktreeRequestRef.current === requestId) setWorktreesLoading(false)
+    }
+  }, [activeProject?.harness, activeProject?.inferred, activeProject?.primaryFolder, bridge, reportError])
+  useEffect(() => { void refreshWorktrees(); return () => { worktreeRequestRef.current += 1 } }, [refreshWorktrees])
+  const previousSessionStatusRef = useRef<SessionRecord['status'] | undefined>(undefined)
+  const activeSessionStatus = activeSession?.status
+  const locallyOwnedActiveSession = Boolean(activeSession && workspace.runtime?.sessionFile === activeSession.filePath)
+  useEffect(() => {
+    const previousStatus = previousSessionStatusRef.current
+    previousSessionStatusRef.current = activeSessionStatus
+    if (shouldRefreshGitOnSessionTransition(previousStatus, activeSessionStatus, locallyOwnedActiveSession)) void refreshGit()
+  }, [activeSessionStatus, locallyOwnedActiveSession, refreshGit])
+  const agentBrowser = useAgentBrowserTabs({ bridge, reportError })
+  const terminalDrawerRef = useRef<TerminalDrawerHandle>(null)
+  const terminalOwnsKeyboard = useRef(false)
+  useEffect(() => {
+    if (!terminalVisible) terminalOwnsKeyboard.current = false
+  }, [terminalVisible])
+  const [projectTerminalSelection, setProjectTerminalSelection] = useState<{ key: string; value: TerminalSelectionContext }>()
+  const terminalSelection = terminalOpen && projectTerminalSelection?.key === terminalProjectKey ? projectTerminalSelection?.value : undefined
+  const terminalAgent = activeTerminalGroup?.activeAgent
+  const ompTerminalActive = terminalOpen && terminalAgent === 'omp'
+  const sendComposerToTerminal = useCallback(async (prompt: string) => {
+    if (!terminalDrawerRef.current || !terminalAgent) throw new Error(t('terminal.agentNotReady'))
+    await terminalDrawerRef.current.submitToAgent(terminalAgent, prompt)
+  }, [terminalAgent, t])
+  const sendComposerToBot = useCallback(async (prompt: string) => {
+    if (!terminalDrawerRef.current || botChoice === 'none') throw new Error(t('terminal.agentNotReady'))
+    await terminalDrawerRef.current.submitToBot(botChoice, prompt)
+  }, [botChoice, t])
+  const [agentPreviewSelected, setAgentPreviewSelected] = useState(true)
+  const [agentSlotRect, setAgentSlotRect] = useState<AgentSlotRect | null>(null)
+  const activeRuntimeSessionFile = workspace.runtime?.sessionFile
+  const activeSessionFilePath = activeSession?.filePath
+  const activeAgentTabs = useMemo(() => {
+    const keys = new Set<string>()
+    if (activeRuntimeSessionFile) keys.add(activeRuntimeSessionFile)
+    if (activeSessionFilePath) keys.add(activeSessionFilePath)
+    return agentBrowser.tabs.filter((tab) => keys.has(tab.sessionFile))
+  }, [agentBrowser.tabs, activeRuntimeSessionFile, activeSessionFilePath])
+  const activeAgentTabId = activeAgentTabs.find((tab) => tab.active)?.tabId ?? activeAgentTabs[0]?.tabId ?? null
+  // Every agent browser action in the active thread surfaces the Browser
+  // panel: open the inspector, select the Browser tab, and show the tab being
+  // driven (the user's Preview or an agent tab), whatever was showing before.
+  useEffect(() => {
+    const activity = agentBrowser.activityEvent
+    if (!activity) return
+    if (activity.sessionFile !== activeRuntimeSessionFile && activity.sessionFile !== activeSessionFilePath) return
+    setAgentPreviewSelected(activity.tabId === 'preview')
+    setInspectorRevealed(true)
+    settingsState.setInspectorOpen(true)
+    settingsState.selectInspectorTab('browser')
+  }, [agentBrowser.activityEvent, activeRuntimeSessionFile, activeSessionFilePath, settingsState.setInspectorOpen, settingsState.selectInspectorTab])
+  useEffect(() => { if (!activeAgentTabs.length) setAgentPreviewSelected(true) }, [activeAgentTabs.length])
+  const agentTabVisible = inspectorVisible && settingsState.inspectorTab === 'browser' && !agentPreviewSelected && activeAgentTabId !== null
+  const pluginScope = activeProject?.primaryFolder && !activeProject.inferred ? activeProject.primaryFolder : undefined
+  const pluginSkills = usePluginSkills({ bridge: ompReady ? bridge : null, harness: activeHarness, scope: pluginScope, generation: workspace.workspaceGeneration, initialSkills: bridge ? [] : SAMPLE_SKILLS, reportError })
+  useEffect(() => () => { demoTimerRef.current.forEach(window.clearTimeout) }, [])
+
+  const {
+    toggleSidebar: persistToggleSidebar, toggleInspector: persistToggleInspector, grantProject,
+    selectProject, selectSession, newSession, navigate, renameSession, setSessionArchived,
+    addProject, removeProject: removeWorkspaceProject, sendPrompt, stopRuntime, installSkill, installExtension, connectMcp, setMcpEnabled, mutateCapability,
+    openBrowser: openBrowserAction, openChanges: openChangesAction,
+  } = useWorkspaceActions({
+    bridge, initialized: workspaceReady, projects, sessions, activeProject, keepOpenProjects: codingSelectorAvailable,
+    workspace, settingsState, layout, provider, pluginSkills,
+    submissionAdmissionRef, gitRequestRef, demoTimerRef,
+    setProjects, setSessions, setGitSnapshot, setView, setPaletteOpen, setToast, setSubmitting,
+    resetBrowserView: () => setBrowserGeneration((value) => value + 1),
+    clearSessionAttention, reportError, t,
+  })
+  const toggleSidebar = useCallback(() => {
+    if (sidebarPinned) return
+    if (!autoHidePanels) { persistToggleSidebar(); return }
+    setSidebarVisibility((current) => current === 'manual' ? 'hidden' : 'manual')
+  }, [autoHidePanels, persistToggleSidebar, sidebarPinned])
+  const closeSidebar = useCallback(() => {
+    if (sidebarPinned) return
+    if (!autoHidePanels) {
+      if (settingsState.sidebarOpen) persistToggleSidebar()
+      return
+    }
+    setSidebarVisibility('hidden')
+  }, [autoHidePanels, persistToggleSidebar, settingsState.sidebarOpen, sidebarPinned])
+  const toggleInspector = useCallback(() => {
+    if (!autoHidePanels) { persistToggleInspector(); return }
+    if (inspectorRevealed && inspectorManualRef.current) {
+      inspectorManualRef.current = false
+      inspectorAutomaticRef.current = false
+      setInspectorRevealed(false)
+      return
+    }
+    inspectorManualRef.current = true
+    inspectorAutomaticRef.current = false
+    setInspectorRevealed(true)
+  }, [autoHidePanels, inspectorRevealed, persistToggleInspector])
+  const closeInspector = useCallback(() => {
+    inspectorManualRef.current = false
+    inspectorAutomaticRef.current = false
+    if (!autoHidePanels) settingsState.setInspectorOpen(false)
+    else setInspectorRevealed(false)
+  }, [autoHidePanels, settingsState.setInspectorOpen])
+  const openBrowser = useCallback(() => {
+    setInspectorRevealed(true)
+    openBrowserAction()
+  }, [openBrowserAction])
+  const openChanges = useCallback(() => {
+    setInspectorRevealed(true)
+    openChangesAction()
+  }, [openChangesAction])
+  const hideSidebarOnExit = useCallback((event: ReactPointerEvent<HTMLElement>) => {
+    if (!autoHidePanels) return
+    if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--sidebar, [data-testid="sidebar-hover-trigger"]')) return
+    if (!panelKeepsFocus(event.currentTarget)) hideAutomaticSidebar()
+  }, [autoHidePanels, hideAutomaticSidebar])
+  const cancelInspectorHide = useCallback(() => {
+    if (inspectorHideTimerRef.current !== undefined) window.clearTimeout(inspectorHideTimerRef.current)
+    inspectorHideTimerRef.current = undefined
+  }, [])
+  const revealInspectorOnHover = useCallback(() => {
+    if (!autoHidePanels) return
+    cancelInspectorHide()
+    if (inspectorManualRef.current) {
+      setInspectorRevealed(true)
+      return
+    }
+    inspectorAutomaticRef.current = true
+    setInspectorRevealed(true)
+  }, [autoHidePanels, cancelInspectorHide])
+  const hideInspectorOnExit = useCallback((event?: ReactPointerEvent<HTMLElement>) => {
+    if (!autoHidePanels || inspectorManualRef.current) return
+    if (event?.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--inspector, [data-testid="inspector-hover-trigger"], .floating-inspector-resize, .agent-browser-layer.is-visible')) return
+    if (document.querySelector('.auto-hide-panel--inspector:hover, .agent-browser-layer.is-visible:hover, .floating-inspector-resize:hover')) return
+    if (event && (panelKeepsFocus(event.currentTarget) || event.currentTarget.querySelector('[data-resizing="true"]'))) return
+    cancelInspectorHide()
+    inspectorHideTimerRef.current = window.setTimeout(() => {
+      inspectorHideTimerRef.current = undefined
+      if (!inspectorManualRef.current && inspectorAutomaticRef.current) setInspectorRevealed(false)
+    }, 120)
+  }, [autoHidePanels, cancelInspectorHide])
+  useEffect(() => () => cancelInspectorHide(), [cancelInspectorHide])
+  const closeProjectTerminals = useCallback((key: string) => {
+    setProjectTerminals((current) => {
+      if (!current[key]) return current
+      const next = { ...current }
+      delete next[key]
+      return next
+    })
+    setProjectTerminalSelection((current) => current?.key === key ? undefined : current)
+    pendingProjectBotsRef.current.delete(key)
+    setProjectBots((current) => {
+      if (!(key in current)) return current
+      const next = { ...current }
+      delete next[key]
+      return next
+    })
+  }, [])
+  const removeProject = useCallback(async (project: ProjectRecord) => {
+    if (!await removeWorkspaceProject(project)) return false
+    const key = projectTerminalKey(project)
+    if (key) closeProjectTerminals(key)
+    return true
+  }, [closeProjectTerminals, removeWorkspaceProject])
+  const closeSidebarProjects = useCallback((ids: string[]) => {
+    const closed = new Set(ids)
+    const remaining = projects.filter((project) => !closed.has(project.id))
+    setSidebarProjectsClosed(closed, true)
+    setProjects(remaining)
+    const current = workspace.workspaceRef.current.project
+    if (current && closed.has(current.id)) workspace.activateWorkspace(remaining[0])
+  }, [projects, workspace.activateWorkspace, workspace.workspaceRef])
+
+  useEffect(() => {
+    const onOpenSettings = bridge?.app.onOpenSettings
+    if (!onOpenSettings) return
+    return onOpenSettings(() => {
+      setSettingsSectionRequest((current) => ({ section: 'general', id: current.id + 1 }))
+      navigate('settings')
+    })
+  }, [bridge, navigate])
+  useEffect(() => {
+    if (!workspaceReady || !bridge?.app.onOpenFolder || !bridge.app.takeOpenFolder) return
+    const { onOpenFolder, takeOpenFolder } = bridge.app
+    let disposed = false
+    let running = false
+    let pending = false
+    const drain = async () => {
+      pending = true
+      if (running) return
+      running = true
+      try {
+        while (!disposed && pending) {
+          pending = false
+          try {
+            const project = await takeOpenFolder()
+            if (disposed || !project) continue
+            pending = true
+            await selectProject(project, true)
+          } catch (error) { if (!disposed) reportError(error) }
+        }
+      } finally { running = false }
+    }
+    const unsubscribe = onOpenFolder(() => { void drain() })
+    return () => { disposed = true; unsubscribe() }
+  }, [workspaceReady, bridge, selectProject, reportError])
+  const openWorktree = useCallback(async (worktree: GitWorktree) => {
+    if (!bridge || !activeProject?.primaryFolder) return
+    try {
+      const project = await bridge.projects.openWorktree(activeProject.primaryFolder, worktree.path, activeProject.harness)
+      newSession(project)
+    } catch (error) { reportError(error); throw error }
+  }, [activeProject, bridge, newSession, reportError])
+  const createWorktree = useCallback(async (branch: string) => {
+    if (!bridge || !activeProject?.primaryFolder) return
+    try {
+      const project = await bridge.projects.createWorktree(activeProject.primaryFolder, branch, activeProject.harness)
+      if (!project) return
+      newSession(project)
+    } catch (error) { reportError(error); throw error }
+  }, [activeProject, bridge, newSession, reportError])
+  // Unlike createWorktree above, this never switches the active project or
+  // session: a long-run task runs in the background while the user keeps
+  // working on whatever they already had open.
+  const createNightTask = useCallback(async (input: NightTaskCreateOptions) => {
+    if (!bridge) return
+    const snapshot = await bridge.longRun.createTask(input)
+    replaceNightTask(snapshot)
+  }, [bridge, replaceNightTask])
+  const pauseNightTask = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try { replaceNightTask(await bridge.longRun.pauseTask(taskId)) } catch (error) { reportError(error) }
+  }, [bridge, replaceNightTask, reportError])
+  const resumeNightTask = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try { replaceNightTask(await bridge.longRun.resumeTask(taskId)) } catch (error) { reportError(error) }
+  }, [bridge, replaceNightTask, reportError])
+  const cancelNightTask = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try { replaceNightTask(await bridge.longRun.cancelTask(taskId)) } catch (error) { reportError(error) }
+  }, [bridge, replaceNightTask, reportError])
+  const deleteNightTask = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try {
+      await bridge.longRun.deleteTask(taskId)
+      setNightTasks((current) => current.filter((task) => task.taskId !== taskId))
+    } catch (error) { reportError(error) }
+  }, [bridge, reportError])
+  const recheckNightTaskQuota = useCallback(async (taskId: string) => {
+    if (!bridge) return
+    try { replaceNightTask(await bridge.longRun.recheckTaskQuota(taskId)) } catch (error) { reportError(error) }
+  }, [bridge, replaceNightTask, reportError])
+  const stopLongRun = useCallback(async () => {
+    if (!bridge) return
+    await bridge.longRun.stop()
+  }, [bridge])
+  const continueLongRun = useCallback(async (runId: string) => {
+    if (!bridge) return
+    try {
+      const snapshot = await bridge.longRun.continue(runId)
+      setDismissedLongRunId(null)
+      setLiveLongRun(snapshot)
+    } catch (error) { reportError(error) }
+  }, [bridge, reportError])
+  const discardLongRun = useCallback(async (runId: string, worktreeHint?: string) => {
+    if (!bridge) return
+    try {
+      const result = await bridge.longRun.discard(runId)
+      const project = projects.find((item) => item.primaryFolder === result.worktreePath || item.primaryFolder === worktreeHint)
+      if (project) await removeProject(project)
+      setLiveLongRun(null)
+      setDismissedLongRunId(runId)
+    } catch (error) { reportError(error) }
+  }, [bridge, projects, removeProject, reportError])
+  const openLongRunIteration = useCallback((filePath: string) => {
+    const session = sessions.find((candidate) => candidate.filePath === filePath)
+    if (session) void selectSession(session)
+  }, [selectSession, sessions])
+  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot'): Promise<TerminalLaunch | undefined> => {
+    const current = workspace.workspaceRef.current
+    const project = current.project ?? activeProject
+    const cwd = restore?.cwd ?? current.cwd ?? activeCwd
+    if (!project || !cwd || projectTerminalKey(project) !== ownerKey) return undefined
+    if (project.inferred) {
+      try { await grantProject(project) } catch (error) { reportError(error); return undefined }
+      if (workspace.workspaceRef.current.generation !== current.generation) return undefined
+    }
+    return {
+      cwd,
+      shell: agent ? undefined : settingsState.settings.terminalShell,
+      workspaceGeneration: current.generation,
+      sessionPath: fresh || restore ? undefined : current.sessionFile ?? (current.generation === workspace.workspaceGeneration ? activeTerminalSessionPath : undefined),
+      projectId: codingSelectorAvailable ? project.id : undefined,
+      restoreId: restore?.id,
+      agent,
+      fresh,
+      role,
+    }
+  }, [activeCwd, activeProject, activeTerminalSessionPath, codingSelectorAvailable, grantProject, reportError, settingsState.settings.terminalShell, workspace.workspaceGeneration, workspace.workspaceRef])
+  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot') => {
+    if (agent && registry && !cliPlugins.some((plugin) => plugin.id === agent && plugin.ready)) {
+      setView('plugins')
+      return
+    }
+    const key = projectTerminalKey(workspace.workspaceRef.current.project ?? activeProject)
+    if (!key) {
+      if (agent) reportError(t('terminal.noProject'))
+      return
+    }
+    const opening = openingTerminalsRef.current
+    if (opening.has(key)) return
+    opening.add(key)
+    try {
+      const launch = await resolveTerminalLaunch(key, agent, fresh, restore, role)
+      if (!launch) return
+      const request = { id: crypto.randomUUID(), launch }
+      setProjectTerminals((current) => {
+        const group = current[key]
+        if (group && !agent) return current
+        return {
+          ...current,
+          [key]: group
+            ? { ...group, launches: [...group.launches, request] }
+            : { initialLaunch: launch, launches: [] },
+        }
+      })
+      setHiddenTerminalProject((hidden) => hidden === key ? undefined : hidden)
+      return true
+    } finally {
+      opening.delete(key)
+    }
+  }, [activeProject, cliPlugins, registry, reportError, resolveTerminalLaunch, setView, t, workspace.workspaceRef])
+  const changeBot = useCallback(async (next: BotChoice) => {
+    const key = terminalProjectKey
+    if (!key || next === botChoice) return
+    if (botChoice !== 'none') terminalDrawerRef.current?.closeBot()
+    if (next === 'none') {
+      pendingProjectBotsRef.current.delete(key)
+      setProjectBots((current) => ({ ...current, [key]: 'none' }))
+      return
+    }
+    pendingProjectBotsRef.current.set(key, next)
+    setProjectBots((current) => ({ ...current, [key]: next }))
+    const opened = await openTerminal(next, true, undefined, 'bot')
+    if (!opened) {
+      pendingProjectBotsRef.current.delete(key)
+      setProjectBots((current) => ({ ...current, [key]: 'none' }))
+    }
+  }, [botChoice, openTerminal, terminalProjectKey])
+  const startNewSession = useStableCallback(async (project?: ProjectRecord) => {
+    if (!workspaceReady) return
+    if (!newSession(project)) {
+      if (!await addProject()) return
+      setPaletteOpen(false)
+    }
+    if (codingSelectorAvailable && (codingChoice !== 'omp' || ompTerminalActive)) {
+      await openTerminal(codingChoice, true)
+    }
+  })
+  const toggleTerminal = useCallback(async () => {
+    if (gitGraphOpen) {
+      setGitGraphOpen(false)
+      if (terminalOpen && view === 'session') return
+    }
+    if (view !== 'session') {
+      if (terminalOpen) {
+        setView('session')
+        return
+      }
+      if (activeTerminalGroup || await openTerminal()) {
+        setHiddenTerminalProject(undefined)
+        setView('session')
+      }
+      return
+    }
+    if (activeTerminalGroup) {
+      setHiddenTerminalProject(terminalOpen ? terminalProjectKey : undefined)
+      return
+    }
+    await openTerminal()
+  }, [activeTerminalGroup, gitGraphOpen, openTerminal, setView, terminalOpen, terminalProjectKey, view])
+  useEffect(() => {
+    settingsState.setTerminalOpen(terminalOpen)
+  }, [settingsState.setTerminalOpen, terminalOpen])
+  const sidebarActions = useSidebarActions({
+    onSelectProject: selectProject,
+    onSelectSession: selectSession,
+    onNavigate: navigate,
+    onNewSession: startNewSession,
+    onAddProject: () => { void addProject() },
+    onRemoveProject: (project) => { void removeProject(project) },
+    onClose: closeSidebar,
+    onOpenPalette: () => setPaletteOpen(true),
+    onRenameSession: renameSession,
+    onArchiveSession: (session) => setSessionArchived(session, true),
+  })
+
+  const onAppKeyDown = useStableCallback(createAppKeydownHandler({
+    'open-palette': () => setPaletteOpen(true),
+    'new-session': () => { void startNewSession() },
+    'open-browser': () => openBrowser(),
+    'toggle-sidebar': () => toggleSidebar(),
+    'toggle-terminal': () => { void toggleTerminal() },
+    'open-settings': () => navigate('settings'),
+    'close-palette': () => setPaletteOpen(false),
+  }))
+
+  const onTerminalKeyDown = useStableCallback((event: KeyboardEvent) => {
+    if (!terminalVisible || event.defaultPrevented || event.isComposing || isOverlayOpen()) return
+    if (event.target instanceof Element && event.target.closest(
+      'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="menu"], [role="separator"], [aria-haspopup][aria-expanded="true"]',
+    )) return
+    if (terminalDrawerRef.current?.routeKey(event)) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+    }
+  })
+
+  useEffect(() => {
+    window.addEventListener('keydown', onTerminalKeyDown, true)
+    window.addEventListener('keydown', onAppKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onTerminalKeyDown, true)
+      window.removeEventListener('keydown', onAppKeyDown)
+    }
+  }, [onAppKeyDown, onTerminalKeyDown])
+
+  const busy = Boolean(workspace.runtime?.isStreaming || workspace.runtime?.isCompacting || workspace.messages.some((message) => message.streaming))
+  const externalSessionRunning = Boolean(activeSession?.status === 'running' && workspace.runtime?.sessionFile !== activeSession.filePath)
+  const queuedMessages = useMemo<QueuedPrompt[]>(
+    () => workspace.pendingQueuedPrompts.filter((pending) => pending.intent === 'queue'),
+    [workspace.pendingQueuedPrompts],
+  )
+  useEffect(() => {
+    if (!bridge || ompTerminalActive || busy || externalSessionRunning || submitting || queuedFlushRef.current || queuedMessages.length === 0) return
+    const next = queuedMessages[0]
+    queuedFlushRef.current = true
+    void sendPrompt(next.text, [], 'queue')
+      // Remove on failure too: sendPrompt already surfaced the error, and
+      // leaving the prompt queued would retry in a hot loop.
+      .finally(() => { workspace.removeQueuedPrompt(next.id); queuedFlushRef.current = false })
+  }, [bridge, busy, externalSessionRunning, ompTerminalActive, queuedMessages, sendPrompt, submitting, workspace.removeQueuedPrompt])
+
+  useEffect(() => {
+    setProjectLibrary([])
+    if (!bridge || !workspaceReady || view !== 'projects') return
+    let cancelled = false
+    const request = bridge.projects.listInitial?.(activeHarness) ?? bridge.projects.list(activeHarness)
+    void request.then((records) => {
+      if (!cancelled) setProjectLibrary(records)
+    }).catch((error) => { if (!cancelled) reportError(error) })
+    return () => { cancelled = true }
+  }, [activeHarness, bridge, reportError, view, workspaceReady])
+
+  const sidebarProjects = useMemo(() => codingSelectorAvailable ? projects : activeProject ? [activeProject] : [], [activeProject, codingSelectorAvailable, projects])
+  const [terminalRestoreEntries, setTerminalRestoreEntries] = useState<Record<string, TerminalRestoreEntry[]>>({})
+  const [restoredTerminals, setRestoredTerminals] = useState<ReadonlySet<string>>(() => new Set())
+  const [pendingTerminalRestores, setPendingTerminalRestores] = useState<ReadonlySet<string>>(() => new Set())
+  const pendingRestoreRef = useRef(new Set<string>())
+  useEffect(() => {
+    if (!codingSelectorAvailable || !bridge?.terminal.listRestorable || !workspaceReady || !sessionHistoryExpanded || !activeProjectId) return
+    let cancelled = false
+    void bridge.terminal.listRestorable([activeProjectId]).then((entries) => {
+      if (!cancelled) setTerminalRestoreEntries(entries)
+    }).catch((error) => { if (!cancelled) reportError(error) })
+    return () => { cancelled = true }
+  }, [activeProjectId, bridge, codingSelectorAvailable, reportError, sessionHistoryExpanded, workspaceReady])
+  const terminalRestoreRows = useMemo(() => Object.fromEntries(Object.entries(terminalRestoreEntries).map(
+    ([id, entries]) => [id, entries.filter((entry) => !restoredTerminals.has(entry.id))],
+  )), [restoredTerminals, terminalRestoreEntries])
+  const terminalRestoreSettled = useCallback((id: string, started: boolean) => {
+    setRestoredTerminals((current) => {
+      if (current.has(id) === started) return current
+      const next = new Set(current)
+      if (started) next.add(id)
+      else next.delete(id)
+      return next
+    })
+    pendingRestoreRef.current.delete(id)
+    setPendingTerminalRestores(new Set(pendingRestoreRef.current))
+  }, [])
+  const restoreTerminal = useCallback((project: ProjectRecord, entry: TerminalRestoreEntry) => {
+    if (pendingRestoreRef.current.has(entry.id) || restoredTerminals.has(entry.id)) return
+    pendingRestoreRef.current.add(entry.id)
+    setPendingTerminalRestores(new Set(pendingRestoreRef.current))
+    if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
+    void openTerminal(entry.agent, false, entry).then((queued) => {
+      if (!queued) terminalRestoreSettled(entry.id, false)
+    }).catch((error) => {
+      terminalRestoreSettled(entry.id, false)
+      reportError(error)
+    })
+  }, [openTerminal, reportError, restoredTerminals, selectProject, terminalRestoreSettled, workspace.workspaceRef])
+  const manageCliPlugins = useCallback(() => { setView('plugins') }, [setView])
+  const cliSettings = registry ? <CodingCliPluginsSettings plugins={cliPlugins} onChange={changeCliPlugin} onRefresh={redetectCliPlugins}
+    onSetExecutable={setCliPluginExecutable} onChooseExecutable={() => registry.chooseExecutable()} executableConfiguration={platform === 'win32'} /> : null
+  const page = view === 'projects' ? <ProjectsPage projects={bridge ? projectLibrary : projects} onAdd={() => void addProject()} onOpen={selectProject} onRemove={async (project) => {
+    if (await removeProject(project)) setProjectLibrary((items) => items.filter((item) => item.id !== project.id))
+  }} />
+    : view === 'activity' ? <ActivityPage />
+    : view === 'plugins' && !ompReady ? <div className="page scroll-area"><div className="page-container">{cliSettings}</div></div>
+    : view === 'plugins' ? <PluginsPage cliSettings={cliSettings} harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} activeProjectPath={activeProject?.primaryFolder} askUserEnabled={settingsState.settings.askUserEnabled} onSetAskUserEnabled={(enabled) => settingsState.updateSettings({ askUserEnabled: enabled })} browserEnabled={settingsState.settings.browserEnabled} onSetBrowserEnabled={(enabled) => settingsState.updateSettings({ browserEnabled: enabled })} onOpenExternal={openExternal} onRefresh={pluginSkills.refresh} onInstall={installSkill} onInstallExtension={installExtension} onConnectMcp={connectMcp} onSetMcpEnabled={setMcpEnabled} onMutateCapability={mutateCapability} />
+    : view === 'skills' ? <SkillsPage harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} onRefresh={pluginSkills.refresh} onReveal={revealInFileManager} onReadDocument={(path) => bridge ? bridge.plugins.readSkillDocument(path, activeHarness) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} skillRun={liveSkillRun ?? undefined} onStartSkillRun={async (options: SkillRunStartOptions) => { if (!bridge) throw new Error(t('app.error.skillsDesktopOnly')); setLiveSkillRun(await bridge.skillRuns.start(options)) }} onStopSkillRun={async () => { if (!bridge) return; await bridge.skillRuns.stop() }} onContinueSkillRun={async (runId) => { if (!bridge) return; setLiveSkillRun(await bridge.skillRuns.continue(runId, 30 * 60_000)) }} onInstallSkillRun={async (runId, name) => { if (!bridge) return; await bridge.skillRuns.install(runId, name); await pluginSkills.refresh(); setToast('Skill installed to your personal library.') }} onReportSkillRun={(runId) => bridge ? bridge.skillRuns.report(runId) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} />
+    : view === 'settings' ? <SettingsPage cliSettings={cliSettings} showOmpSettings={!registry || cliPlugins.some((plugin) => plugin.id === 'omp' && plugin.installed && plugin.enabled)} initialSection={settingsSectionRequest.section} initialSectionRequestId={settingsSectionRequest.id} settings={settingsState.settings} meta={meta} providerCatalog={provider.catalog} onUpdate={settingsState.updateSettings} onRefreshHarnesses={refreshDetectedHarnesses} onRefreshProviders={() => provider.refresh(true)} onSetProviderEnabled={provider.setEnabled} onSetAllProvidersEnabled={provider.setAllEnabled} onSetAllProvidersDisabled={provider.setAllDisabled} onSetModelEnabled={provider.setModelEnabled} onResetBrowser={async () => {
+        if (!bridge) throw new Error(t('app.error.browserDataDesktopOnly'))
+        if (!await bridge.settings.resetBrowserData()) { const error = new Error(t('app.error.browserDataClearFailed')); reportError(error); throw error }
+        setBrowserGeneration((value) => value + 1)
+      }} onOpenDocs={() => openExternal(HARNESS_PROVIDER_DOCS[activeHarness])} onDiagnosticsSummary={() => bridge ? bridge.diagnostics.summary() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onExportDiagnostics={() => bridge ? bridge.diagnostics.export() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onRevealDiagnostics={() => bridge ? bridge.diagnostics.reveal() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} /> : null
+
+  const filesDockMax = Math.max(FILES_DOCK_MIN, window.innerWidth - 44 - (sidebarVisible ? 280 : 0) - 80)
+  const boundedFilesDockWidth = Math.min(filesDockMax, Math.max(FILES_DOCK_MIN, filesDockWidth))
+  const filesTreeMax = Math.max(FILES_TREE_MIN, Math.min(520, window.innerWidth - 480, boundedFilesDockWidth - 108))
+  const boundedFilesTreeWidth = Math.min(filesTreeMax, Math.max(FILES_TREE_MIN, filesTreeWidth))
+  const filesPaneWidth = filePreviewOpen ? boundedFilesDockWidth : boundedFilesTreeWidth
+  const filesPaneMin = filePreviewOpen ? FILES_DOCK_MIN : FILES_TREE_MIN
+  const resizeFilesTree = (value: number) => {
+    setFilesTreeWidth(value)
+    try { window.localStorage.setItem('aio.files-tree-width.v1', String(value)) } catch {}
+  }
+  const resizeFilesDock = (value: number) => {
+    setFilesDockWidth(value)
+    try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {}
+  }
+  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" style={{ '--files-pane-user-width': `${filesPaneWidth}px`, '--files-pane-min-width': `${filesPaneMin}px` } as CSSProperties} data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
+    onPointerOverCapture={(event) => {
+      if (autoHidePanels && sidebarVisible && event.target instanceof Element
+        && event.target.closest('.composer-input, .coding-cli-composer, .terminal-surface:not([hidden])')) {
+        setSidebarVisibility('hidden')
+      }
+    }}
+    onPointerDownCapture={(event) => {
+      terminalOwnsKeyboard.current = terminalVisible && event.target instanceof Element && Boolean(event.target.closest('.terminal-surface:not([hidden])'))
+    }}
+    onFocusCapture={(event) => {
+      if (!terminalVisible || !(event.target instanceof Element)) return
+      if (event.target.closest('.terminal-surface:not([hidden])')) {
+        terminalOwnsKeyboard.current = true
+      } else if (terminalOwnsKeyboard.current && event.target.matches('.coding-cli-composer textarea, .composer textarea') && !isOverlayOpen()) {
+        terminalDrawerRef.current?.focus()
+      }
+    }}>
+    <div className="sidebar-rail" onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
+      <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
+      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => { setFilesPaneMounted(true); setFilesOpen(!filesOpen) }}>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+          <g data-folder-level="1"><path d="M8.5 14H4a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 4 3.5h3l1.7 1.7H13a1.5 1.5 0 0 1 1.5 1.5v3.4" /></g>
+          <g data-folder-level="2">
+            <path d="M8.5 19.3v-9.1A1.5 1.5 0 0 1 10 8.7h3.1l1.7 1.7H20a1.5 1.5 0 0 1 1.5 1.5v7.4a1.5 1.5 0 0 1-1.5 1.5H10a1.5 1.5 0 0 1-1.5-1.5Z" />
+          </g>
+        </svg>
+      </IconButton>
+      <IconButton id="workbench-git-button" data-testid="workbench-git-button" label={t('gitWorkspace.toggle')} aria-expanded={gitGraphVisible} aria-controls="workbench-git-pane" className={gitGraphVisible ? 'is-active' : ''} onClick={() => {
+        const open = !gitGraphVisible
+        setGitGraphOpen(open)
+        if (open) { setView('session'); void refreshGit() }
+      }}><GitBranch size={17} /></IconButton>
+      <DesktopIdeMenu projectRoot={activeProject?.primaryFolder} />
+    </div>
+    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
+    {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
+    {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
+      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} /></Suspense>
+    </aside> : null}
+    {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t(filePreviewOpen ? 'inspector.files.resizeDock' : 'inspector.files.resizeTree')} value={filesPaneWidth} min={filesPaneMin} max={filePreviewOpen ? filesDockMax : filesTreeMax} defaultValue={filePreviewOpen ? FILES_DOCK_DEFAULT : FILES_TREE_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={filePreviewOpen ? resizeFilesDock : resizeFilesTree} /> : null}
+    <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
+      <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} showInspector={!gitGraphVisible} terminalOpen={terminalVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} onToggleTerminal={toggleTerminal} onClosePage={closePage} platform={platform} />
+      <div className="night-task-global-entry">
+        <NightTaskList
+          tasks={nightTasks}
+          onPause={pauseNightTask}
+          onResume={resumeNightTask}
+          onCancel={cancelNightTask}
+          onRecheckQuota={recheckNightTaskQuota}
+          onDelete={deleteNightTask}
+          onRevealWorktree={bridge ? revealInFileManager : undefined}
+          onRevealLog={bridge ? revealInFileManager : undefined}
+        />
+      </div>
+      {gitGraphVisible ? <section id="workbench-git-pane" className="workbench__content" aria-labelledby="workbench-git-button">
+        <Suspense fallback={<LoadingPanel label="git-graph" />}>
+          <GitWorkspace key={activeCwd} projectRoot={activeCwd} projectName={activeProject?.name} status={git} onRefreshStatus={refreshGit} />
+        </Suspense>
+      </section> : null}
+      <div className="workbench__content" hidden={gitGraphVisible}><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
+        <div ref={layout.sessionWorkspaceRef} className="conversation-column">
+          <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
+            {Object.entries(projectTerminals).map(([key, group]) => {
+              const isCurrent = key === terminalProjectKey
+              const visible = isCurrent && terminalVisible
+              return <TerminalDrawer key={key} ref={isCurrent ? terminalDrawerRef : null} visible={visible}
+                initialLaunch={group.initialLaunch} workspaceGeneration={isCurrent ? workspace.workspaceGeneration : -1}
+                sessionPath={isCurrent ? activeTerminalSessionPath : undefined}
+                onRestoreSettled={terminalRestoreSettled}
+                onNewTerminal={() => resolveTerminalLaunch(key)}
+                launches={group.launches}
+                onLaunchesConsumed={(ids) => setProjectTerminals((current) => {
+                  const terminalGroup = current[key]
+                  if (!terminalGroup) return current
+                  return { ...current, [key]: { ...terminalGroup, launches: terminalGroup.launches.filter((request) => !ids.includes(request.id)) } }
+                })}
+                onActiveAgentChange={(agent, role) => {
+                  if (!visible) return
+                  setProjectTerminals((current) => {
+                    const terminalGroup = current[key]
+                    if (!terminalGroup || terminalGroup.activeAgent === agent) return current
+                    return { ...current, [key]: { ...terminalGroup, activeAgent: agent } }
+                  })
+                  if (agent && role !== 'bot') setCodingChoice(agent)
+                }}
+                onBotChange={(agent) => {
+                  const pending = pendingProjectBotsRef.current.get(key)
+                  if (pending && agent !== pending) return
+                  if (pending === agent) pendingProjectBotsRef.current.delete(key)
+                  setProjectBots((current) => ({ ...current, [key]: agent ?? 'none' }))
+                }}
+                onBotTerminated={(agent) => {
+                  const pending = pendingProjectBotsRef.current.get(key)
+                  if (pending && pending !== agent) return
+                  if (pending === agent) pendingProjectBotsRef.current.delete(key)
+                  setProjectBots((current) => ({ ...current, [key]: 'none' }))
+                }}
+                height={layout.terminalHeight} minHeight={TERMINAL_MIN} maxHeight={layout.terminalMax}
+                defaultHeight={compactTerminalWorkspace ? layout.terminalMax : TERMINAL_DEFAULT} onHeightChange={layout.setTerminalHeight}
+                onHide={() => setHiddenTerminalProject(key)} onClose={() => closeProjectTerminals(key)} onError={reportError}
+                onSelectionChange={(value) => setProjectTerminalSelection((current) => visible && value
+                  ? { key, value }
+                  : current?.key === key ? undefined : current)}
+              />
+            })}
+          </Suspense>
+          {view === 'session' ? <main className={`conversation-pane ${terminalOpen && compactTerminalWorkspace ? 'conversation-pane--terminal-compact' : ''}`}>
+            <CodingCliPanel onPrepareTerminal={preloadTerminalDrawer} onRefreshCliPlugins={registry && !ompReady ? redetectCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={setCodingChoice}
+              botPicker={<BotSelector value={botChoice} disabled={!activeProject} onChange={(choice) => { void changeBot(choice) }} />}
+              terminalTarget={botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : undefined}
+              onLaunch={(agent, fresh) => { void openTerminal(agent, fresh) }} onSendToTerminal={botChoice !== 'none' ? sendComposerToBot : terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
+              onError={reportError} renderOmp={(runtimePicker, visible) => (
+            <div className="omp-conversation-runtime" hidden={!visible}>
+            <div className="conversation-body"><Suspense fallback={<LoadingPanel label="conversation" />}><Transcript key={workspace.activeSessionId ?? 'new-session'} messages={workspace.messages} git={git} harness={activeHarness} loading={workspace.loadingSession} active={busy || activeSession?.status === 'running'} showReasoning={settingsState.settings.showReasoningSummaries} showTools={settingsState.settings.showToolCalls} onOpenChanges={openChanges} onSuggestion={(prompt) => { void sendPrompt(prompt).catch(() => undefined) }} suggestionsDisabled={!activeProject || workspace.loadingSession || submitting} showPinnedChanges={false} showWelcome={!terminalOpen} onOpenSessionReference={(sessionId, harness) => { const session = sessions.find((candidate) => candidate.id === sessionId && candidate.harness === harness && !candidate.archived && candidate.depth === 0); if (session) void selectSession(session); else setToast(t('app.toast.referencedSessionUnavailable')) }} skills={pluginSkills.skills} /></Suspense></div>
+            <div className="conversation-bottom-dock">
+              {activeLongRun ? <LongRunSummary
+                snapshot={activeLongRun}
+                onOpenChanges={openChanges}
+                onStop={stopLongRun}
+                onDismiss={activeLongRun.stopReason ? () => { setLiveLongRun(null); setDismissedLongRunId(activeLongRun.runId) } : undefined}
+                onContinue={activeLongRun.stopReason && activeLongRun.stopReason !== 'completed' ? () => continueLongRun(activeLongRun.runId) : undefined}
+                onDiscard={activeLongRun.stopReason && activeLongRun.branch.startsWith('longrun/') ? () => discardLongRun(activeLongRun.runId, activeLongRun.worktreePath) : undefined}
+                onOpenIteration={activeLongRun.currentSessionFile ? () => {
+                  const file = activeLongRun.currentSessionFile
+                  if (file) openLongRunIteration(file)
+                } : undefined}
+              /> : null}
+              {!terminalOpen && !activeLongRun && git.files.length && settingsState.settings.showFileChangesPopup && !changesCardDismissed ? <ChangesCard git={git} onOpenChanges={openChanges} onClose={() => setChangesCardDismissed(true)} /> : null}
+              <Composer runtimePicker={runtimePicker} botPicker={<BotSelector value={botChoice} disabled={!activeProject} onChange={(choice) => { void changeBot(choice) }} />} terminalTarget={botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : ompTerminalActive ? 'OMP' : undefined} key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy && botChoice === 'none' && !ompTerminalActive} submitting={submitting && botChoice === 'none' && !ompTerminalActive} loading={workspace.loadingSession && botChoice === 'none' && !ompTerminalActive} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} nightTasksAvailable={Boolean(bridge && activeProject && !activeProject.inferred && worktrees.length > 0)} onCreateNightTask={bridge ? createNightTask : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={terminalSelection} getTerminalContext={() => terminalDrawerRef.current?.readSelectionContext()} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendPrompt} onSendToTerminal={botChoice !== 'none' ? sendComposerToBot : ompTerminalActive ? sendComposerToTerminal : undefined} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={() => { terminalDrawerRef.current?.clearSelection() }} />
+            </div>
+            </div>
+            )} />
+          </main> : <div className="workbench-page"><Suspense fallback={<LoadingPanel label={view} />}>{page}</Suspense></div>}
+
+        </div>
+          {inspectorVisible && !layout.compactLayout ? <div className="floating-inspector-resize" onPointerEnter={cancelInspectorHide} onPointerLeave={hideInspectorOnExit}><ResizeHandle orientation="vertical" label={t('app.resizeInspectorAria')} value={layout.inspectorWidth} min={INSPECTOR_MIN} max={layout.inspectorMax} defaultValue={INSPECTOR_DEFAULT} onChange={layout.setInspectorWidth} /></div> : null}
+          {inspectorVisible ? <div className="auto-hide-panel auto-hide-panel--inspector" onPointerEnter={cancelInspectorHide} onPointerLeave={hideInspectorOnExit} onBlur={(event) => handlePanelBlur(event, 'inspector')}><Suspense fallback={<LoadingPanel label="inspector" />}><Inspector key={`inspector-${browserGeneration}`} activeTab={settingsState.inspectorTab === 'files' ? 'summary' : settingsState.inspectorTab} onTabChange={settingsState.selectInspectorTab} onClose={closeInspector} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} project={activeProject} cwd={activeCwd} runtime={workspace.runtime} messages={workspace.messages} git={git} browserHome={settingsState.settings.browserHome} browserAnnotations={browserAnnotations} agentBrowserTabs={activeAgentTabs} activeAgentTabId={activeAgentTabId} agentPreviewSelected={agentPreviewSelected} onSelectAgentTab={(tabId) => { setAgentPreviewSelected(false); agentBrowser.select(tabId) }} onCloseAgentTab={agentBrowser.close} onShowBrowserPreview={() => setAgentPreviewSelected(true)} onAgentSlotRect={setAgentSlotRect} agentSessionKey={activeRuntimeSessionFile ?? activeSessionFilePath} onPreviewContext={(webContentsId, sessionFile) => { if (bridge) void bridge.browser.setPreviewContext(webContentsId, sessionFile).catch(() => undefined) }} previewPointerEvent={agentBrowser.pointerEvent?.tabId === 'preview' ? agentBrowser.pointerEvent : null} onNavigateAgentTab={(tabId, action) => { if (bridge) void bridge.browser.navigateTab(tabId, action).catch(reportError) }} onRefreshGit={refreshGit} onOpenExternal={openExternal} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></Suspense></div> : null}
+          {!autoHidePanels && inspectorVisible ? <button type="button" className="panel-scrim panel-scrim--inspector" aria-label={t('app.closeInspectorAria')} onClick={closeInspector} /> : null}
+      </div></div>
+    </div>
+    {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={startNewSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} onVaultDemo={() => { void sendPrompt(ANCODER_VAULT_DEMO_PROMPT).catch(() => undefined) }} platform={platform} /></Suspense> : null}
+    {extension.extensionUi ? <Suspense fallback={<LoadingPanel label="request" />}><ExtensionUiModal request={extension.extensionUi.request} onRespond={(response) => void extension.respondToExtensionUi(response)} platform={platform} /></Suspense> : null}
+    {!registry && meta && workspaceReady && !settingsState.settings.onboardingCompleted ? (
+      <Suspense fallback={null}>
+        <OnboardingWizard
+          meta={meta}
+          settings={settingsState.settings}
+          hasProject={projects.length > 0}
+          onUpdateSettings={settingsState.updateSettings}
+          onRefreshHarnesses={refreshDetectedHarnesses}
+          onInstallOmp={() => { if (!bridge) throw new Error(t('app.error.ompDesktopOnly')); return bridge.app.installOmp() }}
+          onSubscribeInstallProgress={(callback) => bridge?.app.onInstallOmpProgress(callback) ?? (() => undefined)}
+          onAddProject={addProject}
+          onOpenTerminal={() => { void toggleTerminal() }}
+          onOpenHarnessSettings={() => { setSettingsSectionRequest((current) => ({ section: 'agent', id: current.id + 1 })); setView('settings') }}
+          onFinish={() => { void settingsState.updateSettings({ onboardingCompleted: true }) }}
+        />
+      </Suspense>
+    ) : !registry && meta && !detectedHarnesses.length && !noHarnessPromptDismissed ? (
+      <NoHarnessPrompt
+        onClose={() => setNoHarnessPromptDismissed(true)}
+        onOpenHarnessSettings={() => {
+          setNoHarnessPromptDismissed(true)
+          setSettingsSectionRequest((current) => ({ section: 'agent', id: current.id + 1 }))
+          setView('settings')
+        }}
+      />
+    ) : null}
+    {toast ? <div className="toast" role="status">{toast}<button type="button" aria-label={t('common.dismiss')} onClick={() => setToast(null)}>×</button></div> : null}
+    {bridge ? <AgentBrowserLayer tabs={agentBrowser.tabs} visibleTabId={agentTabVisible ? activeAgentTabId : null} rect={agentTabVisible ? agentSlotRect : null} pointerEvent={agentBrowser.pointerEvent} onAttach={agentBrowser.attach} onPointerEnter={() => setInspectorRevealed(true)} onPointerLeave={() => hideInspectorOnExit()} /> : null}
+  </div></I18nProvider>
+}

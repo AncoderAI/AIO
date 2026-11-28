@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "resources": { "../sidecar/node": "probe-sidecar/node" }
+  }
+}

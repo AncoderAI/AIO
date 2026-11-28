@@ -1,0 +1,76 @@
+import { describe, expect, it, vi } from 'vitest'
+import { resolve } from 'node:path'
+
+import type { OmpHeadlessOptions } from '../../research/tauri-spike/cli-plugins/omp/headless'
+import { OmpHeadlessExecution } from '../../research/tauri-spike/cli-plugins/omp/headless'
+
+const project = resolve('.')
+const sessionFile = resolve('package.json')
+const runtime = { runtimeId: 'omp-runtime', harness: 'omp' as const, cwd: project, sessionFile, isStreaming: true }
+
+function fixture(overrides: Partial<OmpHeadlessOptions> = {}) {
+  const agents = {
+    startUnattended: vi.fn(async () => runtime),
+    runPromptWithOutcome: vi.fn(async () => ({
+      kind: 'success' as const, runtime: { ...runtime, isStreaming: false }, subagentTraces: [],
+    })),
+    command: vi.fn(async () => ({ result: { content: 'verified OMP answer' } })),
+    stop: vi.fn(async () => true),
+    has: vi.fn(() => true),
+  }
+  const options: OmpHeadlessOptions = {
+    smoke: false,
+    agents: agents as unknown as OmpHeadlessOptions['agents'],
+    requireSessionPath: vi.fn(async (path) => path),
+    summaryReader: vi.fn(async () => ({ projectPath: project })),
+    publishText: vi.fn(),
+    ...overrides,
+  }
+  return { execution: new OmpHeadlessExecution(options), agents, options }
+}
+
+describe('OMP plugin headless execution', () => {
+  it('validates the native resume owner and maps the final assistant text', async () => {
+    const { execution, agents, options } = fixture()
+    const receipt = await execution.start(project, 'inspect', sessionFile)
+    await expect(receipt.done).resolves.toMatchObject({
+      outcome: { kind: 'success' }, text: 'verified OMP answer',
+    })
+    expect(options.requireSessionPath).toHaveBeenCalledWith(sessionFile)
+    expect(agents.startUnattended).toHaveBeenCalledWith(
+      { cwd: project, sessionPath: sessionFile }, undefined, { evictIdle: false },
+    )
+    expect(agents.command).toHaveBeenCalledWith('omp-runtime', { type: 'get_last_assistant_text' })
+    expect(agents.stop).toHaveBeenCalledWith('omp-runtime')
+  })
+
+  it('rejects a resume from another project before starting OMP', async () => {
+    const { execution, agents } = fixture({
+      summaryReader: vi.fn(async () => ({ projectPath: resolve('research') })),
+    })
+    await expect(execution.start(project, 'inspect', sessionFile))
+      .rejects.toThrow('different project')
+    expect(agents.startUnattended).not.toHaveBeenCalled()
+  })
+
+  it('routes cancellation through the OMP plugin RPC port', async () => {
+    const { execution, agents } = fixture()
+    await expect(execution.cancel('omp-runtime')).resolves.toBe(true)
+    expect(agents.command).toHaveBeenCalledWith('omp-runtime', { type: 'abort' })
+  })
+
+  it('decodes native OMP deltas and completed assistant messages inside the plugin', () => {
+    const publishText = vi.fn()
+    const { execution } = fixture({ publishText })
+    execution.onEvent({
+      runtimeId: 'omp-runtime',
+      event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'partial' } },
+    })
+    execution.onEvent({
+      runtimeId: 'omp-runtime',
+      event: { type: 'message_end', message: { role: 'assistant', content: 'complete' } },
+    })
+    expect(publishText).toHaveBeenNthCalledWith(1, 'omp-runtime', { kind: 'append', text: 'partial' })
+    expect(publishText).toHaveBeenNthCalledWith(2, 'omp-runtime', { kind: 'replace', text: 'complete' })
+  })
+})
