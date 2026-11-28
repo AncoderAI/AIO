@@ -26,7 +26,6 @@ describe('ReadOnlyCodeViewer navigation', () => {
       value: { projects: {
         openCodeFile: vi.fn(async () => ({ id: 'source', fileName: 'reader.ts', byteLength: 4096, totalLines: 120, kind: 'source' })),
         readCodeLines,
-        readCodeText: vi.fn(),
         closeCodeFile: vi.fn(async () => undefined),
       } },
     })
@@ -56,7 +55,7 @@ describe('ReadOnlyCodeViewer navigation', () => {
     expect(container.querySelector('.code-viewer__line[aria-current="true"]')?.textContent).toContain('75')
     expect(container.querySelector('.code-viewer__located-column')?.textContent).toBe('n')
     expect(container.querySelector('.code-viewer__line[aria-current="true"] .code-highlight--number')?.textContent).toBe('75')
-    expect(container.querySelector<HTMLInputElement>('[data-testid="code-viewer-jump-line"]')?.value).toBe('75:3')
+    expect(container.querySelector('[data-testid="code-viewer-jump-line"]')).toBeNull()
 
     const calls = readCodeLines.mock.calls.length
     await render({ line: 75, column: 3, revision: 1 })
@@ -65,24 +64,19 @@ describe('ReadOnlyCodeViewer navigation', () => {
     await render({ line: 10, column: 1, revision: 2 })
     await vi.waitFor(() => expect(container.querySelector('.code-viewer__line[aria-current="true"]')?.textContent).toContain('10'))
     expect(readCodeLines).toHaveBeenLastCalledWith('source', 0, 96)
-    expect(container.querySelector<HTMLInputElement>('[data-testid="code-viewer-jump-line"]')?.value).toBe('10:1')
+    expect(container.querySelector('[data-testid="code-viewer-jump-submit"]')).toBeNull()
   })
 
-  it('accepts direct line and column navigation', async () => {
+  it('shows only the close control and file name above the paged source', async () => {
     await render()
-    await vi.waitFor(() => expect(container.querySelector('[data-testid="code-viewer-jump-line"]')).not.toBeNull())
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="code-viewer-scroll"]')).not.toBeNull())
     const title = container.querySelector('.code-viewer__toolbar strong')
     expect(title?.textContent).toBe('reader.ts')
     expect(title?.previousElementSibling?.tagName).toBe('BUTTON')
-    const input = container.querySelector<HTMLInputElement>('[data-testid="code-viewer-jump-line"]')!
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, '7:2')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-      container.querySelector<HTMLFormElement>('.code-viewer__jump')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-      await Promise.resolve()
-    })
-    await vi.waitFor(() => expect(container.querySelector('.code-viewer__line[aria-current="true"]')?.textContent).toContain('7'))
+    expect(container.querySelectorAll('.code-viewer__toolbar button')).toHaveLength(1)
+    expect(container.querySelector('.code-viewer__toolbar small')).toBeNull()
+    expect(container.querySelector('.code-viewer__modes')).toBeNull()
+    expect(container.querySelector('.code-viewer__jump')).toBeNull()
     expect(readCodeLines).toHaveBeenCalledWith('source', 0, 96)
-    expect(container.querySelector('.code-viewer__located-column')?.textContent).toBe('i')
   })
 })

@@ -190,10 +190,6 @@
 .code-viewer { height: 100%; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); }
 .code-viewer__toolbar { min-height: 42px; display: flex; align-items: center; gap: 7px; padding: 0 8px; border-bottom: 1px solid var(--border); }
 .code-viewer__toolbar strong { min-width: 0; flex: 1; overflow: hidden; font: 11px/1.2 "SFMono-Regular", Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.code-viewer__toolbar small { color: var(--text-tertiary); font-size: 9.5px; white-space: nowrap; }
-.code-viewer__modes { display: flex; gap: 4px; padding: 5px 8px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
-.code-viewer__modes button { min-height: 25px; padding: 0 8px; border: 0; border-radius: 5px; color: var(--text-secondary); background: transparent; font-size: 10px; cursor: pointer; }
-.code-viewer__modes button:hover, .code-viewer__modes button.is-active { color: var(--text); background: var(--surface-hover); }
 .code-viewer__source {
   /* VS Code Light+ and its Light (Visual Studio) base theme. */
   --code-background: #fff;
@@ -238,10 +234,6 @@
 .code-viewer__truncated { color: var(--warning); font-style: italic; }
 .code-viewer__message { margin: auto; max-width: 300px; padding: 18px; color: var(--text-secondary); font-size: 11px; text-align: center; }
 .code-viewer__message .button { margin-top: 8px; }
-.code-viewer__document, .code-viewer__json { min-height: 0; flex: 1; overflow: auto; margin: 0; padding: 16px; color: var(--text); }
-.code-viewer__document { font-size: 12px; line-height: 1.55; }
-.code-viewer__document pre, .code-viewer__json { font: 11px/1.55 "SFMono-Regular", Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-.code-viewer__document img { display: none; }
 .code-highlight--comment { color: var(--code-comment); }
 .code-highlight--string { color: var(--code-string); }
 .code-highlight--keyword { color: var(--code-keyword); }

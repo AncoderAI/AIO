@@ -369,10 +369,9 @@ describe('FilesPanel component', () => {
       lines: id === 'file-2' ? ['# Readme'] : ['x'.repeat(5_000), '  "name": "test"', '}'],
     }))
     const closeCodeFile = vi.fn(async () => undefined)
-    const readCodeText = vi.fn(async () => '{"name":"test"}')
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listDirectory, openCodeFile, readCodeLines, closeCodeFile, readCodeText } },
+      value: { projects: { listDirectory, openCodeFile, readCodeLines, closeCodeFile } },
     })
 
     await act(async () => {
@@ -393,11 +392,8 @@ describe('FilesPanel component', () => {
     expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('"name": "test"')
     expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('904 columns omitted')
 
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-viewer-mode="preview"]')!.click()
-      await flush()
-    })
-    expect(container.querySelector('.code-viewer__json')?.textContent).toContain('"name": "test"')
+    expect(container.querySelector('.code-viewer__modes')).toBeNull()
+    expect(container.querySelector('.code-viewer__toolbar small')).toBeNull()
 
     await act(async () => {
       findTreeItem(container, 'README.md').click()
@@ -424,7 +420,6 @@ describe('FilesPanel component', () => {
         listDirectory,
         openCodeFile: vi.fn(async () => ({ id: 'readme', fileName: 'README.md', byteLength: markdown.length, totalLines: 7, kind: 'markdown' as const })),
         readCodeLines: vi.fn(async () => ({ start: 0, lines: markdown.split('\n') })),
-        readCodeText: vi.fn(async () => markdown),
         closeCodeFile: vi.fn(async () => undefined),
       } },
     })
@@ -436,19 +431,14 @@ describe('FilesPanel component', () => {
       findTreeItem(container, 'README.md').click()
       await flush()
     })
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-viewer-mode="preview"]')!.click()
-      await flush()
-    })
-
-    const preview = container.querySelector('.code-viewer__document')!
+    const preview = container.querySelector('[data-testid="code-viewer-scroll"]')!
     expect(preview.textContent).toContain('Guide')
     expect(preview.textContent).toContain('external')
     expect(preview.querySelector('img')).toBeNull()
     expect(preview.querySelector('a')).toBeNull()
   })
 
-  it('does not load a Markdown rendered preview above the conservative memory cap', async () => {
+  it('keeps large Markdown on the bounded paged source path', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
     const readCodeText = vi.fn(async () => '# should not be read')
     Object.defineProperty(window, 'prime', {
@@ -457,7 +447,6 @@ describe('FilesPanel component', () => {
         listDirectory,
         openCodeFile: vi.fn(async () => ({ id: 'large-readme', fileName: 'README.md', byteLength: 17 * 1024, totalLines: 600, kind: 'markdown' as const })),
         readCodeLines: vi.fn(async () => ({ start: 0, lines: ['# Guide'] })),
-        readCodeText,
         closeCodeFile: vi.fn(async () => undefined),
       } },
     })
@@ -469,13 +458,10 @@ describe('FilesPanel component', () => {
       findTreeItem(container, 'README.md').click()
       await flush()
     })
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-viewer-mode="preview"]')!.click()
-      await flush()
-    })
 
     expect(readCodeText).not.toHaveBeenCalled()
-    expect(container.textContent).toContain('16 KiB for Markdown')
+    expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('# Guide')
+    expect(container.querySelector('[data-viewer-mode]')).toBeNull()
   })
 
   it('does not refetch a folder that is collapsed and re-expanded', async () => {
