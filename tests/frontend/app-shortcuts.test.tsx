@@ -194,6 +194,12 @@ describe('app keyboard shortcuts lifecycle', () => {
       await click(toggle)
       await vi.waitFor(() => expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).not.toBeNull())
       const surface = container.querySelector('.terminal-surface')
+      await click('[data-testid="workbench-git-button"]')
+      expect(container.querySelector('#workbench-git-pane')).not.toBeNull()
+      expect(container.querySelector('.workbench__content[hidden] .terminal-surface')).toBe(surface)
+      await click(toggle)
+      expect(container.querySelector('#workbench-git-pane')).toBeNull()
+      expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
       for (const title of ['项目', '动态', '插件', '技能', '设置']) {
         await click(`.sidebar__footer button[title="${title}"]`)
         expect(container.querySelector('.workbench-page')).not.toBeNull()

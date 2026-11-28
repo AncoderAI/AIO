@@ -1,9 +1,10 @@
 import { realpathSync } from 'node:fs'
 import { appendFile, mkdir, readFile } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
-import type { GitDiff, GitFileChange, GitStatus, GitWorktree, ProcessOutcome } from '../../src/types/api'
+import { GIT_HISTORY_MAX_LIMIT } from '../../src/types/api'
+import type { GitCommitDetails, GitCommitFile, GitDiff, GitFileChange, GitHistory, GitHistoryBranch, GitHistoryCommit, GitStatus, GitWorktree, ProcessOutcome } from '../../src/types/api'
 import { restrictedGitEnvironment, runProcess, userGitPushEnvironment, type ProcessResult } from './process-utils'
-import { errorMessage, requireGitPath, requireString, stripAnsi } from './validation'
+import { errorMessage, isRecord, requireGitPath, requireString, stripAnsi } from './validation'
 
 interface Numstat { additions: number; deletions: number }
 interface ParsedNumstat { values: Map<string, Numstat>; truncated: boolean }
@@ -17,6 +18,8 @@ const GIT_ERROR_LIMIT = 2_000
 const GIT_IDENTITY_VALUE_LIMIT = 320
 const GIT_WORKTREE_OUTPUT_LIMIT = 1024 * 1024
 const GIT_WORKTREE_LIMIT = 1_000
+const GIT_HISTORY_DEFAULT_LIMIT = 200
+const GIT_HISTORY_OUTPUT_LIMIT = 4 * 1024 * 1024
 const EMPTY_CONFIG_PATH = process.platform === 'win32' ? 'NUL' : '/dev/null'
 const BASE_GIT_CONFIG = [
   'core.fsmonitor=false',
@@ -62,6 +65,84 @@ function nextNulField(output: string, cursor: number): { value: string; cursor: 
   const end = output.indexOf('\0', cursor)
   if (end < 0) return { value: output.slice(cursor), cursor: output.length }
   return { value: output.slice(cursor, end), cursor: end + 1 }
+}
+
+function nulFields(output: string): string[] {
+  const fields: string[] = []
+  let cursor = 0
+  while (cursor < output.length) {
+    const field = nextNulField(output, cursor)
+    cursor = field.cursor
+    fields.push(field.value)
+  }
+  while (fields.at(-1) === '' || /^\r?\n$/.test(fields.at(-1) ?? '')) fields.pop()
+  return fields
+}
+
+function historyRef(value: unknown): string {
+  const ref = requireString(value, 'history branch', { min: 1, max: 512, trim: true })
+  if (ref.startsWith('-') || ref.startsWith('/') || ref.endsWith('/') || ref.endsWith('.') || ref.includes('..') || ref.includes('//') || ref.includes('@{')
+    || ref.includes('[') || ref.includes(']') || ref.includes('\\') || /[\0-\x20\x7f~^:?*]/.test(ref)) {
+    throw new TypeError('history branch must be a safe Git ref')
+  }
+  if (ref.startsWith('refs/') && !ref.startsWith('refs/heads/') && !ref.startsWith('refs/remotes/')) throw new TypeError('history branch must be a local or remote branch ref')
+  return ref
+}
+
+function parseHistoryCommits(output: string): GitHistoryCommit[] {
+  const fields = nulFields(output).filter(Boolean)
+  if (fields.length % 5 !== 0) throw new Error('Git history returned an invalid record')
+  const commits: GitHistoryCommit[] = []
+  for (let index = 0; index < fields.length; index += 5) {
+    const [hashField, parentsField, subjectField, authorField, dateField] = fields.slice(index, index + 5)
+    const hash = hashField.replace(/^\r?\n/, '').slice(1)
+    const parentsValue = parentsField.slice(1)
+    const subject = subjectField.slice(1)
+    const author = authorField.slice(1)
+    const date = dateField.slice(1)
+    if (!/^[0-9a-f]{40,64}$/i.test(hash)) throw new Error('Git history returned an invalid commit id')
+    const parents = parentsValue ? parentsValue.split(' ') : []
+    if (parents.some((parent) => !/^[0-9a-f]{40,64}$/i.test(parent))) throw new Error('Git history returned an invalid parent id')
+    commits.push({ hash: hash.toLowerCase(), parents: parents.map((parent) => parent.toLowerCase()), subject, author, date, refs: [] })
+  }
+  return commits
+}
+
+function parseHistoryRefs(output: string, includeRemotes: boolean): { branches: GitHistoryBranch[]; refsByHash: Map<string, string[]> } {
+  const fields = nulFields(output)
+  if (fields.length % 2 !== 0) throw new Error('Git branches returned an invalid record')
+  const branches: GitHistoryBranch[] = []
+  const refsByHash = new Map<string, string[]>()
+  for (let index = 0; index < fields.length; index += 2) {
+    const hash = fields[index].replace(/^\r?\n/, '').toLowerCase()
+    const ref = fields[index + 1]
+    if (!/^[0-9a-f]{40,64}$/i.test(hash)) throw new Error('Git branches returned an invalid commit id')
+    const remote = ref.startsWith('refs/remotes/')
+    if (!ref.startsWith('refs/heads/') && !remote) continue
+    if (remote && (!includeRemotes || /\/HEAD$/.test(ref))) continue
+    const name = ref.replace(/^refs\/(?:heads|remotes)\//, '')
+    branches.push({ name, ref, remote })
+    const refs = refsByHash.get(hash) ?? []
+    refs.push(ref)
+    refsByHash.set(hash, refs)
+  }
+  return { branches, refsByHash }
+}
+
+function parseCommitFiles(output: string): GitCommitFile[] {
+  const fields = nulFields(output)
+  const files: GitCommitFile[] = []
+  let cursor = 0
+  while (cursor < fields.length) {
+    const status = fields[cursor++]
+    if (!/^[A-Z][0-9]{0,3}$/.test(status)) throw new Error('Git commit files returned an invalid status')
+    const previousPath = status.startsWith('R') || status.startsWith('C') ? fields[cursor++] : undefined
+    const path = fields[cursor++]
+    if (!path || path.length > 4096 || (previousPath !== undefined && (!previousPath || previousPath.length > 4096))) throw new Error('Git commit files returned an invalid path')
+    files.push({ path, status, ...(previousPath === undefined ? {} : { previousPath }) })
+    if (files.length > GIT_STATUS_ENTRY_LIMIT) throw new Error('Git commit files exceeded the safety limit')
+  }
+  return files
 }
 
 function parseNumstat(output: string, maxEntries = GIT_STATUS_ENTRY_LIMIT): ParsedNumstat {
@@ -472,6 +553,73 @@ export class GitService {
     requireProcessSuccess('Git HEAD inspection', result)
     const head = result.stdout.trim()
     return /^[0-9a-fA-F]{4,64}$/.test(head) ? head : undefined
+  }
+
+  async history(cwdValue: unknown, optionsValue?: unknown): Promise<GitHistory> {
+    if (optionsValue !== undefined && !isRecord(optionsValue)) throw new TypeError('history options must be an object')
+    const options = optionsValue as Record<string, unknown> | undefined
+    const limitValue = options?.limit ?? GIT_HISTORY_DEFAULT_LIMIT
+    if (!Number.isInteger(limitValue) || Number(limitValue) < 1 || Number(limitValue) > GIT_HISTORY_MAX_LIMIT) {
+      throw new TypeError(`history limit must be an integer from 1 to ${GIT_HISTORY_MAX_LIMIT}`)
+    }
+    const limit = Number(limitValue)
+    const includeRemotesValue = options?.includeRemotes ?? true
+    if (typeof includeRemotesValue !== 'boolean') throw new TypeError('includeRemotes must be a boolean')
+    const branch = options?.branch === undefined ? undefined : historyRef(options.branch)
+    const { cwd, overrides } = await this.withRepositoryGuards(cwdValue)
+    const head = await runGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'], { timeoutMs: 5_000, maxBytes: 64 * 1024 }, overrides)
+    if (head.code === 1 && !head.timedOut && !head.outputExceeded) return { commits: [], branches: [], truncated: false }
+    requireProcessSuccess('Git HEAD inspection', head)
+    const historyArgs = [
+      'log', '--date-order', '--no-show-signature', '--format=h%H%x00p%P%x00s%s%x00a%an%x00d%aI%x00', '-z',
+      '-n', String(limit + 1),
+    ]
+    if (branch) historyArgs.push(branch)
+    else {
+      historyArgs.push('HEAD', '--branches')
+      if (includeRemotesValue) historyArgs.push('--remotes')
+    }
+    const refsArgs = ['for-each-ref', '--format=%(objectname)%00%(refname)%00', 'refs/heads']
+    if (includeRemotesValue) refsArgs.push('refs/remotes')
+    const [historyResult, refsResult] = await Promise.all([
+      runGit(cwd, historyArgs, { timeoutMs: 20_000, maxBytes: GIT_HISTORY_OUTPUT_LIMIT }, overrides),
+      runGit(cwd, refsArgs, { timeoutMs: 10_000, maxBytes: GIT_CONFIG_OUTPUT_LIMIT }, overrides),
+    ])
+    requireProcessSuccess('Git history', historyResult)
+    requireProcessSuccess('Git branches', refsResult)
+    const commits = parseHistoryCommits(historyResult.stdout)
+    const truncated = commits.length > limit
+    if (truncated) commits.length = limit
+    const { branches, refsByHash } = parseHistoryRefs(refsResult.stdout, includeRemotesValue)
+    for (const commit of commits) commit.refs = refsByHash.get(commit.hash) ?? []
+    const headValue = head.stdout.trim().toLowerCase()
+    return { commits, branches, head: /^[0-9a-f]{40,64}$/.test(headValue) ? headValue : undefined, truncated }
+  }
+
+  async commitDetails(cwdValue: unknown, hashValue: unknown): Promise<GitCommitDetails> {
+    const hash = GitService.requireCommitish(hashValue, 'commit')
+    const { cwd, overrides } = await this.withRepositoryGuards(cwdValue)
+    const metadata = await runGit(cwd, ['show', '--no-patch', '--no-show-signature', '--format=%H%x00%P%x00%s%x00%b%x00%an%x00%aI%x00', hash], { timeoutMs: 10_000, maxBytes: GIT_CONFIG_OUTPUT_LIMIT }, overrides)
+    requireProcessSuccess('Git commit details', metadata)
+    const fields = nulFields(metadata.stdout)
+    if (fields.length !== 6) throw new Error('Git commit details returned an invalid record')
+    const commitHash = fields[0].replace(/^\r?\n/, '')
+    if (!/^[0-9a-f]{40,64}$/i.test(commitHash)) throw new Error('Git commit details returned an invalid record')
+    const parents = fields[1] ? fields[1].split(' ') : []
+    if (parents.some((parent) => !/^[0-9a-f]{40,64}$/i.test(parent))) throw new Error('Git commit details returned invalid parent ids')
+    const changedArgs = ['diff-tree', '--no-commit-id', '--name-status', '-r', '-z', '-M', '--no-ext-diff', '--no-textconv']
+    if (parents[0]) changedArgs.push(parents[0], commitHash)
+    else changedArgs.push('--root', commitHash)
+    const changed = await runGit(cwd, changedArgs, { timeoutMs: 15_000, maxBytes: GIT_STATUS_OUTPUT_LIMIT }, overrides)
+    requireProcessSuccess('Git commit file list', changed)
+    return {
+      hash: commitHash.toLowerCase(),
+      subject: fields[2],
+      body: fields[3].replace(/(?:\r?\n)+$/, ''),
+      author: fields[4],
+      date: fields[5],
+      files: parseCommitFiles(changed.stdout),
+    }
   }
 
   private static requireCommitish(value: unknown, label: string): string {

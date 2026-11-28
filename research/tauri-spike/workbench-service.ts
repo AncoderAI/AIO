@@ -552,6 +552,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'plugins:list': return { skills: [], warnings: [{ scope: 'user', path: '', message: 'Plugin discovery is pending in the Tauri workbench.' }] }
     case 'git:status': return context.smoke ? { isRepo: false, files: [] } : context.git.status(first)
     case 'git:diff': return context.git.diff(first, second, third)
+    case 'git:history': return context.smoke ? { commits: [], branches: [], truncated: false } : context.git.history(first, second)
+    case 'git:commit-details': return context.git.commitDetails(first, second)
     case 'git:stage': return context.git.stage(first, second)
     case 'git:unstage': return context.git.unstage(first, second)
     case 'git:restore': return context.git.restore(first, second)
@@ -748,7 +750,7 @@ async function main(): Promise<void> {
   const backgroundReads = new Set([
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files',
-    'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable',
+    'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'git:history', 'git:commit-details',
   ])
   lines.on('line', (line) => {
     queue = queue.then(async () => {

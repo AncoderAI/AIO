@@ -21,6 +21,7 @@ interface TitleToolbarProps {
   productName?: string
   sidebarOpen: boolean
   inspectorOpen: boolean
+  showInspector?: boolean
   terminalOpen: boolean
   onToggleInspector(): void
   onRevealInspector(): void
@@ -30,7 +31,7 @@ interface TitleToolbarProps {
   platform?: NodeJS.Platform
 }
 
-export function TitleToolbar({ project, view, productName = 'Prime Work', sidebarOpen, inspectorOpen, terminalOpen, onToggleInspector, onRevealInspector, onLeaveInspector, onToggleTerminal, onClosePage, platform = 'darwin' }: TitleToolbarProps) {
+export function TitleToolbar({ project, view, productName = 'Prime Work', sidebarOpen, inspectorOpen, showInspector = true, terminalOpen, onToggleInspector, onRevealInspector, onLeaveInspector, onToggleTerminal, onClosePage, platform = 'darwin' }: TitleToolbarProps) {
   const { t } = useI18n()
   const terminalShortcut = shortcutLabel(platform, ['Primary', 'J'])
   return (
@@ -42,7 +43,7 @@ export function TitleToolbar({ project, view, productName = 'Prime Work', sideba
       </div>
       <div className="title-toolbar__actions no-drag">
         <IconButton className={terminalOpen ? 'is-active' : ''} label={t('layout.toggleTerminal', { shortcut: terminalShortcut })} onClick={onToggleTerminal}><Terminal size={17} /></IconButton>
-        {view === 'session' ? <IconButton data-testid="inspector-hover-trigger" className={inspectorOpen ? 'is-active' : ''} label={t('layout.toggleInspector')} onPointerEnter={onRevealInspector} onPointerLeave={onLeaveInspector} onFocus={onRevealInspector} onClick={onToggleInspector}><PanelRight size={16} /></IconButton> : null}
+        {view === 'session' && showInspector ? <IconButton data-testid="inspector-hover-trigger" className={inspectorOpen ? 'is-active' : ''} label={t('layout.toggleInspector')} onPointerEnter={onRevealInspector} onPointerLeave={onLeaveInspector} onFocus={onRevealInspector} onClick={onToggleInspector}><PanelRight size={16} /></IconButton> : null}
         {view !== 'session' ? <IconButton label={t('layout.closePage')} onClick={onClosePage}><X size={17} /></IconButton> : null}
       </div>
     </header>

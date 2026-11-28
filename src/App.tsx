@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent } from 'react'
-import { PanelLeft } from 'lucide-react'
+import { GitBranch, PanelLeft } from 'lucide-react'
 import { Sidebar } from '@/components/Sidebar'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
@@ -44,6 +44,7 @@ import { HARNESS_IDS, type CodingCliPluginAction, type CodingCliPluginStatus, ty
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
 const FilesPanel = lazy(() => import('@/components/inspector/FilesPanel').then((module) => ({ default: module.FilesPanel })))
+const GitWorkspace = lazy(() => import('@/components/GitWorkspace').then((module) => ({ default: module.GitWorkspace })))
 const loadTerminalDrawer = () => import('@/components/TerminalDrawer').then((module) => ({ default: module.TerminalDrawer }))
 const TerminalDrawer = lazy(loadTerminalDrawer)
 const preloadTerminalDrawer = () => { void loadTerminalDrawer().catch(() => undefined) }
@@ -146,6 +147,8 @@ export default function App() {
   const [projectLibrary, setProjectLibrary] = useState<ProjectRecord[]>([])
   const [pageHistory, setPageHistory] = useState<Exclude<WorkspaceView, 'session'>[]>([])
   const view: WorkspaceView = pageHistory.at(-1) ?? 'session'
+  const [gitGraphOpen, setGitGraphOpen] = useState(false)
+  const gitGraphVisible = gitGraphOpen && view === 'session'
   const setView = useCallback((nextView: WorkspaceView) => {
     setPageHistory((history) => {
       if (nextView === 'session') return history.length ? [] : history
@@ -346,7 +349,7 @@ export default function App() {
     })
   }, [bridge, projects, reportError, workspace.workspaceRef])
   const terminalOpen = Boolean(activeTerminalGroup && hiddenTerminalProject !== terminalProjectKey)
-  const terminalVisible = terminalOpen && view === 'session'
+  const terminalVisible = terminalOpen && view === 'session' && !gitGraphVisible
   const compactTerminalWorkspace = terminalOpen && !workspace.loadingSession && workspace.messages.length === 0
   const openingTerminalsRef = useRef(new Set<string>())
   useEffect(() => { setHiddenTerminalProject(undefined) }, [terminalProjectKey])
@@ -384,7 +387,7 @@ export default function App() {
   const inspectorHideTimerRef = useRef<number | undefined>(undefined)
   const sidebarPinned = autoHidePanels && view !== 'session'
   const sidebarVisible = autoHidePanels ? sidebarPinned || sidebarVisibility !== 'hidden' : settingsState.sidebarOpen && !layout.sidebarSuppressed
-  const inspectorVisible = view === 'session' && (autoHidePanels ? inspectorRevealed : settingsState.inspectorOpen && !layout.inspectorSuppressed)
+  const inspectorVisible = view === 'session' && !gitGraphVisible && (autoHidePanels ? inspectorRevealed : settingsState.inspectorOpen && !layout.inspectorSuppressed)
   const handlePanelBlur = (event: ReactFocusEvent, panel: 'sidebar' | 'inspector') => {
     if (!autoHidePanels) return
     const regions = panel === 'sidebar'
@@ -463,7 +466,7 @@ export default function App() {
     reconcileTranscriptForEvent: workspace.reconcileTranscriptForEvent,
     showExtensionUi: extension.showExtensionUi, clearExtensionUi: extension.clearExtensionUi,
     refreshGit, refreshGitOnTerminalEvent: Boolean(activeCwd),
-    activeSessionVisible: view === 'session',
+    activeSessionVisible: view === 'session' && !gitGraphVisible,
   })
 
   useEffect(() => { void refreshGit(); return () => { gitRequestRef.current += 1 } }, [refreshGit])
@@ -839,6 +842,10 @@ export default function App() {
     }
   })
   const toggleTerminal = useCallback(async () => {
+    if (gitGraphOpen) {
+      setGitGraphOpen(false)
+      if (terminalOpen && view === 'session') return
+    }
     if (view !== 'session') {
       if (terminalOpen) {
         setView('session')
@@ -855,7 +862,7 @@ export default function App() {
       return
     }
     await openTerminal()
-  }, [activeTerminalGroup, openTerminal, setView, terminalOpen, terminalProjectKey, view])
+  }, [activeTerminalGroup, gitGraphOpen, openTerminal, setView, terminalOpen, terminalProjectKey, view])
   useEffect(() => {
     settingsState.setTerminalOpen(terminalOpen)
   }, [settingsState.setTerminalOpen, terminalOpen])
@@ -1026,6 +1033,11 @@ export default function App() {
           </g>
         </svg>
       </IconButton>
+      <IconButton id="workbench-git-button" data-testid="workbench-git-button" label={t('gitWorkspace.toggle')} aria-expanded={gitGraphVisible} aria-controls="workbench-git-pane" className={gitGraphVisible ? 'is-active' : ''} onClick={() => {
+        const open = !gitGraphVisible
+        setGitGraphOpen(open)
+        if (open) { setView('session'); void refreshGit() }
+      }}><GitBranch size={17} /></IconButton>
       <DesktopIdeMenu projectRoot={activeProject?.primaryFolder} />
     </div>
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={() => { sidebarPointerInsideRef.current = true }} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
@@ -1035,7 +1047,7 @@ export default function App() {
     </aside> : null}
     {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t(filePreviewOpen ? 'inspector.files.resizeDock' : 'inspector.files.resizeTree')} value={filesPaneWidth} min={filesPaneMin} max={filePreviewOpen ? filesDockMax : filesTreeMax} defaultValue={filePreviewOpen ? FILES_DOCK_DEFAULT : FILES_TREE_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={filePreviewOpen ? resizeFilesDock : resizeFilesTree} /> : null}
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
-      <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} terminalOpen={terminalVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} onToggleTerminal={toggleTerminal} onClosePage={closePage} platform={platform} />
+      <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} showInspector={!gitGraphVisible} terminalOpen={terminalVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} onToggleTerminal={toggleTerminal} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
         <NightTaskList
           tasks={nightTasks}
@@ -1048,7 +1060,12 @@ export default function App() {
           onRevealLog={bridge ? revealInFileManager : undefined}
         />
       </div>
-      <div className="workbench__content"><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
+      {gitGraphVisible ? <section id="workbench-git-pane" className="workbench__content" aria-labelledby="workbench-git-button">
+        <Suspense fallback={<LoadingPanel label="git-graph" />}>
+          <GitWorkspace key={activeCwd} projectRoot={activeCwd} projectName={activeProject?.name} status={git} onRefreshStatus={refreshGit} />
+        </Suspense>
+      </section> : null}
+      <div className="workbench__content" hidden={gitGraphVisible}><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
         <div ref={layout.sessionWorkspaceRef} className="conversation-column">
           <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
             {Object.entries(projectTerminals).map(([key, group]) => {
