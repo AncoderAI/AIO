@@ -21,6 +21,8 @@ const fixtures = [
   { name: 'whole-source.ts', mode: 'whole', bytes: 256 * 1024, topMarker: 'AIO_WHOLE_TOP', marker: 'AIO_WHOLE_END' },
   { name: 'guide.md', mode: 'preview', bytes: 16 * 1024, marker: 'AIO_MARKDOWN_END' },
   { name: 'data.json', mode: 'preview', bytes: 32 * 1024, marker: 'AIO_JSON_END' },
+  { name: '.gitignore', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_IGNORE_TOP', marker: 'AIO_IGNORE_END' },
+  { name: 'Legacy.sln', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_SOLUTION_TOP', marker: 'AIO_SOLUTION_END', encoding: 'utf16le' },
 ]
 const selectedFixtures = caseFilter ? fixtures.filter((fixture) => fixture.name === caseFilter || fixture.mode === caseFilter) : fixtures
 if (!selectedFixtures.length || !Number.isInteger(iterations) || iterations < 1 || iterations > 10) {
@@ -64,8 +66,16 @@ function processTreeMemory(rootPid) {
   return powerShellJson(script)
 }
 
-async function createFixture({ name, bytes, topMarker, marker }) {
+async function createFixture({ name, bytes, topMarker, marker, encoding }) {
   const path = join(project, name)
+  if (encoding === 'utf16le') {
+    const prefix = '\ufeffMicrosoft Visual Studio Solution File, Format Version 12.00\r\n# ' + topMarker + '\r\n'
+    const suffix = '# ' + marker + '\r\n'
+    const line = '# Unicode fixture 项目\r\n'
+    const count = Math.max(0, Math.floor((bytes / 2 - prefix.length - suffix.length) / line.length))
+    await writeFile(path, prefix + line.repeat(count) + suffix, encoding)
+    return
+  }
   if (name.endsWith('.json')) {
     const finalRow = JSON.stringify({ marker })
     let payload = '['
@@ -78,7 +88,9 @@ async function createFixture({ name, bytes, topMarker, marker }) {
     await writeFile(path, payload)
     return
   }
-  const line = name.endsWith('.md')
+  const line = name === '.gitignore'
+    ? 'build/cache/\r\n'
+    : name.endsWith('.md')
     ? '## Read-only section\n\nParagraph with code and bold text.\n\n'
     : 'export function readValue(key: string) { return key?.length ?? 0 } // fixture\r\n'
   const handle = await open(path, 'wx')
@@ -169,7 +181,7 @@ async function runScenario(fixture, iteration) {
     const openFile = '(() => { const button = [...document.querySelectorAll(".file-tree__item.is-file")].find((node) => node.textContent.includes(' + JSON.stringify(fixture.name) + ')); button.click(); return true })()'
     await evaluate(openFile)
     await waitFor(() => evaluate('Boolean(document.querySelector("[data-testid=\\"read-only-code-viewer\\"][data-ready=\\"true\\"]"))'), 'code viewer readiness', 60_000)
-    await evaluate('document.querySelector("button[data-viewer-mode=' + fixture.mode + ']")?.click()')
+    await evaluate('(() => { const button = document.querySelector("button[data-viewer-mode=' + fixture.mode + ']"); button?.focus(); button?.click() })()')
     if (fixture.mode === 'range' || fixture.mode === 'whole') {
       await waitFor(() => evaluate('document.querySelector("[data-testid=\\"read-only-code-viewer\\"]")?.textContent.includes(' + JSON.stringify(fixture.topMarker) + ')'), fixture.mode + ' viewer top marker ' + fixture.topMarker, 60_000)
     } else {
@@ -180,7 +192,7 @@ async function runScenario(fixture, iteration) {
     const memorySamples = [afterOpen]
     const scrollSelector = fixture.mode === 'preview' ? '.code-viewer__document, .code-viewer__json' : '[data-testid="code-viewer-scroll"]'
     for (const ratio of [0.15, 0.35, 0.55, 0.75, 1, 0.5, 0]) {
-      await evaluate('new Promise((resolve) => { const viewer = document.querySelector(' + JSON.stringify(scrollSelector) + '); viewer.scrollTop = ' + ratio + ' * Math.max(0, viewer.scrollHeight - viewer.clientHeight); requestAnimationFrame(() => requestAnimationFrame(resolve)) })')
+      await evaluate('new Promise((resolve) => { const viewer = document.querySelector(' + JSON.stringify(scrollSelector) + '); if (!viewer) throw new Error("Missing scroll view: " + (document.querySelector("[data-testid=read-only-code-viewer]")?.textContent ?? document.body.innerText).slice(0, 500)); viewer.scrollTop = ' + ratio + ' * Math.max(0, viewer.scrollHeight - viewer.clientHeight); requestAnimationFrame(() => requestAnimationFrame(resolve)) })')
       await sleep(120)
       memorySamples.push(processTreeMemory(child.pid))
     }

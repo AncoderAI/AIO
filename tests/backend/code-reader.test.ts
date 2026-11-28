@@ -8,6 +8,16 @@ import { isPathWithin } from '../../electron/main/validation'
 
 const roots: string[] = []
 
+function utf16Be(text: string): Buffer {
+  const littleEndian = Buffer.from(text, 'utf16le')
+  for (let index = 0; index < littleEndian.length; index += 2) {
+    const first = littleEndian[index]
+    littleEndian[index] = littleEndian[index + 1]
+    littleEndian[index + 1] = first
+  }
+  return Buffer.concat([Buffer.from([0xfe, 0xff]), littleEndian])
+}
+
 async function fixture(): Promise<{ root: string; service: CodeReaderService }> {
   const root = await mkdtemp(join(tmpdir(), 'aio-code-reader-'))
   roots.push(root)
@@ -57,6 +67,27 @@ describe('CodeReaderService', () => {
     await service.closeAll()
   })
 
+  it('reads UTF-8 BOM and UTF-16 BOM source without exposing the BOM', async () => {
+    const { root, service } = await fixture()
+    const utf8 = join(root, 'utf8.ts')
+    const utf16Le = join(root, 'utf16-le.ts')
+    const utf16BePath = join(root, 'utf16-be.ts')
+    await writeFile(utf8, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('alpha\r\n中文\n')]))
+    await writeFile(utf16Le, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('alpha\r\n中文\n', 'utf16le')]))
+    await writeFile(utf16BePath, utf16Be('alpha\r\n中文\n'))
+
+    for (const path of [utf8, utf16Le, utf16BePath]) {
+      const opened = await service.openCodeFile(root, path)
+      expect(opened.totalLines).toBe(3)
+      expect(await service.readCodeLines(opened.id, 0, 3)).toEqual({
+        start: 0,
+        lines: ['alpha', '中文', ''],
+      })
+      expect(await service.readCodeText(opened.id)).toBe('alpha\r\n中文\n')
+    }
+    await service.closeAll()
+  })
+
   it('rejects unsupported, binary, oversized preview, and outside-root paths', async () => {
     const { root, service } = await fixture()
     const image = join(root, 'image.png')
@@ -68,7 +99,7 @@ describe('CodeReaderService', () => {
     await writeFile(markdown, 'x'.repeat(512 * 1024 + 1))
     await writeFile(outside, 'outside')
     try {
-      await expect(service.openCodeFile(root, image)).rejects.toThrow(/Only source code/)
+      await expect(service.openCodeFile(root, image)).rejects.toThrow(/Only repository text files/)
       await expect(service.openCodeFile(root, binary)).rejects.toThrow(/Binary/)
       const opened = await service.openCodeFile(root, markdown)
       await expect(service.readCodeText(opened.id)).rejects.toThrow(/512 KiB/)
@@ -77,6 +108,28 @@ describe('CodeReaderService', () => {
       await rm(outside, { force: true })
       await service.closeAll()
     }
+  })
+
+  it('rejects invalid UTF-8 and disallowed control characters', async () => {
+    const { root, service } = await fixture()
+    const invalidUtf8 = join(root, 'invalid.ts')
+    const controlled = join(root, 'controlled.ts')
+    const controlledUtf16 = join(root, 'controlled-utf16.ts')
+    const allowedControls = join(root, 'allowed.ts')
+    await writeFile(invalidUtf8, Buffer.from([0x61, 0xc3, 0x28]))
+    await writeFile(controlled, 'alpha\u001bbeta')
+    await writeFile(controlledUtf16, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('alpha\u0001beta', 'utf16le')]))
+    await writeFile(allowedControls, 'alpha\tbeta\fnext\n')
+
+    await expect(service.openCodeFile(root, invalidUtf8)).rejects.toThrow()
+    await expect(service.openCodeFile(root, controlled)).rejects.toThrow(/control characters/)
+    await expect(service.openCodeFile(root, controlledUtf16)).rejects.toThrow(/control characters/)
+    const opened = await service.openCodeFile(root, allowedControls)
+    expect(await service.readCodeLines(opened.id, 0, 2)).toEqual({
+      start: 0,
+      lines: ['alpha\tbeta\fnext', ''],
+    })
+    await service.closeAll()
   })
 
   it('uses a sparse line index for large files and detects changes', async () => {
