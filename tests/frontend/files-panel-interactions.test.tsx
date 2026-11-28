@@ -82,5 +82,12 @@ describe('FilesPanel interactions', () => {
     expect([...container.querySelectorAll('[data-testid="project-search-result"]')].map((result) => result.getAttribute('data-search-kind'))).toEqual(['file', 'code'])
     expect(container.querySelector('[data-testid="project-search-results"]')).not.toBeNull()
     expect(container.querySelector('.file-tree__name')?.textContent).toBe('src')
+
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, 'another-query')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(container.querySelector('[data-testid="project-search-result"]')).toBeNull()
+    expect(container.querySelector('.file-tree__name')?.textContent).toBe('src')
   })
 })

@@ -729,10 +729,11 @@ describe('FilesPanel component', () => {
 
   it('displays message when search query does not match any file', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
-    const listFiles = vi.fn(async () => ({ entries: sampleEntries, skipped: 0, truncated: false }))
+    const searchProjectFiles = vi.fn(async () => ({ paths: [], truncated: false }))
+    const searchProjectCode = vi.fn(async () => ({ matches: [], truncated: false }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { projects: { listDirectory, listFiles } },
+      value: { projects: { listDirectory, searchProjectFiles, searchProjectCode } },
     })
 
     await act(async () => {
@@ -743,7 +744,7 @@ describe('FilesPanel component', () => {
     const searchInput = container.querySelector<HTMLInputElement>('.files-search input')!
     await enter(searchInput, 'non-existent-file-name')
     await act(async () => {
-      await flush()
+      await new Promise((resolve) => setTimeout(resolve, 220))
     })
 
     expect(container.textContent).toContain('No files match “non-existent-file-name”.')

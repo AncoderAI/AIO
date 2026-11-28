@@ -385,6 +385,7 @@ export function FilesPanel({
         const code: CodeSearchResult[] = []
         let truncated = false
         for (const root of roots) {
+          if (searchRevision.current !== revision) break
           if (!api.searchProjectFiles || !api.searchProjectCode) throw new Error(t('inspector.files.searchUnavailable'))
           const fileRequestId = crypto.randomUUID()
           const codeRequestId = crypto.randomUUID()
@@ -487,6 +488,13 @@ export function FilesPanel({
   const displayedNodes = visibleNodes.slice(0, visibleLimit)
 
   const handleQueryChange = (value: string) => {
+    if (value === query) return
+    searchRevision.current += 1
+    setFileResults([])
+    setCodeResults([])
+    setSearchTruncated(false)
+    setSearchError('')
+    setSearchLoading(Boolean(value.trim()))
     setQuery(value)
   }
 
