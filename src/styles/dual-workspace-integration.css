@@ -2,5 +2,6 @@
 .dual-workspace-viewport[hidden], .dual-workspace-conversation[hidden] { display: none; }
 .dual-workspace-conversation { flex-direction: column; }
 .dual-workspace-conversation > .conversation-pane { min-height: 0; }
-.dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer:not([hidden]) { flex: 1 1 auto; }
+.dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer:not([hidden]) { flex: 1 1 0; }
 .dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer > .resize-handle--horizontal { display: none; }
+.dual-workspace-viewport .terminal-workspace-input { flex: 0 0 auto; margin-top: auto; }

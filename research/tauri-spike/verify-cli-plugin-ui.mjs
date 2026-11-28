@@ -693,6 +693,14 @@ async function verifyDualWorkspaces(browser, catalog) {
   const left = page.locator('[data-workspace-pane="terminal"]')
   const right = page.locator('[data-workspace-pane="headless"]')
   const leftInput = left.getByTestId('terminal-workspace-draft')
+  const assertBottomDock = async (pane, selector) => {
+    const dock = pane.locator(selector)
+    await dock.waitFor()
+    const [paneBox, dockBox] = await Promise.all([pane.boundingBox(), dock.boundingBox()])
+    assert(paneBox && dockBox, `Expected visible dock ${selector}`)
+    const bottomGap = paneBox.y + paneBox.height - dockBox.y - dockBox.height
+    assert(bottomGap >= 0 && bottomGap <= 24, `Expected ${selector} at pane bottom, got ${bottomGap}px gap`)
+  }
   const terminalCount = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.filter(({ channel }) => channel === 'terminal:create').length)
   const waitForCall = (channel, expected) => page.waitForFunction(({ channel, expected }) => window.__AIO_PLUGIN_TEST__.calls.some((call) =>
     call.channel === channel && Object.entries(expected).every(([key, value]) => call.args[0]?.[key] === value)), { channel, expected })
@@ -700,6 +708,8 @@ async function verifyDualWorkspaces(browser, catalog) {
     await page.getByTestId('dual-workspace').waitFor()
     const [terminalBox, headlessBox] = await Promise.all([left.boundingBox(), right.boundingBox()])
     assert(terminalBox && headlessBox && headlessBox.x > terminalBox.x, 'Workspaces should be side by side')
+    await assertBottomDock(left, '.terminal-workspace-input')
+    await assertBottomDock(right, '.conversation-bottom-dock:visible')
     for (const plugin of plugins) {
       await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
       await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
@@ -726,6 +736,8 @@ async function verifyDualWorkspaces(browser, catalog) {
     await ompInput.fill('Right OMP command')
     await ompInput.press('Enter')
     await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) => channel === 'agent:command' && args[1]?.type === 'prompt' && args[1]?.message === 'Right OMP command'))
+    await assertBottomDock(left, '.terminal-workspace-input')
+    await assertBottomDock(right, '.conversation-bottom-dock:visible')
     for (const plugin of plugins.filter(({ id }) => id !== 'omp')) {
       await right.locator('[data-testid="coding-runtime-select"]:visible button').click()
       await right.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
@@ -733,6 +745,7 @@ async function verifyDualWorkspaces(browser, catalog) {
       await input.fill('Right normal ' + plugin.id)
       await input.press('Enter')
       await waitForCall('coding:send', { provider: plugin.id, prompt: 'Right normal ' + plugin.id })
+      await assertBottomDock(right, '.coding-cli-composer:visible')
     }
     for (const plugin of plugins) {
       await right.locator('[data-testid="bot-selector"]:visible').selectOption(plugin.id)
@@ -769,7 +782,13 @@ async function verifyDualWorkspaces(browser, catalog) {
     })
     await page.getByTestId('toggle-headless-workspace').click()
     await right.getByText('Fixture Bot completed while folded', { exact: true }).waitFor()
+    await assertBottomDock(left, '.terminal-workspace-input')
+    await assertBottomDock(right, '.headless-bot-workspace__composer')
     assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'headless:cancel')), false)
+    await page.getByTestId('sidebar-hover-trigger').hover()
+    await page.locator('.sidebar .project-row__main').getByText('Second project', { exact: true }).click()
+    await page.locator('.title-toolbar__identity strong').getByText('Second project', { exact: true }).waitFor()
+    assert.equal(await leftInput.inputValue(), '', 'A draft must not carry over to a different project folder')
     console.log('Dual workspace panes: 6 PTY selections, 6 headless routes, isolated drafts and uninterrupted collapse verified')
   } finally {
     await page.close()

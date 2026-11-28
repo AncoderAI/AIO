@@ -3,7 +3,7 @@
 .dual-workspace__pane:last-child { border-right: 0; }
 .dual-workspace__header { height: 35px; flex: 0 0 35px; display: flex; align-items: center; justify-content: space-between; gap: 7px; padding: 0 7px 0 10px; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: var(--surface-subtle); }
 .dual-workspace__header strong { min-width: 0; overflow: hidden; font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.dual-workspace__content { min-width: 0; min-height: 0; flex: 1; position: relative; }
+.dual-workspace__content { min-width: 0; min-height: 0; flex: 1; position: relative; display: flex; flex-direction: column; }
 .dual-workspace__content[hidden] { display: none; }
 .dual-workspace__pane[data-collapsed] { flex-basis: 36px; }
 .dual-workspace[data-terminal-collapsed] { grid-template-columns: 36px minmax(0, 1fr); }

@@ -1189,6 +1189,7 @@ export default function App() {
             <div className="dual-workspace-viewport" hidden={view !== 'session'}>
               <DualWorkspace
                 terminal={<>{terminalDock}<TerminalWorkspaceInput
+                  key={`${terminalProjectKey ?? ''}\0${activeCwd ?? ''}`}
                   cwd={activeCwd}
                   agent={terminalChoice}
                   cliPlugins={registry ? cliPlugins : undefined}
