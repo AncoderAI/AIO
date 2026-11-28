@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Stats } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 
 import type { AgentRpcManager } from '../../../../electron/main/agent-rpc/manager'
 import type { PrimeEventEnvelope } from '../../../../src/types/api'
@@ -78,12 +78,13 @@ export class OmpHeadlessExecution {
   }
 
   private startSmoke(cwd: string, prompt: string, resume?: string): OmpStartReceipt {
-    const smokeSessionFile = resolve(cwd, '.aio-smoke-omp.jsonl')
-    if (resume && resolve(resume) !== smokeSessionFile) throw new Error('OMP session belongs to a different project')
     const runtimeId = randomUUID()
+    if (resume && (dirname(resolve(resume)) !== cwd || !/^\.aio-smoke-omp-[0-9a-f-]{36}\.jsonl$/.test(basename(resume)))) {
+      throw new Error('OMP session belongs to a different project')
+    }
     const controller = new AbortController()
     this.smokeCancels.set(runtimeId, controller)
-    const sessionFile = resume ?? smokeSessionFile
+    const sessionFile = resume ?? resolve(cwd, `.aio-smoke-omp-${runtimeId}.jsonl`)
     const runtime = { runtimeId, harness: 'omp' as const, cwd, sessionFile, isStreaming: true }
     const done = prompt === 'AIO smoke wait for cancel'
       ? new Promise<Awaited<OmpStartReceipt['done']>>((complete) => {

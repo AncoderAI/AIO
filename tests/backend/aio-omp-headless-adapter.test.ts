@@ -30,6 +30,19 @@ function fixture(overrides: Partial<OmpHeadlessOptions> = {}) {
 }
 
 describe('OMP plugin headless execution', () => {
+  it('gives parallel smoke jobs distinct sessions and only resumes within the project', async () => {
+    const { execution } = fixture({ smoke: true })
+    const [first, second] = await Promise.all([execution.start(project, 'first'), execution.start(project, 'second')])
+    await Promise.all([first.done, second.done])
+    const firstSession = first.runtime.sessionFile
+    expect(firstSession).toBeDefined()
+    expect(firstSession).not.toBe(second.runtime.sessionFile)
+    const resumed = await execution.start(project, 'follow-up', firstSession)
+    expect(resumed.runtime.sessionFile).toBe(firstSession)
+    await resumed.done
+    await expect(execution.start(resolve(project, 'research'), 'other project', firstSession)).rejects.toThrow('different project')
+  })
+
   it('validates the native resume owner and maps the final assistant text', async () => {
     const { execution, agents, options } = fixture()
     const receipt = await execution.start(project, 'inspect', sessionFile)
