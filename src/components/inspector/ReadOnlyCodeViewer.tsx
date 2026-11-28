@@ -35,12 +35,14 @@ export function ReadOnlyCodeViewer({
   path,
   relativePath,
   target,
+  showHeader = true,
   onClose,
 }: {
   root: string
   path: string
   relativePath: string
   target?: CodeViewerTarget
+  showHeader?: boolean
   onClose(): void
 }) {
   const { t } = useI18n()
@@ -184,10 +186,10 @@ export function ReadOnlyCodeViewer({
   }
 
   return <section className="code-viewer" data-testid="read-only-code-viewer" data-ready={handle ? 'true' : 'false'}>
-    <header className="code-viewer__toolbar">
+    {showHeader ? <header className="code-viewer__toolbar">
       <IconButton size="small" label={t('inspector.codeViewer.close')} onClick={onClose}><X size={14} /></IconButton>
       <strong title={path}>{handle?.fileName ?? relativePath}</strong>
-    </header>
+    </header> : null}
     {error ? <div className="code-viewer__message" role="alert">{error}</div> : null}
     {loading ? <div className="code-viewer__message">{t('inspector.codeViewer.loading')}</div> : null}
     {!error && !loading && handle ? <div ref={scroller} className="code-viewer__source scroll-area" data-testid="code-viewer-scroll" data-loaded-start={page.start} data-loaded-end={page.start + page.lines.length} onScroll={onScroll}>

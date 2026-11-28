@@ -16,6 +16,7 @@ import { useI18n } from '@/lib/i18n'
 import type { GitStatus, ProjectFileEntry, ProjectRecord } from '@/types/api'
 import { EmptyState } from '../ui'
 import { ResizeHandle } from '../ResizeHandle'
+import { FilePreviewTabs, useFilePreviewTabs } from './FilePreviewTabs'
 import { ReadOnlyCodeViewer } from './ReadOnlyCodeViewer'
 import './FilesPanelInteractions.css'
 
@@ -317,7 +318,7 @@ export function FilesPanel({
   const loadToken = useRef(0)
   const searchRevision = useRef(0)
   const navigationRevision = useRef(0)
-  const [selectedFile, setSelectedFile] = useState<{ projectId: string; root: string; path: string; relativePath: string; target?: { line: number; column?: number; revision: number } }>()
+  const previewTabs = useFilePreviewTabs(project?.id)
 
   const load = async () => {
     const token = ++loadToken.current
@@ -503,8 +504,7 @@ export function FilesPanel({
 
   const openSearchResult = (root: string, path: string, line?: number, column?: number) => {
     if (!project) return
-    setSelectedFile({
-      projectId: project.id,
+    previewTabs.open({
       root,
       path: absoluteProjectPath(root, path),
       relativePath: path,
@@ -534,7 +534,7 @@ export function FilesPanel({
     )
   }
 
-  const preview = selectedFile?.projectId === project.id ? selectedFile : undefined
+  const preview = previewTabs.active
   const treeMax = Math.max(120, Math.min(520, window.innerWidth - 480))
   const boundedTreeWidth = Math.min(treeMax, Math.max(120, treeWidth))
   return (
@@ -670,7 +670,7 @@ export function FilesPanel({
                   onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path))}
                   onClick={() => {
                     if (isReadOnlyPreviewFile(node.name) && typeof window.prime?.projects.openCodeFile === 'function') {
-                      setSelectedFile({ projectId: project.id, root: node.root, path: node.fullPath, relativePath: node.path })
+                      previewTabs.open({ root: node.root, path: node.fullPath, relativePath: node.path })
                     } else {
                       onReveal(node.fullPath)
                     }
@@ -716,16 +716,18 @@ export function FilesPanel({
       </div>
       </div>
       {preview ? <ResizeHandle orientation="vertical" inverted label={t('inspector.files.resizeTree')} value={boundedTreeWidth} min={120} max={treeMax} defaultValue={220} containerSelector=".files-panel" cssVariable="--files-tree-width" testId="files-tree-resize" onChange={onTreeWidthChange} /> : null}
-      {preview ? (
+      {preview ? <div className="files-panel__preview">
+        <FilePreviewTabs tabs={previewTabs.tabs} activePath={preview.path} onSelect={previewTabs.select} onClose={previewTabs.close} />
         <ReadOnlyCodeViewer
           key={`${preview.root}\0${preview.path}`}
           root={preview.root}
           path={preview.path}
           relativePath={preview.relativePath}
           target={preview.target}
-          onClose={() => setSelectedFile(undefined)}
+          showHeader={false}
+          onClose={() => previewTabs.close(preview.path)}
         />
-      ) : null}
+      </div> : null}
       {contextMenu ? createPortal(<div className="file-tree-context-menu" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={(event) => event.stopPropagation()}>
         <button type="button" role="menuitem" data-testid="copy-path-menu-item" onClick={() => void copyContextPath()}><Copy size={13} />{t('inspector.files.copyPath')}</button>
       </div>, document.body) : null}

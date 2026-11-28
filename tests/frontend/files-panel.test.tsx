@@ -405,13 +405,16 @@ describe('FilesPanel component', () => {
     expect(findTreeItem(container, 'README.md').getAttribute('aria-current')).toBe('true')
     expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('# Readme')
 
-    await act(async () => container.querySelector<HTMLButtonElement>('.code-viewer__toolbar button')!.click())
+    await act(async () => { container.querySelector<HTMLButtonElement>('.file-preview-tab.is-active .file-preview-tab__close')!.click(); await flush() })
     expect(closeCodeFile).toHaveBeenCalledWith('file-2')
     expect(container.querySelector('.file-tree')).toBe(tree)
+    expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('"name": "test"')
+    await act(async () => container.querySelector<HTMLButtonElement>('.file-preview-tab.is-active .file-preview-tab__close')!.click())
+    expect(closeCodeFile).toHaveBeenCalledWith('file-1')
     expect(container.querySelector('[data-testid="read-only-code-viewer"]')).toBeNull()
   })
 
-  it('renders Markdown without loading images or creating network links', async () => {
+  it('renders Markdown as paged source without creating image or link elements', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
     const markdown = '# Guide\n\n[external](https://example.test)\n\n![image](https://example.test/image.png)\n\n<img src="https://example.test/raw.png">'
     Object.defineProperty(window, 'prime', {

@@ -1,0 +1,99 @@
+// @vitest-environment jsdom
+
+import { act, useEffect } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { FilePreviewTabs, type FilePreviewTabsState, useFilePreviewTabs } from '../../src/components/inspector/FilePreviewTabs'
+import { I18nProvider } from '../../src/lib/i18n'
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const tab = (name: string, line?: number) => ({
+  root: '/repo',
+  path: `/repo/${name}`,
+  relativePath: name,
+  ...(line ? { target: { line, revision: line } } : {}),
+})
+
+describe('useFilePreviewTabs', () => {
+  let container: HTMLDivElement
+  let root: Root
+  let state: FilePreviewTabsState
+
+  beforeEach(() => {
+    container = document.body.appendChild(document.createElement('div'))
+    root = createRoot(container)
+  })
+
+  afterEach(() => {
+    act(() => root.unmount())
+    container.remove()
+  })
+
+  const render = async (projectId = 'project-a') => {
+    function Harness() {
+      const next = useFilePreviewTabs(projectId)
+      useEffect(() => { state = next })
+      return null
+    }
+    await act(async () => root.render(<Harness />))
+  }
+
+  it('deduplicates paths, preserves locations, and resets between projects', async () => {
+    await render()
+    act(() => state.open(tab('a.ts', 7)))
+    act(() => state.open(tab('b.ts')))
+    act(() => state.open(tab('a.ts')))
+    expect(state.tabs).toHaveLength(2)
+    expect(state.active?.path).toBe('/repo/a.ts')
+    expect(state.active?.target?.line).toBe(7)
+
+    await render('project-b')
+    expect(state.tabs).toEqual([])
+    expect(state.active).toBeUndefined()
+  })
+
+  it('chooses the next or previous tab when closing files', async () => {
+    await render()
+    act(() => state.open(tab('a.ts')))
+    act(() => state.open(tab('b.ts')))
+    act(() => state.open(tab('c.ts')))
+    act(() => state.select('/repo/b.ts'))
+    act(() => state.close('/repo/b.ts'))
+    expect(state.active?.path).toBe('/repo/c.ts')
+
+    act(() => state.open(tab('b.ts')))
+    act(() => state.select('/repo/b.ts'))
+    act(() => state.close('/repo/b.ts'))
+    expect(state.active?.path).toBe('/repo/c.ts')
+
+  })
+})
+
+describe('FilePreviewTabs', () => {
+  let container: HTMLDivElement
+  let root: Root
+
+  beforeEach(() => {
+    container = document.body.appendChild(document.createElement('div'))
+    root = createRoot(container)
+  })
+
+  afterEach(() => {
+    act(() => root.unmount())
+    container.remove()
+    vi.restoreAllMocks()
+  })
+
+  it('renders tabs and independent close buttons', async () => {
+    const tabs = [tab('a.ts'), tab('b.ts'), tab('c.ts')]
+    const onSelect = vi.fn()
+    const onClose = vi.fn()
+    await act(async () => root.render(<I18nProvider preference="en"><FilePreviewTabs tabs={tabs} activePath="/repo/b.ts" onSelect={onSelect} onClose={onClose} /></I18nProvider>))
+
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3)
+    expect(container.querySelector('[aria-label="Close b.ts"]')).not.toBeNull()
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="Close c.ts"]')!.click())
+    expect(onClose).toHaveBeenCalledWith('/repo/c.ts')
+  })
+})
