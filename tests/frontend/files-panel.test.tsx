@@ -361,6 +361,7 @@ describe('FilesPanel component', () => {
 
   it('keeps the tree visible while opening, switching, and closing a read-only preview', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
+    const onPreviewVisibilityChange = vi.fn()
     const openCodeFile = vi.fn(async (_root: string, path: string) => path.endsWith('README.md')
       ? { id: 'file-2', fileName: 'README.md', byteLength: 8, totalLines: 1, kind: 'markdown' as const }
       : { id: 'file-1', fileName: 'package.json', byteLength: 40, totalLines: 3, kind: 'json' as const })
@@ -375,7 +376,7 @@ describe('FilesPanel component', () => {
     })
 
     await act(async () => {
-      root.render(<FilesPanel project={sampleProject} git={emptyGit} onReveal={vi.fn()} />)
+      root.render(<FilesPanel project={sampleProject} git={emptyGit} onPreviewVisibilityChange={onPreviewVisibilityChange} onReveal={vi.fn()} />)
       await flush()
     })
     await act(async () => {
@@ -412,6 +413,7 @@ describe('FilesPanel component', () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.file-preview-tab.is-active .file-preview-tab__close')!.click())
     expect(closeCodeFile).toHaveBeenCalledWith('file-1')
     expect(container.querySelector('[data-testid="read-only-code-viewer"]')).toBeNull()
+    expect(onPreviewVisibilityChange.mock.calls).toEqual([[false], [true], [false]])
   })
 
   it('renders Markdown as paged source without creating image or link elements', async () => {

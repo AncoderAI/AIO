@@ -7,7 +7,7 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { codeFileKind } from '@/lib/code-file-kind'
 import { basename } from '@/lib/data'
@@ -290,13 +290,17 @@ export function FilesPanel({
   project,
   git,
   treeWidth = 220,
+  treeWidthMax = Math.min(520, window.innerWidth - 480),
   onTreeWidthChange = () => undefined,
+  onPreviewVisibilityChange,
   onReveal,
 }: {
   project?: ProjectRecord
   git: GitStatus
   treeWidth?: number
+  treeWidthMax?: number
   onTreeWidthChange?(value: number): void
+  onPreviewVisibilityChange?(open: boolean): void
   onReveal(path: string): void
 }) {
   const { t } = useI18n()
@@ -319,6 +323,8 @@ export function FilesPanel({
   const searchRevision = useRef(0)
   const navigationRevision = useRef(0)
   const previewTabs = useFilePreviewTabs(project?.id)
+  const previewVisible = Boolean(previewTabs.active)
+  useLayoutEffect(() => { onPreviewVisibilityChange?.(previewVisible) }, [onPreviewVisibilityChange, previewVisible])
 
   const load = async () => {
     const token = ++loadToken.current
@@ -543,7 +549,7 @@ export function FilesPanel({
   }
 
   const preview = previewTabs.active
-  const treeMax = Math.max(120, Math.min(520, window.innerWidth - 480))
+  const treeMax = Math.max(120, treeWidthMax)
   const boundedTreeWidth = Math.min(treeMax, Math.max(120, treeWidth))
   return (
     <div className={preview ? 'files-panel files-panel--preview' : 'files-panel'} style={{ '--files-tree-width': `${boundedTreeWidth}px` } as CSSProperties}>

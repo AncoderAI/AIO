@@ -233,11 +233,13 @@ async function runScenario(fixture, iteration) {
       await waitFor(() => checkDock(false), 'file pane stays next to the collapsed sidebar rail')
     }
     await sleep(750)
+    const treeOnlyWidth = await evaluate('document.querySelector(".workbench-files-pane").getBoundingClientRect().width')
     const baseline = processTreeMemory(child.pid)
     const openedAt = Date.now()
     const openFile = '(() => { const button = [...document.querySelectorAll(".file-tree__item.is-file")].find((node) => node.textContent.includes(' + JSON.stringify(fixture.name) + ')); if (!button) return false; button.focus(); button.click(); return true })()'
     await waitFor(() => evaluate(openFile), 'opening fixture ' + fixture.name)
     await waitFor(() => evaluate('Boolean(document.querySelector("[data-testid=\\"read-only-code-viewer\\"][data-ready=\\"true\\"]"))'), 'code viewer readiness', 60_000)
+    assert((await evaluate('document.querySelector(".workbench-files-pane").getBoundingClientRect().width')) > treeOnlyWidth, 'Opening a file should restore the wider preview pane')
     assert.equal(await evaluate(`(() => {
       const tree = document.querySelector('.file-tree')?.getBoundingClientRect()
       const preview = document.querySelector('[data-testid=read-only-code-viewer]')?.getBoundingClientRect()
@@ -364,6 +366,12 @@ async function runScenario(fixture, iteration) {
         await evaluate(`${ideMenu}.click()`)
         dom.detectedIdes = detected.map(({ id }) => id)
       }
+      const dockWidth = await evaluate('document.querySelector(".workbench-files-pane").getBoundingClientRect().width')
+      const treeWidth = await evaluate('document.querySelector(".files-panel__left").getBoundingClientRect().width')
+      await evaluate('document.querySelector(".file-preview-tab__close").click()')
+      await waitFor(() => evaluate(`Math.abs(document.querySelector('.workbench-files-pane').getBoundingClientRect().width - ${treeWidth}) <= 2`), 'last tab closes and the explorer returns to tree width')
+      await waitFor(() => evaluate(openFile), 'reopening the fixture')
+      await waitFor(() => evaluate(`Math.abs(document.querySelector('.workbench-files-pane').getBoundingClientRect().width - ${dockWidth}) <= 2`), 'reopening restores the previous preview width')
       await evaluate(`${rail}.click()`)
       await waitFor(() => evaluate('!document.getElementById("inspector-panel-files")'), 'files panel closed by the left rail')
       assert.equal(await evaluate(`${rail}.getAttribute("aria-expanded")`), 'false')

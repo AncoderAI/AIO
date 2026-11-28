@@ -368,6 +368,7 @@ export default function App() {
   })
   const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>('hidden')
   const [filesOpen, setFilesOpen] = useState(false)
+  const [filePreviewOpen, setFilePreviewOpen] = useState(false)
   const [filesDockWidth, setFilesDockWidth] = useState(() => readStoredPaneSize('aio.files-dock-width.v1', FILES_DOCK_DEFAULT))
   const [filesTreeWidth, setFilesTreeWidth] = useState(() => readStoredPaneSize('aio.files-tree-width.v1', FILES_TREE_DEFAULT))
   const hideAutomaticSidebar = useCallback(() => {
@@ -985,7 +986,19 @@ export default function App() {
 
   const filesDockMax = Math.max(FILES_DOCK_MIN, window.innerWidth - 44 - (sidebarVisible ? 280 : 0) - 80)
   const boundedFilesDockWidth = Math.min(filesDockMax, Math.max(FILES_DOCK_MIN, filesDockWidth))
-  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" style={{ '--files-pane-user-width': `${boundedFilesDockWidth}px` } as CSSProperties} data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
+  const filesTreeMax = Math.max(FILES_TREE_MIN, Math.min(520, window.innerWidth - 480, boundedFilesDockWidth - 108))
+  const boundedFilesTreeWidth = Math.min(filesTreeMax, Math.max(FILES_TREE_MIN, filesTreeWidth))
+  const filesPaneWidth = filePreviewOpen ? boundedFilesDockWidth : boundedFilesTreeWidth
+  const filesPaneMin = filePreviewOpen ? FILES_DOCK_MIN : FILES_TREE_MIN
+  const resizeFilesTree = (value: number) => {
+    setFilesTreeWidth(value)
+    try { window.localStorage.setItem('aio.files-tree-width.v1', String(value)) } catch {}
+  }
+  const resizeFilesDock = (value: number) => {
+    setFilesDockWidth(value)
+    try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {}
+  }
+  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" style={{ '--files-pane-user-width': `${filesPaneWidth}px`, '--files-pane-min-width': `${filesPaneMin}px` } as CSSProperties} data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
     onPointerOverCapture={(event) => {
       if (autoHidePanels && sidebarVisible && event.target instanceof Element
         && event.target.closest('.composer-input, .coding-cli-composer, .terminal-surface:not([hidden])')) {
@@ -1005,15 +1018,15 @@ export default function App() {
     }}>
     <div className="sidebar-rail" onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
       <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onPointerEnter={() => { sidebarPointerInsideRef.current = true; revealAutomaticSidebar() }} onPointerLeave={hideSidebarOnExit} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
-      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => setFilesOpen((open) => !open)}><FolderTree size={17} /></IconButton>
+      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => { if (filesOpen) setFilePreviewOpen(false); setFilesOpen(!filesOpen) }}><FolderTree size={17} /></IconButton>
       <DesktopIdeMenu projectRoot={activeProject?.primaryFolder} />
     </div>
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={() => { sidebarPointerInsideRef.current = true }} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     {filesOpen ? <aside id="inspector-panel-files" className="workbench-files-pane" aria-labelledby="workbench-files-button">
-      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} treeWidth={Math.max(FILES_TREE_MIN, filesTreeWidth)} onTreeWidthChange={(value) => { setFilesTreeWidth(value); try { window.localStorage.setItem('aio.files-tree-width.v1', String(value)) } catch {} }} onReveal={revealInFileManager} /></Suspense>
+      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} /></Suspense>
     </aside> : null}
-    {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t('inspector.files.resizeDock')} value={boundedFilesDockWidth} min={FILES_DOCK_MIN} max={filesDockMax} defaultValue={FILES_DOCK_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={(value) => { setFilesDockWidth(value); try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {} }} /> : null}
+    {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t(filePreviewOpen ? 'inspector.files.resizeDock' : 'inspector.files.resizeTree')} value={filesPaneWidth} min={filesPaneMin} max={filePreviewOpen ? filesDockMax : filesTreeMax} defaultValue={filePreviewOpen ? FILES_DOCK_DEFAULT : FILES_TREE_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={filePreviewOpen ? resizeFilesDock : resizeFilesTree} /> : null}
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
       <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} terminalOpen={terminalVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} onToggleTerminal={toggleTerminal} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
