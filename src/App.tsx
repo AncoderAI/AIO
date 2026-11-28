@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent } from 'react'
-import { FolderTree, PanelLeft } from 'lucide-react'
+import { PanelLeft } from 'lucide-react'
 import { Sidebar } from '@/components/Sidebar'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
@@ -1018,7 +1018,16 @@ export default function App() {
     }}>
     <div className="sidebar-rail" onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
       <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onPointerEnter={() => { sidebarPointerInsideRef.current = true; revealAutomaticSidebar() }} onPointerLeave={hideSidebarOnExit} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
-      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => { if (filesOpen) setFilePreviewOpen(false); setFilesOpen(!filesOpen) }}><FolderTree size={17} /></IconButton>
+      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => { if (filesOpen) setFilePreviewOpen(false); setFilesOpen(!filesOpen) }}>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+          <path d="M5 9v10.5h6.5M5 13h6.5" />
+          <g data-folder-level="1"><path d="M2 8V3a1 1 0 0 1 1-1h3.3L8 3.7h3a1 1 0 0 1 1 1V8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z" /></g>
+          <g data-folder-level="2">
+            <path d="M11.5 14.5v-4a1 1 0 0 1 1-1h3l1.5 1.5h4a1 1 0 0 1 1 1v2.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1Z" />
+            <path d="M11.5 21v-4a1 1 0 0 1 1-1h3l1.5 1.5h4a1 1 0 0 1 1 1V21a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1Z" />
+          </g>
+        </svg>
+      </IconButton>
       <DesktopIdeMenu projectRoot={activeProject?.primaryFolder} />
     </div>
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={() => { sidebarPointerInsideRef.current = true }} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
