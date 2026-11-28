@@ -371,6 +371,7 @@ export default function App() {
   })
   const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>('hidden')
   const [filesOpen, setFilesOpen] = useState(false)
+  const [filesPaneMounted, setFilesPaneMounted] = useState(false)
   const [filePreviewOpen, setFilePreviewOpen] = useState(false)
   const [filesDockWidth, setFilesDockWidth] = useState(() => readStoredPaneSize('aio.files-dock-width.v1', FILES_DOCK_DEFAULT))
   const [filesTreeWidth, setFilesTreeWidth] = useState(() => readStoredPaneSize('aio.files-tree-width.v1', FILES_TREE_DEFAULT))
@@ -1025,7 +1026,7 @@ export default function App() {
     }}>
     <div className="sidebar-rail" onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
       <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onPointerEnter={() => { sidebarPointerInsideRef.current = true; revealAutomaticSidebar() }} onPointerLeave={hideSidebarOnExit} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
-      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => { if (filesOpen) setFilePreviewOpen(false); setFilesOpen(!filesOpen) }}>
+      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => { setFilesPaneMounted(true); setFilesOpen(!filesOpen) }}>
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
           <g data-folder-level="1"><path d="M2 8V3a1 1 0 0 1 1-1h3.3L8 3.7h3a1 1 0 0 1 1 1V8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1Z" /></g>
           <g data-folder-level="2">
@@ -1042,8 +1043,8 @@ export default function App() {
     </div>
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={() => { sidebarPointerInsideRef.current = true }} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
-    {filesOpen ? <aside id="inspector-panel-files" className="workbench-files-pane" aria-labelledby="workbench-files-button">
-      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} /></Suspense>
+    {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
+      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} /></Suspense>
     </aside> : null}
     {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t(filePreviewOpen ? 'inspector.files.resizeDock' : 'inspector.files.resizeTree')} value={filesPaneWidth} min={filesPaneMin} max={filePreviewOpen ? filesDockMax : filesTreeMax} defaultValue={filePreviewOpen ? FILES_DOCK_DEFAULT : FILES_TREE_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={filePreviewOpen ? resizeFilesDock : resizeFilesTree} /> : null}
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>

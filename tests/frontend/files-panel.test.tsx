@@ -375,10 +375,11 @@ describe('FilesPanel component', () => {
       value: { projects: { listDirectory, openCodeFile, readCodeLines, closeCodeFile } },
     })
 
-    await act(async () => {
-      root.render(<FilesPanel project={sampleProject} git={emptyGit} onPreviewVisibilityChange={onPreviewVisibilityChange} onReveal={vi.fn()} />)
+    const renderPane = (visible: boolean) => act(async () => {
+      root.render(<FilesPanel project={sampleProject} git={emptyGit} visible={visible} onPreviewVisibilityChange={onPreviewVisibilityChange} onReveal={vi.fn()} />)
       await flush()
     })
+    await renderPane(true)
     await act(async () => {
       findTreeItem(container, 'package.json').click()
       await flush()
@@ -406,14 +407,22 @@ describe('FilesPanel component', () => {
     expect(findTreeItem(container, 'README.md').getAttribute('aria-current')).toBe('true')
     expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('# Readme')
 
+    await renderPane(false)
+    expect(container.querySelector('[data-testid="read-only-code-viewer"]')).toBeNull()
+    expect(closeCodeFile).toHaveBeenCalledWith('file-2')
+    await renderPane(true)
+    expect([...container.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(['package.json', 'README.md'])
+    expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('README.md')
+    expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('# Readme')
+    const restoredTree = container.querySelector('.file-tree')
     await act(async () => { container.querySelector<HTMLButtonElement>('.file-preview-tab.is-active .file-preview-tab__close')!.click(); await flush() })
     expect(closeCodeFile).toHaveBeenCalledWith('file-2')
-    expect(container.querySelector('.file-tree')).toBe(tree)
+    expect(container.querySelector('.file-tree')).toBe(restoredTree)
     expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('"name": "test"')
     await act(async () => container.querySelector<HTMLButtonElement>('.file-preview-tab.is-active .file-preview-tab__close')!.click())
     expect(closeCodeFile).toHaveBeenCalledWith('file-1')
     expect(container.querySelector('[data-testid="read-only-code-viewer"]')).toBeNull()
-    expect(onPreviewVisibilityChange.mock.calls).toEqual([[false], [true], [false]])
+    expect(onPreviewVisibilityChange.mock.calls).toEqual([[false], [true], [false], [true], [false]])
   })
 
   it('renders Markdown as paged source without creating image or link elements', async () => {

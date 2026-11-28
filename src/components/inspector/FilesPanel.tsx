@@ -290,6 +290,7 @@ export function collectDirectoryIds(nodes: FileTreeNode[]): Set<string> {
 export function FilesPanel({
   project,
   git,
+  visible = true,
   treeWidth = 220,
   treeWidthMax = Math.min(520, window.innerWidth - 480),
   onTreeWidthChange = () => undefined,
@@ -298,6 +299,7 @@ export function FilesPanel({
 }: {
   project?: ProjectRecord
   git: GitStatus
+  visible?: boolean
   treeWidth?: number
   treeWidthMax?: number
   onTreeWidthChange?(value: number): void
@@ -325,7 +327,7 @@ export function FilesPanel({
   const navigationRevision = useRef(0)
   const previewTabs = useFilePreviewTabs(project?.id)
   const previewVisible = Boolean(previewTabs.active)
-  useLayoutEffect(() => { onPreviewVisibilityChange?.(previewVisible) }, [onPreviewVisibilityChange, previewVisible])
+  useLayoutEffect(() => { onPreviewVisibilityChange?.(visible && previewVisible) }, [onPreviewVisibilityChange, previewVisible, visible])
 
   const load = async () => {
     const token = ++loadToken.current
@@ -370,6 +372,7 @@ export function FilesPanel({
   }, [project?.id, project?.primaryFolder, project?.folders.join('\0'), project?.harness])
 
   useEffect(() => {
+    if (!visible) return
     const trimmed = query.trim()
     const api = window.prime?.projects as ProjectSearchApi | undefined
     if (!project || !api || !trimmed) {
@@ -429,9 +432,13 @@ export function FilesPanel({
       searchRevision.current += 1
       for (const requestId of requestIds) void api.cancelProjectSearch?.(requestId).catch(() => undefined)
     }
-  }, [project, query, t])
+  }, [project, query, t, visible])
 
   useEffect(() => {
+    if (!visible) {
+      setContextMenu(undefined)
+      return
+    }
     if (!contextMenu) return
     const close = () => setContextMenu(undefined)
     const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') close() }
@@ -443,7 +450,7 @@ export function FilesPanel({
       window.removeEventListener('blur', close)
       document.removeEventListener('keydown', closeOnEscape)
     }
-  }, [contextMenu])
+  }, [contextMenu, visible])
 
   const loadChildren = async (node: FileTreeNode) => {
     if (!project || !window.prime) return
@@ -541,6 +548,7 @@ export function FilesPanel({
     void loadChildren(node)
   }
 
+  if (!visible) return null
   if (!project) {
     return (
       <EmptyState icon={<Folder size={24} />} title={t('inspector.files.emptyTitle')}>
