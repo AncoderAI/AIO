@@ -711,14 +711,42 @@ async function verifyDualWorkspaces(browser, catalog) {
     await assertBottomDock(left, '.terminal-workspace-input')
     await assertBottomDock(right, '.conversation-bottom-dock:visible')
     for (const plugin of plugins) {
+      await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.holdTerminalLaunch = true })
       await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
       await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
       await waitForCall('terminal:create', { agent: plugin.id })
+      const prompt = 'Send while startup is pending: ' + plugin.id
+      await leftInput.fill(prompt)
+      await leftInput.press('Enter')
+      assert.equal(await leftInput.isDisabled(), true, 'The first prompt must wait for the PTY')
+      await page.evaluate(() => {
+        const state = window.__AIO_PLUGIN_TEST__
+        state.holdTerminalLaunch = false
+        state.releaseTerminalLaunch()
+      })
+      const sequence = plugins.indexOf(plugin) + 1
+      await page.waitForFunction(({ id, prompt }) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+        channel === 'terminal:submit-task' && args[0] === id && args[1] === prompt),
+      { id: sequence === 1 ? 'layout-terminal' : 'layout-terminal-' + sequence, prompt })
+      await page.waitForFunction(() => document.querySelector('[data-testid="terminal-workspace-draft"]').value === '')
+      assert.equal(await terminalCount(), sequence, 'Selecting and sending should share the same launch')
     }
-    await left.locator('.terminal-live-dot.is-connected').first().waitFor()
-    await leftInput.fill('Left PTY command')
-    await left.getByRole('button', { name: 'Send to terminal', exact: true }).click()
-    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) => channel === 'terminal:submit-task' && args[1] === 'Left PTY command'))
+    for (const plugin of [plugins[2], plugins[1]]) {
+      if (plugin.id === 'claude') {
+        await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
+        await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
+      }
+      const tab = left.locator('.terminal-tab.is-active').filter({ hasText: new RegExp(plugin.id, 'i') })
+      await tab.locator('.terminal-tab__close').click()
+      const prompt = 'Reopen and send: ' + plugin.id
+      const before = await terminalCount()
+      await leftInput.fill(prompt)
+      await left.getByRole('button', { name: 'Send to terminal', exact: true }).click()
+      await page.waitForFunction(({ id, prompt }) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+        channel === 'terminal:submit-task' && args[0] === id && args[1] === prompt),
+      { id: 'layout-terminal-' + (before + 1), prompt })
+      assert.equal(await terminalCount(), before + 1)
+    }
 
     for (const plugin of plugins) {
       await left.getByTestId('bot-selector').selectOption(plugin.id)

@@ -1,5 +1,5 @@
 import { ChevronDown, Maximize2, Minimize2, Plus, Terminal as TerminalIcon, Trash2, X } from 'lucide-react'
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -21,6 +21,7 @@ export interface TerminalLaunch {
   role?: 'bot'
   adoptedTerminalId?: string
   adoptedShell?: string
+  onConnect?(result: { submit(text: string): Promise<void> } | Error): void
 }
 
 interface TerminalDrawerProps {
@@ -33,6 +34,7 @@ interface TerminalDrawerProps {
   minHeight: number
   maxHeight: number
   defaultHeight: number
+  preserveInputFocus?: boolean
   launches?: TerminalLaunchRequest[]
   onLaunchesConsumed(ids: string[]): void
   onActiveAgentChange?(agent?: TerminalAgent, role?: 'bot'): void
@@ -77,8 +79,10 @@ interface TerminalViewProps {
   role?: 'bot'
   adoptedTerminalId?: string
   adoptedShell?: string
+  onConnect?: TerminalLaunch['onConnect']
   label: string
   visible: boolean
+  preserveInputFocus?: boolean
   onRestoreSettled?(id: string, started: boolean): void
   onStateChange(state: Pick<TerminalTab, 'shellName' | 'connected'>): void
   onSelectionChange(text: string, truncated: boolean): void
@@ -92,6 +96,7 @@ export interface TerminalDrawerHandle {
   clearSelection(): void
   readSelectionContext(): TerminalPromptContext | undefined
   submitToAgent(agent: TerminalAgent, text: string): Promise<void>
+  activateWorkspaceAgent(agent: TerminalAgent, cwd: string): Pick<TerminalViewHandle, 'submit'> | undefined
   submitToBot(agent: TerminalAgent, text: string): Promise<void>
   closeBot(): void
 }
@@ -144,7 +149,7 @@ function readTerminalContent(terminal: Terminal): { content: string; contentTrun
   return { content: bounded.text, contentTruncated: bounded.truncated }
 }
 
-const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, sessionPath, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, label, visible, onRestoreSettled, onStateChange, onSelectionChange, onTerminated, onError }, ref) {
+const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, sessionPath, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, label, visible, preserveInputFocus, onRestoreSettled, onStateChange, onSelectionChange, onTerminated, onError }, ref) {
   const { t } = useI18n()
   const [starting, setStarting] = useState(Boolean(agent && cwd && window.prime))
   const containerRef = useRef<HTMLDivElement>(null)
@@ -163,6 +168,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   const labelRef = useRef(label)
   const tRef = useRef(t)
   const activeContextTimerRef = useRef<number | undefined>(undefined)
+  const mountGeneration = useRef(0)
   visibleRef.current = visible
   sessionPathRef.current = sessionPath
   onStateChangeRef.current = onStateChange
@@ -171,6 +177,29 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   onTerminatedRef.current = onTerminated
   labelRef.current = label
   tRef.current = t
+
+  const submit = useCallback(async (text: string) => {
+    const terminal = terminalRef.current
+    const id = terminalIdRef.current
+    if (!terminal || !id || !runningRef.current || !window.prime) {
+      throw new Error(tRef.current('terminal.agentNotReady'))
+    }
+    const normalized = text.replace(/\r\n?|\n/g, '\r')
+    for (const character of normalized) {
+      const code = character.charCodeAt(0)
+      if ((code < 32 && code !== 9 && code !== 13) || (code >= 127 && code <= 159)) {
+        throw new Error(tRef.current('terminal.promptControls'))
+      }
+    }
+    if (window.prime.terminal.submitTask) {
+      await window.prime.terminal.submitTask(id, text)
+      return
+    }
+    const bracketed = terminal.modes.bracketedPasteMode
+    if (!bracketed && /[\r\t]/.test(normalized)) throw new Error(tRef.current('terminal.promptMultiline'))
+    const input = bracketed ? `\x1b[200~${normalized}\x1b[201~\r` : `${normalized}\r`
+    await window.prime.terminal.input(id, input, true)
+  }, [])
 
   useImperativeHandle(ref, () => ({
     focus: () => terminalRef.current?.focus(),
@@ -193,29 +222,8 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       const terminal = terminalRef.current
       return terminal ? boundTerminalText(terminal.getSelection(), TERMINAL_SELECTION_MAX_CHARS) : { text: '', truncated: false }
     },
-    submit: async (text) => {
-      const terminal = terminalRef.current
-      const id = terminalIdRef.current
-      if (!terminal || !id || !runningRef.current || !window.prime) {
-        throw new Error(tRef.current('terminal.agentNotReady'))
-      }
-      const normalized = text.replace(/\r\n?|\n/g, '\r')
-      for (const character of normalized) {
-        const code = character.charCodeAt(0)
-        if ((code < 32 && code !== 9 && code !== 13) || (code >= 127 && code <= 159)) {
-          throw new Error(tRef.current('terminal.promptControls'))
-        }
-      }
-      const bracketed = terminal.modes.bracketedPasteMode
-      if (!bracketed && /[\r\t]/.test(normalized)) throw new Error(tRef.current('terminal.promptMultiline'))
-      if (window.prime.terminal.submitTask) {
-        await window.prime.terminal.submitTask(id, text)
-        return
-      }
-      const input = bracketed ? `\x1b[200~${normalized}\x1b[201~\r` : `${normalized}\r`
-      await window.prime.terminal.input(id, input, true)
-    },
-  }), [])
+    submit,
+  }), [submit])
 
   const publishActiveContext = () => {
     const terminal = terminalRef.current
@@ -241,11 +249,13 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     }
     const frame = requestAnimationFrame(() => {
       try { fitRef.current?.fit() } catch { /* tab is transitioning */ }
-      terminalRef.current?.focus()
+      if (!preserveInputFocus || !document.activeElement?.closest('.terminal-workspace-input, [data-workspace-pane="headless"]')) {
+        terminalRef.current?.focus()
+      }
       scheduleActiveContext()
     })
     return () => cancelAnimationFrame(frame)
-  }, [visible, label])
+  }, [visible, label, preserveInputFocus])
 
   useEffect(() => {
     const terminalId = terminalIdRef.current
@@ -256,6 +266,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
+    const generation = ++mountGeneration.current
     const terminal = new Terminal({
       cursorBlink: true,
       cursorStyle: 'bar',
@@ -395,7 +406,12 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
         const earlyExit = replay?.exit?.exitCode ?? bufferedExits.get(terminalId)
         bufferedData.clear()
         bufferedExits.clear()
-        if (earlyExit !== undefined) announceExit(earlyExit)
+        if (earlyExit !== undefined) {
+          announceExit(earlyExit)
+          onConnect?.(new Error(tRef.current('terminal.processExited', { code: earlyExit })))
+        } else {
+          onConnect?.({ submit })
+        }
       }
       const creation = adoptedTerminalId
         ? Promise.resolve({ terminalId: adoptedTerminalId, shell: adoptedShell ?? processName })
@@ -405,6 +421,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
         finishStartup()
         if (restoreId) onRestoreSettledRef.current?.(restoreId, false)
         const message = error instanceof Error ? error.message : typeof error === 'string' && error ? error : tRef.current('terminal.unableToStart')
+        onConnect?.(new Error(message))
         terminal.writeln(`\x1b[31m${message}\x1b[0m`)
         onErrorRef.current?.(message)
         if (!terminated) {
@@ -413,6 +430,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
         }
       })
     } else {
+      onConnect?.(new Error(tRef.current('terminal.agentNotReady')))
       terminal.writeln(`\x1b[38;5;141m${tRef.current('terminal.placeholder.title')}\x1b[0m`)
       terminal.writeln(`\x1b[90m${tRef.current('terminal.placeholder.description')}\x1b[0m`)
       terminal.write('\r\n\x1b[32m➜\x1b[0m \x1b[36mprime-work\x1b[0m \x1b[90mgit:(main)\x1b[0m ')
@@ -425,6 +443,9 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     observer.observe(container)
     return () => {
       cancelled = true
+      if (onConnect) queueMicrotask(() => {
+        if (mountGeneration.current === generation) onConnect(new Error(tRef.current('terminal.agentNotReady')))
+      })
       window.clearTimeout(compositionTimer)
       input?.removeEventListener('compositionend', onCompositionEnd)
       input?.removeEventListener('blur', beforeInputBlur, true)
@@ -446,7 +467,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       terminalRef.current = null
       fitRef.current = null
     }
-  }, [cwd, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell])
+  }, [cwd, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, submit])
 
   return <>
     <div className="terminal-surface" ref={containerRef} hidden={!visible}/>
@@ -465,7 +486,7 @@ function createTab(number: number, launch: TerminalLaunch): TerminalTab {
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, launches, onLaunchesConsumed, onActiveAgentChange, onBotChange, onBotTerminated, onRestoreSettled, onHeightChange, onHide, onClose, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, preserveInputFocus, launches, onLaunchesConsumed, onActiveAgentChange, onBotChange, onBotTerminated, onRestoreSettled, onHeightChange, onHide, onClose, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
   const nextNumberRef = useRef(2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
@@ -534,6 +555,13 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
       const terminal = viewRefs.current.get(tabId)
       if (tab?.agent !== agent || !terminal) throw new Error(t('terminal.agentNotReady'))
       await terminal.submit(text)
+    },
+    activateWorkspaceAgent: (agent, cwd) => {
+      const candidates = tabsRef.current.filter((tab) => tab.connected && tab.agent === agent && !tab.launch.role && tab.launch.cwd === cwd)
+      const tab = candidates.find(({ id }) => id === activeTabIdRef.current) ?? candidates.at(-1)
+      if (!tab) return undefined
+      setActiveTabId(tab.id)
+      return viewRefs.current.get(tab.id)
     },
     submitToBot: async (agent, text) => {
       const tab = tabsRef.current.find((candidate) => candidate.agent === agent && candidate.launch.role === 'bot')
@@ -621,6 +649,8 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
             role={tab.launch.role}
             adoptedTerminalId={tab.launch.adoptedTerminalId}
             adoptedShell={tab.launch.adoptedShell}
+            onConnect={tab.launch.onConnect}
+            preserveInputFocus={preserveInputFocus}
             onRestoreSettled={onRestoreSettled}
             label={`${tab.shellName} ${tab.number}`}
             visible={visible && tab.id === activeTabId}
