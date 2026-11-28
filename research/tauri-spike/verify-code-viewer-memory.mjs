@@ -207,8 +207,17 @@ async function runScenario(fixture, iteration) {
       assert.equal(await rightOpen(), false)
       await moveTo(left)
       await waitFor(leftOpen, 'project sidebar opens from its button')
+      const railEdge = await evaluate(`(() => {
+        const rail = document.querySelector('.sidebar-rail').getBoundingClientRect()
+        const trigger = document.querySelector('[data-testid=sidebar-hover-trigger]').getBoundingClientRect()
+        return { x: rail.right - 1, y: trigger.top + trigger.height / 2 }
+      })()`)
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...railEdge })
+      assert.equal(await leftOpen(), true, 'The project sidebar stays open while crossing the rail gutter')
+      await moveTo('.auto-hide-panel--sidebar > .sidebar')
+      assert.equal(await leftOpen(), true, 'The project sidebar stays open while the pointer is inside it')
       await moveTo('.title-toolbar__identity')
-      await waitFor(async () => !await leftOpen(), 'project sidebar hides when leaving its button')
+      await waitFor(async () => !await leftOpen(), 'project sidebar hides only after leaving its region')
       await moveTo(right)
       await waitFor(rightOpen, 'inspector opens from its button')
       await moveTo('.title-toolbar__identity')

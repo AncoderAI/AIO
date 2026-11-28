@@ -67,6 +67,20 @@ describe('app keyboard shortcuts lifecycle', () => {
         container.querySelector('[data-testid="sidebar-hover-trigger"]')?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
       })
       expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
+      const rail = container.querySelector('.sidebar-rail')!
+      const trigger = container.querySelector('[data-testid="sidebar-hover-trigger"]')!
+      await act(async () => {
+        trigger.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: rail }))
+      })
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
+      await act(async () => {
+        rail.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: sidebar }))
+      })
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
+      await act(async () => {
+        sidebar.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: container.querySelector('.workbench') }))
+      })
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
 
       expect(container.querySelector('.auto-hide-panel--inspector')).toBeNull()
       await act(async () => {
