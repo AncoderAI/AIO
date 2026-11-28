@@ -1,0 +1,14 @@
+/* VS Code-compatible platform typography for the project explorer and editor. */
+.files-panel { --vscode-ui-font: system-ui, sans-serif; --vscode-ui-size: 13px; }
+.app-shell[data-platform="win32"] .files-panel { --vscode-ui-font: "Segoe WPC", "Segoe UI", sans-serif; }
+.app-shell[data-platform="darwin"] .files-panel { --vscode-ui-font: -apple-system, BlinkMacSystemFont, sans-serif; }
+.app-shell[data-platform="linux"] .files-panel { --vscode-ui-font: system-ui, Ubuntu, "Droid Sans", sans-serif; }
+.files-panel .project-search-result > span,
+.files-panel .project-search-result > code,
+.files-panel .file-tree__name { font: var(--vscode-ui-size)/1.35 var(--vscode-ui-font); }
+.files-panel .tree-root strong { font: 600 var(--vscode-ui-size)/1.35 var(--vscode-ui-font); }
+.files-panel .code-viewer__toolbar strong { font: 500 var(--vscode-ui-size)/1.35 var(--vscode-ui-font); }
+.app-shell[data-platform="win32"] .code-viewer__source { font: 14px/20px Consolas, "Courier New", monospace; }
+.app-shell[data-platform="darwin"] .code-viewer__source { font: 12px/20px Menlo, Monaco, "Courier New", monospace; }
+.app-shell[data-platform="linux"] .code-viewer__source { font: 14px/20px "Droid Sans Mono", monospace; }
+.code-viewer__line > code { border: 0; border-radius: 0; background: none; }
