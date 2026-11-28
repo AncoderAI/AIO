@@ -362,7 +362,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
       <form className="coding-cli-composer" onSubmit={submit}>
         {requestError ? <p className="coding-cli-panel__error" role="alert">{requestError}</p> : null}
         {!cwd ? <p className="coding-cli-composer__hint">{copy.noProject}</p> : null}
-        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={onSendToTerminal ? t('composer.placeholder.agentTerminal', { agent: terminalTarget ?? providerName }) : copy.placeholder} disabled={!cwd || rpcRunning} rows={3} onKeyDown={(event) => {
+        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={onSendToTerminal ? t('composer.placeholder.agentTerminal', { agent: terminalTarget ?? providerName }) : copy.placeholder} disabled={!cwd} rows={3} onKeyDown={(event) => {
           if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
             || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
           event.preventDefault()

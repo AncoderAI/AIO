@@ -141,6 +141,13 @@ describe('CodingCliPanel', () => {
     const admittedListener = eventHandler
     await act(async () => admittedListener?.({ payload: { event: 'coding:changed', payload: connecting } }))
     expect(container.textContent).toContain('Connecting to Claude Code')
+    expect(textarea.disabled).toBe(false)
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'Follow-up draft')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+      textarea.dispatchEvent(enter())
+    })
+    expect(sendCalls()).toHaveLength(1)
     const newer: CodingSession = { ...connecting, progress: undefined, revision: 3, messages: [{ role: 'user', text: 'Review this' }, { role: 'assistant', text: 'first ' }] }
     const firstDelta = { id: newer.id, provider: newer.provider, cwd: newer.cwd, revision: 3, messageIndex: 1, offset: 0, chunk: 'first ' }
     await act(async () => admittedListener?.({ payload: { event: 'coding:delta', payload: firstDelta } }))
@@ -160,6 +167,7 @@ describe('CodingCliPanel', () => {
     const completed: CodingSession = { ...secondDelta, status: 'idle', revision: 5, messages: [{ role: 'user', text: 'Review this' }, { role: 'assistant', text: 'first second done' }] }
     await act(async () => eventHandler?.({ payload: { event: 'coding:changed', payload: completed } }))
     expect(container.textContent).toContain('first second done')
+    expect(textarea.value).toBe('Follow-up draft')
     expect(container.querySelector('.coding-cli-message.is-streaming')).toBeNull()
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'Retry')
