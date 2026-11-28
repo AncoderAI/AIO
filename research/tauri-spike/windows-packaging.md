@@ -53,6 +53,8 @@ $version = (Get-Content -LiteralPath src-tauri/tauri.conf.json -Raw | ConvertFro
 
 ## 4. 交付后验证
 
+从 NSIS 安装包解出 `ancoder-tauri-spike.exe` 后，在构建所用的同一工作树运行 `node research/tauri-spike/verify-windows-frontend-assets.mjs <解出的程序绝对路径>`。这个检查对照 Vite 内容哈希文件名，确认 EXE 实际嵌入当次构建的 JavaScript 和 CSS。随包 Node 服务校验继续单独执行。
+
 - 对两个 EXE 分别运行 `7z.exe t <EXE 路径>`，确认退出码为 0。
 - 将安装包中的 `probe-sidecar` 解到本次的临时验证目录。用 `Get-FileHash -Algorithm SHA256` 核对解出的 `node.exe`，再通过标准输入向随包 Node 执行的 `probe.cjs` 发送一行 `{"id":1,"type":"handshake"}`。预期返回相同的 ID、协议 1 和本次打包的 Node 版本。运行 `node.exe research/tauri-spike/stage-node.mjs --verify-windows-pty <解包后的 probe-sidecar/node_modules/node-pty>`，比对终端组件的清单和内容。
 - 需要验证实际工作台启动、桌面桥接和终端交互时，按 [Windows 自动验证](README.md#windows-自动验证) 执行对应检查。记录实际完成的验证范围，压缩包检查和 Node 握手仅覆盖制品与随包运行时。
