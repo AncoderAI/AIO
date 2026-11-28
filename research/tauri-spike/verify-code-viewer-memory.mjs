@@ -178,17 +178,17 @@ async function runScenario(fixture, iteration) {
     await cdp('Emulation.setFocusEmulationEnabled', { enabled: true })
     await waitFor(() => evaluate('Boolean(window.prime && document.querySelector(".app-shell[data-ready=true]"))'), 'workbench readiness')
     await sleep(750)
-    await evaluate('(async () => { await window.prime.settings.update({ locale: "en" }); document.querySelector(".title-toolbar button:has(.lucide-panel-right)")?.click() })()')
-    await waitFor(() => evaluate('Boolean(document.querySelector("button[aria-controls=\\"inspector-panel-files\\"]"))'), 'files inspector tab')
-    await evaluate('document.querySelector("button[aria-controls=\\"inspector-panel-files\\"]").click()')
+    await evaluate('window.prime.settings.update({ locale: "en" })')
+    await waitFor(() => evaluate('Boolean(document.querySelector(".sidebar-rail #workbench-files-button"))'), 'files button in the left rail')
+    assert.equal(await evaluate('document.querySelector(".title-toolbar .lucide-panel-left")'), null)
+    await evaluate('document.getElementById("workbench-files-button").click()')
     const fileSelector = '(() => [...document.querySelectorAll(".file-tree__item.is-file")].some((node) => node.textContent.includes(' + JSON.stringify(fixture.name) + ')))()'
     await waitFor(() => evaluate(fileSelector), 'fixture listing ' + fixture.name)
     assert.equal(await evaluate('document.querySelectorAll(".file-tree__item.is-file svg").length'), 0, 'File rows must render without file-type icons')
-    const inspectorPoint = await evaluate(`(() => {
-      const rect = document.querySelector('#inspector-panel-files').getBoundingClientRect()
-      return { x: rect.right - 24, y: rect.top + 24 }
-    })()`)
-    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...inspectorPoint })
+    await evaluate('document.querySelector(".title-toolbar button:has(.lucide-panel-right)").focus()')
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 72, y: 32 })
+    assert.equal(await evaluate('document.getElementById("workbench-files-button").getAttribute("aria-expanded")'), 'true')
+    assert.equal(await evaluate(fileSelector), true, 'The file tree must stay open after pointer and focus leave')
     await sleep(750)
     const baseline = processTreeMemory(child.pid)
     const openedAt = Date.now()
@@ -281,6 +281,13 @@ async function runScenario(fixture, iteration) {
     const afterScroll = processTreeMemory(child.pid)
     memorySamples.push(afterScroll)
     const dom = await evaluate('(() => { const viewer = document.querySelector("[data-testid=\\"read-only-code-viewer\\"]"); return { mode: document.querySelector("button[data-viewer-mode].is-active")?.dataset.viewerMode, nodes: viewer?.querySelectorAll("*").length ?? 0, textLength: viewer?.textContent.length ?? 0 } })()')
+    if (fixture.navigation) {
+      const rail = 'document.getElementById("workbench-files-button")'
+      await evaluate(`${rail}.click()`)
+      await waitFor(() => evaluate('!document.getElementById("inspector-panel-files")'), 'files panel closed by the left rail')
+      assert.equal(await evaluate(`${rail}.getAttribute("aria-expanded")`), 'false')
+      assert.equal(await evaluate('Boolean(document.querySelector(".sidebar-rail .lucide-panel-left"))'), true)
+    }
     const privatePeakSample = memorySamples.reduce((highest, sample) => sample.private > highest.private ? sample : highest)
     const privatePeak = privatePeakSample.private
     const rssPeak = Math.max(...memorySamples.map((sample) => sample.rss))

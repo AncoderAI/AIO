@@ -6,13 +6,12 @@ import type { AgentBrowserTabRecord, GitStatus, InspectorTab, ProjectRecord, Run
 import type { AgentSlotRect } from './AgentBrowserLayer'
 import { BrowserPanel } from './inspector/BrowserPanel'
 import { ChangesPanel } from './inspector/ChangesPanel'
-import { FilesPanel } from './inspector/FilesPanel'
 import { SummaryPanel } from './inspector/SummaryPanel'
 import { IconButton, useFocusTrap } from './ui'
 
 interface InspectorProps {
   platform?: NodeJS.Platform
-  activeTab: InspectorTab
+  activeTab: Exclude<InspectorTab, 'files'>
   onTabChange(tab: InspectorTab): void
   onClose(): void
   /** Active harness agent name ("Prime Agent" / "OMP"). */
@@ -39,13 +38,12 @@ interface InspectorProps {
   onNavigateAgentTab(tabId: string, action: 'back' | 'forward' | 'reload'): void
   onRefreshGit(): Promise<void> | void
   onOpenExternal(url: string): void
-  onRevealPath(path: string): void
   overlay?: boolean
 }
 
-const tabs: Array<{ id: InspectorTab; labelKey: MessageKey }> = [{ id: 'summary', labelKey: 'inspector.tabs.summary' }, { id: 'changes', labelKey: 'inspector.tabs.changes' }, { id: 'browser', labelKey: 'inspector.tabs.browser' }, { id: 'files', labelKey: 'inspector.tabs.files' }]
+const tabs: Array<{ id: InspectorProps['activeTab']; labelKey: MessageKey }> = [{ id: 'summary', labelKey: 'inspector.tabs.summary' }, { id: 'changes', labelKey: 'inspector.tabs.changes' }, { id: 'browser', labelKey: 'inspector.tabs.browser' }]
 
-export function Inspector({ activeTab, onTabChange, onClose, agentName, shortName, project, cwd, runtime, messages, git, browserHome, browserAnnotations, agentBrowserTabs, activeAgentTabId, agentPreviewSelected, onSelectAgentTab, onCloseAgentTab, onShowBrowserPreview, onAgentSlotRect, agentSessionKey, onPreviewContext, previewPointerEvent, onNavigateAgentTab, onRefreshGit, onOpenExternal, onRevealPath, overlay = false, platform = 'darwin' }: InspectorProps) {
+export function Inspector({ activeTab, onTabChange, onClose, agentName, shortName, project, cwd, runtime, messages, git, browserHome, browserAnnotations, agentBrowserTabs, activeAgentTabId, agentPreviewSelected, onSelectAgentTab, onCloseAgentTab, onShowBrowserPreview, onAgentSlotRect, agentSessionKey, onPreviewContext, previewPointerEvent, onNavigateAgentTab, onRefreshGit, onOpenExternal, overlay = false, platform = 'darwin' }: InspectorProps) {
   const { t } = useI18n()
   const inspectorRef = useFocusTrap<HTMLElement>(overlay, onClose)
   const moveTab = (current: number, key: string) => {
@@ -69,7 +67,6 @@ export function Inspector({ activeTab, onTabChange, onClose, agentName, shortNam
       {activeTab === 'summary' ? <SummaryPanel agentName={agentName} shortName={shortName} project={project} runtime={runtime} messages={messages} git={git}/> : null}
       {activeTab === 'changes' ? <ChangesPanel key={cwd ?? 'no-workspace'} cwd={cwd} git={git} onRefreshGit={onRefreshGit}/> : null}
       {activeTab === 'browser' ? <BrowserPanel platform={platform} home={browserHome} onOpenExternal={onOpenExternal} annotations={browserAnnotations} agentTabs={agentBrowserTabs} activeAgentTabId={activeAgentTabId} previewSelected={agentPreviewSelected} onSelectAgentTab={onSelectAgentTab} onCloseAgentTab={onCloseAgentTab} onShowPreview={onShowBrowserPreview} onAgentSlotRect={onAgentSlotRect} agentSessionKey={agentSessionKey} onPreviewContext={onPreviewContext} previewPointerEvent={previewPointerEvent} onNavigateAgentTab={onNavigateAgentTab}/> : null}
-      {activeTab === 'files' ? <FilesPanel project={project} git={git} onReveal={onRevealPath}/> : null}
     </div>
   </aside>
 }

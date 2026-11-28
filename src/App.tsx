@@ -1,7 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent } from 'react'
+import { FolderTree, PanelLeft } from 'lucide-react'
 import { Sidebar } from '@/components/Sidebar'
 import { TitleToolbar } from '@/components/TitleToolbar'
+import { IconButton } from '@/components/ui'
 import { ChangesCard } from '@/components/ChangesCard'
 import { Composer } from '@/components/Composer'
 import { CodingCliPanel, type CodingChoice } from '@/components/CodingCliPanel'
@@ -12,7 +14,7 @@ import type { TerminalDrawerHandle, TerminalLaunch, TerminalLaunchRequest } from
 import { ResizeHandle } from '@/components/ResizeHandle'
 import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
 import { createAppKeydownHandler, isOverlayOpen } from '@/lib/app-shortcuts'
-import { detectRendererPlatform } from '@/lib/platform-shortcuts'
+import { detectRendererPlatform, shortcutLabel } from '@/lib/platform-shortcuts'
 import { readClearedAttention, sessionCompanionNotificationSignature } from '@/app/session-attention'
 import { errorMessage } from '@/lib/errors'
 import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
@@ -40,6 +42,7 @@ import { HARNESS_IDS, type CodingCliPluginAction, type CodingCliPluginStatus, ty
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
+const FilesPanel = lazy(() => import('@/components/inspector/FilesPanel').then((module) => ({ default: module.FilesPanel })))
 const loadTerminalDrawer = () => import('@/components/TerminalDrawer').then((module) => ({ default: module.TerminalDrawer }))
 const TerminalDrawer = lazy(loadTerminalDrawer)
 const preloadTerminalDrawer = () => { void loadTerminalDrawer().catch(() => undefined) }
@@ -348,6 +351,7 @@ export default function App() {
     terminalOpen: terminalVisible, terminalCompact: compactTerminalWorkspace, composerRuntime: codingChoice, view,
   })
   const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>('automatic')
+  const [filesOpen, setFilesOpen] = useState(false)
   const hideAutomaticSidebar = useCallback(() => {
     setSidebarVisibility((current) => current === 'automatic' ? 'hidden' : current)
   }, [])
@@ -374,7 +378,7 @@ export default function App() {
   const handlePanelBlur = (event: ReactFocusEvent, panel: 'sidebar' | 'inspector') => {
     if (!autoHidePanels || (panel === 'sidebar' && !sidebarIntroElapsedRef.current)) return
     const regions = panel === 'sidebar'
-      ? ['.panel-edge-trigger--sidebar', '.auto-hide-panel--sidebar']
+      ? ['.sidebar-rail', '.auto-hide-panel--sidebar']
       : ['.panel-edge-trigger--inspector', '.auto-hide-panel--inspector', '.floating-inspector-resize', '.agent-browser-layer.is-visible']
     const next = event.relatedTarget
     if (next instanceof Element && next.closest(regions.join(', '))) return
@@ -555,7 +559,7 @@ export default function App() {
   }, [openChangesAction])
   const hideSidebarOnExit = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (!autoHidePanels) return
-    if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--sidebar, .panel-edge-trigger--sidebar')) return
+    if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--sidebar, .sidebar-rail')) return
     sidebarPointerInsideRef.current = false
     if (sidebarIntroElapsedRef.current && !panelKeepsFocus(event.currentTarget)) hideAutomaticSidebar()
   }, [autoHidePanels, hideAutomaticSidebar])
@@ -947,11 +951,15 @@ export default function App() {
         terminalDrawerRef.current?.focus()
       }
     }}>
-    {autoHidePanels ? <button type="button" className="panel-edge-trigger panel-edge-trigger--sidebar" onPointerLeave={hideSidebarOnExit} aria-label={t('layout.revealSidebarEdge')} onPointerEnter={() => { sidebarPointerInsideRef.current = true; revealAutomaticSidebar() }} onBlur={(event) => handlePanelBlur(event, 'sidebar')} onFocus={revealAutomaticSidebar} onClick={revealAutomaticSidebar} /> : null}
+    <div className="sidebar-rail" onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
+      <IconButton label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
+      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => setFilesOpen((open) => !open)}><FolderTree size={17} /></IconButton>
+      {autoHidePanels ? <button type="button" className="panel-edge-trigger panel-edge-trigger--sidebar" tabIndex={-1} aria-label={t('layout.revealSidebarEdge')} onPointerEnter={() => { sidebarPointerInsideRef.current = true; revealAutomaticSidebar() }} onClick={revealAutomaticSidebar} /> : null}
+    </div>
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={() => { sidebarPointerInsideRef.current = true }} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
-      <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} terminalOpen={terminalVisible} onToggleSidebar={sidebarPinned ? undefined : toggleSidebar} onToggleInspector={toggleInspector} onToggleTerminal={toggleTerminal} onClosePage={closePage} platform={platform} />
+      <TitleToolbar project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} terminalOpen={terminalVisible} onToggleInspector={toggleInspector} onToggleTerminal={toggleTerminal} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
         <NightTaskList
           tasks={nightTasks}
@@ -1042,10 +1050,13 @@ export default function App() {
 
         </div>
           {inspectorVisible && !layout.compactLayout ? <div className="floating-inspector-resize" onPointerEnter={() => setInspectorRevealed(true)} onPointerLeave={hideInspectorOnExit}><ResizeHandle orientation="vertical" label={t('app.resizeInspectorAria')} value={layout.inspectorWidth} min={INSPECTOR_MIN} max={layout.inspectorMax} defaultValue={INSPECTOR_DEFAULT} onChange={layout.setInspectorWidth} /></div> : null}
-          {inspectorVisible ? <div className="auto-hide-panel auto-hide-panel--inspector" onPointerEnter={() => setInspectorRevealed(true)} onPointerLeave={hideInspectorOnExit} onBlur={(event) => handlePanelBlur(event, 'inspector')}><Suspense fallback={<LoadingPanel label="inspector" />}><Inspector key={`inspector-${browserGeneration}`} activeTab={settingsState.inspectorTab} onTabChange={settingsState.selectInspectorTab} onClose={toggleInspector} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} project={activeProject} cwd={activeCwd} runtime={workspace.runtime} messages={workspace.messages} git={git} browserHome={settingsState.settings.browserHome} browserAnnotations={browserAnnotations} agentBrowserTabs={activeAgentTabs} activeAgentTabId={activeAgentTabId} agentPreviewSelected={agentPreviewSelected} onSelectAgentTab={(tabId) => { setAgentPreviewSelected(false); agentBrowser.select(tabId) }} onCloseAgentTab={agentBrowser.close} onShowBrowserPreview={() => setAgentPreviewSelected(true)} onAgentSlotRect={setAgentSlotRect} agentSessionKey={activeRuntimeSessionFile ?? activeSessionFilePath} onPreviewContext={(webContentsId, sessionFile) => { if (bridge) void bridge.browser.setPreviewContext(webContentsId, sessionFile).catch(() => undefined) }} previewPointerEvent={agentBrowser.pointerEvent?.tabId === 'preview' ? agentBrowser.pointerEvent : null} onNavigateAgentTab={(tabId, action) => { if (bridge) void bridge.browser.navigateTab(tabId, action).catch(reportError) }} onRefreshGit={refreshGit} onOpenExternal={openExternal} onRevealPath={revealInFileManager} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></Suspense></div> : null}
+          {inspectorVisible ? <div className="auto-hide-panel auto-hide-panel--inspector" onPointerEnter={() => setInspectorRevealed(true)} onPointerLeave={hideInspectorOnExit} onBlur={(event) => handlePanelBlur(event, 'inspector')}><Suspense fallback={<LoadingPanel label="inspector" />}><Inspector key={`inspector-${browserGeneration}`} activeTab={settingsState.inspectorTab === 'files' ? 'summary' : settingsState.inspectorTab} onTabChange={settingsState.selectInspectorTab} onClose={toggleInspector} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} project={activeProject} cwd={activeCwd} runtime={workspace.runtime} messages={workspace.messages} git={git} browserHome={settingsState.settings.browserHome} browserAnnotations={browserAnnotations} agentBrowserTabs={activeAgentTabs} activeAgentTabId={activeAgentTabId} agentPreviewSelected={agentPreviewSelected} onSelectAgentTab={(tabId) => { setAgentPreviewSelected(false); agentBrowser.select(tabId) }} onCloseAgentTab={agentBrowser.close} onShowBrowserPreview={() => setAgentPreviewSelected(true)} onAgentSlotRect={setAgentSlotRect} agentSessionKey={activeRuntimeSessionFile ?? activeSessionFilePath} onPreviewContext={(webContentsId, sessionFile) => { if (bridge) void bridge.browser.setPreviewContext(webContentsId, sessionFile).catch(() => undefined) }} previewPointerEvent={agentBrowser.pointerEvent?.tabId === 'preview' ? agentBrowser.pointerEvent : null} onNavigateAgentTab={(tabId, action) => { if (bridge) void bridge.browser.navigateTab(tabId, action).catch(reportError) }} onRefreshGit={refreshGit} onOpenExternal={openExternal} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></Suspense></div> : null}
           {!autoHidePanels && inspectorVisible ? <button type="button" className="panel-scrim panel-scrim--inspector" aria-label={t('app.closeInspectorAria')} onClick={toggleInspector} /> : null}
       </div></div>
     </div>
+    {filesOpen ? <aside id="inspector-panel-files" className="workbench-files-pane" aria-labelledby="workbench-files-button">
+      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} onReveal={revealInFileManager} /></Suspense>
+    </aside> : null}
     {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={startNewSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} onVaultDemo={() => { void sendPrompt(ANCODER_VAULT_DEMO_PROMPT).catch(() => undefined) }} platform={platform} /></Suspense> : null}
     {extension.extensionUi ? <Suspense fallback={<LoadingPanel label="request" />}><ExtensionUiModal request={extension.extensionUi.request} onRespond={(response) => void extension.respondToExtensionUi(response)} platform={platform} /></Suspense> : null}
     {!registry && meta && workspaceReady && !settingsState.settings.onboardingCompleted ? (

@@ -265,7 +265,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const selectedVisibleIds = visibleProjects.filter((project) => selectedProjectIds.has(project.id)).map((project) => project.id)
 
   return (
-    <aside ref={sidebarRef} className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
+    <aside ref={sidebarRef} id="workbench-sidebar" className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
       <div className="sidebar__titlebar drag-region">
         <div className="traffic-light-clearance" aria-hidden="true" />
         <div className="sidebar__brand no-drag" title={import.meta.env.DEV ? `${cliPlugins ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} · ${t('sidebar.brand.devTitle')}` : cliPlugins ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]}>
