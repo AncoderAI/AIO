@@ -1,9 +1,6 @@
 import {
   ChevronDown,
   ChevronRight,
-  Code2,
-  FileJson2,
-  FileText,
   Folder,
   FolderOpen,
   RefreshCw,
@@ -50,20 +47,6 @@ function fileLocationQuery(value: string): { query: string; line?: number; colum
   const match = /^(.*?):(\d+)(?::(\d+))?$/.exec(value.trim())
   if (!match?.[1]) return { query: value.trim() }
   return { query: match[1], line: Number(match[2]), column: match[3] ? Number(match[3]) : undefined }
-}
-
-export function getFileIcon(filename: string) {
-  if (filename.endsWith('.json')) {
-    return <FileJson2 size={13} />
-  }
-  if (
-    /\.(tsx?|jsx?|vue|svelte|html|css|scss|py|rs|go|c|cpp|h|java|php|rb|sh|bash|zsh|sql|ya?ml|toml)$/i.test(
-      filename,
-    )
-  ) {
-    return <Code2 size={13} />
-  }
-  return <FileText size={13} />
 }
 
 export function isReadOnlyPreviewFile(filename: string): boolean {
@@ -673,7 +656,6 @@ export function FilesPanel({
                   onDoubleClick={() => onReveal(node.fullPath)}
                 >
                   <span className="file-tree__expander-placeholder" />
-                  <span className="file-tree__icon">{getFileIcon(node.name)}</span>
                   <span className="file-tree__name">{node.name}</span>
                   {status ? (
                     <small

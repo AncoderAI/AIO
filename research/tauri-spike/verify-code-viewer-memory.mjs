@@ -183,6 +183,7 @@ async function runScenario(fixture, iteration) {
     await evaluate('document.querySelector("button[aria-controls=\\"inspector-panel-files\\"]").click()')
     const fileSelector = '(() => [...document.querySelectorAll(".file-tree__item.is-file")].some((node) => node.textContent.includes(' + JSON.stringify(fixture.name) + ')))()'
     await waitFor(() => evaluate(fileSelector), 'fixture listing ' + fixture.name)
+    assert.equal(await evaluate('document.querySelectorAll(".file-tree__item.is-file svg").length'), 0, 'File rows must render without file-type icons')
     const inspectorPoint = await evaluate(`(() => {
       const rect = document.querySelector('#inspector-panel-files').getBoundingClientRect()
       return { x: rect.right - 24, y: rect.top + 24 }

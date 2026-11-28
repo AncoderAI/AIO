@@ -293,6 +293,8 @@ describe('FilesPanel component', () => {
     // Indentation on top-level
     const srcButton = initialItems[0]
     expect(srcButton.style.paddingLeft).toBe('8px') // depth 0
+    expect(srcButton.querySelector('.file-tree__icon svg')).not.toBeNull()
+    expect(initialItems.slice(1).every((item) => !item.querySelector('svg'))).toBe(true)
 
     // Clicking 'src' fetches and expands it -> 'components' appears
     await act(async () => {
@@ -344,6 +346,7 @@ describe('FilesPanel component', () => {
     const agentProgressButton = afterChatItems[3]
     expect(agentProgressButton.querySelector('.file-tree__name')?.textContent).toBe('AgentProgress.tsx')
     expect(agentProgressButton.style.paddingLeft).toBe('50px') // depth 3
+    expect(agentProgressButton.querySelector('svg')).toBeNull()
 
     // Double clicking file reveals it in the system file manager. A single click is reserved for preview.
     act(() => agentProgressButton.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })))
