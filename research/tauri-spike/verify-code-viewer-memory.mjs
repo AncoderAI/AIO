@@ -184,6 +184,18 @@ async function runScenario(fixture, iteration) {
       return { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 180) }
     })()`)
     const moveTo = async (selector) => cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...await pointFor(selector) })
+    const drag = async (handle, measured, dimension = 'width') => {
+      const read = `document.querySelector(${JSON.stringify(measured)}).getBoundingClientRect().${dimension}`
+      const before = await evaluate(read)
+      const point = await pointFor(handle)
+      if (dimension === 'height') point.x = await evaluate(`document.querySelector(${JSON.stringify(handle)}).getBoundingClientRect().left + 12`)
+      const destination = { x: point.x - (dimension === 'width' ? 32 : 0), y: point.y - (dimension === 'height' ? 32 : 0) }
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
+      await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount: 1 })
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...destination, buttons: 1 })
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...destination, button: 'left', clickCount: 1 })
+      await waitFor(() => evaluate(`${read} < ${before - 8}`), 'resizing ' + measured)
+    }
     if (fixture.navigation) {
       const left = '[data-testid=sidebar-hover-trigger]'
       const right = '[data-testid=inspector-hover-trigger]'
@@ -290,6 +302,17 @@ async function runScenario(fixture, iteration) {
       await fill('project-search-input', 'nav-target.ts')
       await waitFor(() => evaluate('Boolean(document.querySelector("[data-testid=project-search-results] [data-search-kind=file]") && document.querySelector("[data-testid=project-search-results] [data-search-kind=code]"))'), 'combined file and content results')
       assert.equal(await evaluate(fileSelector), true, 'Search results must leave the file tree visible')
+      await drag('[data-testid=files-search-resize]', '.files-search-results', 'height')
+      const splitControl = 'document.querySelector("[data-testid=files-search-split-toggle]")'
+      const splitModel = 'document.querySelector(".file-search-split").dataset.collapsed'
+      for (const [action, pane] of [['collapse-search-results', 'results'], ['collapse-file-tree', 'tree']]) {
+        await evaluate(`${splitControl}.click()`)
+        await waitFor(() => evaluate(`Boolean(document.querySelector('[data-testid=${action}]'))`), 'split menu')
+        await evaluate(`document.querySelector('[data-testid=${action}]').click()`)
+        await waitFor(() => evaluate(`${splitModel} === ${JSON.stringify(pane)}`), 'collapse ' + pane)
+        await evaluate(`${splitControl}.click()`)
+        await waitFor(() => evaluate(`${splitModel} === undefined`), 'restore ' + pane)
+      }
       await fill('project-search-input', 'AIO_CODE_NAV_NEEDLE')
       await waitFor(() => clickResult('nav-target.ts', 'code'), 'repository search result')
       await waitFor(() => currentLine('AIO_CODE_NAV_NEEDLE'), 'repository result navigation')
@@ -323,15 +346,6 @@ async function runScenario(fixture, iteration) {
     if (fixture.navigation) {
       const rail = 'document.getElementById("workbench-files-button")'
       const ideMenu = 'document.querySelector(".sidebar-rail [data-testid=desktop-ide-menu-trigger]")'
-      const drag = async (handle, measured) => {
-        const before = await evaluate(`document.querySelector(${JSON.stringify(measured)}).getBoundingClientRect().width`)
-        const point = await pointFor(handle)
-        await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
-        await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount: 1 })
-        await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x - 32, y: point.y, buttons: 1 })
-        await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x - 32, y: point.y, button: 'left', clickCount: 1 })
-        await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(measured)}).getBoundingClientRect().width < ${before - 8}`), 'resizing ' + measured)
-      }
       await drag('[data-testid=files-tree-resize]', '.files-panel__left')
       await drag('[data-testid=files-dock-resize]', '.workbench-files-pane')
       assert.equal(await evaluate('document.querySelectorAll("[data-testid=file-preview-tabs] [role=tab]").length'), 2)

@@ -17,6 +17,7 @@ import type { GitStatus, ProjectFileEntry, ProjectRecord } from '@/types/api'
 import { EmptyState } from '../ui'
 import { ResizeHandle } from '../ResizeHandle'
 import { FilePreviewTabs, useFilePreviewTabs } from './FilePreviewTabs'
+import { FileSearchSplit } from './FileSearchSplit'
 import { ReadOnlyCodeViewer } from './ReadOnlyCodeViewer'
 import './FilesPanelInteractions.css'
 
@@ -571,7 +572,7 @@ export function FilesPanel({
         />
       </div>
 
-      {isSearching ? <div className="files-search-results scroll-area" data-testid="project-search-results">
+      <FileSearchSplit searching={isSearching} results={<>
         {searchLoading ? <p>{t('inspector.files.loading')}</p> : null}
         {searchError ? <p>{t('inspector.files.listError', { error: searchError })}</p> : null}
         {!searchLoading && !searchError && searchTruncated ? <p className="file-tree__skipped">{t('inspector.files.searchTruncated')}</p> : null}
@@ -588,7 +589,7 @@ export function FilesPanel({
           {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
         </button>) : null}
         {!searchLoading && !searchError && fileResults.length === 0 && codeResults.length === 0 ? <p>{t('inspector.files.noMatch', { query })}</p> : null}
-      </div> : null}
+      </>}>
 
       <div className="file-tree scroll-area">
         <button
@@ -728,6 +729,7 @@ export function FilesPanel({
         {!loading && !error && treeRoots.length > 0 && visibleNodes.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
         {!loading && !error && treeRoots.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
       </div>
+      </FileSearchSplit>
       </div>
       {preview ? <ResizeHandle orientation="vertical" inverted label={t('inspector.files.resizeTree')} value={boundedTreeWidth} min={120} max={treeMax} defaultValue={220} containerSelector=".files-panel" cssVariable="--files-tree-width" testId="files-tree-resize" onChange={onTreeWidthChange} /> : null}
       {preview ? <div className="files-panel__preview">
