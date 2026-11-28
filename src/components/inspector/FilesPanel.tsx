@@ -557,9 +557,6 @@ export function FilesPanel({
   }
 
   const preview = selectedFile?.projectId === project.id ? selectedFile : undefined
-  const contentLoading = isSearching ? searchLoading : loading
-  const contentError = isSearching ? searchError : error
-
   const treeMax = Math.max(120, Math.min(520, window.innerWidth - 480))
   const boundedTreeWidth = Math.min(treeMax, Math.max(120, treeWidth))
   return (
@@ -596,6 +593,25 @@ export function FilesPanel({
         </IconButton>
       </div>
 
+      {isSearching ? <div className="files-search-results scroll-area" data-testid="project-search-results">
+        {searchLoading ? <p>{t('inspector.files.loading')}</p> : null}
+        {searchError ? <p>{t('inspector.files.listError', { error: searchError })}</p> : null}
+        {!searchLoading && !searchError && searchTruncated ? <p className="file-tree__skipped">{t('inspector.files.searchTruncated')}</p> : null}
+        {!searchLoading && !searchError ? fileResults.map((result) => {
+          const location = fileLocationQuery(query)
+          return <button type="button" data-testid="project-search-result" data-search-kind="file" className="project-search-result" key={`file:${result.root}\0${result.path}`} onClick={() => openSearchResult(result.root, result.path, location.line, location.column)}>
+            <span>{result.path}</span>
+            {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
+          </button>
+        }) : null}
+        {!searchLoading && !searchError ? codeResults.map((result, index) => <button type="button" data-testid="project-search-result" data-search-kind="code" className="project-search-result project-search-result--code" key={`code:${result.root}\0${result.path}:${result.line}:${result.column}:${index}`} onClick={() => openSearchResult(result.root, result.path, result.line, result.column)}>
+          <span>{result.path}:{result.line}:{result.column}</span>
+          <code>{result.preview}</code>
+          {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
+        </button>) : null}
+        {!searchLoading && !searchError && fileResults.length === 0 && codeResults.length === 0 ? <p>{t('inspector.files.noMatch', { query })}</p> : null}
+      </div> : null}
+
       <div className="file-tree scroll-area">
         <button
           type="button"
@@ -612,21 +628,18 @@ export function FilesPanel({
           </strong>
         </button>
 
-        {contentLoading ? <p>{t('inspector.files.loading')}</p> : null}
-        {contentError ? <p>{t('inspector.files.listError', { error: contentError })}</p> : null}
-        {!contentLoading && !contentError && !isSearching && skipped > 0 ? (
+        {loading ? <p>{t('inspector.files.loading')}</p> : null}
+        {error ? <p>{t('inspector.files.listError', { error })}</p> : null}
+        {!loading && !error && skipped > 0 ? (
           <p className="file-tree__skipped">
             {t('inspector.files.skippedFolders', { count: skipped })}
           </p>
         ) : null}
-        {!contentLoading && !contentError && isSearching && searchTruncated ? (
-          <p className="file-tree__skipped">{t('inspector.files.searchTruncated')}</p>
-        ) : null}
 
-        {!isSearching && !contentLoading && !contentError
+        {!loading && !error
           ? displayedNodes.map((node) => {
               const isDirectory = node.type === 'directory'
-              const isExpanded = isSearching || expandedIds.has(node.id)
+              const isExpanded = expandedIds.has(node.id)
               const isLoadingNode = loadingIds.has(node.id)
               const nodeError = expandErrors.get(node.id)
               const canExpand = isDirectory && (!node.childrenLoaded || node.children.length > 0)
@@ -642,7 +655,7 @@ export function FilesPanel({
                     style={{ paddingLeft: `${8 + node.depth * 14}px` }}
                     title={nodeError ? `${node.path || node.name}\n${nodeError}` : node.path || node.name}
                     aria-expanded={isExpanded}
-                    onClick={isSearching ? undefined : () => toggleExpand(node)}
+                    onClick={() => toggleExpand(node)}
                     onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path))}
                     onDoubleClick={(e) => {
                       e.stopPropagation()
@@ -722,20 +735,7 @@ export function FilesPanel({
             })
           : null}
 
-        {!contentLoading && !contentError && isSearching ? fileResults.map((result) => {
-          const location = fileLocationQuery(query)
-          return <button type="button" data-testid="project-search-result" data-search-kind="file" className="project-search-result" key={`file:${result.root}\0${result.path}`} onClick={() => openSearchResult(result.root, result.path, location.line, location.column)}>
-            <span>{result.path}</span>
-            {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
-          </button>
-        }) : null}
-        {!contentLoading && !contentError && isSearching ? codeResults.map((result, index) => <button type="button" data-testid="project-search-result" data-search-kind="code" className="project-search-result project-search-result--code" key={`code:${result.root}\0${result.path}:${result.line}:${result.column}:${index}`} onClick={() => openSearchResult(result.root, result.path, result.line, result.column)}>
-          <span>{result.path}:{result.line}:{result.column}</span>
-          <code>{result.preview}</code>
-          {project.folders.length > 1 ? <small>{basename(result.root)}</small> : null}
-        </button>) : null}
-
-        {!isSearching && !contentLoading && !contentError && visibleNodes.length > displayedNodes.length ? (
+        {!loading && !error && visibleNodes.length > displayedNodes.length ? (
           <button
             type="button"
             className="file-tree__show-more"
@@ -747,15 +747,8 @@ export function FilesPanel({
           </button>
         ) : null}
 
-        {!contentLoading && !contentError && isSearching && fileResults.length === 0 && codeResults.length === 0 ? (
-          <p>{t('inspector.files.noMatch', { query })}</p>
-        ) : null}
-
-        {!isSearching && !contentLoading && !contentError && treeRoots.length > 0 && visibleNodes.length === 0 ? (
-          <p>{query.trim() ? t('inspector.files.noMatch', { query }) : t('inspector.files.noProjectFiles')}</p>
-        ) : null}
-
-        {!isSearching && !contentLoading && !contentError && treeRoots.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
+        {!loading && !error && treeRoots.length > 0 && visibleNodes.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
+        {!loading && !error && treeRoots.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
       </div>
       </div>
       {preview ? <ResizeHandle orientation="vertical" inverted label={t('inspector.files.resizeTree')} value={boundedTreeWidth} min={120} max={treeMax} defaultValue={220} containerSelector=".files-panel" cssVariable="--files-tree-width" testId="files-tree-resize" onChange={onTreeWidthChange} /> : null}

@@ -58,4 +58,29 @@ describe('FilesPanel interactions', () => {
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="copy-path-menu-item"]')!.click())
     expect(writeText).toHaveBeenLastCalledWith('/repo/src')
   })
+
+  it('shows filename and content matches above the unchanged file tree from one query', async () => {
+    const searchProjectFiles = vi.fn(async () => ({ paths: ['src/match.ts'], truncated: false }))
+    const searchProjectCode = vi.fn(async () => ({ matches: [
+      { path: 'src/match.ts', line: 4, column: 2, preview: 'match here' },
+      { path: 'src/match.ts', line: 4, column: 2, preview: 'duplicate' },
+    ], truncated: false }))
+    await render({
+      listDirectory: vi.fn(async () => ({ entries: [{ path: 'src', type: 'directory' }, { path: 'README.md', type: 'file' }], skipped: 0, truncated: false })),
+      searchProjectFiles,
+      searchProjectCode,
+    })
+    const input = container.querySelector<HTMLInputElement>('[data-testid="project-search-input"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, 'match')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 220))
+    })
+
+    expect(searchProjectFiles).toHaveBeenCalledWith('/repo', 'match', expect.any(String))
+    expect(searchProjectCode).toHaveBeenCalledWith('/repo', 'match', expect.any(String))
+    expect([...container.querySelectorAll('[data-testid="project-search-result"]')].map((result) => result.getAttribute('data-search-kind'))).toEqual(['file', 'code'])
+    expect(container.querySelector('[data-testid="project-search-results"]')).not.toBeNull()
+    expect(container.querySelector('.file-tree__name')?.textContent).toBe('src')
+  })
 })
