@@ -803,8 +803,8 @@ export default function App() {
     }
     const opening = openingTerminalsRef.current
     const openingKey = `${key}\0${agent ?? ''}\0${role ?? ''}`
-    if (opening.has(openingKey)) return
-    opening.add(openingKey)
+    if (!onConnect && opening.has(openingKey)) return
+    if (!onConnect) opening.add(openingKey)
     try {
       const launch = await resolveTerminalLaunch(key, agent, fresh, restore, role)
       if (!launch) return
@@ -822,7 +822,7 @@ export default function App() {
       setHiddenTerminalProject((hidden) => hidden === key ? undefined : hidden)
       return true
     } finally {
-      opening.delete(openingKey)
+      if (!onConnect) opening.delete(openingKey)
     }
   }, [activeProject, cliPlugins, registry, reportError, resolveTerminalLaunch, setView, t, workspace.workspaceRef])
   const changeBot = useCallback(async (next: BotChoice) => {
@@ -842,26 +842,30 @@ export default function App() {
       setProjectBots((current) => ({ ...current, [key]: 'none' }))
     }
   }, [botChoice, openTerminal, terminalProjectKey])
-  const ensureWorkspaceAgent = (agent: CodingChoice) => {
+  const ensureWorkspaceAgent = (agent: CodingChoice, fresh = false) => {
     if (!terminalProjectKey || !activeCwd) return Promise.reject(new Error(t('terminal.noProject')))
     const projectKey = terminalProjectKey
     const launchKey = `${projectKey}\0${activeCwd}\0${agent}`
     const pending = startingWorkspaceAgents.current
-    const existingLaunch = pending.get(launchKey)
-    if (existingLaunch) return existingLaunch
-    const existingView = terminalDrawerRef.current?.activateWorkspaceAgent(agent, activeCwd)
-    if (existingView) {
-      setHiddenTerminalProject((hidden) => hidden === projectKey ? undefined : hidden)
-      return Promise.resolve(existingView)
+    if (!fresh) {
+      const existingLaunch = pending.get(launchKey)
+      if (existingLaunch) return existingLaunch
+      const existingView = terminalDrawerRef.current?.activateWorkspaceAgent(agent, activeCwd)
+      if (existingView) {
+        setHiddenTerminalProject((hidden) => hidden === projectKey ? undefined : hidden)
+        return Promise.resolve(existingView)
+      }
     }
     const ready = new Promise<{ submit(text: string): Promise<void> }>((resolve, reject) => {
-      void openTerminal(agent, false, undefined, undefined, (result) => {
+      void openTerminal(agent, fresh, undefined, undefined, (result) => {
         if (result instanceof Error) reject(result)
         else resolve(result)
       }).then((opened) => {
         if (!opened) reject(new Error(t('terminal.agentNotReady')))
       }, reject)
-    }).finally(() => { pending.delete(launchKey) })
+    }).finally(() => {
+      if (pending.get(launchKey) === ready) pending.delete(launchKey)
+    })
     pending.set(launchKey, ready)
     return ready
   }
@@ -869,7 +873,7 @@ export default function App() {
     setTerminalChoice(agent)
     setTerminalPaneCollapsed(false)
     if (botChoice !== 'none') void changeBot('none').catch(reportError)
-    void ensureWorkspaceAgent(agent).catch(reportError)
+    void ensureWorkspaceAgent(agent, true).catch(reportError)
   }
   const selectTerminalBot = (choice: BotChoice) => {
     setTerminalPaneCollapsed(false)

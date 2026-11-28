@@ -61,7 +61,7 @@ async function installBridge(page, fixture) {
   await page.addInitScript(({ initialPlugins, settings, projects }) => {
     const state = {
       plugins: structuredClone(initialPlugins), settings: structuredClone(settings), projects: structuredClone(projects),
-      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalCount: 0, jobs: {}, jobSequence: 0,
+      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalReleases: [], terminalCount: 0, jobs: {}, jobSequence: 0,
     }
     const reply = async (channel, args) => {
       state.calls.push({ channel, args: structuredClone(args) })
@@ -110,7 +110,10 @@ async function installBridge(page, fixture) {
         case 'projects:list-worktrees': return []
         case 'terminal:list-restorable': return {}
         case 'terminal:create':
-          if (state.holdTerminalLaunch) await new Promise((resolve) => { state.releaseTerminalLaunch = resolve })
+          if (state.holdTerminalLaunch) await new Promise((resolve) => {
+            state.releaseTerminalLaunch = resolve
+            state.terminalReleases.push(resolve)
+          })
           return { terminalId: ++state.terminalCount === 1 ? 'layout-terminal' : 'layout-terminal-' + state.terminalCount, shell: args[0].agent ?? 'cmd' }
         case 'terminal:submit-task': case 'terminal:input': case 'terminal:resize': case 'terminal:kill': case 'terminal:set-active-context': case 'terminal:clear-active-context': return true
         case 'app:get-meta': return { version: 'test', platform: 'win32', homeDir: 'C:\\fixtures', harnesses: { omp: { path: 'C:\\fixtures\\omp.exe', version: 'test' } } }
@@ -736,8 +739,8 @@ async function verifyDualWorkspaces(browser, catalog) {
         await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
         await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
       }
-      const tab = left.locator('.terminal-tab.is-active').filter({ hasText: new RegExp(plugin.id, 'i') })
-      await tab.locator('.terminal-tab__close').click()
+      const tabs = left.locator('.terminal-tab').filter({ hasText: new RegExp(plugin.id, 'i') })
+      while (await tabs.count()) await tabs.first().locator('.terminal-tab__close').click()
       const prompt = 'Reopen and send: ' + plugin.id
       const before = await terminalCount()
       await leftInput.fill(prompt)
@@ -746,6 +749,34 @@ async function verifyDualWorkspaces(browser, catalog) {
         channel === 'terminal:submit-task' && args[0] === id && args[1] === prompt),
       { id: 'layout-terminal-' + (before + 1), prompt })
       assert.equal(await terminalCount(), before + 1)
+    }
+
+    for (const plugin of plugins) {
+      const before = await terminalCount()
+      await page.evaluate(() => {
+        const state = window.__AIO_PLUGIN_TEST__
+        state.terminalReleases = []
+        state.holdTerminalLaunch = true
+      })
+      for (let index = 0; index < 3; index++) {
+        await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
+        await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
+      }
+      await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.terminalReleases.length === 3)
+      assert.equal(await terminalCount(), before + 3, 'Every menu selection must open a separate terminal')
+      await page.evaluate(() => {
+        const state = window.__AIO_PLUGIN_TEST__
+        state.holdTerminalLaunch = false
+        for (const resolve of state.terminalReleases) resolve()
+      })
+      await page.waitForFunction(() => !document.querySelector('[data-workspace-pane="terminal"] .terminal-live-dot:not(.is-connected)'))
+      const prompt = 'Send to the latest selection: ' + plugin.id
+      await leftInput.fill(prompt)
+      await leftInput.press('Enter')
+      await page.waitForFunction(({ id, prompt }) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+        channel === 'terminal:submit-task' && args[0] === id && args[1] === prompt),
+      { id: 'layout-terminal-' + (before + 3), prompt })
+      assert.equal(await terminalCount(), before + 3, 'Sending must reuse the latest connected terminal')
     }
 
     for (const plugin of plugins) {
