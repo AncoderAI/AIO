@@ -4,6 +4,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react'
+import type { PointerEvent as ReactPointerEvent } from 'react'
 import type { ProjectRecord, WorkspaceView } from '@/types/api'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/platform-shortcuts'
@@ -22,12 +23,14 @@ interface TitleToolbarProps {
   inspectorOpen: boolean
   terminalOpen: boolean
   onToggleInspector(): void
+  onRevealInspector(): void
+  onLeaveInspector(event: ReactPointerEvent<HTMLElement>): void
   onToggleTerminal(): void
   onClosePage(): void
   platform?: NodeJS.Platform
 }
 
-export function TitleToolbar({ project, view, productName = 'Prime Work', sidebarOpen, inspectorOpen, terminalOpen, onToggleInspector, onToggleTerminal, onClosePage, platform = 'darwin' }: TitleToolbarProps) {
+export function TitleToolbar({ project, view, productName = 'Prime Work', sidebarOpen, inspectorOpen, terminalOpen, onToggleInspector, onRevealInspector, onLeaveInspector, onToggleTerminal, onClosePage, platform = 'darwin' }: TitleToolbarProps) {
   const { t } = useI18n()
   const terminalShortcut = shortcutLabel(platform, ['Primary', 'J'])
   return (
@@ -39,7 +42,7 @@ export function TitleToolbar({ project, view, productName = 'Prime Work', sideba
       </div>
       <div className="title-toolbar__actions no-drag">
         <IconButton className={terminalOpen ? 'is-active' : ''} label={t('layout.toggleTerminal', { shortcut: terminalShortcut })} onClick={onToggleTerminal}><Terminal size={17} /></IconButton>
-        {view === 'session' ? <IconButton className={inspectorOpen ? 'is-active' : ''} label={t('layout.toggleInspector')} onClick={onToggleInspector}><PanelRight size={16} /></IconButton> : null}
+        {view === 'session' ? <IconButton data-testid="inspector-hover-trigger" className={inspectorOpen ? 'is-active' : ''} label={t('layout.toggleInspector')} onPointerEnter={onRevealInspector} onPointerLeave={onLeaveInspector} onFocus={onRevealInspector} onClick={onToggleInspector}><PanelRight size={16} /></IconButton> : null}
         {view !== 'session' ? <IconButton label={t('layout.closePage')} onClick={onClosePage}><X size={17} /></IconButton> : null}
       </div>
     </header>

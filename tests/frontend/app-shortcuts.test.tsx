@@ -40,6 +40,58 @@ afterEach(() => {
 })
 
 describe('app keyboard shortcuts lifecycle', () => {
+  it('reveals auto-hidden panels only from their visible toolbar buttons', async () => {
+    const tauriWindow = window as typeof window & { __TAURI__?: unknown }
+    tauriWindow.__TAURI__ = {
+      core: { invoke: async () => ({ claude: { available: false }, codex: { available: false } }) },
+      event: { listen: async () => () => undefined },
+    }
+    const container = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(container)
+    try {
+      await act(async () => { root.render(<App />) })
+      const sidebar = container.querySelector('.auto-hide-panel--sidebar')!
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
+      expect(container.querySelector('.panel-edge-trigger')).toBeNull()
+
+      await act(async () => {
+        container.querySelector('.sidebar-rail')?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+      })
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
+
+      await act(async () => {
+        container.querySelector('[data-testid="sidebar-hover-trigger"]')?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+      })
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
+
+      expect(container.querySelector('.auto-hide-panel--inspector')).toBeNull()
+      await act(async () => {
+        container.querySelector('[data-testid="inspector-hover-trigger"]')?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+      })
+      expect(container.querySelector('.auto-hide-panel--inspector')).not.toBeNull()
+      await act(async () => {
+        container.querySelector('[data-testid="inspector-hover-trigger"]')?.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }))
+        await new Promise((resolve) => window.setTimeout(resolve, 140))
+      })
+      expect(container.querySelector('.auto-hide-panel--inspector')).toBeNull()
+
+      const inspectorTrigger = container.querySelector<HTMLButtonElement>('[data-testid="inspector-hover-trigger"]')!
+      await act(async () => {
+        inspectorTrigger.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+        inspectorTrigger.click()
+        inspectorTrigger.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }))
+        await new Promise((resolve) => window.setTimeout(resolve, 140))
+      })
+      expect(container.querySelector('.auto-hide-panel--inspector')).not.toBeNull()
+      await act(async () => inspectorTrigger.click())
+      expect(container.querySelector('.auto-hide-panel--inspector')).toBeNull()
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
+      delete tauriWindow.__TAURI__
+    }
+  })
+
   it('keeps the Tauri sidebar visible on pages and restores automatic hiding on return', async () => {
     const tauriWindow = window as typeof window & { __TAURI__?: unknown }
     tauriWindow.__TAURI__ = {
@@ -54,6 +106,9 @@ describe('app keyboard shortcuts lifecycle', () => {
     try {
       await act(async () => { root.render(<App />) })
       const sidebar = container.querySelector('.auto-hide-panel--sidebar')!
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
+      await click('[data-testid="sidebar-hover-trigger"]')
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
       await click('.sidebar__title-actions button')
       expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
       await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true })) })
