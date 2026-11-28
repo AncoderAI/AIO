@@ -195,12 +195,47 @@
 .code-viewer__modes { display: flex; gap: 4px; padding: 5px 8px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
 .code-viewer__modes button { min-height: 25px; padding: 0 8px; border: 0; border-radius: 5px; color: var(--text-secondary); background: transparent; font-size: 10px; cursor: pointer; }
 .code-viewer__modes button:hover, .code-viewer__modes button.is-active { color: var(--text); background: var(--surface-hover); }
-.code-viewer__source { min-height: 0; flex: 1; overflow: auto; background: var(--surface); font: 11px/20px "SFMono-Regular", Menlo, monospace; }
+.code-viewer__source {
+  /* VS Code Light+ and its Light (Visual Studio) base theme. */
+  --code-background: #fff;
+  --code-foreground: #000;
+  --code-line-number: #237893;
+  --code-comment: #008000;
+  --code-string: #a31515;
+  --code-keyword: #0000ff;
+  --code-control: #af00db;
+  --code-number: #098658;
+  --code-type: #267f99;
+  --code-property: #0451a5;
+  --code-function: #795e26;
+  --code-heading: #800000;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  color: var(--code-foreground);
+  background: var(--code-background);
+  font: 11px/20px "SFMono-Regular", Menlo, monospace;
+}
+:root[data-theme="dark"] .code-viewer__source {
+  /* VS Code Dark+ and its Dark (Visual Studio) base theme. */
+  --code-background: #1e1e1e;
+  --code-foreground: #d4d4d4;
+  --code-line-number: #858585;
+  --code-comment: #6a9955;
+  --code-string: #ce9178;
+  --code-keyword: #569cd6;
+  --code-control: #c586c0;
+  --code-number: #b5cea8;
+  --code-type: #4ec9b0;
+  --code-property: #9cdcfe;
+  --code-function: #dcdcaa;
+  --code-heading: #569cd6;
+}
 .code-viewer__spacer { position: relative; min-width: max-content; }
 .code-viewer__rows { position: absolute; left: 0; top: 0; min-width: 100%; }
 .code-viewer__line { display: flex; min-width: max-content; white-space: pre; }
-.code-viewer__line > span { position: sticky; left: 0; width: 54px; flex: 0 0 54px; padding-right: 10px; color: var(--text-tertiary); background: var(--surface-subtle); text-align: right; user-select: none; }
-.code-viewer__line > code { min-width: max-content; padding: 0 10px; color: var(--text); font: inherit; }
+.code-viewer__line > span { position: sticky; left: 0; width: 54px; flex: 0 0 54px; padding-right: 10px; color: var(--code-line-number); background: var(--code-background); text-align: right; user-select: none; }
+.code-viewer__line > code { min-width: max-content; padding: 0 10px; color: inherit; font: inherit; }
 .code-viewer__truncated { color: var(--warning); font-style: italic; }
 .code-viewer__message { margin: auto; max-width: 300px; padding: 18px; color: var(--text-secondary); font-size: 11px; text-align: center; }
 .code-viewer__message .button { margin-top: 8px; }
@@ -208,16 +243,16 @@
 .code-viewer__document { font-size: 12px; line-height: 1.55; }
 .code-viewer__document pre, .code-viewer__json { font: 11px/1.55 "SFMono-Regular", Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .code-viewer__document img { display: none; }
-.code-highlight--comment { color: #5f8f59; font-style: italic; }
-.code-highlight--string { color: #b45f4d; }
-.code-highlight--keyword { color: #8157b8; font-weight: 600; }
-.code-highlight--number { color: #3d74a5; }
-.code-highlight--type { color: #9a6a28; }
-.code-highlight--property { color: #296f88; }
-.code-highlight--function { color: #855b22; }
-.code-highlight--operator, .code-highlight--punctuation { color: var(--text-secondary); }
-.code-highlight--heading { color: var(--accent); font-weight: 650; }
-.code-highlight--emphasis { color: #9a5f21; font-weight: 600; }
+.code-highlight--comment { color: var(--code-comment); }
+.code-highlight--string { color: var(--code-string); }
+.code-highlight--keyword { color: var(--code-keyword); }
+.code-highlight--control { color: var(--code-control); }
+.code-highlight--number { color: var(--code-number); }
+.code-highlight--type { color: var(--code-type); }
+.code-highlight--property { color: var(--code-property); }
+.code-highlight--function { color: var(--code-function); }
+.code-highlight--heading { color: var(--code-heading); font-weight: bold; }
+.code-highlight--emphasis { font-style: italic; }
 
 
 

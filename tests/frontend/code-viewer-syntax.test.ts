@@ -24,7 +24,7 @@ describe('visible code syntax highlighting', () => {
     const python = ['message = """open', 'continued', 'close"""', 'return message']
     const result = highlightVisibleCode('main.py', python)
     expect(result[1]).toEqual([{ text: 'continued', kind: 'string' }])
-    expect(kinds(result[3])).toContain('keyword')
+    expect(kinds(result[3])).toContain('control')
     expect(source(result)).toEqual(python)
   })
 

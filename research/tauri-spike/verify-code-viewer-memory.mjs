@@ -259,6 +259,23 @@ async function runScenario(fixture, iteration) {
       await waitFor(() => evaluate('document.querySelector(".code-viewer__line[aria-current=true] .code-viewer__located-column")?.textContent === "A"'), 'repository target column after emoji')
       await waitFor(() => evaluate('Boolean(document.querySelector(".code-viewer__line[aria-current=true] .code-highlight--keyword"))'), 'syntax highlighting on target line')
       memorySamples.push(processTreeMemory(child.pid))
+      const palette = await evaluate(`(() => {
+        const root = document.documentElement
+        const theme = root.dataset.theme
+        const line = document.querySelector('.code-viewer__line[aria-current=true]')
+        const keyword = line.querySelector('.code-highlight--keyword')
+        const string = line.querySelector('.code-highlight--string')
+        try {
+          return ['light', 'dark'].map((mode) => {
+            root.dataset.theme = mode
+            return [getComputedStyle(keyword).color, getComputedStyle(string).color]
+          })
+        } finally {
+          if (theme === undefined) delete root.dataset.theme
+          else root.dataset.theme = theme
+        }
+      })()`)
+      assert.deepEqual(palette, [['rgb(0, 0, 255)', 'rgb(163, 21, 21)'], ['rgb(86, 156, 214)', 'rgb(206, 145, 120)']])
     }
     const afterScroll = processTreeMemory(child.pid)
     memorySamples.push(afterScroll)

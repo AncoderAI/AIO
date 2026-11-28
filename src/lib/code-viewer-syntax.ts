@@ -3,6 +3,7 @@ export type CodeHighlightKind =
   | 'comment'
   | 'string'
   | 'keyword'
+  | 'control'
   | 'number'
   | 'type'
   | 'property'
@@ -46,6 +47,10 @@ const pythonKeywords = new Set([
   'and', 'as', 'assert', 'async', 'await', 'break', 'case', 'class', 'continue', 'def', 'del', 'elif',
   'else', 'except', 'False', 'finally', 'for', 'from', 'global', 'if', 'import', 'in', 'is', 'lambda',
   'match', 'None', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'True', 'try', 'while', 'with', 'yield',
+])
+const controlKeywords = new Set([
+  'break', 'case', 'catch', 'continue', 'default', 'do', 'elif', 'else', 'except', 'finally', 'for',
+  'if', 'match', 'raise', 'return', 'switch', 'throw', 'try', 'while', 'yield',
 ])
 const shellKeywords = new Set([
   'case', 'do', 'done', 'elif', 'else', 'esac', 'export', 'fi', 'for', 'function', 'if', 'in', 'local',
@@ -107,6 +112,7 @@ function quoteEnd(line: string, start: number, quote: string): number {
 }
 
 function keywordKind(word: string, family: LanguageFamily, line: string, end: number): CodeHighlightKind | undefined {
+  if ((family === 'javascript' || family === 'python') && controlKeywords.has(word)) return 'control'
   if (family === 'python' && pythonKeywords.has(word)) return 'keyword'
   if (family === 'shell' && shellKeywords.has(word)) return 'keyword'
   if (family === 'sql' && sqlKeywords.has(word.toUpperCase())) return 'keyword'

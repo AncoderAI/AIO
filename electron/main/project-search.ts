@@ -3,8 +3,7 @@ import { relative, resolve } from 'node:path'
 
 import { codeFileKind } from '../../src/lib/code-file-kind'
 import type { ProjectCodeSearchResult, ProjectFileSearchResult } from '../../src/types/api'
-import { isPathWithin } from './validation'
-import { requireId, requireString } from './validation'
+import { isPathWithin, requireId, requireString } from './validation'
 
 const MAX_QUERY_CHARS = 512
 const MAX_FILES = 20_000
@@ -29,7 +28,7 @@ function relativePath(root: string, absolute: string): string {
 
 function literalPattern(query: string): RegExp {
   const special = new Set(['\\', '.', '*', '+', '?', '^', '$', '{', '}', '(', ')', '|', '[', ']'])
-  return new RegExp([...query].map((character) => special.has(character) ? '\\' + character : character).join(''), 'giu')
+  return new RegExp([...query].map((character) => special.has(character) ? ['\\', character].join('') : character).join(''), 'giu')
 }
 
 function matchPreview(line: string, column: number, queryLength: number): string {

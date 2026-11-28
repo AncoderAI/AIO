@@ -60,16 +60,6 @@ function fileIcon(kind: CodeFileHandle['kind']) {
   return <Code2 size={14} />
 }
 
-function highlightColor(kind: CodeHighlightToken['kind']): string | undefined {
-  if (kind === 'comment') return 'var(--text-tertiary)'
-  if (kind === 'string') return 'var(--success)'
-  if (kind === 'keyword' || kind === 'function') return 'var(--accent)'
-  if (kind === 'number') return 'var(--warning)'
-  if (kind === 'type' || kind === 'heading') return 'var(--annotation)'
-  if (kind === 'property' || kind === 'emphasis') return 'var(--text-secondary)'
-  return undefined
-}
-
 export function ReadOnlyCodeViewer({
   root,
   path,
@@ -279,12 +269,12 @@ export function ReadOnlyCodeViewer({
       const start = offset
       const end = start + token.text.length
       offset = end
-      const style = { color: highlightColor(token.kind) }
+      const colored = token.kind !== 'plain' && token.kind !== 'operator' && token.kind !== 'punctuation'
       if (locatedIndex === undefined || locatedIndex < start || locatedIndex >= end) {
-        return <span className={`code-highlight code-highlight--${token.kind}`} style={style} key={`${index}:${start}`}>{token.text}</span>
+        return colored ? <span className={`code-highlight code-highlight--${token.kind}`} key={`${index}:${start}`}>{token.text}</span> : token.text
       }
       const local = locatedIndex - start
-      return <span className={`code-highlight code-highlight--${token.kind}`} style={style} key={`${index}:${start}`}>
+      return <span className={colored ? `code-highlight code-highlight--${token.kind}` : undefined} key={`${index}:${start}`}>
         {token.text.slice(0, local)}
         <mark className="code-viewer__located-column">{token.text[local]}</mark>
         {token.text.slice(local + 1)}
