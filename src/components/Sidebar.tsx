@@ -11,6 +11,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  FolderTree,
   LoaderCircle,
   MessageCircleQuestion,
   NotebookPen,
@@ -32,6 +33,18 @@ import { useI18n, type MessageKey } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/platform-shortcuts'
 import { sessionAttentionSignature } from '@/app/session-attention'
 import { AppMark, DevCorner, IconButton, Modal, OmpMark, useFocusTrap } from './ui'
+import { ProjectCategoryRow } from './ProjectCategoryTree'
+import {
+  buildProjectCategoryTree,
+  categoryDescendantIds,
+  deleteProjectCategory,
+  filterProjectCategoryTree,
+  flattenProjectCategoryTree,
+  normalizeProjectCategoryName,
+  readProjectCategoryState,
+  writeProjectCategoryState,
+  type ProjectCategory,
+} from '@/lib/project-categories'
 
 export interface SidebarProps {
   projects: ProjectRecord[]
@@ -218,6 +231,12 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const [archiveTarget, setArchiveTarget] = useState<SessionRecord | null>(null)
   const [removeTarget, setRemoveTarget] = useState<ProjectRecord | null>(null)
   const [confirmUpdate, setConfirmUpdate] = useState(false)
+  const [categoryState, setCategoryState] = useState(readProjectCategoryState)
+  const [categoryMenu, setCategoryMenu] = useState<string | null>(null)
+  const [categoryEditor, setCategoryEditor] = useState<{ categoryId?: string; parentId?: string } | null>(null)
+  const [categoryName, setCategoryName] = useState('')
+  const [deleteCategoryId, setDeleteCategoryId] = useState<string | null>(null)
+  const [moveProjectTarget, setMoveProjectTarget] = useState<ProjectRecord | null>(null)
   const sessionsByProject = useMemo(() => indexSidebarSessions(projects, sessions).sessionsByProject, [projects, sessions])
   const cliPluginsById = useMemo(() => new Map(cliPlugins?.map((plugin) => [plugin.id, plugin])), [cliPlugins])
   const needsAttention = (session: SessionRecord) => {
@@ -233,6 +252,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const updateBusy = updateState.phase === 'checking' || updateState.phase === 'downloading'
   const updateIndeterminate = updateState.phase === 'downloading' && updateState.percent === undefined
   const updateVisible = hasVisibleUpdate(updateState)
+  useEffect(() => writeProjectCategoryState(categoryState), [categoryState])
   useEffect(() => {
     if (!projectMenu) return
     const dismiss = (event: PointerEvent) => { if (!(event.target instanceof Element) || !event.target.closest('.project-group')) setProjectMenu(null) }
@@ -240,6 +260,13 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
     document.addEventListener('pointerdown', dismiss, true); document.addEventListener('keydown', dismissOnEscape, true)
     return () => { document.removeEventListener('pointerdown', dismiss, true); document.removeEventListener('keydown', dismissOnEscape, true) }
   }, [projectMenu])
+  useEffect(() => {
+    if (!categoryMenu) return
+    const dismiss = (event: PointerEvent) => { if (!(event.target instanceof Element) || !event.target.closest('.project-category')) setCategoryMenu(null) }
+    const dismissOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); setCategoryMenu(null) } }
+    document.addEventListener('pointerdown', dismiss, true); document.addEventListener('keydown', dismissOnEscape, true)
+    return () => { document.removeEventListener('pointerdown', dismiss, true); document.removeEventListener('keydown', dismissOnEscape, true) }
+  }, [categoryMenu])
   useEffect(() => {
     if (!sessionMenu) return
     const dismiss = (event: PointerEvent) => { if (!(event.target instanceof Element) || !event.target.closest('.session-row-wrap')) setSessionMenu(null) }
@@ -257,12 +284,55 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
     return () => { document.removeEventListener('pointerdown', dismiss, true); document.removeEventListener('keydown', dismissOnEscape, true) }
   }, [archiveTarget])
   const normalized = query.trim().toLowerCase()
+  const categoryMatchedProjectIds = useMemo(() => {
+    if (!normalized) return new Set<string>()
+    const matchingCategoryIds = new Set<string>()
+    for (const category of categoryState.categories) if (category.name.toLocaleLowerCase().includes(normalized)) {
+      matchingCategoryIds.add(category.id)
+      for (const descendantId of categoryDescendantIds(categoryState.categories, category.id)) matchingCategoryIds.add(descendantId)
+    }
+    return new Set(Object.entries(categoryState.projectCategoryIds).filter(([, categoryId]) => matchingCategoryIds.has(categoryId)).map(([projectId]) => projectId))
+  }, [categoryState.categories, categoryState.projectCategoryIds, normalized])
   const visibleProjects = useMemo(() => projects.filter((project) => !normalized
     || project.name.toLowerCase().includes(normalized)
+    || categoryMatchedProjectIds.has(project.id)
     || (sessionsByProject.get(project.id) ?? []).some((session) => session.title.toLowerCase().includes(normalized))
     || (terminalSessions?.[project.id] ?? []).some((entry) => terminalAgentName(cliPluginsById, entry.agent).toLowerCase().includes(normalized))),
-  [projects, sessionsByProject, normalized, terminalSessions, cliPluginsById])
+  [projects, sessionsByProject, normalized, terminalSessions, cliPluginsById, categoryMatchedProjectIds])
   const selectedVisibleIds = visibleProjects.filter((project) => selectedProjectIds.has(project.id)).map((project) => project.id)
+  const categoryTree = useMemo(() => buildProjectCategoryTree(visibleProjects, categoryState), [categoryState, visibleProjects])
+  const completeCategoryTree = useMemo(() => buildProjectCategoryTree([], categoryState), [categoryState])
+  const collapsedCategoryIds = useMemo(() => new Set(categoryState.collapsedIds), [categoryState.collapsedIds])
+  const projectRows = useMemo(() => flattenProjectCategoryTree(filterProjectCategoryTree(categoryTree.roots, normalized), categoryTree.uncategorized, collapsedCategoryIds, Boolean(normalized)), [categoryTree, collapsedCategoryIds, normalized])
+  const categoryEditorTarget = categoryEditor?.categoryId ? categoryState.categories.find((category) => category.id === categoryEditor.categoryId) : undefined
+  const categoryChoices = useMemo(() => {
+    const result: Array<{ category: ProjectCategory; depth: number }> = []
+    const append = (category: (typeof completeCategoryTree.roots)[number], depth: number) => {
+      result.push({ category, depth })
+      for (const child of category.children) append(child, depth + 1)
+    }
+    for (const root of completeCategoryTree.roots) append(root, 0)
+    return result
+  }, [completeCategoryTree.roots])
+  const openCategoryEditor = (options: { categoryId?: string; parentId?: string } = {}) => {
+    setCategoryMenu(null)
+    const target = options.categoryId ? categoryState.categories.find((category) => category.id === options.categoryId) : undefined
+    setCategoryEditor({ ...options, parentId: options.parentId ?? target?.parentId })
+    setCategoryName(target?.name ?? '')
+  }
+  const saveCategory = () => {
+    const name = normalizeProjectCategoryName(categoryName)
+    if (!name || !categoryEditor) return
+    setCategoryState((current) => {
+      if (categoryEditor.categoryId) return {
+        ...current,
+        categories: current.categories.map((category) => category.id === categoryEditor.categoryId ? { ...category, name, parentId: categoryEditor.parentId } : category),
+      }
+      const id = `category-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      return { ...current, categories: [...current.categories, { id, name, parentId: categoryEditor.parentId }] }
+    })
+    setCategoryEditor(null)
+  }
 
   return (
     <aside ref={sidebarRef} id="workbench-sidebar" className="sidebar" aria-label={t('sidebar.nav.aria')} tabIndex={overlay ? -1 : undefined}>
@@ -290,11 +360,28 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
             onCloseProjects(selectedVisibleIds)
             setSelectedProjectIds(new Set())
           }}>{t('sidebar.project.closeSelected', { count: selectedVisibleIds.length })}</button> : null}
+          <IconButton size="small" label={t('sidebar.category.addRoot')} onClick={() => openCategoryEditor()}><FolderTree size={13} /></IconButton>
           <IconButton size="small" label={t('sidebar.addProject')} onClick={onAddProject}><FolderPlus size={13} /></IconButton>
         </div>
         {catalogLoading ? <p className="sidebar__empty" role="status">{t('sidebar.catalogLoading')}</p>
-          : visibleProjects.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
-        {visibleProjects.map((project) => {
+          : projectRows.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
+        {projectRows.map((row) => {
+          if (row.kind === 'category') return <ProjectCategoryRow
+            key={`category:${row.category.id}`}
+            category={row.category}
+            depth={row.depth}
+            collapsed={!normalized && collapsedCategoryIds.has(row.category.id)}
+            menuId={categoryMenu}
+            onToggle={(id) => setCategoryState((current) => ({
+              ...current,
+              collapsedIds: current.collapsedIds.includes(id) ? current.collapsedIds.filter((value) => value !== id) : [...current.collapsedIds, id],
+            }))}
+            onMenu={setCategoryMenu}
+            onCreateChild={(parentId) => openCategoryEditor({ parentId })}
+            onRename={(categoryId) => openCategoryEditor({ categoryId })}
+            onDelete={(categoryId) => { setCategoryMenu(null); setDeleteCategoryId(categoryId) }}
+          />
+          const project = row.project
           const projectSessions = (sessionsByProject.get(project.id) ?? []).filter((session) => !normalized || session.title.toLowerCase().includes(normalized) || project.name.toLowerCase().includes(normalized))
           const projectTerminalSessions = (terminalSessions?.[project.id] ?? []).filter((entry) => !normalized
             || project.name.toLowerCase().includes(normalized)
@@ -307,7 +394,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           const running = projectSessions.some((session) => session.status === 'running')
           const selected = selectedProjectIds.has(project.id)
           return (
-            <div className="project-group" key={project.id}>
+            <div className="project-group" key={project.id} style={row.depth ? { marginLeft: `${row.depth * 14}px` } : undefined}>
               <div
                 className={`project-row${activeProjectId === project.id && activeView === 'session' ? ' is-selected' : ''}${selected ? ' is-multi-selected' : ''}`}
                 onContextMenu={(event) => { event.preventDefault(); setProjectMenu(project.id) }}
@@ -341,6 +428,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                 <IconButton size="small" className="project-row__new-session row-action" label={t('sidebar.project.newSessionIn', { name: project.name })} onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={13} /></IconButton>
                 {running ? <span className="project-working" title={t('sidebar.agentWorking')}><LoaderCircle className="spin" size={13} /></span> : null}
                 {projectMenu === project.id ? <div className="project-row__menu" role="menu" aria-label={t('sidebar.project.optionsAria', { name: project.name })}>
+                  <button type="button" role="menuitem" className="project-row__move-category" onClick={() => { setProjectMenu(null); setMoveProjectTarget(project) }}><FolderTree size={12} /> {t('sidebar.category.moveProject')}</button>
                   {onCloseProjects ? <button type="button" role="menuitem" className="project-row__hide" onClick={() => {
                     setProjectMenu(null)
                     setSelectedProjectIds(new Set())
@@ -446,6 +534,20 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
         </div>
       </div>
       {renameTarget ? <Modal title={t('sidebar.renameSession.title')} onClose={() => setRenameTarget(null)} footer={<><button type="button" className="button" onClick={() => setRenameTarget(null)}>{t('common.cancel')}</button><button type="button" className="button button--primary" disabled={!renameValue.trim()} onClick={() => { const target = renameTarget; const title = renameValue.trim(); setRenameTarget(null); void onRenameSession(target, title) }}>{t('common.rename')}</button></>}><label className="field"><span>{t('sidebar.renameSession.fieldLabel')}</span><input autoFocus value={renameValue} maxLength={200} onChange={(event) => setRenameValue(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && renameValue.trim()) { event.preventDefault(); const target = renameTarget; const title = renameValue.trim(); setRenameTarget(null); void onRenameSession(target, title) } }}/></label></Modal> : null}
+      {categoryEditor ? <Modal title={t(categoryEditorTarget ? 'sidebar.category.renameTitle' : 'sidebar.category.createTitle')} onClose={() => setCategoryEditor(null)} footer={<><button type="button" className="button" onClick={() => setCategoryEditor(null)}>{t('common.cancel')}</button><button type="button" className="button button--primary" disabled={!normalizeProjectCategoryName(categoryName)} onClick={saveCategory}>{t(categoryEditorTarget ? 'common.rename' : 'common.add')}</button></>}>
+        <label className="field"><span>{t('sidebar.category.name')}</span><input autoFocus value={categoryName} maxLength={80} onChange={(event) => setCategoryName(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && normalizeProjectCategoryName(categoryName)) { event.preventDefault(); saveCategory() } }}/></label>
+        <label className="field"><span>{t('sidebar.category.parent')}</span><select value={categoryEditor.parentId ?? ''} onChange={(event) => setCategoryEditor((current) => current ? { ...current, parentId: event.target.value || undefined } : current)}>
+          <option value="">{t('sidebar.category.root')}</option>
+          {categoryChoices.filter(({ category }) => category.id !== categoryEditor.categoryId && !(categoryEditor.categoryId && categoryDescendantIds(categoryState.categories, categoryEditor.categoryId).has(category.id))).map(({ category, depth }) => <option key={category.id} value={category.id}>{`${'— '.repeat(depth)}${category.name}`}</option>)}
+        </select></label>
+      </Modal> : null}
+      {moveProjectTarget ? <Modal title={t('sidebar.category.moveProjectTitle', { name: moveProjectTarget.name })} onClose={() => setMoveProjectTarget(null)} footer={<button type="button" className="button" onClick={() => setMoveProjectTarget(null)}>{t('common.cancel')}</button>}>
+        <div className="project-category-picker">
+          <button type="button" className={!categoryState.projectCategoryIds[moveProjectTarget.id] ? 'is-selected' : ''} onClick={() => { setCategoryState((current) => { const projectCategoryIds = { ...current.projectCategoryIds }; delete projectCategoryIds[moveProjectTarget.id]; return { ...current, projectCategoryIds } }); setMoveProjectTarget(null) }}><Folder size={14}/>{t('sidebar.category.uncategorized')}</button>
+          {categoryChoices.map(({ category, depth }) => <button type="button" style={{ paddingLeft: `${10 + depth * 16}px` }} className={categoryState.projectCategoryIds[moveProjectTarget.id] === category.id ? 'is-selected' : ''} key={category.id} onClick={() => { setCategoryState((current) => ({ ...current, projectCategoryIds: { ...current.projectCategoryIds, [moveProjectTarget.id]: category.id } })); setMoveProjectTarget(null) }}><Folder size={14}/>{category.name}</button>)}
+        </div>
+      </Modal> : null}
+      {deleteCategoryId ? <Modal title={t('sidebar.category.deleteTitle')} onClose={() => setDeleteCategoryId(null)} footer={<><button type="button" className="button" onClick={() => setDeleteCategoryId(null)}>{t('common.cancel')}</button><button type="button" className="button button--danger" onClick={() => { setCategoryState((current) => deleteProjectCategory(current, deleteCategoryId)); setDeleteCategoryId(null) }}>{t('common.delete')}</button></>}><p>{t('sidebar.category.deleteBody')}</p></Modal> : null}
       {removeTarget ? <Modal title={t('sidebar.project.remove')} onClose={() => setRemoveTarget(null)} footer={<><button type="button" className="button" onClick={() => setRemoveTarget(null)}>{t('common.cancel')}</button><button type="button" className="button button--danger" onClick={() => { const target = removeTarget; setRemoveTarget(null); onRemoveProject(target) }}>{t('common.remove')}</button></>}><p>{t('sidebar.removeProject.body', { name: removeTarget.name, product: HARNESS_PRODUCT_NAMES[activeHarness] })}</p></Modal> : null}
       {confirmUpdate ? <Modal title={updateConfirm.title} onClose={() => setConfirmUpdate(false)} footer={<><button type="button" className="button" onClick={() => setConfirmUpdate(false)}>{t('common.no')}</button><button type="button" className="button button--primary" onClick={() => { setConfirmUpdate(false); void onUpdateAction?.() }}>{t('common.yes')}</button></>}><p>{updateConfirm.body}</p></Modal> : null}
     </aside>
