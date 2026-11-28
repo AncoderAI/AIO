@@ -1,12 +1,14 @@
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
   Folder,
   FolderOpen,
   RefreshCw,
   Search,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { codeFileKind } from '@/lib/code-file-kind'
 import { basename } from '@/lib/data'
 import { errorMessage } from '@/lib/errors'
@@ -313,6 +315,7 @@ export function FilesPanel({
   const [searchLoading, setSearchLoading] = useState(false)
   const [searchError, setSearchError] = useState('')
   const [searchTruncated, setSearchTruncated] = useState(false)
+  const [contextMenu, setContextMenu] = useState<{ path: string; x: number; y: number }>()
   const loadToken = useRef(0)
   const searchRevision = useRef(0)
   const navigationRevision = useRef(0)
@@ -412,6 +415,20 @@ export function FilesPanel({
     }
   }, [project, query, searchMode, t])
 
+  useEffect(() => {
+    if (!contextMenu) return
+    const close = () => setContextMenu(undefined)
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') close() }
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('blur', close)
+    document.addEventListener('keydown', closeOnEscape)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('blur', close)
+      document.removeEventListener('keydown', closeOnEscape)
+    }
+  }, [contextMenu])
+
   const loadChildren = async (node: FileTreeNode) => {
     if (!project || !window.prime) return
     const token = loadToken.current
@@ -465,6 +482,18 @@ export function FilesPanel({
 
   const handleQueryChange = (value: string) => {
     setQuery(value)
+  }
+
+  const openContextMenu = (event: ReactMouseEvent, path: string) => {
+    event.preventDefault()
+    event.stopPropagation()
+    setContextMenu({ path, x: Math.min(event.clientX, window.innerWidth - 170), y: Math.min(event.clientY, window.innerHeight - 44) })
+  }
+
+  const copyContextPath = async () => {
+    if (!contextMenu) return
+    await navigator.clipboard.writeText(contextMenu.path)
+    setContextMenu(undefined)
   }
 
   const openSearchResult = (root: string, path: string, line?: number, column?: number) => {
@@ -568,6 +597,7 @@ export function FilesPanel({
           type="button"
           className="tree-root"
           onClick={() => onReveal(project.primaryFolder)}
+          onContextMenu={(event) => openContextMenu(event, project.primaryFolder)}
           title={project.primaryFolder}
         >
           <Folder size={14} />
@@ -609,6 +639,7 @@ export function FilesPanel({
                     title={nodeError ? `${node.path || node.name}\n${nodeError}` : node.path || node.name}
                     aria-expanded={isExpanded}
                     onClick={isSearching ? undefined : () => toggleExpand(node)}
+                    onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path))}
                     onDoubleClick={(e) => {
                       e.stopPropagation()
                       onReveal(node.fullPath)
@@ -655,6 +686,7 @@ export function FilesPanel({
                   style={{ paddingLeft: `${8 + node.depth * 14}px` }}
                   title={node.path}
                   aria-current={preview?.path === node.fullPath ? 'true' : undefined}
+                  onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path))}
                   onClick={() => {
                     if (isReadOnlyPreviewFile(node.name) && typeof window.prime?.projects.openCodeFile === 'function') {
                       setSelectedFile({ projectId: project.id, root: node.root, path: node.fullPath, relativePath: node.path })
@@ -738,6 +770,9 @@ export function FilesPanel({
           onClose={() => setSelectedFile(undefined)}
         />
       ) : null}
+      {contextMenu ? createPortal(<div className="file-tree-context-menu" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={(event) => event.stopPropagation()}>
+        <button type="button" role="menuitem" data-testid="copy-path-menu-item" onClick={() => void copyContextPath()}><Copy size={13} />{t('inspector.files.copyPath')}</button>
+      </div>, document.body) : null}
     </div>
   )
 }
