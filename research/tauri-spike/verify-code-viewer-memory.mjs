@@ -18,9 +18,9 @@ const project = join(scratch, 'project')
 const results = []
 const fixtures = [
   { name: 'large-source.ts', mode: 'range', bytes: 64 * 1024 * 1024, topMarker: 'AIO_RANGE_TOP', marker: 'AIO_RANGE_END' },
-  { name: 'whole-source.ts', mode: 'whole', bytes: 256 * 1024, topMarker: 'AIO_WHOLE_TOP', marker: 'AIO_WHOLE_END' },
-  { name: 'guide.md', mode: 'preview', bytes: 16 * 1024, marker: 'AIO_MARKDOWN_END' },
-  { name: 'data.json', mode: 'preview', bytes: 32 * 1024, marker: 'AIO_JSON_END' },
+  { name: 'small-source.ts', mode: 'range', bytes: 256 * 1024, topMarker: 'AIO_SOURCE_TOP', marker: 'AIO_SOURCE_END' },
+  { name: 'guide.md', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_MARKDOWN_TOP', marker: 'AIO_MARKDOWN_END' },
+  { name: 'data.json', mode: 'range', bytes: 32 * 1024, topMarker: 'AIO_JSON_TOP', marker: 'AIO_JSON_END' },
   { name: '.gitignore', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_IGNORE_TOP', marker: 'AIO_IGNORE_END' },
   { name: 'Legacy.sln', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_SOLUTION_TOP', marker: 'AIO_SOLUTION_END', encoding: 'utf16le' },
   { name: 'navigation.ts', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_NAVIGATION_TOP', marker: 'AIO_NAVIGATION_END', navigation: true },
@@ -72,7 +72,7 @@ async function createFixture({ name, bytes, topMarker, marker, encoding, navigat
   if (navigation) {
     await mkdir(join(project, 'src'), { recursive: true })
     const lines = Array.from({ length: 240 }, (_, index) => `const value${index + 1} = ${index + 1}`)
-    lines[159] = 'const selected = "😀中文 AIO_CODE_NAV_NEEDLE"'
+    lines[159] = 'const selected = "😀中文 AIO_CODE_NAV_NEEDLE nav-target.ts"'
     await writeFile(join(project, 'src', 'nav-target.ts'), lines.join('\n'))
   }
   if (encoding === 'utf16le') {
@@ -85,13 +85,13 @@ async function createFixture({ name, bytes, topMarker, marker, encoding, navigat
   }
   if (name.endsWith('.json')) {
     const finalRow = JSON.stringify({ marker })
-    let payload = '['
+    let payload = '[\n' + JSON.stringify({ topMarker }) + ',\n'
     for (let index = 0; ; index++) {
       const row = JSON.stringify({ index, name: 'item-' + index, enabled: index % 2 === 0, note: 'UTF-8 fixture' })
-      if (Buffer.byteLength(payload + row + ',' + finalRow + ']') > bytes) break
-      payload += row + ','
+      if (Buffer.byteLength(payload + row + ',\n' + finalRow + '\n]') > bytes) break
+      payload += row + ',\n'
     }
-    payload += finalRow + ']'
+    payload += finalRow + '\n]'
     await writeFile(path, payload)
     return
   }
@@ -179,6 +179,29 @@ async function runScenario(fixture, iteration) {
     await waitFor(() => evaluate('Boolean(window.prime && document.querySelector(".app-shell[data-ready=true]"))'), 'workbench readiness')
     await sleep(750)
     await evaluate('window.prime.settings.update({ locale: "en" })')
+    const pointFor = (selector) => evaluate(`(() => {
+      const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect()
+      return { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 180) }
+    })()`)
+    const moveTo = async (selector) => cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...await pointFor(selector) })
+    if (fixture.navigation) {
+      const left = '[data-testid=sidebar-hover-trigger]'
+      const right = '[data-testid=inspector-hover-trigger]'
+      const leftOpen = () => evaluate('document.querySelector("[data-testid=sidebar-hover-trigger]").getAttribute("aria-expanded") === "true"')
+      const rightOpen = () => evaluate('Boolean(document.querySelector(".auto-hide-panel--inspector"))')
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 2, y: 260 })
+      assert.equal(await leftOpen(), false)
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: (await evaluate('innerWidth')) - 2, y: 260 })
+      assert.equal(await rightOpen(), false)
+      await moveTo(left)
+      await waitFor(leftOpen, 'project sidebar opens from its button')
+      await moveTo('.title-toolbar__identity')
+      await waitFor(async () => !await leftOpen(), 'project sidebar hides when leaving its button')
+      await moveTo(right)
+      await waitFor(rightOpen, 'inspector opens from its button')
+      await moveTo('.title-toolbar__identity')
+      await waitFor(async () => !await rightOpen(), 'inspector hides when leaving its button')
+    }
     await waitFor(() => evaluate('Boolean(document.querySelector(".sidebar-rail #workbench-files-button"))'), 'files button in the left rail')
     assert.equal(await evaluate('document.querySelector(".title-toolbar .lucide-panel-left")'), null)
     await evaluate('document.getElementById("workbench-files-button").click()')
@@ -194,14 +217,14 @@ async function runScenario(fixture, iteration) {
     await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...toolbarPoint })
     assert.equal(await evaluate('document.getElementById("workbench-files-button").getAttribute("aria-expanded")'), 'true')
     assert.equal(await evaluate(fileSelector), true, 'The file tree must stay open after pointer and focus leave')
-    await waitFor(() => evaluate('!document.querySelector(".panel-edge-trigger--sidebar") || Boolean(document.querySelector(".auto-hide-panel--sidebar[data-collapsed]"))'), 'sidebar startup transition to settle')
+    await waitFor(() => evaluate('!document.querySelector(".app-shell[data-native-titlebar]") || Boolean(document.querySelector(".auto-hide-panel--sidebar[data-collapsed]"))'), 'project sidebar to close')
     if (fixture.navigation) {
       const sidebarToggle = 'document.querySelector(".sidebar-rail button[aria-controls=workbench-sidebar]")'
       const checkDock = (sidebarOpen) => evaluate(`(() => {
         const sidebar = document.querySelector(${JSON.stringify(sidebarOpen ? '#workbench-sidebar' : '.sidebar-rail')})?.getBoundingClientRect()
         const files = document.querySelector('.workbench-files-pane')?.getBoundingClientRect()
         const workbench = document.querySelector('.workbench')?.getBoundingClientRect()
-        return Boolean(sidebar?.width && files?.width && workbench?.width && Math.abs(files.left - sidebar.right) <= 1 && Math.abs(workbench.left - files.right) <= 1)
+        return Boolean(sidebar?.width && files?.width && workbench?.width && Math.abs(files.left - sidebar.right) <= 1 && Math.abs(workbench.left - files.right) <= 8)
       })()`)
       await waitFor(() => checkDock(false), 'file pane next to the collapsed sidebar rail')
       await evaluate(`${sidebarToggle}.click()`)
@@ -220,31 +243,25 @@ async function runScenario(fixture, iteration) {
       const preview = document.querySelector('[data-testid=read-only-code-viewer]')?.getBoundingClientRect()
       return Boolean(tree?.width && tree.height && preview?.width && preview.height && preview.left >= tree.right - 1)
     })()`), true, 'The file tree and preview must remain visible side by side')
-    assert.equal(await evaluate('document.querySelector(".code-viewer__toolbar strong")?.previousElementSibling?.tagName'), 'BUTTON', 'Only the close button can precede the preview file name')
+    assert.equal(await evaluate('Boolean(document.querySelector("[data-testid=file-preview-tabs] [role=tab]"))'), true)
+    assert.equal(await evaluate('Boolean(document.querySelector(".code-viewer__toolbar, .code-viewer__modes, [data-search-mode]"))'), false)
     const previewPoint = await evaluate(`(() => {
       const rect = document.querySelector('[data-testid=read-only-code-viewer]').getBoundingClientRect()
       return { x: rect.left + rect.width / 2, y: rect.top + Math.min(rect.height / 2, 180) }
     })()`)
     await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...previewPoint })
-    await evaluate('(() => { const button = document.querySelector("button[data-viewer-mode=' + fixture.mode + ']"); button?.focus(); button?.click() })()')
-    if (fixture.mode === 'range' || fixture.mode === 'whole') {
-      await waitFor(() => evaluate('document.querySelector("[data-testid=\\"read-only-code-viewer\\"]")?.textContent.includes(' + JSON.stringify(fixture.topMarker) + ')'), fixture.mode + ' viewer top marker ' + fixture.topMarker, 60_000)
-    } else {
-      await waitFor(() => evaluate('document.querySelector("[data-testid=\\"read-only-code-viewer\\"]")?.textContent.includes(' + JSON.stringify(fixture.marker) + ')'), 'viewer marker ' + fixture.marker, 60_000)
-    }
+    await waitFor(() => evaluate('document.querySelector("[data-testid=\\"read-only-code-viewer\\"]")?.textContent.includes(' + JSON.stringify(fixture.topMarker) + ')'), 'source viewer top marker ' + fixture.topMarker, 60_000)
     const viewerReadyMs = Date.now() - openedAt
     const afterOpen = processTreeMemory(child.pid)
     const memorySamples = [afterOpen]
-    const scrollSelector = fixture.mode === 'preview' ? '.code-viewer__document, .code-viewer__json' : '[data-testid="code-viewer-scroll"]'
+    const scrollSelector = '[data-testid="code-viewer-scroll"]'
     for (const ratio of [0.15, 0.35, 0.55, 0.75, 1, 0.5, 0]) {
       await evaluate('new Promise((resolve) => { const viewer = document.querySelector(' + JSON.stringify(scrollSelector) + '); if (!viewer) throw new Error("Missing scroll view: " + (document.querySelector("[data-testid=read-only-code-viewer]")?.textContent ?? document.body.innerText).slice(0, 500)); viewer.scrollTop = ' + ratio + ' * Math.max(0, viewer.scrollHeight - viewer.clientHeight); requestAnimationFrame(() => requestAnimationFrame(resolve)) })')
       await sleep(120)
       memorySamples.push(processTreeMemory(child.pid))
     }
-    if (fixture.mode === 'range' || fixture.mode === 'whole') {
-      await evaluate('new Promise((resolve) => { const viewer = document.querySelector("[data-testid=\\"code-viewer-scroll\\"]"); viewer.scrollTop = viewer.scrollHeight; requestAnimationFrame(() => requestAnimationFrame(resolve)) })')
-      await waitFor(() => evaluate('document.querySelector("[data-testid=\\"read-only-code-viewer\\"]")?.textContent.includes(' + JSON.stringify(fixture.marker) + ')'), fixture.mode + ' viewer marker ' + fixture.marker, 60_000)
-    }
+    await evaluate('new Promise((resolve) => { const viewer = document.querySelector("[data-testid=\\"code-viewer-scroll\\"]"); viewer.scrollTop = viewer.scrollHeight; requestAnimationFrame(() => requestAnimationFrame(resolve)) })')
+    await waitFor(() => evaluate('document.querySelector("[data-testid=\\"read-only-code-viewer\\"]")?.textContent.includes(' + JSON.stringify(fixture.marker) + ')'), 'source viewer marker ' + fixture.marker, 60_000)
     if (fixture.navigation) {
       const fill = (testId, value) => evaluate(`(() => {
         const input = document.querySelector('[data-testid=' + ${JSON.stringify(testId)} + ']')
@@ -254,8 +271,8 @@ async function runScenario(fixture, iteration) {
         inputSetter.call(input, ${JSON.stringify(value)})
         input.dispatchEvent(new Event('input', { bubbles: true }))
       })()`)
-      const clickResult = (filename) => evaluate(`(() => {
-        const result = [...document.querySelectorAll('[data-testid=project-search-result]')]
+      const clickResult = (filename, kind) => evaluate(`(() => {
+        const result = [...document.querySelectorAll('[data-testid=project-search-result][data-search-kind=${kind}]')]
           .find((entry) => entry.textContent.includes(${JSON.stringify(filename)}))
         if (!result) return false
         result.focus()
@@ -263,20 +280,16 @@ async function runScenario(fixture, iteration) {
         return true
       })()`)
       const currentLine = (snippet) => evaluate(`document.querySelector('.code-viewer__line[aria-current=true]')?.textContent.includes(${JSON.stringify(snippet)})`)
-      await evaluate('document.querySelector("[data-search-mode=files]").click()')
       await fill('project-search-input', 'nav-target.ts:160')
-      await waitFor(() => clickResult('nav-target.ts'), 'file search result')
+      await waitFor(() => clickResult('nav-target.ts', 'file'), 'file search result')
       await waitFor(() => currentLine('AIO_CODE_NAV_NEEDLE'), 'path and line navigation')
       memorySamples.push(processTreeMemory(child.pid))
 
-      await fill('code-viewer-jump-line', '12')
-      await evaluate('document.querySelector("[data-testid=code-viewer-jump-submit]").click()')
-      await waitFor(() => currentLine('const value12 = 12'), 'go to line')
-      memorySamples.push(processTreeMemory(child.pid))
-
-      await evaluate('document.querySelector("[data-search-mode=code]").click()')
+      await fill('project-search-input', 'nav-target.ts')
+      await waitFor(() => evaluate('Boolean(document.querySelector("[data-testid=project-search-results] [data-search-kind=file]") && document.querySelector("[data-testid=project-search-results] [data-search-kind=code]"))'), 'combined file and content results')
+      assert.equal(await evaluate(fileSelector), true, 'Search results must leave the file tree visible')
       await fill('project-search-input', 'AIO_CODE_NAV_NEEDLE')
-      await waitFor(() => clickResult('nav-target.ts'), 'repository search result')
+      await waitFor(() => clickResult('nav-target.ts', 'code'), 'repository search result')
       await waitFor(() => currentLine('AIO_CODE_NAV_NEEDLE'), 'repository result navigation')
       await waitFor(() => evaluate('document.querySelector(".code-viewer__line[aria-current=true] .code-viewer__located-column")?.textContent === "A"'), 'repository target column after emoji')
       await waitFor(() => evaluate('Boolean(document.querySelector(".code-viewer__line[aria-current=true] .code-highlight--keyword"))'), 'syntax highlighting on target line')
@@ -298,13 +311,40 @@ async function runScenario(fixture, iteration) {
         }
       })()`)
       assert.deepEqual(palette, [['rgb(0, 0, 255)', 'rgb(163, 21, 21)'], ['rgb(86, 156, 214)', 'rgb(206, 145, 120)']])
+      assert.match(await evaluate('getComputedStyle(document.querySelector(".file-tree__name")).fontFamily'), /Segoe UI/)
+      assert.match(await evaluate('getComputedStyle(document.querySelector(".code-viewer__source")).fontFamily'), /Consolas/)
+      assert.equal(await evaluate('getComputedStyle(document.querySelector(".code-viewer__line > code")).borderTopWidth'), '0px')
     }
     const afterScroll = processTreeMemory(child.pid)
     memorySamples.push(afterScroll)
-    const dom = await evaluate('(() => { const viewer = document.querySelector("[data-testid=\\"read-only-code-viewer\\"]"); return { mode: document.querySelector("button[data-viewer-mode].is-active")?.dataset.viewerMode, nodes: viewer?.querySelectorAll("*").length ?? 0, textLength: viewer?.textContent.length ?? 0 } })()')
+    const dom = await evaluate('(() => { const viewer = document.querySelector("[data-testid=\\"read-only-code-viewer\\"]"); return { nodes: viewer?.querySelectorAll("*").length ?? 0, textLength: viewer?.textContent.length ?? 0 } })()')
     if (fixture.navigation) {
       const rail = 'document.getElementById("workbench-files-button")'
       const ideMenu = 'document.querySelector(".sidebar-rail [data-testid=desktop-ide-menu-trigger]")'
+      const drag = async (handle, measured) => {
+        const before = await evaluate(`document.querySelector(${JSON.stringify(measured)}).getBoundingClientRect().width`)
+        const point = await pointFor(handle)
+        await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
+        await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount: 1 })
+        await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x - 32, y: point.y, buttons: 1 })
+        await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x - 32, y: point.y, button: 'left', clickCount: 1 })
+        await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(measured)}).getBoundingClientRect().width < ${before - 8}`), 'resizing ' + measured)
+      }
+      await drag('[data-testid=files-tree-resize]', '.files-panel__left')
+      await drag('[data-testid=files-dock-resize]', '.workbench-files-pane')
+      assert.equal(await evaluate('document.querySelectorAll("[data-testid=file-preview-tabs] [role=tab]").length'), 2)
+      await evaluate(`document.querySelector('[data-testid=file-preview-tabs] [role=tab]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 85, clientY: 90 }))`)
+      await waitFor(() => evaluate('Boolean(document.querySelector(".file-preview-tabs__menu [role=menuitem]"))'), 'tab context menu')
+      await evaluate('document.querySelector(".file-preview-tabs__menu [role=menuitem]").click()')
+      await waitFor(() => evaluate('document.querySelectorAll("[data-testid=file-preview-tabs] [role=tab]").length === 1'), 'close tabs to the right')
+      await evaluate(`(() => {
+        Object.defineProperty(navigator.clipboard, 'writeText', { configurable: true, value: async (value) => { window.__aioFixtureClipboard = value } })
+        document.querySelector('.file-tree__item.is-file').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 85, clientY: 90 }))
+      })()`)
+      await waitFor(() => evaluate('Boolean(document.querySelector("[data-testid=copy-path-menu-item]"))'), 'file tree copy path menu')
+      await evaluate('document.querySelector("[data-testid=copy-path-menu-item]").click()')
+      await waitFor(() => evaluate('typeof window.__aioFixtureClipboard === "string"'), 'copied fixture path')
+      assert.equal(await evaluate('window.__aioFixtureClipboard'), join(project, fixture.name))
       if (await evaluate(`Boolean(${ideMenu})`)) {
         const detected = await evaluate('window.prime.app.listDesktopIdes()')
         await evaluate(`${ideMenu}.click()`)
@@ -315,6 +355,11 @@ async function runScenario(fixture, iteration) {
         const displayed = await evaluate('Array.from(document.querySelectorAll(".sidebar-rail [role=menuitem]"), (item) => item.innerText.trim())')
         assert.equal(displayed.length, detected.length)
         for (const ide of detected) assert(displayed.some((label) => label.includes(ide.name)))
+        const menuRank = await evaluate('document.querySelector(".sidebar-rail [role=menuitem] [data-ide-icon]")?.dataset.ideIcon')
+        assert.equal(await evaluate(`${ideMenu}.querySelector('[data-ide-icon]')?.dataset.ideIcon`), menuRank)
+        for (const ide of detected.filter(({ id }) => id === 'vscode' || id === 'cursor')) {
+          await waitFor(() => evaluate(`Boolean(document.querySelector('.sidebar-rail [role=menuitem] [data-ide-icon="${ide.id}"] img')?.naturalWidth)`), `${ide.name} official icon loaded`)
+        }
         assert.equal(await evaluate(`${rail}.getAttribute("aria-expanded")`), 'true')
         await evaluate(`${ideMenu}.click()`)
         dom.detectedIdes = detected.map(({ id }) => id)
