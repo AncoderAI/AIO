@@ -72,7 +72,10 @@ describe('useFilePreviewTabs', () => {
     act(() => state.closeToRight('/repo/a.ts'))
     expect(state.tabs.map((item) => item.path)).toEqual(['/repo/a.ts'])
     expect(state.active?.path).toBe('/repo/a.ts')
-
+    act(() => state.open(tab('e.ts')))
+    act(() => state.closeAll())
+    expect(state.tabs).toEqual([])
+    expect(state.active).toBeUndefined()
   })
 })
 
@@ -96,7 +99,8 @@ describe('FilePreviewTabs', () => {
     const onSelect = vi.fn()
     const onClose = vi.fn()
     const onCloseToRight = vi.fn()
-    await act(async () => root.render(<I18nProvider preference="en"><FilePreviewTabs tabs={tabs} activePath="/repo/b.ts" onSelect={onSelect} onClose={onClose} onCloseToRight={onCloseToRight} /></I18nProvider>))
+    const onCloseAll = vi.fn()
+    await act(async () => root.render(<I18nProvider preference="en"><FilePreviewTabs tabs={tabs} activePath="/repo/b.ts" onSelect={onSelect} onClose={onClose} onCloseToRight={onCloseToRight} onCloseAll={onCloseAll} /></I18nProvider>))
 
     expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3)
     expect(container.querySelector('[aria-label="Close b.ts"]')).not.toBeNull()
@@ -106,6 +110,13 @@ describe('FilePreviewTabs', () => {
     act(() => menuItem.click())
     expect(onCloseToRight).toHaveBeenCalledWith('/repo/a.ts')
     expect(onSelect).not.toHaveBeenCalled()
+
+    act(() => { container.querySelectorAll<HTMLElement>('[role="tab"]')[2].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 40 })) })
+    const closeAll = document.querySelector<HTMLButtonElement>('[data-testid="close-all-file-tabs"]')!
+    expect(closeAll.textContent).toBe('Close All Files')
+    expect(closeAll.disabled).toBe(false)
+    act(() => closeAll.click())
+    expect(onCloseAll).toHaveBeenCalledTimes(1)
 
     act(() => container.querySelector<HTMLButtonElement>('[aria-label="Close c.ts"]')!.click())
     expect(onClose).toHaveBeenCalledWith('/repo/c.ts')

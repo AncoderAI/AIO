@@ -19,6 +19,7 @@ export interface FilePreviewTabsState {
   select(path: string): void
   close(path: string): void
   closeToRight(path: string): void
+  closeAll(): void
 }
 
 export function useFilePreviewTabs(projectId?: string): FilePreviewTabsState {
@@ -73,6 +74,10 @@ export function useFilePreviewTabs(projectId?: string): FilePreviewTabsState {
     })
   }, [])
 
+  const closeAll = useCallback(() => {
+    setState({ tabs: [] })
+  }, [])
+
   return {
     tabs: state.tabs,
     active: state.tabs.find((tab) => tab.path === state.activePath),
@@ -80,6 +85,7 @@ export function useFilePreviewTabs(projectId?: string): FilePreviewTabsState {
     select,
     close,
     closeToRight,
+    closeAll,
   }
 }
 
@@ -89,12 +95,14 @@ export function FilePreviewTabs({
   onSelect,
   onClose,
   onCloseToRight,
+  onCloseAll,
 }: {
   tabs: readonly FilePreviewTab[]
   activePath?: string
   onSelect(path: string): void
   onClose(path: string): void
   onCloseToRight(path: string): void
+  onCloseAll(): void
 }) {
   const { t } = useI18n()
   const rootRef = useRef<HTMLDivElement>(null)
@@ -123,7 +131,7 @@ export function FilePreviewTabs({
     setMenu({
       path,
       x: Math.max(0, Math.min(event.clientX, window.innerWidth - 190)),
-      y: Math.max(0, Math.min(event.clientY, window.innerHeight - 42)),
+      y: Math.max(0, Math.min(event.clientY, window.innerHeight - 74)),
     })
   }
 
@@ -156,6 +164,7 @@ export function FilePreviewTabs({
           setMenu(undefined)
         }}
       >{t('inspector.codeViewer.closeFilesToRight')}</button>
+      <button type="button" role="menuitem" data-testid="close-all-file-tabs" onClick={() => { onCloseAll(); setMenu(undefined) }}>{t('inspector.codeViewer.closeAllFiles')}</button>
     </div>, document.body) : null}
   </div>
 }
