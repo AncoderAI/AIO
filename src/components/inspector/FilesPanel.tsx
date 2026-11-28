@@ -14,7 +14,7 @@ import { basename } from '@/lib/data'
 import { errorMessage } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
 import type { GitStatus, ProjectFileEntry, ProjectRecord } from '@/types/api'
-import { EmptyState, IconButton } from '../ui'
+import { EmptyState } from '../ui'
 import { ResizeHandle } from '../ResizeHandle'
 import { ReadOnlyCodeViewer } from './ReadOnlyCodeViewer'
 import './FilesPanelInteractions.css'
@@ -485,8 +485,6 @@ export function FilesPanel({
   )
   const displayedNodes = visibleNodes.slice(0, visibleLimit)
 
-  const allDirIds = useMemo(() => collectDirectoryIds(treeRoots), [treeRoots])
-
   const handleQueryChange = (value: string) => {
     setQuery(value)
   }
@@ -528,26 +526,6 @@ export function FilesPanel({
     void loadChildren(node)
   }
 
-  const collapseAll = () => {
-    setExpandedIds(new Set())
-  }
-
-  const expandAll = () => {
-    const directories: FileTreeNode[] = []
-    const collect = (nodes: FileTreeNode[]) => {
-      for (const node of nodes) {
-        if (node.type !== 'directory') continue
-        directories.push(node)
-        collect(node.children)
-      }
-    }
-    collect(treeRoots)
-    setExpandedIds(new Set(directories.map((node) => node.id)))
-    for (const node of directories) {
-      if (!node.childrenLoaded && !loadingIds.has(node.id)) void loadChildren(node)
-    }
-  }
-
   if (!project) {
     return (
       <EmptyState icon={<Folder size={24} />} title={t('inspector.files.emptyTitle')}>
@@ -577,20 +555,6 @@ export function FilesPanel({
           }}
           placeholder={t('inspector.files.unifiedSearchPlaceholder')}
         />
-        {!isSearching && allDirIds.size > 0 ? (
-          expandedIds.size > 0 ? (
-            <IconButton size="small" label={t('inspector.files.collapseAll')} onClick={collapseAll}>
-              <Folder size={13} />
-            </IconButton>
-          ) : (
-            <IconButton size="small" label={t('inspector.files.expandAll')} onClick={expandAll}>
-              <FolderOpen size={13} />
-            </IconButton>
-          )
-        ) : null}
-        <IconButton size="small" label={t('inspector.files.refresh')} onClick={() => void load()}>
-          <RefreshCw className={loading ? 'spin' : ''} size={13} />
-        </IconButton>
       </div>
 
       {isSearching ? <div className="files-search-results scroll-area" data-testid="project-search-results">

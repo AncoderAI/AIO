@@ -659,7 +659,7 @@ describe('FilesPanel component', () => {
     ])
   })
 
-  it('handles collapse all and expand all toolbar actions, fetching newly-known folders', async () => {
+  it('keeps bulk folder and refresh controls out of the file toolbar', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
     Object.defineProperty(window, 'prime', {
       configurable: true,
@@ -671,38 +671,9 @@ describe('FilesPanel component', () => {
       await flush()
     })
 
-    // Initially all collapsed, toolbar button has label "Expand all folders"
-    const expandAllBtn = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Expand all folders"]',
-    )
-    expect(expandAllBtn).toBeTruthy()
-
-    await act(async () => {
-      expandAllBtn?.click()
-      await flush()
-    })
-
-    // "Expand all" expands and fetches every currently-known directory ('src' is the only
-    // one yet known); newly-revealed 'components' stays collapsed until expanded itself.
-    const expandedNames = [
-      ...container.querySelectorAll<HTMLButtonElement>('.file-tree__item'),
-    ].map((el) => el.querySelector('.file-tree__name')?.textContent)
-    expect(expandedNames).toEqual(['src', 'components', 'package.json', 'README.md'])
-
-    // Toolbar button changes to "Collapse all folders"
-    const collapseAllBtn = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Collapse all folders"]',
-    )
-    expect(collapseAllBtn).toBeTruthy()
-
-    act(() => {
-      collapseAllBtn?.click()
-    })
-
-    const collapsedNames = [
-      ...container.querySelectorAll<HTMLButtonElement>('.file-tree__item'),
-    ].map((el) => el.querySelector('.file-tree__name')?.textContent)
-    expect(collapsedNames).toEqual(['src', 'package.json', 'README.md'])
+    expect(container.querySelector('button[aria-label="Expand all folders"]')).toBeNull()
+    expect(container.querySelector('button[aria-label="Collapse all folders"]')).toBeNull()
+    expect(container.querySelector('button[aria-label="Refresh project files"]')).toBeNull()
   })
 
   it('renders multi-root project folders in component', async () => {
