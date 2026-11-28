@@ -302,7 +302,7 @@ export function FilesPanel({
   const [searchError, setSearchError] = useState('')
   const [searchTruncated, setSearchTruncated] = useState(false)
   const loadToken = useRef(0)
-  const [selectedFile, setSelectedFile] = useState<{ root: string; path: string; relativePath: string }>()
+  const [selectedFile, setSelectedFile] = useState<{ projectId: string; root: string; path: string; relativePath: string }>()
 
   const load = async () => {
     const token = ++loadToken.current
@@ -470,15 +470,12 @@ export function FilesPanel({
     )
   }
 
-  if (selectedFile) {
-    return <ReadOnlyCodeViewer root={selectedFile.root} path={selectedFile.path} relativePath={selectedFile.relativePath} onClose={() => setSelectedFile(undefined)} />
-  }
-
+  const preview = selectedFile?.projectId === project.id ? selectedFile : undefined
   const contentLoading = isSearching ? searchLoading : loading
   const contentError = isSearching ? searchError : error
 
   return (
-    <div className="files-panel">
+    <div className={preview ? 'files-panel files-panel--preview' : 'files-panel'}>
       <div className="files-search">
         <Search size={13} />
         <input
@@ -590,12 +587,16 @@ export function FilesPanel({
                 <button
                   type="button"
                   key={node.id}
-                  className="file-tree__item is-file"
+                  className={preview?.path === node.fullPath ? 'file-tree__item is-file is-previewed' : 'file-tree__item is-file'}
                   style={{ paddingLeft: `${8 + node.depth * 14}px` }}
                   title={node.path}
+                  aria-current={preview?.path === node.fullPath ? 'true' : undefined}
                   onClick={() => {
-                    if (isReadOnlyPreviewFile(node.name) && typeof (window.prime?.projects as { openCodeFile?: unknown } | undefined)?.openCodeFile === 'function') setSelectedFile({ root: node.root, path: node.fullPath, relativePath: node.path })
-                    else onReveal(node.fullPath)
+                    if (isReadOnlyPreviewFile(node.name) && typeof window.prime?.projects.openCodeFile === 'function') {
+                      setSelectedFile({ projectId: project.id, root: node.root, path: node.fullPath, relativePath: node.path })
+                    } else {
+                      onReveal(node.fullPath)
+                    }
                   }}
                   onDoubleClick={() => onReveal(node.fullPath)}
                 >
@@ -640,6 +641,15 @@ export function FilesPanel({
 
         {!contentLoading && !contentError && treeRoots.length === 0 ? <p>{t('inspector.files.noProjectFiles')}</p> : null}
       </div>
+      {preview ? (
+        <ReadOnlyCodeViewer
+          key={`${preview.root}\0${preview.path}`}
+          root={preview.root}
+          path={preview.path}
+          relativePath={preview.relativePath}
+          onClose={() => setSelectedFile(undefined)}
+        />
+      ) : null}
     </div>
   )
 }

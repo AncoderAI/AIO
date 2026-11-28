@@ -356,10 +356,15 @@ describe('FilesPanel component', () => {
     expect(onReveal).toHaveBeenCalledWith('/workspace/test-project/src/components')
   })
 
-  it('opens a read-only range viewer and closes its backend handle', async () => {
+  it('keeps the tree visible while opening, switching, and closing a read-only preview', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
-    const openCodeFile = vi.fn(async () => ({ id: 'file-1', fileName: 'package.json', byteLength: 40, totalLines: 3, kind: 'json' as const }))
-    const readCodeLines = vi.fn(async () => ({ start: 0, lines: ['x'.repeat(5_000), '  "name": "test"', '}'] }))
+    const openCodeFile = vi.fn(async (_root: string, path: string) => path.endsWith('README.md')
+      ? { id: 'file-2', fileName: 'README.md', byteLength: 8, totalLines: 1, kind: 'markdown' as const }
+      : { id: 'file-1', fileName: 'package.json', byteLength: 40, totalLines: 3, kind: 'json' as const })
+    const readCodeLines = vi.fn(async (id: string) => ({
+      start: 0,
+      lines: id === 'file-2' ? ['# Readme'] : ['x'.repeat(5_000), '  "name": "test"', '}'],
+    }))
     const closeCodeFile = vi.fn(async () => undefined)
     const readCodeText = vi.fn(async () => '{"name":"test"}')
     Object.defineProperty(window, 'prime', {
@@ -379,6 +384,9 @@ describe('FilesPanel component', () => {
     expect(openCodeFile).toHaveBeenCalledWith('/workspace/test-project', '/workspace/test-project/package.json')
     expect(readCodeLines).toHaveBeenCalledWith('file-1', 0, 96)
     expect(container.querySelector('[data-testid="read-only-code-viewer"][data-ready="true"]')).not.toBeNull()
+    const tree = container.querySelector('.file-tree')
+    expect(tree).not.toBeNull()
+    expect(findTreeItem(container, 'package.json').getAttribute('aria-current')).toBe('true')
     expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('"name": "test"')
     expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('904 columns omitted')
 
@@ -388,8 +396,20 @@ describe('FilesPanel component', () => {
     })
     expect(container.querySelector('.code-viewer__json')?.textContent).toContain('"name": "test"')
 
-    await act(async () => container.querySelector<HTMLButtonElement>('.code-viewer__toolbar button')!.click())
+    await act(async () => {
+      findTreeItem(container, 'README.md').click()
+      await flush()
+    })
     expect(closeCodeFile).toHaveBeenCalledWith('file-1')
+    expect(container.querySelector('.file-tree')).toBe(tree)
+    expect(findTreeItem(container, 'package.json').hasAttribute('aria-current')).toBe(false)
+    expect(findTreeItem(container, 'README.md').getAttribute('aria-current')).toBe('true')
+    expect(container.querySelector('[data-testid="code-viewer-scroll"]')?.textContent).toContain('# Readme')
+
+    await act(async () => container.querySelector<HTMLButtonElement>('.code-viewer__toolbar button')!.click())
+    expect(closeCodeFile).toHaveBeenCalledWith('file-2')
+    expect(container.querySelector('.file-tree')).toBe(tree)
+    expect(container.querySelector('[data-testid="read-only-code-viewer"]')).toBeNull()
   })
 
   it('renders Markdown without loading images or creating network links', async () => {

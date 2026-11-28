@@ -181,6 +181,11 @@ async function runScenario(fixture, iteration) {
     const openFile = '(() => { const button = [...document.querySelectorAll(".file-tree__item.is-file")].find((node) => node.textContent.includes(' + JSON.stringify(fixture.name) + ')); button.click(); return true })()'
     await evaluate(openFile)
     await waitFor(() => evaluate('Boolean(document.querySelector("[data-testid=\\"read-only-code-viewer\\"][data-ready=\\"true\\"]"))'), 'code viewer readiness', 60_000)
+    assert.equal(await evaluate(`(() => {
+      const tree = document.querySelector('.file-tree')?.getBoundingClientRect()
+      const preview = document.querySelector('[data-testid=read-only-code-viewer]')?.getBoundingClientRect()
+      return Boolean(tree?.width && tree.height && preview?.width && preview.height && preview.left >= tree.right - 1)
+    })()`), true, 'The file tree and preview must remain visible side by side')
     await evaluate('(() => { const button = document.querySelector("button[data-viewer-mode=' + fixture.mode + ']"); button?.focus(); button?.click() })()')
     if (fixture.mode === 'range' || fixture.mode === 'whole') {
       await waitFor(() => evaluate('document.querySelector("[data-testid=\\"read-only-code-viewer\\"]")?.textContent.includes(' + JSON.stringify(fixture.topMarker) + ')'), fixture.mode + ' viewer top marker ' + fixture.topMarker, 60_000)

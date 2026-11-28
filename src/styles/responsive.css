@@ -47,9 +47,11 @@
   margin-left: 0;
 }
 .app-shell[data-native-titlebar] .auto-hide-panel--sidebar > .sidebar { position: relative; inset: auto; width: 100%; height: 100%; flex-basis: auto; box-shadow: none; animation: none; }
-.app-shell[data-native-titlebar] .auto-hide-panel--inspector { display: block; position: fixed; z-index: 80; top: 52px; right: 0; bottom: 0; width: min(var(--inspector-width, 520px), calc(100vw - 20px)); box-shadow: -12px 0 30px color-mix(in srgb, #000 18%, transparent); animation: panel-in 150ms ease-out; }
+.app-shell[data-native-titlebar] { --floating-inspector-width: min(var(--inspector-width, 520px), calc(100vw - 20px)); }
+.app-shell[data-native-titlebar]:has(.files-panel--preview) { --floating-inspector-width: min(max(var(--inspector-width, 520px), 600px), calc(100vw - 20px)); }
+.app-shell[data-native-titlebar] .auto-hide-panel--inspector { display: block; position: fixed; z-index: 80; top: 52px; right: 0; bottom: 0; width: var(--floating-inspector-width); box-shadow: -12px 0 30px color-mix(in srgb, #000 18%, transparent); animation: panel-in 150ms ease-out; }
 .app-shell[data-native-titlebar] .auto-hide-panel--inspector > .inspector { position: relative; inset: auto; width: 100%; min-width: 0; height: 100%; flex-basis: auto; box-shadow: none; }
-.app-shell[data-native-titlebar] .floating-inspector-resize { display: block; position: fixed; z-index: 90; top: 52px; bottom: 0; left: calc(100vw - min(var(--inspector-width, 520px), calc(100vw - 20px)) - 3px); width: 7px; }
+.app-shell[data-native-titlebar] .floating-inspector-resize { display: block; position: fixed; z-index: 90; top: 52px; bottom: 0; left: calc(100vw - var(--floating-inspector-width) - 3px); width: 7px; }
 .app-shell[data-native-titlebar] .floating-inspector-resize > .resize-handle--vertical { width: 7px; height: 100%; margin: 0; }
 
 @media (max-width: 720px) {
