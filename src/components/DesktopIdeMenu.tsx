@@ -1,5 +1,5 @@
 import { AppWindow, LoaderCircle } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import cursorDarkIcon from '@/assets/desktop-ides/cursor-dark.png'
 import cursorLightIcon from '@/assets/desktop-ides/cursor-light.png'
 import vscodeIcon from '@/assets/desktop-ides/vscode.svg'
@@ -100,22 +100,33 @@ export function DesktopIdeMenu({ projectRoot }: { projectRoot?: string }) {
     focusMenuItem(menuRef.current, direction)
   }, [loading, open])
 
-  const discover = async () => {
+  const scan = useCallback(async (showStatus = false) => {
     const revision = ++requestRef.current
-    setOpen(true)
-    setLoading(true)
-    setFailure('')
+    if (showStatus) {
+      setLoading(true)
+      setFailure('')
+    }
     try {
       const next = await window.prime?.app?.listDesktopIdes?.()
       if (revision === requestRef.current) setIdes(next ?? [])
     } catch (error) {
       if (revision === requestRef.current) {
         setIdes([])
-        setFailure(errorMessage(error))
+        if (showStatus) setFailure(errorMessage(error))
       }
     } finally {
       if (revision === requestRef.current) setLoading(false)
     }
+  }, [])
+
+  useEffect(() => {
+    void scan()
+    return () => { requestRef.current += 1 }
+  }, [scan])
+
+  const discover = () => {
+    setOpen(true)
+    void scan(true)
   }
 
   const launch = async (ide: DesktopIde) => {
@@ -146,7 +157,6 @@ export function DesktopIdeMenu({ projectRoot }: { projectRoot?: string }) {
       className={open ? 'is-active' : ''}
       onClick={() => {
         if (open) {
-          requestRef.current += 1
           setOpen(false)
         } else {
           void discover()
@@ -161,7 +171,7 @@ export function DesktopIdeMenu({ projectRoot }: { projectRoot?: string }) {
         }
         else focusMenuItem(menuRef.current, event.key === 'ArrowDown' ? 'first' : 'last')
       }}
-    ><AppWindow size={17} /></IconButton>
+    >{ordered[0] ? <DesktopIdeMark ide={ordered[0]} /> : <AppWindow size={17} />}</IconButton>
     {open ? <div
       ref={menuRef}
       className="desktop-ide-menu__popup"

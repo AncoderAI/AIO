@@ -58,9 +58,11 @@ describe('DesktopIdeMenu', () => {
   it('rescans installed IDEs whenever the menu opens and launches the current project', async () => {
     const api = installApi()
     await renderMenu()
+    const trigger = container.querySelector('[data-testid="desktop-ide-menu-trigger"]')!
+    expect(trigger.querySelector('[data-ide-icon="vscode"] img')?.getAttribute('src')).toBeTruthy()
     await openMenu()
 
-    expect(api.listDesktopIdes).toHaveBeenCalledTimes(1)
+    expect(api.listDesktopIdes).toHaveBeenCalledTimes(2)
     expect([...container.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((button) => button.textContent)).toEqual([
       'Visual Studio Code', 'Cursor', 'TTRAE',
     ])
@@ -74,10 +76,21 @@ describe('DesktopIdeMenu', () => {
     })
     expect(api.openDesktopIde).toHaveBeenCalledWith('cursor', 'C:\\repo')
     expect(container.querySelector('[role="menu"]')).toBeNull()
+    expect(trigger.querySelector('[data-ide-icon="cursor"] img')).not.toBeNull()
 
     await openMenu()
-    expect(api.listDesktopIdes).toHaveBeenCalledTimes(2)
+    expect(api.listDesktopIdes).toHaveBeenCalledTimes(3)
     expect(container.querySelector<HTMLElement>('[role="menuitem"]')?.textContent).toBe('Cursor')
+  })
+
+  it('shows the most-used installed IDE on the closed trigger after startup', async () => {
+    window.localStorage.setItem('aio.desktop-ide-usage.v1', JSON.stringify({ vscode: 2, cursor: 8 }))
+    installApi()
+    await renderMenu()
+
+    const trigger = container.querySelector('[data-testid="desktop-ide-menu-trigger"]')!
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(trigger.querySelector('[data-ide-icon="cursor"] img')).not.toBeNull()
   })
 
   it('counts an enabled IDE click even when launch fails and leaves the error visible', async () => {
