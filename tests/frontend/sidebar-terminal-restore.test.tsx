@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar } from '../../src/components/Sidebar'
 import { createWorkspaceActions, type WorkspaceActionsDeps } from '../../src/hooks/useWorkspaceActions'
-import type { CodingCliPluginStatus, ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
+import type { CodingCliPluginStatus, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -46,6 +46,58 @@ afterEach(async () => {
 })
 
 describe('sidebar terminal restoration', () => {
+  it('lists project-scoped headless history with CLI names, opens the exact record, and reveals older entries', async () => {
+    const onOpenHeadlessSession = vi.fn()
+    const providers = ['omp', 'claude', 'codex'] as const
+    const history = Array.from({ length: 9 }, (_, index): HeadlessSessionSummary => ({
+      id: `headless-${index}`,
+      projectId: firstProject.id,
+      cwd: firstProject.primaryFolder,
+      pluginId: providers[index % providers.length],
+      ...(index === 1 ? { role: 'bot' } : {}),
+      title: `Saved conversation ${index}`,
+      updatedAt: firstProject.lastOpenedAt,
+      resume: `resume-${index}`,
+    }))
+    const otherProjectEntry = { ...history[0], id: 'foreign-record', projectId: secondProject.id }
+    await act(async () => {
+      root.render(<Sidebar
+        projects={[firstProject, secondProject]} sessions={[oldSession]} activeView="session"
+        headlessSessions={{ [firstProject.id]: [...history, otherProjectEntry], [secondProject.id]: [otherProjectEntry] }}
+        activeHeadlessSessionId={history[1].id} onOpenHeadlessSession={onOpenHeadlessSession}
+        terminalSessions={{ [firstProject.id]: [omp] }}
+        onSelectProject={noop} onSelectSession={noop} onNavigate={noop} onNewSession={noop} onAddProject={noop} onRemoveProject={noop}
+        onClose={noop} onOpenPalette={noop} onRenameSession={async () => undefined} onArchiveSession={async () => undefined}
+      />)
+    })
+
+    const groups = container.querySelectorAll('.project-group')
+    expect(groups[0].querySelectorAll('[data-headless-session-id]')).toHaveLength(7)
+    expect(groups[0].querySelector('[data-headless-session-id="foreign-record"]')).toBeNull()
+    expect(groups[1].querySelector('[data-headless-session-id="foreign-record"]')).not.toBeNull()
+    const active = groups[0].querySelector<HTMLButtonElement>('button[data-headless-session-id][aria-current="true"]')
+    expect(active?.textContent).toContain('Claude Code Bot')
+    await act(async () => active?.click())
+    expect(onOpenHeadlessSession).toHaveBeenCalledExactlyOnceWith(history[1])
+    const showMore = groups[0].querySelector<HTMLButtonElement>('.session-list__show-more')
+    expect(showMore?.textContent).toBe('Show 2 more conversations')
+    await act(async () => showMore?.click())
+    expect(groups[0].querySelectorAll('[data-headless-session-id]')).toHaveLength(9)
+    expect(groups[0].querySelector('[data-headless-session-id="headless-8"]')?.textContent).toContain('Codex')
+    expect(groups[0].textContent).toContain('Old conversation')
+    expect(groups[0].textContent).toContain('Restore')
+
+    await act(async () => container.querySelector<HTMLButtonElement>('button[title="Search"]')?.click())
+    const search = container.querySelector<HTMLInputElement>('#session-search')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'claude code bot')
+      search?.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(container.querySelectorAll('.project-group')).toHaveLength(1)
+    expect(container.querySelectorAll('[data-headless-session-id]')).toHaveLength(1)
+    expect(container.querySelector('[data-headless-session-id]')?.getAttribute('data-headless-session-id')).toBe(history[1].id)
+  })
+
   it('shows each project terminal CLI and restores the selected entry', async () => {
     const onRestoreTerminal = vi.fn()
     await act(async () => {

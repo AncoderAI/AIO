@@ -827,6 +827,21 @@ export interface HeadlessTask {
   cancel(): Promise<boolean>
 }
 
+export interface HeadlessSessionSummary {
+  id: string
+  projectId: string
+  cwd: string
+  pluginId: TerminalAgent
+  role?: 'bot'
+  title: string
+  updatedAt: string
+  resume?: string
+}
+
+export interface HeadlessSession extends HeadlessSessionSummary {
+  messages: { role: 'user' | 'assistant'; text: string }[]
+}
+
 export interface PrimeWorkApi {
   codingPlugins?: {
     list(detectAgain?: boolean): Promise<CodingCliPluginStatus[]>
@@ -840,6 +855,8 @@ export interface PrimeWorkApi {
     get(id: string): Promise<HeadlessJob>
     cancel(id: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
+    listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
+    readSession?(projectId: string, id: string): Promise<HeadlessSession | null>
   }
   app: { getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
   updates: {

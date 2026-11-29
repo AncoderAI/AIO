@@ -3,13 +3,14 @@ import { constants } from 'node:fs'
 import { access, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
-import type { TerminalAgent } from '../../../src/types/api'
+import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
 import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
 import { runProcess } from '../../../electron/main/process-utils'
 import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
 import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
+import { visibleHeadlessPrompt } from '../headless-history'
 
 const MAX_SESSIONS = 200
 const MAX_MESSAGES_PER_SESSION = 10_000
@@ -21,6 +22,7 @@ const DELTA_COALESCE_MS = 16
 
 interface StoredSession extends CodingSession {
   nativeId?: string
+  updatedAt?: string
 }
 
 interface ActiveTurn {
@@ -92,7 +94,7 @@ export async function detectCodingExecutable(
 }
 
 function snapshot(session: StoredSession): CodingSession {
-  const { nativeId: _nativeId, ...publicSession } = session
+  const { nativeId: _nativeId, updatedAt: _updatedAt, ...publicSession } = session
   return { ...publicSession, messages: session.messages.map((message) => ({ ...message })) }
 }
 
@@ -105,6 +107,7 @@ function storedSession(value: unknown): value is StoredSession {
     && ['running', 'idle', 'failed', 'cancelled'].includes(String(value.status))
     && (value.error === undefined || typeof value.error === 'string')
     && (value.nativeId === undefined || typeof value.nativeId === 'string')
+    && (value.updatedAt === undefined || typeof value.updatedAt === 'string')
     && (value.role === undefined || value.role === 'bot')
     && Array.isArray(value.messages) && value.messages.length <= MAX_MESSAGES_PER_SESSION
     && value.messages.every((message) => isRecord(message)
@@ -117,6 +120,7 @@ export class CodingCliService {
   private readonly active = new Map<string, ActiveTurn>()
   private readonly deltas = new Map<string, PendingDelta>()
   private readonly streamed = new Set<string>()
+  private historyFileUpdatedAt = '1970-01-01T00:00:00.000Z'
   private readonly run: Record<CodingProvider, CodingRunner>
   private readonly pools: CodingHeadlessRunnerPool[] = []
   private writeQueue = Promise.resolve()
@@ -157,7 +161,9 @@ export class CodingCliService {
   private async loadStoredSessions(): Promise<void> {
     let raw: string
     try {
-      if ((await stat(this.file)).size > MAX_PROFILE_BYTES) throw new Error('Coding CLI history exceeds its size limit')
+      const info = await stat(this.file)
+      if (info.size > MAX_PROFILE_BYTES) throw new Error('Coding CLI history exceeds its size limit')
+      this.historyFileUpdatedAt = info.mtime.toISOString()
       raw = await readFile(this.file, 'utf8')
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
@@ -227,6 +233,40 @@ export class CodingCliService {
     return snapshot(session)
   }
 
+  private historySummary(projectId: string, session: StoredSession): HeadlessSessionSummary {
+    const prompt = session.messages.find((message) => message.role === 'user')?.text ?? ''
+    return {
+      id: 'coding:' + session.id,
+      projectId,
+      cwd: session.cwd,
+      pluginId: session.provider,
+      ...(session.role ? { role: session.role } : {}),
+      title: summarizeCodingTask(session.role === 'bot' ? visibleHeadlessPrompt(prompt) : prompt) || 'Conversation',
+      updatedAt: session.updatedAt ?? this.historyFileUpdatedAt,
+      ...(session.nativeId ? { resume: session.id } : {}),
+    }
+  }
+
+  async listHeadlessHistory(projectId: string, ownsCwd: (cwd: string) => Promise<boolean>): Promise<HeadlessSessionSummary[]> {
+    await this.restore()
+    const sessions = [...this.sessions.values()].reverse()
+    const allowed = await Promise.all(sessions.map((session) => ownsCwd(session.cwd)))
+    return sessions.flatMap((session, index) => allowed[index] ? [this.historySummary(projectId, session)] : [])
+  }
+
+  async readHeadlessHistory(projectId: string, id: string, ownsCwd: (cwd: string) => Promise<boolean>): Promise<HeadlessSession | null> {
+    await this.restore()
+    const session = this.sessions.get(id)
+    if (!session || !await ownsCwd(session.cwd)) return null
+    return {
+      ...this.historySummary(projectId, session),
+      messages: session.messages.map(({ role, text }) => ({
+        role,
+        text: session.role === 'bot' && role === 'user' ? visibleHeadlessPrompt(text) : text,
+      })),
+    }
+  }
+
   async send(
     request: unknown,
     onAdmitted?: (session: CodingSession) => void,
@@ -258,6 +298,7 @@ export class CodingCliService {
       status: 'running',
       nativeId: previous?.nativeId,
       revision: (previous?.revision ?? 0) + 1,
+      updatedAt: new Date().toISOString(),
       messages: [
         ...(previous?.messages ?? []),
         { role: 'user', text: prompt },
@@ -352,6 +393,7 @@ export class CodingCliService {
       this.streamed.delete(session.id)
       delete session.progress
       session.revision += 1
+      session.updatedAt = new Date().toISOString()
       try { await this.persist() }
       catch { session.error = 'AIO could not save this coding CLI session.'; session.status = 'failed' }
       this.active.delete(session.id)

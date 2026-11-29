@@ -27,6 +27,7 @@ import type { CodingCliLaunchObserver } from './coding/types'
 import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { HeadlessService } from './headless-service'
+import { ompHeadlessSummary, ompHeadlessTranscript } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
 import { reconcileTerminalRestores } from './terminal-restore'
@@ -339,6 +340,31 @@ async function authorizedCwd(context: Pick<ServiceContext, 'store'>, value: stri
   throw new TypeError('Working directory is outside the authorized projects')
 }
 
+function projectHistoryScope(context: ServiceContext, value: unknown) {
+  const projectId = requireId(value, 'project id')
+  const project = context.store.getProjects().find((entry) => entry.harness === 'omp' && entry.id === projectId)
+  if (!project) throw new TypeError('Project was not found')
+  const checked = new Map<string, Promise<boolean>>()
+  const ownsCwd = (cwd: string): Promise<boolean> => {
+    if (!project.folders.some((root) => isPathWithin(root, cwd))) return Promise.resolve(false)
+    let allowed = checked.get(cwd)
+    if (!allowed) {
+      allowed = authorizedCwd(context, cwd, projectId).then(() => true, () => false)
+      checked.set(cwd, allowed)
+    }
+    return allowed
+  }
+  return { projectId, ownsCwd }
+}
+
+async function listOmpHeadlessHistory(context: ServiceContext, scope: ReturnType<typeof projectHistoryScope>) {
+  if (context.smoke && !context.liveCli) return []
+  context.startSessionChanges()
+  const sessions = (await context.sessions.list()).filter((session) => session.depth === 0 && session.harness === 'omp')
+  const allowed = await Promise.all(sessions.map((session) => scope.ownsCwd(session.projectPath)))
+  return sessions.flatMap((session, index) => allowed[index] ? [ompHeadlessSummary(scope.projectId, session)] : [])
+}
+
 const enumSettings: Partial<Record<keyof AppSettings, readonly unknown[]>> = {
   theme: ['system', 'light', 'dark'], locale: ['system', 'en', 'zh-CN'],
   interfaceFontScale: [105, 110, 115], defaultInspectorTab: ['summary', 'changes', 'files', 'browser'],
@@ -389,6 +415,23 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'headless:start': return context.headless.start(first)
     case 'headless:get': return context.headless.get(first)
     case 'headless:cancel': return context.headless.cancel(first)
+    case 'headless:list-sessions': {
+      const scope = projectHistoryScope(context, first)
+      const [coding, omp] = await Promise.all([
+        context.coding.listHeadlessHistory(scope.projectId, scope.ownsCwd),
+        listOmpHeadlessHistory(context, scope),
+      ])
+      return [...coding, ...omp].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+    }
+    case 'headless:read-session': {
+      const scope = projectHistoryScope(context, first)
+      const id = requireString(second, 'headless session id', { min: 1, max: 136 })
+      if (id.startsWith('coding:')) return context.coding.readHeadlessHistory(scope.projectId, id.slice('coding:'.length), scope.ownsCwd)
+      if (!id.startsWith('omp:')) return null
+      const summary = (await listOmpHeadlessHistory(context, scope)).find((session) => session.id === id)
+      if (!summary?.resume) return null
+      return { ...summary, messages: ompHeadlessTranscript(await context.sessions.read(summary.resume)) }
+    }
     case 'coding:status': {
       const plugins = await context.codingPlugins.list()
       const ready = new Map(plugins.map((plugin) => [plugin.id, plugin.ready]))
@@ -768,6 +811,7 @@ async function main(): Promise<void> {
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'git:history', 'git:commit-details',
+    'headless:list-sessions', 'headless:read-session',
   ])
   lines.on('line', (line) => {
     queue = queue.then(async () => {

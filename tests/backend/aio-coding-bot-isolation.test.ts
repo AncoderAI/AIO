@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -56,6 +56,44 @@ describe('coding Bot session isolation', () => {
         .rejects.toThrow('different project or provider')
     } finally {
       await service.stopAll()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers ordinary and Bot conversations from prior profiles without crossing project grants', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-headless-history-'))
+    const cwd = join(directory, 'project')
+    const other = join(directory, 'other')
+    const file = join(directory, 'coding.json')
+    const run = vi.fn(async (turn) => ({ nativeId: turn.nativeId ?? 'native-history', text: 'Resumed' }))
+    const make = () => new CodingCliService(file, async (path) => path, () => {},
+      async () => process.execPath, { claude: run, codex: run })
+    try {
+      await writeFile(file, JSON.stringify([
+        { id: 'plain', provider: 'codex', cwd, status: 'idle', revision: 2, nativeId: 'native-private',
+          messages: [{ role: 'user', text: 'Open history' }, { role: 'assistant', text: 'Prior result' }] },
+        { id: 'bot', provider: 'claude', cwd, status: 'idle', revision: 2, role: 'bot',
+          messages: [{ role: 'user', text: 'You are the AIO Bot for this workspace.\nInternal help\n\nUser task:\nReview tests' }] },
+        { id: 'other', provider: 'claude', cwd: other, status: 'idle', revision: 2,
+          messages: [{ role: 'user', text: 'Other project' }] },
+      ]))
+      const reopened = make()
+      const ownsCwd = async (path: string) => path === cwd
+      const history = await reopened.listHeadlessHistory('project-1', ownsCwd)
+      expect(history.map(({ id }) => id)).toEqual(['coding:bot', 'coding:plain'])
+      expect(history[0]).toMatchObject({ pluginId: 'claude', role: 'bot', title: 'Review tests' })
+      expect(history[0]).not.toHaveProperty('resume')
+      expect(history[1]).toMatchObject({ pluginId: 'codex', resume: 'plain' })
+      await expect(reopened.readHeadlessHistory('project-1', 'other', ownsCwd)).resolves.toBeNull()
+      const bot = await reopened.readHeadlessHistory('project-1', 'bot', ownsCwd)
+      expect(bot?.messages).toEqual([{ role: 'user', text: 'Review tests' }])
+      const restored = await reopened.readHeadlessHistory('project-1', 'plain', ownsCwd)
+      expect(restored?.messages.at(-1)?.text).toBe('Prior result')
+      expect(restored).not.toHaveProperty('nativeId')
+      await reopened.send({ cwd, provider: 'codex', sessionId: restored?.resume, prompt: 'Continue' })
+      await vi.waitFor(() => expect(run).toHaveBeenCalledWith(expect.objectContaining({ nativeId: 'native-private' })))
+      await reopened.stopAll()
+    } finally {
       await rm(directory, { recursive: true, force: true })
     }
   })
