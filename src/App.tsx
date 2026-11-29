@@ -1300,7 +1300,7 @@ export default function App() {
                   cwd={activeCwd}
                   cliPlugins={registry ? cliPlugins : undefined}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
-                  legacyTitle={activeSession?.title}
+                  legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacy={(visible, controls) => <>
                     {changesCard ? <div className="conversation-top-notice">{changesCard}</div> : null}
                     {workspace.activeSessionId ? ordinaryConversation(controls) : null}

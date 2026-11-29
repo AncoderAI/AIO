@@ -1063,6 +1063,8 @@ async function verifyDualWorkspaces(browser, catalog) {
       const title = 'Saved ' + provider.id + ' task'
       await projectGroup.getByText(title, { exact: true }).click()
       await right.getByText('Earlier answer from ' + provider.id, { exact: true }).waitFor()
+      assert.equal(await right.getByRole('tab', { selected: true }).textContent(), provider.name)
+      assert.equal(await right.getByRole('tab', { name: title, exact: true }).count(), 0)
       await send('Continue from ' + provider.id)
       await waitForCall('headless:start', { pluginId: provider.id, resume: 'resume-' + provider.id, prompt: 'Continue from ' + provider.id })
       await page.getByTestId('sidebar-hover-trigger').hover()

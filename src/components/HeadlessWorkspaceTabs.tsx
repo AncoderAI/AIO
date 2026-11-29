@@ -142,7 +142,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const plugin = status(provider)
     return Boolean(cliPlugins && (!plugin?.installed || !plugin.enabled || !plugin.compatible || !plugin.ready))
   }
-  const tabName = (tab: HeadlessWorkspaceTab) => tab.initialSession?.title ?? `${PROVIDER_NAMES[tab.provider]}${tab.role ? ' Bot' : ''} ${tab.ordinal}`
+  const tabName = (tab: HeadlessWorkspaceTab) => {
+    const provider = PROVIDER_NAMES[tab.provider] + (tab.role ? ' Bot' : '')
+    return tab.initialSession ? provider : `${provider} ${tab.ordinal}`
+  }
   const allTabs = Object.entries(scopes).flatMap(([scope, value]) => value.tabs.map((tab) => ({ scope, tab })))
 
   useLayoutEffect(() => {
