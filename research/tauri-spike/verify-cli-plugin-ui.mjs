@@ -116,7 +116,7 @@ async function installBridge(page, fixture) {
             state.releaseTerminalLaunch = resolve
             state.terminalReleases.push(resolve)
           })
-          return { terminalId: ++state.terminalCount === 1 ? 'layout-terminal' : 'layout-terminal-' + state.terminalCount, shell: args[0].agent ?? 'cmd' }
+          return { terminalId: ++state.terminalCount === 1 ? 'layout-terminal' : 'layout-terminal-' + state.terminalCount, shell: { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }[args[0].agent] ?? 'cmd' }
         case 'terminal:submit-task': case 'terminal:input': case 'terminal:resize': case 'terminal:kill': case 'terminal:set-active-context': case 'terminal:clear-active-context': return true
         case 'app:get-meta': return { version: 'test', platform: 'win32', homeDir: 'C:\\fixtures', harnesses: { omp: { path: 'C:\\fixtures\\omp.exe', version: 'test' } } }
         case 'app:list-coding-cli-history': return [{
@@ -716,6 +716,12 @@ async function chooseHeadless(container, id, role) {
   await menu.getByRole('menuitemradio', { name: names[id] + (role === 'bot' ? ' Bot' : ''), exact: true }).click()
 }
 
+async function chooseTerminalBot(container, name) {
+  const menu = container.getByTestId('bot-selector')
+  await menu.getByRole('button').click()
+  await menu.getByRole('menuitemradio', { name, exact: true }).click()
+}
+
 async function verifyDualWorkspaces(browser, catalog) {
   const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
   const page = await openScenario(browser, plugins, undefined, false, { showFileChangesPopup: true })
@@ -832,22 +838,26 @@ async function verifyDualWorkspaces(browser, catalog) {
       await page.waitForFunction(() => document.querySelector('[data-testid="terminal-workspace-draft"]').value === '')
       assert.equal(await terminalCount(), sequence, 'Selecting and sending should share the same launch')
     }
-    for (const plugin of [plugins[2], plugins[1]]) {
-      if (plugin.id === 'claude') {
-        await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
-        await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
-      }
-      const tabs = left.locator('.terminal-tab').filter({ hasText: new RegExp(plugin.id, 'i') })
-      while (await tabs.count()) await tabs.first().locator('.terminal-tab__close').click()
-      const prompt = 'Reopen and send: ' + plugin.id
+    const cliPicker = left.getByRole('button', { name: 'Select terminal agent', exact: true })
+    let sendSequence = 0
+    const clickTerminalAndSend = async (tabName, agentName, terminalId, bot = false) => {
+      await left.getByRole('tab', { name: tabName }).click()
+      assert.equal(await cliPicker.locator('.menu-select__value').textContent(), agentName)
+      assert.equal(await left.getByTestId('bot-selector').locator('.menu-select__value').textContent(), bot ? agentName + ' Bot' : 'No Bot')
+      const text = 'Send to selected tab: ' + terminalId + ' ' + ++sendSequence
       const before = await terminalCount()
-      await leftInput.fill(prompt)
-      await left.getByRole('button', { name: 'Send to terminal', exact: true }).click()
-      await page.waitForFunction(({ id, prompt }) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
-        channel === 'terminal:submit-task' && args[0] === id && args[1] === prompt),
-      { id: 'layout-terminal-' + (before + 1), prompt })
-      assert.equal(await terminalCount(), before + 1)
+      await leftInput.fill(text)
+      await leftInput.press('Enter')
+      await page.waitForFunction(({ terminalId, text }) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+        channel === 'terminal:submit-task' && args[0] === terminalId && args[1] === text), { terminalId, text })
+      assert.equal(await terminalCount(), before, 'Sending from a selected tab must reuse its terminal')
     }
+    await clickTerminalAndSend(/Claude Code 2/, 'Claude Code', 'layout-terminal-2')
+    await clickTerminalAndSend(/OMP 1/, 'OMP', 'layout-terminal')
+    await clickTerminalAndSend(/Codex 3/, 'Codex', 'layout-terminal-3')
+    await left.locator('.terminal-tab.is-active .terminal-tab__close').click()
+    assert.match(await left.getByRole('tab', { selected: true }).textContent(), /Claude Code 2/)
+    assert.equal(await cliPicker.locator('.menu-select__value').textContent(), 'Claude Code')
 
     for (const plugin of plugins) {
       const before = await terminalCount()
@@ -878,7 +888,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     }
 
     for (const plugin of plugins) {
-      await left.getByTestId('bot-selector').selectOption(plugin.id)
+      await chooseTerminalBot(left, plugin.name + ' Bot')
       await waitForCall('terminal:create', { agent: plugin.id, role: 'bot' })
     }
     const launches = await terminalCount()
@@ -888,6 +898,20 @@ async function verifyDualWorkspaces(browser, catalog) {
     await left.getByRole('button', { name: 'Send to terminal', exact: true }).click()
     await page.waitForFunction((id) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
       channel === 'terminal:submit-task' && args[0] === id && args[1] === 'Left Codex Bot command'), 'layout-terminal-' + launches)
+    await clickTerminalAndSend(/Claude Code 2/, 'Claude Code', 'layout-terminal-2')
+    await clickTerminalAndSend(/Codex_Bot/, 'Codex', 'layout-terminal-' + launches, true)
+    const firstBotTab = (await left.getByRole('tab', { selected: true }).textContent()).trim()
+    await chooseTerminalBot(left, 'Codex Bot')
+    await left.getByRole('tab', { name: /Codex_Bot/ }).nth(1).locator('.is-connected').waitFor()
+    const secondBotTab = (await left.getByRole('tab', { selected: true }).textContent()).trim()
+    assert.notEqual(firstBotTab, secondBotTab, 'Choosing the same Bot again opens a new terminal tab')
+    assert.equal(await terminalCount(), launches + 1)
+    await clickTerminalAndSend(secondBotTab, 'Codex', 'layout-terminal-' + (launches + 1), true)
+    await clickTerminalAndSend(firstBotTab, 'Codex', 'layout-terminal-' + launches, true)
+    await chooseTerminalBot(left, 'No Bot')
+    await left.getByRole('tab', { selected: true, name: /^Codex [0-9]+$/ }).locator('.is-connected').waitFor()
+    assert.equal(await left.getByTestId('bot-selector').locator('.menu-select__value').textContent(), 'No Bot')
+    assert.equal(await left.getByRole('tab', { name: /Codex_Bot/ }).count(), 2)
     await leftInput.fill('Independent left draft')
 
     const rightTabs = right.getByTestId('headless-workspace-tabs')
@@ -897,6 +921,11 @@ async function verifyDualWorkspaces(browser, catalog) {
       await chooseHeadless(rightTabs, id, role)
       await rightInput.waitFor()
       return (await currentTab.textContent()).trim()
+    }
+    const assertRightSelection = async (name, bot = false) => {
+      const composer = right.locator('.headless-bot-workspace__composer:visible')
+      assert.equal(await composer.getByTestId('headless-new-runtime').locator('.menu-select__value').textContent(), name)
+      assert.equal(await composer.getByTestId('headless-new-bot').locator('.menu-select__value').textContent(), bot ? name + ' Bot' : 'No Bot')
     }
     const selectTab = (name) => right.getByRole('tab', { name, exact: true }).click()
     const send = async (prompt) => {
@@ -919,6 +948,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     for (const role of [undefined, 'bot']) for (const plugin of plugins) {
       const prompt = 'Fixture streaming ' + plugin.id + ' ' + (role ?? 'ordinary')
       names.set(prompt, await openTab(plugin.id, role))
+      await assertRightSelection(plugin.name, role === 'bot')
       await assertDraftFocus(rightInput)
       await send(prompt)
       await waitForCall('headless:start', { pluginId: plugin.id, role, prompt })
@@ -928,15 +958,24 @@ async function verifyDualWorkspaces(browser, catalog) {
     const claude = 'Fixture streaming claude ordinary'
     const codex = 'Fixture streaming codex ordinary'
     await emit(omp, 'running', 'OMP output while Claude has focus')
+    await selectTab(names.get('Fixture streaming codex bot'))
+    await assertRightSelection('Codex', true)
+    await right.getByTestId('headless-new-bot').locator('button:visible').first().click()
+    await right.getByRole('menuitemradio', { name: 'No Bot', exact: true }).click()
+    assert.match(await currentTab.textContent(), /^Codex [0-9]+$/)
+    await assertRightSelection('Codex')
     await selectTab(names.get(claude))
+    await assertRightSelection('Claude Code')
     await emit(claude, 'running', 'Claude partial output')
     await right.getByText('Claude partial output', { exact: true }).waitFor()
     await emit(omp, 'completed', 'OMP completed in background')
     await selectTab(names.get(omp))
+    await assertRightSelection('OMP')
     await right.getByText('OMP completed in background', { exact: true }).waitFor()
     assert.equal(await right.getByText('Claude partial output', { exact: true }).isVisible(), false)
 
     await selectTab(names.get(codex))
+    await assertRightSelection('Codex')
     await rightInput.fill('Codex follow-up draft')
     const activeComposer = right.locator('.headless-bot-workspace__composer:visible')
     assert.equal(await activeComposer.getByRole('button', { name: /^(Send|Stop)$/ }).count(), 1)
@@ -1189,17 +1228,17 @@ async function verifyMenuFrequency(browser, catalog) {
       await terminalMenu.click()
       await left.getByRole('menuitemradio', { name, exact: true }).click()
     }
-    for (const agent of ['codex', 'omp', 'codex', 'claude', 'codex', 'omp']) await leftBot.selectOption(agent)
+    for (const name of ['Codex Bot', 'OMP Bot', 'Codex Bot', 'Claude Code Bot', 'Codex Bot', 'OMP Bot']) await chooseTerminalBot(left, name)
     for (const agent of ['codex', 'claude', 'codex', 'omp', 'codex', 'claude']) await chooseHeadless(right, agent)
     for (const agent of ['omp', 'claude', 'omp', 'codex', 'omp', 'claude']) await chooseHeadless(right, agent, 'bot')
     await page.reload()
     await page.locator('.app-shell[data-ready="true"]').waitFor()
     assert.deepEqual(await order(left, terminalMenu), ['Claude Code', 'OMP', 'Codex'])
-    assert.deepEqual(await leftBot.locator('option').allTextContents(), ['Codex Bot', 'OMP Bot', 'Claude Code Bot', 'No Bot'])
+    assert.deepEqual(await order(leftBot, leftBot.getByRole('button')), ['Codex Bot', 'OMP Bot', 'Claude Code Bot', 'No Bot'])
     const rightCli = right.getByTestId('headless-new-runtime')
     const rightBot = right.getByTestId('headless-new-bot')
     assert.deepEqual(await order(rightCli, rightCli.getByRole('button')), ['Codex', 'Claude Code', 'OMP'])
-    assert.deepEqual(await order(rightBot, rightBot.getByRole('button')), ['OMP Bot', 'Claude Code Bot', 'Codex Bot'])
+    assert.deepEqual(await order(rightBot, rightBot.getByRole('button')), ['OMP Bot', 'Claude Code Bot', 'Codex Bot', 'No Bot'])
     console.log('All four CLI/Bot menus retain their independent descending usage order after reload')
   } finally { await page.close() }
 }

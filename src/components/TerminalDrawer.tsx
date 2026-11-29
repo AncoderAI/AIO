@@ -1,5 +1,5 @@
 import { ChevronDown, Maximize2, Minimize2, Plus, Terminal as TerminalIcon, Trash2, X } from 'lucide-react'
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -8,6 +8,8 @@ import type { TerminalAgent, TerminalPromptContext, TerminalSelectionContext } f
 import { useI18n } from '@/lib/i18n'
 import { IconButton } from './ui'
 import { ResizeHandle } from './ResizeHandle'
+
+export interface TerminalTaskTarget { submit(text: string): Promise<void> }
 
 export interface TerminalLaunch {
   cwd: string
@@ -21,7 +23,8 @@ export interface TerminalLaunch {
   role?: 'bot'
   adoptedTerminalId?: string
   adoptedShell?: string
-  onConnect?(result: { submit(text: string): Promise<void> } | Error): void
+  onConnect?(result: TerminalTaskTarget | Error): void
+  connectedTarget?: Promise<TerminalTaskTarget>
 }
 
 interface TerminalDrawerProps {
@@ -38,7 +41,7 @@ interface TerminalDrawerProps {
   showPaneActions?: boolean
   launches?: TerminalLaunchRequest[]
   onLaunchesConsumed(ids: string[]): void
-  onActiveAgentChange?(agent?: TerminalAgent, role?: 'bot'): void
+  onActiveAgentChange?(agent?: TerminalAgent, role?: 'bot', target?: Promise<TerminalTaskTarget>): void
   onBotChange?(agent?: TerminalAgent): void
   onBotTerminated?(agent: TerminalAgent): void
   onRestoreSettled?(id: string, started: boolean): void
@@ -97,7 +100,8 @@ export interface TerminalDrawerHandle {
   clearSelection(): void
   readSelectionContext(): TerminalPromptContext | undefined
   submitToAgent(agent: TerminalAgent, text: string): Promise<void>
-  activateWorkspaceAgent(agent: TerminalAgent, cwd: string): Pick<TerminalViewHandle, 'submit'> | undefined
+  getActiveWorkspaceAgent(agent: TerminalAgent, role?: 'bot'): TerminalTaskTarget | Promise<TerminalTaskTarget> | undefined
+  activateWorkspaceAgent(agent: TerminalAgent, cwd: string, role?: 'bot'): Pick<TerminalViewHandle, 'submit'> | undefined
   submitToBot(agent: TerminalAgent, text: string): Promise<void>
   closeBot(): void
 }
@@ -557,8 +561,14 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
       if (tab?.agent !== agent || !terminal) throw new Error(t('terminal.agentNotReady'))
       await terminal.submit(text)
     },
-    activateWorkspaceAgent: (agent, cwd) => {
-      const candidates = tabsRef.current.filter((tab) => tab.connected && tab.agent === agent && !tab.launch.role && tab.launch.cwd === cwd)
+    getActiveWorkspaceAgent: (agent, role) => {
+      const id = activeTabIdRef.current
+      const tab = tabsRef.current.find((candidate) => candidate.id === id)
+      if (tab?.agent !== agent || tab.launch.role !== role) return undefined
+      return tab.connected ? viewRefs.current.get(id) : tab.launch.connectedTarget ?? viewRefs.current.get(id)
+    },
+    activateWorkspaceAgent: (agent, cwd, role) => {
+      const candidates = tabsRef.current.filter((tab) => tab.connected && tab.agent === agent && tab.launch.role === role && tab.launch.cwd === cwd)
       const tab = candidates.find(({ id }) => id === activeTabIdRef.current) ?? candidates.at(-1)
       if (!tab) return undefined
       setActiveTabId(tab.id)
@@ -576,9 +586,9 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
     },
   }), [cwd, selectionAvailable, t, visible])
 
-  useEffect(() => {
-    if (visible) onActiveAgentChangeRef.current?.(activeAgent, activeTab?.launch.role)
-  }, [activeAgent, activeTab?.launch.role, visible])
+  useLayoutEffect(() => {
+    if (visible) onActiveAgentChangeRef.current?.(activeAgent, activeTab?.launch.role, activeTab?.launch.connectedTarget)
+  }, [activeAgent, activeTab?.launch.role, activeTab?.launch.connectedTarget, visible])
 
   useEffect(() => {
     onBotChangeRef.current?.(tabs.find((tab) => tab.launch.role === 'bot')?.agent)

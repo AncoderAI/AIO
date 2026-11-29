@@ -155,27 +155,37 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   useLayoutEffect(() => {
     activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }, [currentScope, visibleScope.activeId, visibleScope.tabs.length])
-  const activeHistoryId = visibleScope.tabs.find((tab) => tab.id === visibleScope.activeId)?.initialSession?.id
+  const selectedTab = visibleScope.tabs.find((tab) => tab.id === visibleScope.activeId)
+  const activeHistoryId = selectedTab?.initialSession?.id
   useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
 
-  const selectedTab = visibleScope.tabs.find((tab) => tab.id === visibleScope.activeId)
-  const selectedProvider = selectedTab?.provider ?? defaultProvider
   const menuOptions = (bot: boolean) => (['omp', 'claude', 'codex'] as const).map((provider) => ({
     value: provider,
     label: bot ? t(`bot.option.${provider}`) : PROVIDER_NAMES[provider],
     disabled: optionDisabled(provider),
     hint: optionDisabled(provider) ? copy.unavailable : undefined,
   }))
-  const creationMenus = <div className="headless-workspace-tabs__menus">
-    <div data-testid="headless-new-runtime"><MenuSelect compact label={copy.ordinary} icon={<SquareTerminal size={13} />}
-      value={selectedProvider ?? ''} valueLabel={selectedProvider ? PROVIDER_NAMES[selectedProvider] : '—'}
-      disabled={!currentScope} groups={[{ key: 'runtime', options: cliFrequency.rankOptions(menuOptions(false)) }]}
-      onChange={(value) => { cliFrequency.countSelection(value); openTab(value as TerminalAgent) }} /></div>
-    <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
-      value={selectedTab?.role ? selectedTab.provider : ''} valueLabel={selectedTab?.role ? t(`bot.option.${selectedTab.provider}`) : t('bot.option.none')}
-      disabled={!currentScope} groups={[{ key: 'bot', options: botFrequency.rankOptions(menuOptions(true)) }]}
-      onChange={(value) => { botFrequency.countSelection(value); openTab(value as TerminalAgent, 'bot') }} /></div>
-  </div>
+  const creationMenus = (tab?: HeadlessWorkspaceTab) => {
+    const provider = tab?.provider ?? defaultProvider
+    const bot = tab?.role === 'bot' ? tab.provider : undefined
+    return <div className="headless-workspace-tabs__menus">
+      <div data-testid="headless-new-runtime"><MenuSelect compact label={copy.ordinary} icon={<SquareTerminal size={13} />}
+        value={provider ?? ''} valueLabel={provider ? PROVIDER_NAMES[provider] : '—'}
+        disabled={!currentScope} groups={[{ key: 'runtime', options: cliFrequency.rankOptions(menuOptions(false)) }]}
+        onChange={(value) => { cliFrequency.countSelection(value); openTab(value as TerminalAgent) }} /></div>
+      <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
+        value={bot ?? 'none'} valueLabel={t(`bot.option.${bot ?? 'none'}`)}
+        disabled={!currentScope} groups={[{ key: 'bot', options: botFrequency.rankOptions([...menuOptions(true), { value: 'none', label: t('bot.option.none') }]) }]}
+        onChange={(value) => {
+          botFrequency.countSelection(value)
+          if (value === 'none') {
+            if (bot) openTab(bot)
+          } else {
+            openTab(value as TerminalAgent, 'bot')
+          }
+        }} /></div>
+    </div>
+  }
 
   return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs">
     {legacyTitle || visibleScope.tabs.length ? <header className="headless-workspace-tabs__bar">
@@ -188,7 +198,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       </div>
     </header> : null}
     <div className="headless-workspace-tabs__pages">
-      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={visibleScope.activeId !== LEGACY_ID}>{legacy(visibleScope.activeId === LEGACY_ID, creationMenus)}</div>
+      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={visibleScope.activeId !== LEGACY_ID}>{legacy(visibleScope.activeId === LEGACY_ID, creationMenus())}</div>
       {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} hidden={scope !== currentScope || visibleScope.activeId !== tab.id} key={`${scope}:${tab.id}`}>
         <HeadlessBotWorkspace
           ref={(value) => { if (value) workspaceRefs.current.set(tab.id, value); else workspaceRefs.current.delete(tab.id) }}
@@ -196,7 +206,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           cwd={tab.cwd}
           choice={tab.provider}
           role={tab.role ?? 'ordinary'}
-          botPicker={creationMenus}
+          botPicker={creationMenus(tab)}
           initialSession={tab.initialSession}
           onResumeChange={(resume) => setScopes((current) => {
             const stored = current[scope]

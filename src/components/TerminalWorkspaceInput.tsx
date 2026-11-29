@@ -10,6 +10,7 @@ import './TerminalWorkspaceInput.css'
 export interface TerminalWorkspaceInputProps {
   cwd?: string
   agent: CodingChoice
+  selectionPending?: boolean
   cliPlugins?: readonly CodingCliPluginStatus[]
   onSelect(agent: CodingChoice): void
   botPicker: ReactNode
@@ -25,7 +26,7 @@ const agentLabelKeys: Record<CodingChoice, MessageKey> = {
   codex: 'dualWorkspace.agent.codex',
 }
 
-export function TerminalWorkspaceInput({ cwd, agent, cliPlugins, onSelect, botPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
+export function TerminalWorkspaceInput({ cwd, agent, selectionPending, cliPlugins, onSelect, botPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
   const { t } = useI18n()
   const { countSelection, rankOptions } = useChoiceFrequency('terminal-cli')
   const [draft, setDraft] = useState('')
@@ -47,7 +48,7 @@ export function TerminalWorkspaceInput({ cwd, agent, cliPlugins, onSelect, botPi
   const submit = async (event?: FormEvent) => {
     event?.preventDefault()
     const prompt = draft.trim()
-    if (!cwd || !prompt || inFlight.current) return
+    if (!cwd || !prompt || selectionPending || inFlight.current) return
     inFlight.current = true
     setSending(true)
     setError('')
@@ -92,7 +93,7 @@ export function TerminalWorkspaceInput({ cwd, agent, cliPlugins, onSelect, botPi
         onChange={(value) => { countSelection(value); onSelect(value as CodingChoice) }}
       />
       {botPicker}
-      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || sending}><Send size={14} /></button>
+      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || sending || selectionPending}><Send size={14} /></button>
     </div>
   </form>
 }

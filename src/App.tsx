@@ -17,7 +17,7 @@ import { BotSelector, type BotChoice } from '@/components/BotSelector'
 import { LongRunSummary } from '@/components/LongRunSummary'
 import { LongRunPanel } from '@/components/LongRunPanel'
 import { NightTaskList } from '@/components/NightTaskList'
-import type { TerminalDrawerHandle, TerminalLaunch, TerminalLaunchRequest } from '@/components/TerminalDrawer'
+import type { TerminalDrawerHandle, TerminalLaunch, TerminalLaunchRequest, TerminalTaskTarget } from '@/components/TerminalDrawer'
 import { ResizeHandle } from '@/components/ResizeHandle'
 import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
 import { createAppKeydownHandler, isOverlayOpen } from '@/lib/app-shortcuts'
@@ -128,6 +128,7 @@ interface ProjectTerminalGroup {
   initialLaunch: TerminalLaunch
   launches: TerminalLaunchRequest[]
   activeAgent?: CodingChoice
+  activeRole?: 'bot'
 }
 
 function projectTerminalKey(project?: ProjectRecord): string | undefined {
@@ -164,6 +165,7 @@ export default function App() {
   const closePage = useCallback(() => setPageHistory((history) => history.slice(0, -1)), [])
   const [codingChoice, setCodingChoice] = useState<CodingChoice>('omp')
   const [terminalChoice, setTerminalChoice] = useState<CodingChoice>('omp')
+  const [terminalRequest, setTerminalRequest] = useState<{ projectKey: string; target: Promise<TerminalTaskTarget> }>()
   const [terminalPaneCollapsed, setTerminalPaneCollapsed] = useState(false)
   const [headlessPaneCollapsed, setHeadlessPaneCollapsed] = useState(false)
   const [settingsSectionRequest, setSettingsSectionRequest] = useState<{ section: 'general' | 'agent'; id: number }>({ section: 'general', id: 0 })
@@ -528,6 +530,9 @@ export default function App() {
   const [projectTerminalSelection, setProjectTerminalSelection] = useState<{ key: string; value: TerminalSelectionContext }>()
   const terminalSelection = terminalOpen && projectTerminalSelection?.key === terminalProjectKey ? projectTerminalSelection?.value : undefined
   const terminalAgent = activeTerminalGroup?.activeAgent
+  const workspaceTerminalAgent = terminalAgent ?? terminalChoice
+  const terminalSelectionPending = Boolean(terminalRequest && terminalRequest.projectKey === terminalProjectKey)
+  const workspaceTerminalBot = activeTerminalGroup?.activeRole === 'bot' ? terminalAgent ?? 'none' : 'none'
   const ompTerminalActive = terminalOpen && terminalAgent === 'omp'
   const sendComposerToTerminal = useCallback(async (prompt: string) => {
     if (!terminalDrawerRef.current || !terminalAgent) throw new Error(t('terminal.agentNotReady'))
@@ -810,7 +815,7 @@ export default function App() {
       role,
     }
   }, [activeCwd, activeProject, activeTerminalSessionPath, codingSelectorAvailable, grantProject, reportError, settingsState.settings.terminalShell, workspace.workspaceGeneration, workspace.workspaceRef])
-  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', onConnect?: TerminalLaunch['onConnect']) => {
+  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', connection?: Pick<TerminalLaunch, 'onConnect' | 'connectedTarget'>) => {
     if (agent && registry && !cliPlugins.some((plugin) => plugin.id === agent && plugin.ready)) {
       setView('plugins')
       return
@@ -822,12 +827,12 @@ export default function App() {
     }
     const opening = openingTerminalsRef.current
     const openingKey = `${key}\0${agent ?? ''}\0${role ?? ''}`
-    if (!onConnect && opening.has(openingKey)) return
-    if (!onConnect) opening.add(openingKey)
+    if (!connection && opening.has(openingKey)) return
+    if (!connection) opening.add(openingKey)
     try {
       const launch = await resolveTerminalLaunch(key, agent, fresh, restore, role)
       if (!launch) return
-      const request = { id: crypto.randomUUID(), launch: onConnect ? { ...launch, onConnect } : launch }
+      const request = { id: crypto.randomUUID(), launch: connection ? { ...launch, ...connection } : launch }
       setProjectTerminals((current) => {
         const group = current[key]
         if (group && !agent) return current
@@ -841,7 +846,7 @@ export default function App() {
       setHiddenTerminalProject((hidden) => hidden === key ? undefined : hidden)
       return true
     } finally {
-      if (!onConnect) opening.delete(openingKey)
+      if (!connection) opening.delete(openingKey)
     }
   }, [activeProject, cliPlugins, registry, reportError, resolveTerminalLaunch, setView, t, workspace.workspaceRef])
   const changeBot = useCallback(async (next: BotChoice) => {
@@ -861,47 +866,65 @@ export default function App() {
       setProjectBots((current) => ({ ...current, [key]: 'none' }))
     }
   }, [botChoice, openTerminal, terminalProjectKey])
-  const ensureWorkspaceAgent = (agent: CodingChoice, fresh = false) => {
+  const ensureWorkspaceAgent = (agent: CodingChoice, fresh = false, role?: 'bot') => {
     if (!terminalProjectKey || !activeCwd) return Promise.reject(new Error(t('terminal.noProject')))
     const projectKey = terminalProjectKey
-    const launchKey = `${projectKey}\0${activeCwd}\0${agent}`
+    const launchKey = `${projectKey}\0${activeCwd}\0${agent}\0${role ?? ''}`
     const pending = startingWorkspaceAgents.current
     if (!fresh) {
       const existingLaunch = pending.get(launchKey)
       if (existingLaunch) return existingLaunch
-      const existingView = terminalDrawerRef.current?.activateWorkspaceAgent(agent, activeCwd)
+      const existingView = terminalDrawerRef.current?.activateWorkspaceAgent(agent, activeCwd, role)
       if (existingView) {
         setHiddenTerminalProject((hidden) => hidden === projectKey ? undefined : hidden)
         return Promise.resolve(existingView)
       }
     }
-    const ready = new Promise<{ submit(text: string): Promise<void> }>((resolve, reject) => {
-      void openTerminal(agent, fresh, undefined, undefined, (result) => {
+    let onConnect!: NonNullable<TerminalLaunch['onConnect']>
+    let rejectConnection!: (error: unknown) => void
+    const ready = new Promise<TerminalTaskTarget>((resolve, reject) => {
+      rejectConnection = reject
+      onConnect = (result) => {
         if (result instanceof Error) reject(result)
         else resolve(result)
-      }).then((opened) => {
-        if (!opened) reject(new Error(t('terminal.agentNotReady')))
-      }, reject)
+      }
     }).finally(() => {
       if (pending.get(launchKey) === ready) pending.delete(launchKey)
     })
+    void openTerminal(agent, fresh, undefined, role, { onConnect, connectedTarget: ready }).then((opened) => {
+      if (!opened) rejectConnection(new Error(t('terminal.agentNotReady')))
+    }, rejectConnection)
     pending.set(launchKey, ready)
     return ready
   }
-  const selectTerminalChoice = (agent: CodingChoice) => {
+  const launchWorkspaceTab = (agent: CodingChoice, role?: 'bot') => {
     setTerminalChoice(agent)
+    const target = ensureWorkspaceAgent(agent, true, role)
+    const request = terminalProjectKey ? { projectKey: terminalProjectKey, target } : undefined
+    setTerminalRequest(request)
+    void target.catch(reportError).finally(() => {
+      setTerminalRequest((current) => current === request ? undefined : current)
+    })
+  }
+  const selectTerminalChoice = (agent: CodingChoice) => {
     setTerminalPaneCollapsed(false)
-    if (botChoice !== 'none') void changeBot('none').catch(reportError)
-    void ensureWorkspaceAgent(agent, true).catch(reportError)
+    launchWorkspaceTab(agent)
   }
   const selectTerminalBot = (choice: BotChoice) => {
     setTerminalPaneCollapsed(false)
-    void changeBot(choice).catch(reportError)
+    if (!dualWorkspaceEnabled) {
+      void changeBot(choice).catch(reportError)
+    } else if (choice === 'none') {
+      if (workspaceTerminalBot !== 'none') launchWorkspaceTab(workspaceTerminalAgent)
+    } else {
+      launchWorkspaceTab(choice, 'bot')
+    }
   }
   const submitTerminalWorkspaceInput = async (prompt: string) => {
-    if (botChoice !== 'none') return sendComposerToBot(prompt)
     const generation = workspace.workspaceRef.current.generation
-    const terminal = await ensureWorkspaceAgent(terminalChoice)
+    const role = activeTerminalGroup?.activeRole
+    const terminal = await (terminalDrawerRef.current?.getActiveWorkspaceAgent(workspaceTerminalAgent, role)
+      ?? ensureWorkspaceAgent(workspaceTerminalAgent, false, role))
     if (workspace.workspaceRef.current.generation !== generation) throw new Error(t('terminal.agentNotReady'))
     await terminal.submit(prompt)
   }
@@ -1131,7 +1154,7 @@ export default function App() {
     setFilesDockWidth(value)
     try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {}
   }
-  const terminalBotPicker = <BotSelector value={botChoice} disabled={!activeProject} frequencyKey={dualWorkspaceEnabled ? 'terminal-bot' : undefined} onChange={selectTerminalBot} />
+  const terminalBotPicker = <BotSelector compactMenu={dualWorkspaceEnabled} value={dualWorkspaceEnabled ? workspaceTerminalBot : botChoice} disabled={!activeProject} frequencyKey={dualWorkspaceEnabled ? 'terminal-bot' : undefined} onChange={selectTerminalBot} />
   const terminalDock = (
     <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
       {Object.entries(projectTerminals).map(([key, group]) => {
@@ -1148,14 +1171,17 @@ export default function App() {
             if (!terminalGroup) return current
             return { ...current, [key]: { ...terminalGroup, launches: terminalGroup.launches.filter((request) => !ids.includes(request.id)) } }
           })}
-          onActiveAgentChange={(agent, role) => {
+          onActiveAgentChange={(agent, role, target) => {
             if (!visible) return
             setProjectTerminals((current) => {
               const terminalGroup = current[key]
-              if (!terminalGroup || terminalGroup.activeAgent === agent) return current
-              return { ...current, [key]: { ...terminalGroup, activeAgent: agent } }
+              if (!terminalGroup || (terminalGroup.activeAgent === agent && terminalGroup.activeRole === role)) return current
+              return { ...current, [key]: { ...terminalGroup, activeAgent: agent, activeRole: role } }
             })
-            if (!dualWorkspaceEnabled && agent && role !== 'bot') setCodingChoice(agent)
+            if (dualWorkspaceEnabled && agent) {
+              setTerminalChoice(agent)
+              if (target) setTerminalRequest((current) => current?.target === target ? undefined : current)
+            } else if (agent && role !== 'bot') setCodingChoice(agent)
           }}
           onBotChange={(agent) => {
             const pending = pendingProjectBotsRef.current.get(key)
@@ -1289,11 +1315,12 @@ export default function App() {
                 terminal={<>{terminalDock}<TerminalWorkspaceInput
                   key={`${terminalProjectKey ?? ''}\0${activeCwd ?? ''}`}
                   cwd={activeCwd}
-                  agent={terminalChoice}
+                  agent={workspaceTerminalAgent}
+                  selectionPending={terminalSelectionPending}
                   cliPlugins={registry ? cliPlugins : undefined}
                   onSelect={selectTerminalChoice}
                   botPicker={terminalBotPicker}
-                  targetLabel={botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : undefined}
+                  targetLabel={workspaceTerminalBot !== 'none' ? BOT_AGENT_LABELS[workspaceTerminalBot] : undefined}
                   onSend={submitTerminalWorkspaceInput}
                 /></>}
                 headless={<HeadlessWorkspaceTabs
