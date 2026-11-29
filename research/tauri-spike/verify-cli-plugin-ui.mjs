@@ -11,6 +11,7 @@ const workspaceOnly = process.argv.includes('--workspace-only')
 const pluginOnly = process.argv.includes('--plugin-only')
 const sidebarOnly = process.argv.includes('--sidebar-only')
 const dualOnly = process.argv.includes('--dual-only')
+const rightClickPasteOnly = process.argv.includes('--right-click-paste')
 const dualTyping = process.argv.includes('--dual-typing')
 const dualPlugins = process.argv.includes('--dual-plugins')
 const distArgument = process.argv.find((argument) => argument.startsWith('--dist='))?.slice('--dist='.length)
@@ -722,6 +723,51 @@ async function chooseTerminalBot(container, name) {
   await menu.getByRole('menuitemradio', { name, exact: true }).click()
 }
 
+async function verifyRightClickPaste(browser, catalog) {
+  const plugins = catalog.map((plugin) => ({ ...plugin, installed: true, enabled: true, ready: true }))
+  const page = await openScenario(browser, plugins, undefined, false)
+  const text = '粘贴内容\nsecond line'
+  const left = page.locator('[data-workspace-pane="terminal"]')
+  const right = page.locator('[data-workspace-pane="headless"]')
+
+  try {
+    await page.evaluate((clipboardText) => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+        readText: () => {
+          window.__aioPasteGestureActive = navigator.userActivation.isActive
+          return Promise.resolve(clipboardText)
+        },
+      } })
+    }, text)
+
+    await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
+    await left.getByRole('menuitemradio', { name: 'OMP', exact: true }).click()
+    await left.locator('.terminal-tab.is-active .is-connected').waitFor()
+    await page.waitForFunction(() => !navigator.userActivation.isActive)
+    await left.locator('.terminal-surface:not([hidden])').click({ button: 'right' })
+    assert.equal(await page.evaluate(() => window.__aioPasteGestureActive), true)
+    await page.waitForFunction((expected) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+      channel === 'terminal:input' && args[0] === 'layout-terminal' && args[1] === expected), text.replaceAll('\n', '\r'))
+
+    await chooseHeadless(right, 'codex', 'bot')
+    for (const input of [left.getByTestId('terminal-workspace-draft'), right.locator('[data-testid="headless-bot-input"]:visible')]) {
+      await input.fill('before replace after')
+      await input.evaluate((element) => element.setSelectionRange(7, 14))
+      await input.click({ button: 'right' })
+      assert.equal(await input.inputValue(), 'before ' + text + ' after')
+      assert.equal(await input.evaluate((element) => element.selectionStart), ('before ' + text).length)
+      await input.press('End')
+      await input.press('!')
+      assert.equal(await input.inputValue(), 'before ' + text + ' after!')
+    }
+
+    const submitted = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) =>
+      channel === 'terminal:submit-task' || channel === 'headless:start'))
+    assert.equal(submitted, false, 'Mouse paste must preserve the drafts without submitting')
+    console.log('Right-click paste verified in PTY, terminal composer and Bot composer')
+  } finally { await page.close() }
+}
+
 async function verifyDualWorkspaces(browser, catalog) {
   const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
   const page = await openScenario(browser, plugins, undefined, false, { showFileChangesPopup: true })
@@ -1298,7 +1344,9 @@ const browser = await chromium.launch({ executablePath: browserPath, headless: t
 try {
   const catalog = [plugin('omp', 'OMP'), plugin('claude', 'Claude Code'), plugin('codex', 'Codex')]
 
-  if (dualOnly) {
+  if (rightClickPasteOnly) {
+    await verifyRightClickPaste(browser, catalog)
+  } else if (dualOnly) {
     await verifyDualWorkspaces(browser, catalog)
     await verifyMenuFrequency(browser, catalog)
   } else if (dualTyping) {

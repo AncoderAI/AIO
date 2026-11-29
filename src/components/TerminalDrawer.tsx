@@ -4,6 +4,7 @@ import { Terminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { boundTerminalText, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS } from '@/lib/terminal-context'
+import { readRightClickPaste } from '@/lib/right-click-paste'
 import type { TerminalAgent, TerminalPromptContext, TerminalSelectionContext } from '@/types/api'
 import { useI18n } from '@/lib/i18n'
 import { IconButton } from './ui'
@@ -475,7 +476,18 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   }, [cwd, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, submit])
 
   return <>
-    <div className="terminal-surface" ref={containerRef} hidden={!visible}/>
+    <div className="terminal-surface" ref={containerRef} hidden={!visible} onContextMenuCapture={(event) => {
+      const terminal = terminalRef.current
+      if (!visible || !terminal) return
+      const pendingText = readRightClickPaste(event)
+      if (!pendingText) return
+      terminal.focus()
+      void pendingText.then((text) => {
+        if (text && terminalRef.current === terminal && visibleRef.current && terminal.textarea === document.activeElement) {
+          terminal.paste(text)
+        }
+      })
+    }}/>
     {visible && agent && starting ? <div className="terminal-startup" role="status">{t('terminal.startingAgent', { agent: AGENT_LABELS[agent] })}</div> : null}
   </>
 })

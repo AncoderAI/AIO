@@ -27,6 +27,7 @@ import { errorMessage } from '@/lib/errors'
 import { isLongRunStartRequest, parseNightTaskCommand, type NightTaskCommandIntent } from '@/lib/long-run-intent'
 import { messageActionForKey } from '@/lib/message-shortcuts'
 import { useComposerImages } from '@/hooks/useComposerImages'
+import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { LongRunPanel } from './LongRunPanel'
 import { IconButton, MenuSelect, type MenuSelectGroup } from './ui'
@@ -592,6 +593,8 @@ export const Composer = memo(function Composer({
         {imageAttachments.dragging ? <div className="composer-drop-feedback" aria-hidden="true"><Paperclip size={18} />{t('composer.drop.hint')}</div> : null}
         <div className="composer-input">
           <textarea
+            onMouseDown={preserveSelectionForRightClickPaste}
+            onContextMenu={pasteIntoTextarea}
             ref={textareaRef}
             value={value}
             disabled={disabled || loading}

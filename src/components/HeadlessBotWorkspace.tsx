@@ -4,6 +4,7 @@ import type { BotChoice } from './BotSelector'
 import { MarkdownText } from './MarkdownText'
 import { IconButton } from './ui'
 import { errorMessage } from '@/lib/errors'
+import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import type { HeadlessJob, HeadlessSession, HeadlessTask, MessageEnterAction } from '@/types/api'
@@ -293,6 +294,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {!available && choice !== 'none' ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable}</p> : null}
       {!canContinue ? <p className="headless-bot-workspace__hint">{locale === 'zh-CN' ? '此会话未保存续接点。' : 'This session has no saved continuation point.'}</p> : null}
       <textarea
+        onMouseDown={preserveSelectionForRightClickPaste}
+        onContextMenu={pasteIntoTextarea}
         data-testid="headless-bot-input"
         value={scope?.draft ?? ''}
         rows={3}

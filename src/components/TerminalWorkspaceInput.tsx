@@ -1,6 +1,7 @@
 import { Send, SquareTerminal } from 'lucide-react'
 import { useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { CodingCliPluginStatus } from '@/types/api'
+import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import type { CodingChoice } from './CodingCliPanel'
@@ -65,6 +66,8 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, cliPlugin
 
   return <form className="terminal-workspace-input" data-testid="terminal-workspace-input" onSubmit={submit}>
     <textarea
+      onMouseDown={preserveSelectionForRightClickPaste}
+      onContextMenu={pasteIntoTextarea}
       data-testid="terminal-workspace-draft"
       rows={3}
       value={draft}
