@@ -508,6 +508,64 @@ describe('FilesPanel component', () => {
     ])
   })
 
+  it('reconciles additions, removals and renames only while the tree is open', async () => {
+    vi.useFakeTimers()
+    try {
+      const entries = [...sampleEntries]
+      const listDirectory = makeListDirectory(entries)
+      const openCodeFile = vi.fn(async () => ({ id: 'readme', fileName: 'README.md', byteLength: 12, totalLines: 1, kind: 'markdown' as const }))
+      const readCodeLines = vi.fn(async () => ({ start: 0, lines: ['# Readme'] }))
+      const closeCodeFile = vi.fn(async () => undefined)
+      Object.defineProperty(window, 'prime', {
+        configurable: true,
+        value: { projects: { listDirectory, openCodeFile, readCodeLines, closeCodeFile } },
+      })
+      const renderPane = (visible: boolean) => act(async () => {
+        root.render(<FilesPanel project={sampleProject} git={emptyGit} visible={visible} onReveal={vi.fn()} />)
+        await flush()
+      })
+      const advanceRefresh = () => act(async () => { await vi.advanceTimersByTimeAsync(1_500) })
+      const names = () => [...container.querySelectorAll('.file-tree__name')].map((node) => node.textContent)
+
+      await renderPane(false)
+      await advanceRefresh()
+      expect(listDirectory).not.toHaveBeenCalled()
+      await renderPane(true)
+      await act(async () => findTreeItem(container, 'src').click())
+      await act(async () => findTreeItem(container, 'README.md').click())
+      listDirectory.mockClear()
+      entries.push({ path: 'src/new.html', type: 'file' }, { path: 'created.txt', type: 'file' })
+      entries.splice(entries.findIndex(({ path }) => path === 'package.json'), 1, { path: 'renamed.json', type: 'file' })
+      await advanceRefresh()
+
+      expect(listDirectory.mock.calls.map(([, directory]) => directory)).toEqual([sampleProject.primaryFolder, sampleProject.primaryFolder + '/src'])
+      expect(names()).toEqual(expect.arrayContaining(['new.html', 'created.txt', 'renamed.json']))
+      expect(names()).not.toContain('package.json')
+      expect(findTreeItem(container, 'src').getAttribute('aria-expanded')).toBe('true')
+      expect(findTreeItem(container, 'README.md').getAttribute('aria-current')).toBe('true')
+      expect(openCodeFile).toHaveBeenCalledTimes(1)
+
+      await renderPane(false)
+      listDirectory.mockClear()
+      entries.splice(entries.findIndex(({ path }) => path === 'src/new.html'), 1)
+      entries.push({ path: 'src/added-while-closed.html', type: 'file' })
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      expect(listDirectory).not.toHaveBeenCalled()
+
+      await renderPane(true)
+      expect(names()).toContain('added-while-closed.html')
+      expect(names()).not.toContain('new.html')
+      expect(findTreeItem(container, 'src').getAttribute('aria-expanded')).toBe('true')
+      expect(findTreeItem(container, 'README.md').getAttribute('aria-current')).toBe('true')
+      await act(async () => findTreeItem(container, 'src').click())
+      listDirectory.mockClear()
+      await advanceRefresh()
+      expect(listDirectory.mock.calls.map(([, directory]) => directory)).toEqual([sampleProject.primaryFolder])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('displays git modification status for changed files as their folders are expanded', async () => {
     const listDirectory = makeListDirectory(sampleEntries)
     Object.defineProperty(window, 'prime', {

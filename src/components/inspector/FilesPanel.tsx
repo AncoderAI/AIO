@@ -34,6 +34,8 @@ export interface FileTreeNode {
   depth: number
 }
 
+const TREE_REFRESH_MS = 1_500
+
 interface FileSearchResult { root: string; path: string }
 interface CodeSearchResult extends FileSearchResult { line: number; column: number; preview: string }
 
@@ -177,6 +179,15 @@ export function mapEntriesToNodes(entries: ProjectFileEntry[], root: string, dep
   return nodes
 }
 
+function reconcileDirectory(nodes: FileTreeNode[], entries: ProjectFileEntry[], root: string, depth: number): FileTreeNode[] {
+  const previous = new Map(nodes.map((node) => [node.path, node]))
+  if (nodes.length === entries.length && entries.every(({ path, type }) => previous.get(path)?.type === type)) return nodes
+  return mapEntriesToNodes(entries, root, depth).map((node) => {
+    const existing = previous.get(node.path)
+    return existing?.type === node.type ? existing : node
+  })
+}
+
 /** Immutably replaces one node's children by id; the rest of the tree is left untouched (same array reference if `targetId` isn't found). */
 export function updateNode(
   nodes: FileTreeNode[],
@@ -186,8 +197,9 @@ export function updateNode(
   let changed = false
   const next = nodes.map((node) => {
     if (node.id === targetId) {
-      changed = true
-      return updater(node)
+      const updated = updater(node)
+      changed ||= updated !== node
+      return updated
     }
     if (node.type === 'directory' && node.children.length > 0) {
       const children = updateNode(node.children, targetId, updater)
@@ -323,53 +335,95 @@ export function FilesPanel({
   const [searchTruncated, setSearchTruncated] = useState(false)
   const [contextMenu, setContextMenu] = useState<{ path: string; x: number; y: number }>()
   const loadToken = useRef(0)
+  const loadedProject = useRef<string>(undefined)
   const searchRevision = useRef(0)
   const navigationRevision = useRef(0)
   const previewTabs = useFilePreviewTabs(project?.id)
   const previewVisible = Boolean(previewTabs.active)
   useLayoutEffect(() => { onPreviewVisibilityChange?.(visible && previewVisible) }, [onPreviewVisibilityChange, previewVisible, visible])
 
-  const load = async () => {
-    const token = ++loadToken.current
-    setTreeRoots([])
-    setExpandedIds(new Set())
-    setError('')
-    setSkipped(0)
-    setVisibleLimit(1_000)
-    setLoadingIds(new Set())
-    setExpandErrors(new Map())
-    setFileResults([])
-    setCodeResults([])
-    setSearchError('')
-    setSearchTruncated(false)
-    setSearchLoading(false)
-    if (!project || !window.prime) return
-    setLoading(true)
-    try {
-      const roots = project.folders.length ? project.folders : [project.primaryFolder]
-      const groups = await Promise.all(
-        roots.map(async (root) => ({
-          root,
-          listing: await window.prime.projects.listDirectory(root, root, project.harness),
-        })),
-      )
-      if (loadToken.current !== token) return
-      setSkipped(groups.reduce((sum, group) => sum + group.listing.skipped, 0))
-      const builtTree = buildProjectTree(groups, project.primaryFolder, false)
-      setTreeRoots(builtTree)
-    } catch (reason) {
-      if (loadToken.current === token) setError(errorMessage(reason))
-    } finally {
-      if (loadToken.current === token) setLoading(false)
-    }
-  }
+  const visibleNodes = useMemo(
+    () => flattenVisibleTree(treeRoots, expandedIds, false),
+    [treeRoots, expandedIds],
+  )
+  const liveFolders = useRef({ visibleNodes, expandedIds, loadingIds })
+  liveFolders.current = { visibleNodes, expandedIds, loadingIds }
+  const projectKey = project && JSON.stringify([project.id, project.primaryFolder, project.folders, project.harness])
 
   useEffect(() => {
-    void load()
+    const api = window.prime?.projects
+    if (!visible || !project || !projectKey || !api) return
+    const token = ++loadToken.current
+    const roots = project.folders.length ? project.folders : [project.primaryFolder]
+    const isCurrent = () => loadToken.current === token
+    let timer: number | undefined
+    setLoadingIds(new Set())
+
+    const load = async () => {
+      loadedProject.current = undefined
+      setTreeRoots([])
+      setExpandedIds(new Set())
+      setError('')
+      setSkipped(0)
+      setVisibleLimit(1_000)
+      setExpandErrors(new Map())
+      setFileResults([])
+      setCodeResults([])
+      setSearchError('')
+      setSearchTruncated(false)
+      setSearchLoading(false)
+      setLoading(true)
+      try {
+        const groups = await Promise.all(roots.map(async (root) => ({
+          root, listing: await api.listDirectory(root, root, project.harness),
+        })))
+        if (!isCurrent()) return
+        setSkipped(groups.reduce((sum, group) => sum + group.listing.skipped, 0))
+        setTreeRoots(buildProjectTree(groups, project.primaryFolder, false))
+        loadedProject.current = projectKey
+      } catch (reason) {
+        if (isCurrent()) setError(errorMessage(reason))
+      } finally {
+        if (isCurrent()) setLoading(false)
+      }
+    }
+
+    const refresh = async () => {
+      const refreshDirectory = async (root: string, path: string, depth: number, id?: string) => {
+        if (!isCurrent()) return
+        const listing = await api.listDirectory(root, path, project.harness).catch(() => undefined)
+        if (!isCurrent() || !listing || listing.skipped) return
+        const reconcile = (nodes: FileTreeNode[]) => reconcileDirectory(nodes, listing.entries, root, depth)
+        setTreeRoots((nodes) => {
+          if (!id) return reconcile(nodes)
+          return updateNode(nodes, id, (node) => {
+            if (node.type !== 'directory') return node
+            const children = reconcile(node.children)
+            return node.childrenLoaded && children === node.children ? node : { ...node, children, childrenLoaded: true }
+          })
+        })
+      }
+      for (const root of roots) {
+        await refreshDirectory(root, root, roots.length > 1 ? 1 : 0, roots.length > 1 ? root : undefined)
+      }
+      const { visibleNodes, expandedIds, loadingIds } = liveFolders.current
+      for (const node of visibleNodes) {
+        if (node.type === 'directory' && node.path && expandedIds.has(node.id) && !loadingIds.has(node.id)) {
+          await refreshDirectory(node.root, node.fullPath, node.depth + 1, node.id)
+        }
+      }
+    }
+    const update = async () => {
+      if (loadedProject.current === projectKey) await refresh()
+      else await load()
+      if (isCurrent()) timer = window.setTimeout(() => { void update() }, TREE_REFRESH_MS)
+    }
+    void update()
     return () => {
       loadToken.current += 1
+      window.clearTimeout(timer)
     }
-  }, [project?.id, project?.primaryFolder, project?.folders.join('\0'), project?.harness])
+  }, [visible, projectKey])
 
   useEffect(() => {
     if (!visible) return
@@ -495,10 +549,6 @@ export function FilesPanel({
   )
 
   const isSearching = Boolean(query.trim())
-  const visibleNodes = useMemo(
-    () => flattenVisibleTree(treeRoots, expandedIds, false),
-    [treeRoots, expandedIds],
-  )
   const displayedNodes = visibleNodes.slice(0, visibleLimit)
 
   const handleQueryChange = (value: string) => {

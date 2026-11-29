@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { isAbsolute, join, resolve } from 'node:path'
 
@@ -25,9 +25,11 @@ const fixtures = [
   { name: 'Legacy.sln', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_SOLUTION_TOP', marker: 'AIO_SOLUTION_END', encoding: 'utf16le' },
   { name: 'navigation.ts', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_NAVIGATION_TOP', marker: 'AIO_NAVIGATION_END', navigation: true },
 ]
-const selectedFixtures = caseFilter ? fixtures.filter((fixture) => fixture.name === caseFilter || fixture.mode === caseFilter) : fixtures
+const verifyTreeRefresh = caseFilter === 'tree-refresh'
+const selectedFixtures = verifyTreeRefresh ? fixtures.filter(({ name }) => name === 'small-source.ts')
+  : caseFilter ? fixtures.filter((fixture) => fixture.name === caseFilter || fixture.mode === caseFilter) : fixtures
 if (!selectedFixtures.length || !Number.isInteger(iterations) || iterations < 1 || iterations > 10) {
-  throw new Error('Optional arguments: [case name or mode] [iterations 1..10]')
+  throw new Error('Optional arguments: [case name, mode, or tree-refresh] [iterations 1..10]')
 }
 
 const sleep = (ms) => new Promise((resolveDelay) => setTimeout(resolveDelay, ms))
@@ -410,6 +412,39 @@ async function runScenario(fixture, iteration) {
       await waitFor(() => evaluate('!document.querySelector("#inspector-panel-files:not([hidden])")'), 'files panel closed by the left rail')
       assert.equal(await evaluate(`${rail}.getAttribute("aria-expanded")`), 'false')
       assert.equal(await evaluate('Boolean(document.querySelector(".sidebar-rail .lucide-panel-left"))'), true)
+    }
+    if (verifyTreeRefresh) {
+      const folder = 'aio-live-tree-' + iteration
+      const directory = join(project, folder)
+      const item = (name) => "[...document.querySelectorAll('.file-tree__item')].find((node) => node.querySelector('.file-tree__name')?.textContent === " + JSON.stringify(name) + ')'
+      const exists = (name) => evaluate('Boolean(' + item(name) + ')')
+      const expanded = () => evaluate(item(folder) + "?.getAttribute('aria-expanded') === 'true'")
+      const toggleTree = () => evaluate('document.getElementById("workbench-files-button").click()')
+      const activePreview = () => evaluate('document.querySelector("[data-testid=file-preview-tabs] [aria-selected=true]")?.textContent')
+      const preview = await activePreview()
+      assert.equal(preview, fixture.name)
+      await mkdir(directory)
+      await waitFor(() => exists(folder), 'new project directory in open tree', 10_000)
+      await evaluate(item(folder) + '.click()')
+      await waitFor(expanded, 'expand live project directory')
+      const original = join(directory, 'new-file.html')
+      const renamed = join(directory, 'renamed-file.html')
+      await writeFile(original, '<p>new file</p>')
+      await waitFor(() => exists('new-file.html'), 'new file in expanded directory', 10_000)
+      await rename(original, renamed)
+      await waitFor(async () => await exists('renamed-file.html') && !await exists('new-file.html'), 'rename in expanded directory', 10_000)
+      await rm(renamed)
+      await waitFor(async () => !await exists('renamed-file.html'), 'removed file in expanded directory', 10_000)
+      assert.equal(await expanded(), true)
+      assert.equal(await activePreview(), preview)
+      await toggleTree()
+      await waitFor(() => evaluate('Boolean(document.querySelector("#inspector-panel-files[hidden]"))'), 'hide file tree')
+      await writeFile(join(directory, 'created-while-closed.txt'), 'created while hidden')
+      await toggleTree()
+      await waitFor(() => exists('created-while-closed.txt'), 'new file after reopening the tree', 10_000)
+      assert.equal(await expanded(), true)
+      assert.equal(await activePreview(), preview)
+      console.log('AIO native file tree addition, rename, removal and reopening verified')
     }
     const privatePeakSample = memorySamples.reduce((highest, sample) => sample.private > highest.private ? sample : highest)
     const privatePeak = privatePeakSample.private
