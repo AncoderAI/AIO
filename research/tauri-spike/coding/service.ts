@@ -383,7 +383,7 @@ export class CodingCliService {
     try {
       if (environment) isolatedPool = await this.createIsolatedRunner(session.provider)
       const receipt = await (isolatedPool?.run ?? this.run[session.provider])({
-        executable, cwd: session.cwd, prompt, nativeId: session.nativeId, signal, environment,
+        executable, cwd: session.cwd, prompt, nativeId: session.nativeId, role: session.role, signal, environment,
         onSteerReady: (send) => { if (turn) turn.steer = send },
         onProgress: (phase) => {
           if (signal.aborted || session.progress === phase) return

@@ -3,6 +3,8 @@ export interface CodingTurn {
   cwd: string
   prompt: string
   nativeId?: string
+  /** Role assigned by the desktop host after authorizing the project. */
+  role?: 'bot'
   /** Trusted, same-process-only environment additions for an isolated run. */
   environment?: NodeJS.ProcessEnv
   signal: AbortSignal

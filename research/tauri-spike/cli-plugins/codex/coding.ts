@@ -265,6 +265,7 @@ class CodexRpcClient {
 
   async openThread(turn: CodingTurn): Promise<string> {
     this.phase = 'thread'
+    const sandbox = turn.role === 'bot' ? 'workspace-write' : 'read-only'
     const result = await this.startupRequest(turn,
       turn.nativeId ? 'thread/resume' : 'thread/start',
       turn.nativeId
@@ -272,13 +273,13 @@ class CodexRpcClient {
             threadId: turn.nativeId,
             cwd: turn.cwd,
             approvalPolicy: 'never',
-            sandbox: 'read-only',
+            sandbox,
             excludeTurns: true,
           }
         : {
             cwd: turn.cwd,
             approvalPolicy: 'never',
-            sandbox: 'read-only',
+            sandbox,
             ephemeral: false,
           },
       REQUEST_TIMEOUT_MS,
@@ -323,7 +324,13 @@ class CodexRpcClient {
       threadId: nativeId,
       cwd: turn.cwd,
       approvalPolicy: 'never',
-      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+      sandboxPolicy: turn.role === 'bot' ? {
+        type: 'workspaceWrite',
+        writableRoots: [turn.cwd],
+        networkAccess: false,
+        excludeTmpdirEnvVar: true,
+        excludeSlashTmp: true,
+      } : { type: 'readOnly', networkAccess: false },
       input: [{ type: 'text', text: turn.prompt, text_elements: [] }],
     }, REQUEST_TIMEOUT_MS)
     const turnId = readString(result, ['turn', 'id'])
@@ -558,7 +565,7 @@ class CodexRpcClient {
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
       this.write({ id: message.id, result: { decision: 'decline' } })
     } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-      this.write({ id: message.id, result: { decision: { denied: { rejection: 'AIO Codex runs are read-only' } } } })
+      this.write({ id: message.id, result: { decision: { denied: { rejection: 'AIO does not grant additional sandbox permissions' } } } })
     } else {
       this.write({ id: message.id, error: { code: -32601, message: 'AIO does not grant server request ' + method } })
     }
