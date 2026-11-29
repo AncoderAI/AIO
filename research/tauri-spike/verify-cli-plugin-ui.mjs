@@ -150,6 +150,7 @@ async function installBridge(page, fixture) {
         }
         case 'headless:start': {
           const turn = args[0]
+          if (state.holdHeadlessAdmission) await new Promise((resolve) => { state.releaseHeadlessAdmission = resolve })
           const id = 'headless-' + ++state.jobSequence
           const hold = /^Fixture (?:streaming|load) /.test(turn.prompt)
           const job = { id, pluginId: turn.pluginId, role: turn.role, prompt: turn.prompt, resume: turn.resume ?? id, status: hold ? 'running' : 'completed', text: hold ? '' : 'Fixture Bot reply: ' + turn.prompt }
@@ -918,13 +919,25 @@ async function verifyDualWorkspaces(browser, catalog) {
       const prompt = `Fixture streaming long ${kind} reply`
       const lastLine = `End of long ${kind} reply`
       await openTab('omp', role)
+      const composer = right.locator('.headless-bot-workspace__composer:visible')
+      const idleComposer = await composer.boundingBox()
+      await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.holdHeadlessAdmission = true })
       await send(prompt)
+      assert.deepEqual(await composer.boundingBox(), idleComposer, 'Starting a reply must not expand the composer')
+      assert.equal(await composer.getByRole('status').count(), 0)
+      await page.evaluate(() => {
+        const state = window.__AIO_PLUGIN_TEST__
+        state.holdHeadlessAdmission = false
+        state.releaseHeadlessAdmission()
+      })
+      await right.getByTestId('headless-bot-cancel').waitFor()
+      assert.deepEqual(await composer.boundingBox(), idleComposer, 'Waiting for a reply must not expand the composer')
+      assert.equal(await composer.getByRole('status').count(), 0)
       const body = Array.from({ length: 100 }, (_, i) => `Paragraph ${i + 1}`).join('\n\n')
       await emit(prompt, 'completed', body + '\n\n' + lastLine)
       const last = right.getByText(lastLine, { exact: true })
       await last.waitFor()
       const transcript = right.locator('.headless-bot-workspace__messages:visible')
-      const composer = right.locator('.headless-bot-workspace__composer:visible')
       const [messagesBox, composerBefore, lastBefore] = await Promise.all([
         transcript.boundingBox(), composer.boundingBox(), last.boundingBox(),
       ])

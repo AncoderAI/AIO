@@ -76,10 +76,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const providerName = choice === 'none' ? '' : role === 'bot' ? t(`bot.option.${choice}`) : PROVIDER_NAMES[choice]
   const ordinaryCopy = locale === 'zh-CN' ? {
     aria: '无头编程工作区', select: '选择编程智能体。', empty: `向 ${providerName} 发送任务。`, noProject: '请先打开项目。',
-    unavailable: `${providerName} 当前不可用。`, placeholder: `向 ${providerName} 提问…`, failed: '无头任务失败。', starting: '正在连接…', running: '已接收，正在等待回复…',
+    unavailable: `${providerName} 当前不可用。`, placeholder: `向 ${providerName} 提问…`, failed: '无头任务失败。',
   } : {
     aria: 'Headless coding workspace', select: 'Select a coding agent.', empty: `Send a task to ${providerName}.`, noProject: 'Open a project first.',
-    unavailable: `${providerName} is unavailable.`, placeholder: `Ask ${providerName}…`, failed: 'The headless task failed.', starting: 'Connecting…', running: 'Accepted, waiting for a reply…',
+    unavailable: `${providerName} is unavailable.`, placeholder: `Ask ${providerName}…`, failed: 'The headless task failed.',
   }
   const canSubmit = Boolean(key && available && window.prime?.headless?.run && scope?.draft.trim() && !busy)
 
@@ -192,7 +192,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     </div>
     <form className="headless-bot-workspace__composer" onSubmit={(event) => void submit(event)}>
       {scope?.error ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}
-      {busy ? <p className="headless-bot-workspace__status" role="status">{scope?.starting ? ordinaryCopy.starting : ordinaryCopy.running}</p> : null}
       {!projectId || !cwd ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.noProject') : ordinaryCopy.noProject}</p> : null}
       {!available && choice !== 'none' ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable}</p> : null}
       <textarea
