@@ -513,7 +513,8 @@ fn main() {
                     (async () => {
                         const liveProvider = LIVE_PROVIDER_NAME;
                         const expectedFolder = SMOKE_FOLDER_NAME;
-                        let testDrop = VERIFY_DROP;
+                        const verifyDrop = VERIFY_DROP;
+                        let testDrop = verifyDrop;
                         let passed = false;
                         let detail;
                         const timings = [];
@@ -526,6 +527,14 @@ fn main() {
                                 if (expectedFolder && document.querySelector('.title-toolbar__identity strong')?.textContent !== expectedFolder) {
                                     await new Promise((resolve) => setTimeout(resolve, 100));
                                     continue;
+                                }
+                                if (verifyDrop) {
+                                    const droppedProject = [...document.querySelectorAll('.auto-hide-panel--sidebar:not([inert]) .project-row__main')]
+                                        .find((row) => row.textContent.trim() === expectedFolder);
+                                    if (!droppedProject?.getClientRects().length) {
+                                        await new Promise((resolve) => setTimeout(resolve, 100));
+                                        continue;
+                                    }
                                 }
                                 if (document.title === 'AIO'
                                     && document.querySelector('#root .app-shell[data-ready="true"] .workbench__content')

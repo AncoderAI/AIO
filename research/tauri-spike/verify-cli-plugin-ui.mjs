@@ -191,6 +191,8 @@ async function openScenario(browser, plugins, projects, revealSidebar = true, se
   await page.goto(baseUrl)
   await page.locator('.app-shell[data-ready="true"]').waitFor()
   if (revealSidebar) {
+    const trigger = page.getByTestId('sidebar-hover-trigger')
+    if (await trigger.count() && !await page.locator('.sidebar').isVisible()) await trigger.hover()
     await page.locator('.sidebar').waitFor()
     await page.locator('.sidebar').hover()
   }
@@ -221,7 +223,7 @@ async function verifyOpenProjects(browser, catalog) {
   } finally {
     await page.close()
   }
-  const imports = await openScenario(browser, plugins, [])
+  const imports = await openScenario(browser, plugins, [], false)
   try {
     await imports.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'app:take-open-folder'))
     await imports.evaluate((projects) => {
@@ -230,6 +232,8 @@ async function verifyOpenProjects(browser, catalog) {
       for (const entry of state.listeners) entry.listener({ payload: { event: 'app:open-folder' } })
     }, projects)
     await imports.waitForFunction(() => document.querySelector('.sidebar .project-row.is-selected .project-row__main')?.textContent === 'Workspace 21')
+    await imports.locator('.sidebar .project-row__main').getByText('Workspace 21', { exact: true }).waitFor()
+    assert.equal(await imports.getByTestId('sidebar-hover-trigger').getAttribute('aria-expanded'), 'true')
     assert.equal(await imports.locator('.sidebar .project-row__main').first().textContent(), 'Workspace 21')
     await imports.getByRole('button', { name: 'Projects', exact: true }).click()
     await imports.getByRole('heading', { name: 'Workspace 21', exact: true }).waitFor()
@@ -251,6 +255,7 @@ async function verifyOpenProjects(browser, catalog) {
     await selection.reload()
     await selection.locator('.app-shell[data-ready="true"]').waitFor()
     assert.equal(await rows.count(), 1)
+    await selection.getByTestId('sidebar-hover-trigger').hover()
     await selection.getByRole('button', { name: 'Projects', exact: true }).click()
     const closedProject = selection.locator('.project-item__open').filter({ has: selection.getByRole('heading', { name: 'Workspace 1', exact: true }) })
     await closedProject.waitFor()

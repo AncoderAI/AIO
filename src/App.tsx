@@ -703,16 +703,20 @@ export default function App() {
           pending = false
           try {
             const project = await takeOpenFolder()
-            if (disposed || !project) continue
+            if (!project) continue
             pending = true
-            await selectProject(project, true)
+            // Taking a native folder request also registers it. Apply the
+            // registered project even if the event subscription was renewed.
+            const selected = selectProject(project, true)
+            if (autoHidePanels) setSidebarVisibility('manual')
+            await selected
           } catch (error) { if (!disposed) reportError(error) }
         }
       } finally { running = false }
     }
     const unsubscribe = onOpenFolder(() => { void drain() })
     return () => { disposed = true; unsubscribe() }
-  }, [workspaceReady, bridge, selectProject, reportError])
+  }, [workspaceReady, bridge, selectProject, reportError, autoHidePanels])
   const openWorktree = useCallback(async (worktree: GitWorktree) => {
     if (!bridge || !activeProject?.primaryFolder) return
     try {
