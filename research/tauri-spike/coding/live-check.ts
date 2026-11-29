@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rmdir } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { runClaude } from './claude'
@@ -35,14 +35,42 @@ async function smoke(executable: string, runner: typeof runCodex, marker: string
   }
 }
 
+async function verifyCodexWrites(executable: string) {
+  const cwd = await mkdtemp(join(tmpdir(), 'aio-codex-write-'))
+  const file = join(cwd, 'aio-write-probe.txt')
+  const marker = 'AIO-CODEX-WRITE-737'
+  const common = { executable, cwd, onDelta: () => undefined }
+  try {
+    const first = await runCodex({
+      ...common,
+      signal: AbortSignal.timeout(100_000),
+      prompt: 'Create aio-write-probe.txt in the current project with exactly this text: ' + marker,
+    })
+    assert.equal((await readFile(file, 'utf8')).trim(), marker)
+    const resumed = await runCodex({
+      ...common,
+      nativeId: first.nativeId,
+      signal: AbortSignal.timeout(100_000),
+      prompt: 'Edit the same file in the current project by appending -RESUMED to its contents.',
+    })
+    assert.equal(resumed.nativeId, first.nativeId)
+    assert.equal((await readFile(file, 'utf8')).trim(), marker + '-RESUMED')
+  } finally {
+    await rm(file, { force: true })
+    await rmdir(cwd)
+  }
+}
+
 void Promise.allSettled([
-  codex === '-' ? undefined : smoke(codex, runCodex, 'AIO-CODEX-MAGENTA-737'),
+  codex === '-' ? undefined : verifyCodexWrites(codex),
   claude === '-' ? undefined : smoke(claude, runClaude, 'AIO-CLAUDE-CYAN-514'),
 ]).then((results) => {
   for (const [index, result] of results.entries()) {
     const name = index === 0 ? 'Codex' : 'Claude Code'
     if ([codex, claude][index] === '-') continue
-    if (result.status === 'fulfilled') console.log(name + ': live first turn and native resume passed')
+    if (result.status === 'fulfilled') console.log(name + (index === 0
+      ? ': created and edited a project file across native resume'
+      : ': live first turn and native resume passed'))
     else {
       console.error(name + ': ' + String(result.reason).replace(/[\r\n\t]+/g, ' ').slice(0, 400))
       process.exitCode = 1

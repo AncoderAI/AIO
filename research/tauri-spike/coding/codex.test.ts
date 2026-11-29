@@ -25,11 +25,11 @@ const fakeServer = [
   "  } else if (frame.method === 'initialized') {",
   "  } else if (frame.method === 'thread/start') {",
   "    appendFileSync('events.log', 'thread/start\n')",
-  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== expectedSandbox) process.exit(10)",
+  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== 'workspace-write') process.exit(10)",
   "    send({ id: frame.id, result: { thread: { id: 'thread-new' } } })",
   "  } else if (frame.method === 'thread/resume') {",
   "    appendFileSync('events.log', 'thread/resume\n')",
-  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== expectedSandbox) process.exit(11)",
+  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== 'workspace-write') process.exit(11)",
   "    send({ id: frame.id, result: { thread: { id: frame.params.threadId } } })",
   "  } else if (frame.method === 'turn/start') {",
   "    appendFileSync('events.log', 'turn/start\n')",
@@ -37,9 +37,7 @@ const fakeServer = [
   "    threadId = frame.params.threadId",
   "    const policy = frame.params.sandboxPolicy",
   "    if (frame.params.approvalPolicy !== 'never' || policy.networkAccess !== false) process.exit(12)",
-  "    if (expectedSandbox === 'workspace-write') {",
-  "      if (policy.type !== 'workspaceWrite' || policy.writableRoots.length !== 1 || policy.writableRoots[0] !== frame.params.cwd || !policy.excludeTmpdirEnvVar || !policy.excludeSlashTmp) process.exit(17)",
-  "    } else if (policy.type !== 'readOnly') process.exit(12)",
+  "    if (policy.type !== 'workspaceWrite' || policy.writableRoots.length !== 1 || policy.writableRoots[0] !== frame.params.cwd || !policy.excludeTmpdirEnvVar || !policy.excludeSlashTmp) process.exit(17)",
   "    send({ id: frame.id, result: { turn: { id: 'turn-1' } } })",
   "    if (prompt === 'multiple-visible') {",
   "      send({ method: 'item/completed', params: { item: { id: 'first', type: 'agentMessage', text: 'first answer' }, threadId, turnId: 'turn-1' } })",
@@ -94,7 +92,7 @@ afterEach(async () => {
   }
 })
 
-async function fixture(expectedSandbox: 'read-only' | 'workspace-write' = 'read-only'): Promise<{ cwd: string; executable: string }> {
+async function fixture(): Promise<{ cwd: string; executable: string }> {
   const cwd = await mkdtemp(join(tmpdir(), 'aio-codex-adapter-'))
   fixtureDirectories.push(cwd)
   const script = fakeServer
@@ -103,7 +101,7 @@ async function fixture(expectedSandbox: 'read-only' | 'workspace-write' = 'read-
     .replaceAll("'thread/start" + String.fromCharCode(10) + "'", "'thread/start' + String.fromCharCode(10)")
     .replaceAll("'thread/resume" + String.fromCharCode(10) + "'", "'thread/resume' + String.fromCharCode(10)")
     .replaceAll("'turn/start" + String.fromCharCode(10) + "'", "'turn/start' + String.fromCharCode(10)")
-  await writeFile(join(cwd, 'app-server'), `const expectedSandbox = ${JSON.stringify(expectedSandbox)}\n${script}`, 'utf8')
+  await writeFile(join(cwd, 'app-server'), script, 'utf8')
   return { cwd, executable: process.execPath }
 }
 
@@ -136,7 +134,7 @@ describe('Codex app-server adapter', () => {
     } finally { await service.stopAll() }
   })
 
-  it('starts a read-only thread, rejects approval, and streams text', async () => {
+  it('starts a project-writable thread, rejects approval, and streams text', async () => {
     const { cwd, executable } = await fixture()
     const deltas: string[] = []
     const progress: string[] = []
@@ -154,7 +152,7 @@ describe('Codex app-server adapter', () => {
   })
 
   it.each([undefined, 'thread-existing'])('sets the project-only write policy on a Bot turn with resume %s', async (nativeId) => {
-    const { cwd, executable } = await fixture('workspace-write')
+    const { cwd, executable } = await fixture()
     const receipt = await runCodex({
       executable,
       cwd,

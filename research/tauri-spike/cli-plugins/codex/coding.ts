@@ -265,7 +265,6 @@ class CodexRpcClient {
 
   async openThread(turn: CodingTurn): Promise<string> {
     this.phase = 'thread'
-    const sandbox = turn.role === 'bot' ? 'workspace-write' : 'read-only'
     const result = await this.startupRequest(turn,
       turn.nativeId ? 'thread/resume' : 'thread/start',
       turn.nativeId
@@ -273,13 +272,13 @@ class CodexRpcClient {
             threadId: turn.nativeId,
             cwd: turn.cwd,
             approvalPolicy: 'never',
-            sandbox,
+            sandbox: 'workspace-write',
             excludeTurns: true,
           }
         : {
             cwd: turn.cwd,
             approvalPolicy: 'never',
-            sandbox,
+            sandbox: 'workspace-write',
             ephemeral: false,
           },
       REQUEST_TIMEOUT_MS,
@@ -324,13 +323,13 @@ class CodexRpcClient {
       threadId: nativeId,
       cwd: turn.cwd,
       approvalPolicy: 'never',
-      sandboxPolicy: turn.role === 'bot' ? {
+      sandboxPolicy: {
         type: 'workspaceWrite',
         writableRoots: [turn.cwd],
         networkAccess: false,
         excludeTmpdirEnvVar: true,
         excludeSlashTmp: true,
-      } : { type: 'readOnly', networkAccess: false },
+      },
       input: [{ type: 'text', text: turn.prompt, text_elements: [] }],
     }, REQUEST_TIMEOUT_MS)
     const turnId = readString(result, ['turn', 'id'])
