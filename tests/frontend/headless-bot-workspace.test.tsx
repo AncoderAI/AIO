@@ -98,7 +98,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(run).toHaveBeenCalledTimes(1)
     expect(container.textContent).toContain('Queued messages · 2')
     expect(container.querySelectorAll('footer button')).toHaveLength(1)
-    expect(container.querySelector('footer button')?.textContent).toBe('Stop')
+    expect(container.querySelector('footer button')?.getAttribute('aria-label')).toBe('Stop')
     const complete = async (index: number) => {
       const id = `job-claude-${index}`
       await act(async () => pending.get(id)!.result.resolve({
@@ -111,7 +111,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(run.mock.calls[2][0]).toMatchObject({ prompt: 'third', resume: 'resume-1' })
     await complete(2)
     expect(container.textContent).not.toContain('Queued messages')
-    expect(container.querySelector('footer button')?.textContent).toBe('Send')
+    expect(container.querySelector('footer button')?.getAttribute('aria-label')).toBe('Send')
   })
 
   it('keeps a queued follow-up available but pauses it when the user stops', async () => {

@@ -45,7 +45,7 @@ import { useStableCallback } from '@/hooks/useStableCallback'
 import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
-import { HARNESS_IDS, type CodingCliPluginAction, type CodingCliPluginStatus, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import { HARNESS_IDS, type CodingCliPluginAction, type CodingCliPluginStatus, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HeadlessSessionSummary, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -1029,6 +1029,40 @@ export default function App() {
   const [restoredTerminals, setRestoredTerminals] = useState<ReadonlySet<string>>(() => new Set())
   const [pendingTerminalRestores, setPendingTerminalRestores] = useState<ReadonlySet<string>>(() => new Set())
   const pendingRestoreRef = useRef(new Set<string>())
+  const [headlessHistory, setHeadlessHistory] = useState<Record<string, HeadlessSessionSummary[]>>({})
+  const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
+  const historyOpenRequest = useRef(0)
+  useEffect(() => {
+    const headless = bridge?.headless
+    if (!headless?.listSessions || !dualWorkspaceEnabled || !workspaceReady || !sessionHistoryExpanded || !activeProjectId) return
+    let current = true
+    let revision = 0
+    const refresh = () => {
+      const request = ++revision
+      void headless.listSessions?.(activeProjectId).then((entries) => {
+        if (current && request === revision) setHeadlessHistory((previous) => ({ ...previous, [activeProjectId]: entries }))
+      }).catch((error) => { if (current && request === revision) reportError(error) })
+    }
+    refresh()
+    const off = headless.onEvent((job) => { if (job.status !== 'running') refresh() })
+    return () => { current = false; off() }
+  }, [activeProjectId, bridge, dualWorkspaceEnabled, reportError, sessionHistoryExpanded, workspaceReady])
+  const openHeadlessHistory = useStableCallback(async (summary: HeadlessSessionSummary) => {
+    const project = projects.find(({ id }) => id === summary.projectId)
+    if (!project || !bridge?.headless?.readSession) return
+    const request = ++historyOpenRequest.current
+    const generation = workspace.workspaceRef.current.generation
+    try {
+      const restored = await bridge.headless.readSession(project.id, summary.id)
+      if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
+      if (!restored) throw new Error(t('app.toast.referencedSessionUnavailable'))
+      if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
+      headlessTabsRef.current?.restoreSession(restored, workspace.workspaceRef.current.cwd ?? project.primaryFolder)
+      setHeadlessPaneCollapsed(false)
+      setGitGraphOpen(false)
+      setView('session')
+    } catch (error) { if (historyOpenRequest.current === request) reportError(error) }
+  })
   useEffect(() => {
     if (!codingSelectorAvailable || !bridge?.terminal.listRestorable || !workspaceReady || !sessionHistoryExpanded || !activeProjectId) return
     let cancelled = false
@@ -1220,7 +1254,7 @@ export default function App() {
         providers={provider.catalog?.providers ?? EMPTY_PROVIDERS}
       /> : null}
     </div>
-    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
+    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
       <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} /></Suspense>
@@ -1265,13 +1299,16 @@ export default function App() {
                   projectId={activeProject?.id}
                   cwd={activeCwd}
                   cliPlugins={registry ? cliPlugins : undefined}
+                  onActiveHistoryChange={setActiveHeadlessHistoryId}
+                  legacyTitle={activeSession?.title}
                   legacy={(visible, controls) => <>
                     {changesCard ? <div className="conversation-top-notice">{changesCard}</div> : null}
                     {workspace.activeSessionId ? ordinaryConversation(controls) : null}
                     <HeadlessBotWorkspace
                       projectId={activeProject?.id}
                       cwd={activeCwd}
-                      choice="omp"
+                      choice="none"
+                      showEmpty={false}
                       botPicker={controls}
                       available={!registry || ompReady}
                       visible={visible && !workspace.activeSessionId}

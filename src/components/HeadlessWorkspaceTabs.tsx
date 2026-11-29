@@ -1,8 +1,9 @@
-import { Bot, Cpu, X } from 'lucide-react'
+import { Bot, SquareTerminal, X } from 'lucide-react'
 import { forwardRef, useCallback, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import { useI18n } from '@/lib/i18n'
-import type { CodingCliPluginStatus, MessageEnterAction, TerminalAgent } from '@/types/api'
+import { MenuSelect } from './ui'
+import type { CodingCliPluginStatus, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
 interface HeadlessWorkspaceTab {
@@ -13,6 +14,8 @@ interface HeadlessWorkspaceTab {
   role?: 'bot'
   ordinal: number
   running: boolean
+  initialSession?: HeadlessSession
+  resume?: string
 }
 
 interface TabScope {
@@ -23,6 +26,7 @@ interface TabScope {
 export interface HeadlessWorkspaceTabsHandle {
   openTab(provider: TerminalAgent, role?: 'bot'): void
   showConversation(projectId?: string, cwd?: string): void
+  restoreSession(session: HeadlessSession, projectCwd: string): void
 }
 
 const LEGACY_ID = 'conversation'
@@ -37,9 +41,11 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   cwd?: string
   cliPlugins?: CodingCliPluginStatus[]
   legacy(visible: boolean, controls: ReactNode): ReactNode
+  legacyTitle?: string
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, cliPlugins, legacy, messageEnterAction }, forwardedRef) {
-  const { locale } = useI18n()
+  onActiveHistoryChange?(id?: string): void
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange }, forwardedRef) {
+  const { locale, t } = useI18n()
   const [scopes, setScopes] = useState<Record<string, TabScope>>({})
   const sequence = useRef(0)
   const workspaceRefs = useRef(new Map<string, HeadlessBotWorkspaceHandle>())
@@ -77,7 +83,30 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     setScopes((current) => ({ ...current, [targetScope]: { ...(current[targetScope] ?? { tabs: [] }), activeId: LEGACY_ID } }))
   }, [cwd, projectId])
 
-  useImperativeHandle(forwardedRef, () => ({ openTab, showConversation }), [openTab, showConversation])
+  const restoreSession = useCallback((session: HeadlessSession, projectCwd: string) => {
+    const key = scopeKey(session.projectId, projectCwd)!
+    setScopes((current) => {
+      const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
+      const existing = scope.tabs.find((tab) => tab.initialSession?.id === session.id || (
+        session.resume && tab.resume === session.resume && tab.provider === session.pluginId && tab.role === session.role
+      ))
+      if (existing) return { ...current, [key]: { ...scope, activeId: existing.id } }
+      const tab: HeadlessWorkspaceTab = {
+        id: `history-${session.id}`,
+        projectId: session.projectId,
+        cwd: session.cwd,
+        provider: session.pluginId,
+        role: session.role,
+        ordinal: 0,
+        running: false,
+        initialSession: session,
+        resume: session.resume,
+      }
+      return { ...current, [key]: { tabs: [...scope.tabs, tab], activeId: tab.id } }
+    })
+  }, [])
+
+  useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession }), [openTab, showConversation, restoreSession])
 
   const select = (id: string) => {
     if (!currentScope) return
@@ -113,28 +142,41 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const plugin = status(provider)
     return Boolean(cliPlugins && (!plugin?.installed || !plugin.enabled || !plugin.compatible || !plugin.ready))
   }
-  const tabName = (tab: HeadlessWorkspaceTab) => `${PROVIDER_NAMES[tab.provider]}${tab.role ? ' Bot' : ''} ${tab.ordinal}`
+  const tabName = (tab: HeadlessWorkspaceTab) => tab.initialSession?.title ?? `${PROVIDER_NAMES[tab.provider]}${tab.role ? ' Bot' : ''} ${tab.ordinal}`
   const allTabs = Object.entries(scopes).flatMap(([scope, value]) => value.tabs.map((tab) => ({ scope, tab })))
 
   useLayoutEffect(() => {
     activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }, [currentScope, visibleScope.activeId, visibleScope.tabs.length])
+  const activeHistoryId = visibleScope.tabs.find((tab) => tab.id === visibleScope.activeId)?.initialSession?.id
+  useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
 
+  const selectedTab = visibleScope.tabs.find((tab) => tab.id === visibleScope.activeId)
+  const menuOptions = (bot: boolean) => (['omp', 'claude', 'codex'] as const).map((provider) => ({
+    value: provider,
+    label: bot ? t(`bot.option.${provider}`) : PROVIDER_NAMES[provider],
+    disabled: optionDisabled(provider),
+    hint: optionDisabled(provider) ? copy.unavailable : undefined,
+  }))
   const creationMenus = <div className="headless-workspace-tabs__menus">
-      <label className="headless-workspace-tabs__new"><Cpu size={13} /><span className="sr-only">{copy.ordinary}</span><select data-testid="headless-new-runtime" value="" disabled={!currentScope} onChange={(event) => { const provider = event.target.value as TerminalAgent; if (provider) openTab(provider); event.target.value = '' }}><option value="">+</option>{(['omp', 'claude', 'codex'] as const).map((provider) => <option value={provider} disabled={optionDisabled(provider)} key={provider}>{PROVIDER_NAMES[provider]}{optionDisabled(provider) ? ` (${copy.unavailable})` : ''}</option>)}</select></label>
-      <label className="headless-workspace-tabs__new"><Bot size={13} /><span className="sr-only">{copy.bot}</span><select data-testid="headless-new-bot" value="" disabled={!currentScope} onChange={(event) => { const provider = event.target.value as TerminalAgent; if (provider) openTab(provider, 'bot'); event.target.value = '' }}><option value="">+</option>{(['omp', 'claude', 'codex'] as const).map((provider) => <option value={provider} disabled={optionDisabled(provider)} key={provider}>{PROVIDER_NAMES[provider]} Bot{optionDisabled(provider) ? ` (${copy.unavailable})` : ''}</option>)}</select></label>
+    <div data-testid="headless-new-runtime"><MenuSelect compact label={copy.ordinary} icon={<SquareTerminal size={13} />}
+      value={selectedTab?.role ? '' : selectedTab?.provider ?? ''} valueLabel={selectedTab && !selectedTab.role ? PROVIDER_NAMES[selectedTab.provider] : 'CLI'}
+      disabled={!currentScope} groups={[{ key: 'runtime', options: menuOptions(false) }]} onChange={(value) => openTab(value as TerminalAgent)} /></div>
+    <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
+      value={selectedTab?.role ? selectedTab.provider : ''} valueLabel={selectedTab?.role ? t(`bot.option.${selectedTab.provider}`) : t('bot.option.none')}
+      disabled={!currentScope} groups={[{ key: 'bot', options: menuOptions(true) }]} onChange={(value) => openTab(value as TerminalAgent, 'bot')} /></div>
   </div>
 
   return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs">
-    <header className="headless-workspace-tabs__bar">
+    {legacyTitle || visibleScope.tabs.length ? <header className="headless-workspace-tabs__bar">
       <div className="headless-workspace-tabs__list" role="tablist" aria-label={copy.conversation}>
-        <button ref={visibleScope.activeId === LEGACY_ID ? activeTabRef : undefined} type="button" role="tab" aria-selected={visibleScope.activeId === LEGACY_ID} className={visibleScope.activeId === LEGACY_ID ? 'is-active' : ''} onClick={() => select(LEGACY_ID)}>OMP</button>
+        {legacyTitle ? <button ref={visibleScope.activeId === LEGACY_ID ? activeTabRef : undefined} type="button" role="tab" aria-selected={visibleScope.activeId === LEGACY_ID} className={visibleScope.activeId === LEGACY_ID ? 'is-active' : ''} onClick={() => select(LEGACY_ID)}>{legacyTitle}</button> : null}
         {visibleScope.tabs.map((tab) => <div className={visibleScope.activeId === tab.id ? 'headless-workspace-tab is-active' : 'headless-workspace-tab'} key={tab.id} data-provider={tab.provider} data-role={tab.role ?? 'ordinary'}>
           <button ref={visibleScope.activeId === tab.id ? activeTabRef : undefined} type="button" role="tab" aria-label={tabName(tab)} aria-selected={visibleScope.activeId === tab.id} onClick={() => select(tab.id)}>{tabName(tab)}{tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}</button>
           <button type="button" className="headless-workspace-tab__close" aria-label={(tab.running ? copy.cancelClose : copy.close).replace('{name}', tabName(tab))} onClick={() => void close(currentScope!, tab.id)}><X size={12} /></button>
         </div>)}
       </div>
-    </header>
+    </header> : null}
     <div className="headless-workspace-tabs__pages">
       <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={visibleScope.activeId !== LEGACY_ID}>{legacy(visibleScope.activeId === LEGACY_ID, creationMenus)}</div>
       {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} hidden={scope !== currentScope || visibleScope.activeId !== tab.id} key={`${scope}:${tab.id}`}>
@@ -145,6 +187,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           choice={tab.provider}
           role={tab.role ?? 'ordinary'}
           botPicker={creationMenus}
+          initialSession={tab.initialSession}
+          onResumeChange={(resume) => setScopes((current) => {
+            const stored = current[scope]
+            if (!stored) return current
+            return { ...current, [scope]: { ...stored, tabs: stored.tabs.map((item) => item.id === tab.id ? { ...item, resume } : item) } }
+          })}
           available={!optionDisabled(tab.provider)}
           messageEnterAction={messageEnterAction}
           visible={scope === currentScope && visibleScope.activeId === tab.id}

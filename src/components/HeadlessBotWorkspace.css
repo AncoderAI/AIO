@@ -6,11 +6,10 @@
 .headless-bot-message.is-user > p { width: fit-content; max-width: min(92%, 680px); margin: 0; padding: 8px 11px; border-radius: 8px; background: var(--surface-hover); white-space: pre-wrap; }
 .headless-bot-message .markdown-body { color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
 .headless-bot-workspace__empty { max-width: 460px; margin: 18vh auto 0; color: var(--text-tertiary); text-align: center; font-size: 12px; }
-.headless-bot-workspace__composer { flex: 0 0 auto; margin: 10px 14px 14px; padding: 10px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface-raised); }
-.headless-bot-workspace__composer textarea { width: 100%; min-height: 62px; resize: none; border: 0; outline: 0; color: var(--text); background: transparent; line-height: 1.45; }
-.headless-bot-workspace__composer footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+.headless-bot-workspace__composer footer { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 8px; }
 .headless-bot-workspace__composer footer > div { min-width: 0; display: flex; align-items: center; gap: 8px; }
 .headless-bot-workspace__queued { overflow: hidden; color: var(--text-tertiary); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+.headless-bot-workspace__stop { color: var(--danger); }
 .headless-bot-workspace__hint, .headless-bot-workspace__error { margin: 0 0 7px; font-size: 10.5px; }
 .headless-bot-workspace__hint { color: var(--text-tertiary); }
 .headless-bot-workspace__error { color: var(--danger); }

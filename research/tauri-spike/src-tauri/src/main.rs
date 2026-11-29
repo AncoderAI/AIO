@@ -640,8 +640,10 @@ fn main() {
                                             const headlessTabs = await waitForDual(() => headless.querySelector('[data-testid="headless-workspace-tabs"]'), 'Headless workspace tabs are missing');
                                             const createHeadlessTab = async (pluginId, role, prompt) => {
                                                 const menu = headlessTabs.querySelector('[data-testid="' + (role === 'bot' ? 'headless-new-bot' : 'headless-new-runtime') + '"]');
-                                                menu.value = pluginId;
-                                                menu.dispatchEvent(new Event('change', { bubbles: true }));
+                                                menu.querySelector('button').click();
+                                                const name = ({ omp: 'OMP', claude: 'Claude Code', codex: 'Codex' })[pluginId] + (role === 'bot' ? ' Bot' : '');
+                                                const option = await waitForDual(() => [...menu.querySelectorAll('[role="menuitemradio"]')].find((button) => button.textContent.trim() === name), 'Headless CLI choice is missing');
+                                                option.click();
                                                 await waitForDual(() => headlessTabs.querySelector('.headless-workspace-tab[data-provider="' + pluginId + '"][data-role="' + role + '"]'), 'Headless tab was not created for ' + pluginId + ' ' + role);
                                                 const page = await waitForDual(() => [...headlessTabs.querySelectorAll('[data-headless-tab]')].find((candidate) => !candidate.hidden
                                                     && candidate.querySelector('[data-testid="headless-bot-workspace"][data-choice="' + pluginId + '"][data-role="' + role + '"]')), 'Headless tab page is missing');
@@ -657,6 +659,12 @@ fn main() {
                                                 throw new Error('Two independent Claude headless tabs were not retained');
                                             }
                                             await createHeadlessTab('codex', 'bot', 'AIO right Codex Bot tab');
+                                            const history = await window.prime.headless.listSessions(project.id);
+                                            const claudeHistory = history.find((entry) => entry.title === 'AIO right Claude tab one');
+                                            const savedClaude = claudeHistory ? await window.prime.headless.readSession(project.id, claudeHistory.id) : null;
+                                            if (!savedClaude?.resume || !savedClaude.messages.some((message) => message.role === 'assistant' && message.text.includes('AIO right Claude tab one'))) {
+                                                throw new Error('Headless history did not restore the Claude transcript and resume identity');
+                                            }
                                             const interactiveRuntimeIds = (await window.prime.agent.list()).map((runtime) => runtime.runtimeId).sort().join(',');
                                             for (const pluginId of ['omp', 'claude', 'codex']) {
                                                 const options = { pluginId, projectId: project.id, cwd: project.primaryFolder, prompt: 'AIO smoke wait for cancel' };

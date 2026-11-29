@@ -160,6 +160,8 @@ async function installBridge(page, fixture) {
           return job
         }
         case 'headless:get': return state.jobs[args[0]]
+        case 'headless:list-sessions': return (window.__AIO_SAVED_HISTORY__ ?? []).filter(({ projectId }) => projectId === args[0])
+        case 'headless:read-session': return (window.__AIO_SAVED_HISTORY__ ?? []).find(({ projectId, id }) => projectId === args[0] && id === args[1]) ?? null
         case 'headless:cancel': {
           const job = state.jobs[args[0]]
           if (!job || job.status !== 'running') return false
@@ -706,6 +708,13 @@ async function verifyToolbarPanelToggles(browser, catalog) {
   console.log('Tauri toolbar keeps the sidebar open after startup and toggles the inspector')
 }
 
+async function chooseHeadless(container, id, role) {
+  const names = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
+  const menu = container.getByTestId(role === 'bot' ? 'headless-new-bot' : 'headless-new-runtime')
+  await menu.getByRole('button').click()
+  await menu.getByRole('menuitemradio', { name: names[id] + (role === 'bot' ? ' Bot' : ''), exact: true }).click()
+}
+
 async function verifyDualWorkspaces(browser, catalog) {
   const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
   const page = await openScenario(browser, plugins, undefined, false, { showFileChangesPopup: true })
@@ -743,7 +752,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert.equal(await card.count(), 0)
     await assertBottomDock(left, '.terminal-workspace-input')
     await assertBottomDock(right, '.headless-bot-workspace__composer:visible')
-    assert.equal(await right.getByRole('tab', { selected: true }).textContent(), 'OMP')
+    assert.equal(await right.getByRole('tab').count(), 0)
     assert.equal(await right.locator('.headless-bot-workspace__empty, .composer__controls').count(), 0)
     const scheduler = page.locator('.sidebar-rail').getByTestId('workbench-scheduled-task')
     const centerX = ({ x, width }) => x + width / 2
@@ -773,13 +782,18 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert.equal(await reveal.getAttribute('aria-expanded'), 'true', 'Moving horizontally into the panel must keep it open')
     await page.mouse.move(headlessBox.x + headlessBox.width / 2, headlessBox.y + headlessBox.height / 2)
     await page.waitForFunction(() => document.querySelector('[data-testid="sidebar-hover-trigger"]')?.getAttribute('aria-expanded') === 'false')
+    assert.equal(await right.getByTestId('headless-bot-input').isDisabled(), true)
+    await chooseHeadless(right, 'omp')
     const defaultOmpInput = right.getByTestId('headless-bot-input')
-    const [tabsBox, transcriptBox, inputDockBox] = await Promise.all([
+    const [tabsBox, transcriptBox, inputDockBox, terminalComposerBox] = await Promise.all([
       right.locator('.headless-workspace-tabs__bar').boundingBox(),
       right.locator('.headless-bot-workspace__messages:visible').boundingBox(),
       right.locator('.headless-bot-workspace__composer:visible').boundingBox(),
+      left.locator('.terminal-workspace-input').boundingBox(),
     ])
-    assert(tabsBox && transcriptBox && inputDockBox)
+    assert(tabsBox && transcriptBox && inputDockBox && terminalComposerBox)
+    assert.equal(inputDockBox.height, terminalComposerBox.height)
+    assert.equal(inputDockBox.y, terminalComposerBox.y)
     assert(transcriptBox.y + transcriptBox.height <= tabsBox.y + 1)
     assert(tabsBox.y + tabsBox.height <= inputDockBox.y + 1, 'Session tabs belong immediately above the input')
     const footer = right.locator('.headless-bot-workspace__composer footer:visible')
@@ -877,7 +891,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     const rightInput = right.locator('[data-testid="headless-bot-input"]:visible')
     const currentTab = right.getByRole('tab', { selected: true })
     const openTab = async (id, role) => {
-      await rightTabs.getByTestId(role === 'bot' ? 'headless-new-bot' : 'headless-new-runtime').selectOption(id)
+      await chooseHeadless(rightTabs, id, role)
       await rightInput.waitFor()
       return (await currentTab.textContent()).trim()
     }
@@ -922,12 +936,12 @@ async function verifyDualWorkspaces(browser, catalog) {
     await selectTab(names.get(codex))
     await rightInput.fill('Codex follow-up draft')
     const activeComposer = right.locator('.headless-bot-workspace__composer:visible')
-    assert.equal(await activeComposer.getByRole('button').count(), 1)
+    assert.equal(await activeComposer.getByRole('button', { name: /^(Send|Stop)$/ }).count(), 1)
     assert.equal(await activeComposer.getByRole('button', { name: 'Send', exact: true }).isEnabled(), true)
     await rightInput.press('Enter')
     assert.equal(await rightInput.inputValue(), '')
     await activeComposer.getByText('Queued messages · 1', { exact: true }).waitFor()
-    assert.equal(await activeComposer.getByRole('button').count(), 1)
+    assert.equal(await activeComposer.getByRole('button', { name: /^(Send|Stop)$/ }).count(), 1)
     await activeComposer.getByRole('button', { name: 'Stop', exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
       channel === 'headless:start' && args[0]?.prompt === 'Codex follow-up draft')), false)
@@ -1022,11 +1036,37 @@ async function verifyDualWorkspaces(browser, catalog) {
     await page.locator('.sidebar .project-row__main').getByText('Second project', { exact: true }).click()
     await page.locator('.title-toolbar__identity strong').getByText('Second project', { exact: true }).waitFor()
     assert.equal(await leftInput.inputValue(), '')
-    assert.equal(await right.getByRole('tab').count(), 1, 'New project must not inherit the previous tabs')
+    assert.equal(await right.getByRole('tab').count(), 0, 'New project must not inherit the previous tabs')
     await page.locator('.sidebar .project-row__main').getByText('First project', { exact: true }).click()
     await right.getByRole('tab', { name: stable, exact: true }).waitFor()
     await selectTab(stable)
     assert.equal(await rightInput.inputValue(), 'Independent right draft')
+    await page.addInitScript(() => {
+      window.__AIO_SAVED_HISTORY__ = ['omp', 'claude', 'codex'].map((pluginId) => ({
+        id: 'history-' + pluginId,
+        projectId: 'project-one',
+        cwd: 'C:\\fixtures\\first',
+        pluginId,
+        title: 'Saved ' + pluginId + ' task',
+        updatedAt: '2026-11-29T00:00:00.000Z',
+        resume: 'resume-' + pluginId,
+        messages: [{ role: 'user', text: 'Earlier question' }, { role: 'assistant', text: 'Earlier answer from ' + pluginId }],
+      }))
+    })
+    await page.reload()
+    await page.locator('.app-shell[data-ready="true"]').waitFor()
+    await page.getByTestId('sidebar-hover-trigger').hover()
+    const projectGroup = page.locator('.project-group').filter({ has: page.getByRole('button', { name: 'First project', exact: true }) })
+    const expand = projectGroup.locator('.project-row__collapse')
+    if (await expand.getAttribute('aria-expanded') !== 'true') await expand.click()
+    for (const provider of plugins) {
+      const title = 'Saved ' + provider.id + ' task'
+      await projectGroup.getByText(title, { exact: true }).click()
+      await right.getByText('Earlier answer from ' + provider.id, { exact: true }).waitFor()
+      await send('Continue from ' + provider.id)
+      await waitForCall('headless:start', { pluginId: provider.id, resume: 'resume-' + provider.id, prompt: 'Continue from ' + provider.id })
+      await page.getByTestId('sidebar-hover-trigger').hover()
+    }
     console.log('Dual workspaces: repeated PTYs, six headless routes, parallel streams, resume, cancellation, folding and project isolation verified')
   } finally {
     await page.close()
@@ -1046,8 +1086,7 @@ async function verifyDualTyping(browser, catalog) {
     try {
       const tabNames = []
       for (let index = 0; index < Math.max(1, count); index++) {
-        const toggle = index % 2 ? 'headless-new-bot' : 'headless-new-runtime'
-        await right.getByTestId(toggle).selectOption(catalog[index % catalog.length].id)
+        await chooseHeadless(right, catalog[index % catalog.length].id, index % 2 ? 'bot' : undefined)
         tabNames.push((await right.getByRole('tab', { selected: true }).textContent()).trim())
         if (count) {
           await input.fill('Fixture load ' + index)
@@ -1126,9 +1165,10 @@ async function verifyDualPluginIsolation(browser, catalog) {
           channel === 'terminal:create' && args[0]?.agent === id), plugin.id)
         for (const selector of ['headless-new-runtime', 'headless-new-bot']) {
           const menu = right.getByTestId(selector)
-          const unavailable = await menu.locator(`option[value="${missing.id}"]`).evaluate((option) => option.disabled)
+          await menu.getByRole('button').click()
+          const unavailable = await menu.getByRole('menuitemradio', { name: new RegExp('^' + missing.name) }).isDisabled()
           assert.equal(unavailable, true, `${missing.id} must be unavailable in ${selector} (${installed ? 'disabled' : 'uninstalled'})`)
-          await menu.selectOption(plugin.id)
+          await menu.getByRole('menuitemradio', { name: plugin.name + (selector === 'headless-new-bot' ? ' Bot' : ''), exact: true }).click()
           const input = right.getByTestId('headless-bot-input')
           const prompt = 'Available ' + plugin.id + ' ' + selector
           await input.fill(prompt)
