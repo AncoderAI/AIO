@@ -90,6 +90,43 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('')
   })
 
+  it('sends follow-ups from the same button in order, reusing each completed turn’s resume token', async () => {
+    await render()
+    await typeAndSend('first')
+    await typeAndSend('second')
+    await typeAndSend('third')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('Queued messages · 2')
+    expect(container.querySelectorAll('footer button')).toHaveLength(1)
+    expect(container.querySelector('footer button')?.textContent).toBe('Stop')
+    const complete = async (index: number) => {
+      const id = `job-claude-${index}`
+      await act(async () => pending.get(id)!.result.resolve({
+        id, pluginId: 'claude', status: 'completed', text: 'done', resume: `resume-${index}`,
+      }))
+    }
+    await complete(0)
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'second', resume: 'resume-0' })
+    await complete(1)
+    expect(run.mock.calls[2][0]).toMatchObject({ prompt: 'third', resume: 'resume-1' })
+    await complete(2)
+    expect(container.textContent).not.toContain('Queued messages')
+    expect(container.querySelector('footer button')?.textContent).toBe('Send')
+  })
+
+  it('keeps a queued follow-up available but pauses it when the user stops', async () => {
+    await render()
+    await typeAndSend('first')
+    await typeAndSend('queued')
+    const task = pending.get('job-claude-0')!
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="headless-bot-cancel"]')!.click())
+    await act(async () => task.result.resolve({ id: 'job-claude-0', pluginId: 'claude', status: 'cancelled', text: '' }))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('Queued messages · 1')
+    await act(async () => container.querySelector<HTMLButtonElement>('footer button')!.click())
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'queued' })
+  })
+
   it('keeps late stream events inside the provider scope that started them', async () => {
     await render()
     await typeAndSend('claude task')
