@@ -43,6 +43,9 @@ describe('DualWorkspace', () => {
       />
     }
     await act(async () => root.render(<I18nProvider preference="en"><Harness /></I18nProvider>))
+    expect(container.querySelector('[data-workspace-pane="headless"] header strong')?.textContent).toBe('Bot workspace')
+    const botToggle = container.querySelector<HTMLButtonElement>('[data-testid="toggle-headless-workspace"]')!
+    expect(botToggle.getAttribute('aria-label')).toBe('Collapse Bot workspace')
     const terminalDraft = container.querySelector<HTMLInputElement>('[data-testid="terminal-draft"]')!
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(terminalDraft, 'terminal text')
@@ -55,6 +58,7 @@ describe('DualWorkspace', () => {
     expect(container.querySelector<HTMLInputElement>('[data-testid="terminal-draft"]')?.value).toBe('terminal text')
 
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="toggle-headless-workspace"]')!.click())
+    expect(botToggle.getAttribute('aria-label')).toBe('Expand Bot workspace')
     expect(container.querySelector('[data-workspace-pane="headless"] [hidden]')).not.toBeNull()
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="toggle-terminal-workspace"]')!.click())
     expect(container.querySelector('[data-testid="dual-workspace"]')?.getAttribute('data-terminal-collapsed')).toBe('true')
