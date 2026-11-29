@@ -891,6 +891,36 @@ async function verifyDualWorkspaces(browser, catalog) {
     await page.getByTestId('toggle-headless-workspace').click()
     await right.getByText('Fixture completed while folded', { exact: true }).waitFor()
     await assertBottomDock(right, '.headless-bot-workspace__composer:visible')
+    for (const role of [undefined, 'bot']) {
+      const kind = role ?? 'ordinary'
+      const prompt = `Fixture streaming long ${kind} reply`
+      const lastLine = `End of long ${kind} reply`
+      await openTab('omp', role)
+      await send(prompt)
+      const body = Array.from({ length: 100 }, (_, i) => `Paragraph ${i + 1}`).join('\n\n')
+      await emit(prompt, 'completed', body + '\n\n' + lastLine)
+      const last = right.getByText(lastLine, { exact: true })
+      await last.waitFor()
+      const transcript = right.locator('.headless-bot-workspace__messages:visible')
+      const composer = right.locator('.headless-bot-workspace__composer:visible')
+      const [messagesBox, composerBefore, lastBefore] = await Promise.all([
+        transcript.boundingBox(), composer.boundingBox(), last.boundingBox(),
+      ])
+      assert(messagesBox && composerBefore && lastBefore)
+      assert.equal(await transcript.evaluate((element) => getComputedStyle(element).overflowY), 'auto')
+      assert(lastBefore.y > messagesBox.y + messagesBox.height, 'The reply must exceed the visible page')
+      await page.mouse.move(messagesBox.x + messagesBox.width / 2, messagesBox.y + messagesBox.height / 2)
+      await page.mouse.wheel(0, 8000)
+      await page.waitForFunction((text) => {
+        const messages = document.querySelector('.headless-bot-workspace__messages')
+        const end = [...(messages?.querySelectorAll('p') ?? [])].find((paragraph) => paragraph.textContent === text)
+        if (!messages || !end || messages.scrollTop <= 0) return false
+        const clip = messages.getBoundingClientRect()
+        const line = end.getBoundingClientRect()
+        return line.top >= clip.top && line.bottom <= clip.bottom
+      }, lastLine)
+      assert.deepEqual(await composer.boundingBox(), composerBefore, 'Scrolling a reply must keep its composer fixed')
+    }
     await selectTab(stable)
     assert.equal(await rightInput.inputValue(), 'Independent right draft')
     assert.equal(await terminalCount(), launches, 'Right pane must not create PTYs')
