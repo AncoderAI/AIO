@@ -134,7 +134,9 @@ async function installBridge(page, fixture) {
         case 'sessions:list': return []
         case 'long-run:get': case 'skill-runs:get': return null
         case 'updates:get-state': return { phase: 'unsupported' }
-        case 'git:status': return { isRepo: false, files: [] }
+        case 'git:status': return state.settings.showFileChangesPopup
+          ? { isRepo: true, files: [{ path: 'readme.md', status: 'M', staged: false, additions: 2, deletions: 1 }] }
+          : { isRepo: false, files: [] }
         case 'browser:state': return { tabs: [], selectedTabId: null }
         case 'plugins:list': return { skills: [], warnings: [] }
         case 'providers:catalog': return { primeVersion: 'test', refreshedAt: new Date().toISOString(), models: [], providers: [] }
@@ -701,7 +703,7 @@ async function verifyToolbarPanelToggles(browser, catalog) {
 
 async function verifyDualWorkspaces(browser, catalog) {
   const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
-  const page = await openScenario(browser, plugins, undefined, false)
+  const page = await openScenario(browser, plugins, undefined, false, { showFileChangesPopup: true })
   const left = page.locator('[data-workspace-pane="terminal"]')
   const right = page.locator('[data-workspace-pane="headless"]')
   const leftInput = left.getByTestId('terminal-workspace-draft')
@@ -728,6 +730,12 @@ async function verifyDualWorkspaces(browser, catalog) {
     await page.getByTestId('dual-workspace').waitFor()
     const [terminalBox, headlessBox] = await Promise.all([left.boundingBox(), right.boundingBox()])
     assert(terminalBox && headlessBox && headlessBox.x > terminalBox.x, 'Workspaces should be side by side')
+    const card = right.locator('.conversation-top-notice .changes-card')
+    await card.waitFor()
+    const [cardBox, bodyBox] = await Promise.all([card.boundingBox(), right.locator('.conversation-body').boundingBox()])
+    assert(cardBox && bodyBox && cardBox.y + cardBox.height <= bodyBox.y, 'Changes notice belongs above the conversation')
+    await card.getByRole('button', { name: 'Dismiss file changes' }).click()
+    assert.equal(await card.count(), 0)
     await assertBottomDock(left, '.terminal-workspace-input')
     await assertBottomDock(right, '.conversation-bottom-dock:visible')
     const legacyInput = right.locator('.composer textarea:visible')

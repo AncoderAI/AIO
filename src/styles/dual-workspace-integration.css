@@ -1,6 +1,8 @@
 .dual-workspace-viewport { display: flex; min-width: 0; min-height: 0; flex: 1; }
 .dual-workspace-viewport[hidden] { display: none; }
 .headless-workspace-tabs__page > .conversation-pane { min-height: 0; }
+.conversation-top-notice { flex: 0 0 auto; margin: 9px clamp(9px, 2cqi, 24px) 0; }
+.conversation-top-notice .changes-card { margin: 0; }
 .dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer:not([hidden]) { flex: 1 1 0; }
 .dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer > .resize-handle--horizontal { display: none; }
 .dual-workspace-viewport .terminal-workspace-input { flex: 0 0 auto; margin-top: auto; }
