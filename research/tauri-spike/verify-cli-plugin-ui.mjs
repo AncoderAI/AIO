@@ -882,6 +882,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     }
     const launches = await terminalCount()
     await left.getByRole('tab', { name: /Codex_Bot/ }).locator('.terminal-live-dot.is-connected').waitFor()
+    assert.equal(await left.locator('.terminal-drawer:visible .terminal-actions button').count(), 1)
     await leftInput.fill('Left Codex Bot command')
     await left.getByRole('button', { name: 'Send to terminal', exact: true }).click()
     await page.waitForFunction((id) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>

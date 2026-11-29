@@ -35,6 +35,7 @@ interface TerminalDrawerProps {
   maxHeight: number
   defaultHeight: number
   preserveInputFocus?: boolean
+  showPaneActions?: boolean
   launches?: TerminalLaunchRequest[]
   onLaunchesConsumed(ids: string[]): void
   onActiveAgentChange?(agent?: TerminalAgent, role?: 'bot'): void
@@ -486,7 +487,7 @@ function createTab(number: number, launch: TerminalLaunch): TerminalTab {
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, preserveInputFocus, launches, onLaunchesConsumed, onActiveAgentChange, onBotChange, onBotTerminated, onRestoreSettled, onHeightChange, onHide, onClose, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, preserveInputFocus, showPaneActions = true, launches, onLaunchesConsumed, onActiveAgentChange, onBotChange, onBotTerminated, onRestoreSettled, onHeightChange, onHide, onClose, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
   const nextNumberRef = useRef(2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
@@ -687,9 +688,11 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
         <IconButton label={t('terminal.new')} size="small" onClick={() => { void addTerminal() }}><Plus size={14}/></IconButton>
         </div>
         <div className="terminal-actions">
+          {showPaneActions ? <>
           <IconButton label={t('terminal.clear')} onClick={() => viewRefs.current.get(activeTabId)?.clear()}><Trash2 size={13}/></IconButton>
           <IconButton label={maximized ? t('terminal.restore') : t('terminal.maximize')} onClick={() => setMaximized((value) => !value)}>{maximized ? <Minimize2 size={13}/> : <Maximize2 size={13}/>}</IconButton>
           <IconButton label={t('terminal.hide')} onClick={onHide}><ChevronDown size={14}/></IconButton>
+          </> : null}
           <IconButton label={t('terminal.close')} onClick={() => closeTerminal(activeTabId)}><X size={14}/></IconButton>
         </div>
       </div>

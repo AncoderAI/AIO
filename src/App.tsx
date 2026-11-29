@@ -1137,7 +1137,7 @@ export default function App() {
       {Object.entries(projectTerminals).map(([key, group]) => {
         const isCurrent = key === terminalProjectKey
         const visible = isCurrent && terminalVisible
-        return <TerminalDrawer key={key} ref={isCurrent ? terminalDrawerRef : null} visible={visible} preserveInputFocus={dualWorkspaceEnabled}
+        return <TerminalDrawer key={key} ref={isCurrent ? terminalDrawerRef : null} visible={visible} preserveInputFocus={dualWorkspaceEnabled} showPaneActions={!dualWorkspaceEnabled}
           initialLaunch={group.initialLaunch} workspaceGeneration={isCurrent ? workspace.workspaceGeneration : -1}
           sessionPath={isCurrent ? activeTerminalSessionPath : undefined}
           onRestoreSettled={terminalRestoreSettled}
