@@ -524,7 +524,7 @@ describe('FilesPanel component', () => {
         root.render(<FilesPanel project={sampleProject} git={emptyGit} visible={visible} onReveal={vi.fn()} />)
         await flush()
       })
-      const advanceRefresh = () => act(async () => { await vi.advanceTimersByTimeAsync(1_500) })
+      const advanceRefresh = () => act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
       const names = () => [...container.querySelectorAll('.file-tree__name')].map((node) => node.textContent)
 
       await renderPane(false)
@@ -536,7 +536,9 @@ describe('FilesPanel component', () => {
       listDirectory.mockClear()
       entries.push({ path: 'src/new.html', type: 'file' }, { path: 'created.txt', type: 'file' })
       entries.splice(entries.findIndex(({ path }) => path === 'package.json'), 1, { path: 'renamed.json', type: 'file' })
-      await advanceRefresh()
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_999) })
+      expect(listDirectory).not.toHaveBeenCalled()
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
 
       expect(listDirectory.mock.calls.map(([, directory]) => directory)).toEqual([sampleProject.primaryFolder, sampleProject.primaryFolder + '/src'])
       expect(names()).toEqual(expect.arrayContaining(['new.html', 'created.txt', 'renamed.json']))
@@ -549,7 +551,7 @@ describe('FilesPanel component', () => {
       listDirectory.mockClear()
       entries.splice(entries.findIndex(({ path }) => path === 'src/new.html'), 1)
       entries.push({ path: 'src/added-while-closed.html', type: 'file' })
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
       expect(listDirectory).not.toHaveBeenCalled()
 
       await renderPane(true)

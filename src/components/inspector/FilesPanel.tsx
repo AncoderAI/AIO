@@ -34,7 +34,7 @@ export interface FileTreeNode {
   depth: number
 }
 
-const TREE_REFRESH_MS = 1_500
+const TREE_REFRESH_MS = 3_000
 
 interface FileSearchResult { root: string; path: string }
 interface CodeSearchResult extends FileSearchResult { line: number; column: number; preview: string }
