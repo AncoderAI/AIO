@@ -704,6 +704,14 @@ async function verifyDualWorkspaces(browser, catalog) {
   const left = page.locator('[data-workspace-pane="terminal"]')
   const right = page.locator('[data-workspace-pane="headless"]')
   const leftInput = left.getByTestId('terminal-workspace-draft')
+  const assertDraftFocus = async (input) => {
+    await input.click()
+    const state = await input.evaluate((element) => ({
+      focused: document.activeElement === element,
+      outline: getComputedStyle(element).outlineStyle,
+    }))
+    assert.deepEqual(state, { focused: true, outline: 'none' })
+  }
   const assertBottomDock = async (pane, selector) => {
     const dock = pane.locator(selector)
     await dock.waitFor()
@@ -721,6 +729,19 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert(terminalBox && headlessBox && headlessBox.x > terminalBox.x, 'Workspaces should be side by side')
     await assertBottomDock(left, '.terminal-workspace-input')
     await assertBottomDock(right, '.conversation-bottom-dock:visible')
+    const legacyInput = right.locator('.composer textarea:visible')
+    const legacyComposer = right.locator('.composer:visible')
+    const frame = (element) => {
+      const style = getComputedStyle(element)
+      return [style.borderColor, style.boxShadow]
+    }
+    const idleFrame = await legacyComposer.evaluate(frame)
+    await assertDraftFocus(legacyInput)
+    assert.deepEqual(await legacyComposer.evaluate(frame), idleFrame)
+    await assertDraftFocus(leftInput)
+    await leftInput.press('Tab')
+    assert.equal(await left.getByRole('button', { name: 'Select terminal agent', exact: true })
+      .evaluate((element) => document.activeElement === element && element.matches(':focus-visible')), true)
     for (const plugin of plugins) {
       await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.holdTerminalLaunch = true })
       await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
@@ -828,6 +849,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     for (const role of [undefined, 'bot']) for (const plugin of plugins) {
       const prompt = 'Fixture streaming ' + plugin.id + ' ' + (role ?? 'ordinary')
       names.set(prompt, await openTab(plugin.id, role))
+      await assertDraftFocus(rightInput)
       await send(prompt)
       await waitForCall('headless:start', { pluginId: plugin.id, role, prompt })
     }

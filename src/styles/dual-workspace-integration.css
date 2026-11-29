@@ -4,3 +4,4 @@
 .dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer:not([hidden]) { flex: 1 1 0; }
 .dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer > .resize-handle--horizontal { display: none; }
 .dual-workspace-viewport .terminal-workspace-input { flex: 0 0 auto; margin-top: auto; }
+.dual-workspace-viewport :is(.terminal-workspace-input, .headless-bot-workspace__composer, .coding-cli-composer, .composer-input) textarea:focus { outline: none; }
