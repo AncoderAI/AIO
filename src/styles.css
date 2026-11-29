@@ -3,6 +3,7 @@
 @import './styles/sidebar.css';
 @import './styles/transcript.css';
 @import './styles/composer.css';
+@import './styles/scheduled-tasks.css';
 @import './styles/coding-cli.css';
 @import './styles/inspector.css';
 @import './styles/code-viewer-vscode-fonts.css';

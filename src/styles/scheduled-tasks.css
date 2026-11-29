@@ -1,0 +1,21 @@
+.long-run-panel--rail {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.long-run-panel__trigger--rail {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+}
+
+.long-run-panel--rail .long-run-panel__menu {
+  position: fixed;
+  left: calc(var(--sidebar-rail-width, 38px) + 8px);
+  right: auto;
+  bottom: 12px;
+  width: min(360px, calc(100vw - var(--sidebar-rail-width, 38px) - 28px));
+  max-height: min(720px, calc(100vh - 24px));
+}

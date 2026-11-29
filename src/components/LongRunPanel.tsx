@@ -1,4 +1,4 @@
-import { Hourglass } from 'lucide-react'
+import { Clock3, Hourglass } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { NightTaskCreateOptions, NightTaskMode, NightTaskWorkflow, PrimeModelDescriptor, PrimeProviderDescriptor } from '@/types/api'
 import { findPromptPath, looksLikeSkillAudit, resolveProjectPath, type NightTaskCommandIntent } from '@/lib/long-run-intent'
@@ -51,13 +51,14 @@ interface LongRunPanelProps {
   /** Increment to open the panel from a recognized `/goal` or `/loop` command. */
   openRequestId?: number
   commandIntent?: NightTaskCommandIntent | null
+  placement?: 'composer' | 'rail'
 }
 
 type DetectedVerify = string | null | undefined
 
 export function LongRunPanel({
   prompt, cwd, branch, disabled, active, model, modelsByProvider, providers = [],
-  onCreateTask, onQueued, openRequestId = 0, commandIntent,
+  onCreateTask, onQueued, openRequestId = 0, commandIntent, placement = 'composer',
 }: LongRunPanelProps) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
@@ -145,6 +146,15 @@ export function LongRunPanel({
     return () => document.removeEventListener('pointerdown', onPointerDown)
   }, [open])
 
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [open])
+
   const iterations = Math.min(MAX_ITERATIONS, Math.max(MIN_ITERATIONS, Number.parseInt(maxIterations, 10) || 0))
   const customDelayMs = Math.min(MAX_CUSTOM_MINUTES, Math.max(MIN_CUSTOM_MINUTES, Number.parseInt(customStartMinutes, 10) || 0)) * 60_000
   const startDelayMs = startDelay === 'custom' ? customDelayMs : START_DELAY_MS[startDelay]
@@ -193,26 +203,30 @@ export function LongRunPanel({
 
   const modelOptions = providers.filter((provider) => provider.enabled && (modelsByProvider?.get(provider.id)?.length ?? 0) > 0)
   const triggerTitle = active ? t('composer.nightTask.activeQueueAria') : t('composer.nightTask.triggerAria')
+  const railPlacement = placement === 'rail'
 
   return (
-    <div className="long-run-panel" ref={rootRef}>
+    <div className={`long-run-panel${railPlacement ? ' long-run-panel--rail' : ''}`} ref={rootRef}>
       <IconButton
         label={triggerTitle}
-        className={`permissions-chip long-run-panel__trigger ${open ? 'is-active' : ''}`}
+        className={`permissions-chip long-run-panel__trigger ${railPlacement ? 'long-run-panel__trigger--rail' : ''} ${open ? 'is-active' : ''}`}
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        disabled={disabled}
+        data-testid={railPlacement ? 'workbench-scheduled-task' : undefined}
+        disabled={railPlacement ? false : disabled}
         onClick={() => {
           if (open) { setOpen(false); return }
           resetForOpen()
           setOpen(true)
         }}
       >
-        <Hourglass size={12} /> <span className="long-run-panel__trigger-label">{t('composer.nightTask.trigger')}</span>
+        {railPlacement ? <Clock3 size={15} /> : <Hourglass size={12} />}
+        <span className="long-run-panel__trigger-label">{railPlacement ? '' : t('composer.nightTask.trigger')}</span>
       </IconButton>
       {open ? (
         <div className="long-run-panel__menu" id={menuId} role="dialog" aria-label={t('composer.nightTask.heading')}>
           <div className="long-run-panel__heading">{t('composer.nightTask.heading')}</div>
+          {railPlacement && !onCreateTask ? <p className="field-help">{t('composer.nightTask.unavailable')}</p> : null}
           <form onSubmit={(event) => { event.preventDefault(); void submit() }}>
             <label className="field">
               <span>{t('composer.nightTask.descriptionLabel')}</span>
