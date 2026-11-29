@@ -39,12 +39,13 @@ function scopeKey(projectId?: string, cwd?: string): string | undefined {
 export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   projectId?: string
   cwd?: string
+  defaultProvider?: TerminalAgent
   cliPlugins?: CodingCliPluginStatus[]
   legacy(visible: boolean, controls: ReactNode): ReactNode
   legacyTitle?: string
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
   onActiveHistoryChange?(id?: string): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange }, forwardedRef) {
   const { locale, t } = useI18n()
   const [scopes, setScopes] = useState<Record<string, TabScope>>({})
   const sequence = useRef(0)
@@ -155,6 +156,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
 
   const selectedTab = visibleScope.tabs.find((tab) => tab.id === visibleScope.activeId)
+  const selectedProvider = selectedTab?.provider ?? defaultProvider
   const menuOptions = (bot: boolean) => (['omp', 'claude', 'codex'] as const).map((provider) => ({
     value: provider,
     label: bot ? t(`bot.option.${provider}`) : PROVIDER_NAMES[provider],
@@ -163,7 +165,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }))
   const creationMenus = <div className="headless-workspace-tabs__menus">
     <div data-testid="headless-new-runtime"><MenuSelect compact label={copy.ordinary} icon={<SquareTerminal size={13} />}
-      value={selectedTab?.role ? '' : selectedTab?.provider ?? ''} valueLabel={selectedTab && !selectedTab.role ? PROVIDER_NAMES[selectedTab.provider] : 'CLI'}
+      value={selectedProvider ?? ''} valueLabel={selectedProvider ? PROVIDER_NAMES[selectedProvider] : '—'}
       disabled={!currentScope} groups={[{ key: 'runtime', options: menuOptions(false) }]} onChange={(value) => openTab(value as TerminalAgent)} /></div>
     <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
       value={selectedTab?.role ? selectedTab.provider : ''} valueLabel={selectedTab?.role ? t(`bot.option.${selectedTab.provider}`) : t('bot.option.none')}

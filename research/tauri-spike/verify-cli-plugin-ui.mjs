@@ -782,7 +782,8 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert.equal(await reveal.getAttribute('aria-expanded'), 'true', 'Moving horizontally into the panel must keep it open')
     await page.mouse.move(headlessBox.x + headlessBox.width / 2, headlessBox.y + headlessBox.height / 2)
     await page.waitForFunction(() => document.querySelector('[data-testid="sidebar-hover-trigger"]')?.getAttribute('aria-expanded') === 'false')
-    assert.equal(await right.getByTestId('headless-bot-input').isDisabled(), true)
+    assert.equal(await right.getByTestId('headless-bot-input').isEnabled(), true)
+    assert.equal(await right.getByTestId('headless-new-runtime').locator('.menu-select__value').textContent(), 'OMP')
     await chooseHeadless(right, 'omp')
     const defaultOmpInput = right.getByTestId('headless-bot-input')
     const [tabsBox, transcriptBox, inputDockBox, terminalComposerBox] = await Promise.all([

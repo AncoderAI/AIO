@@ -1183,6 +1183,8 @@ export default function App() {
     && settingsState.settings.showFileChangesPopup && !changesCardDismissed
     ? <ChangesCard git={git} onOpenChanges={openChanges} onClose={() => setChangesCardDismissed(true)} />
     : null
+  const defaultWorkspaceCli = (['omp', 'claude', 'codex'] as const)
+    .find((id) => !registry || cliPlugins.some((plugin) => plugin.id === id && plugin.ready))
   const ordinaryConversation = (controls?: ReactNode) => (
     <main className={`conversation-pane ${!dualWorkspaceEnabled && terminalOpen && compactTerminalWorkspace ? 'conversation-pane--terminal-compact' : ''}`}>
       <CodingCliPanel onPrepareTerminal={dualWorkspaceEnabled ? undefined : preloadTerminalDrawer} onRefreshCliPlugins={registry && !ompReady ? redetectCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={dualWorkspaceEnabled ? (agent) => headlessTabsRef.current?.openTab(agent) : setCodingChoice}
@@ -1299,6 +1301,7 @@ export default function App() {
                   projectId={activeProject?.id}
                   cwd={activeCwd}
                   cliPlugins={registry ? cliPlugins : undefined}
+                  defaultProvider={defaultWorkspaceCli}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacy={(visible, controls) => <>
@@ -1307,7 +1310,7 @@ export default function App() {
                     <HeadlessBotWorkspace
                       projectId={activeProject?.id}
                       cwd={activeCwd}
-                      choice="none"
+                      choice={defaultWorkspaceCli ?? 'none'}
                       showEmpty={false}
                       botPicker={controls}
                       available={!registry || ompReady}
