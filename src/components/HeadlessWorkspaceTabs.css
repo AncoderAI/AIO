@@ -1,4 +1,4 @@
-.headless-workspace-tabs { min-width: 0; min-height: 0; height: 100%; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto auto; background: var(--canvas); }
+.headless-workspace-tabs { min-width: 0; min-height: 0; height: 100%; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto auto auto; background: var(--canvas); }
 .headless-workspace-tabs__bar { grid-area: 2 / 1; z-index: 1; min-width: 0; height: 36px; display: flex; align-items: center; border-block: 1px solid var(--border); background: var(--surface-subtle); }
 .headless-workspace-tabs__list { min-width: 0; flex: 1; display: flex; align-self: stretch; overflow-x: auto; scrollbar-width: thin; }
 .headless-workspace-tabs__list > button, .headless-workspace-tab { height: 100%; flex: 0 0 auto; border-right: 1px solid var(--border); color: var(--text-secondary); }
@@ -19,4 +19,5 @@
 }
 .headless-workspace-tabs__page > .headless-bot-workspace[hidden] { display: none; }
 .headless-workspace-tabs__page :is(.headless-bot-workspace__messages, .conversation-body) { grid-row: 1; }
-.headless-workspace-tabs__page :is(.headless-bot-workspace__composer, .conversation-bottom-dock) { grid-row: 3; }
+.headless-workspace-tabs__page .headless-bot-workspace__queue { grid-row: 3; }
+.headless-workspace-tabs__page :is(.headless-bot-workspace__composer, .conversation-bottom-dock) { grid-row: 4; }

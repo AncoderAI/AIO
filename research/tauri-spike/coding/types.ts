@@ -8,6 +8,7 @@ export interface CodingTurn {
   signal: AbortSignal
   onDelta(text: string): void
   onProgress?(phase: 'connecting' | 'waiting' | 'reconnecting'): void
+  onSteerReady?(send: (text: string) => Promise<boolean>): void
 }
 
 export interface CodingCliLaunch {

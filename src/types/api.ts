@@ -854,6 +854,7 @@ export interface PrimeWorkApi {
     start(options: HeadlessStartOptions): Promise<HeadlessJob>
     get(id: string): Promise<HeadlessJob>
     cancel(id: string): Promise<boolean>
+    steer?(id: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string): Promise<HeadlessSession | null>

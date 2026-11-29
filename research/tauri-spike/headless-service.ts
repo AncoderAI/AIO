@@ -28,8 +28,10 @@ export interface HeadlessServiceDependencies {
     executable?: string,
   ): Promise<CodingSession>
   cancelCoding(id: string): boolean
+  steerCoding?(id: string, prompt: string): Promise<boolean>
   startOmp(cwd: string, prompt: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
+  steerOmp?(runtimeId: string, prompt: string): Promise<boolean>
   prepareBot?(cwd: string, projectId: string): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
   closeBot?(id: string): Promise<void>
   publish(job: HeadlessJob): void
@@ -165,6 +167,19 @@ export class HeadlessService {
     if (!job || job.status !== 'running' || !active) return false
     if (active.codingSessionId) return this.dependencies.cancelCoding(active.codingSessionId)
     if (active.ompRuntimeId) return this.dependencies.cancelOmp(active.ompRuntimeId)
+    return false
+  }
+
+  async steer(value: unknown, text: unknown): Promise<boolean> {
+    const id = requireId(value, 'headless job id')
+    const prompt = requireString(text, 'supplemental prompt', { min: 1, max: 1024 * 1024, trim: true })
+    const job = this.jobs.get(id)
+    const active = this.active.get(id)
+    if (job?.status !== 'running' || !active) return false
+    if (active.ompRuntimeId && this.dependencies.steerOmp) return this.dependencies.steerOmp(active.ompRuntimeId, prompt)
+    if (job.pluginId === 'codex' && active.codingSessionId && this.dependencies.steerCoding) {
+      return this.dependencies.steerCoding(active.codingSessionId, prompt)
+    }
     return false
   }
 

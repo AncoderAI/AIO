@@ -160,6 +160,7 @@ async function installBridge(page, fixture) {
           return job
         }
         case 'headless:get': return state.jobs[args[0]]
+        case 'headless:steer': return state.jobs[args[0]]?.status === 'running' && args[1] === 'More context for the active Bot'
         case 'headless:list-sessions': return (window.__AIO_SAVED_HISTORY__ ?? []).filter(({ projectId }) => projectId === args[0])
         case 'headless:read-session': return (window.__AIO_SAVED_HISTORY__ ?? []).find(({ projectId, id }) => projectId === args[0] && id === args[1]) ?? null
         case 'headless:cancel': {
@@ -942,11 +943,16 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert.equal(await activeComposer.getByRole('button', { name: 'Send', exact: true }).isEnabled(), true)
     await rightInput.press('Enter')
     assert.equal(await rightInput.inputValue(), '')
-    await activeComposer.getByText('Queued messages · 1', { exact: true }).waitFor()
+    const queuedMessages = right.getByRole('region', { name: 'Queued messages', exact: true })
+    await queuedMessages.getByText('Queued messages · 1', { exact: true }).waitFor()
+    await queuedMessages.getByRole('button', { name: 'Send queued message immediately: Codex follow-up draft' }).click()
+    const [queueBox, composerBox] = await Promise.all([queuedMessages.boundingBox(), activeComposer.boundingBox()])
+    assert(queueBox && composerBox && queueBox.y + queueBox.height <= composerBox.y)
     assert.equal(await activeComposer.getByRole('button', { name: /^(Send|Stop)$/ }).count(), 1)
     await activeComposer.getByRole('button', { name: 'Stop', exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
       channel === 'headless:start' && args[0]?.prompt === 'Codex follow-up draft')), false)
+    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'headless:cancel')), false)
     const secondCodex = await openTab('codex')
     assert.notEqual(secondCodex, names.get(codex))
     assert.equal(await rightInput.inputValue(), '')
@@ -960,6 +966,19 @@ async function verifyDualWorkspaces(browser, catalog) {
     await selectTab(secondCodex)
     await right.getByText('Fixture Bot reply: Fixture second Codex', { exact: true }).waitFor()
     assert.equal(await right.getByText('First Codex completed in background', { exact: true }).isVisible(), false)
+
+    const contextual = 'Fixture streaming with supplemental context'
+    await openTab('codex', 'bot')
+    await send(contextual)
+    await rightInput.fill('More context for the active Bot')
+    await rightInput.press('Enter')
+    await queuedMessages.getByRole('button', { name: 'Send queued message immediately: More context for the active Bot' }).click()
+    await right.locator('.headless-bot-workspace__messages:visible').getByText('More context for the active Bot', { exact: true }).waitFor()
+    assert.equal(await queuedMessages.count(), 0)
+    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+      channel === 'headless:cancel' || (channel === 'headless:start' && args[0]?.prompt === 'More context for the active Bot'))), false)
+    await emit(contextual, 'completed', 'Original turn completed with supplemental context')
+    await right.getByText('Original turn completed with supplemental context', { exact: true }).waitFor()
 
     const cmp = 'Fixture streaming claude bot'
     await selectTab(names.get(cmp))

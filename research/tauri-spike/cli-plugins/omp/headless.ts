@@ -12,7 +12,7 @@ interface OmpSessionMetadata { projectPath: string }
 
 export interface OmpHeadlessOptions {
   smoke: boolean
-  agents: Pick<AgentRpcManager, 'startUnattended' | 'runPromptWithOutcome' | 'command' | 'stop' | 'has'>
+  agents: Pick<AgentRpcManager, 'startUnattended' | 'runPromptWithOutcome' | 'command' | 'stop' | 'has' | 'list'>
   requireSessionPath(path: string): Promise<string>
   summaryReader?: (path: string, stat: Stats) => Promise<OmpSessionMetadata>
   publishText(runtimeId: string, update: HeadlessTextUpdate): void
@@ -65,6 +65,12 @@ export class OmpHeadlessExecution {
     if (!this.options.agents.has(runtimeId)) return false
     await this.options.agents.command(runtimeId, { type: 'abort' })
     return true
+  }
+
+  async steer(runtimeId: string, prompt: string): Promise<boolean> {
+    if (this.options.smoke || !this.options.agents.list().some((runtime) => runtime.runtimeId === runtimeId && runtime.isStreaming)) return false
+    const receipt = await this.options.agents.command(runtimeId, { type: 'steer', message: prompt })
+    return receipt.success !== false
   }
 
   onEvent(envelope: PrimeEventEnvelope): void {

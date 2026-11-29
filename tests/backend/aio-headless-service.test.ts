@@ -74,11 +74,13 @@ describe('headless coding CLI service', () => {
 
   it('passes a provider resume token and cancels only the active job', async () => {
     const cancelCoding = vi.fn(() => true)
+    const steerCoding = vi.fn(async () => true)
     const service = new HeadlessService({
       authorize: async (_projectId, cwd) => cwd,
       requireReady: async () => '/bin/codex',
       startCoding: async () => runningSession('existing-session'),
       cancelCoding,
+      steerCoding,
       startOmp: vi.fn(),
       cancelOmp: vi.fn(),
       publish: vi.fn(),
@@ -86,11 +88,15 @@ describe('headless coding CLI service', () => {
     const job = await service.start({
       pluginId: 'codex', projectId: 'project-1', cwd: '/project', prompt: 'continue', resume: 'existing-session',
     })
+    expect(await service.steer(job.id, '  additional context  ')).toBe(true)
+    expect(steerCoding).toHaveBeenCalledExactlyOnceWith('existing-session', 'additional context')
+    expect(cancelCoding).not.toHaveBeenCalled()
     expect(await service.cancel(job.id)).toBe(true)
     expect(cancelCoding).toHaveBeenCalledWith('existing-session')
     service.onCodingSession({ ...runningSession('existing-session'), provider: 'codex', status: 'cancelled', revision: 2 })
     expect(service.get(job.id).status).toBe('cancelled')
     expect(await service.cancel(job.id)).toBe(false)
+    expect(await service.steer(job.id, 'too late')).toBe(false)
   })
 
   it('keeps a coding completion that settles before start returns', async () => {

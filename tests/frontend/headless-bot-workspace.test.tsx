@@ -21,6 +21,7 @@ describe('HeadlessBotWorkspace', () => {
   let root: Root
   let choice: BotChoice
   let run: ReturnType<typeof vi.fn>
+  let steer: ReturnType<typeof vi.fn>
   const pending = new Map<string, { update?: (job: HeadlessJob) => void; result: ReturnType<typeof deferred<HeadlessJob>>; cancel: ReturnType<typeof vi.fn> }>()
 
   beforeEach(() => {
@@ -35,7 +36,8 @@ describe('HeadlessBotWorkspace', () => {
       update?.({ id, pluginId: options.pluginId, role: 'bot', status: 'running', text: '' })
       return { id, result: result.promise, cancel }
     })
-    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
+    steer = vi.fn(async () => false)
+    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run, steer } } })
   })
 
   afterEach(() => {
@@ -125,6 +127,50 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('Queued messages · 1')
     await act(async () => container.querySelector<HTMLButtonElement>('footer button')!.click())
     expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'queued' })
+  })
+
+  it('promotes the selected queued message without stopping or overlapping the current turn', async () => {
+    await render()
+    await typeAndSend('first')
+    await typeAndSend('original next')
+    await typeAndSend('promote me')
+    const first = pending.get('job-claude-0')!
+    const queue = container.querySelector('.headless-bot-workspace__queue')!
+    const action = queue.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: promote me"]')!
+    await act(async () => action.click())
+    expect(first.cancel).not.toHaveBeenCalled()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect([...queue.querySelectorAll('.composer-queue__text')].map((row) => row.textContent))
+      .toEqual(['promote me', 'original next'])
+    await act(async () => first.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'first reply', resume: 'same-session',
+    }))
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'promote me', resume: 'same-session' })
+    await act(async () => pending.get('job-claude-1')!.result.resolve({
+      id: 'job-claude-1', pluginId: 'claude', status: 'completed', text: 'second reply', resume: 'same-session',
+    }))
+    expect(run.mock.calls[2][0]).toMatchObject({ prompt: 'original next', resume: 'same-session' })
+  })
+
+  it('adds accepted supplemental context to a running Codex turn without sending a second turn', async () => {
+    choice = 'codex'
+    steer.mockResolvedValueOnce(true)
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('supplemental question')
+    const running = pending.get('job-codex-0')!
+    const sendNow = container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: supplemental question"]')!
+    await act(async () => sendNow.click())
+    expect(steer).toHaveBeenCalledExactlyOnceWith('job-codex-0', 'supplemental question')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(running.cancel).not.toHaveBeenCalled()
+    expect(container.querySelector('.headless-bot-workspace__queue')).toBeNull()
+    await act(async () => running.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'reply with context', resume: 'existing-session',
+    }))
+    expect(container.querySelector('.headless-bot-workspace__messages')?.textContent).toContain('supplemental question')
+    expect(container.querySelector('.headless-bot-workspace__messages')?.textContent).toContain('reply with context')
+    expect(run).toHaveBeenCalledTimes(1)
   })
 
   it('keeps late stream events inside the provider scope that started them', async () => {

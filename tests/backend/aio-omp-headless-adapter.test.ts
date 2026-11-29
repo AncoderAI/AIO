@@ -17,6 +17,7 @@ function fixture(overrides: Partial<OmpHeadlessOptions> = {}) {
     command: vi.fn(async () => ({ result: { content: 'verified OMP answer' } })),
     stop: vi.fn(async () => true),
     has: vi.fn(() => true),
+    list: vi.fn(() => [runtime]),
   }
   const options: OmpHeadlessOptions = {
     smoke: false,
@@ -30,6 +31,15 @@ function fixture(overrides: Partial<OmpHeadlessOptions> = {}) {
 }
 
 describe('OMP plugin headless execution', () => {
+  it('sends supplemental context only to an active streaming runtime', async () => {
+    const { execution, agents } = fixture()
+    await expect(execution.steer('missing-runtime', 'supplement')).resolves.toBe(false)
+    expect(agents.command).not.toHaveBeenCalled()
+    await expect(execution.steer(runtime.runtimeId, 'supplement')).resolves.toBe(true)
+    expect(agents.command).toHaveBeenCalledExactlyOnceWith(runtime.runtimeId, { type: 'steer', message: 'supplement' })
+    expect(agents.stop).not.toHaveBeenCalled()
+  })
+
   it('gives parallel smoke jobs distinct sessions and only resumes within the project', async () => {
     const { execution } = fixture({ smoke: true })
     const [first, second] = await Promise.all([execution.start(project, 'first'), execution.start(project, 'second')])

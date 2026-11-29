@@ -415,6 +415,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'headless:start': return context.headless.start(first)
     case 'headless:get': return context.headless.get(first)
     case 'headless:cancel': return context.headless.cancel(first)
+    case 'headless:steer': return context.headless.steer(first, second)
     case 'headless:list-sessions': {
       const scope = projectHistoryScope(context, first)
       const [coding, omp] = await Promise.all([
@@ -732,8 +733,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       { environment, role: environment ? 'bot' : undefined },
     ),
     cancelCoding: (id) => coding.cancel(id),
+    steerCoding: (id, prompt) => coding.steer(id, prompt),
     startOmp: (cwd, prompt, resume, environment, onReady) => ompHeadless.start(cwd, prompt, resume, environment, onReady),
     cancelOmp: (runtimeId) => ompHeadless.cancel(runtimeId),
+    steerOmp: (runtimeId, prompt) => ompHeadless.steer(runtimeId, prompt),
     prepareBot: async (cwd, projectId) => {
       const bot = await context.botControl?.prepare(cwd, projectId)
       if (!bot) throw new Error('Bot control service is unavailable')

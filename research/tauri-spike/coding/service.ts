@@ -29,6 +29,8 @@ interface ActiveTurn {
   controller: AbortController
   done: Promise<void>
   cwd: string
+  steer?: (text: string) => Promise<boolean>
+  steerPending?: Promise<boolean>
 }
 
 interface PendingDelta {
@@ -328,6 +330,30 @@ export class CodingCliService {
     return true
   }
 
+  async steer(id: string, prompt: string): Promise<boolean> {
+    const sessionId = requireString(id, 'session id', { min: 1, max: 128 })
+    const text = requireString(prompt, 'supplemental input', { min: 1, max: MAX_PROMPT_CHARS, trim: true })
+    const active = this.active.get(sessionId)
+    const session = this.sessions.get(sessionId)
+    if (!active?.steer || active.steerPending || active.controller.signal.aborted || session?.status !== 'running') return false
+    if (session.messages.length >= MAX_MESSAGES_PER_SESSION) throw new Error('AIO coding CLI history has reached its message limit')
+    const request = active.steer(text).then((accepted) => {
+      if (!accepted) return false
+      this.flushDelta(sessionId)
+      // Keep the active assistant object intact so arriving text deltas
+      // continue to append to it after inserting the supplementary input.
+      session.messages.splice(session.messages.length - 1, 0, { role: 'user', text })
+      if (session.status === 'running') {
+        session.revision += 1
+        this.publish(snapshot(session))
+      }
+      return true
+    })
+    active.steerPending = request
+    try { return await request }
+    finally { delete active.steerPending }
+  }
+
   async stopForProject(roots: readonly string[]): Promise<void> {
     const turns = [...this.active.values()].filter(({ cwd }) => roots.some((root) => root === cwd || isPathWithin(root, cwd)))
     for (const turn of turns) turn.controller.abort()
@@ -350,6 +376,7 @@ export class CodingCliService {
   }
 
   private async execute(session: StoredSession, executable: string, prompt: string, signal: AbortSignal, environment?: NodeJS.ProcessEnv): Promise<void> {
+    const turn = this.active.get(session.id)
     const answer = session.messages[session.messages.length - 1]
     let answerBytes = Buffer.byteLength(answer.text)
     let isolatedPool: CodingHeadlessRunnerPool | undefined
@@ -357,6 +384,7 @@ export class CodingCliService {
       if (environment) isolatedPool = await this.createIsolatedRunner(session.provider)
       const receipt = await (isolatedPool?.run ?? this.run[session.provider])({
         executable, cwd: session.cwd, prompt, nativeId: session.nativeId, signal, environment,
+        onSteerReady: (send) => { if (turn) turn.steer = send },
         onProgress: (phase) => {
           if (signal.aborted || session.progress === phase) return
           this.flushDelta(session.id)
@@ -388,6 +416,7 @@ export class CodingCliService {
       session.status = signal.aborted ? 'cancelled' : 'failed'
       if (!signal.aborted) session.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
     } finally {
+      await turn?.steerPending?.catch(() => false)
       await isolatedPool?.close().catch(() => undefined)
       this.flushDelta(session.id)
       this.streamed.delete(session.id)

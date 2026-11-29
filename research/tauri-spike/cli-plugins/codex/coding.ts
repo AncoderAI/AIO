@@ -15,6 +15,8 @@ export class CodexAdapterError extends Error {
   }
 }
 
+class CodexRequestRejected extends CodexAdapterError {}
+
 interface RpcMessage {
   id?: number | string
   method?: string
@@ -338,6 +340,25 @@ class CodexRpcClient {
       }, TURN_TIMEOUT_MS)
       this.turnCompletion = { resolve, reject, timer }
     })
+    turn.onSteerReady?.(async (text) => {
+      if (this.activeTurn !== turn || !this.turnCompletion || turn.signal.aborted) return false
+      if (Buffer.byteLength(text) > MAX_PROMPT_BYTES) throw new CodexAdapterError('invalid-input', 'Codex input exceeds the 4 MiB limit')
+      let response: unknown
+      try {
+        response = await this.request('turn/steer', {
+          threadId: nativeId,
+          expectedTurnId: turnId,
+          input: [{ type: 'text', text, text_elements: [] }],
+        }, REQUEST_TIMEOUT_MS)
+      } catch (error) {
+        if (error instanceof CodexRequestRejected) return false
+        throw error
+      }
+      if (readString(response, ['turnId']) !== turnId) {
+        throw new CodexAdapterError('protocol', 'Codex returned an unexpected turn for the supplemental input')
+      }
+      return true
+    })
     const early = this.earlyCompletions.get(turnId)
     if (early) {
       this.earlyCompletions.delete(turnId)
@@ -454,7 +475,7 @@ class CodexRpcClient {
       this.pending.delete(message.id)
       clearTimeout(request.timer)
       if (message.error !== undefined) {
-        request.reject(new CodexAdapterError('protocol', request.method + ' failed: ' + rpcError(message.error)))
+        request.reject(new CodexRequestRejected('protocol', request.method + ' failed: ' + rpcError(message.error)))
       } else {
         request.resolve(message.result)
       }

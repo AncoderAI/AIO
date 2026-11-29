@@ -2,9 +2,10 @@ import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { CodexAdapterError, createCodexRunner, runCodex } from './codex'
+import { CodingCliService } from './service'
 
 const fakeServer = [
   "const { createInterface } = require('node:readline')",
@@ -45,6 +46,8 @@ const fakeServer = [
   "    } else if (prompt === 'completed-only') {",
   "      send({ method: 'item/completed', params: { item: { id: 'final-only', type: 'agentMessage', text: 'only final' }, threadId, turnId: 'turn-1' } })",
   "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
+  "    } else if (prompt === 'steer') {",
+  "      send({ method: 'item/agentMessage/delta', params: { delta: 'before ', itemId: 'active', threadId, turnId: 'turn-1' } })",
   "    } else if (prompt === 'cancel') {",
   "      const worker = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 5000)'], { stdio: 'ignore', windowsHide: true })",
   "      send({ method: 'item/agentMessage/delta', params: { delta: String(worker.pid), itemId: 'i', threadId: frame.params.threadId, turnId: 'turn-1' } })",
@@ -58,7 +61,19 @@ const fakeServer = [
   "    send({ method: 'item/agentMessage/delta', params: { delta: 'world', itemId: 'i', threadId, turnId: 'turn-1' } })",
   "    send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', items: [], status: 'completed' } } })",
   "    if (prompt === 'exit-after') setTimeout(() => process.exit(0), 10)",
+  "  } else if (frame.method === 'turn/steer') {",
+  "    appendFileSync('events.log', 'turn/steer' + String.fromCharCode(10))",
+  "    const text = frame.params.input[0].text",
+  "    if (frame.params.threadId !== threadId || frame.params.expectedTurnId !== 'turn-1' || frame.params.input[0].type !== 'text') process.exit(14)",
+  "    if (text === 'reject') { send({ id: frame.id, error: { code: -32602, message: 'Turn cannot accept supplemental input' } }); return }",
+  "    if (text !== 'more context') process.exit(15)",
+  "    send({ id: frame.id, result: { turnId: 'turn-1' } })",
+  "    setTimeout(() => {",
+  "      send({ method: 'item/agentMessage/delta', params: { delta: 'after', itemId: 'active', threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
+  "    }, 40)",
   "  } else if (frame.method === 'turn/interrupt') {",
+  "    appendFileSync('events.log', 'turn/interrupt' + String.fromCharCode(10))",
   "    send({ id: frame.id, result: {} })",
   "  }",
   "})",
@@ -70,6 +85,7 @@ afterEach(async () => {
   for (const cwd of fixtureDirectories.splice(0)) {
     await rm(join(cwd, 'app-server'), { force: true })
     await rm(join(cwd, 'events.log'), { force: true })
+    await rm(join(cwd, 'coding-sessions.json'), { force: true })
     await rmdir(cwd)
   }
 })
@@ -88,6 +104,34 @@ async function fixture(): Promise<{ cwd: string; executable: string }> {
 }
 
 describe('Codex app-server adapter', () => {
+  it('adds acknowledged input to the same active turn without interrupting or replacing its streamed reply', async () => {
+    const { cwd, executable } = await fixture()
+    const file = join(cwd, 'coding-sessions.json')
+    const deltas: Array<{ messageIndex: number; offset: number; chunk: string }> = []
+    const service = new CodingCliService(file, async (path) => path, () => {}, async () => executable, undefined,
+      (delta) => deltas.push(delta))
+    try {
+      const session = await service.send({ provider: 'codex', cwd, prompt: 'steer' })
+      await vi.waitFor(() => expect(deltas).toMatchObject([{ messageIndex: 1, offset: 0, chunk: 'before ' }]))
+      await expect(service.steer(session.id, 'reject')).resolves.toBe(false)
+      expect((await service.read(cwd, session.id)).messages).toHaveLength(2)
+      await expect(service.steer(session.id, 'more context')).resolves.toBe(true)
+      await vi.waitFor(async () => expect(await service.read(cwd, session.id)).toMatchObject({
+        status: 'idle',
+        messages: [
+          { role: 'user', text: 'steer' },
+          { role: 'user', text: 'more context' },
+          { role: 'assistant', text: 'before after' },
+        ],
+      }))
+      await expect(service.steer(session.id, 'late')).resolves.toBe(false)
+      expect(deltas[1]).toMatchObject({ messageIndex: 2, offset: 7, chunk: 'after' })
+      expect((await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')).toEqual([
+        'initialize', 'thread/start', 'turn/start', 'turn/steer', 'turn/steer',
+      ])
+    } finally { await service.stopAll() }
+  })
+
   it('starts a read-only thread, rejects approval, and streams text', async () => {
     const { cwd, executable } = await fixture()
     const deltas: string[] = []
