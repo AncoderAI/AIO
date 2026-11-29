@@ -302,7 +302,13 @@ export class TerminalService {
         throw new TypeError('terminal task requires bracketed paste mode for multiline input')
       }
       if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
-      terminal.terminal.write(terminal.formatSubmission(normalized, terminal.bracketedPasteMode))
+      const formatted = terminal.formatSubmission(normalized, terminal.bracketedPasteMode)
+      // The CLI must finish handling the paste before it receives Enter.
+      // Sending both in one PTY write can leave the request as an editor draft.
+      terminal.terminal.write(formatted.slice(0, -1))
+      await new Promise<void>((resolve) => setTimeout(resolve, 100))
+      if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
+      terminal.terminal.write(formatted.slice(-1))
       terminal.taskSummary = summary || undefined
       await new Promise<void>((resolve) => setTimeout(resolve, 100))
     })

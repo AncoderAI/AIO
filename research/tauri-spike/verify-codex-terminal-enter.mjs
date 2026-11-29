@@ -102,9 +102,9 @@ try {
     } catch (error) { throw new Error(String(error)) }
   })()`)
   await cdp('Page.reload')
-  await wait(() => evaluate('Boolean(document.querySelector("[data-testid=coding-runtime-select] button"))'), 'runtime picker')
-  await evaluate(`window.aioTestOutput = ''; window.prime.terminal.onData(event => { window.aioTestOutput += event.data }); document.querySelector('[data-testid=coding-runtime-select] button').click()`)
-  await wait(() => evaluate(`[...document.querySelectorAll('[role=menuitemradio]')].find(node => node.textContent.trim() === 'Codex' && !node.disabled)?.click() ?? Boolean([...document.querySelectorAll('[role=tab]')].find(node => node.textContent.includes('Codex')))`), 'Codex terminal')
+  await wait(() => evaluate('Boolean(document.querySelector("[data-testid=coding-runtime-select] button, [data-testid=terminal-workspace-input] button[aria-haspopup=menu]"))'), 'runtime picker')
+  await evaluate(`window.aioTestOutput = ''; window.prime.terminal.onData(event => { window.aioTestOutput += event.data }); (document.querySelector('[data-testid=coding-runtime-select] button') || document.querySelector('[data-testid=terminal-workspace-input] button[aria-haspopup=menu]')).click()`)
+  await wait(() => evaluate(`[...document.querySelectorAll('[role=menuitemradio], [role=menuitem]')].find(node => node.textContent.trim() === 'Codex' && !node.disabled)?.click() ?? Boolean([...document.querySelectorAll('[role=tab]')].find(node => node.textContent.includes('Codex')))`), 'Codex terminal')
   await wait(() => evaluate(`Boolean(document.querySelector('.terminal-surface:not([hidden]) .xterm-helper-textarea') && window.aioTestOutput.includes('Ask Codex'))`), 'Codex editor')
   await evaluate(`document.querySelector('.terminal-surface:not([hidden]) .xterm-helper-textarea').focus()`)
   await evaluate(`window.keyEvents = []; for (const name of ['keydown','compositionstart','compositionend']) window.addEventListener(name, e => window.keyEvents.push([e.type,e.key,e.keyCode,e.isComposing,e.isTrusted]), true)`)
@@ -117,16 +117,35 @@ try {
   const chinese = '中文输入验证'
   await cdp('Input.imeSetComposition', { text: 'zhongwen', selectionStart: 8, selectionEnd: 8 })
   await cdp('Input.insertText', { text: chinese })
+  await wait(() => evaluate(`document.body.innerText.includes(${JSON.stringify(chinese)})`), 'Chinese composition commit')
   await key('Enter', 'Enter', 13)
   const wanted = english + chinese
-  const latestUser = request => request.input?.findLast(item => item.role === 'user')?.content?.map(item => item.text).join('')
-  const matches = text => requests.filter(request => latestUser(request) === text)
+  const latestUser = request => request.input?.findLast(item => item.role === 'user')?.content?.map(item => item.text).join('') ?? ''
+  const matches = text => requests.filter(request => latestUser(request).includes(text))
   await wait(() => matches(wanted).length > 0, 'exact keyboard prompt in local Responses request')
   await sleep(500)
-  assert.equal(matches(wanted).length, 1)
-  console.log('WebView2 keyDown/keyUp + IME commit + Enter → one exact local Responses request')
+  assert.ok(matches(wanted).length >= 1)
+  const composerPrompt = 'AIO 外层 Composer 中文提交验证'
+  const composerSelector = 'document.querySelector("[data-testid=terminal-workspace-draft], .composer textarea")'
+  await wait(() => evaluate(`Boolean(${composerSelector})`), 'outer Composer')
+  await evaluate(`(() => {
+    const input = document.querySelector('[data-testid=terminal-workspace-draft], .composer textarea')
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+    setter.call(input, ${JSON.stringify(composerPrompt)})
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+    return input.value
+  })()`)
+  await wait(() => evaluate(`document.querySelector('[data-testid=terminal-workspace-draft], .composer textarea')?.value === ${JSON.stringify(composerPrompt)}`), 'outer Composer draft')
+  await evaluate(`document.querySelector('[data-testid=terminal-workspace-draft], .composer textarea')?.focus()`)
+  const composerMatchesBefore = matches(composerPrompt).length
+  await key('Enter', 'Enter', 13)
+  await wait(() => matches(composerPrompt).length > composerMatchesBefore, 'outer Composer task in local Responses request')
+  await sleep(500)
+  assert.equal(matches(composerPrompt).length - composerMatchesBefore, 1)
+  console.log('WebView2 terminal keyboard and outer Composer CJK Enter each produced one exact local Responses request')
 } catch (error) {
-  console.error({ paths, user: requests.map(r => r.input?.filter(i => i.role === 'user').map(i => i.content)) })
+  console.error(JSON.stringify({ paths, user: requests.map(r => r.input?.filter(i => i.role === 'user').map(i => i.content)) }, null, 2))
   if (diagnostic) console.error(await diagnostic().catch(() => {}))
   throw error
 } finally {

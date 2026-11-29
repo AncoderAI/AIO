@@ -130,10 +130,12 @@ describe('TerminalService', () => {
           .map(([, event]) => event.data).join('')
         const chunks = [...output.matchAll(/CHUNK:([0-9a-f]+)/g)].map((match) => match[1])
         expect(chunks).toEqual([
-          Buffer.from(`\x1b[200~${longTask.replaceAll('\n', '\r')}\x1b[201~\x1b[C\r`).toString('hex'),
-          Buffer.from('\x1b[200~second task\x1b[201~\x1b[C\r').toString('hex'),
+          Buffer.from(`\x1b[200~${longTask.replaceAll('\n', '\r')}\x1b[201~\x1b[C`).toString('hex'),
+          '0d',
+          Buffer.from('\x1b[200~second task\x1b[201~\x1b[C').toString('hex'),
+          '0d',
         ])
-        expect(output.indexOf(chunks[1])).toBeGreaterThan(output.lastIndexOf('READY'))
+        expect(output.indexOf(chunks[2])).toBeGreaterThan(output.lastIndexOf('READY'))
       }, 4_000)
     } finally {
       await service.kill(owner, terminalId)
@@ -170,7 +172,7 @@ describe('TerminalService', () => {
         const output = owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
           .map(([, event]) => event.data).join('')
         const chunks = [...output.matchAll(/CHUNK:([0-9a-f]+)/g)].map((match) => match[1])
-        expect(chunks).toEqual([Buffer.from('plain task\r').toString('hex')])
+        expect(chunks).toEqual([Buffer.from('plain task').toString('hex'), '0d'])
       }, 4_000)
     } finally {
       await service.kill(owner, terminalId)
