@@ -85,6 +85,7 @@ try {
   const launchMenu = 'document.querySelector("[data-testid=desktop-ide-menu-trigger]")'
   const vscodeItem = '[...document.querySelectorAll(".desktop-ide-menu [role=menuitem]")].find((item) => item.textContent.includes("Visual Studio Code"))'
   await waitFor(() => evaluate('Boolean(document.querySelector(".app-shell[data-ready=true]") && ' + launchMenu + ')'), 'AIO IDE menu')
+  await waitFor(() => evaluate('document.querySelector(".title-toolbar__identity strong")?.textContent === ' + JSON.stringify(projectName)), 'active fixture project')
   await evaluate(launchMenu + '.click()')
   await waitFor(() => evaluate('Boolean(' + vscodeItem + ')'), 'Visual Studio Code menu item')
   await evaluate(vscodeItem + '.click()')
