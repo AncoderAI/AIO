@@ -744,7 +744,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     await page.getByTestId('dual-workspace').waitFor()
     const [terminalBox, headlessBox] = await Promise.all([left.boundingBox(), right.boundingBox()])
     assert(terminalBox && headlessBox && headlessBox.x > terminalBox.x, 'Workspaces should be side by side')
-    const card = right.locator('.conversation-top-notice .changes-card')
+    const card = page.locator('.title-toolbar__notice .changes-card')
     await card.waitFor()
     const [cardBox, bodyBox] = await Promise.all([card.boundingBox(), right.locator('.headless-bot-workspace__messages:visible').boundingBox()])
     assert(cardBox && bodyBox && cardBox.y + cardBox.height <= bodyBox.y, 'Changes notice belongs above the conversation')
