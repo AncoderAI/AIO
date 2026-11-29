@@ -59,6 +59,8 @@ it('lets restricted Claude read only the chosen user settings path for login', a
       signal: new AbortController().signal, onDelta: () => undefined })
     const args = start.mock.calls[0][1] as string[]
     expect(args).toContain('--restricted')
+    expect(args[args.indexOf('--permission-mode') + 1]).toBe('plan')
+    expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep')
     expect(args).toContain('stream-json')
     expect(args[args.indexOf('--settings') + 1]).toBe(settings)
   } finally {
@@ -82,6 +84,8 @@ it('grants Bash and scoped environment only to a trusted Bot turn', async () => 
   const args = start.mock.calls[0][1] as string[]
   const options = start.mock.calls[0][2]
   expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Bash')
+  expect(args[args.indexOf('--permission-mode') + 1]).toBe('plan')
+  expect(args[args.indexOf('--permission-prompts') + 1]).toBe('none')
   expect(options?.env?.AIO_BOT_CAPABILITY).toBe('secret')
 })
 

@@ -1,8 +1,23 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
 import { CODING_CLI_IDS, type CodingCliExecutableHost, codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
 
 describe('coding CLI adapters', () => {
+  it('preserves the selected OMP approval policy and leaves terminal permissions to each CLI', () => {
+    const cwd = 'D:/projects/fixture'
+    expect(OMP_RPC_ADAPTER.buildStartArgs({ cwd, environment: {} })).not.toContain('--approval-mode')
+    for (const approvalMode of ['always-ask', 'write', 'yolo']) {
+      const args = OMP_RPC_ADAPTER.buildStartArgs({ cwd, approvalMode, environment: {} })
+      expect(args.slice(args.indexOf('--approval-mode'), args.indexOf('--approval-mode') + 2)).toEqual(['--approval-mode', approvalMode])
+    }
+    for (const id of CODING_CLI_IDS) {
+      const adapter = codingCliAdapter(id)
+      const args = [...adapter.launch({ restoring: false, fresh: true }).args, ...adapter.workerArgs({ systemPrompt: 'work' })]
+      expect(args.join(' ')).not.toMatch(/approval.mode|permission.mode|sandbox|read-only/)
+    }
+  })
+
   it('keeps each plugin launch, restore and interaction policy independent', () => {
     expect(CODING_CLI_IDS).toEqual(['omp', 'claude', 'codex'])
 
