@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readFile, rm, rmdir } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { runClaude } from './claude'
 import { runCodex } from './codex'
 
@@ -36,7 +36,8 @@ async function smoke(executable: string, runner: typeof runCodex, marker: string
 }
 
 async function verifyCodexWrites(executable: string) {
-  const cwd = await mkdtemp(join(tmpdir(), 'aio-codex-write-'))
+  const tempRoot = await realpath(tmpdir())
+  const cwd = await mkdtemp(join(tempRoot, 'aio-codex-write-'))
   const file = join(cwd, 'aio-write-probe.txt')
   const marker = 'AIO-CODEX-WRITE-737'
   const common = { executable, cwd, onDelta: () => undefined }
@@ -44,7 +45,7 @@ async function verifyCodexWrites(executable: string) {
     const first = await runCodex({
       ...common,
       signal: AbortSignal.timeout(100_000),
-      prompt: 'Create aio-write-probe.txt in the current project with exactly this text: ' + marker,
+      prompt: `Create aio-write-probe.txt in the current project with exactly this text: ${marker}`,
     })
     assert.equal((await readFile(file, 'utf8')).trim(), marker)
     const resumed = await runCodex({
@@ -54,10 +55,15 @@ async function verifyCodexWrites(executable: string) {
       prompt: 'Edit the same file in the current project by appending -RESUMED to its contents.',
     })
     assert.equal(resumed.nativeId, first.nativeId)
-    assert.equal((await readFile(file, 'utf8')).trim(), marker + '-RESUMED')
+    assert.equal((await readFile(file, 'utf8')).trim(), `${marker}-RESUMED`)
   } finally {
-    await rm(file, { force: true })
-    await rmdir(cwd)
+    try {
+      if (dirname(cwd) === tempRoot && await realpath(cwd) === cwd) {
+        await rm(cwd, { recursive: true, maxRetries: 3 })
+      }
+    } catch (error) {
+      console.warn('Temporary Codex test directory cleanup failed', error)
+    }
   }
 }
 
