@@ -2,6 +2,7 @@ import { Send, SquareTerminal } from 'lucide-react'
 import { useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { CodingCliPluginStatus } from '@/types/api'
 import { useI18n, type MessageKey } from '@/lib/i18n'
+import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import type { CodingChoice } from './CodingCliPanel'
 import { MenuSelect } from './ui'
 import './TerminalWorkspaceInput.css'
@@ -26,6 +27,7 @@ const agentLabelKeys: Record<CodingChoice, MessageKey> = {
 
 export function TerminalWorkspaceInput({ cwd, agent, cliPlugins, onSelect, botPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
   const { t } = useI18n()
+  const { countSelection, rankOptions } = useChoiceFrequency('terminal-cli')
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
@@ -85,9 +87,9 @@ export function TerminalWorkspaceInput({ cwd, agent, cliPlugins, onSelect, botPi
         icon={<SquareTerminal size={13} />}
         value={agent}
         valueLabel={plugin?.name ?? t(agentLabelKeys[agent])}
-        groups={[{ key: 'terminal-agents', options }]}
+        groups={[{ key: 'terminal-agents', options: rankOptions(options) }]}
         disabled={!cwd}
-        onChange={(value) => onSelect(value as CodingChoice)}
+        onChange={(value) => { countSelection(value); onSelect(value as CodingChoice) }}
       />
       {botPicker}
       <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || sending}><Send size={14} /></button>

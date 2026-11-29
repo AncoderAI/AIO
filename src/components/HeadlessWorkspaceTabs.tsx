@@ -3,6 +3,7 @@ import { forwardRef, useCallback, useImperativeHandle, useLayoutEffect, useRef, 
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import { useI18n } from '@/lib/i18n'
 import { MenuSelect } from './ui'
+import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import type { CodingCliPluginStatus, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
@@ -47,6 +48,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onActiveHistoryChange?(id?: string): void
 }>(function HeadlessWorkspaceTabs({ projectId, cwd, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange }, forwardedRef) {
   const { locale, t } = useI18n()
+  const cliFrequency = useChoiceFrequency('headless-cli')
+  const botFrequency = useChoiceFrequency('headless-bot')
   const [scopes, setScopes] = useState<Record<string, TabScope>>({})
   const sequence = useRef(0)
   const workspaceRefs = useRef(new Map<string, HeadlessBotWorkspaceHandle>())
@@ -166,10 +169,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const creationMenus = <div className="headless-workspace-tabs__menus">
     <div data-testid="headless-new-runtime"><MenuSelect compact label={copy.ordinary} icon={<SquareTerminal size={13} />}
       value={selectedProvider ?? ''} valueLabel={selectedProvider ? PROVIDER_NAMES[selectedProvider] : '—'}
-      disabled={!currentScope} groups={[{ key: 'runtime', options: menuOptions(false) }]} onChange={(value) => openTab(value as TerminalAgent)} /></div>
+      disabled={!currentScope} groups={[{ key: 'runtime', options: cliFrequency.rankOptions(menuOptions(false)) }]}
+      onChange={(value) => { cliFrequency.countSelection(value); openTab(value as TerminalAgent) }} /></div>
     <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
       value={selectedTab?.role ? selectedTab.provider : ''} valueLabel={selectedTab?.role ? t(`bot.option.${selectedTab.provider}`) : t('bot.option.none')}
-      disabled={!currentScope} groups={[{ key: 'bot', options: menuOptions(true) }]} onChange={(value) => openTab(value as TerminalAgent, 'bot')} /></div>
+      disabled={!currentScope} groups={[{ key: 'bot', options: botFrequency.rankOptions(menuOptions(true)) }]}
+      onChange={(value) => { botFrequency.countSelection(value); openTab(value as TerminalAgent, 'bot') }} /></div>
   </div>
 
   return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs">

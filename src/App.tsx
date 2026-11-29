@@ -1131,7 +1131,7 @@ export default function App() {
     setFilesDockWidth(value)
     try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {}
   }
-  const terminalBotPicker = <BotSelector value={botChoice} disabled={!activeProject} onChange={selectTerminalBot} />
+  const terminalBotPicker = <BotSelector value={botChoice} disabled={!activeProject} frequencyKey={dualWorkspaceEnabled ? 'terminal-bot' : undefined} onChange={selectTerminalBot} />
   const terminalDock = (
     <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
       {Object.entries(projectTerminals).map(([key, group]) => {

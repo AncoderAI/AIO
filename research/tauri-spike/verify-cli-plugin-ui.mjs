@@ -1152,6 +1152,39 @@ async function verifyDualTyping(browser, catalog) {
   }
 }
 
+async function verifyMenuFrequency(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
+  const page = await openScenario(browser, plugins, undefined, false)
+  const left = page.locator('[data-workspace-pane="terminal"]')
+  const right = page.locator('[data-workspace-pane="headless"]')
+  const terminalMenu = left.getByRole('button', { name: 'Select terminal agent', exact: true })
+  const leftBot = left.getByTestId('bot-selector')
+  const order = async (container, button) => {
+    await button.click()
+    const names = await container.getByRole('menuitemradio').allTextContents()
+    await button.press('Escape')
+    return names.map((name) => name.trim())
+  }
+  try {
+    for (const name of ['Claude Code', 'OMP', 'Claude Code', 'Codex', 'Claude Code', 'OMP']) {
+      await terminalMenu.click()
+      await left.getByRole('menuitemradio', { name, exact: true }).click()
+    }
+    for (const agent of ['codex', 'omp', 'codex', 'claude', 'codex', 'omp']) await leftBot.selectOption(agent)
+    for (const agent of ['codex', 'claude', 'codex', 'omp', 'codex', 'claude']) await chooseHeadless(right, agent)
+    for (const agent of ['omp', 'claude', 'omp', 'codex', 'omp', 'claude']) await chooseHeadless(right, agent, 'bot')
+    await page.reload()
+    await page.locator('.app-shell[data-ready="true"]').waitFor()
+    assert.deepEqual(await order(left, terminalMenu), ['Claude Code', 'OMP', 'Codex'])
+    assert.deepEqual(await leftBot.locator('option').allTextContents(), ['Codex Bot', 'OMP Bot', 'Claude Code Bot', 'No Bot'])
+    const rightCli = right.getByTestId('headless-new-runtime')
+    const rightBot = right.getByTestId('headless-new-bot')
+    assert.deepEqual(await order(rightCli, rightCli.getByRole('button')), ['Codex', 'Claude Code', 'OMP'])
+    assert.deepEqual(await order(rightBot, rightBot.getByRole('button')), ['OMP Bot', 'Claude Code Bot', 'Codex Bot'])
+    console.log('All four CLI/Bot menus retain their independent descending usage order after reload')
+  } finally { await page.close() }
+}
+
 async function verifyDualPluginIsolation(browser, catalog) {
   for (const missing of catalog) for (const installed of [true, false]) {
     const plugins = catalog.map((item) => item.id === missing.id
@@ -1208,6 +1241,7 @@ try {
 
   if (dualOnly) {
     await verifyDualWorkspaces(browser, catalog)
+    await verifyMenuFrequency(browser, catalog)
   } else if (dualTyping) {
     await verifyDualTyping(browser, catalog)
   } else if (dualPlugins) {
