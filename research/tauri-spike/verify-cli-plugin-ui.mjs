@@ -746,6 +746,14 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert.equal(await right.getByRole('tab', { selected: true }).textContent(), 'OMP')
     assert.equal(await right.locator('.headless-bot-workspace__empty, .composer__controls').count(), 0)
     const scheduler = page.locator('.sidebar-rail').getByTestId('workbench-scheduled-task')
+    const centerX = ({ x, width }) => x + width / 2
+    const [clockBox, clockIcon, railButton] = await Promise.all([
+      scheduler.boundingBox(), scheduler.locator('svg').boundingBox(), page.getByTestId('sidebar-hover-trigger').boundingBox(),
+    ])
+    assert(clockBox && clockIcon && railButton)
+    assert.equal(clockBox.width, railButton.width)
+    assert.equal(clockBox.height, railButton.height)
+    assert(Math.abs(centerX(clockIcon) - centerX(railButton)) < 1, 'Clock icon must align with the other rail buttons')
     await scheduler.click()
     const schedulerPanel = page.getByRole('dialog', { name: 'Scheduled task', exact: true })
     await schedulerPanel.waitFor()

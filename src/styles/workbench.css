@@ -2,7 +2,7 @@
 .app-shell[data-platform='win32']:not([data-native-titlebar]) { padding-top: env(titlebar-area-height, 32px); }
 .sidebar-rail { position: relative; z-index: 85; flex: 0 0 var(--sidebar-rail-width); display: flex; flex-direction: column; align-items: center; gap: 5px; padding-block: 9px; border-right: 1px solid var(--border); background: var(--sidebar); }
 .app-shell[data-platform='darwin']:not([data-native-titlebar]) .sidebar-rail { padding-top: 32px; }
-.sidebar-rail > .icon-button { width: 32px; height: 32px; }
+.sidebar-rail > .icon-button, .sidebar-rail .long-run-panel__trigger--rail { width: 32px; height: 32px; }
 .sidebar-rail > .icon-button:disabled { opacity: .5; }
 .app-shell:has(.workbench-files-pane) { --files-pane-width: clamp(var(--files-pane-min-width, 120px), var(--files-pane-user-width, 220px), max(var(--files-pane-min-width, 120px), calc(100vw - var(--sidebar-rail-width) - var(--files-dock-sidebar-width) - 80px))); }
 .app-shell:has(.workbench-files-pane):has(.auto-hide-panel--sidebar:not([data-collapsed])) { --files-dock-sidebar-width: 280px; }

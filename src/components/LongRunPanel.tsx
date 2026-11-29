@@ -209,7 +209,7 @@ export function LongRunPanel({
     <div className={`long-run-panel${railPlacement ? ' long-run-panel--rail' : ''}`} ref={rootRef}>
       <IconButton
         label={triggerTitle}
-        className={`permissions-chip long-run-panel__trigger ${railPlacement ? 'long-run-panel__trigger--rail' : ''} ${open ? 'is-active' : ''}`}
+        className={`long-run-panel__trigger ${railPlacement ? 'long-run-panel__trigger--rail' : 'permissions-chip'} ${open ? 'is-active' : ''}`}
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
         data-testid={railPlacement ? 'workbench-scheduled-task' : undefined}
@@ -220,8 +220,7 @@ export function LongRunPanel({
           setOpen(true)
         }}
       >
-        {railPlacement ? <Clock3 size={15} /> : <Hourglass size={12} />}
-        <span className="long-run-panel__trigger-label">{railPlacement ? '' : t('composer.nightTask.trigger')}</span>
+        {railPlacement ? <Clock3 size={17} /> : <><Hourglass size={12} /> <span className="long-run-panel__trigger-label">{t('composer.nightTask.trigger')}</span></>}
       </IconButton>
       {open ? (
         <div className="long-run-panel__menu" id={menuId} role="dialog" aria-label={t('composer.nightTask.heading')}>
