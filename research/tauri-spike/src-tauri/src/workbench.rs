@@ -214,7 +214,7 @@ pub async fn desktop_request(
                 return Err("Select a project folder through the desktop dialog".into())
             }
             "projects:add" => {
-                let Some(path) = pick_folder()? else {
+                let Some(path) = pick_folder(&app)? else {
                     return Ok(Value::Null);
                 };
                 args = vec![json!(path)];
@@ -248,16 +248,18 @@ pub async fn desktop_request(
 }
 
 #[cfg(windows)]
-fn pick_folder() -> Result<Option<String>, String> {
-    pick_windows_path(
-        concat!(
-            "$picker = New-Object System.Windows.Forms.FolderBrowserDialog; ",
-            "$picker.ShowNewFolderButton = $false; ",
-            "try { if ($picker.ShowDialog() -eq 'OK') { [Console]::Write($picker.SelectedPath) } } ",
-            "finally { $picker.Dispose() }"
-        ),
-        "The project folder dialog could not open",
-    )
+fn pick_folder(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    let owner = app
+        .get_webview_window("main")
+        .and_then(|window| window.hwnd().ok())
+        .map_or(0, |handle| handle.0 as isize);
+    let source = include_str!("windows_project_folder_picker.cs");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition @'\n{source}\n'@\n\
+         $selected = [WindowsProjectFolderPicker]::Pick([IntPtr][Int64]{owner}); \
+         if ($null -ne $selected) {{ [Console]::Write($selected) }}"
+    );
+    pick_windows_path(&script, "The project folder dialog could not open")
 }
 
 #[cfg(windows)]
@@ -313,7 +315,7 @@ fn macos_picker(script: &str) -> Result<Option<String>, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn pick_folder() -> Result<Option<String>, String> {
+fn pick_folder(_app: &tauri::AppHandle) -> Result<Option<String>, String> {
     macos_picker("POSIX path of (choose folder)")
 }
 
@@ -323,7 +325,7 @@ fn pick_executable() -> Result<Option<String>, String> {
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
-fn pick_folder() -> Result<Option<String>, String> {
+fn pick_folder(_app: &tauri::AppHandle) -> Result<Option<String>, String> {
     Err("Project selection is unavailable on this platform".into())
 }
 
