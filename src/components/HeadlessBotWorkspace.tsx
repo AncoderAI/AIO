@@ -214,7 +214,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         <strong>{message.role === 'user' ? t('headlessBot.you') : providerName}</strong>
         {message.role === 'assistant' ? <MarkdownText text={message.text} streaming={running && index === displayedMessages.length - 1} /> : <p>{message.text}</p>}
       </article>)}
-      {!displayedMessages.length ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
+      {!displayedMessages.length && (choice !== 'omp' || role === 'bot') ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
     </div>
     <form className="headless-bot-workspace__composer" onSubmit={submit}>
       {scope?.error ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}

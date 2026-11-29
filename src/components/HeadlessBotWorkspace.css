@@ -1,4 +1,5 @@
-.headless-bot-workspace { min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; background: var(--canvas); }
+.headless-bot-workspace { min-width: 0; min-height: 0; flex: 1; display: flex; flex-direction: column; background: var(--canvas); }
+.headless-bot-workspace[hidden] { display: none; }
 .headless-bot-workspace__messages { min-height: 0; flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 22px clamp(14px, 3vw, 34px); }
 .headless-bot-message { max-width: 880px; margin: 0 auto 18px; }
 .headless-bot-message strong { display: block; margin-bottom: 6px; color: var(--text-tertiary); font-size: 9.5px; letter-spacing: .04em; text-transform: uppercase; }

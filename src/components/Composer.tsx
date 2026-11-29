@@ -84,6 +84,7 @@ interface ComposerProps {
   longRunActive?: boolean
   /** The active project is a Git checkout that night tasks can work in (on its current branch). */
   nightTasksAvailable?: boolean
+  compactHeadless?: boolean
   /** Queues a durable `/goal` or `/loop` task through the night-task scheduler. */
   onCreateNightTask?(input: NightTaskCreateOptions): Promise<void>
   onSend(prompt: string, images: PromptImage[], intent: PromptDeliveryIntent): Promise<void> | void
@@ -160,6 +161,7 @@ export const Composer = memo(function Composer({
   onCreateWorktree,
   longRunActive = false,
   nightTasksAvailable = false,
+  compactHeadless = false,
   onCreateNightTask,
   onSend,
   onSendToTerminal,
@@ -818,6 +820,7 @@ export const Composer = memo(function Composer({
                 void imageAttachments.ingest(files)
               }}
             />
+            {!compactHeadless ? <>
             <MenuSelect
               label={t('composer.select.model')}
               compact
@@ -904,6 +907,7 @@ export const Composer = memo(function Composer({
                 </div>
               ) : null}
             </div>
+            </> : null}
             {canScheduleNightTasks ? (
               <LongRunPanel
                 prompt={value}

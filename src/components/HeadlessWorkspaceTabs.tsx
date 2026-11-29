@@ -36,7 +36,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   projectId?: string
   cwd?: string
   cliPlugins?: CodingCliPluginStatus[]
-  legacy: ReactNode
+  legacy(visible: boolean): ReactNode
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
 }>(function HeadlessWorkspaceTabs({ projectId, cwd, cliPlugins, legacy, messageEnterAction }, forwardedRef) {
   const { locale } = useI18n()
@@ -123,7 +123,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs">
     <header className="headless-workspace-tabs__bar">
       <div className="headless-workspace-tabs__list" role="tablist" aria-label={copy.conversation}>
-        <button ref={visibleScope.activeId === LEGACY_ID ? activeTabRef : undefined} type="button" role="tab" aria-selected={visibleScope.activeId === LEGACY_ID} className={visibleScope.activeId === LEGACY_ID ? 'is-active' : ''} onClick={() => select(LEGACY_ID)}>{copy.conversation}</button>
+        <button ref={visibleScope.activeId === LEGACY_ID ? activeTabRef : undefined} type="button" role="tab" aria-selected={visibleScope.activeId === LEGACY_ID} className={visibleScope.activeId === LEGACY_ID ? 'is-active' : ''} onClick={() => select(LEGACY_ID)}>OMP</button>
         {visibleScope.tabs.map((tab) => <div className={visibleScope.activeId === tab.id ? 'headless-workspace-tab is-active' : 'headless-workspace-tab'} key={tab.id} data-provider={tab.provider} data-role={tab.role ?? 'ordinary'}>
           <button ref={visibleScope.activeId === tab.id ? activeTabRef : undefined} type="button" role="tab" aria-label={tabName(tab)} aria-selected={visibleScope.activeId === tab.id} onClick={() => select(tab.id)}>{tabName(tab)}{tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}</button>
           <button type="button" className="headless-workspace-tab__close" aria-label={(tab.running ? copy.cancelClose : copy.close).replace('{name}', tabName(tab))} onClick={() => void close(currentScope!, tab.id)}><X size={12} /></button>
@@ -133,7 +133,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       <label className="headless-workspace-tabs__new"><Bot size={13} /><span className="sr-only">{copy.bot}</span><select data-testid="headless-new-bot" value="" disabled={!currentScope} onChange={(event) => { const provider = event.target.value as TerminalAgent; if (provider) openTab(provider, 'bot'); event.target.value = '' }}><option value="">+</option>{(['omp', 'claude', 'codex'] as const).map((provider) => <option value={provider} disabled={optionDisabled(provider)} key={provider}>{PROVIDER_NAMES[provider]} Bot{optionDisabled(provider) ? ` (${copy.unavailable})` : ''}</option>)}</select></label>
     </header>
     <div className="headless-workspace-tabs__pages">
-      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={visibleScope.activeId !== LEGACY_ID}>{legacy}</div>
+      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={visibleScope.activeId !== LEGACY_ID}>{legacy(visibleScope.activeId === LEGACY_ID)}</div>
       {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} hidden={scope !== currentScope || visibleScope.activeId !== tab.id} key={`${scope}:${tab.id}`}>
         <HeadlessBotWorkspace
           ref={(value) => { if (value) workspaceRefs.current.set(tab.id, value); else workspaceRefs.current.delete(tab.id) }}
