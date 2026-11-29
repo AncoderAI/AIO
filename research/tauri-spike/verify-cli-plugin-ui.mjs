@@ -782,6 +782,11 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert(tabsBox && transcriptBox && inputDockBox)
     assert(transcriptBox.y + transcriptBox.height <= tabsBox.y + 1)
     assert(tabsBox.y + tabsBox.height <= inputDockBox.y + 1, 'Session tabs belong immediately above the input')
+    const footer = right.locator('.headless-bot-workspace__composer footer:visible')
+    for (const menu of ['headless-new-runtime', 'headless-new-bot']) {
+      await footer.getByTestId(menu).waitFor()
+      assert.equal(await right.locator('.headless-workspace-tabs__bar').getByTestId(menu).count(), 0)
+    }
     await assertDraftFocus(defaultOmpInput)
     await defaultOmpInput.fill('Reply in the default OMP tab')
     await defaultOmpInput.press('Enter')

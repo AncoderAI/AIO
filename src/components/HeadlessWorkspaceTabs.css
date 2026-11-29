@@ -9,7 +9,8 @@
 .headless-workspace-tab__close { width: 25px; height: 25px; display: grid; place-items: center; margin-right: 3px; border-radius: 5px; color: var(--text-tertiary); background: transparent; }
 .headless-workspace-tab__close:hover, .headless-workspace-tab__close:focus-visible { color: var(--text); background: var(--surface-hover); }
 .headless-workspace-tab__running { width: 6px; height: 6px; display: inline-block; margin-left: 6px; border-radius: 50%; background: var(--accent); }
-.headless-workspace-tabs__new { height: 28px; display: flex; align-items: center; gap: 2px; margin-right: 5px; padding: 0 5px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-secondary); background: var(--surface-raised); }
+.headless-workspace-tabs__menus { display: flex; flex: 0 0 auto; gap: 5px; }
+.headless-workspace-tabs__new { height: 28px; display: flex; align-items: center; gap: 2px; padding: 0 5px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-secondary); background: var(--surface-raised); }
 .headless-workspace-tabs__new select { width: 30px; border: 0; outline: 0; color: inherit; background: transparent; }
 .headless-workspace-tabs__pages, .headless-workspace-tabs__page { grid-area: 1 / 1 / -1 / 2; min-width: 0; min-height: 0; display: grid; grid-template-rows: subgrid; }
 .headless-workspace-tabs__page[hidden] { display: none; }

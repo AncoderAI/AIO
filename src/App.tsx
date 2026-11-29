@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent } from 'react'
+import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
 import { GitBranch, PanelLeft } from 'lucide-react'
 import { Sidebar } from '@/components/Sidebar'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
@@ -898,9 +898,6 @@ export default function App() {
     setTerminalPaneCollapsed(false)
     void changeBot(choice).catch(reportError)
   }
-  const selectHeadlessBot = (choice: BotChoice) => {
-    if (choice !== 'none') headlessTabsRef.current?.openTab(choice, 'bot')
-  }
   const submitTerminalWorkspaceInput = async (prompt: string) => {
     if (botChoice !== 'none') return sendComposerToBot(prompt)
     const generation = workspace.workspaceRef.current.generation
@@ -1101,7 +1098,6 @@ export default function App() {
     try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {}
   }
   const terminalBotPicker = <BotSelector value={botChoice} disabled={!activeProject} onChange={selectTerminalBot} />
-  const headlessBotPicker = <BotSelector value="none" disabled={!activeProject} onChange={selectHeadlessBot} />
   const terminalDock = (
     <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
       {Object.entries(projectTerminals).map(([key, group]) => {
@@ -1153,10 +1149,10 @@ export default function App() {
     && settingsState.settings.showFileChangesPopup && !changesCardDismissed
     ? <ChangesCard git={git} onOpenChanges={openChanges} onClose={() => setChangesCardDismissed(true)} />
     : null
-  const ordinaryConversation = (
+  const ordinaryConversation = (controls?: ReactNode) => (
     <main className={`conversation-pane ${!dualWorkspaceEnabled && terminalOpen && compactTerminalWorkspace ? 'conversation-pane--terminal-compact' : ''}`}>
       <CodingCliPanel onPrepareTerminal={dualWorkspaceEnabled ? undefined : preloadTerminalDrawer} onRefreshCliPlugins={registry && !ompReady ? redetectCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={dualWorkspaceEnabled ? (agent) => headlessTabsRef.current?.openTab(agent) : setCodingChoice}
-        botPicker={dualWorkspaceEnabled ? headlessBotPicker : terminalBotPicker}
+        botPicker={dualWorkspaceEnabled ? controls : terminalBotPicker}
         terminalTarget={!dualWorkspaceEnabled && botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : undefined}
         onLaunch={dualWorkspaceEnabled ? undefined : (agent, fresh) => { void openTerminal(agent, fresh) }} onSendToTerminal={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? sendComposerToBot : terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
         onError={reportError} renderOmp={(runtimePicker, visible) => (
@@ -1176,7 +1172,7 @@ export default function App() {
           } : undefined}
         /> : null}
         {dualWorkspaceEnabled ? null : changesCard}
-        <Composer compactHeadless={dualWorkspaceEnabled} runtimePicker={runtimePicker} botPicker={dualWorkspaceEnabled ? headlessBotPicker : terminalBotPicker} terminalTarget={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : ompTerminalActive ? 'OMP' : undefined} key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} submitting={submitting && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} loading={workspace.loadingSession && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} nightTasksAvailable={!dualWorkspaceEnabled && Boolean(bridge && activeProject && !activeProject.inferred && worktrees.length > 0)} onCreateNightTask={!dualWorkspaceEnabled && bridge ? createNightTask : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={dualWorkspaceEnabled ? undefined : terminalSelection} getTerminalContext={dualWorkspaceEnabled ? undefined : () => terminalDrawerRef.current?.readSelectionContext()} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendPrompt} onSendToTerminal={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? sendComposerToBot : ompTerminalActive ? sendComposerToTerminal : undefined} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={dualWorkspaceEnabled ? undefined : () => { terminalDrawerRef.current?.clearSelection() }} />
+        <Composer compactHeadless={dualWorkspaceEnabled} runtimePicker={dualWorkspaceEnabled ? controls : runtimePicker} botPicker={dualWorkspaceEnabled ? undefined : terminalBotPicker} terminalTarget={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : ompTerminalActive ? 'OMP' : undefined} key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} submitting={submitting && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} loading={workspace.loadingSession && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} nightTasksAvailable={!dualWorkspaceEnabled && Boolean(bridge && activeProject && !activeProject.inferred && worktrees.length > 0)} onCreateNightTask={!dualWorkspaceEnabled && bridge ? createNightTask : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={dualWorkspaceEnabled ? undefined : terminalSelection} getTerminalContext={dualWorkspaceEnabled ? undefined : () => terminalDrawerRef.current?.readSelectionContext()} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendPrompt} onSendToTerminal={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? sendComposerToBot : ompTerminalActive ? sendComposerToTerminal : undefined} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={dualWorkspaceEnabled ? undefined : () => { terminalDrawerRef.current?.clearSelection() }} />
       </div>
       </div>
       )} />
@@ -1269,13 +1265,14 @@ export default function App() {
                   projectId={activeProject?.id}
                   cwd={activeCwd}
                   cliPlugins={registry ? cliPlugins : undefined}
-                  legacy={(visible) => <>
+                  legacy={(visible, controls) => <>
                     {changesCard ? <div className="conversation-top-notice">{changesCard}</div> : null}
-                    {workspace.activeSessionId ? ordinaryConversation : null}
+                    {workspace.activeSessionId ? ordinaryConversation(controls) : null}
                     <HeadlessBotWorkspace
                       projectId={activeProject?.id}
                       cwd={activeCwd}
                       choice="omp"
+                      botPicker={controls}
                       available={!registry || ompReady}
                       visible={visible && !workspace.activeSessionId}
                       messageEnterAction={settingsState.settings.messageEnterAction}
@@ -1290,7 +1287,7 @@ export default function App() {
               />
             </div>
             {view !== 'session' ? workbenchPage : null}
-          </> : <>{terminalDock}{view === 'session' ? ordinaryConversation : workbenchPage}</>}
+          </> : <>{terminalDock}{view === 'session' ? ordinaryConversation() : workbenchPage}</>}
 
         </div>
           {inspectorVisible && !layout.compactLayout ? <div className="floating-inspector-resize" onPointerEnter={cancelInspectorHide} onPointerLeave={hideInspectorOnExit}><ResizeHandle orientation="vertical" label={t('app.resizeInspectorAria')} value={layout.inspectorWidth} min={INSPECTOR_MIN} max={layout.inspectorMax} defaultValue={INSPECTOR_DEFAULT} onChange={layout.setInspectorWidth} /></div> : null}
