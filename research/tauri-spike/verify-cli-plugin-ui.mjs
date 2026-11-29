@@ -913,6 +913,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert.equal(await left.getByTestId('bot-selector').locator('.menu-select__value').textContent(), 'No Bot')
     assert.equal(await left.getByRole('tab', { name: /Codex_Bot/ }).count(), 2)
     await leftInput.fill('Independent left draft')
+    const terminalCountBeforeHeadless = await terminalCount()
 
     const rightTabs = right.getByTestId('headless-workspace-tabs')
     const rightInput = right.locator('[data-testid="headless-bot-input"]:visible')
@@ -1091,7 +1092,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     }
     await selectTab(stable)
     assert.equal(await rightInput.inputValue(), 'Independent right draft')
-    assert.equal(await terminalCount(), launches, 'Right pane must not create PTYs')
+    assert.equal(await terminalCount(), terminalCountBeforeHeadless, 'Right pane must not create PTYs')
     await page.getByTestId('sidebar-hover-trigger').hover()
     await page.locator('.sidebar .project-row__main').getByText('Second project', { exact: true }).click()
     await page.locator('.title-toolbar__identity strong').getByText('Second project', { exact: true }).waitFor()
