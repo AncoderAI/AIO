@@ -4,9 +4,12 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { DesktopIdeService } from '../../electron/main/desktop-ides'
 
-function childProcess() {
+function childProcess(exitCode = 0) {
   const child = new EventEmitter() as ChildProcess
-  queueMicrotask(() => child.emit('spawn'))
+  queueMicrotask(() => {
+    child.emit('spawn')
+    child.emit('exit', exitCode, null)
+  })
   return child
 }
 
@@ -53,6 +56,29 @@ describe('DesktopIdeService', () => {
     await service.open('cursor')
     expect(spawn).toHaveBeenLastCalledWith(expect.stringMatching(/Cursor\.exe$/), [])
     await expect(service.open('custom-editor')).rejects.toThrow(/Unknown desktop IDE/)
+  })
+
+  it('tries the next installed VS Code when the first process exits unsuccessfully after spawning', async () => {
+    const installed = 'C:\\Users\\test\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe'
+    const portable = 'D:\\Tools\\VS Code\\Code.exe'
+    const spawn = vi.fn().mockImplementationOnce(() => childProcess(1)).mockImplementationOnce(() => childProcess())
+    const service = new DesktopIdeService(async (root) => root, {
+      platform: 'win32', userHome: 'C:\\Users\\test',
+      environment: { PATH: 'D:\\Tools\\VS Code\\bin' },
+      executableExists: async (path) => path === installed || path === portable, spawn,
+    })
+
+    await service.open('vscode', 'D:\\Project')
+    expect(spawn.mock.calls).toEqual([[installed, ['D:\\Project']], [portable, ['D:\\Project']]])
+  })
+
+  it('reports an early editor exit when there is no working alternate installation', async () => {
+    const service = new DesktopIdeService(async (root) => root, {
+      platform: 'win32', userHome: 'C:\\Users\\test',
+      executableExists: async (path) => path.endsWith('Microsoft VS Code\\Code.exe'),
+      spawn: () => childProcess(7),
+    })
+    await expect(service.open('vscode')).rejects.toThrow('exited during startup (7)')
   })
 
   it('does not start an IDE when project authorization fails', async () => {

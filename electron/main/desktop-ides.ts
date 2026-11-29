@@ -70,11 +70,17 @@ function isDesktopIdeId(value: unknown): value is DesktopIdeId {
 }
 
 function defaultSpawn(executable: string, args: string[]): ChildProcess {
+  const env = { ...process.env }
+  // A desktop editor must start as an Electron app even if AIO was launched by an editor CLI.
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete env[key]
+  }
   const child = spawnProcess(executable, args, {
     detached: true,
     shell: false,
     stdio: 'ignore',
     windowsHide: true,
+    env,
   })
   child.unref()
   return child
@@ -115,13 +121,43 @@ export class DesktopIdeService {
     if (!isDesktopIdeId(idValue)) throw new TypeError('Unknown desktop IDE')
     if (rootValue !== undefined && typeof rootValue !== 'string') throw new TypeError('Project root must be a string')
     const definition = definitions.find(({ id }) => id === idValue)!
-    const executable = await this.findExecutable(definition)
-    if (!executable) throw new Error(`${definition.name} is not installed`)
-    const projectRoot = rootValue === undefined ? undefined : await this.authorizeProjectRoot(rootValue)
-    await new Promise<void>((resolve, reject) => {
-      const child = this.spawn(executable, projectRoot ? [projectRoot] : [])
-      child.once('spawn', resolve)
-      child.once('error', reject)
+    const root = rootValue === undefined ? undefined : await this.authorizeProjectRoot(rootValue)
+    const args = root ? [root] : []
+    const failures: string[] = []
+    for (const executable of this.candidates(definition)) {
+      if (!await this.executableExists(executable)) continue
+      try {
+        await this.start(executable, args)
+        return
+      } catch (error) {
+        failures.push(error instanceof Error ? error.message : String(error))
+      }
+    }
+    if (!failures.length) throw new Error(`${definition.name} is not installed`)
+    throw new Error(`${definition.name} could not start. ${failures.join(' ')}`)
+  }
+
+  private async start(executable: string, args: string[]): Promise<void> {
+    const child = this.spawn(executable, args)
+    return new Promise((resolve, reject) => {
+      let startupTimer: ReturnType<typeof setTimeout> | undefined
+      const finish = (error?: Error) => {
+        clearTimeout(startupTimer)
+        child.off('spawn', onSpawn)
+        child.off('exit', onExit)
+        child.off('error', finish)
+        if (error) reject(error)
+        else resolve()
+      }
+      // Starting the process is not sufficient to detect a failed desktop launch.
+      const onSpawn = () => { startupTimer = setTimeout(finish, 1_000) }
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        // Electron can exit successfully after forwarding the folder to an existing instance.
+        finish(code === 0 ? undefined : new Error(`${executable} exited during startup (${code ?? signal ?? 'unknown'}).`))
+      }
+      child.once('spawn', onSpawn)
+      child.once('exit', onExit)
+      child.once('error', finish)
     })
   }
 

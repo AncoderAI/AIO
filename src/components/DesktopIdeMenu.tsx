@@ -142,6 +142,7 @@ export function DesktopIdeMenu({ projectRoot }: { projectRoot?: string }) {
       setOpen(false)
     } catch (error) {
       setFailure(errorMessage(error))
+      setOpen(true)
     } finally {
       setLaunching(undefined)
     }
