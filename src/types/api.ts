@@ -1000,6 +1000,8 @@ export interface PrimeWorkApi {
   }
   terminal: {
     listRestorable?(projectIds: string[]): Promise<Record<string, TerminalRestoreEntry[]>>
+    /** Writes a pasted image to a temporary file and returns its absolute path. */
+    attachImage?(image: PromptImage): Promise<string>
     create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>
     bindSession(terminalId: string, sessionPath: string): Promise<boolean>
     input(terminalId: string, data: string, isTask?: boolean): void | Promise<void>

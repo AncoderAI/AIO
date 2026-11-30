@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
-import { lstat, mkdir, readdir, realpath, stat } from 'node:fs/promises'
-import { basename, isAbsolute, parse, relative, resolve } from 'node:path'
-import { homedir } from 'node:os'
+import { lstat, mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
 
 import type { AgentWorktreeCreateOptions, AppSettings, HeadlessJob, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
@@ -713,6 +713,16 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       })
     }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
+    case 'terminal:attach-image': {
+      const [image] = validatePromptImages([first]) ?? []
+      if (!image) throw new TypeError('Invalid image')
+      const directory = join(tmpdir(), 'aio-paste')
+      await mkdir(directory, { recursive: true })
+      const extension = image.mimeType.toLowerCase() === 'image/jpeg' ? 'jpg' : image.mimeType.toLowerCase().slice('image/'.length)
+      const path = join(directory, `paste-${Date.now()}-${randomUUID().slice(0, 8)}.${extension}`)
+      await writeFile(path, Buffer.from(image.data, 'base64'))
+      return path
+    }
     case 'terminal:submit-task': {
       const service = await terminalService(context)
       const terminalId = requireId(first, 'terminal id')

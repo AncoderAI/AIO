@@ -87,6 +87,27 @@ describe('TerminalWorkspaceInput', () => {
     expect(onSend).toHaveBeenLastCalledWith('continue editing')
   })
 
+  it('turns a pasted image into a temporary file path in the draft', async () => {
+    const attachImage = vi.fn(async () => 'C:\\Temp\\aio-paste\\paste-1.png')
+    ;(window as unknown as { prime?: unknown }).prime = { terminal: { attachImage } }
+    try {
+      await render()
+      const image = new File([Uint8Array.of(137, 80, 78, 71)], 'shot.png', { type: 'image/png' })
+      Object.defineProperty(image, 'arrayBuffer', { value: async () => Uint8Array.of(137, 80, 78, 71).buffer })
+      const event = new Event('paste', { bubbles: true, cancelable: true })
+      Object.defineProperty(event, 'clipboardData', { value: {
+        items: [{ kind: 'file', getAsFile: () => image }],
+        getData: () => '',
+      } })
+      await act(async () => { input().dispatchEvent(event) })
+      await vi.waitFor(() => expect(input().value).toBe('C:\\Temp\\aio-paste\\paste-1.png '))
+      expect(attachImage).toHaveBeenCalledWith({ type: 'image', mimeType: 'image/png', data: 'iVBORw==' })
+      expect(event.defaultPrevented).toBe(true)
+    } finally {
+      delete (window as unknown as { prime?: unknown }).prime
+    }
+  })
+
   it('uses Enter or modified Enter according to the pane setting and restores a failed draft', async () => {
     const onSend = vi.fn(async () => { throw new Error('terminal rejected') })
     await render({ onSend, messageEnterAction: 'newline' })

@@ -1,9 +1,10 @@
 import { Send, SquareTerminal } from 'lucide-react'
-import { useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from 'react'
 import type { CodingCliPluginStatus } from '@/types/api'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
+import { isComposerImage, readPromptImage } from '@/hooks/useComposerImages'
 import type { CodingChoice } from './CodingCliPanel'
 import { MenuSelect } from './ui'
 import './TerminalWorkspaceInput.css'
@@ -36,8 +37,11 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, requireEd
   const [editMode, setEditMode] = useState(false)
   const canSend = !requireEditMode || editing || editMode
   const [sending, setSending] = useState(false)
+  const [attaching, setAttaching] = useState(false)
   const [error, setError] = useState('')
   const inFlight = useRef(false)
+  const draftRef = useRef<HTMLTextAreaElement>(null)
+  const pendingCaret = useRef<number | undefined>(undefined)
   const plugin = cliPlugins?.find(({ id }) => id === agent)
   const options = useMemo(() => choices.map((choice) => {
     const candidate = cliPlugins?.find(({ id }) => id === choice)
@@ -49,6 +53,46 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, requireEd
       hint: unavailable ? t('dualWorkspace.agent.unavailable') : undefined,
     }
   }), [cliPlugins, t])
+
+  useEffect(() => {
+    if (pendingCaret.current === undefined) return
+    const caret = pendingCaret.current
+    pendingCaret.current = undefined
+    draftRef.current?.focus()
+    draftRef.current?.setSelectionRange(caret, caret)
+  }, [draft])
+
+  // A terminal only carries text, so a pasted image becomes a temporary file
+  // whose path is inserted into the draft for the CLI to open.
+  const pasteImages = async (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!cwd || sending) return
+    const files = Array.from(event.clipboardData?.items ?? [])
+      .flatMap((item) => {
+        const file = item.kind === 'file' ? item.getAsFile() : null
+        return file && isComposerImage(file) ? [file] : []
+      })
+    if (!files.length) return
+    const attach = window.prime?.terminal?.attachImage
+    if (!attach) {
+      setError(t('dualWorkspace.terminal.imageUnavailable'))
+      return
+    }
+    if (!event.clipboardData.getData('text/plain')) event.preventDefault()
+    const caret = event.currentTarget.selectionStart ?? draft.length
+    setAttaching(true)
+    setError('')
+    try {
+      const paths: string[] = []
+      for (const file of files) paths.push(await attach(await readPromptImage(file)))
+      const insertion = paths.map((path) => `${path} `).join('')
+      setDraft((current) => current.slice(0, caret) + insertion + current.slice(caret))
+      pendingCaret.current = caret + insertion.length
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setAttaching(false)
+    }
+  }
 
   const submit = async (event?: FormEvent) => {
     event?.preventDefault()
@@ -70,6 +114,8 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, requireEd
 
   return <form className="terminal-workspace-input" data-testid="terminal-workspace-input" onSubmit={submit}>
     <textarea
+      ref={draftRef}
+      onPaste={pasteImages}
       onMouseDown={preserveSelectionForRightClickPaste}
       onContextMenu={pasteIntoTextarea}
       data-testid="terminal-workspace-draft"
@@ -101,7 +147,7 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, requireEd
       />
       {botPicker}
       {requireEditMode ? <label className="terminal-workspace-input__edit"><input type="checkbox" checked={Boolean(editing || editMode)} disabled={!cwd || editing || sending} onChange={(event) => setEditMode(event.currentTarget.checked)} />{t('dualWorkspace.terminal.editMode')}</label> : null}
-      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || !canSend || sending || selectionPending}><Send size={14} /></button>
+      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || !canSend || sending || attaching || selectionPending}><Send size={14} /></button>
     </div>
   </form>
 }
