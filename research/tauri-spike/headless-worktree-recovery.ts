@@ -1,0 +1,143 @@
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute } from 'node:path'
+
+import type { AgentWorktreeRecord, HeadlessStartOptions, TerminalAgent } from '../../src/types/api'
+import { isRecord } from '../../electron/main/validation'
+
+export interface PendingHeadlessWorktreeTurn {
+  worktreeId: string
+  projectId: string
+  cwd: string
+  pluginId: TerminalAgent
+  role?: 'bot'
+  prompt: string
+  resume?: string
+  createdAt: string
+  updatedAt: string
+  lastError?: string
+  completed?: boolean
+}
+
+interface RecoveryState { version: 1; pending: PendingHeadlessWorktreeTurn[] }
+
+function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
+  if (!isRecord(value)
+    || typeof value.worktreeId !== 'string'
+    || typeof value.projectId !== 'string'
+    || typeof value.cwd !== 'string' || !isAbsolute(value.cwd)
+    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex')
+    || (value.role !== undefined && value.role !== 'bot')
+    || typeof value.prompt !== 'string' || !value.prompt
+    || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
+    || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) return undefined
+  return {
+    worktreeId: value.worktreeId,
+    projectId: value.projectId,
+    cwd: value.cwd,
+    pluginId: value.pluginId,
+    role: value.role,
+    prompt: value.prompt,
+    resume: typeof value.resume === 'string' ? value.resume : undefined,
+    createdAt: value.createdAt,
+    updatedAt: value.updatedAt,
+    completed: value.completed === true || undefined,
+    lastError: typeof value.lastError === 'string' ? value.lastError.slice(0, 500) : undefined,
+  }
+}
+
+export class HeadlessWorktreeRecovery {
+  private state: RecoveryState = { version: 1, pending: [] }
+  private loaded?: Promise<void>
+  private writes = Promise.resolve()
+
+  constructor(private readonly statePath: string) {}
+
+  private async load(): Promise<void> {
+    this.loaded ??= readFile(this.statePath, 'utf8').then((text) => {
+      const parsed: unknown = JSON.parse(text)
+      if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.pending)) return
+      this.state = { version: 1, pending: parsed.pending.map(parsePending).filter((item): item is PendingHeadlessWorktreeTurn => Boolean(item)) }
+    }, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+    })
+    await this.loaded
+  }
+
+  private async persist(): Promise<void> {
+    const text = `${JSON.stringify(this.state, null, 2)}\n`
+    this.writes = this.writes.then(async () => {
+      await mkdir(dirname(this.statePath), { recursive: true })
+      const temporary = `${this.statePath}.${randomUUID()}.tmp`
+      await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })
+      await rename(temporary, this.statePath)
+    })
+    await this.writes
+  }
+
+  async checkpoint(record: AgentWorktreeRecord, options: HeadlessStartOptions): Promise<PendingHeadlessWorktreeTurn> {
+    await this.load()
+    const existing = this.state.pending.find((item) => item.worktreeId === record.id)
+    if (existing) throw new Error('This session worktree already has a pending background turn')
+    const now = new Date().toISOString()
+    const pending: PendingHeadlessWorktreeTurn = {
+      worktreeId: record.id,
+      projectId: record.projectId,
+      cwd: record.cwd,
+      pluginId: options.pluginId,
+      role: options.role,
+      prompt: options.prompt,
+      resume: options.resume,
+      createdAt: now,
+      updatedAt: now,
+    }
+    this.state.pending.push(pending)
+    await this.persist()
+    return { ...pending }
+  }
+
+  async updateResume(projectId: string, resume?: string): Promise<void> {
+    if (!resume) return
+    await this.load()
+    const pending = this.state.pending.find((item) => item.projectId === projectId)
+    if (!pending || pending.resume === resume) return
+    pending.resume = resume
+    pending.updatedAt = new Date().toISOString()
+    delete pending.lastError
+    await this.persist()
+  }
+
+  async markCompleted(projectId: string): Promise<void> {
+    await this.load()
+    const pending = this.state.pending.find((item) => item.projectId === projectId)
+    if (!pending || pending.completed) return
+    pending.completed = true
+    pending.updatedAt = new Date().toISOString()
+    await this.persist()
+  }
+
+  async recordRestartFailure(worktreeId: string, error: unknown): Promise<void> {
+    await this.load()
+    const pending = this.state.pending.find((item) => item.worktreeId === worktreeId)
+    if (!pending) return
+    pending.lastError = (error instanceof Error ? error.message : String(error)).slice(0, 500)
+    pending.updatedAt = new Date().toISOString()
+    await this.persist()
+  }
+
+  async clearProject(projectId: string): Promise<void> {
+    await this.load()
+    const previous = this.state.pending.length
+    this.state.pending = this.state.pending.filter((item) => item.projectId !== projectId)
+    if (this.state.pending.length !== previous) await this.persist()
+  }
+
+  async flush(): Promise<void> {
+    await this.writes
+  }
+
+  async list(): Promise<PendingHeadlessWorktreeTurn[]> {
+    await this.load()
+    return this.state.pending.map((item) => ({ ...item }))
+  }
+}

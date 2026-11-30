@@ -18,10 +18,11 @@ export interface PersistedProject extends Omit<ProjectRecord, 'sessionCount' | '
   folderIdentities?: Record<string, FolderIdentity>
 }
 
-export interface SavedTerminalRestore extends Omit<TerminalRestoreEntry, 'selectionRequired'> {
+export interface SavedTerminalRestore extends Omit<TerminalRestoreEntry, 'selectionRequired' | 'autoResume'> {
   projectId: string
   sessionId?: string
   dormant?: boolean
+  pendingTask?: { prompt: string; token: string }
 }
 
 const TERMINAL_RESTORE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -34,6 +35,12 @@ function parseTerminalRestore(value: unknown): SavedTerminalRestore | undefined 
   const sessionId = typeof value.sessionId === 'string' && TERMINAL_RESTORE_UUID.test(value.sessionId) ? value.sessionId : undefined
   return {
     id: value.id, projectId: value.projectId, cwd: value.cwd, agent: value.agent,
+    ...(typeof value.ownerProjectId === 'string' && value.ownerProjectId.length <= 256 ? { ownerProjectId: value.ownerProjectId } : {}),
+    ...(typeof value.branch === 'string' && value.branch.length <= 255 ? { branch: value.branch } : {}),
+    ...(value.role === 'bot' ? { role: 'bot' as const } : {}),
+    ...(isRecord(value.pendingTask) && typeof value.pendingTask.prompt === 'string' && value.pendingTask.prompt.length <= 64 * 1024
+      && typeof value.pendingTask.token === 'string' && TERMINAL_RESTORE_UUID.test(value.pendingTask.token)
+      ? { pendingTask: { prompt: value.pendingTask.prompt, token: value.pendingTask.token } } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(value.dormant === true ? { dormant: true } : {}),
   }

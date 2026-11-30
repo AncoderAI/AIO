@@ -2,3 +2,7 @@
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
+
+export function isNotGitRepository(error: unknown): boolean {
+  return /\bnot a git repository\b/i.test(errorMessage(error))
+}

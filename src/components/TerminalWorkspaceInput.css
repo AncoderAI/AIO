@@ -5,3 +5,4 @@
 .terminal-workspace-input__controls > .bot-selector { min-width: 0; max-width: 148px; }
 .terminal-workspace-input__send { margin-left: auto; }
 .terminal-workspace-input__error { margin: 0 7px; color: var(--danger); font-size: 10.5px; overflow-wrap: anywhere; }
+.terminal-workspace-input__edit { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: 11px; white-space: nowrap; }

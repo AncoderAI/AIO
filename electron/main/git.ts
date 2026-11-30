@@ -299,21 +299,25 @@ function validIdentityValue(value: string): string | undefined {
   return trimmed
 }
 
-async function readGlobalConfigValue(cwd: string, key: 'user.name' | 'user.email'): Promise<string | undefined> {
+async function readGlobalConfigValue(cwd: string, key: 'user.name' | 'user.email' | 'core.autocrlf', scope: 'global' | 'system' = 'global'): Promise<string | undefined> {
   const env = restrictedGitEnvironment()
-  delete env.GIT_CONFIG_GLOBAL
+  if (scope === 'global') delete env.GIT_CONFIG_GLOBAL
+  else {
+    delete env.GIT_CONFIG_NOSYSTEM
+    delete env.GIT_CONFIG_SYSTEM
+  }
   for (const name of process.platform === 'win32' ? ['USERPROFILE', 'HOME', 'XDG_CONFIG_HOME'] : ['HOME', 'XDG_CONFIG_HOME']) {
     const value = process.env[name]
     if (value !== undefined) env[name] = value
   }
-  const result = await runProcess('git', hardenedGitArgs(['config', '--global', '--no-includes', '--get', key]), {
+  const result = await runProcess('git', hardenedGitArgs(['config', `--${scope}`, '--no-includes', '--get', key]), {
     cwd,
     timeoutMs: 5_000,
     maxBytes: GIT_CONFIG_OUTPUT_LIMIT,
     env,
   })
   if (result.code === 1 && !result.timedOut && !result.outputExceeded) return undefined
-  requireProcessSuccess('Git global identity inspection', result)
+  requireProcessSuccess('Git user configuration inspection', result)
   return validIdentityValue(result.stdout)
 }
 
@@ -334,6 +338,34 @@ async function commitIdentityOverrides(cwd: string, config: ReadonlyMap<string, 
     ...(name ? [`user.name=${name}`] : []),
     ...(email ? [`user.email=${email}`] : []),
   ]
+}
+
+let worktreeAutocrlf: { expiresAt: number; value: Promise<string | undefined> } | undefined
+
+function defaultWorktreeAutocrlf(cwd: string): Promise<string | undefined> {
+  if (!worktreeAutocrlf || Date.now() >= worktreeAutocrlf.expiresAt) {
+    worktreeAutocrlf = {
+      expiresAt: Date.now() + 30_000,
+      value: readGlobalConfigValue(cwd, 'core.autocrlf').then((value) => value ?? readGlobalConfigValue(cwd, 'core.autocrlf', 'system')),
+    }
+  }
+  return worktreeAutocrlf.value
+}
+
+export async function runWorktreeGit(cwd: string, args: readonly string[], options: { timeoutMs: number; maxBytes: number }): Promise<ProcessResult> {
+  if (['rev-parse', 'check-ref-format', 'merge-base', 'log', 'branch', 'rev-list', 'config', 'show', 'ls-files', 'update-ref'].includes(args[0])
+    || (args[0] === 'worktree' && args[1] === 'list')) return runGit(cwd, args, options)
+  const config = await repositoryConfig(cwd)
+  const overrides = filterOverridesFromConfig(config)
+  const autocrlf = config.get('core.autocrlf') ?? await defaultWorktreeAutocrlf(cwd)
+  if (autocrlf === 'true' || autocrlf === 'false' || autocrlf === 'input') overrides.push(`core.autocrlf=${autocrlf}`)
+  if (args[0] === 'merge' || args[0] === 'commit') {
+    for (const key of config.keys()) {
+      if (/^merge\.[a-z0-9._-]+\.driver$/i.test(key)) throw new Error('Automatic integration cannot run repository-defined merge drivers')
+    }
+    overrides.push(...await commitIdentityOverrides(cwd, config))
+  }
+  return runGit(cwd, args, options, overrides)
 }
 
 interface ChangedPathState {
@@ -488,10 +520,14 @@ export async function validateGitBranch(cwd: string, branchValue: unknown): Prom
 }
 
 /** Caller must authorize cwd and obtain targetPath through a trusted native picker. */
-export async function createGitWorktree(cwd: string, targetPath: string, branchValue: unknown): Promise<void> {
+export async function createGitWorktree(cwd: string, targetPath: string, branchValue: unknown, startPointValue?: unknown): Promise<void> {
   const repositoryRoot = await inspectRepositoryRoot(cwd)
   const branch = await validateGitBranch(repositoryRoot, branchValue)
-  const result = await runGit(repositoryRoot, ['worktree', 'add', '-b', branch, '--', resolve(targetPath)], { timeoutMs: 2 * 60_000, maxBytes: GIT_WORKTREE_OUTPUT_LIMIT })
+  const startPoint = startPointValue === undefined ? undefined : requireString(startPointValue, 'worktree start point', { min: 40, max: 64, trim: true })
+  if (startPoint && !/^[0-9a-f]{40,64}$/i.test(startPoint)) throw new TypeError('worktree start point must be a commit hex id')
+  const result = await runGit(repositoryRoot, [
+    'worktree', 'add', '-b', branch, '--', resolve(targetPath), ...(startPoint ? [startPoint] : []),
+  ], { timeoutMs: 2 * 60_000, maxBytes: GIT_WORKTREE_OUTPUT_LIMIT })
   requireProcessSuccess('Git worktree creation', result)
 }
 

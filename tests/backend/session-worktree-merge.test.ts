@@ -1,0 +1,250 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  finalizeSessionIntegration,
+  integrateSessionWorktrees,
+  type SessionDelivery,
+} from '../../research/tauri-spike/session-worktree-merge'
+
+const roots: string[] = []
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+
+const git = (cwd: string, ...args: string[]): string => {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true })
+  if (result.status !== 0) throw new Error(result.stderr || result.stdout)
+  return result.stdout.trim()
+}
+
+const fixture = () => {
+  const root = mkdtempSync(join(tmpdir(), 'aio-session-merge-'))
+  roots.push(root)
+  const repositoryPath = join(root, 'repository')
+  const managedRoot = join(root, 'integrations')
+  mkdirSync(repositoryPath)
+  mkdirSync(managedRoot)
+  git(repositoryPath, 'init', '-q', '-b', 'main')
+  git(repositoryPath, 'config', 'user.name', 'AIO Merge Test')
+  git(repositoryPath, 'config', 'user.email', 'test@example.com')
+  writeFileSync(join(repositoryPath, 'shared.txt'), 'base\n')
+  git(repositoryPath, 'add', 'shared.txt')
+  git(repositoryPath, 'commit', '-qm', 'base')
+  return { root, repositoryPath, managedRoot, baseline: git(repositoryPath, 'rev-parse', 'HEAD') }
+}
+
+const delivery = (
+  fixtureRoot: string,
+  repositoryPath: string,
+  sessionId: string,
+  mutate: (path: string) => void,
+): SessionDelivery => {
+  const branch = `aio/session/${sessionId}`
+  const worktreePath = join(fixtureRoot, sessionId)
+  git(repositoryPath, 'worktree', 'add', '-q', '-b', branch, worktreePath, 'main')
+  mutate(worktreePath)
+  git(worktreePath, 'add', '--all')
+  git(worktreePath, 'commit', '-qm', `deliver ${sessionId}`)
+  return { sessionId, worktreePath, branch, commit: git(worktreePath, 'rev-parse', 'HEAD') }
+}
+
+describe('session worktree automatic integration', () => {
+  it('merges completed session branches in an isolated worktree, verifies, and advances a clean target', async () => {
+    const current = fixture()
+    const first = delivery(current.root, current.repositoryPath, 'first', (path) => writeFileSync(join(path, 'first.txt'), 'one\n'))
+    const second = delivery(current.root, current.repositoryPath, 'second', (path) => writeFileSync(join(path, 'second.txt'), 'two\n'))
+
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'successful-run',
+      managedRoot: current.managedRoot,
+      deliveries: [first, second],
+      verify: async (path) => {
+        expect(readFileSync(join(path, 'first.txt'), 'utf8').replaceAll('\r\n', '\n')).toBe('one\n')
+        expect(readFileSync(join(path, 'second.txt'), 'utf8').replaceAll('\r\n', '\n')).toBe('two\n')
+      },
+    })
+
+    expect(result.status).toBe('completed')
+    if (result.status !== 'completed') throw new Error(`Unexpected integration status: ${result.status}`)
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).not.toBe(current.baseline)
+    expect(readFileSync(join(current.repositoryPath, 'first.txt'), 'utf8').replaceAll('\r\n', '\n')).toBe('one\n')
+    expect(readFileSync(join(current.repositoryPath, 'second.txt'), 'utf8').replaceAll('\r\n', '\n')).toBe('two\n')
+  }, 30_000)
+
+  it('lets a conflict-resolution agent edit files while the core creates and validates the merge commit', async () => {
+    const current = fixture()
+    const first = delivery(current.root, current.repositoryPath, 'agent-first', (path) => writeFileSync(join(path, 'shared.txt'), 'first\n'))
+    const second = delivery(current.root, current.repositoryPath, 'agent-second', (path) => writeFileSync(join(path, 'shared.txt'), 'second\n'))
+    const observed: string[][] = []
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'agent-resolution',
+      managedRoot: current.managedRoot,
+      deliveries: [first, second],
+      resolveConflict: async (path, conflicts, candidate) => {
+        observed.push([...conflicts])
+        expect(candidate.commit).toBe(second.commit)
+        writeFileSync(join(path, 'shared.txt'), 'agent resolved\n')
+      },
+      verify: async (path) => expect(readFileSync(join(path, 'shared.txt'), 'utf8')).toContain('agent resolved'),
+    })
+    expect(result.status).toBe('completed')
+    expect(observed).toEqual([['shared.txt']])
+    const parents = git(current.repositoryPath, 'rev-list', '--parents', '-n', '1', second.commit).split(' ')
+    expect(parents).toHaveLength(2)
+    expect(git(current.repositoryPath, 'log', '--merges', '--format=%P', 'main').split(/\r?\n/).some((line) => line.includes(second.commit))).toBe(true)
+  }, 30_000)
+
+  it('retains a conflicted integration for an agent and leaves the target untouched', async () => {
+    const current = fixture()
+    const first = delivery(current.root, current.repositoryPath, 'first-conflict', (path) => writeFileSync(join(path, 'shared.txt'), 'first\n'))
+    const second = delivery(current.root, current.repositoryPath, 'second-conflict', (path) => writeFileSync(join(path, 'shared.txt'), 'second\n'))
+
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'conflicted-run',
+      managedRoot: current.managedRoot,
+      deliveries: [first, second],
+      verify: async () => { throw new Error('verification must not run before conflicts are resolved') },
+    })
+
+    expect(result.status).toBe('conflict')
+    if (result.status !== 'conflict') return
+    expect(result.conflictedPaths).toEqual(['shared.txt'])
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+    expect(readFileSync(join(current.repositoryPath, 'shared.txt'), 'utf8')).toBe('base\n')
+
+    writeFileSync(join(result.integrationPath, 'shared.txt'), 'resolved\n')
+    git(result.integrationPath, 'add', 'shared.txt')
+    git(result.integrationPath, 'commit', '-qm', 'resolve integration conflict')
+    const completed = await finalizeSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationBranch: result.integrationBranch,
+      integrationPath: result.integrationPath,
+      baselineCommit: result.baselineCommit,
+      includedCommits: result.includedCommits,
+      verify: async (path) => expect(readFileSync(join(path, 'shared.txt'), 'utf8')).toBe('resolved\n'),
+    })
+    expect(completed.status).toBe('completed')
+    expect(readFileSync(join(current.repositoryPath, 'shared.txt'), 'utf8').replaceAll('\r\n', '\n')).toBe('resolved\n')
+  }, 30_000)
+
+  it('keeps verification failures isolated from the target branch', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'verification', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'failed-verification',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => { throw new Error('test suite failed') },
+    })
+    expect(result.status).toBe('verification_failed')
+    expect(result.status === 'verification_failed' && result.reason).toContain('test suite failed')
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+  }, 30_000)
+
+  it('rejects a verifier that changes files or commits after inspecting the integration', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'mutating-verifier', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'mutating-verifier',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async (path) => { writeFileSync(join(path, 'verification-output.txt'), 'must not land\n') },
+    })
+    expect(result).toMatchObject({ status: 'verification_failed', reason: 'Verification modified the integration commit or worktree' })
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+  }, 30_000)
+
+  it('refuses stale verification when the target advances during integration', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'stale', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'target-advanced',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => {
+        writeFileSync(join(current.repositoryPath, 'advanced.txt'), 'advanced\n')
+        git(current.repositoryPath, 'add', 'advanced.txt')
+        git(current.repositoryPath, 'commit', '-qm', 'advance target')
+      },
+    })
+    expect(result.status).toBe('target_advanced')
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).not.toBe(current.baseline)
+    expect(git(current.repositoryPath, 'log', '-1', '--format=%s')).toBe('advance target')
+  }, 30_000)
+
+  it('does not touch a dirty checked-out target', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'dirty-target', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'dirty-target',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => { writeFileSync(join(current.repositoryPath, 'local.txt'), 'uncommitted\n') },
+    })
+    expect(result.status).toBe('target_dirty')
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+    expect(readFileSync(join(current.repositoryPath, 'local.txt'), 'utf8')).toBe('uncommitted\n')
+  }, 30_000)
+
+  it('serializes integrations for the same target branch', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'serialized', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    let releaseVerification!: () => void
+    const verificationStarted = new Promise<void>((resolve) => { releaseVerification = resolve })
+    let signalStarted!: () => void
+    const started = new Promise<void>((resolve) => { signalStarted = resolve })
+    const first = integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'serialized-one',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => { signalStarted(); await verificationStarted },
+    })
+    await started
+    await expect(integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'serialized-two',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => undefined,
+    })).rejects.toThrow(/already updating main/)
+    releaseVerification()
+    await expect(first).resolves.toMatchObject({ status: 'completed' })
+  }, 30_000)
+
+  it('rejects uncommitted session work so delivered changes cannot be silently omitted', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'dirty-session', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    writeFileSync(join(candidate.worktreePath, 'forgotten.txt'), 'not committed\n')
+    await expect(integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'dirty-session',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => undefined,
+    })).rejects.toThrow(/has uncommitted changes/)
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+  }, 30_000)
+})

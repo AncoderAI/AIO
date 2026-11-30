@@ -80,6 +80,10 @@ export class HeadlessService {
 
   constructor(private readonly dependencies: HeadlessServiceDependencies) {}
 
+  isProjectRunning(projectId: string): boolean {
+    return [...this.jobs.values()].some((job) => job.projectId === projectId && job.status === 'running')
+  }
+
   async start(raw: unknown): Promise<HeadlessJob> {
     const options = startOptions(raw)
     const requestedResumeKey = options.resume ? `${options.pluginId}\0${options.resume}` : undefined
@@ -106,7 +110,10 @@ export class HeadlessService {
       ? await this.dependencies.prepareBot?.(cwd, options.projectId) ?? (() => { throw new Error('Headless Bot control is unavailable') })()
       : undefined
     const prompt = bot ? `${bot.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
-    const job: HeadlessJob = { id: randomUUID(), pluginId: options.pluginId, status: 'running', text: '', ...(options.role ? { role: options.role } : {}) }
+    const job: HeadlessJob = {
+      id: randomUUID(), pluginId: options.pluginId, projectId: options.projectId, cwd,
+      status: 'running', text: '', ...(options.role ? { role: options.role } : {}),
+    }
     this.retain(job)
     this.publish(job)
     try {

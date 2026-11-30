@@ -8,3 +8,4 @@
 .dual-workspace-viewport .terminal-control-bar { border-bottom: 1px solid var(--terminal-border); }
 .dual-workspace-viewport :is(.terminal-workspace-input, .headless-bot-workspace__composer, .coding-cli-composer, .composer-input) textarea:focus { outline: none; }
 :root[data-theme="dark"] .dual-workspace-viewport :is(.headless-workspace-tabs__bar, .terminal-control-bar) { background-color: var(--canvas); }
+:root[data-theme="dark"] .dual-workspace-viewport :is(.headless-bot-workspace__composer, .terminal-workspace-input, .coding-cli-composer, .composer) { background-color: #161618; }

@@ -1,0 +1,9 @@
+.agent-worktree-list { width: min(720px, calc(100vw - 32px)); max-height: min(70vh, 760px); padding: 14px; overflow: auto; background: var(--canvas); color: var(--text); border: 1px solid var(--border); border-radius: 12px; }
+.agent-worktree-list::backdrop { background: rgb(0 0 0 / 40%); }
+.agent-worktree-list > header, .agent-worktree-list__actions { display: flex; align-items: center; gap: 8px; }
+.agent-worktree-list > header { justify-content: space-between; }
+.agent-worktree-list > ul { display: grid; gap: 8px; padding: 0; list-style: none; }
+.agent-worktree-list li { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; }
+.agent-worktree-list code { overflow-wrap: anywhere; }
+.agent-worktree-list__changes { display: grid; gap: 4px; min-width: 0; }
+.agent-worktree-list__changes pre { max-height: 250px; overflow: auto; }

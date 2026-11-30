@@ -1,0 +1,148 @@
+import { execFile } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { promisify } from 'node:util'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import type { GitFileChange, GitStatus, ProjectRecord } from '../../src/types/api'
+import { AgentWorktreeManager } from '../../research/tauri-spike/agent-worktrees'
+import { createGitWorktree } from '../../electron/main/git'
+import { projectWorktreeDirectory } from '../../research/tauri-spike/project-worktree-directory'
+
+const run = promisify(execFile)
+const roots: string[] = []
+const git = (cwd: string, ...args: string[]) => run('git', args, { cwd, windowsHide: true })
+
+async function repository() {
+  const root = await mkdtemp(join(tmpdir(), 'aio-agent-worktrees-'))
+  roots.push(root)
+  const cwd = join(root, 'project')
+  await git(root, 'init', '-q', cwd)
+  await git(cwd, 'config', 'user.name', 'AIO Test')
+  await git(cwd, 'config', 'user.email', 'aio@example.invalid')
+  await writeFile(join(cwd, 'shared.txt'), 'base\n')
+  await git(cwd, 'add', 'shared.txt')
+  await git(cwd, 'commit', '-q', '-m', 'base')
+  return { root, cwd: await realpath(cwd) }
+}
+
+async function status(cwd: string): Promise<GitStatus> {
+  const { stdout } = await git(cwd, 'status', '--porcelain')
+  const files: GitFileChange[] = stdout.trim() ? [{ path: 'shared.txt', status: 'M', staged: false, additions: 0, deletions: 0 }] : []
+  return { isRepo: true, branch: 'test', files }
+}
+
+afterEach(async () => {
+  while (roots.length) await rm(roots.pop()!, { recursive: true, force: true, maxRetries: 3 })
+})
+
+describe('AgentWorktreeManager', () => {
+  it('refuses a redirected sibling worktree directory', async () => {
+    const { root, cwd } = await repository()
+    const outside = join(root, 'redirected')
+    await mkdir(outside)
+    await symlink(outside, cwd + '.worktrees', 'junction')
+    await expect(projectWorktreeDirectory(cwd)).rejects.toThrow('must be a sibling on the same volume')
+  }, 30_000)
+
+  it('pins creation to the inspected commit even when the source branch advances', async () => {
+    const { root, cwd } = await repository()
+    const { stdout } = await git(cwd, 'rev-parse', 'HEAD')
+    const pinned = stdout.trim()
+    await writeFile(join(cwd, 'later.txt'), 'later\n')
+    await git(cwd, 'add', 'later.txt')
+    await git(cwd, 'commit', '-q', '-m', 'later')
+    const target = join(root, 'pinned-worktree')
+
+    await createGitWorktree(cwd, target, 'aio/session/pinned', pinned)
+
+    expect((await git(target, 'rev-parse', 'HEAD')).stdout.trim()).toBe(pinned)
+    await expect(readFile(join(target, 'later.txt'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+  }, 30_000)
+
+  it('creates one persistent worktree and branch per session and reports changes', async () => {
+    const { root, cwd } = await repository()
+    let projectSequence = 0
+    const managerOptions = {
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (value: string) => ({ cwd: await realpath(value), ownerProjectId: 'owner-project' }),
+      registerProject: async (value: string): Promise<ProjectRecord> => {
+        const path = await realpath(value)
+        return {
+          id: `worktree-project-${++projectSequence}`, harness: 'omp', name: 'agent', path,
+          folders: [path], primaryFolder: path, pinned: false,
+          createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), sessionCount: 0,
+        }
+      },
+      status,
+    }
+    const manager = new AgentWorktreeManager(managerOptions)
+    const terminal = await manager.create(cwd, { kind: 'terminal', agent: 'omp' })
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'claude', role: 'bot' })
+
+    expect(terminal.ownerProjectId).toBe('owner-project')
+    expect(terminal.projectId).not.toBe(bot.projectId)
+    expect(terminal.cwd).not.toBe(bot.cwd)
+    expect(dirname(terminal.cwd)).toBe(join(dirname(cwd), 'project.worktrees'))
+    expect(dirname(bot.cwd)).toBe(dirname(terminal.cwd))
+    expect(terminal.branch).toMatch(/^aio\/session\/omp-[0-9a-f]{8}$/)
+    expect(bot.branch).toMatch(/^aio\/session\/claude-bot-[0-9a-f]{8}$/)
+    expect(terminal.baseCommit).toMatch(/^[0-9a-f]{40}$/)
+    expect(terminal.targetBranch).toBe('master')
+
+    await writeFile(join(terminal.cwd, 'shared.txt'), 'terminal change\n')
+    expect(await readFileAt(bot.cwd)).toBe('base\n')
+    expect(await readFileAt(cwd)).toBe('base\n')
+    expect(await manager.diff(cwd, terminal.id)).toMatchObject({
+      staged: false,
+      truncated: false,
+      text: expect.stringContaining('+terminal change'),
+    })
+
+    const reloaded = new AgentWorktreeManager(managerOptions)
+    const listed = await reloaded.list(cwd)
+    expect(listed).toHaveLength(2)
+    expect(listed.find(({ id }) => id === terminal.id)).toMatchObject({ status: 'ready', dirty: true, changeCount: 1 })
+    expect(listed.find(({ id }) => id === bot.id)).toMatchObject({ status: 'ready', dirty: false, changeCount: 0 })
+  }, 30_000)
+
+  it('retains a missing worktree in the ledger instead of silently losing its session', async () => {
+    const { root, cwd } = await repository()
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (value) => ({ cwd: await realpath(value), ownerProjectId: 'owner-project' }),
+      registerProject: async (value) => {
+        const path = await realpath(value)
+        return { id: 'grant', harness: 'omp', name: 'agent', path, folders: [path], primaryFolder: path, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), sessionCount: 0 }
+      },
+      status,
+    })
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    await git(cwd, 'worktree', 'remove', '--force', record.cwd)
+
+    expect(await manager.list(cwd)).toEqual([
+      expect.objectContaining({ id: record.id, status: 'missing', error: expect.stringMatching(/no longer linked/) }),
+    ])
+  }, 30_000)
+
+  it('rolls back its generated worktree and branch when project authorization fails', async () => {
+    const { root, cwd } = await repository()
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (value) => ({ cwd: await realpath(value), ownerProjectId: 'owner-project' }),
+      registerProject: async () => { throw new Error('grant failed') },
+      status,
+    })
+
+    await expect(manager.create(cwd, { kind: 'terminal', agent: 'omp' })).rejects.toThrow('grant failed')
+    const { stdout: worktrees } = await git(cwd, 'worktree', 'list', '--porcelain')
+    const { stdout: branches } = await git(cwd, 'branch', '--list', 'aio/session/*')
+    expect(worktrees.match(/^worktree /gm)).toHaveLength(1)
+    expect(branches.trim()).toBe('')
+  }, 30_000)
+})
+
+async function readFileAt(cwd: string): Promise<string> {
+  return readFile(join(cwd, 'shared.txt'), 'utf8')
+}

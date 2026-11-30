@@ -11,6 +11,7 @@
 .terminal-tabs::-webkit-scrollbar { display: none; }
 :is(.terminal-tab, .headless-workspace-tab) { height: 29px; display: flex; align-items: center; flex: 0 0 auto; border-radius: 6px; color: var(--terminal-control); background: transparent; }
 :is(.terminal-tab, .headless-workspace-tab) > [role="tab"] { height: 29px; display: flex; align-items: center; gap: 6px; padding: 0 5px 0 8px; color: inherit; background: transparent; font-size: 11px; }
+:is(.terminal-tab, .headless-workspace-tab) > [role="tab"] small { max-width: 84px; overflow: hidden; color: var(--text-tertiary); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 :is(.terminal-tab, .headless-workspace-tab).is-active { color: var(--terminal-control-active); background: var(--terminal-control-bg); }
 :is(.terminal-tab__close, .headless-workspace-tab__close) { width: 20px; height: 20px; display: grid; place-items: center; margin-right: 3px; border-radius: 4px; color: inherit; background: transparent; opacity: 0; }
 :is(.terminal-tab, .headless-workspace-tab):hover :is(.terminal-tab__close, .headless-workspace-tab__close), :is(.terminal-tab, .headless-workspace-tab):focus-within :is(.terminal-tab__close, .headless-workspace-tab__close), :is(.terminal-tab, .headless-workspace-tab).is-active :is(.terminal-tab__close, .headless-workspace-tab__close) { opacity: .7; }

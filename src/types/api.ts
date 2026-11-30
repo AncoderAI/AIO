@@ -433,6 +433,47 @@ export interface GitWorktree {
   detached: boolean
 }
 
+export type AgentWorktreeKind = 'terminal' | 'headless'
+export type AgentWorktreeStatus = 'ready' | 'missing' | 'failed'
+
+export interface AgentWorktreeAutomationStatus {
+  phase: 'queued' | 'integrating' | 'merged' | 'blocked'
+  deliveryCommit: string
+  integrationPath?: string
+  integratedCommit?: string
+  reason?: string
+  conflictedPaths?: string[]
+  retryWhenClean?: boolean
+}
+
+export interface AgentWorktreeCreateOptions {
+  kind: AgentWorktreeKind
+  agent: TerminalAgent
+  role?: 'bot'
+}
+
+export interface AgentWorktreeRecord {
+  id: string
+  ownerProjectId: string
+  /** Project grant used to authorize processes inside the worktree. */
+  projectId: string
+  cwd: string
+  branch: string
+  baseCommit: string
+  targetBranch?: string
+  kind: AgentWorktreeKind
+  agent: TerminalAgent
+  role?: 'bot'
+  status: AgentWorktreeStatus
+  createdAt: string
+  updatedAt: string
+  dirty: boolean
+  changeCount: number
+  error?: string
+  automation?: AgentWorktreeAutomationStatus
+  recovery?: { phase: 'running' | 'interrupted'; error?: string }
+}
+
 export interface GitFileChange {
   path: string
   status: string
@@ -469,8 +510,20 @@ export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessF
 
 export type TerminalAgent = 'omp' | 'claude' | 'codex'
 export interface CodingCliProcess { agent: TerminalAgent; pid: number; taskSummary?: string }
-export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean; projectId?: string; restoreId?: string; role?: 'bot' }
-export interface TerminalRestoreEntry { id: string; agent: TerminalAgent; cwd: string; selectionRequired?: boolean }
+export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean; projectId?: string; ownerProjectId?: string; branch?: string; restoreId?: string; role?: 'bot' }
+export interface TerminalRestoreEntry {
+  id: string
+  agent: TerminalAgent
+  cwd: string
+  /** Project grant that authorizes the isolated worktree. */
+  projectId?: string
+  /** Project whose sidebar owns this restored terminal. */
+  ownerProjectId?: string
+  branch?: string
+  role?: 'bot'
+  autoResume?: boolean
+  selectionRequired?: boolean
+}
 export interface TerminalDataEvent { terminalId: string; data: string }
 export interface TerminalExitEvent { terminalId: string; exitCode: number; signal?: number }
 export interface TerminalCreatedEvent { terminalId: string; shell: string; agent: TerminalAgent; cwd: string; projectId?: string }
@@ -814,6 +867,8 @@ export interface HeadlessStartOptions {
 export interface HeadlessJob {
   id: string
   pluginId: TerminalAgent
+  projectId?: string
+  cwd?: string
   status: 'running' | 'completed' | 'failed' | 'cancelled'
   text: string
   resume?: string
@@ -879,6 +934,9 @@ export interface PrimeWorkApi {
     searchProjectFiles?(root: string, query: string, requestId: string): Promise<ProjectFileSearchResult>
     cancelProjectSearch?(requestId: string): Promise<boolean>
     listWorktrees(cwd: string, harness?: HarnessId): Promise<GitWorktree[]>
+    listAgentWorktrees?(cwd: string, refreshStatus?: boolean): Promise<AgentWorktreeRecord[]>
+    createAgentWorktree?(cwd: string, options: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord>
+    diffAgentWorktree?(cwd: string, id: string): Promise<GitDiff>
     openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>
     createWorktree(cwd: string, branch: string, harness?: HarnessId): Promise<ProjectRecord | null>
     add(harness?: HarnessId): Promise<ProjectRecord | null>

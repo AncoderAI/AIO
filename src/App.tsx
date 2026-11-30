@@ -23,7 +23,7 @@ import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
 import { createAppKeydownHandler, isOverlayOpen } from '@/lib/app-shortcuts'
 import { detectRendererPlatform, shortcutLabel } from '@/lib/platform-shortcuts'
 import { readClearedAttention, sessionCompanionNotificationSignature } from '@/app/session-attention'
-import { errorMessage } from '@/lib/errors'
+import { errorMessage, isNotGitRepository } from '@/lib/errors'
 import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
 import { openExternalUrl, revealPath } from '@/lib/desktop-actions'
 import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
@@ -46,7 +46,7 @@ import { useStableCallback } from '@/hooks/useStableCallback'
 import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
-import { HARNESS_IDS, type CodingCliPluginAction, type CodingCliPluginStatus, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HeadlessSessionSummary, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import { HARNESS_IDS, type AgentWorktreeRecord, type CodingCliPluginAction, type CodingCliPluginStatus, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HeadlessSessionSummary, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -130,6 +130,14 @@ interface ProjectTerminalGroup {
   launches: TerminalLaunchRequest[]
   activeAgent?: CodingChoice
   activeRole?: 'bot'
+  activeIsolated?: boolean
+}
+
+interface TerminalLaunchContext {
+  ownerProject: ProjectRecord
+  targetProjectId?: string
+  cwd?: string
+  branch?: string
 }
 
 function projectTerminalKey(project?: ProjectRecord): string | undefined {
@@ -166,7 +174,7 @@ export default function App() {
   const closePage = useCallback(() => setPageHistory((history) => history.slice(0, -1)), [])
   const [codingChoice, setCodingChoice] = useState<CodingChoice>('omp')
   const [terminalChoice, setTerminalChoice] = useState<CodingChoice>('omp')
-  const [terminalRequest, setTerminalRequest] = useState<{ projectKey: string; target: Promise<TerminalTaskTarget> }>()
+  const [terminalSelectionDraft, setTerminalSelectionDraft] = useState<{ projectKey: string; agent: CodingChoice; role?: 'bot' }>()
   const [dualWorkspaceLayout, setDualWorkspaceLayout] = useDualWorkspaceLayout()
   const terminalPaneCollapsed = dualWorkspaceLayout === 'terminal-collapsed'
   const headlessPaneCollapsed = dualWorkspaceLayout === 'bot-collapsed'
@@ -194,7 +202,8 @@ export default function App() {
   const demoTimerRef = useRef<number[]>([])
 
   const reportError = useCallback((error: unknown) => {
-    setToast(errorMessage(error))
+    const message = errorMessage(error)
+    if (!/\bnot a git repository\b/i.test(message)) setToast(message)
   }, [])
   // The shell handlers answer with false instead of rejecting, so the refusal
   // reaches the user as a toast rather than disappearing into a dropped result.
@@ -376,6 +385,7 @@ export default function App() {
   const startingWorkspaceAgents = useRef(new Map<string, Promise<{ submit(text: string): Promise<void> }>>())
   useEffect(() => { setHiddenTerminalProject(undefined) }, [terminalProjectKey])
   const git = gitStatusForWorkspace(gitSnapshot, activeCwd)
+  const nonGitProject = gitSnapshot.cwd === activeCwd && !git.isRepo && (!git.error || isNotGitRepository(git.error))
   useEffect(() => { setChangesCardDismissed(false) }, [activeCwd])
   useEffect(() => {
     if (!git.files.length || !settingsState.settings.showFileChangesPopup) setChangesCardDismissed(false)
@@ -538,9 +548,11 @@ export default function App() {
   const [projectTerminalSelection, setProjectTerminalSelection] = useState<{ key: string; value: TerminalSelectionContext }>()
   const terminalSelection = terminalOpen && projectTerminalSelection?.key === terminalProjectKey ? projectTerminalSelection?.value : undefined
   const terminalAgent = activeTerminalGroup?.activeAgent
-  const workspaceTerminalAgent = terminalAgent ?? terminalChoice
-  const terminalSelectionPending = Boolean(terminalRequest && terminalRequest.projectKey === terminalProjectKey)
-  const workspaceTerminalBot = activeTerminalGroup?.activeRole === 'bot' ? terminalAgent ?? 'none' : 'none'
+  const selectedTerminalDraft = terminalSelectionDraft?.projectKey === terminalProjectKey ? terminalSelectionDraft : undefined
+  const workspaceTerminalAgent = selectedTerminalDraft?.agent ?? terminalAgent ?? terminalChoice
+  const workspaceTerminalRole = selectedTerminalDraft ? selectedTerminalDraft.role : activeTerminalGroup?.activeRole
+  const workspaceTerminalBot = workspaceTerminalRole === 'bot' ? workspaceTerminalAgent : 'none'
+  const terminalEditing = !selectedTerminalDraft && activeTerminalGroup?.activeIsolated === true
   const ompTerminalActive = terminalOpen && terminalAgent === 'omp'
   const sendComposerToTerminal = useCallback(async (prompt: string) => {
     if (!terminalDrawerRef.current || !terminalAgent) throw new Error(t('terminal.agentNotReady'))
@@ -574,7 +586,7 @@ export default function App() {
     settingsState.selectInspectorTab('browser')
   }, [agentBrowser.activityEvent, activeRuntimeSessionFile, activeSessionFilePath, settingsState.setInspectorOpen, settingsState.selectInspectorTab])
   useEffect(() => { if (!activeAgentTabs.length) setAgentPreviewSelected(true) }, [activeAgentTabs.length])
-  const agentTabVisible = inspectorVisible && settingsState.inspectorTab === 'browser' && !agentPreviewSelected && activeAgentTabId !== null
+  const agentTabVisible = inspectorVisible && !agentPreviewSelected && activeAgentTabId !== null
   const pluginScope = activeProject?.primaryFolder && !activeProject.inferred ? activeProject.primaryFolder : undefined
   const pluginSkills = usePluginSkills({ bridge: ompReady ? bridge : null, harness: activeHarness, scope: pluginScope, generation: workspace.workspaceGeneration, initialSkills: bridge ? [] : SAMPLE_SKILLS, reportError })
   useEffect(() => () => { demoTimerRef.current.forEach(window.clearTimeout) }, [])
@@ -583,7 +595,7 @@ export default function App() {
     toggleSidebar: persistToggleSidebar, toggleInspector: persistToggleInspector, grantProject,
     selectProject, selectSession, newSession, navigate, renameSession, setSessionArchived,
     addProject, removeProject: removeWorkspaceProject, sendPrompt, stopRuntime, installSkill, installExtension, connectMcp, setMcpEnabled, mutateCapability,
-    openBrowser: openBrowserAction, openChanges: openChangesAction,
+    openBrowser: openBrowserAction,
   } = useWorkspaceActions({
     bridge, initialized: workspaceReady, projects, sessions, activeProject, keepOpenProjects: codingSelectorAvailable,
     workspace, settingsState, layout, provider, pluginSkills,
@@ -628,9 +640,10 @@ export default function App() {
     openBrowserAction()
   }, [openBrowserAction])
   const openChanges = useCallback(() => {
-    setInspectorRevealed(true)
-    openChangesAction()
-  }, [openChangesAction])
+    setGitGraphOpen(true)
+    setView('session')
+    void refreshGit()
+  }, [refreshGit, setView])
   const hideSidebarOnExit = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (!autoHidePanels) return
     if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--sidebar, [data-testid="sidebar-hover-trigger"]')) return
@@ -802,43 +815,47 @@ export default function App() {
     const session = sessions.find((candidate) => candidate.filePath === filePath)
     if (session) void selectSession(session)
   }, [selectSession, sessions])
-  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot'): Promise<TerminalLaunch | undefined> => {
+  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', launchContext?: TerminalLaunchContext): Promise<TerminalLaunch | undefined> => {
     const current = workspace.workspaceRef.current
-    const project = current.project ?? activeProject
-    const cwd = restore?.cwd ?? current.cwd ?? activeCwd
-    if (!project || !cwd || projectTerminalKey(project) !== ownerKey) return undefined
-    if (project.inferred) {
-      try { await grantProject(project) } catch (error) { reportError(error); return undefined }
+    const ownerProject = launchContext?.ownerProject ?? current.project ?? activeProject
+    const cwd = restore?.cwd ?? launchContext?.cwd ?? current.cwd ?? activeCwd
+    if (!ownerProject || !cwd || projectTerminalKey(ownerProject) !== ownerKey) return undefined
+    if (ownerProject.inferred) {
+      try { await grantProject(ownerProject) } catch (error) { reportError(error); return undefined }
       if (workspace.workspaceRef.current.generation !== current.generation) return undefined
     }
+    const isolated = launchContext?.targetProjectId !== undefined
     return {
       cwd,
+      branch: launchContext?.branch,
+      ownerProjectId: launchContext?.targetProjectId ? ownerProject.id : undefined,
       shell: agent ? undefined : settingsState.settings.terminalShell,
-      workspaceGeneration: current.generation,
-      sessionPath: fresh || restore ? undefined : current.sessionFile ?? (current.generation === workspace.workspaceGeneration ? activeTerminalSessionPath : undefined),
-      projectId: codingSelectorAvailable ? project.id : undefined,
+      workspaceGeneration: isolated ? -1 : current.generation,
+      sessionPath: isolated || fresh || restore ? undefined : current.sessionFile ?? (current.generation === workspace.workspaceGeneration ? activeTerminalSessionPath : undefined),
+      projectId: codingSelectorAvailable ? launchContext?.targetProjectId ?? ownerProject.id : undefined,
       restoreId: restore?.id,
       agent,
       fresh,
       role,
     }
   }, [activeCwd, activeProject, activeTerminalSessionPath, codingSelectorAvailable, grantProject, reportError, settingsState.settings.terminalShell, workspace.workspaceGeneration, workspace.workspaceRef])
-  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', connection?: Pick<TerminalLaunch, 'onConnect' | 'connectedTarget'>) => {
+  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', connection?: Pick<TerminalLaunch, 'onConnect' | 'connectedTarget'>, launchContext?: TerminalLaunchContext) => {
     if (agent && registry && !cliPlugins.some((plugin) => plugin.id === agent && plugin.ready)) {
       setView('plugins')
       return
     }
-    const key = projectTerminalKey(workspace.workspaceRef.current.project ?? activeProject)
+    const ownerProject = launchContext?.ownerProject ?? workspace.workspaceRef.current.project ?? activeProject
+    const key = projectTerminalKey(ownerProject)
     if (!key) {
       if (agent || fresh) reportError(t('terminal.noProject'))
       return
     }
     const opening = openingTerminalsRef.current
-    const openingKey = `${key}\0${agent ?? ''}\0${role ?? ''}`
+    const openingKey = `${key}\0${agent ?? ''}\0${role ?? ''}\0${restore?.id ?? ''}`
     if (!connection && opening.has(openingKey)) return
     if (!connection) opening.add(openingKey)
     try {
-      const launch = await resolveTerminalLaunch(key, agent, fresh, restore, role)
+      const launch = await resolveTerminalLaunch(key, agent, fresh, restore, role, launchContext)
       if (!launch) return
       const request = { id: crypto.randomUUID(), launch: connection ? { ...launch, ...connection } : launch }
       setProjectTerminals((current) => {
@@ -874,6 +891,21 @@ export default function App() {
       setProjectBots((current) => ({ ...current, [key]: 'none' }))
     }
   }, [botChoice, openTerminal, terminalProjectKey])
+  const createIsolatedTerminalContext = useCallback(async (agent: CodingChoice, role?: 'bot'): Promise<TerminalLaunchContext> => {
+    const selectedProject = workspace.workspaceRef.current.project ?? activeProject
+    const createAgentWorktree = bridge?.projects.createAgentWorktree
+    if (!selectedProject || !createAgentWorktree) throw new Error('Session worktree creation is unavailable')
+    const cwd = workspace.workspaceRef.current.cwd ?? selectedProject.primaryFolder
+    const ownerProject = selectedProject.inferred ? await grantProject(selectedProject) : selectedProject
+    if (nonGitProject) return { ownerProject, cwd }
+    try {
+      const worktree: AgentWorktreeRecord = await createAgentWorktree(cwd, { kind: 'terminal', agent, role })
+      return { ownerProject, targetProjectId: worktree.projectId, cwd: worktree.cwd, branch: worktree.branch }
+    } catch (error) {
+      if (isNotGitRepository(error)) return { ownerProject, cwd }
+      throw error
+    }
+  }, [activeProject, bridge, grantProject, nonGitProject, workspace.workspaceRef])
   const ensureWorkspaceAgent = (agent: CodingChoice, fresh = false, role?: 'bot') => {
     if (!terminalProjectKey || !activeCwd) return Promise.reject(new Error(t('terminal.noProject')))
     const projectKey = terminalProjectKey
@@ -882,58 +914,52 @@ export default function App() {
     if (!fresh) {
       const existingLaunch = pending.get(launchKey)
       if (existingLaunch) return existingLaunch
-      const existingView = terminalDrawerRef.current?.activateWorkspaceAgent(agent, activeCwd, role)
-      if (existingView) {
-        setHiddenTerminalProject((hidden) => hidden === projectKey ? undefined : hidden)
-        return Promise.resolve(existingView)
-      }
     }
-    let onConnect!: NonNullable<TerminalLaunch['onConnect']>
-    let rejectConnection!: (error: unknown) => void
-    const ready = new Promise<TerminalTaskTarget>((resolve, reject) => {
-      rejectConnection = reject
-      onConnect = (result) => {
+    const pendingKey = fresh ? `${launchKey}\0${crypto.randomUUID()}` : launchKey
+    let ready!: Promise<TerminalTaskTarget>
+    ready = createIsolatedTerminalContext(agent, role).then((launchContext) => new Promise<TerminalTaskTarget>((resolve, reject) => {
+      const onConnect: NonNullable<TerminalLaunch['onConnect']> = (result) => {
         if (result instanceof Error) reject(result)
         else resolve(result)
       }
-    }).finally(() => {
-      if (pending.get(launchKey) === ready) pending.delete(launchKey)
+      void openTerminal(agent, true, undefined, role, { onConnect, connectedTarget: ready }, launchContext).then((opened) => {
+        if (!opened) reject(new Error(t('terminal.agentNotReady')))
+      }, reject)
+    })).finally(() => {
+      if (pending.get(pendingKey) === ready) pending.delete(pendingKey)
     })
-    void openTerminal(agent, fresh, undefined, role, { onConnect, connectedTarget: ready }).then((opened) => {
-      if (!opened) rejectConnection(new Error(t('terminal.agentNotReady')))
-    }, rejectConnection)
-    pending.set(launchKey, ready)
+    pending.set(pendingKey, ready)
     return ready
   }
-  const launchWorkspaceTab = (agent: CodingChoice, role?: 'bot') => {
-    setTerminalChoice(agent)
-    const target = ensureWorkspaceAgent(agent, true, role)
-    const request = terminalProjectKey ? { projectKey: terminalProjectKey, target } : undefined
-    setTerminalRequest(request)
-    void target.catch(reportError).finally(() => {
-      setTerminalRequest((current) => current === request ? undefined : current)
-    })
+  const selectWorkspaceTerminal = (agent: CodingChoice, role?: 'bot') => {
+    if (!terminalProjectKey) return
+    setTerminalSelectionDraft({ projectKey: terminalProjectKey, agent, role })
   }
   const selectTerminalChoice = (agent: CodingChoice) => {
     expandTerminalPane()
-    launchWorkspaceTab(agent)
+    selectWorkspaceTerminal(agent)
   }
   const selectTerminalBot = (choice: BotChoice) => {
     expandTerminalPane()
     if (!dualWorkspaceEnabled) {
       void changeBot(choice).catch(reportError)
     } else if (choice === 'none') {
-      if (workspaceTerminalBot !== 'none') launchWorkspaceTab(workspaceTerminalAgent)
+      if (workspaceTerminalBot !== 'none') {
+        const ordinary = terminalDrawerRef.current?.activateWorkspaceAgent(workspaceTerminalAgent, undefined, undefined)
+        if (ordinary) setTerminalSelectionDraft(undefined)
+        else selectWorkspaceTerminal(workspaceTerminalAgent)
+      }
     } else {
-      launchWorkspaceTab(choice, 'bot')
+      selectWorkspaceTerminal(choice, 'bot')
     }
   }
   const submitTerminalWorkspaceInput = async (prompt: string) => {
     const generation = workspace.workspaceRef.current.generation
-    const role = activeTerminalGroup?.activeRole
-    const terminal = await (terminalDrawerRef.current?.getActiveWorkspaceAgent(workspaceTerminalAgent, role)
-      ?? ensureWorkspaceAgent(workspaceTerminalAgent, false, role))
+    const existing = !selectedTerminalDraft && (terminalEditing || nonGitProject)
+      ? terminalDrawerRef.current?.getActiveWorkspaceAgent(workspaceTerminalAgent, workspaceTerminalRole) : undefined
+    const terminal = await (existing ?? ensureWorkspaceAgent(workspaceTerminalAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
     if (workspace.workspaceRef.current.generation !== generation) throw new Error(t('terminal.agentNotReady'))
+    setTerminalSelectionDraft((current) => current === selectedTerminalDraft ? undefined : current)
     await terminal.submit(prompt)
   }
   const startNewSession = useStableCallback(async (project?: ProjectRecord) => {
@@ -950,7 +976,8 @@ export default function App() {
   })
   const createTerminal = async () => {
     try {
-      if (!await openTerminal(undefined, true)) return
+      const context = dualWorkspaceEnabled ? await createIsolatedTerminalContext(workspaceTerminalAgent) : undefined
+      if (!await openTerminal(undefined, true, undefined, undefined, undefined, context)) return
       expandTerminalPane()
       setGitGraphOpen(false)
       setView('session')
@@ -959,11 +986,11 @@ export default function App() {
     }
   }
   const toggleTerminal = useCallback(async () => {
-    if (dualWorkspaceEnabled && terminalPaneCollapsed) {
+    if (dualWorkspaceEnabled && (terminalPaneCollapsed || !activeTerminalGroup)) {
       expandTerminalPane()
       setGitGraphOpen(false)
       if (view !== 'session') setView('session')
-      if (terminalOpen) return
+      return
     }
     if (gitGraphOpen) {
       setGitGraphOpen(false)
@@ -1070,6 +1097,7 @@ export default function App() {
   const [restoredTerminals, setRestoredTerminals] = useState<ReadonlySet<string>>(() => new Set())
   const [pendingTerminalRestores, setPendingTerminalRestores] = useState<ReadonlySet<string>>(() => new Set())
   const pendingRestoreRef = useRef(new Set<string>())
+  const autoRestoreAttempted = useRef(new Set<string>())
   const [headlessHistory, setHeadlessHistory] = useState<Record<string, HeadlessSessionSummary[]>>({})
   const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
   const historyOpenRequest = useRef(0)
@@ -1097,8 +1125,12 @@ export default function App() {
       const restored = await bridge.headless.readSession(project.id, summary.id)
       if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
       if (!restored) throw new Error(t('app.toast.referencedSessionUnavailable'))
+      const worktrees = await bridge.projects.listAgentWorktrees?.(project.primaryFolder, false) ?? []
+      if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
+      const worktree = worktrees.find((entry) => entry.cwd === restored.cwd)
+      const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
       if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
-      headlessTabsRef.current?.restoreSession(restored, workspace.workspaceRef.current.cwd ?? project.primaryFolder)
+      headlessTabsRef.current?.restoreSession(isolatedSession, workspace.workspaceRef.current.cwd ?? project.primaryFolder, project.id)
       expandHeadlessPane()
       setGitGraphOpen(false)
       setView('session')
@@ -1126,22 +1158,45 @@ export default function App() {
     pendingRestoreRef.current.delete(id)
     setPendingTerminalRestores(new Set(pendingRestoreRef.current))
   }, [])
-  const restoreTerminal = useCallback((project: ProjectRecord, entry: TerminalRestoreEntry) => {
+  const restoreTerminal = useCallback((project: ProjectRecord, entry: TerminalRestoreEntry, background = false) => {
     if (pendingRestoreRef.current.has(entry.id) || restoredTerminals.has(entry.id)) return
     pendingRestoreRef.current.add(entry.id)
     setPendingTerminalRestores(new Set(pendingRestoreRef.current))
-    if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
-    if (dualWorkspaceEnabled) {
+    if (!background && workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
+    if (!background && dualWorkspaceEnabled) {
       setTerminalChoice(entry.agent)
       expandTerminalPane()
     }
-    void openTerminal(entry.agent, false, entry).then((queued) => {
+    const launchContext: TerminalLaunchContext = {
+      ownerProject: project,
+      targetProjectId: entry.projectId,
+      cwd: entry.cwd,
+      branch: entry.branch,
+    }
+    void openTerminal(entry.agent, false, entry, entry.role, undefined, launchContext).then((queued) => {
       if (!queued) terminalRestoreSettled(entry.id, false)
     }).catch((error) => {
       terminalRestoreSettled(entry.id, false)
       reportError(error)
     })
   }, [dualWorkspaceEnabled, expandTerminalPane, openTerminal, reportError, restoredTerminals, selectProject, terminalRestoreSettled, workspace.workspaceRef])
+  useEffect(() => {
+    const list = bridge?.terminal.listRestorable
+    if (!list || !dualWorkspaceEnabled || !workspaceReady || !projects.length) return
+    const eligible = projects.filter((project) => !project.inferred)
+    if (!eligible.length) return
+    let cancelled = false
+    void list(eligible.map(({ id }) => id)).then((entries) => {
+      if (cancelled) return
+      for (const project of eligible) for (const entry of entries[project.id] ?? []) {
+        if (!entry.autoResume || autoRestoreAttempted.current.has(entry.id)
+          || (registry && !cliPlugins.some((plugin) => plugin.id === entry.agent && plugin.ready))) continue
+        autoRestoreAttempted.current.add(entry.id)
+        restoreTerminal(project, entry, true)
+      }
+    }).catch((error) => { if (!cancelled) reportError(error) })
+    return () => { cancelled = true }
+  }, [bridge, cliPlugins, dualWorkspaceEnabled, projects, registry, reportError, restoreTerminal, workspaceReady])
   const manageCliPlugins = useCallback(() => { setView('plugins') }, [setView])
   const cliSettings = registry ? <CodingCliPluginsSettings plugins={cliPlugins} onChange={changeCliPlugin} onRefresh={redetectCliPlugins}
     onSetExecutable={setCliPluginExecutable} onChooseExecutable={() => registry.chooseExecutable()} executableConfiguration={platform === 'win32'} /> : null
@@ -1182,23 +1237,29 @@ export default function App() {
           initialLaunch={group.initialLaunch} workspaceGeneration={isCurrent ? workspace.workspaceGeneration : -1}
           sessionPath={isCurrent ? activeTerminalSessionPath : undefined}
           onRestoreSettled={terminalRestoreSettled}
-          onNewTerminal={() => resolveTerminalLaunch(key)}
+          onNewTerminal={async () => {
+            if (!dualWorkspaceEnabled) return resolveTerminalLaunch(key)
+            if (!isCurrent) return undefined
+            try {
+              const context = await createIsolatedTerminalContext(workspaceTerminalAgent)
+              return resolveTerminalLaunch(key, undefined, true, undefined, undefined, context)
+            } catch (error) { reportError(error); return undefined }
+          }}
           launches={group.launches}
           onLaunchesConsumed={(ids) => setProjectTerminals((current) => {
             const terminalGroup = current[key]
             if (!terminalGroup) return current
             return { ...current, [key]: { ...terminalGroup, launches: terminalGroup.launches.filter((request) => !ids.includes(request.id)) } }
           })}
-          onActiveAgentChange={(agent, role, target) => {
+          onActiveAgentChange={(agent, role, isolated) => {
             if (!visible) return
             setProjectTerminals((current) => {
               const terminalGroup = current[key]
-              if (!terminalGroup || (terminalGroup.activeAgent === agent && terminalGroup.activeRole === role)) return current
-              return { ...current, [key]: { ...terminalGroup, activeAgent: agent, activeRole: role } }
+              if (!terminalGroup || (terminalGroup.activeAgent === agent && terminalGroup.activeRole === role && terminalGroup.activeIsolated === isolated)) return current
+              return { ...current, [key]: { ...terminalGroup, activeAgent: agent, activeRole: role, activeIsolated: isolated } }
             })
             if (dualWorkspaceEnabled && agent) {
               setTerminalChoice(agent)
-              if (target) setTerminalRequest((current) => current?.target === target ? undefined : current)
             } else if (agent && role !== 'bot') setCodingChoice(agent)
           }}
           onBotChange={(agent) => {
@@ -1334,7 +1395,8 @@ export default function App() {
                   key={`${terminalProjectKey ?? ''}\0${activeCwd ?? ''}`}
                   cwd={activeCwd}
                   agent={workspaceTerminalAgent}
-                  selectionPending={terminalSelectionPending}
+                  requireEditMode={!nonGitProject}
+                  editing={terminalEditing}
                   cliPlugins={registry ? cliPlugins : undefined}
                   onSelect={selectTerminalChoice}
                   botPicker={terminalBotPicker}
@@ -1343,6 +1405,8 @@ export default function App() {
                 /></>}
                 headless={<HeadlessWorkspaceTabs
                   ref={headlessTabsRef}
+                  onError={reportError}
+                  nonGitProject={nonGitProject}
                   projectId={activeProject?.id}
                   cwd={activeCwd}
                   cliPlugins={registry ? cliPlugins : undefined}
@@ -1375,7 +1439,7 @@ export default function App() {
 
         </div>
           {inspectorVisible && !layout.compactLayout ? <div className="floating-inspector-resize" onPointerEnter={cancelInspectorHide} onPointerLeave={hideInspectorOnExit}><ResizeHandle orientation="vertical" label={t('app.resizeInspectorAria')} value={layout.inspectorWidth} min={INSPECTOR_MIN} max={layout.inspectorMax} defaultValue={INSPECTOR_DEFAULT} onChange={layout.setInspectorWidth} /></div> : null}
-          {inspectorVisible ? <div className="auto-hide-panel auto-hide-panel--inspector" onPointerEnter={cancelInspectorHide} onPointerLeave={hideInspectorOnExit} onBlur={(event) => handlePanelBlur(event, 'inspector')}><Suspense fallback={<LoadingPanel label="inspector" />}><Inspector key={`inspector-${browserGeneration}`} activeTab={settingsState.inspectorTab === 'files' ? 'summary' : settingsState.inspectorTab} onTabChange={settingsState.selectInspectorTab} onClose={closeInspector} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} project={activeProject} cwd={activeCwd} runtime={workspace.runtime} messages={workspace.messages} git={git} browserHome={settingsState.settings.browserHome} browserAnnotations={browserAnnotations} agentBrowserTabs={activeAgentTabs} activeAgentTabId={activeAgentTabId} agentPreviewSelected={agentPreviewSelected} onSelectAgentTab={(tabId) => { setAgentPreviewSelected(false); agentBrowser.select(tabId) }} onCloseAgentTab={agentBrowser.close} onShowBrowserPreview={() => setAgentPreviewSelected(true)} onAgentSlotRect={setAgentSlotRect} agentSessionKey={activeRuntimeSessionFile ?? activeSessionFilePath} onPreviewContext={(webContentsId, sessionFile) => { if (bridge) void bridge.browser.setPreviewContext(webContentsId, sessionFile).catch(() => undefined) }} previewPointerEvent={agentBrowser.pointerEvent?.tabId === 'preview' ? agentBrowser.pointerEvent : null} onNavigateAgentTab={(tabId, action) => { if (bridge) void bridge.browser.navigateTab(tabId, action).catch(reportError) }} onRefreshGit={refreshGit} onOpenExternal={openExternal} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></Suspense></div> : null}
+          {inspectorVisible ? <div className="auto-hide-panel auto-hide-panel--inspector" onPointerEnter={cancelInspectorHide} onPointerLeave={hideInspectorOnExit} onBlur={(event) => handlePanelBlur(event, 'inspector')}><Suspense fallback={<LoadingPanel label="inspector" />}><Inspector key={`inspector-${browserGeneration}`} onClose={closeInspector} browserHome={settingsState.settings.browserHome} browserAnnotations={browserAnnotations} agentBrowserTabs={activeAgentTabs} activeAgentTabId={activeAgentTabId} agentPreviewSelected={agentPreviewSelected} onSelectAgentTab={(tabId) => { setAgentPreviewSelected(false); agentBrowser.select(tabId) }} onCloseAgentTab={agentBrowser.close} onShowBrowserPreview={() => setAgentPreviewSelected(true)} onAgentSlotRect={setAgentSlotRect} agentSessionKey={activeRuntimeSessionFile ?? activeSessionFilePath} onPreviewContext={(webContentsId, sessionFile) => { if (bridge) void bridge.browser.setPreviewContext(webContentsId, sessionFile).catch(() => undefined) }} previewPointerEvent={agentBrowser.pointerEvent?.tabId === 'preview' ? agentBrowser.pointerEvent : null} onNavigateAgentTab={(tabId, action) => { if (bridge) void bridge.browser.navigateTab(tabId, action).catch(reportError) }} onOpenExternal={openExternal} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></Suspense></div> : null}
           {!autoHidePanels && inspectorVisible ? <button type="button" className="panel-scrim panel-scrim--inspector" aria-label={t('app.closeInspectorAria')} onClick={closeInspector} /> : null}
       </div></div>
     </div>

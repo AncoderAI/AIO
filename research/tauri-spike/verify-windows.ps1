@@ -224,6 +224,15 @@ try {
     $report.checks.codexHeadlessAndBot = $true
     Assert-NoBundledNode
 
+    $report.stage = 'workbench-ui-restore'
+    $restoredUi = @(Invoke-AppProbe -Name 'workbench-ui-restore' -ProbeArguments @('--smoke-ui', $uiProfile, '--open-folder', $explorerProject))
+    if ($restoredUi -cnotcontains 'AIO React workbench and desktop bridge verified' -or
+        $restoredUi -cnotcontains 'AIO isolated terminal restore metadata verified') {
+        throw 'Restarting the workbench did not preserve isolated terminal restore ownership, path, and branch metadata.'
+    }
+    $report.checks.isolatedTerminalRestoreAfterRestart = $true
+    Assert-NoBundledNode
+
     $report.stage = 'folder-drop'
     $dropProfile = Join-Path $runRoot ($unicodePrefix + ' Drop profile')
     $dropProject = Join-Path $runRoot ($unicodePrefix + ' Dropped Project')

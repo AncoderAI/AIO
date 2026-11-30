@@ -11,6 +11,7 @@ const workspaceOnly = process.argv.includes('--workspace-only')
 const pluginOnly = process.argv.includes('--plugin-only')
 const sidebarOnly = process.argv.includes('--sidebar-only')
 const dualOnly = process.argv.includes('--dual-only')
+const terminalEditOnly = process.argv.includes('--terminal-edit-mode')
 const rightClickPasteOnly = process.argv.includes('--right-click-paste')
 const dualTyping = process.argv.includes('--dual-typing')
 const dualPlugins = process.argv.includes('--dual-plugins')
@@ -64,10 +65,14 @@ async function installBridge(page, fixture) {
   await page.addInitScript(({ initialPlugins, settings, projects }) => {
     const state = {
       plugins: structuredClone(initialPlugins), settings: structuredClone(settings), projects: structuredClone(projects),
-      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalReleases: [], terminalCount: 0, jobs: {}, jobSequence: 0,
+      calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalReleases: [], terminalCount: 0,
+      agentWorktrees: [], agentWorktreeSequence: 0, jobs: {}, jobSequence: 0,
     }
     const reply = async (channel, args) => {
-      state.calls.push({ channel, args: structuredClone(args) })
+      let capturedArgs
+      try { capturedArgs = structuredClone(args) }
+      catch (error) { throw new Error(`Could not capture ${channel} fixture arguments: ${error}`) }
+      state.calls.push({ channel, args: capturedArgs })
       switch (channel) {
         case 'coding-plugins:list': return structuredClone(state.plugins)
         case 'coding-plugins:set': {
@@ -111,6 +116,33 @@ async function installBridge(page, fixture) {
         }
         case 'projects:touch': return true
         case 'projects:list-worktrees': return []
+        case 'projects:list-agent-worktrees': return structuredClone(state.agentWorktrees)
+        case 'projects:create-agent-worktree': {
+          if (state.failNextWorktree) {
+            state.failNextWorktree = false
+            throw new Error('Git repository root inspection failed: fatal: not a git repository (or any of the parent directories): .git')
+          }
+          const [cwd, options] = args
+          const sequence = ++state.agentWorktreeSequence
+          const worktree = {
+            id: `agent-worktree-${sequence}`,
+            ownerProjectId: state.projects.find((entry) => entry.primaryFolder === cwd)?.id ?? 'project-one',
+            projectId: `agent-project-${sequence}`,
+            cwd: `${cwd}\\.aio-worktrees\\session-${sequence}`,
+            branch: `aio/${options.kind}/${options.agent}-${sequence}`,
+            baseCommit: '0123456789abcdef0123456789abcdef01234567',
+            kind: options.kind,
+            agent: options.agent,
+            role: options.role,
+            status: 'ready',
+            createdAt: new Date(sequence * 1000).toISOString(),
+            updatedAt: new Date(sequence * 1000).toISOString(),
+            dirty: false,
+            changeCount: 0,
+          }
+          state.agentWorktrees.push(worktree)
+          return structuredClone(worktree)
+        }
         case 'terminal:list-restorable': return {}
         case 'terminal:create':
           if (state.holdTerminalLaunch) await new Promise((resolve) => {
@@ -194,6 +226,8 @@ async function installBridge(page, fixture) {
 
 async function openScenario(browser, plugins, projects, revealSidebar = true, settings = {}) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+  page.on('pageerror', (error) => console.error('Workbench page error:', error))
+  page.on('requestfailed', (request) => console.error('Workbench request failed:', request.url(), request.failure()))
   const fixture = bridgeFixture(plugins)
   fixture.settings = { ...fixture.settings, ...settings }
   if (projects) fixture.projects = projects
@@ -775,6 +809,88 @@ async function verifyRightClickPaste(browser, catalog) {
   } finally { await page.close() }
 }
 
+async function verifyTerminalEditMode(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
+  for (const isGit of [true, false]) {
+    const page = await openScenario(browser, plugins, undefined, false, { showFileChangesPopup: isGit })
+    try {
+      await page.getByTestId('inspector-hover-trigger').click()
+      const inspector = page.locator('.inspector')
+      await inspector.getByRole('region', { name: 'Browser', exact: true }).waitFor()
+      assert.equal(await inspector.getByRole('tab', { name: /^(Summary|Changes)$/ }).count(), 0)
+      assert.equal(await inspector.locator('.summary-panel, .changes-panel').count(), 0)
+      await inspector.locator('.inspector__tabs button').click()
+      const files = page.locator('#workbench-files-button')
+      await files.click()
+      const headings = [
+        page.locator('.sidebar-rail'),
+        page.getByTestId('file-tree-toggle'),
+        page.locator('.headless-bot-workspace__composer:visible'),
+        page.getByTestId('terminal-workspace-input'),
+      ]
+      await page.mouse.move(700, 220)
+      const shades = await Promise.all(headings.map((heading) => heading.evaluate((element) =>
+        getComputedStyle(element).backgroundColor)))
+      assert.deepEqual(shades, ['rgb(16, 16, 18)', 'rgb(16, 16, 18)', 'rgb(22, 22, 24)', 'rgb(22, 22, 24)'])
+      const fg = await page.getByTestId('terminal-workspace-draft').evaluate((node) => getComputedStyle(node).color)
+      assert.equal(fg, 'rgb(227, 228, 231)')
+      await files.click()
+      const terminal = page.locator('[data-workspace-pane="terminal"]')
+      const prompt = terminal.getByTestId('terminal-workspace-draft')
+      const send = terminal.getByRole('button', { name: 'Send to terminal' })
+      const calls = (channel) => page.evaluate((channel) => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === channel), channel)
+      const checkbox = terminal.getByRole('checkbox', { name: 'Edit in worktree' })
+      await terminal.getByRole('button', { name: 'Select terminal agent' }).click()
+      await terminal.getByRole('menuitemradio', { name: 'Claude Code' }).click()
+      assert.equal((await calls('projects:create-agent-worktree')).length, 0)
+      assert.equal((await calls('terminal:create')).length, 0)
+      await prompt.fill('Update the example')
+      if (isGit) {
+        await checkbox.waitFor()
+        assert(await send.isDisabled())
+        await checkbox.check()
+      } else {
+        await checkbox.waitFor({ state: 'detached' })
+      }
+      await send.click()
+      await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some((call) => call.channel === 'terminal:submit-task'))
+      await prompt.waitFor()
+      const worktrees = await calls('projects:create-agent-worktree')
+      const terminals = await calls('terminal:create')
+      assert.equal(worktrees.length, isGit ? 1 : 0)
+      assert.equal(terminals.length, 1)
+      const cwd = terminals[0].args[0].cwd
+      const source = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.projects[0].primaryFolder)
+      assert.equal(cwd === source, !isGit)
+      await prompt.fill('Continue the same task')
+      await send.click()
+      await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'terminal:submit-task').length === 2)
+      assert.equal((await calls('projects:create-agent-worktree')).length, isGit ? 1 : 0)
+      assert.equal((await calls('terminal:create')).length, 1)
+      if (!isGit) {
+        const bot = page.locator('[data-workspace-pane="headless"]')
+        const input = bot.locator('[data-testid="headless-bot-input"]:visible')
+        await input.fill('Fixture streaming read the project')
+        await input.press('Enter')
+        await page.waitForFunction(() => Object.values(window.__AIO_PLUGIN_TEST__.jobs).some((job) => job.status === 'running'))
+        await bot.getByTestId('headless-new-runtime').locator('button:visible').first().click()
+        await bot.getByRole('menuitemradio', { name: 'Claude Code', exact: true }).click()
+        await bot.getByRole('tab', { name: 'Claude Code 1' }).waitFor()
+        await bot.getByTestId('headless-new-bot').locator('button:visible').first().click()
+        await bot.getByRole('menuitemradio', { name: 'Claude Code Bot', exact: true }).click()
+        await bot.getByRole('tab', { name: 'Claude Code Bot 1' }).waitFor()
+        await input.fill('Fixture streaming review the example independently')
+        await input.press('Enter')
+        await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'headless:start').length === 2)
+        assert((await calls('headless:start')).every(({ args }) => args[0].cwd === source))
+        assert.equal((await calls('projects:create-agent-worktree')).length, 0)
+        assert.equal(await page.evaluate(() => Object.values(window.__AIO_PLUGIN_TEST__.jobs).filter((job) => job.status === 'running').length), 2)
+      }
+    } finally { await page.close() }
+  }
+  console.log('Terminal edit-mode creation, session reuse, and non-Git terminal/Bot submission verified')
+}
+
 async function verifyDualWorkspaces(browser, catalog) {
   const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
   const page = await openScenario(browser, plugins, undefined, false, { showFileChangesPopup: true })
@@ -798,8 +914,19 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert(bottomGap >= 0 && bottomGap <= 24, `Expected ${selector} at pane bottom, got ${bottomGap}px gap`)
   }
   const terminalCount = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.filter(({ channel }) => channel === 'terminal:create').length)
-  const waitForCall = (channel, expected) => page.waitForFunction(({ channel, expected }) => window.__AIO_PLUGIN_TEST__.calls.some((call) =>
-    call.channel === channel && Object.entries(expected).every(([key, value]) => call.args[0]?.[key] === value)), { channel, expected })
+  const waitForCall = async (channel, expected) => {
+    try {
+      await page.waitForFunction(({ channel, expected }) => window.__AIO_PLUGIN_TEST__.calls.some((call) =>
+        call.channel === channel && Object.entries(expected).every(([key, value]) => call.args[0]?.[key] === value)), { channel, expected })
+    } catch (error) {
+      const evidence = await page.evaluate(() => ({
+        calls: window.__AIO_PLUGIN_TEST__.calls,
+        text: document.body.innerText.slice(-1000),
+        terminalResources: performance.getEntriesByType('resource').map((entry) => entry.name).filter((name) => name.includes('TerminalDrawer')),
+      }))
+      throw new Error(`Missing ${channel} ${JSON.stringify(expected)} after ${JSON.stringify({ calls: evidence.calls.slice(-12), text: evidence.text })}`, { cause: error })
+    }
+  }
   try {
     await page.getByTestId('dual-workspace').waitFor()
     const [terminalBox, headlessBox] = await Promise.all([left.boundingBox(), right.boundingBox()])
@@ -871,13 +998,18 @@ async function verifyDualWorkspaces(browser, catalog) {
     assert.equal(await left.getByRole('button', { name: 'Select terminal agent', exact: true })
       .evaluate((element) => document.activeElement === element && element.matches(':focus-visible')), true)
     for (const plugin of plugins) {
-      await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.holdTerminalLaunch = true })
+      await page.evaluate(() => {
+        window.__AIO_PLUGIN_TEST__.holdTerminalLaunch = true
+        window.__AIO_PLUGIN_TEST__.releaseTerminalLaunch = undefined
+      })
       await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
       await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
-      await waitForCall('terminal:create', { agent: plugin.id })
+      const edit = left.getByRole('checkbox', { name: 'Edit in worktree' })
+      if (!await edit.isChecked()) await edit.check()
       const prompt = 'Send while startup is pending: ' + plugin.id
       await leftInput.fill(prompt)
       await leftInput.press('Enter')
+      await page.waitForFunction(() => typeof window.__AIO_PLUGIN_TEST__.releaseTerminalLaunch === 'function')
       assert.equal(await leftInput.isDisabled(), true, 'The first prompt must wait for the PTY')
       await page.evaluate(() => {
         const state = window.__AIO_PLUGIN_TEST__
@@ -914,35 +1046,26 @@ async function verifyDualWorkspaces(browser, catalog) {
 
     for (const plugin of plugins) {
       const before = await terminalCount()
-      await page.evaluate(() => {
-        const state = window.__AIO_PLUGIN_TEST__
-        state.terminalReleases = []
-        state.holdTerminalLaunch = true
-      })
       for (let index = 0; index < 3; index++) {
-        await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
+        await cliPicker.click()
         await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
+        assert.equal(await terminalCount(), before + index)
+        const prompt = 'Open independent editing session: ' + plugin.id + ' ' + index
+        await leftInput.fill(prompt)
+        await leftInput.press('Enter')
+        await page.waitForFunction(({ prompt }) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+          channel === 'terminal:submit-task' && args[1] === prompt), { prompt })
       }
-      await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.terminalReleases.length === 3)
-      assert.equal(await terminalCount(), before + 3, 'Every menu selection must open a separate terminal')
-      await page.evaluate(() => {
-        const state = window.__AIO_PLUGIN_TEST__
-        state.holdTerminalLaunch = false
-        for (const resolve of state.terminalReleases) resolve()
-      })
-      await page.waitForFunction(() => !document.querySelector('[data-workspace-pane="terminal"] .terminal-live-dot:not(.is-connected)'))
-      const prompt = 'Send to the latest selection: ' + plugin.id
-      await leftInput.fill(prompt)
-      await leftInput.press('Enter')
-      await page.waitForFunction(({ id, prompt }) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
-        channel === 'terminal:submit-task' && args[0] === id && args[1] === prompt),
-      { id: 'layout-terminal-' + (before + 3), prompt })
-      assert.equal(await terminalCount(), before + 3, 'Sending must reuse the latest connected terminal')
+      assert.equal(await terminalCount(), before + 3)
     }
 
     for (const plugin of plugins) {
       await chooseTerminalBot(left, plugin.name + ' Bot')
-      await waitForCall('terminal:create', { agent: plugin.id, role: 'bot' })
+      const prompt = 'Start editing with ' + plugin.id + ' Bot'
+      await leftInput.fill(prompt)
+      await leftInput.press('Enter')
+      await page.waitForFunction((prompt) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+        channel === 'terminal:submit-task' && args[1] === prompt), prompt)
     }
     const launches = await terminalCount()
     await left.getByRole('tab', { name: /Codex_Bot/ }).locator('.terminal-live-dot.is-connected').waitFor()
@@ -953,18 +1076,31 @@ async function verifyDualWorkspaces(browser, catalog) {
       channel === 'terminal:submit-task' && args[0] === id && args[1] === 'Left Codex Bot command'), 'layout-terminal-' + launches)
     await clickTerminalAndSend(/Claude Code 2/, 'Claude Code', 'layout-terminal-2')
     await clickTerminalAndSend(/Codex_Bot/, 'Codex', 'layout-terminal-' + launches, true)
-    const firstBotTab = (await left.getByRole('tab', { selected: true }).textContent()).trim()
+    const firstBotTab = await left.getByRole('tab', { selected: true }).getAttribute('aria-label')
     await chooseTerminalBot(left, 'Codex Bot')
+    await leftInput.fill('Start a second independent Codex Bot')
+    await leftInput.press('Enter')
     await left.getByRole('tab', { name: /Codex_Bot/ }).nth(1).locator('.is-connected').waitFor()
-    const secondBotTab = (await left.getByRole('tab', { selected: true }).textContent()).trim()
+    const secondBotTab = await left.getByRole('tab', { selected: true }).getAttribute('aria-label')
     assert.notEqual(firstBotTab, secondBotTab, 'Choosing the same Bot again opens a new terminal tab')
     assert.equal(await terminalCount(), launches + 1)
     await clickTerminalAndSend(secondBotTab, 'Codex', 'layout-terminal-' + (launches + 1), true)
     await clickTerminalAndSend(firstBotTab, 'Codex', 'layout-terminal-' + launches, true)
+    const worktreesBeforeNoBot = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.agentWorktrees.length)
     await chooseTerminalBot(left, 'No Bot')
     await left.getByRole('tab', { selected: true, name: /^Codex [0-9]+$/ }).locator('.is-connected').waitFor()
     assert.equal(await left.getByTestId('bot-selector').locator('.menu-select__value').textContent(), 'No Bot')
     assert.equal(await left.getByRole('tab', { name: /Codex_Bot/ }).count(), 2)
+    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.agentWorktrees.length), worktreesBeforeNoBot,
+      'Selecting No Bot must not create a worktree')
+    const terminalLaunches = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
+      .filter(({ channel, args }) => channel === 'terminal:create' && args[0]?.agent)
+      .map(({ args }) => args[0]))
+    assert.equal(new Set(terminalLaunches.map(({ cwd }) => cwd)).size, terminalLaunches.length,
+      'Every terminal menu launch must use a distinct worktree')
+    assert.equal(new Set(terminalLaunches.map(({ projectId }) => projectId)).size, terminalLaunches.length,
+      'Every terminal menu launch must use a distinct authorized project')
+    assert(terminalLaunches.every(({ cwd }) => cwd.includes('\\.aio-worktrees\\session-')))
     await leftInput.fill('Independent left draft')
     const terminalCountBeforeHeadless = await terminalCount()
 
@@ -974,7 +1110,7 @@ async function verifyDualWorkspaces(browser, catalog) {
     const openTab = async (id, role) => {
       await chooseHeadless(rightTabs, id, role)
       await rightInput.waitFor()
-      return (await currentTab.textContent()).trim()
+      return currentTab.getAttribute('aria-label')
     }
     const assertRightSelection = async (name, bot = false) => {
       const composer = right.locator('.headless-bot-workspace__composer:visible')
@@ -1016,6 +1152,37 @@ async function verifyDualWorkspaces(browser, catalog) {
       await send(prompt)
       await waitForCall('headless:start', { pluginId: plugin.id, role, prompt })
     }
+    const isolation = await page.evaluate(() => ({
+      worktrees: structuredClone(window.__AIO_PLUGIN_TEST__.agentWorktrees),
+      headlessStarts: window.__AIO_PLUGIN_TEST__.calls
+        .filter(({ channel }) => channel === 'headless:start')
+        .map(({ args }) => structuredClone(args[0])),
+    }))
+    assert.equal(new Set(isolation.worktrees.map(({ cwd }) => cwd)).size, isolation.worktrees.length,
+      'Every menu-created agent session must own a distinct worktree')
+    assert.equal(new Set(isolation.worktrees.map(({ branch }) => branch)).size, isolation.worktrees.length,
+      'Every menu-created agent session must own a distinct branch')
+    assert(isolation.worktrees.some(({ kind }) => kind === 'terminal'))
+    assert(isolation.worktrees.some(({ kind }) => kind === 'headless'))
+    assert(isolation.worktrees.every(({ ownerProjectId }) => ownerProjectId === 'project-one'),
+      'Every isolated session must retain the visible owner project')
+    assert(isolation.headlessStarts.every(({ cwd, projectId }) => isolation.worktrees.some((entry) =>
+      entry.kind === 'headless' && entry.cwd === cwd && entry.projectId === projectId)),
+    'Every headless turn must stay inside its tab worktree')
+    await page.getByTestId('agent-worktree-list').click()
+    const worktreeDialog = page.getByRole('dialog', { name: 'Session worktrees' })
+    await worktreeDialog.waitFor()
+    await worktreeDialog.getByText(isolation.worktrees[0].branch, { exact: true }).waitFor()
+    assert.equal(await worktreeDialog.locator('li').count(), isolation.worktrees.length)
+    await worktreeDialog.getByRole('button', { name: 'Close' }).click()
+    const priorTabCount = await right.getByRole('tab').count()
+    await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.failNextWorktree = true })
+    await right.getByTestId('headless-new-runtime').locator('button:visible').first().click()
+    await right.getByRole('menuitemradio', { name: 'OMP', exact: true }).click()
+    await page.waitForFunction(() => !window.__AIO_PLUGIN_TEST__.failNextWorktree)
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())))
+    assert.equal(await page.locator('.toast').filter({ hasText: /not a git repository/i }).count(), 0)
+    await page.waitForFunction((count) => document.querySelectorAll('[data-workspace-pane="headless"] [role="tab"]').length === count + 1, priorTabCount)
     assert.equal(await page.evaluate(() => Object.values(window.__AIO_PLUGIN_TEST__.jobs).filter(({ status }) => status === 'running').length), 6)
     const omp = 'Fixture streaming omp ordinary'
     const claude = 'Fixture streaming claude ordinary'
@@ -1362,6 +1529,8 @@ try {
 
   if (rightClickPasteOnly) {
     await verifyRightClickPaste(browser, catalog)
+  } else if (terminalEditOnly) {
+    await verifyTerminalEditMode(browser, catalog)
   } else if (dualOnly) {
     await verifyDualWorkspaces(browser, catalog)
     await verifyMenuFrequency(browser, catalog)

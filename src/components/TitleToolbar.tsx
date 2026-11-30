@@ -9,6 +9,7 @@ import type { ProjectRecord, WorkspaceView } from '@/types/api'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { shortcutLabel } from '@/lib/platform-shortcuts'
 import { IconButton } from './ui'
+import { AgentWorktreeList } from './AgentWorktreeList'
 
 const viewTitles: Record<Exclude<WorkspaceView, 'session'>, MessageKey> = {
   projects: 'nav.projects', activity: 'nav.activity', plugins: 'nav.capabilities', skills: 'nav.skills', settings: 'nav.settings',
@@ -44,6 +45,7 @@ export function TitleToolbar({ project, view, productName = 'Prime Work', sideba
       </div>
       {notice ? <div className="title-toolbar__notice no-drag">{notice}</div> : null}
       <div className="title-toolbar__actions no-drag">
+        {onCreateTerminal && project ? <AgentWorktreeList cwd={project.primaryFolder} projectId={project.id} /> : null}
         {onCreateTerminal
           ? <IconButton data-testid="toolbar-new-terminal" label={t('terminal.new')} onClick={onCreateTerminal}><Terminal size={17} /></IconButton>
           : <IconButton className={terminalOpen ? 'is-active' : ''} label={t('layout.toggleTerminal', { shortcut: shortcutLabel(platform, ['Primary', 'J']) })} onClick={onToggleTerminal}><Terminal size={17} /></IconButton>}

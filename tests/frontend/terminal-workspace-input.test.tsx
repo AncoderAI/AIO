@@ -70,6 +70,23 @@ describe('TerminalWorkspaceInput', () => {
     expect(input().value).toBe('')
   })
 
+  it('keeps a Git draft unsent until editing is enabled and reuses an isolated terminal without another toggle', async () => {
+    const { onSend } = await render({ requireEditMode: true })
+    const send = () => container.querySelector<HTMLButtonElement>('[type="submit"]')!
+    write('update a file')
+    expect(send().disabled).toBe(true)
+    await act(async () => input().form!.requestSubmit())
+    expect(onSend).not.toHaveBeenCalled()
+    await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click())
+    await act(async () => send().click())
+    expect(onSend).toHaveBeenCalledWith('update a file')
+
+    await render({ requireEditMode: true, editing: true, onSend })
+    write('continue editing')
+    await act(async () => send().click())
+    expect(onSend).toHaveBeenLastCalledWith('continue editing')
+  })
+
   it('uses Enter or modified Enter according to the pane setting and restores a failed draft', async () => {
     const onSend = vi.fn(async () => { throw new Error('terminal rejected') })
     await render({ onSend, messageEnterAction: 'newline' })

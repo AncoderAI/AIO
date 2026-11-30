@@ -53,6 +53,7 @@ const eventMethods = new Map<string, string>([
   ['sessions.onChanged', 'sessions:changed'],
   ['agent.onEvent', 'agent:event'],
   ['longRun.onChanged', 'long-run:changed'],
+  ['longRun.onTasksChanged', 'long-run:tasks-changed'],
   ['skillRuns.onChanged', 'skill-runs:changed'],
   ['browser.onChanged', 'browser:changed'],
   ['browser.onPointer', 'browser:pointer'],

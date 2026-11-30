@@ -62,14 +62,14 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --canvas: #151517;
+  --canvas: #101012;
   --sidebar: #272728;
   --surface-subtle: #242423;
   --surface-hover: #2b2b29;
   --surface-selected: #383838;
   --surface-raised: #2c2c2e;
   --surface-control: #44454a;
-  --text: #f9fafb;
+  --text: #e3e4e7;
   --text-secondary: #a1a1a6;
   --text-tertiary: #7e7f82;
   --border: #2f2f31;
@@ -91,7 +91,7 @@
   --diff-remove-line: #ed8a82;
   --annotation: #63aaff;
   --terminal-bg: #111110;
-  --terminal-text: #deded9;
+  --terminal-text: #d3d3d0;
   --terminal-toolbar-bg: #1e1e1d;
   --terminal-border: #2e2e2c;
   --terminal-control: #a8a8a3;
@@ -115,7 +115,7 @@
   --terminal-bright-blue: #9bc4ff;
   --terminal-bright-magenta: #b8adff;
   --terminal-bright-cyan: #8ad9da;
-  --terminal-bright-white: #f1f1ee;
+  --terminal-bright-white: #e3e4e7;
   --shadow-popover: 0 12px 34px rgba(0, 0, 0, .38);
 }
 

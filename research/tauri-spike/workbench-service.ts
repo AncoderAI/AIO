@@ -4,7 +4,7 @@ import { lstat, mkdir, readdir, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, parse, relative, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
-import type { AppSettings, HeadlessJob, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import type { AgentWorktreeCreateOptions, AppSettings, HeadlessJob, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
 import type { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
@@ -36,6 +36,10 @@ import { BotControlService } from './bot-control'
 import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import type { CodingCliExecutableHost } from './cli-plugins/adapter'
 import { OmpHeadlessExecution } from './cli-plugins/omp/headless'
+import { AgentWorktreeManager } from './agent-worktrees'
+import { SessionWorktreeAutomation } from './session-worktree-automation'
+import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
+import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -54,6 +58,14 @@ interface ServiceContext {
   launchLedger: CodingCliLaunchLedger
   codingPlugins: CodingCliPluginRegistry
   headless: HeadlessService
+  agentWorktrees: AgentWorktreeManager
+  worktreeAutomation: SessionWorktreeAutomation
+  terminalWorktreeDelivery: TerminalWorktreeDelivery
+  settlingWorktreeProjects: Set<string>
+  recoveringHeadlessProjects: Set<string>
+  stopWorktreeRetry(): void
+  headlessRecovery: HeadlessWorktreeRecovery
+  shuttingDown: boolean
   terminals?: TerminalService
   terminalRestoreRoot: string
   terminalRestores: Map<string, SavedTerminalRestore>
@@ -79,12 +91,17 @@ console.error = diagnostic
 
 function emit(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n') }
 let activeBotControl: BotControlService | undefined
+let activeTerminalDelivery: TerminalWorktreeDelivery | undefined
 const terminalOwner: TerminalOwner = {
   id: 1,
   isDestroyed: () => false,
   send: (event, payload) => {
     emit({ event, payload })
-    if (event === 'terminal:exit') activeBotControl?.onTerminalExit(payload as import('../../src/types/api').TerminalExitEvent)
+    if (event === 'terminal:exit') {
+      const exit = payload as import('../../src/types/api').TerminalExitEvent
+      activeBotControl?.onTerminalExit(exit)
+      void activeTerminalDelivery?.detach(exit.terminalId).catch((error) => diagnostic(errorMessage(error)))
+    }
   },
 }
 function errorMessage(error: unknown): string {
@@ -189,6 +206,8 @@ interface AgentTerminalCreate {
   agent: TerminalAgent
   cwd: string
   projectId?: string
+  ownerProjectId?: string
+  branch?: string
   fresh?: boolean
   restoreId?: string
   purpose: AgentTerminalPurpose
@@ -211,11 +230,17 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
     throw new Error('This terminal session is already open')
   }
   const cwd = await authorizedCwd(context, previous?.cwd ?? request.cwd, request.projectId)
-  const entry: SavedTerminalRestore | undefined = previous ?? (request.projectId && request.purpose === 'user' ? {
+  const managed = !context.smoke && request.projectId && request.purpose !== 'worker'
+    ? await context.agentWorktrees.findByProjectId(request.projectId) : undefined
+  const entry: SavedTerminalRestore | undefined = previous ?? (request.projectId && (request.purpose === 'user' || managed) ? {
     id: randomUUID(), projectId: request.projectId, cwd, agent: request.agent,
+    ...(request.ownerProjectId ? { ownerProjectId: request.ownerProjectId } : {}),
+    ...(request.branch ? { branch: request.branch } : {}),
+    ...(request.purpose === 'bot' ? { role: 'bot' } as const : {}),
     ...adapter.createSessionIdentity(),
   } : undefined)
-  const launch = await resolveTerminalAgent(context, request.agent, request.fresh, entry, Boolean(previous))
+  const requiresSelection = previous?.pendingTask && adapter.restoreSelectionRequired(previous)
+  const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection))
   if (request.purpose === 'worker') {
     launch.env = request.environment
     launch.args.push(...adapter.workerArgs({
@@ -247,6 +272,14 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
   if (entry) {
     context.terminalRestores.set(receipt.terminalId, entry)
     if (previous) context.restoredTerminalIds.add(previous.id)
+  }
+  if (managed?.cwd === cwd) {
+    context.terminalWorktreeDelivery.attach(receipt.terminalId, managed, entry?.id)
+    if (previous?.pendingTask) {
+      void context.terminalWorktreeDelivery.recover(receipt.terminalId, previous.pendingTask).then(async (prompt) => {
+        if (prompt) await service.submitTask(terminalOwner, receipt.terminalId, prompt)
+      }).catch((error) => diagnostic(`[workbench-service] terminal task recovery: ${errorMessage(error)}`))
+    }
   }
   return receipt
 }
@@ -289,8 +322,10 @@ async function listProjects(context: ServiceContext, includeSessionCounts = true
     const path = resolve(session.projectPath)
     counts.set(path, (counts.get(path) ?? 0) + 1)
   }
+  const managedProjectIds = new Set((await context.agentWorktrees.all()).map((record) => record.projectId))
   const projects = context.store.getProjects()
     .filter((project) => project.harness === 'omp')
+    .filter((project) => !managedProjectIds.has(project.id))
     .sort((left, right) => Date.parse(right.lastOpenedAt) - Date.parse(left.lastOpenedAt))
   return projects
     .map((project) => projectRecord(project, project.folders.reduce((total, folder) => total + (counts.get(resolve(folder)) ?? 0), 0)))
@@ -321,35 +356,57 @@ async function addSelectedProject(context: ServiceContext, pathValue: unknown): 
 
 async function authorizedCwd(context: Pick<ServiceContext, 'store'>, value: string, projectId?: string): Promise<string> {
   const wanted = await realpath(resolve(value))
-  for (const project of context.store.getProjects().filter((candidate) => candidate.harness === 'omp' && (projectId === undefined || candidate.id === projectId))) {
-    for (const folder of project.folders) {
-      const configured = resolve(folder)
-      const root = await realpath(configured).catch(() => '')
-      if (!root || (!isPathWithin(root, wanted) && root !== wanted)) continue
-      const info = await lstat(root, { bigint: true })
-      const identity = project.folderIdentities?.[configured] ?? project.folderIdentities?.[root]
-      if (!identity || identity.dev !== info.dev.toString() || identity.ino !== info.ino.toString()) {
-        throw new TypeError('Project folder identity changed after it was granted')
-      }
-      if (identity.birthtimeNs !== undefined && identity.birthtimeNs !== info.birthtimeNs.toString()) {
-        throw new TypeError('Project folder identity changed after it was granted')
-      }
-      return wanted
+  const candidates = context.store.getProjects()
+    .filter((project) => project.harness === 'omp' && (projectId === undefined || project.id === projectId))
+    .flatMap((project) => project.folders.map((folder) => ({ project, configured: resolve(folder) })))
+  const direct = candidates.filter(({ configured }) => configured === wanted || isPathWithin(configured, wanted))
+  const aliases = candidates.filter((candidate) => !direct.includes(candidate))
+  for (const { project, configured } of [...direct, ...aliases]) {
+    const root = await realpath(configured).catch(() => '')
+    if (!root || (!isPathWithin(root, wanted) && root !== wanted)) continue
+    const info = await lstat(root, { bigint: true })
+    const identity = project.folderIdentities?.[configured] ?? project.folderIdentities?.[root]
+    if (!identity || identity.dev !== info.dev.toString() || identity.ino !== info.ino.toString()) {
+      throw new TypeError('Project folder identity changed after it was granted')
     }
+    if (identity.birthtimeNs !== undefined && identity.birthtimeNs !== info.birthtimeNs.toString()) {
+      throw new TypeError('Project folder identity changed after it was granted')
+    }
+    return wanted
   }
   throw new TypeError('Working directory is outside the authorized projects')
 }
 
-function projectHistoryScope(context: ServiceContext, value: unknown) {
+async function agentWorktreeOwner(context: Pick<ServiceContext, 'store'>, value: string): Promise<{ cwd: string; ownerProjectId: string }> {
+  const cwd = await authorizedCwd(context, value)
+  const candidates: { id: string; root: string }[] = []
+  for (const project of context.store.getProjects().filter((item) => item.harness === 'omp')) {
+    for (const folder of project.folders) {
+      const root = await realpath(resolve(folder)).catch(() => '')
+      if (root && (root === cwd || isPathWithin(root, cwd))) candidates.push({ id: project.id, root })
+    }
+  }
+  const owner = candidates.sort((left, right) => right.root.length - left.root.length)[0]
+  if (!owner) throw new TypeError('The active project is not authorized')
+  return { cwd, ownerProjectId: owner.id }
+}
+
+async function projectHistoryScope(context: ServiceContext, value: unknown) {
   const projectId = requireId(value, 'project id')
   const project = context.store.getProjects().find((entry) => entry.harness === 'omp' && entry.id === projectId)
   if (!project) throw new TypeError('Project was not found')
+  const managed = (await context.agentWorktrees.all()).filter((record) => record.ownerProjectId === projectId)
+  const roots = [
+    ...project.folders.map((root) => ({ root: resolve(root), authorizationProjectId: projectId })),
+    ...managed.map((record) => ({ root: resolve(record.cwd), authorizationProjectId: record.projectId })),
+  ]
   const checked = new Map<string, Promise<boolean>>()
   const ownsCwd = (cwd: string): Promise<boolean> => {
-    if (!project.folders.some((root) => isPathWithin(root, cwd))) return Promise.resolve(false)
+    const match = roots.find(({ root }) => root === resolve(cwd) || isPathWithin(root, resolve(cwd)))
+    if (!match) return Promise.resolve(false)
     let allowed = checked.get(cwd)
     if (!allowed) {
-      allowed = authorizedCwd(context, cwd, projectId).then(() => true, () => false)
+      allowed = authorizedCwd(context, cwd, match.authorizationProjectId).then(() => true, () => false)
       checked.set(cwd, allowed)
     }
     return allowed
@@ -357,7 +414,7 @@ function projectHistoryScope(context: ServiceContext, value: unknown) {
   return { projectId, ownsCwd }
 }
 
-async function listOmpHeadlessHistory(context: ServiceContext, scope: ReturnType<typeof projectHistoryScope>) {
+async function listOmpHeadlessHistory(context: ServiceContext, scope: Awaited<ReturnType<typeof projectHistoryScope>>) {
   if (context.smoke && !context.liveCli) return []
   context.startSessionChanges()
   const sessions = (await context.sessions.list()).filter((session) => session.depth === 0 && session.harness === 'omp')
@@ -412,12 +469,40 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'coding-plugins:set-executable':
       return context.codingPlugins.setExecutable(first, second)
-    case 'headless:start': return context.headless.start(first)
+    case 'headless:start': {
+      if (!isRecord(first)) throw new TypeError('Headless options must be an object')
+      const projectId = requireId(first.projectId, 'project id')
+      if (!isTerminalAgent(first.pluginId)) throw new TypeError('Invalid headless plugin')
+      const options = {
+        pluginId: first.pluginId,
+        projectId,
+        cwd: requireString(first.cwd, 'project directory', { min: 1, max: 4096 }),
+        prompt: requireString(first.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
+        resume: first.resume === undefined ? undefined : requireString(first.resume, 'resume token', { min: 1, max: 4096 }),
+        role: first.role === undefined ? undefined : first.role === 'bot' ? 'bot' as const : (() => { throw new TypeError('Invalid headless role') })(),
+      }
+      const record = await context.agentWorktrees.findByProjectId(projectId)
+      if (record && (context.headless.isProjectRunning(projectId)
+        || context.worktreeAutomation.isRunning(record.id)
+        || context.settlingWorktreeProjects.has(projectId))) {
+        throw new Error('This session worktree is finishing its current task or integration')
+      }
+      if (!record) return context.headless.start(options)
+      await context.headlessRecovery.checkpoint(record, options)
+      try { return await context.headless.start(options) }
+      catch (error) { await context.headlessRecovery.clearProject(projectId); throw error }
+    }
     case 'headless:get': return context.headless.get(first)
-    case 'headless:cancel': return context.headless.cancel(first)
+    case 'headless:cancel': {
+      let projectId: string | undefined
+      try { projectId = context.headless.get(first).projectId } catch { /* Unknown jobs remain a no-op. */ }
+      const cancelled = await context.headless.cancel(first)
+      if (cancelled && projectId) await context.headlessRecovery.clearProject(projectId)
+      return cancelled
+    }
     case 'headless:steer': return context.headless.steer(first, second)
     case 'headless:list-sessions': {
-      const scope = projectHistoryScope(context, first)
+      const scope = await projectHistoryScope(context, first)
       const [coding, omp] = await Promise.all([
         context.coding.listHeadlessHistory(scope.projectId, scope.ownsCwd),
         listOmpHeadlessHistory(context, scope),
@@ -425,7 +510,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return [...coding, ...omp].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
     }
     case 'headless:read-session': {
-      const scope = projectHistoryScope(context, first)
+      const scope = await projectHistoryScope(context, first)
       const id = requireString(second, 'headless session id', { min: 1, max: 136 })
       if (id.startsWith('coding:')) return context.coding.readHeadlessHistory(scope.projectId, id.slice('coding:'.length), scope.ownsCwd)
       if (!id.startsWith('omp:')) return null
@@ -473,10 +558,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'projects:list': return listProjects(context)
     case 'projects:list-initial': {
-      if (second !== true) return listProjects(context, false)
-      if (third !== undefined && third !== null) return context.store.getRecentProjects('omp', requireInteger(third, 'recent project limit', 1, MAX_OPEN_PROJECTS)).map((project) => projectRecord(project))
-      const project = context.store.getLastOpenedProject('omp')
-      return project ? [projectRecord(project)] : []
+      const projects = await listProjects(context, false)
+      if (second !== true) return projects
+      if (third !== undefined && third !== null) return projects.slice(0, requireInteger(third, 'recent project limit', 1, MAX_OPEN_PROJECTS))
+      return projects.slice(0, 1)
     }
     case 'projects:list-files': return listProjectFiles(context, first)
     case 'projects:list-directory': return listProjectDirectory(context, first, second)
@@ -516,6 +601,42 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const cwd = await authorizedCwd(context, requireString(first, 'cwd', { min: 1, max: 4096 }))
       return listGitWorktrees(cwd)
     }
+    case 'projects:create-agent-worktree': {
+      const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
+      if (context.smoke) {
+        const owner = await agentWorktreeOwner(context, cwd)
+        const input = second as AgentWorktreeCreateOptions
+        if (!isRecord(input) || !isTerminalAgent(input.agent)
+          || (input.kind !== 'terminal' && input.kind !== 'headless')
+          || (input.role !== undefined && input.role !== 'bot')) throw new TypeError('Invalid agent worktree options')
+        const now = new Date().toISOString()
+        return {
+          id: randomUUID(), ownerProjectId: owner.ownerProjectId, projectId: owner.ownerProjectId, cwd: owner.cwd,
+          branch: `aio/smoke/${input.agent}-${randomUUID().slice(0, 8)}`, baseCommit: '0'.repeat(40), targetBranch: 'smoke',
+          kind: input.kind, agent: input.agent, role: input.role, status: 'ready',
+          createdAt: now, updatedAt: now, dirty: false, changeCount: 0,
+        }
+      }
+      return context.agentWorktrees.create(cwd, second as AgentWorktreeCreateOptions)
+    }
+    case 'projects:list-agent-worktrees': {
+      if (context.smoke) return []
+      const [records, checkpoints] = await Promise.all([
+        context.agentWorktrees.list(requireString(first, 'cwd', { min: 1, max: 4096 }), second !== false),
+        context.headlessRecovery.list(),
+      ])
+      const pending = new Map(checkpoints.map((item) => [item.worktreeId, item]))
+      return records.map((record) => {
+        const checkpoint = pending.get(record.id)
+        if (!checkpoint || checkpoint.completed) return record
+        const phase = context.headless.isProjectRunning(record.projectId) ? 'running' : 'interrupted'
+        return { ...record, recovery: { phase, error: checkpoint.lastError } }
+      })
+    }
+    case 'projects:diff-agent-worktree': return context.agentWorktrees.diff(
+      requireString(first, 'cwd', { min: 1, max: 4096 }),
+      requireId(second, 'agent worktree id'),
+    )
     case 'sessions:list':
       context.startSessionChanges()
       if (context.smoke) {
@@ -551,33 +672,47 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const ids = new Set(first.map((id) => requireId(id, 'project id')))
       const result: Record<string, TerminalRestoreEntry[]> = Object.create(null)
       for (const saved of context.store.getTerminalRestores()) {
-        if (!ids.has(saved.projectId)) continue
-        const { id, agent, cwd, projectId } = saved
-        const rows = result[projectId] ?? []
-        result[projectId] = rows
-        rows.push({ id, agent, cwd, ...(codingCliAdapter(agent).restoreSelectionRequired(saved) ? { selectionRequired: true } : {}) })
+        const ownerProjectId = saved.ownerProjectId ?? saved.projectId
+        if (!ids.has(ownerProjectId)) continue
+        const { id, agent, cwd, projectId, branch, role, pendingTask } = saved
+        const rows = result[ownerProjectId] ?? []
+        result[ownerProjectId] = rows
+        rows.push({ id, agent, cwd, projectId, ownerProjectId, branch, role, ...(pendingTask ? { autoResume: true } : {}),
+          ...(!pendingTask && codingCliAdapter(agent).restoreSelectionRequired(saved) ? { selectionRequired: true } : {}) })
       }
       return result
     }
     case 'terminal:create': {
       const service = await terminalService(context)
       if (!isRecord(first) || first.agent === undefined) return service.create(terminalOwner, first)
-      const { agent, fresh, projectId: inputProjectId, restoreId, role, environment, model, initialPrompt, ...options } = first
+      const { agent, fresh, projectId: inputProjectId, ownerProjectId: inputOwnerProjectId, branch: inputBranch, restoreId, role, environment, model, initialPrompt, ...options } = first
       if (role !== undefined && role !== 'bot') throw new TypeError('Invalid terminal role')
       if (environment !== undefined) throw new TypeError('Terminal environment is internal')
       if (model !== undefined) throw new TypeError('Terminal model is internal')
       if (initialPrompt !== undefined) throw new TypeError('Initial terminal prompt is internal')
       if (fresh !== undefined && typeof fresh !== 'boolean') throw new TypeError('Invalid fresh terminal option')
       const projectId = inputProjectId === undefined ? undefined : requireId(inputProjectId, 'project id')
+      const ownerProjectId = inputOwnerProjectId === undefined ? undefined : requireId(inputOwnerProjectId, 'owner project id')
+      const branch = inputBranch === undefined ? undefined : requireString(inputBranch, 'branch', { min: 1, max: 255 })
       if (!isTerminalAgent(agent)) throw new TypeError('Invalid terminal agent')
       return createAgentTerminal(context, {
-        agent, fresh, projectId, restoreId: restoreId === undefined ? undefined : requireId(restoreId, 'terminal restore id'),
+        agent, fresh, projectId, ownerProjectId, branch, restoreId: restoreId === undefined ? undefined : requireId(restoreId, 'terminal restore id'),
         purpose: role === 'bot' ? 'bot' : 'user',
         cwd: requireString(options.cwd, 'working directory', { min: 1, max: 4096 }), terminalOptions: options,
       })
     }
     case 'terminal:bind-session': return (await terminalService(context)).bindSession(terminalOwner, first, second)
-    case 'terminal:submit-task': return (await terminalService(context)).submitTask(terminalOwner, first, second)
+    case 'terminal:submit-task': {
+      const service = await terminalService(context)
+      const terminalId = requireId(first, 'terminal id')
+      const prompt = requireString(second, 'terminal prompt', { min: 1, max: 1024 * 1024 })
+      const deliveryPrompt = await context.terminalWorktreeDelivery.prepare(terminalId, prompt)
+      try { return await service.submitTask(terminalOwner, terminalId, deliveryPrompt) }
+      catch (error) {
+        await context.terminalWorktreeDelivery.discard(terminalId)
+        throw error
+      }
+    }
     case 'terminal:input': {
       (await terminalService(context)).input(terminalOwner, first, second, third)
       if (context.smoke && !context.liveCli && (second === '\x1b[Z' || second === '\x0b')) {
@@ -594,7 +729,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'skill-runs:get': return null
     case 'browser:state': return { tabs: [], selectedTabId: null }
     case 'plugins:list': return { skills: [], warnings: [{ scope: 'user', path: '', message: 'Plugin discovery is pending in the Tauri workbench.' }] }
-    case 'git:status': return context.smoke ? { isRepo: false, files: [] } : context.git.status(first)
+    case 'git:status': return context.smoke ? { isRepo: true, files: [] } : context.git.status(first)
     case 'git:diff': return context.git.diff(first, second, third)
     case 'git:history': return context.smoke ? { commits: [], branches: [], truncated: false } : context.git.history(first, second)
     case 'git:commit-details': return context.git.commitDetails(first, second)
@@ -723,6 +858,75 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     summaryReader: ompSessionServiceOptions().summaryReader,
     publishText: (runtimeId, update) => headless.onPluginTextUpdate(runtimeId, update),
   })
+  const agentWorktrees = new AgentWorktreeManager({
+    statePath: resolve(appDataPath, 'agent-worktrees-v1.json'),
+    authorizeOwner: (cwd) => agentWorktreeOwner(context, cwd),
+    registerProject: (cwd) => addSelectedProject(context, cwd),
+    status: (cwd) => git.status(cwd),
+  })
+  const headlessRecovery = new HeadlessWorktreeRecovery(resolve(appDataPath, 'headless-worktree-recovery-v1.json'))
+  const ownerRepository = (record: import('../../src/types/api').AgentWorktreeRecord): string | undefined => (
+    context.store.getProjects().find((project) => project.id === record.ownerProjectId)?.primaryFolder
+  )
+  const worktreeAutomation = new SessionWorktreeAutomation({
+    update: (record, status) => agentWorktrees.updateAutomation(record.id, status),
+    startResolver: async (record, path, files, delivery) => {
+      const existed = context.store.getProjects().some((project) => resolve(project.primaryFolder) === resolve(path))
+      const project = await addSelectedProject(context, path)
+      const prompt = [
+        'Resolve the Git merge conflicts in this integration worktree.',
+        `The delivered session branch is ${delivery.branch} at ${delivery.commit}.`,
+        `Conflicted files: ${files.join(', ')}`,
+        'Inspect both sides and the surrounding code, preserve compatible behavior, and edit only what is required to resolve these conflicts.',
+        'Do not commit, merge, rebase, reset, clean, push, or modify files outside this worktree.',
+        'Finish only after every listed conflict marker is removed, then stage the resolved conflict files. Do not commit.',
+      ].join('\n')
+      try {
+        let job = await headless.start({ pluginId: record.agent, projectId: project.id, cwd: path, prompt })
+        const deadline = Date.now() + 10 * 60_000
+        while (job.status === 'running' && Date.now() < deadline) {
+          await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+          job = headless.get(job.id)
+        }
+        if (job.status === 'running') {
+          await headless.cancel(job.id)
+          throw new Error('Conflict resolution agent timed out')
+        }
+        if (job.status !== 'completed') throw new Error(job.error ?? 'Conflict resolution agent did not complete')
+      } finally {
+        if (!existed) await context.store.update((state) => {
+          state.projects = state.projects.filter((candidate) => candidate.id !== project.id)
+        })
+      }
+    },
+  })
+  const terminalWorktreeDelivery = new TerminalWorktreeDelivery(async (record, commit) => {
+    const repository = ownerRepository(record)
+    if (repository) await worktreeAutomation.deliverCommit(record, repository, commit)
+  }, (error) => diagnostic(`[workbench-service] terminal worktree delivery: ${errorMessage(error)}`), async (id, pendingTask, token) => {
+    const current = [...context.terminalRestores.values()].find((entry) => entry.id === id)
+    if (current && (!token || current.pendingTask?.token === token)) current.pendingTask = pendingTask
+    await context.store.update((state) => {
+      const entries = state.terminalRestores ?? []
+      const existing = entries.find((entry) => entry.id === id)
+      if (token && existing?.pendingTask?.token !== token) return
+      const entry = current ?? existing
+      if (!entry) return
+      state.terminalRestores = [...entries.filter((item) => item.id !== id), { ...entry, pendingTask }]
+    })
+  })
+  activeTerminalDelivery = terminalWorktreeDelivery
+  const deliverCompletedHeadlessWorktree = async (job: HeadlessJob): Promise<boolean> => {
+    if (job.status !== 'completed' || !job.projectId) return false
+    const record = await agentWorktrees.findByProjectId(job.projectId)
+    const repository = record ? ownerRepository(record) : undefined
+    if (!record) return false
+    if (!repository) throw new Error('The owner project for this completed worktree is unavailable')
+    await worktreeAutomation.deliver(record, repository)
+    return true
+  }
+  const settlingWorktreeProjects = new Set<string>()
+  const recoveringHeadlessProjects = new Set<string>()
   headless = new HeadlessService({
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => codingPlugins.requireReady(id),
@@ -747,10 +951,41 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       }
     },
     closeBot: (id) => context.botControl?.close(id) ?? Promise.resolve(),
-    publish: (job: HeadlessJob) => emit({ event: 'headless:event', payload: job }),
+    publish: (job: HeadlessJob) => {
+      emit({ event: 'headless:event', payload: job })
+      if (job.status === 'running' && job.projectId && job.resume) {
+        void headlessRecovery.updateResume(job.projectId, job.resume)
+          .catch((error) => diagnostic(`[workbench-service] checkpoint headless resume: ${errorMessage(error)}`))
+      }
+      if (job.status === 'completed' && job.projectId) {
+        settlingWorktreeProjects.add(job.projectId)
+        void headlessRecovery.markCompleted(job.projectId)
+          .then(() => deliverCompletedHeadlessWorktree(job))
+          .then((delivered) => delivered ? headlessRecovery.clearProject(job.projectId!) : undefined)
+          .catch((error) => diagnostic(`[workbench-service] automatic worktree delivery: ${errorMessage(error)}`))
+          .finally(() => settlingWorktreeProjects.delete(job.projectId!))
+      } else if ((job.status === 'failed' || job.status === 'cancelled') && job.projectId && !context.shuttingDown && !recoveringHeadlessProjects.has(job.projectId)) {
+        void headlessRecovery.clearProject(job.projectId)
+          .catch((error) => diagnostic(`[workbench-service] clear finished headless checkpoint: ${errorMessage(error)}`))
+      }
+    },
   })
+  let worktreeRetryActive = false
+  const worktreeRetryTimer = setInterval(() => {
+    if (worktreeRetryActive) return
+    worktreeRetryActive = true
+    void (async () => {
+      for (const record of await agentWorktrees.all()) {
+        if (record.automation?.phase !== 'blocked' || record.automation.retryWhenClean !== true) continue
+        const repository = ownerRepository(record)
+        if (repository) await worktreeAutomation.resume(record, repository)
+      }
+    })().catch((error) => diagnostic(`[workbench-service] retry worktree integration: ${errorMessage(error)}`))
+      .finally(() => { worktreeRetryActive = false })
+  }, 30_000)
+  worktreeRetryTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, coding, codingCliHistory, launchLedger, codingPlugins, headless, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, coding, codingCliHistory, launchLedger, codingPlugins, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, shuttingDown: false, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
@@ -764,6 +999,12 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     const project = resolve(appDataPath, 'smoke-project')
     await mkdir(project, { recursive: true })
     await addSelectedProject(context, project)
+  } else {
+    for (const record of await agentWorktrees.all()) {
+      const repository = ownerRepository(record)
+      if (repository) void worktreeAutomation.resume(record, repository)
+        .catch((error) => diagnostic(`[workbench-service] resume worktree integration: ${errorMessage(error)}`))
+    }
   }
   void codingPlugins.initialize(async () => {
     if (smoke && !liveCli) return [...CODING_CLI_IDS]
@@ -806,35 +1047,84 @@ async function main(): Promise<void> {
     kill: (terminalId) => terminalService(context).then((service) => service.kill(terminalOwner, terminalId)),
   })
   activeBotControl = context.botControl
+  const recoverHeadless = async () => {
+    const pendingTurns = await context.headlessRecovery.list()
+    if (!pendingTurns.length || context.shuttingDown) return
+    await context.codingPlugins.list()
+    for (const pending of pendingTurns) {
+      if (context.shuttingDown) return
+      const record = await context.agentWorktrees.findByProjectId(pending.projectId)
+      if (!record || record.id !== pending.worktreeId || resolve(record.cwd) !== resolve(pending.cwd)) {
+        await context.headlessRecovery.recordRestartFailure(pending.worktreeId, new Error('Managed worktree is unavailable after restart'))
+        continue
+      }
+      try {
+        if (pending.completed) {
+          const repository = context.store.getProjects().find(({ id }) => id === record.ownerProjectId)?.primaryFolder
+          if (!repository) throw new Error('Worktree owner project is unavailable after restart')
+          await context.worktreeAutomation.deliver(record, repository)
+          await context.headlessRecovery.clearProject(pending.projectId)
+        } else {
+          const options = {
+            pluginId: pending.pluginId, projectId: pending.projectId, cwd: pending.cwd,
+            prompt: pending.prompt, resume: pending.resume, role: pending.role,
+          }
+          context.recoveringHeadlessProjects.add(pending.projectId)
+          try {
+            await context.headless.start(options)
+          } catch (error) {
+            if (!pending.resume || !/no native resume point|session not found|resume token.*(?:missing|not found)/i.test(errorMessage(error))) throw error
+            await context.headless.start({
+              ...options, resume: undefined,
+              prompt: `Continue this interrupted task in the same worktree. Inspect its current files and Git status before repeating any changes.\n\n${pending.prompt}`,
+            })
+          } finally {
+            context.recoveringHeadlessProjects.delete(pending.projectId)
+          }
+        }
+      } catch (error) {
+        await context.headlessRecovery.recordRestartFailure(pending.worktreeId, error)
+        diagnostic(`[workbench-service] restart managed headless turn: ${errorMessage(error)}`)
+      }
+    }
+  }
   emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
+  const recovery = recoverHeadless().catch((error) => diagnostic(`[workbench-service] background recovery: ${errorMessage(error)}`))
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let queue = Promise.resolve()
   const backgroundReplies = new Set<Promise<void>>()
   const backgroundReads = new Set([
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
-    'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files',
+    'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'git:history', 'git:commit-details',
     'headless:list-sessions', 'headless:read-session',
   ])
+  // Panel reads must not queue behind checkout or agent startup.
+  const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory',
+    'projects:list-worktrees', 'projects:list-agent-worktrees', 'git:status', 'git:diff'])
   lines.on('line', (line) => {
-    queue = queue.then(async () => {
+    try {
       if (Buffer.byteLength(line) > MAX_WIRE_LINE_BYTES) throw new TypeError('Request exceeded the wire limit')
       const request = requireRequest(JSON.parse(line))
-      const reply = dispatch(context, request).then(
+      const reply = () => dispatch(context, request).then(
         (result) => emit({ id: request.id, result }),
         (error) => emit({ id: request.id, error: errorMessage(error) }),
       )
-      if (backgroundReads.has(request.channel)) {
-        // Keep user actions moving while the sidecar reads the catalogs.
-        backgroundReplies.add(reply)
-        void reply.then(() => backgroundReplies.delete(reply), () => backgroundReplies.delete(reply))
-      } else {
-        await reply
+      const startBackgroundRead = () => {
+        const pending = reply()
+        backgroundReplies.add(pending)
+        void pending.then(() => backgroundReplies.delete(pending), () => backgroundReplies.delete(pending))
       }
-    }).catch((error) => diagnostic('[workbench-service] ' + errorMessage(error)))
+      if (panelReads.has(request.channel)) startBackgroundRead()
+      else queue = queue.then(backgroundReads.has(request.channel) ? startBackgroundRead : reply)
+        .catch((error) => diagnostic('[workbench-service] ' + errorMessage(error)))
+    } catch (error) {
+      diagnostic('[workbench-service] ' + errorMessage(error))
+    }
   })
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
   await queue
+  context.shuttingDown = true
   const running = context.terminals?.runningTerminalIds()
   const runningEntries = [...context.terminalRestores].filter(([id]) => running?.has(id)).map(([, entry]) => entry)
   const unavailablePlugins = new Set<TerminalAgent>()
@@ -860,7 +1150,11 @@ async function main(): Promise<void> {
     })
   }).catch((error) => diagnostic('[workbench-service] terminal restore: ' + errorMessage(error)))
   context.projectSearch.cancelAll()
+  context.stopWorktreeRetry()
+  context.terminalWorktreeDelivery.stop()
   await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.initialDiscovery, ...backgroundReplies])
+  await recovery
+  await context.headlessRecovery.flush()
   await context.botControl?.stop()
   activeBotControl = undefined
   await context.launchLedger.close()

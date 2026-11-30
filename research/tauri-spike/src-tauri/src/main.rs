@@ -158,6 +158,9 @@ fn desktop_ui_ready(
     }
     if passed {
         println!("AIO React workbench and desktop bridge verified");
+        if let Some(message) = detail.filter(|value| !value.is_empty()) {
+            println!("{message}");
+        }
         if let Some(samples) = timings {
             if samples.len() == 2 {
                 println!("AIO first visible text ms: {},{}", samples[0], samples[1]);
@@ -597,6 +600,9 @@ fn main() {
                                         window.prime.agent.list(),
                                     ]);
                                     const restoreEntries = await window.prime.terminal.listRestorable(projects.map(({ id }) => id));
+                                    const restoreRows = restoreEntries && typeof restoreEntries === 'object'
+                                        ? Object.values(restoreEntries).flat()
+                                        : [];
                                     passed = meta.platform === 'win32' && settings.activeHarness === 'omp'
                                         && Array.isArray(projects) && projects.length <= 1 && Array.isArray(runtimes)
                                         && restoreEntries !== null && typeof restoreEntries === 'object'
@@ -609,6 +615,14 @@ fn main() {
                                         restores: restoreEntries === null ? 'null' : typeof restoreEntries,
                                         archive: Boolean(document.querySelector('.sidebar .session-row__archive')),
                                     }));
+                                    if (restoreRows.length) {
+                                        const projectIds = new Set(projects.map(({ id }) => id));
+                                        if (!restoreRows.every((entry) => projectIds.has(entry.ownerProjectId)
+                                            && entry.projectId && entry.cwd && entry.branch?.startsWith('aio/smoke/'))) {
+                                            throw new Error('Isolated terminal restore metadata mismatch: ' + JSON.stringify(restoreRows));
+                                        }
+                                        detail = 'AIO isolated terminal restore metadata verified';
+                                    }
                                     const noHarnessClose = document.querySelector('.modal[role="dialog"] .modal__header button');
                                     if (!meta.harnesses.omp.path && noHarnessClose) {
                                         noHarnessClose.click();
@@ -664,12 +678,25 @@ fn main() {
                                             terminalPicker.click();
                                             const omp = await waitForDual(() => [...terminal.querySelectorAll('[role="menuitemradio"]')].find((option) => option.textContent.trim() === 'OMP'), 'OMP terminal choice is missing');
                                             omp.click();
+                                            const submitEdit = async () => {
+                                                const checkbox = terminal.querySelector('.terminal-workspace-input__edit input');
+                                                if (!checkbox.checked) checkbox.click();
+                                                const editor = terminal.querySelector('[data-testid="terminal-workspace-draft"]');
+                                                Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(editor, 'echo AIO edit-mode smoke');
+                                                editor.dispatchEvent(new Event('input', { bubbles: true }));
+                                                await waitForDual(() => !editor.form.querySelector('[type="submit"]').disabled, 'Editing did not enable terminal submission');
+                                                editor.form.requestSubmit();
+                                            };
+                                            if (terminal.querySelector('.terminal-surface')) throw new Error('Selecting an agent opened a terminal before editing');
+                                            await submitEdit();
                                             const firstSurface = await waitForDual(() => terminal.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])'), 'The OMP terminal surface did not open');
                                             await waitForDual(() => terminal.querySelector('.terminal-live-dot.is-connected'), 'The OMP terminal did not connect');
                                             const firstTerminalCount = terminal.querySelectorAll('.terminal-drawer [role="tab"]').length;
                                             terminalPicker.click();
                                             const secondOmp = await waitForDual(() => [...terminal.querySelectorAll('[role="menuitemradio"]')].find((option) => option.textContent.trim() === 'OMP'), 'Second OMP terminal choice is missing');
                                             secondOmp.click();
+                                            await waitForDual(() => !terminal.querySelector('[data-testid="terminal-workspace-draft"]').disabled, 'First edit submission did not settle');
+                                            await submitEdit();
                                             await waitForDual(() => terminal.querySelectorAll('.terminal-drawer [role="tab"]').length === firstTerminalCount + 1, 'Selecting OMP again did not create an independent terminal tab');
                                             await waitForDual(() => terminal.querySelectorAll('.terminal-live-dot.is-connected').length >= 2, 'Both OMP terminal tabs are not connected');
                                             const surface = await waitForDual(() => {
@@ -698,12 +725,14 @@ fn main() {
                                             }
                                             const headlessTabs = await waitForDual(() => headless.querySelector('[data-testid="headless-workspace-tabs"]'), 'Headless workspace tabs are missing');
                                             const createHeadlessTab = async (pluginId, role, prompt) => {
+                                                const selector = '.headless-workspace-tab[data-provider="' + pluginId + '"][data-role="' + role + '"]';
+                                                const previousCount = headlessTabs.querySelectorAll(selector).length;
                                                 const menu = headlessTabs.querySelector('[data-testid="' + (role === 'bot' ? 'headless-new-bot' : 'headless-new-runtime') + '"]');
                                                 menu.querySelector('button').click();
                                                 const name = ({ omp: 'OMP', claude: 'Claude Code', codex: 'Codex' })[pluginId] + (role === 'bot' ? ' Bot' : '');
                                                 const option = await waitForDual(() => [...menu.querySelectorAll('[role="menuitemradio"]')].find((button) => button.textContent.trim() === name), 'Headless CLI choice is missing');
                                                 option.click();
-                                                await waitForDual(() => headlessTabs.querySelector('.headless-workspace-tab[data-provider="' + pluginId + '"][data-role="' + role + '"]'), 'Headless tab was not created for ' + pluginId + ' ' + role);
+                                                await waitForDual(() => headlessTabs.querySelectorAll(selector).length === previousCount + 1, 'Headless tab was not created for ' + pluginId + ' ' + role);
                                                 const page = await waitForDual(() => [...headlessTabs.querySelectorAll('[data-headless-tab]')].find((candidate) => !candidate.hidden
                                                     && candidate.querySelector('[data-testid="headless-bot-workspace"][data-choice="' + pluginId + '"][data-role="' + role + '"]')), 'Headless tab page is missing');
                                                 const input = page.querySelector('[data-testid="headless-bot-input"]');

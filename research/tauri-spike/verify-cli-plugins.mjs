@@ -11,7 +11,8 @@ const defaultSidecar = local('sidecar/')
 const projectsOnly = process.argv.includes('--projects-only')
 const botOnly = process.argv.includes('--bot-only')
 const isolationOnly = process.argv.includes('--isolation-only')
-const modeArguments = new Set(['--projects-only', '--bot-only', '--isolation-only'])
+const worktreesOnly = process.argv.includes('--session-worktrees')
+const modeArguments = new Set(['--projects-only', '--bot-only', '--isolation-only', '--session-worktrees'])
 const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).filter((argument) => !modeArguments.has(argument))
 const node = nodeArgument ?? (process.platform === 'win32' ? join(defaultSidecar, 'node.exe') : process.execPath)
 const service = serviceArgument ?? join(defaultSidecar, 'workbench-service.cjs')
@@ -630,9 +631,171 @@ async function controlsWorkerFromPackagedBotTerminal() {
   await client.close()
 }
 
+async function verifiesAgentWorktreesOverThePackagedBridge() {
+  const cwd = join(profile, 'worktree-repo')
+  await mkdir(cwd)
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true })
+    if (result.error) throw result.error
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim()
+  }
+  git('init', '-b', 'main')
+  git('config', 'user.name', 'AIO smoke')
+  git('config', 'user.email', 'aio@example.test')
+  await writeFile(join(cwd, 'shared.txt'), 'original\n')
+  git('add', '--', 'shared.txt')
+  git('commit', '-m', 'initialize Git fixture')
+  await writeFile(join(cwd, 'package.json'), JSON.stringify({ scripts: { test: 'node --check result.js' } }))
+  await writeFile(join(cwd, 'result.js'), 'const result = 0\n')
+  git('add', '--', 'package.json', 'result.js')
+  git('commit', '-m', 'configure verification')
+  const baseline = git('rev-parse', 'HEAD')
+  const dataPath = join(profile, 'worktree-profile')
+  const client = new WireService({ dataPath, smoke: false })
+  const project = await client.request('projects:add-selected', cwd)
+  const requests = Array.from({ length: 8 }, (_, index) => ({
+    kind: index < 4 ? 'terminal' : 'headless', agent: 'omp', ...(index % 2 ? { role: 'bot' } : {}),
+  }))
+  let allCreated = false
+  const creating = Promise.all(requests.map((input) => client.request('projects:create-agent-worktree', project.primaryFolder, input)))
+    .then((records) => { allCreated = true; return records })
+  const [listing, status] = await Promise.all([
+    client.request('projects:list-directory', project.primaryFolder, project.primaryFolder),
+    client.request('git:status', project.primaryFolder),
+  ])
+  assert(listing.entries.some(({ path }) => path === 'shared.txt'))
+  assert.equal(status.isRepo, true)
+  assert.equal(allCreated, false, 'Panel reads should finish while worktrees are still being provisioned')
+  const records = await creating
+  assert.equal(new Set(records.map((record) => record.cwd)).size, 8)
+  assert(records.every((record) => dirname(record.cwd) === project.primaryFolder + '.worktrees'))
+  assert.equal(new Set(records.map((record) => record.branch)).size, 8)
+  assert(records.every((record) => record.ownerProjectId === project.id && record.baseCommit === baseline && record.targetBranch === 'main'))
+  await Promise.all(records.map((record, index) => writeFile(join(record.cwd, 'shared.txt'), `isolated ${index}\n`)))
+  const results = await Promise.all(records.map((record) => client.request('projects:diff-agent-worktree', project.primaryFolder, record.id)))
+  results.forEach((result, index) => assert.match(result.text, new RegExp(`\\+isolated ${index}`)))
+  assert.equal(await readFile(join(cwd, 'shared.txt'), 'utf8'), 'original\n')
+  assert.equal(git('rev-parse', 'HEAD'), baseline)
+  assert.equal(git('status', '--porcelain'), '')
+  await client.close()
+  const restoreId = '00000000-0000-4000-8000-000000000021'
+  const statePath = join(dataPath, 'prime-work-state-v4.json')
+  const state = JSON.parse(await readFile(statePath, 'utf8'))
+  state.terminalRestores = [{
+    id: restoreId,
+    projectId: records[0].projectId,
+    ownerProjectId: project.id,
+    cwd: records[0].cwd,
+    branch: records[0].branch,
+    agent: 'omp',
+  }]
+  await writeFile(statePath, JSON.stringify(state), { flag: 'w' })
+  const restored = new WireService({ dataPath, smoke: false })
+  const projects = await restored.request('projects:list-initial', 'omp')
+  assert.deepEqual(projects.map(({ id }) => id), [project.id], 'Managed worktrees must not replace the active source project')
+  const terminalRestores = await restored.request('terminal:list-restorable', [project.id])
+  assert.deepEqual(terminalRestores[project.id], [{
+    id: restoreId,
+    agent: 'omp',
+    cwd: records[0].cwd,
+    projectId: records[0].projectId,
+    ownerProjectId: project.id,
+    branch: records[0].branch,
+  }], 'Isolated terminal restore metadata must remain grouped under the source project')
+  const visible = await restored.request('projects:list-agent-worktrees', project.primaryFolder)
+  assert.deepEqual(new Set(visible.map((record) => record.id)), new Set(records.map((record) => record.id)))
+  assert(visible.every((record) => record.dirty && record.status === 'ready'))
+  if (process.platform === 'win32') {
+    const fixture = join(profile, 'auto-delivery-claude.exe')
+    const source = join(profile, 'AutoDeliveryClaude.cs')
+    await writeFile(source, String.raw`public static class AutoDeliveryClaude {
+      public static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "--version") {
+          System.Console.WriteLine("2.1.302 (Claude Code)");
+          return 0;
+        }
+        string session = System.Guid.NewGuid().ToString();
+        int resume = System.Array.IndexOf(args, "--resume");
+        if (resume >= 0 && resume + 1 < args.Length) session = args[resume + 1];
+        string input;
+        while ((input = System.Console.ReadLine()) != null) {
+          if (input.Contains("Interrupt and recover")) {
+            if (!System.IO.File.Exists("started-recovery.marker")) {
+              System.IO.File.WriteAllText("started-recovery.marker", session);
+              System.Console.WriteLine("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"" + session + "\"}");
+              continue;
+            }
+            if (resume >= 0 && System.IO.File.ReadAllText("started-recovery.marker") != session) return 3;
+            System.IO.File.Delete("started-recovery.marker");
+            System.IO.File.WriteAllText("result.js", "const result = 43\n");
+          } else {
+            System.IO.File.WriteAllText("result.js", "const result = 42\n");
+          }
+          System.Console.WriteLine("{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"" + session + "\",\"result\":\"done\"}");
+        }
+        return 0;
+      }
+    }`)
+    const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const compiled = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference='Stop'; Add-Type -Path $env:AIO_FIXTURE_SOURCE -OutputAssembly $env:AIO_FIXTURE_BINARY -OutputType ConsoleApplication"], {
+      env: { ...process.env, AIO_FIXTURE_SOURCE: source, AIO_FIXTURE_BINARY: fixture },
+      timeout: 15_000, windowsHide: true, encoding: 'utf8',
+    })
+    if (compiled.error) throw compiled.error
+    assert.equal(compiled.status, 0, compiled.stderr)
+    await restored.request('coding-plugins:set', 'claude', 'install')
+    const configured = byId(await restored.request('coding-plugins:set-executable', 'claude', fixture), 'claude')
+    assert(configured.ready, 'Fixture Claude must be available')
+    const worktree = await restored.request('projects:create-agent-worktree', project.primaryFolder, { kind: 'headless', agent: 'claude' })
+    const job = await restored.request('headless:start', { pluginId: 'claude', projectId: worktree.projectId, cwd: worktree.cwd, prompt: 'Update fixture source' })
+    if (job.status !== 'completed') await waitForJob(restored, job.id, 'completed')
+    let delivery
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const entries = await restored.request('projects:list-agent-worktrees', project.primaryFolder, false)
+      delivery = entries.find(({ id }) => id === worktree.id)?.automation
+      if (delivery?.phase === 'merged' || delivery?.phase === 'blocked') break
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    assert.equal(delivery?.phase, 'merged', restored.failure(JSON.stringify(delivery)).message)
+    assert.match(await readFile(join(cwd, 'result.js'), 'utf8'), /result = 42/)
+    assert.notEqual(git('rev-parse', 'HEAD'), baseline)
+    assert.equal(git('status', '--porcelain'), '')
+
+    const interrupted = await restored.request('projects:create-agent-worktree', project.primaryFolder, { kind: 'headless', agent: 'claude' })
+    await restored.request('headless:start', { pluginId: 'claude', projectId: interrupted.projectId, cwd: interrupted.cwd, prompt: 'Interrupt and recover' })
+    const marker = join(interrupted.cwd, 'started-recovery.marker')
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (await readFile(marker, 'utf8').then(Boolean, () => false)) break
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    assert.match(await readFile(marker, 'utf8'), /^[a-f0-9-]{36}$/)
+    await waitForEvent(restored, (event) => event.event === 'headless:event' && event.payload.projectId === interrupted.projectId && event.payload.resume,
+      'Interrupted headless job did not publish a resume identity')
+    await restored.close()
+    const restarted = new WireService({ dataPath, smoke: false })
+    let recovered
+    for (let attempt = 0; attempt < 80; attempt += 1) {
+      const entries = await restarted.request('projects:list-agent-worktrees', project.primaryFolder, false)
+      recovered = entries.find(({ id }) => id === interrupted.id)?.automation
+      if (recovered?.phase === 'merged' || recovered?.phase === 'blocked') break
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    assert.equal(recovered?.phase, 'merged', restarted.failure(JSON.stringify(recovered)).message)
+    assert.match(await readFile(join(cwd, 'result.js'), 'utf8'), /result = 43/)
+    assert.equal(git('status', '--porcelain'), '')
+    await restarted.close()
+  }
+  await restored.close()
+}
+
 try {
-  if (!botOnly && !isolationOnly) await keepsImportedProjectsBeyondTheRecentLimit()
-  if (isolationOnly) {
+  if (!botOnly && !isolationOnly && !worktreesOnly) await keepsImportedProjectsBeyondTheRecentLimit()
+  if (worktreesOnly) {
+    await verifiesAgentWorktreesOverThePackagedBridge()
+    process.stdout.write('AIO packaged workbench created eight isolated worktrees and restored their list\n')
+  } else if (isolationOnly) {
     await preservesPeerPluginsAcrossEveryPluginLifecycle()
     process.stdout.write('AIO coding CLI plugin isolation matrix passed\n')
   } else if (botOnly) {
