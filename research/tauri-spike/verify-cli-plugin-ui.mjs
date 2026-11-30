@@ -803,7 +803,7 @@ async function verifyDualWorkspaces(browser, catalog) {
   try {
     await page.getByTestId('dual-workspace').waitFor()
     const [terminalBox, headlessBox] = await Promise.all([left.boundingBox(), right.boundingBox()])
-    assert(terminalBox && headlessBox && headlessBox.x > terminalBox.x, 'Workspaces should be side by side')
+    assert(terminalBox && headlessBox && headlessBox.x < terminalBox.x, 'The Bot workspace should be to the left of the terminal workspace')
     const card = page.locator('.title-toolbar__notice .changes-card')
     await card.waitFor()
     const [cardBox, bodyBox] = await Promise.all([card.boundingBox(), right.locator('.headless-bot-workspace__messages:visible').boundingBox()])

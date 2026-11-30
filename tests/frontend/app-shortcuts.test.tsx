@@ -80,6 +80,7 @@ describe('app keyboard shortcuts lifecycle', () => {
       expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
       await act(async () => {
         sidebar.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: container.querySelector('.workbench') }))
+        await new Promise((resolve) => window.setTimeout(resolve, 140))
       })
       expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
 
@@ -186,6 +187,15 @@ describe('app keyboard shortcuts lifecycle', () => {
       await act(async () => close.click())
       expect(tabs()).toEqual([first])
       expect(first.getAttribute('aria-selected')).toBe('true')
+
+      const newTerminal = container.querySelector<HTMLButtonElement>('[data-testid="toolbar-new-terminal"]')!
+      await act(async () => newTerminal.click())
+      expect(tabs()).toHaveLength(2)
+      expect(tabs()[0]).toBe(first)
+      expect(tabs()[1].getAttribute('aria-selected')).toBe('true')
+      await act(async () => newTerminal.click())
+      expect(tabs()).toHaveLength(3)
+      expect(tabs()[2].getAttribute('aria-selected')).toBe('true')
     } finally {
       await act(async () => root.unmount())
       container.remove()

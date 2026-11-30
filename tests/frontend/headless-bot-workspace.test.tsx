@@ -173,6 +173,18 @@ describe('HeadlessBotWorkspace', () => {
     expect(run).toHaveBeenCalledTimes(1)
   })
 
+  it('sends supplemental context to Claude while its current turn is running', async () => {
+    steer.mockResolvedValueOnce(true)
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('new detail')
+    const sendNow = container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: new detail"]')!
+    await act(async () => sendNow.click())
+    expect(steer).toHaveBeenCalledExactlyOnceWith('job-claude-0', 'new detail')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('.headless-bot-workspace__queue')).toBeNull()
+  })
+
   it('keeps late stream events inside the provider scope that started them', async () => {
     await render()
     await typeAndSend('claude task')

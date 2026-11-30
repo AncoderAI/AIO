@@ -177,7 +177,7 @@ export class HeadlessService {
     const active = this.active.get(id)
     if (job?.status !== 'running' || !active) return false
     if (active.ompRuntimeId && this.dependencies.steerOmp) return this.dependencies.steerOmp(active.ompRuntimeId, prompt)
-    if (job.pluginId === 'codex' && active.codingSessionId && this.dependencies.steerCoding) {
+    if ((job.pluginId === 'codex' || job.pluginId === 'claude') && active.codingSessionId && this.dependencies.steerCoding) {
       return this.dependencies.steerCoding(active.codingSessionId, prompt)
     }
     return false

@@ -22,19 +22,19 @@ interface TitleToolbarProps {
   sidebarOpen: boolean
   inspectorOpen: boolean
   showInspector?: boolean
-  terminalOpen: boolean
   onToggleInspector(): void
   onRevealInspector(): void
   onLeaveInspector(event: ReactPointerEvent<HTMLElement>): void
+  terminalOpen: boolean
   onToggleTerminal(): void
+  onCreateTerminal?(): void
   onClosePage(): void
   platform?: NodeJS.Platform
   notice?: ReactNode
 }
 
-export function TitleToolbar({ project, view, productName = 'Prime Work', sidebarOpen, inspectorOpen, showInspector = true, terminalOpen, onToggleInspector, onRevealInspector, onLeaveInspector, onToggleTerminal, onClosePage, platform = 'darwin', notice }: TitleToolbarProps) {
+export function TitleToolbar({ project, view, productName = 'Prime Work', sidebarOpen, inspectorOpen, showInspector = true, onToggleInspector, onRevealInspector, onLeaveInspector, terminalOpen, onToggleTerminal, onCreateTerminal, onClosePage, platform = 'darwin', notice }: TitleToolbarProps) {
   const { t } = useI18n()
-  const terminalShortcut = shortcutLabel(platform, ['Primary', 'J'])
   return (
     <header className={`title-toolbar drag-region${notice ? ' title-toolbar--with-notice' : ''}`}>
       {!sidebarOpen && platform === 'darwin' ? <div className="traffic-light-clearance traffic-light-clearance--toolbar" aria-hidden="true" /> : null}
@@ -44,7 +44,9 @@ export function TitleToolbar({ project, view, productName = 'Prime Work', sideba
       </div>
       {notice ? <div className="title-toolbar__notice no-drag">{notice}</div> : null}
       <div className="title-toolbar__actions no-drag">
-        <IconButton className={terminalOpen ? 'is-active' : ''} label={t('layout.toggleTerminal', { shortcut: terminalShortcut })} onClick={onToggleTerminal}><Terminal size={17} /></IconButton>
+        {onCreateTerminal
+          ? <IconButton data-testid="toolbar-new-terminal" label={t('terminal.new')} onClick={onCreateTerminal}><Terminal size={17} /></IconButton>
+          : <IconButton className={terminalOpen ? 'is-active' : ''} label={t('layout.toggleTerminal', { shortcut: shortcutLabel(platform, ['Primary', 'J']) })} onClick={onToggleTerminal}><Terminal size={17} /></IconButton>}
         {view === 'session' && showInspector ? <IconButton data-testid="inspector-hover-trigger" className={inspectorOpen ? 'is-active' : ''} label={t('layout.toggleInspector')} onPointerEnter={onRevealInspector} onPointerLeave={onLeaveInspector} onFocus={onRevealInspector} onClick={onToggleInspector}><PanelRight size={16} /></IconButton> : null}
         {view !== 'session' ? <IconButton label={t('layout.closePage')} onClick={onClosePage}><X size={17} /></IconButton> : null}
       </div>

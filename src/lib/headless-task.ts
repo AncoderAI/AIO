@@ -15,10 +15,16 @@ export async function runHeadlessTask(
   let currentId: string | undefined
   let revision = 0
   let settled = false
+  const pendingBeforeStart = new Map<string, HeadlessJob>()
   let complete!: (job: HeadlessJob) => void
   const result = new Promise<HeadlessJob>((resolve) => { complete = resolve })
   const publish = (job: HeadlessJob) => {
-    if (settled || job.id !== currentId) return
+    if (settled) return
+    if (!currentId) {
+      pendingBeforeStart.set(job.id, job)
+      return
+    }
+    if (job.id !== currentId) return
     revision++
     if (job.status !== 'running') {
       settled = true
@@ -32,6 +38,9 @@ export async function runHeadlessTask(
     const started = await transport.start(options)
     currentId = started.id
     publish(started)
+    const earlyUpdate = pendingBeforeStart.get(started.id)
+    pendingBeforeStart.clear()
+    if (earlyUpdate) publish(earlyUpdate)
     if (!settled) {
       // The host can finish before its start reply crosses the bridge.
       const beforeRead = revision

@@ -216,7 +216,8 @@ try {
     $report.checks.explorerFolderOpened = $true
     $report.checks.dualWorkspaceLayout = $true
     $report.checks.independentWorkspaceCollapse = $true
-    $report.checks.leftTerminalLaunch = $true
+    $report.checks.rightTerminalLaunch = $true
+    $report.checks.toolbarNewTerminal = $true
     $report.checks.terminalSurfaceSurvivesFold = $true
     $report.checks.ompHeadlessAndBot = $true
     $report.checks.claudeHeadlessAndBot = $true

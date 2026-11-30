@@ -36,6 +36,7 @@ import { useAppSettings } from '@/hooks/useAppSettings'
 import { useAppUpdates } from '@/hooks/useAppUpdates'
 import { useBootstrap } from '@/hooks/useBootstrap'
 import { useBrowserAnnotations } from '@/hooks/useBrowserAnnotations'
+import { useDualWorkspaceLayout } from '@/hooks/useDualWorkspaceLayout'
 import { useExtensionUi } from '@/hooks/useExtensionUi'
 import { INSPECTOR_DEFAULT, INSPECTOR_MIN, TERMINAL_DEFAULT, TERMINAL_MIN, usePanelLayout } from '@/hooks/usePanelLayout'
 import { usePluginSkills } from '@/hooks/usePluginSkills'
@@ -166,8 +167,15 @@ export default function App() {
   const [codingChoice, setCodingChoice] = useState<CodingChoice>('omp')
   const [terminalChoice, setTerminalChoice] = useState<CodingChoice>('omp')
   const [terminalRequest, setTerminalRequest] = useState<{ projectKey: string; target: Promise<TerminalTaskTarget> }>()
-  const [terminalPaneCollapsed, setTerminalPaneCollapsed] = useState(false)
-  const [headlessPaneCollapsed, setHeadlessPaneCollapsed] = useState(false)
+  const [dualWorkspaceLayout, setDualWorkspaceLayout] = useDualWorkspaceLayout()
+  const terminalPaneCollapsed = dualWorkspaceLayout === 'terminal-collapsed'
+  const headlessPaneCollapsed = dualWorkspaceLayout === 'bot-collapsed'
+  const expandTerminalPane = useCallback(() => {
+    setDualWorkspaceLayout((layout) => layout === 'terminal-collapsed' ? 'split' : layout)
+  }, [setDualWorkspaceLayout])
+  const expandHeadlessPane = () => {
+    setDualWorkspaceLayout((layout) => layout === 'bot-collapsed' ? 'split' : layout)
+  }
   const [settingsSectionRequest, setSettingsSectionRequest] = useState<{ section: 'general' | 'agent'; id: number }>({ section: 'general', id: 0 })
   const [noHarnessPromptDismissed, setNoHarnessPromptDismissed] = useState(false)
   const [browserGeneration, setBrowserGeneration] = useState(0)
@@ -822,7 +830,7 @@ export default function App() {
     }
     const key = projectTerminalKey(workspace.workspaceRef.current.project ?? activeProject)
     if (!key) {
-      if (agent) reportError(t('terminal.noProject'))
+      if (agent || fresh) reportError(t('terminal.noProject'))
       return
     }
     const opening = openingTerminalsRef.current
@@ -835,7 +843,7 @@ export default function App() {
       const request = { id: crypto.randomUUID(), launch: connection ? { ...launch, ...connection } : launch }
       setProjectTerminals((current) => {
         const group = current[key]
-        if (group && !agent) return current
+        if (group && !agent && !fresh) return current
         return {
           ...current,
           [key]: group
@@ -907,11 +915,11 @@ export default function App() {
     })
   }
   const selectTerminalChoice = (agent: CodingChoice) => {
-    setTerminalPaneCollapsed(false)
+    expandTerminalPane()
     launchWorkspaceTab(agent)
   }
   const selectTerminalBot = (choice: BotChoice) => {
-    setTerminalPaneCollapsed(false)
+    expandTerminalPane()
     if (!dualWorkspaceEnabled) {
       void changeBot(choice).catch(reportError)
     } else if (choice === 'none') {
@@ -940,9 +948,19 @@ export default function App() {
       await openTerminal(codingChoice, true)
     }
   })
+  const createTerminal = async () => {
+    try {
+      if (!await openTerminal(undefined, true)) return
+      expandTerminalPane()
+      setGitGraphOpen(false)
+      setView('session')
+    } catch (error) {
+      reportError(error)
+    }
+  }
   const toggleTerminal = useCallback(async () => {
     if (dualWorkspaceEnabled && terminalPaneCollapsed) {
-      setTerminalPaneCollapsed(false)
+      expandTerminalPane()
       setGitGraphOpen(false)
       if (view !== 'session') setView('session')
       if (terminalOpen) return
@@ -967,7 +985,7 @@ export default function App() {
       return
     }
     await openTerminal(dualWorkspaceEnabled ? terminalChoice : undefined)
-  }, [activeTerminalGroup, dualWorkspaceEnabled, gitGraphOpen, openTerminal, setView, terminalChoice, terminalOpen, terminalPaneCollapsed, terminalProjectKey, view])
+  }, [activeTerminalGroup, dualWorkspaceEnabled, expandTerminalPane, gitGraphOpen, openTerminal, setView, terminalChoice, terminalOpen, terminalPaneCollapsed, terminalProjectKey, view])
   useEffect(() => {
     settingsState.setTerminalOpen(terminalOpen)
   }, [settingsState.setTerminalOpen, terminalOpen])
@@ -1081,7 +1099,7 @@ export default function App() {
       if (!restored) throw new Error(t('app.toast.referencedSessionUnavailable'))
       if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
       headlessTabsRef.current?.restoreSession(restored, workspace.workspaceRef.current.cwd ?? project.primaryFolder)
-      setHeadlessPaneCollapsed(false)
+      expandHeadlessPane()
       setGitGraphOpen(false)
       setView('session')
     } catch (error) { if (historyOpenRequest.current === request) reportError(error) }
@@ -1115,7 +1133,7 @@ export default function App() {
     if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
     if (dualWorkspaceEnabled) {
       setTerminalChoice(entry.agent)
-      setTerminalPaneCollapsed(false)
+      expandTerminalPane()
     }
     void openTerminal(entry.agent, false, entry).then((queued) => {
       if (!queued) terminalRestoreSettled(entry.id, false)
@@ -1123,7 +1141,7 @@ export default function App() {
       terminalRestoreSettled(entry.id, false)
       reportError(error)
     })
-  }, [dualWorkspaceEnabled, openTerminal, reportError, restoredTerminals, selectProject, terminalRestoreSettled, workspace.workspaceRef])
+  }, [dualWorkspaceEnabled, expandTerminalPane, openTerminal, reportError, restoredTerminals, selectProject, terminalRestoreSettled, workspace.workspaceRef])
   const manageCliPlugins = useCallback(() => { setView('plugins') }, [setView])
   const cliSettings = registry ? <CodingCliPluginsSettings plugins={cliPlugins} onChange={changeCliPlugin} onRefresh={redetectCliPlugins}
     onSetExecutable={setCliPluginExecutable} onChooseExecutable={() => registry.chooseExecutable()} executableConfiguration={platform === 'win32'} /> : null
@@ -1289,7 +1307,7 @@ export default function App() {
     </aside> : null}
     {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t(filePreviewOpen ? 'inspector.files.resizeDock' : 'inspector.files.resizeTree')} value={filesPaneWidth} min={filesPaneMin} max={filePreviewOpen ? filesDockMax : filesTreeMax} defaultValue={filePreviewOpen ? FILES_DOCK_DEFAULT : FILES_TREE_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={filePreviewOpen ? resizeFilesDock : resizeFilesTree} /> : null}
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
-      <TitleToolbar notice={view === 'session' && dualWorkspaceEnabled ? changesCard : undefined} project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} showInspector={!gitGraphVisible} terminalOpen={terminalVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} onToggleTerminal={toggleTerminal} onClosePage={closePage} platform={platform} />
+      <TitleToolbar notice={view === 'session' && dualWorkspaceEnabled ? changesCard : undefined} project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} showInspector={!gitGraphVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} terminalOpen={terminalVisible} onToggleTerminal={toggleTerminal} onCreateTerminal={codingSelectorAvailable ? createTerminal : undefined} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
         <NightTaskList
           tasks={nightTasks}
@@ -1348,8 +1366,8 @@ export default function App() {
                 />}
                 terminalCollapsed={terminalPaneCollapsed}
                 headlessCollapsed={headlessPaneCollapsed}
-                onToggleTerminal={() => setTerminalPaneCollapsed((collapsed) => !collapsed)}
-                onToggleHeadless={() => setHeadlessPaneCollapsed((collapsed) => !collapsed)}
+                onToggleTerminal={() => setDualWorkspaceLayout((layout) => layout === 'terminal-collapsed' ? 'split' : 'terminal-collapsed')}
+                onToggleHeadless={() => setDualWorkspaceLayout((layout) => layout === 'bot-collapsed' ? 'split' : 'bot-collapsed')}
               />
             </div>
             {view !== 'session' ? workbenchPage : null}

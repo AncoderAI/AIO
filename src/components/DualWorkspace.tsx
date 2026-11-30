@@ -21,6 +21,20 @@ export function DualWorkspace({ terminal, headless, terminalCollapsed, headlessC
     data-headless-collapsed={headlessCollapsed || undefined}
     data-testid="dual-workspace"
   >
+    <section className="dual-workspace__pane" data-workspace-pane="headless" data-collapsed={headlessCollapsed || undefined}>
+      <header className="dual-workspace__header">
+        <IconButton
+          size="small"
+          label={t(headlessCollapsed ? 'dualWorkspace.headless.expand' : 'dualWorkspace.headless.collapse')}
+          data-testid="toggle-headless-workspace"
+          aria-expanded={!headlessCollapsed}
+          aria-controls="dual-workspace-headless-content"
+          onClick={onToggleHeadless}
+        >{headlessCollapsed ? <ChevronRight size={14} /> : <PanelLeftClose size={14} />}</IconButton>
+        <strong>{t('dualWorkspace.headless.title')}</strong>
+      </header>
+      <div id="dual-workspace-headless-content" className="dual-workspace__content" hidden={headlessCollapsed}>{headless}</div>
+    </section>
     <section className="dual-workspace__pane" data-workspace-pane="terminal" data-collapsed={terminalCollapsed || undefined}>
       <header className="dual-workspace__header">
         <strong>{t('dualWorkspace.terminal.title')}</strong>
@@ -31,23 +45,9 @@ export function DualWorkspace({ terminal, headless, terminalCollapsed, headlessC
           aria-expanded={!terminalCollapsed}
           aria-controls="dual-workspace-terminal-content"
           onClick={onToggleTerminal}
-        >{terminalCollapsed ? <ChevronRight size={14} /> : <PanelLeftClose size={14} />}</IconButton>
+        >{terminalCollapsed ? <ChevronLeft size={14} /> : <PanelRightClose size={14} />}</IconButton>
       </header>
       <div id="dual-workspace-terminal-content" className="dual-workspace__content" hidden={terminalCollapsed}>{terminal}</div>
-    </section>
-    <section className="dual-workspace__pane" data-workspace-pane="headless" data-collapsed={headlessCollapsed || undefined}>
-      <header className="dual-workspace__header">
-        <IconButton
-          size="small"
-          label={t(headlessCollapsed ? 'dualWorkspace.headless.expand' : 'dualWorkspace.headless.collapse')}
-          data-testid="toggle-headless-workspace"
-          aria-expanded={!headlessCollapsed}
-          aria-controls="dual-workspace-headless-content"
-          onClick={onToggleHeadless}
-        >{headlessCollapsed ? <ChevronLeft size={14} /> : <PanelRightClose size={14} />}</IconButton>
-        <strong>{t('dualWorkspace.headless.title')}</strong>
-      </header>
-      <div id="dual-workspace-headless-content" className="dual-workspace__content" hidden={headlessCollapsed}>{headless}</div>
     </section>
   </div>
 }

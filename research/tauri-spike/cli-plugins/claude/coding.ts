@@ -35,6 +35,7 @@ interface ActiveTurn {
   resultText?: string
   resultError: string
   resultFailed: boolean
+  pendingResults: number
   resolve(receipt: CodingReceipt): void
   reject(error: Error): void
   timer: ReturnType<typeof setTimeout>
@@ -57,11 +58,11 @@ function validateTurn(turn: CodingTurn): void {
 }
 
 async function commandArgs(nativeId?: string, bot = false): Promise<string[]> {
-  const tools = bot ? 'Read,Glob,Grep,Bash' : 'Read,Glob,Grep'
+  const tools = bot ? 'Read,Glob,Grep,Edit,Write,Bash' : 'Read,Glob,Grep,Edit,Write'
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--verbose',
-    '--permission-mode', 'plan', '--permission-prompts', 'none',
+    '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
     '--safe-mode', '--restricted',
     '--tools', tools, '--allowedTools', tools,
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
@@ -266,10 +267,11 @@ class ClaudeConnection {
       const timer = setTimeout(() => this.fail(new Error('Claude Code turn timed out')), TURN_TIMEOUT_MS)
       timer.unref()
       this.current = {
-        turn, output: new ClaudeText(turn.onDelta), resultError: '', resultFailed: false,
+        turn, output: new ClaudeText(turn.onDelta), resultError: '', resultFailed: false, pendingResults: 1,
         resolve: resolveReceipt, reject, timer,
       }
     })
+    turn.onSteerReady?.((text) => this.steer(text))
     turn.signal.addEventListener('abort', this.cancel, { once: true })
     const frame = {
       type: 'user', uuid: randomUUID(), session_id: this._sessionId ?? turn.nativeId ?? '',
@@ -278,6 +280,26 @@ class ClaudeConnection {
     }
     this.child.stdin.write(JSON.stringify(frame) + '\n', (error) => { if (error) this.fail(error) })
     return completion
+  }
+
+  private steer(text: string): Promise<boolean> {
+    const active = this.current
+    const prompt = text.trim()
+    if (!active || !prompt || !this.alive) return Promise.resolve(false)
+    active.pendingResults += 1
+    const frame = {
+      type: 'user', uuid: randomUUID(), session_id: this._sessionId ?? active.turn.nativeId ?? '',
+      parent_tool_use_id: null,
+      message: { role: 'user', content: [{ type: 'text', text: prompt }] },
+    }
+    return new Promise((resolveWrite) => {
+      this.child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => {
+        if (!error) return resolveWrite(true)
+        active.pendingResults -= 1
+        this.fail(error)
+        resolveWrite(false)
+      })
+    })
   }
 
   async close(): Promise<void> {
@@ -335,6 +357,8 @@ class ClaudeConnection {
     if (Array.isArray(message.errors)) {
       active.resultError = boundedError(message.errors.find((value): value is string => typeof value === 'string') ?? '')
     }
+    active.pendingResults -= 1
+    if (active.pendingResults > 0 && !active.resultFailed) return
     this.complete(active)
   }
 

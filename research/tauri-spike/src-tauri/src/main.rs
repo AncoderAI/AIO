@@ -626,8 +626,8 @@ fn main() {
                                         };
                                         const terminal = dualWorkspace.querySelector('[data-workspace-pane="terminal"]');
                                         const headless = dualWorkspace.querySelector('[data-workspace-pane="headless"]');
-                                        if (!terminal || !headless || terminal.getBoundingClientRect().right > headless.getBoundingClientRect().left + 1) {
-                                            throw new Error('Terminal and headless workspaces are not side by side');
+                                        if (!terminal || !headless || headless.getBoundingClientRect().right > terminal.getBoundingClientRect().left + 1) {
+                                            throw new Error('Expected the Bot workspace to the left of the terminal workspace');
                                         }
                                         const terminalContent = terminal.querySelector('#dual-workspace-terminal-content');
                                         const headlessContent = headless.querySelector('#dual-workspace-headless-content');
@@ -681,6 +681,13 @@ fn main() {
                                             await waitForDual(() => terminalContent.hidden, 'The terminal pane did not fold');
                                             terminalToggle.click();
                                             await waitForDual(() => !terminalContent.hidden && terminal.querySelector('.terminal-drawer:not([hidden]) .terminal-surface:not([hidden])') === surface, 'Folding replaced the terminal surface');
+                                            const newTerminalButton = document.querySelector('[data-testid="toolbar-new-terminal"]');
+                                            terminalToggle.click();
+                                            await waitForDual(() => terminalContent.hidden, 'The terminal pane did not fold before launching a shell');
+                                            newTerminalButton.click();
+                                            await waitForDual(() => !terminalContent.hidden
+                                                && terminal.querySelectorAll('.terminal-drawer [role="tab"]').length === firstTerminalCount + 2,
+                                                'The toolbar did not open a new terminal tab and reveal its workspace');
                                             for (const pluginId of ['omp', 'claude', 'codex']) {
                                                 for (const role of [undefined, 'bot']) {
                                                     const marker = ['AIO dual-workspace smoke', pluginId, role ?? 'normal'].join(' ');

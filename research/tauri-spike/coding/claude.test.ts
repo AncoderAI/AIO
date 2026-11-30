@@ -47,7 +47,7 @@ function fakeClaude(frames: (turn: number) => unknown[]) {
 
 beforeEach(() => start.mockReset())
 
-it('lets restricted Claude read only the chosen user settings path for login', async () => {
+it('lets restricted Claude edit only the active workspace and read the chosen user settings path for login', async () => {
   const configDir = await mkdtemp(join(tmpdir(), 'aio-claude-settings-'))
   const settings = join(configDir, 'settings.json')
   await writeFile(settings, '{}')
@@ -59,8 +59,8 @@ it('lets restricted Claude read only the chosen user settings path for login', a
       signal: new AbortController().signal, onDelta: () => undefined })
     const args = start.mock.calls[0][1] as string[]
     expect(args).toContain('--restricted')
-    expect(args[args.indexOf('--permission-mode') + 1]).toBe('plan')
-    expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep')
+    expect(args[args.indexOf('--permission-mode') + 1]).toBe('acceptEdits')
+    expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write')
     expect(args).toContain('stream-json')
     expect(args[args.indexOf('--settings') + 1]).toBe(settings)
   } finally {
@@ -83,8 +83,8 @@ it('grants Bash and scoped environment only to a trusted Bot turn', async () => 
   })
   const args = start.mock.calls[0][1] as string[]
   const options = start.mock.calls[0][2]
-  expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Bash')
-  expect(args[args.indexOf('--permission-mode') + 1]).toBe('plan')
+  expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write,Bash')
+  expect(args[args.indexOf('--permission-mode') + 1]).toBe('acceptEdits')
   expect(args[args.indexOf('--permission-prompts') + 1]).toBe('none')
   expect(options?.env?.AIO_BOT_CAPABILITY).toBe('secret')
 })
@@ -116,6 +116,28 @@ it('keeps one process warm and preserves distinct public assistant messages', as
   expect(launches).toEqual([{ agent: 'claude', cwd: tmpdir() }])
   expect(fixture.input().trim().split('\n')).toHaveLength(2)
   await runner.close()
+})
+
+it('accepts supplemental input while Claude is still replying', async () => {
+  fakeClaude((turn) => turn === 0 ? [] : [
+    { type: 'system', subtype: 'init', session_id: sessionId },
+    { type: 'assistant', uuid: 'first', session_id: sessionId, message: { content: [{ type: 'text', text: 'first' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, result: 'first' },
+    { type: 'assistant', uuid: 'second', session_id: sessionId, message: { content: [{ type: 'text', text: 'second' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, result: 'second' },
+  ])
+  let steer!: (text: string) => Promise<boolean>
+  const running = runClaude({
+    executable: process.execPath,
+    cwd: tmpdir(),
+    prompt: 'first request',
+    signal: new AbortController().signal,
+    onDelta: () => undefined,
+    onSteerReady: (send) => { steer = send },
+  })
+  await vi.waitFor(() => expect(steer).toBeTypeOf('function'))
+  await expect(steer('more context')).resolves.toBe(true)
+  await expect(running).resolves.toEqual({ nativeId: sessionId, text: 'first\n\nsecond' })
 })
 
 it('uses native resume when a warm process is unavailable', async () => {

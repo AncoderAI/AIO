@@ -22,6 +22,22 @@ it('retrieves a final result emitted before the start acknowledgement', async ()
   expect(await task.cancel()).toBe(false)
 })
 
+it('keeps a streaming update emitted before the start acknowledgement', async () => {
+  let send!: (job: HeadlessJob) => void
+  const updates = vi.fn()
+  const partial = { ...running, text: 'partial reply' }
+  const task = await runHeadlessTask({
+    listen: async (callback) => { send = callback; return () => undefined },
+    start: async () => { send(partial); return running },
+    get: async () => partial,
+    cancel: vi.fn(async () => true),
+  }, input, updates)
+
+  expect(updates).toHaveBeenCalledWith(partial)
+  send(completed)
+  expect(await task.result).toEqual(completed)
+})
+
 it('streams only the requested task and delivers cancellation as a final result', async () => {
   let send!: (job: HeadlessJob) => void
   const cancel = vi.fn(async () => { send({ ...running, status: 'cancelled' }); return true })

@@ -223,7 +223,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     catch (error) { patch(key, (current) => ({ ...current, error: errorMessage(error) })); return false }
   })
 
-  const supportsSupplement = choice === 'omp' || choice === 'codex'
+  const supportsSupplement = choice === 'omp' || choice === 'codex' || choice === 'claude'
   const sendNow = async (message: QueuedMessage) => {
     if (!key || !canSend || scope?.supplementing !== undefined) return
     const promote = (current: HeadlessBotScope): HeadlessBotScope => {

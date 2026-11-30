@@ -173,6 +173,27 @@ describe('headless coding CLI service', () => {
     await starting
   })
 
+  it('forwards supplemental input to a running Claude session', async () => {
+    const steerCoding = vi.fn(async () => true)
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async (_pluginId, _cwd, _prompt, _resume, onAdmitted) => {
+        const session = runningSession('claude-session')
+        onAdmitted(session)
+        return session
+      },
+      cancelCoding: vi.fn(),
+      steerCoding,
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'first' })
+    await expect(service.steer(job.id, 'more context')).resolves.toBe(true)
+    expect(steerCoding).toHaveBeenCalledExactlyOnceWith('claude-session', 'more context')
+  })
+
   it('runs a Bot controller headlessly with scoped credentials and revokes them at completion', async () => {
     const prepareBot = vi.fn(async () => ({
       id: 'bot-scope',
