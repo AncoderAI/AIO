@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import type { ChildProcess } from 'node:child_process'
 import { describe, expect, it, vi } from 'vitest'
 
-import { DesktopIdeService } from '../../electron/main/desktop-ides'
+import { DesktopIdeService, desktopIdeSpawnOptions } from '../../electron/main/desktop-ides'
 
 function childProcess(exitCode = 0) {
   const child = new EventEmitter() as ChildProcess
@@ -14,6 +14,14 @@ function childProcess(exitCode = 0) {
 }
 
 describe('DesktopIdeService', () => {
+  it('launches desktop editors as visible graphical processes', () => {
+    const options = desktopIdeSpawnOptions({ PATH: 'C:\\bin', ELECTRON_RUN_AS_NODE: '1', electron_run_as_node: '1' })
+
+    expect(options).toMatchObject({ detached: true, shell: false, stdio: 'ignore', windowsHide: false })
+    expect(Object.keys(options.env ?? {}).map((key) => key.toUpperCase())).not.toContain('ELECTRON_RUN_AS_NODE')
+    expect(options.env?.PATH).toBe('C:\\bin')
+  })
+
   it('detects supported Windows editors from fixed install locations', async () => {
     const vscode = 'C:\\Users\\test\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe'
     const trae = 'C:\\Program Files\\Trae\\Trae.exe'

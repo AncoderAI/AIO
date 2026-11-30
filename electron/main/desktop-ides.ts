@@ -1,4 +1,4 @@
-import { spawn as spawnProcess, type ChildProcess } from 'node:child_process'
+import { spawn as spawnProcess, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -69,19 +69,25 @@ function isDesktopIdeId(value: unknown): value is DesktopIdeId {
   return value === 'vscode' || value === 'cursor' || value === 'trae'
 }
 
-function defaultSpawn(executable: string, args: string[]): ChildProcess {
-  const env = { ...process.env }
+export function desktopIdeSpawnOptions(environment: NodeJS.ProcessEnv): SpawnOptions {
+  const env = { ...environment }
   // A desktop editor must start as an Electron app even if AIO was launched by an editor CLI.
   for (const key of Object.keys(env)) {
     if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete env[key]
   }
-  const child = spawnProcess(executable, args, {
+  return {
     detached: true,
     shell: false,
     stdio: 'ignore',
-    windowsHide: true,
+    // Windows creates the first window of a GUI process started with windowsHide as SW_HIDE.
+    // VS Code keeps that window hidden, so the editor must be launched visibly.
+    windowsHide: false,
     env,
-  })
+  }
+}
+
+function defaultSpawn(executable: string, args: string[]): ChildProcess {
+  const child = spawnProcess(executable, args, desktopIdeSpawnOptions(process.env))
   child.unref()
   return child
 }
