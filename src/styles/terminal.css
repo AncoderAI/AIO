@@ -19,6 +19,10 @@
 .terminal-live-dot.is-connected { background: var(--success); }
 .terminal-control-bar .icon-button { color: var(--terminal-control); }
 .terminal-control-bar .icon-button:hover { color: var(--terminal-control-active); background: var(--terminal-control-hover); }
+.terminal-context-menu { position: fixed; z-index: 200; width: 148px; padding: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
+.terminal-context-menu button { width: 100%; min-height: 30px; display: flex; align-items: center; gap: 7px; padding: 0 8px; border-radius: 5px; color: var(--text-secondary); background: transparent; text-align: left; font-size: 12px; }
+.terminal-context-menu button:hover:not(:disabled), .terminal-context-menu button:focus-visible { color: var(--text); background: var(--surface-hover); }
+.terminal-context-menu button:disabled { opacity: .45; cursor: default; }
 .terminal-views { position: relative; flex: 1; min-height: 0; }
 .terminal-surface { position: absolute; inset: 0; padding: 8px 7px 4px; overflow: hidden; }
 .terminal-surface[hidden] { display: none; }

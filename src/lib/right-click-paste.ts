@@ -1,14 +1,20 @@
 import type { MouseEvent } from 'react'
+import { readClipboardText } from './clipboard'
+
+function hasPasteReader(): boolean {
+  if (window.prime?.app?.readPasteText) return true
+  return typeof navigator.clipboard?.readText === 'function'
+}
 
 export function readRightClickPaste(event: MouseEvent<HTMLElement>): Promise<string> | undefined {
-  if (event.button !== 2 || typeof navigator.clipboard?.readText !== 'function') return undefined
+  if (event.button !== 2 || !hasPasteReader()) return undefined
   event.preventDefault()
   event.stopPropagation()
-  return navigator.clipboard.readText().catch(() => '')
+  return readClipboardText()
 }
 
 export function preserveSelectionForRightClickPaste(event: MouseEvent<HTMLTextAreaElement>): void {
-  if (event.button === 2 && typeof navigator.clipboard?.readText === 'function'
+  if (event.button === 2 && hasPasteReader()
     && !event.currentTarget.disabled && !event.currentTarget.readOnly) event.preventDefault()
 }
 

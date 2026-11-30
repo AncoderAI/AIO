@@ -176,7 +176,13 @@ async function installBridge(page, fixture) {
     }
     Object.defineProperty(window, '__AIO_PLUGIN_TEST__', { value: state })
     Object.defineProperty(window, '__TAURI__', { value: {
-      core: { invoke: (_command, { channel, args }) => reply(channel, args) },
+      core: { invoke: (command, { channel, args } = {}) => {
+        if (command === 'desktop_paste_text') {
+          window.__aioPasteGestureActive = navigator.userActivation.isActive
+          return Promise.resolve(window.__aioPasteFixture)
+        }
+        return reply(channel, args)
+      } },
       event: { listen: async (name, listener) => {
         const entry = { name, listener }
         state.listeners.push(entry)
@@ -732,11 +738,11 @@ async function verifyRightClickPaste(browser, catalog) {
 
   try {
     await page.evaluate((clipboardText) => {
+      window.__aioPasteFixture = clipboardText
       Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
-        readText: () => {
-          window.__aioPasteGestureActive = navigator.userActivation.isActive
-          return Promise.resolve(clipboardText)
-        },
+        // xterm probes navigator.clipboard while mounting, so only the read call rejects.
+        writeText: async () => undefined,
+        readText: async () => { throw new Error('Web clipboard permission requested') },
       } })
     }, text)
 
@@ -745,7 +751,8 @@ async function verifyRightClickPaste(browser, catalog) {
     await left.locator('.terminal-tab.is-active .is-connected').waitFor()
     await page.waitForFunction(() => !navigator.userActivation.isActive)
     await left.locator('.terminal-surface:not([hidden])').click({ button: 'right' })
-    assert.equal(await page.evaluate(() => window.__aioPasteGestureActive), true)
+    await page.locator('.terminal-context-menu').getByRole('menuitem', { name: /Paste|粘贴/ }).click()
+    await page.waitForFunction(() => window.__aioPasteGestureActive === true)
     await page.waitForFunction((expected) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
       channel === 'terminal:input' && args[0] === 'layout-terminal' && args[1] === expected), text.replaceAll('\n', '\r'))
 

@@ -187,6 +187,9 @@ function domainApi(domain: DesktopDomain): object {
       if (domain === 'app' && property === 'onOpenFolder') {
         return (callback: () => void) => subscribe('app:open-folder', callback, true)
       }
+      if (domain === 'app' && property === 'readPasteText') {
+        return /^Win/i.test(navigator.platform) ? () => tauri.core.invoke<string>('desktop_paste_text') : undefined
+      }
       if (domain === 'app' && property === 'setTitleBarTheme') {
         return (theme: 'light' | 'dark') => tauri.core.invoke('set_title_bar_theme', { theme })
       }

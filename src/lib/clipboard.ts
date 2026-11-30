@@ -1,3 +1,25 @@
+/**
+ * Reads clipboard text. Windows uses the native command because the webview
+ * does not grant ClipboardRead; other platforms use the web API.
+ * Returns an empty string for empty, non-text, or denied clipboards.
+ */
+export async function readClipboardText(): Promise<string> {
+  const native = window.prime?.app?.readPasteText
+  if (native) {
+    try {
+      return await native()
+    } catch {
+      return ''
+    }
+  }
+  try {
+    if (navigator.clipboard?.readText) return await navigator.clipboard.readText()
+  } catch {
+    // Clipboard-read permission was denied.
+  }
+  return ''
+}
+
 export async function writeClipboardText(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     try {

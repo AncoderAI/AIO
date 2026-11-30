@@ -1,10 +1,13 @@
-import { ChevronDown, Maximize2, Minimize2, Plus, Terminal as TerminalIcon, Trash2, X } from 'lucide-react'
+import { ChevronDown, ClipboardPaste, Copy, Maximize2, Minimize2, Plus, Terminal as TerminalIcon, Trash2, X } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Terminal, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
+import { readClipboardText, writeClipboardText } from '@/lib/clipboard'
+import { detectRendererPlatform } from '@/lib/platform-shortcuts'
 import { boundTerminalText, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS } from '@/lib/terminal-context'
-import { readRightClickPaste } from '@/lib/right-click-paste'
+import { isTerminalCopyShortcut, isTerminalPasteShortcut } from '@/lib/terminal-paste'
 import type { TerminalAgent, TerminalPromptContext, TerminalSelectionContext } from '@/types/api'
 import { useI18n } from '@/lib/i18n'
 import { IconButton } from './ui'
@@ -158,6 +161,10 @@ function readTerminalContent(terminal: Terminal): { content: string; contentTrun
 const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, sessionPath, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, label, visible, preserveInputFocus, onRestoreSettled, onStateChange, onSelectionChange, onTerminated, onError }, ref) {
   const { t } = useI18n()
   const [starting, setStarting] = useState(Boolean(agent && cwd && window.prime))
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
+  // Captured on right mousedown: xterm clears the live selection when the TUI
+  // receives the mouse report, so the menu cannot read it later.
+  const [menuSelection, setMenuSelection] = useState('')
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const terminalIdRef = useRef<string | null>(null)
@@ -270,6 +277,43 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   }, [sessionPath])
 
   useEffect(() => {
+    if (!contextMenu) return
+    const dismiss = (event: PointerEvent) => {
+      if (!(event.target instanceof Element) || !event.target.closest('.terminal-context-menu')) setContextMenu(null)
+    }
+    const dismissOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      setContextMenu(null)
+    }
+    document.addEventListener('pointerdown', dismiss, true)
+    document.addEventListener('keydown', dismissOnEscape, true)
+    return () => {
+      document.removeEventListener('pointerdown', dismiss, true)
+      document.removeEventListener('keydown', dismissOnEscape, true)
+    }
+  }, [contextMenu])
+
+  const copySelection = () => {
+    const terminal = terminalRef.current
+    const text = menuSelection || terminal?.getSelection() || ''
+    setContextMenu(null)
+    if (!terminal) return
+    terminal.focus()
+    if (text) void writeClipboardText(text).catch(() => undefined)
+  }
+
+  const pasteClipboard = () => {
+    const terminal = terminalRef.current
+    setContextMenu(null)
+    if (!terminal) return
+    terminal.focus()
+    void readClipboardText().then((text) => {
+      if (text && terminalRef.current === terminal) terminal.paste(text)
+    })
+  }
+
+  useEffect(() => {
     const container = containerRef.current
     if (!container) return
     const generation = ++mountGeneration.current
@@ -294,6 +338,30 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     terminal.open(container)
     terminalRef.current = terminal
     fitRef.current = fit
+    const platform = detectRendererPlatform()
+    // xterm turns Ctrl+V/Ctrl+C into ^V/^C and cancels the browser clipboard
+    // events, so paste and selection copy are handled explicitly.
+    terminal.attachCustomKeyEventHandler((event) => {
+      if (event.type !== 'keydown') return true
+      if (isTerminalPasteShortcut(event, platform)) {
+        event.preventDefault()
+        event.stopPropagation()
+        void readClipboardText().then((text) => {
+          if (terminalRef.current !== terminal) return
+          if (text) terminal.paste(text)
+          // Keep TUI image paste and readline quoted-insert working for an empty text clipboard.
+          else terminal.input('\x16', true)
+        })
+        return false
+      }
+      if (isTerminalCopyShortcut(event, platform) && terminal.hasSelection()) {
+        event.preventDefault()
+        event.stopPropagation()
+        void writeClipboardText(terminal.getSelection()).catch(() => undefined)
+        return false
+      }
+      return true
+    })
     const input = terminal.textarea
     let compositionTimer: number | undefined
     let compositionBeforeBlur: string | undefined
@@ -476,19 +544,40 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   }, [cwd, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, submit])
 
   return <>
-    <div className="terminal-surface" ref={containerRef} hidden={!visible} onContextMenuCapture={(event) => {
-      const terminal = terminalRef.current
-      if (!visible || !terminal) return
-      const pendingText = readRightClickPaste(event)
-      if (!pendingText) return
-      terminal.focus()
-      void pendingText.then((text) => {
-        if (text && terminalRef.current === terminal && visibleRef.current && terminal.textarea === document.activeElement) {
-          terminal.paste(text)
-        }
-      })
-    }}/>
+    <div
+      className="terminal-surface"
+      ref={containerRef}
+      hidden={!visible}
+      onMouseDownCapture={(event) => {
+        // Keep the xterm selection and remember it before the TUI can clear it.
+        if (event.button !== 2) return
+        setMenuSelection(terminalRef.current?.getSelection() ?? '')
+        event.preventDefault()
+        event.stopPropagation()
+      }}
+      onContextMenuCapture={(event) => {
+        const terminal = terminalRef.current
+        if (!visible || !terminal || event.button !== 2) return
+        event.preventDefault()
+        event.stopPropagation()
+        terminal.focus()
+        setContextMenu({ x: event.clientX, y: event.clientY })
+      }}
+    />
     {visible && agent && starting ? <div className="terminal-startup" role="status">{t('terminal.startingAgent', { agent: AGENT_LABELS[agent] })}</div> : null}
+    {visible && contextMenu ? createPortal(
+      <div
+        className="terminal-context-menu"
+        role="menu"
+        aria-label={t('terminal.contextMenu.aria')}
+        style={{ left: Math.max(4, Math.min(contextMenu.x, window.innerWidth - 152)), top: Math.max(4, Math.min(contextMenu.y, window.innerHeight - 84)) }}
+        onPointerDown={(event) => event.preventDefault()}
+      >
+        <button type="button" role="menuitem" disabled={!menuSelection} onClick={copySelection}><Copy size={12}/> {t('common.copy')}</button>
+        <button type="button" role="menuitem" onClick={pasteClipboard}><ClipboardPaste size={12}/> {t('common.paste')}</button>
+      </div>,
+      document.body,
+    ) : null}
   </>
 })
 

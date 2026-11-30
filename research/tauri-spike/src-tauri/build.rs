@@ -7,6 +7,7 @@ fn main() {
             "set_preview",
             "check_pty",
             "desktop_request",
+            "desktop_paste_text",
             "set_title_bar_theme",
             "desktop_ui_ready",
             "desktop_ui_drop",

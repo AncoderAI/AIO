@@ -3,6 +3,7 @@
   "webviews": ["main"],
   "permissions": [
     "allow-desktop-request",
+    "allow-desktop-paste-text",
     "allow-desktop-ui-ready",
     "allow-desktop-ui-drop",
     "allow-set-title-bar-theme",

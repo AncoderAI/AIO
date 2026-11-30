@@ -62,6 +62,58 @@ fn handle_folder_drop(app: &tauri::AppHandle, event: &DragDropEvent) {
 struct UiSmoke(bool);
 struct SmokeDrop(Mutex<Option<Vec<PathBuf>>>);
 
+/// Reads Unicode text from the Windows clipboard. The webview's ClipboardRead
+/// permission is unavailable, so right-click and Ctrl+V paste use this instead.
+#[cfg(windows)]
+#[tauri::command]
+fn desktop_paste_text() -> Result<String, String> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..6 {
+            if OpenClipboard(std::ptr::null_mut() as HWND) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            return Err("The clipboard is busy".into());
+        }
+        let text = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT as u32);
+            if handle.is_null() {
+                return Err("The clipboard has no text".into());
+            }
+            let chars = GlobalLock(handle) as *const u16;
+            if chars.is_null() {
+                return Err("The clipboard text is unavailable".into());
+            }
+            let mut length = 0usize;
+            while *chars.add(length) != 0 {
+                length += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(chars, length));
+            GlobalUnlock(handle);
+            Ok(text)
+        })();
+        CloseClipboard();
+        text
+    }
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn desktop_paste_text() -> Result<String, String> {
+    Err("Native clipboard paste is unavailable".into())
+}
+
 #[tauri::command]
 fn set_title_bar_theme(window: tauri::WebviewWindow, theme: String) -> Result<bool, String> {
     let theme = match theme.as_str() {
@@ -1139,6 +1191,7 @@ fn main() {
             set_preview,
             check_pty,
             workbench::desktop_request,
+            desktop_paste_text,
             set_title_bar_theme,
             desktop_ui_ready,
             desktop_ui_drop
