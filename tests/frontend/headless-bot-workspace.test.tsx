@@ -49,7 +49,12 @@ describe('HeadlessBotWorkspace', () => {
   })
 
   const render = async (projectId = 'project-a', cwd = '/repo') => {
-    await act(async () => root.render(<I18nProvider preference="en"><HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role="bot" botPicker={<span>Picker</span>} /></I18nProvider>))
+    await act(async () => root.render(
+      <I18nProvider preference="en">
+        {/* biome-ignore lint/a11y/useValidAriaRole: role is a HeadlessBotWorkspace prop, not an ARIA role */}
+        <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role="bot" botPicker={<span>Picker</span>} />
+      </I18nProvider>,
+    ))
   }
 
   const typeAndSend = async (value: string) => {
