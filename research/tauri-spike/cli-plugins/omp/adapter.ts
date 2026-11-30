@@ -14,7 +14,9 @@ export const ompAdapter: CodingCliAdapter = {
   supportsInitialPrompt: false,
   interaction: {
     bracketedPasteExpected: true,
-    readyTexts: [],
+    // OMP enables bracketed paste during startup, before its composer can take
+    // Enter. The composer prompt is the first point where a submission sticks.
+    readyTexts: ['╰─'],
     busyTexts: [],
     formatSubmission: bracketedSubmission,
   },

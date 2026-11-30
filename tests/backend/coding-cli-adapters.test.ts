@@ -29,6 +29,7 @@ describe('coding CLI adapters', () => {
     expect(omp.launch({ sessionDirectory: 'D:/sessions/omp', restoring: false }).args).toEqual(['--session-dir', 'D:/sessions/omp'])
     expect(omp.launch({ sessionDirectory: 'D:/sessions/omp', restoring: true }).args).toEqual(['--session-dir', 'D:/sessions/omp', '--continue'])
     expect(omp.systemPromptArgs('coordinate')).toEqual(['--append-system-prompt=coordinate'])
+    expect(omp.interaction.readyTexts).toEqual(['╰─'])
     expect(omp.interaction.formatSubmission('task', true)).toBe('\x1b[200~task\x1b[201~\x1b[C\r')
 
     const claude = codingCliAdapter('claude')
