@@ -41,6 +41,7 @@ import { AgentWorktreeManager } from './agent-worktrees'
 import { SessionWorktreeAutomation } from './session-worktree-automation'
 import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
+import { systemProxyEnvironment } from './system-proxy'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -201,7 +202,10 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   const sessionDirectory = entry ? resolve(context.terminalRestoreRoot, entry.id) : undefined
   if (sessionDirectory && adapter.sessionDirectoryRequired) await mkdir(sessionDirectory, { recursive: true })
   const launch = adapter.launch({ session: entry, sessionDirectory, restoring, fresh, model })
-  return { executable, args: launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit }
+  // Codex is the only CLI that ignores the WinINET proxy browsers use. Claude
+  // Code and OMP talk to their own relays, which reset when sent abroad.
+  const proxy = agent === 'codex' ? systemProxyEnvironment() : undefined
+  return { executable, args: launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit, ...(proxy ? { env: proxy } : {}) }
 }
 
 type AgentTerminalPurpose = 'user' | 'bot' | 'worker'
@@ -247,7 +251,8 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
   const requiresSelection = previous?.pendingTask && adapter.restoreSelectionRequired(previous)
   const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), request.model)
   if (request.purpose === 'worker') {
-    launch.env = request.environment
+    const proxy = request.agent === 'codex' ? systemProxyEnvironment() : undefined
+    launch.env = { ...(proxy ?? {}), ...request.environment }
     launch.args.push(...adapter.workerArgs({
       model: request.model,
       systemPrompt: !context.smoke || context.liveCli ? BOT_WORKER_SYSTEM_PROMPT : undefined,

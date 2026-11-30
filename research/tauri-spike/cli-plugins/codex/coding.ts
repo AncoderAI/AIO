@@ -4,6 +4,7 @@ import { isAbsolute, join, relative } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
+import { systemProxyEnvironment } from '../../system-proxy'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
 
 type CodexErrorCode = 'aborted' | 'invalid-input' | 'process-exit' | 'protocol' | 'startup' | 'turn-failed'
@@ -188,7 +189,7 @@ export function createCodexRunner(options: {
 async function spawnClient(executable: string, cwd: string, environment?: NodeJS.ProcessEnv): Promise<CodexRpcClient> {
   const child = spawn(executable, ['app-server', '--disable', 'unbounded_connection_retries', '--listen', 'stdio://'], {
     cwd,
-    env: sanitizedEnvironment(environment),
+    env: sanitizedEnvironment({ ...(systemProxyEnvironment() ?? {}), ...environment }),
     shell: false,
     windowsHide: true,
     detached: process.platform !== 'win32',
