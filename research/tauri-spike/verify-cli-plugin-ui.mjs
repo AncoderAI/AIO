@@ -1002,6 +1002,15 @@ async function verifyDualWorkspaces(browser, catalog) {
     for (const role of [undefined, 'bot']) for (const plugin of plugins) {
       const prompt = 'Fixture streaming ' + plugin.id + ' ' + (role ?? 'ordinary')
       names.set(prompt, await openTab(plugin.id, role))
+      const [terminalBar, botBar, terminalTab, botTab] = await Promise.all([
+        left.locator('.terminal-control-bar:visible').boundingBox(),
+        right.locator('.headless-workspace-tabs__bar').boundingBox(),
+        left.getByRole('tab', { selected: true }).boundingBox(),
+        right.getByRole('tab', { selected: true }).boundingBox(),
+      ])
+      assert(terminalBar && botBar && Math.abs(terminalBar.y - botBar.y) < 1 && terminalBar.height === botBar.height,
+        `Expected aligned workspace tab bars, got ${JSON.stringify({ terminalBar, botBar })}`)
+      assert(terminalTab && botTab && terminalTab.height === botTab.height, 'Workspace tabs must have the same height')
       await assertRightSelection(plugin.name, role === 'bot')
       await assertDraftFocus(rightInput)
       await send(prompt)

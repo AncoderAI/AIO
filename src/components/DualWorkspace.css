@@ -11,6 +11,7 @@
 .dual-workspace[data-headless-collapsed] { grid-template-columns: 36px minmax(0, 1fr); }
 .dual-workspace__pane[data-collapsed] .dual-workspace__header { height: 100%; min-height: 0; flex: 1; flex-direction: column; justify-content: flex-start; padding: 5px; }
 .dual-workspace__pane[data-collapsed] .dual-workspace__header strong { display: none; }
+:root[data-theme="dark"] .dual-workspace__header { background: var(--canvas); }
 :root[data-theme="dark"] .dual-workspace__pane[data-collapsed] .dual-workspace__header { background: color-mix(in srgb, var(--canvas) 75%, black); }
 @media (max-width: 760px) {
   .dual-workspace:not([data-terminal-collapsed]):not([data-headless-collapsed]) { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }

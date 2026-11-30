@@ -3,5 +3,8 @@
 .headless-workspace-tabs__page > .conversation-pane { min-height: 0; }
 .dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer:not([hidden]) { flex: 1 1 0; }
 .dual-workspace-viewport [data-workspace-pane="terminal"] .terminal-drawer > .resize-handle--horizontal { display: none; }
-.dual-workspace-viewport .terminal-workspace-input { flex: 0 0 auto; margin-top: auto; }
+.dual-workspace-viewport .terminal-workspace-input { flex: 0 0 auto; }
+.dual-workspace-viewport .dual-workspace__content:not(:has(.terminal-drawer:not([hidden]))) > .terminal-workspace-input { margin-top: auto; }
+.dual-workspace-viewport .terminal-control-bar { border-bottom: 1px solid var(--terminal-border); }
 .dual-workspace-viewport :is(.terminal-workspace-input, .headless-bot-workspace__composer, .coding-cli-composer, .composer-input) textarea:focus { outline: none; }
+:root[data-theme="dark"] .dual-workspace-viewport :is(.headless-workspace-tabs__bar, .terminal-control-bar) { background-color: var(--canvas); }

@@ -9,12 +9,12 @@
 .terminal-tabs { flex: 1 1 auto; min-width: 0; padding-left: 7px; overflow-x: auto; scrollbar-width: none; }
 .terminal-actions { flex: 0 0 auto; padding: 0 7px; }
 .terminal-tabs::-webkit-scrollbar { display: none; }
-.terminal-tab { height: 29px; display: flex; align-items: center; flex: 0 0 auto; border-radius: 6px; color: var(--terminal-control); background: transparent; }
-.terminal-tab > [role="tab"] { height: 29px; display: flex; align-items: center; gap: 6px; padding: 0 5px 0 8px; color: inherit; background: transparent; font-size: 11px; }
-.terminal-tab.is-active { color: var(--terminal-control-active); background: var(--terminal-control-bg); }
-.terminal-tab__close { width: 20px; height: 20px; display: grid; place-items: center; margin-right: 3px; border-radius: 4px; color: inherit; background: transparent; opacity: 0; }
-.terminal-tab:hover .terminal-tab__close, .terminal-tab:focus-within .terminal-tab__close, .terminal-tab.is-active .terminal-tab__close { opacity: .7; }
-.terminal-tab__close:hover { background: var(--terminal-control-hover); opacity: 1; }
+:is(.terminal-tab, .headless-workspace-tab) { height: 29px; display: flex; align-items: center; flex: 0 0 auto; border-radius: 6px; color: var(--terminal-control); background: transparent; }
+:is(.terminal-tab, .headless-workspace-tab) > [role="tab"] { height: 29px; display: flex; align-items: center; gap: 6px; padding: 0 5px 0 8px; color: inherit; background: transparent; font-size: 11px; }
+:is(.terminal-tab, .headless-workspace-tab).is-active { color: var(--terminal-control-active); background: var(--terminal-control-bg); }
+:is(.terminal-tab__close, .headless-workspace-tab__close) { width: 20px; height: 20px; display: grid; place-items: center; margin-right: 3px; border-radius: 4px; color: inherit; background: transparent; opacity: 0; }
+:is(.terminal-tab, .headless-workspace-tab):hover :is(.terminal-tab__close, .headless-workspace-tab__close), :is(.terminal-tab, .headless-workspace-tab):focus-within :is(.terminal-tab__close, .headless-workspace-tab__close), :is(.terminal-tab, .headless-workspace-tab).is-active :is(.terminal-tab__close, .headless-workspace-tab__close) { opacity: .7; }
+:is(.terminal-tab__close, .headless-workspace-tab__close):hover { background: var(--terminal-control-hover); opacity: 1; }
 .terminal-live-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--terminal-control); }
 .terminal-live-dot.is-connected { background: var(--success); }
 .terminal-control-bar .icon-button { color: var(--terminal-control); }
