@@ -271,12 +271,14 @@ class CodexRpcClient {
         ? {
             threadId: turn.nativeId,
             cwd: turn.cwd,
+            model: turn.model,
             approvalPolicy: 'never',
             sandbox: 'workspace-write',
             excludeTurns: true,
           }
         : {
             cwd: turn.cwd,
+            model: turn.model,
             approvalPolicy: 'never',
             sandbox: 'workspace-write',
             ephemeral: false,
@@ -330,7 +332,13 @@ class CodexRpcClient {
         excludeTmpdirEnvVar: true,
         excludeSlashTmp: true,
       },
-      input: [{ type: 'text', text: turn.prompt, text_elements: [] }],
+      input: [
+        { type: 'text', text: turn.prompt, text_elements: [] },
+        ...(turn.images ?? []).map((image) => ({
+          type: 'image',
+          url: `data:${image.mimeType.toLowerCase()};base64,${image.data}`,
+        })),
+      ],
     }, REQUEST_TIMEOUT_MS)
     const turnId = readString(result, ['turn', 'id'])
     if (!turnId) throw new CodexAdapterError('protocol', 'Codex did not return a turn id')

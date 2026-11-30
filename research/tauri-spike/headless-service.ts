@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto'
 import type { CodingDelta, CodingSession } from '../../src/types/coding'
-import type { HeadlessJob, HeadlessStartOptions, RuntimeInfo, TerminalAgent } from '../../src/types/api'
+import type { HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, TerminalAgent } from '../../src/types/api'
 import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
+import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 import { isRecord, requireId, requireString } from '../../electron/main/validation'
 import { codingCliAdapter } from './cli-plugins/adapters'
 
 const MAX_JOBS = 200
 const MAX_TEXT_CHARS = 8 * 1024 * 1024
+const MAX_HEADLESS_IMAGE_BYTES = 1_350_000
 
 export type HeadlessTextUpdate = { kind: 'append' | 'replace'; text: string }
 
@@ -22,6 +24,8 @@ export interface HeadlessServiceDependencies {
     pluginId: 'claude' | 'codex',
     cwd: string,
     prompt: string,
+    images: readonly PromptImage[] | undefined,
+    model: string | undefined,
     resume: string | undefined,
     onAdmitted: (session: CodingSession) => void,
     environment?: NodeJS.ProcessEnv,
@@ -29,7 +33,7 @@ export interface HeadlessServiceDependencies {
   ): Promise<CodingSession>
   cancelCoding(id: string): boolean
   steerCoding?(id: string, prompt: string): Promise<boolean>
-  startOmp(cwd: string, prompt: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
+  startOmp(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
   steerOmp?(runtimeId: string, prompt: string): Promise<boolean>
   prepareBot?(cwd: string, projectId: string): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
@@ -51,11 +55,17 @@ function pluginId(value: unknown): TerminalAgent {
 function startOptions(value: unknown): HeadlessStartOptions {
   if (!isRecord(value)) throw new TypeError('Headless options must be an object')
   const id = pluginId(value.pluginId)
+  const images = validatePromptImages(value.images)
+  if ((images ?? []).reduce((total, image) => total + Buffer.from(image.data, 'base64').byteLength, 0) > MAX_HEADLESS_IMAGE_BYTES) {
+    throw new TypeError(`Headless images must not exceed ${MAX_HEADLESS_IMAGE_BYTES} bytes in total`)
+  }
   return {
     pluginId: id,
     projectId: requireId(value.projectId, 'project id'),
     cwd: requireString(value.cwd, 'project directory', { min: 1, max: 4096 }),
     prompt: requireString(value.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
+    images,
+    model: value.model === undefined ? undefined : requireString(value.model, 'model', { min: 1, max: 256, trim: true }),
     resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
     role: value.role === undefined ? undefined : value.role === 'bot' ? 'bot' : (() => { throw new TypeError('Invalid headless role') })(),
   }
@@ -126,7 +136,7 @@ export class HeadlessService {
           this.ompJobs.set(runtime.runtimeId, job.id)
           this.publish(job)
         }
-        const receipt = await this.dependencies.startOmp(cwd, prompt, options.resume, bot?.environment, attach)
+        const receipt = await this.dependencies.startOmp(cwd, prompt, options.images, options.model, options.resume, bot?.environment, attach)
         if (!this.ompJobs.has(receipt.runtime.runtimeId)) attach(receipt.runtime)
         void receipt.done.then(({ outcome, text }) => {
           if (text) job.text = text.slice(0, MAX_TEXT_CHARS)
@@ -149,7 +159,7 @@ export class HeadlessService {
           this.codingJobs.set(session.id, job.id)
           this.onCodingSession(session)
         }
-        const session = await this.dependencies.startCoding(adapter.headless.provider, cwd, prompt, options.resume, attach, bot?.environment, executable)
+        const session = await this.dependencies.startCoding(adapter.headless.provider, cwd, prompt, options.images, options.model, options.resume, attach, bot?.environment, executable)
         if (!admitted) attach(session)
       }
       return snapshot(job)

@@ -37,6 +37,7 @@ function parseTerminalRestore(value: unknown): SavedTerminalRestore | undefined 
     id: value.id, projectId: value.projectId, cwd: value.cwd, agent: value.agent,
     ...(typeof value.ownerProjectId === 'string' && value.ownerProjectId.length <= 256 ? { ownerProjectId: value.ownerProjectId } : {}),
     ...(typeof value.branch === 'string' && value.branch.length <= 255 ? { branch: value.branch } : {}),
+    ...(typeof value.model === 'string' && value.model.length <= 256 ? { model: value.model } : {}),
     ...(value.role === 'bot' ? { role: 'bot' as const } : {}),
     ...(isRecord(value.pendingTask) && typeof value.pendingTask.prompt === 'string' && value.pendingTask.prompt.length <= 64 * 1024
       && typeof value.pendingTask.token === 'string' && TERMINAL_RESTORE_UUID.test(value.pendingTask.token)

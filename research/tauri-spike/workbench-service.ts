@@ -20,6 +20,7 @@ import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
 import { isPathWithin, isRecord, requireId, requireInteger, requireString } from '../../electron/main/validation'
+import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 import { CodingCliService, detectCodingExecutable } from './coding/service'
 import { CodingActivityHistoryService } from './coding/activity-history'
 import { CodingCliLaunchLedger } from './coding/launch-ledger'
@@ -77,7 +78,10 @@ interface ServiceContext {
   botControl?: BotControlService
 }
 
-const MAX_WIRE_LINE_BYTES = 2 * 1024 * 1024
+// A bounded image turn is about 1.8 MiB after base64 expansion; keep enough
+// headroom for the prompt and JSON envelope without approaching the 32 MiB
+// native desktop frame limit.
+const MAX_WIRE_LINE_BYTES = 8 * 1024 * 1024
 const MAX_PROJECT_FILE_ENTRIES = 50_000
 const MAX_PROJECT_DIRECTORY_ENTRIES = 5_000
 const IGNORED_PROJECT_DIRECTORIES = new Set(['.git', 'node_modules', 'vendor', 'out', 'dist', 'build', 'release', 'coverage', '.next', '.venv'])
@@ -176,7 +180,7 @@ declare const AIO_BOT_SKILL_TEXT: string
 const BOT_SYSTEM_PROMPT = 'You are the AIO Bot for this workspace. Follow the bundled skill below.\n' + AIO_BOT_SKILL_TEXT
 const BOT_WORKER_SYSTEM_PROMPT = 'You are a worker terminal owned by an AIO Bot. Complete the bounded task sent to this terminal. Report meaningful progress, blockers, and completion by running the controller named by AIO_BOT_NODE and AIO_BOT_CLI with the report command. Never print or disclose AIO_BOT_CAPABILITY.'
 
-async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown, entry?: SavedTerminalRestore, restoring = false): Promise<TerminalProgram> {
+async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown, entry?: SavedTerminalRestore, restoring = false, model?: string): Promise<TerminalProgram> {
   if (!isTerminalAgent(agent)) throw new TypeError('Invalid terminal agent')
   if (fresh !== undefined && typeof fresh !== 'boolean') throw new TypeError('Invalid fresh terminal option')
   const adapter = codingCliAdapter(agent)
@@ -196,7 +200,7 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   }
   const sessionDirectory = entry ? resolve(context.terminalRestoreRoot, entry.id) : undefined
   if (sessionDirectory && adapter.sessionDirectoryRequired) await mkdir(sessionDirectory, { recursive: true })
-  const launch = adapter.launch({ session: entry, sessionDirectory, restoring, fresh })
+  const launch = adapter.launch({ session: entry, sessionDirectory, restoring, fresh, model })
   return { executable, args: launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit }
 }
 
@@ -236,11 +240,12 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
     id: randomUUID(), projectId: request.projectId, cwd, agent: request.agent,
     ...(request.ownerProjectId ? { ownerProjectId: request.ownerProjectId } : {}),
     ...(request.branch ? { branch: request.branch } : {}),
+    ...(request.model ? { model: request.model } : {}),
     ...(request.purpose === 'bot' ? { role: 'bot' } as const : {}),
     ...adapter.createSessionIdentity(),
   } : undefined)
   const requiresSelection = previous?.pendingTask && adapter.restoreSelectionRequired(previous)
-  const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection))
+  const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), request.model)
   if (request.purpose === 'worker') {
     launch.env = request.environment
     launch.args.push(...adapter.workerArgs({
@@ -478,6 +483,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         projectId,
         cwd: requireString(first.cwd, 'project directory', { min: 1, max: 4096 }),
         prompt: requireString(first.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
+        images: validatePromptImages(first.images),
         resume: first.resume === undefined ? undefined : requireString(first.resume, 'resume token', { min: 1, max: 4096 }),
         role: first.role === undefined ? undefined : first.role === 'bot' ? 'bot' as const : (() => { throw new TypeError('Invalid headless role') })(),
       }
@@ -674,10 +680,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       for (const saved of context.store.getTerminalRestores()) {
         const ownerProjectId = saved.ownerProjectId ?? saved.projectId
         if (!ids.has(ownerProjectId)) continue
-        const { id, agent, cwd, projectId, branch, role, pendingTask } = saved
+        const { id, agent, cwd, projectId, branch, role, model, pendingTask } = saved
         const rows = result[ownerProjectId] ?? []
         result[ownerProjectId] = rows
-        rows.push({ id, agent, cwd, projectId, ownerProjectId, branch, role, ...(pendingTask ? { autoResume: true } : {}),
+        rows.push({ id, agent, cwd, projectId, ownerProjectId, branch, role, model, ...(pendingTask ? { autoResume: true } : {}),
           ...(!pendingTask && codingCliAdapter(agent).restoreSelectionRequired(saved) ? { selectionRequired: true } : {}) })
       }
       return result
@@ -688,7 +694,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const { agent, fresh, projectId: inputProjectId, ownerProjectId: inputOwnerProjectId, branch: inputBranch, restoreId, role, environment, model, initialPrompt, ...options } = first
       if (role !== undefined && role !== 'bot') throw new TypeError('Invalid terminal role')
       if (environment !== undefined) throw new TypeError('Terminal environment is internal')
-      if (model !== undefined) throw new TypeError('Terminal model is internal')
+      if (model !== undefined && (typeof model !== 'string' || !model.trim() || model.length > 256 || /[\0\r\n]/.test(model))) throw new TypeError('Invalid terminal model')
       if (initialPrompt !== undefined) throw new TypeError('Initial terminal prompt is internal')
       if (fresh !== undefined && typeof fresh !== 'boolean') throw new TypeError('Invalid fresh terminal option')
       const projectId = inputProjectId === undefined ? undefined : requireId(inputProjectId, 'project id')
@@ -696,7 +702,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const branch = inputBranch === undefined ? undefined : requireString(inputBranch, 'branch', { min: 1, max: 255 })
       if (!isTerminalAgent(agent)) throw new TypeError('Invalid terminal agent')
       return createAgentTerminal(context, {
-        agent, fresh, projectId, ownerProjectId, branch, restoreId: restoreId === undefined ? undefined : requireId(restoreId, 'terminal restore id'),
+        agent, fresh, projectId, ownerProjectId, branch, model, restoreId: restoreId === undefined ? undefined : requireId(restoreId, 'terminal restore id'),
         purpose: role === 'bot' ? 'bot' : 'user',
         cwd: requireString(options.cwd, 'working directory', { min: 1, max: 4096 }), terminalOptions: options,
       })
@@ -930,15 +936,15 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   headless = new HeadlessService({
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => codingPlugins.requireReady(id),
-    startCoding: (pluginId, cwd, prompt, resume, onAdmitted, environment, executable) => coding.send(
-      { provider: pluginId, cwd, prompt, sessionId: resume },
+    startCoding: (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable) => coding.send(
+      { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
       onAdmitted,
       executable,
       { environment, role: environment ? 'bot' : undefined },
     ),
     cancelCoding: (id) => coding.cancel(id),
     steerCoding: (id, prompt) => coding.steer(id, prompt),
-    startOmp: (cwd, prompt, resume, environment, onReady) => ompHeadless.start(cwd, prompt, resume, environment, onReady),
+    startOmp: (cwd, prompt, images, model, resume, environment, onReady) => ompHeadless.start(cwd, prompt, images, model, resume, environment, onReady),
     cancelOmp: (runtimeId) => ompHeadless.cancel(runtimeId),
     steerOmp: (runtimeId, prompt) => ompHeadless.steer(runtimeId, prompt),
     prepareBot: async (cwd, projectId) => {
@@ -1067,7 +1073,7 @@ async function main(): Promise<void> {
         } else {
           const options = {
             pluginId: pending.pluginId, projectId: pending.projectId, cwd: pending.cwd,
-            prompt: pending.prompt, resume: pending.resume, role: pending.role,
+            prompt: pending.prompt, model: pending.model, images: pending.images, resume: pending.resume, role: pending.role,
           }
           context.recoveringHeadlessProjects.add(pending.projectId)
           try {

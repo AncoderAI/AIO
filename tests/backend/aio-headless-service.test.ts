@@ -24,7 +24,7 @@ describe('headless coding CLI service', () => {
       requireReady: async () => '/bin/omp',
       startCoding: vi.fn(),
       cancelCoding: vi.fn(),
-      startOmp: async (_cwd, _prompt, _resume, _environment, ready) => {
+      startOmp: async (_cwd, _prompt, _images, _model, _resume, _environment, ready) => {
         ready?.(runtime)
         service.onPluginTextUpdate(runtime.runtimeId, { kind: 'append', text: 'First visible words' })
         return { runtime, done }
@@ -57,7 +57,7 @@ describe('headless coding CLI service', () => {
       .rejects.toThrow('outside project')
     const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
     expect(job).toMatchObject({ pluginId: 'claude', status: 'running', resume: 'coding-session' })
-    expect(startCoding).toHaveBeenCalledWith('claude', '/project', 'task', undefined, expect.any(Function), undefined, '/bin/claude')
+    expect(startCoding).toHaveBeenCalledWith('claude', '/project', 'task', undefined, undefined, undefined, expect.any(Function), undefined, '/bin/claude')
 
     service.onCodingDelta({
       id: 'coding-session', provider: 'claude', cwd: '/project', revision: 2,
@@ -70,6 +70,33 @@ describe('headless coding CLI service', () => {
     })
     expect(service.get(job.id)).toMatchObject({ status: 'completed', text: 'complete', resume: 'coding-session' })
     expect(events.at(-1)).toMatchObject({ status: 'completed', text: 'complete' })
+  })
+
+  it('validates image payloads and forwards them to the selected coding provider', async () => {
+    const startCoding = vi.fn(async () => runningSession())
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding,
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    const images = [{ type: 'image' as const, mimeType: 'image/png', data: 'iVBORw0KGgo=' }]
+    await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'inspect', images })
+    expect(startCoding).toHaveBeenCalledWith(
+      'claude', '/project', 'inspect', images, undefined, undefined, expect.any(Function), undefined, '/bin/claude',
+    )
+    await expect(service.start({
+      pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'bad',
+      images: [{ type: 'image', mimeType: 'image/jpeg', data: 'iVBORw0KGgo=' }],
+    })).rejects.toThrow('does not match')
+    const oversized = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(1_350_001)]).toString('base64')
+    await expect(service.start({
+      pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'too large',
+      images: [{ type: 'image', mimeType: 'image/png', data: oversized }],
+    })).rejects.toThrow('must not exceed')
   })
 
   it('passes a provider resume token and cancels only the active job', async () => {
@@ -152,7 +179,7 @@ describe('headless coding CLI service', () => {
     const service = new HeadlessService({
       authorize: async (_projectId, cwd) => cwd,
       requireReady: async () => '/bin/claude',
-      startCoding: async (_pluginId, _cwd, _prompt, _resume, onAdmitted) => {
+      startCoding: async (_pluginId, _cwd, _prompt, _images, _model, _resume, onAdmitted) => {
         onAdmitted(running)
         markAdmitted()
         return first
@@ -178,7 +205,7 @@ describe('headless coding CLI service', () => {
     const service = new HeadlessService({
       authorize: async (_projectId, cwd) => cwd,
       requireReady: async () => '/bin/claude',
-      startCoding: async (_pluginId, _cwd, _prompt, _resume, onAdmitted) => {
+      startCoding: async (_pluginId, _cwd, _prompt, _images, _model, _resume, onAdmitted) => {
         const session = runningSession('claude-session')
         onAdmitted(session)
         return session
@@ -201,7 +228,7 @@ describe('headless coding CLI service', () => {
       systemPrompt: 'Bot system instructions',
     }))
     const closeBot = vi.fn(async () => undefined)
-    const startCoding = vi.fn(async (_pluginId, _cwd, prompt, _resume, onAdmitted, environment) => {
+    const startCoding = vi.fn(async (_pluginId, _cwd, prompt, _images, _model, _resume, onAdmitted, environment) => {
       expect(prompt).toBe('Bot system instructions\n\nUser task:\ncoordinate workers')
       expect(environment).toEqual({ AIO_BOT_CAPABILITY: 'secret', AIO_BOT_API_URL: 'http://127.0.0.1:1' })
       const session = runningSession('bot-session')
@@ -258,7 +285,7 @@ describe('headless coding CLI service', () => {
     const service = new HeadlessService({
       authorize: async (_projectId, cwd) => cwd,
       requireReady: async () => '/bin/codex',
-      startCoding: async (_plugin, _cwd, _prompt, _resume, admitted) => {
+      startCoding: async (_plugin, _cwd, _prompt, _images, _model, _resume, admitted) => {
         const session = { ...runningSession('cancel-bot'), provider: 'codex' as const, role: 'bot' as const }
         admitted(session)
         return session

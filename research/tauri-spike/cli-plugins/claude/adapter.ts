@@ -48,10 +48,11 @@ export const claudeAdapter: CodingCliAdapter = {
   createSessionIdentity: () => ({ sessionId: randomUUID() }),
   restoreSelectionRequired: () => false,
   detectExecutable: (options, host) => host.detectClaude(options),
-  launch: ({ session, restoring, fresh }) => {
-    if (session?.sessionId) return { args: [restoring ? '--resume' : '--session-id', session.sessionId] }
-    if (restoring) return { args: ['--resume'] }
-    return fresh ? { args: [] } : { args: ['--continue'], retryWithoutArgsOnExit: 'No conversation found to continue' }
+  launch: ({ session, restoring, fresh, model }) => {
+    const selected = model ? ['--model', model] : []
+    if (session?.sessionId) return { args: [...selected, restoring ? '--resume' : '--session-id', session.sessionId] }
+    if (restoring) return { args: [...selected, '--resume'] }
+    return fresh ? { args: selected } : { args: [...selected, '--continue'], retryWithoutArgsOnExit: 'No conversation found to continue' }
   },
   systemPromptArgs,
   workerArgs: ({ model, systemPrompt, initialPrompt }) => {

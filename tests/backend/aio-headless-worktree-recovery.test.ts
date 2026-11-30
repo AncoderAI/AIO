@@ -26,7 +26,8 @@ describe('HeadlessWorktreeRecovery', () => {
     const statePath = join(root, 'profile', 'headless-worktree-recovery-v1.json')
     const first = new HeadlessWorktreeRecovery(statePath)
     await first.checkpoint(record(root), {
-      pluginId: 'claude', projectId: 'grant', cwd: root, prompt: 'continue the task', role: 'bot',
+      pluginId: 'claude', projectId: 'grant', cwd: root, prompt: 'continue the task', role: 'bot', model: 'vision-model',
+      images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
     })
     await first.updateResume('grant', 'provider-session')
 
@@ -36,7 +37,8 @@ describe('HeadlessWorktreeRecovery', () => {
     await expect(new HeadlessWorktreeRecovery(statePath).list()).resolves.toEqual([
       expect.objectContaining({
         worktreeId: 'worktree-1', projectId: 'grant', prompt: 'continue the task',
-        resume: 'provider-session', role: 'bot',
+        resume: 'provider-session', role: 'bot', model: 'vision-model',
+        images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
       }),
     ])
   })

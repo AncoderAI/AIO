@@ -40,7 +40,7 @@ async function runTrial(concurrency: number, repeat: number): Promise<Measuremen
     cancelCoding: () => true,
     cancelOmp: async () => true,
     publish: (job) => { published.set(job.id, job); if (job.text && !firstTextAt.has(job.id)) firstTextAt.set(job.id, now()) },
-    startCoding: async (pluginId, cwd, _prompt, _resume, admit) => {
+    startCoding: async (pluginId, cwd, _prompt, _images, _model, _resume, admit) => {
       const id = `coding-${concurrency}-${repeat}-${Math.random()}`
       const session: CodingSession = { id, provider: pluginId, cwd, status: 'running', revision: 1, messages: [{ role: 'assistant', text: '' }] }
       admit(session)

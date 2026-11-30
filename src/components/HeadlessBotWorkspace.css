@@ -15,3 +15,9 @@
 .headless-bot-workspace__hint, .headless-bot-workspace__error { margin: 0 0 7px; font-size: 10.5px; }
 .headless-bot-workspace__hint { color: var(--text-tertiary); }
 .headless-bot-workspace__error { color: var(--danger); }
+.headless-image-strip { display: flex; flex: 0 0 auto; gap: 6px; padding: 2px 6px; overflow-x: auto; }
+.headless-bot-workspace__composer:has(.headless-image-strip) { height: 174px; }
+.headless-image-preview { position: relative; display: inline-flex; align-items: center; flex: 0 0 auto; max-width: 125px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-subtle); }
+.headless-image-preview > img { display: block; width: 48px; height: 48px; object-fit: cover; border-radius: 4px; }
+.headless-image-preview > span { padding: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
+.headless-image-preview > button { position: absolute; top: 1px; right: 1px; width: 18px; height: 18px; background: var(--canvas); }

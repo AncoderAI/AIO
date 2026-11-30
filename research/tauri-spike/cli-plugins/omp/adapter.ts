@@ -21,8 +21,8 @@ export const ompAdapter: CodingCliAdapter = {
   createSessionIdentity: () => ({}),
   restoreSelectionRequired: () => false,
   detectExecutable: (options, host) => host.detectOmp(options),
-  launch: ({ sessionDirectory, restoring }) => ({
-    args: sessionDirectory ? ['--session-dir', sessionDirectory, ...(restoring ? ['--continue'] : [])] : [],
+  launch: ({ sessionDirectory, restoring, model }) => ({
+    args: [...(model ? ['--model', model] : []), ...(sessionDirectory ? ['--session-dir', sessionDirectory, ...(restoring ? ['--continue'] : [])] : [])],
   }),
   systemPromptArgs,
   workerArgs: ({ model, systemPrompt, initialPrompt }) => {

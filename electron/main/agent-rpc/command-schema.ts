@@ -27,7 +27,7 @@ function validateImageData(data: string, mimeType: string): void {
 
 export function isThinkingLevel(value: string): value is PrimeThinkingLevel { return THINKING_LEVELS.has(value) }
 
-function validateImages(value: unknown): Array<{ type: 'image'; data: string; mimeType: string }> | undefined {
+export function validatePromptImages(value: unknown): Array<{ type: 'image'; data: string; mimeType: string }> | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value) || value.length > 8) throw new TypeError('images must be an array with at most 8 items')
   return value.map((raw, index) => {
@@ -56,7 +56,7 @@ export async function validateRpcCommand(raw: unknown, validateSessionPath: (pat
   if (type === 'prompt' || type === 'steer' || type === 'follow_up') {
     rejectUnknownKeys(command, ['type', 'message', 'images', 'streamingBehavior'], 'command')
     const result: RpcObject = { type, message: requireString(command.message, 'message', { min: 1, max: 1024 * 1024 }) }
-    const images = validateImages(command.images)
+    const images = validatePromptImages(command.images)
     if (images) result.images = images
     if (type === 'prompt' && command.streamingBehavior !== undefined) {
       if (command.streamingBehavior !== 'steer' && command.streamingBehavior !== 'followUp') throw new TypeError('Invalid streamingBehavior')

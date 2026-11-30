@@ -71,6 +71,7 @@ export interface CodingCliLaunchOptions {
   sessionDirectory?: string
   restoring: boolean
   fresh?: boolean
+  model?: string
 }
 
 export interface CodingCliLaunch {

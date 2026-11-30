@@ -860,6 +860,9 @@ export interface HeadlessStartOptions {
   projectId: string
   cwd: string
   prompt: string
+  images?: PromptImage[]
+  /** Kept for the headless service contract; the workbench no longer selects a model. */
+  model?: string
   resume?: string
   role?: 'bot'
 }

@@ -12,6 +12,7 @@ const pluginOnly = process.argv.includes('--plugin-only')
 const sidebarOnly = process.argv.includes('--sidebar-only')
 const dualOnly = process.argv.includes('--dual-only')
 const terminalEditOnly = process.argv.includes('--terminal-edit-mode')
+const headlessImagesOnly = process.argv.includes('--headless-images')
 const rightClickPasteOnly = process.argv.includes('--right-click-paste')
 const dualTyping = process.argv.includes('--dual-typing')
 const dualPlugins = process.argv.includes('--dual-plugins')
@@ -809,6 +810,31 @@ async function verifyRightClickPaste(browser, catalog) {
   } finally { await page.close() }
 }
 
+async function verifyHeadlessImages(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
+  const page = await openScenario(browser, plugins, undefined, false)
+  try {
+    const input = page.locator('[data-testid="headless-bot-input"]:visible')
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/Wv0AAAAASUVORK5CYII='
+    await input.evaluate((editor, data) => {
+      const clipboardData = new DataTransfer()
+      const bytes = Uint8Array.from(atob(data), (character) => character.charCodeAt(0))
+      clipboardData.items.add(new File([bytes], 'clipboard.png', { type: 'image/png' }))
+      editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }))
+    }, png)
+    const image = page.getByRole('img', { name: 'clipboard.png', exact: true })
+    await image.waitFor()
+    assert.match(await image.getAttribute('src'), /^blob:/)
+    assert(await page.getByRole('button', { name: 'Remove clipboard.png', exact: true }).isEnabled())
+    await input.press('Enter')
+    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === 'headless:start'))
+    const sent = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.find(({ channel }) => channel === 'headless:start').args[0])
+    assert.deepEqual(sent.images, [{ type: 'image', mimeType: 'image/png', data: png }])
+    await page.getByRole('button', { name: 'Remove clipboard.png', exact: true }).waitFor({ state: 'detached' })
+  } finally { await page.close() }
+  console.log('Pasted clipboard image previews and reaches the Tauri message payload')
+}
+
 async function verifyTerminalEditMode(browser, catalog) {
   const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
   for (const isGit of [true, false]) {
@@ -1529,6 +1555,8 @@ try {
 
   if (rightClickPasteOnly) {
     await verifyRightClickPaste(browser, catalog)
+  } else if (headlessImagesOnly) {
+    await verifyHeadlessImages(browser, catalog)
   } else if (terminalEditOnly) {
     await verifyTerminalEditMode(browser, catalog)
   } else if (dualOnly) {

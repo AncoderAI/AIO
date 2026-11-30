@@ -4,7 +4,7 @@ import { realpath, stat } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 
 import type { AgentRpcManager } from '../../../../electron/main/agent-rpc/manager'
-import type { PrimeEventEnvelope, RuntimeInfo } from '../../../../src/types/api'
+import type { PrimeEventEnvelope, PromptImage, RuntimeInfo } from '../../../../src/types/api'
 import { isRecord } from '../../../../electron/main/validation'
 import type { HeadlessTextUpdate, OmpStartReceipt } from '../../headless-service'
 
@@ -34,11 +34,11 @@ export class OmpHeadlessExecution {
 
   constructor(private readonly options: OmpHeadlessOptions) {}
 
-  async start(cwd: string, prompt: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt> {
+  async start(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt> {
     if (this.options.smoke) return this.startSmoke(cwd, prompt, resume)
     await this.validateResume(cwd, resume)
     const runtime = await this.options.agents.startUnattended(
-      { cwd, sessionPath: resume }, undefined, { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}) },
+      { cwd, sessionPath: resume, ...(model ? { model } : {}) }, undefined, { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}) },
     )
     try { onReady?.(runtime) }
     catch (error) {
@@ -47,7 +47,9 @@ export class OmpHeadlessExecution {
     }
     const done = (async () => {
       try {
-        const outcome = await this.options.agents.runPromptWithOutcome(runtime.runtimeId, prompt)
+        const outcome = images?.length
+          ? await this.options.agents.runPromptWithOutcome(runtime.runtimeId, { type: 'prompt', message: prompt, images: [...images] })
+          : await this.options.agents.runPromptWithOutcome(runtime.runtimeId, prompt)
         const response = outcome.kind === 'success'
           ? await this.options.agents.command(runtime.runtimeId, { type: 'get_last_assistant_text' }).catch(() => ({}))
           : {}

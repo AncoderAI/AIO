@@ -5,6 +5,7 @@ import { isAbsolute } from 'node:path'
 import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
 import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
+import { validatePromptImages } from '../../../electron/main/agent-rpc/command-schema'
 import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
 import { runProcess } from '../../../electron/main/process-utils'
 import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
@@ -279,6 +280,8 @@ export class CodingCliService {
     if (!isRecord(request) || !isProvider(request.provider)) throw new TypeError('Invalid coding CLI provider')
     const provider = request.provider
     const prompt = requireString(request.prompt, 'prompt', { min: 1, max: MAX_PROMPT_CHARS, trim: true })
+    const images = validatePromptImages(request.images)
+    const model = request.model === undefined ? undefined : requireString(request.model, 'model', { min: 1, max: 256, trim: true })
     if (Buffer.byteLength(prompt) > MAX_MESSAGE_BYTES) throw new TypeError('Prompt exceeds the 8 MiB message limit')
     const cwd = await this.requireCwd(request.cwd)
     const executable = resolvedExecutable ?? await this.resolveExecutable(provider)
@@ -318,7 +321,7 @@ export class CodingCliService {
     const controller = new AbortController()
     try { onAdmitted?.(snapshot(session)) } catch { /* Admission observers cannot break an accepted turn. */ }
     this.publish(snapshot(session))
-    const done = Promise.resolve().then(() => this.execute(session, executable, prompt, controller.signal, trusted?.environment))
+    const done = Promise.resolve().then(() => this.execute(session, executable, prompt, images, model, controller.signal, trusted?.environment))
     this.active.set(id, { controller, done, cwd })
     return snapshot(session)
   }
@@ -375,7 +378,7 @@ export class CodingCliService {
     return this.authorizeCwd(path)
   }
 
-  private async execute(session: StoredSession, executable: string, prompt: string, signal: AbortSignal, environment?: NodeJS.ProcessEnv): Promise<void> {
+  private async execute(session: StoredSession, executable: string, prompt: string, images: import('../../../src/types/api').PromptImage[] | undefined, model: string | undefined, signal: AbortSignal, environment?: NodeJS.ProcessEnv): Promise<void> {
     const turn = this.active.get(session.id)
     const answer = session.messages[session.messages.length - 1]
     let answerBytes = Buffer.byteLength(answer.text)
@@ -383,7 +386,7 @@ export class CodingCliService {
     try {
       if (environment) isolatedPool = await this.createIsolatedRunner(session.provider)
       const receipt = await (isolatedPool?.run ?? this.run[session.provider])({
-        executable, cwd: session.cwd, prompt, nativeId: session.nativeId, role: session.role, signal, environment,
+        executable, cwd: session.cwd, prompt, images, model, nativeId: session.nativeId, role: session.role, signal, environment,
         onSteerReady: (send) => { if (turn) turn.steer = send },
         onProgress: (phase) => {
           if (signal.aborted || session.progress === phase) return

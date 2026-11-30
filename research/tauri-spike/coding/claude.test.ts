@@ -55,13 +55,14 @@ it('lets restricted Claude edit only the active workspace and read the chosen us
   process.env.CLAUDE_CONFIG_DIR = configDir
   try {
     fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'test' }])
-    await runClaude({ executable: process.execPath, cwd: tmpdir(), prompt: 'test',
+    await runClaude({ executable: process.execPath, cwd: tmpdir(), prompt: 'test', model: 'claude-test-model',
       signal: new AbortController().signal, onDelta: () => undefined })
     const args = start.mock.calls[0][1] as string[]
     expect(args).toContain('--restricted')
     expect(args[args.indexOf('--permission-mode') + 1]).toBe('acceptEdits')
     expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write')
     expect(args).toContain('stream-json')
+    expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'claude-test-model'])
     expect(args[args.indexOf('--settings') + 1]).toBe(settings)
   } finally {
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
@@ -87,6 +88,23 @@ it('grants Bash and scoped environment only to a trusted Bot turn', async () => 
   expect(args[args.indexOf('--permission-mode') + 1]).toBe('acceptEdits')
   expect(args[args.indexOf('--permission-prompts') + 1]).toBe('none')
   expect(options?.env?.AIO_BOT_CAPABILITY).toBe('secret')
+})
+
+it('sends validated images as native Claude base64 content blocks', async () => {
+  const fixture = fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'seen' }])
+  await runClaude({
+    executable: process.execPath,
+    cwd: tmpdir(),
+    prompt: 'inspect image',
+    images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
+    signal: new AbortController().signal,
+    onDelta: () => undefined,
+  })
+  const frame = JSON.parse(fixture.input().trim())
+  expect(frame.message.content).toEqual([
+    { type: 'text', text: 'inspect image' },
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+  ])
 })
 
 it('keeps one process warm and preserves distinct public assistant messages', async () => {

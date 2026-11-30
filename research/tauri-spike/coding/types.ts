@@ -2,6 +2,8 @@ export interface CodingTurn {
   executable: string
   cwd: string
   prompt: string
+  model?: string
+  images?: import('../../../src/types/api').PromptImage[]
   nativeId?: string
   /** Role assigned by the desktop host after authorizing the project. */
   role?: 'bot'

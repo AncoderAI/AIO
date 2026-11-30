@@ -47,15 +47,15 @@ describe('OMP plugin headless execution', () => {
     const firstSession = first.runtime.sessionFile
     expect(firstSession).toBeDefined()
     expect(firstSession).not.toBe(second.runtime.sessionFile)
-    const resumed = await execution.start(project, 'follow-up', firstSession)
+    const resumed = await execution.start(project, 'follow-up', undefined, undefined, firstSession)
     expect(resumed.runtime.sessionFile).toBe(firstSession)
     await resumed.done
-    await expect(execution.start(resolve(project, 'research'), 'other project', firstSession)).rejects.toThrow('different project')
+    await expect(execution.start(resolve(project, 'research'), 'other project', undefined, undefined, firstSession)).rejects.toThrow('different project')
   })
 
   it('validates the native resume owner and maps the final assistant text', async () => {
     const { execution, agents, options } = fixture()
-    const receipt = await execution.start(project, 'inspect', sessionFile)
+    const receipt = await execution.start(project, 'inspect', undefined, undefined, sessionFile)
     await expect(receipt.done).resolves.toMatchObject({
       outcome: { kind: 'success' }, text: 'verified OMP answer',
     })
@@ -67,11 +67,21 @@ describe('OMP plugin headless execution', () => {
     expect(agents.stop).toHaveBeenCalledWith('omp-runtime')
   })
 
+  it('passes images through the validated OMP prompt command', async () => {
+    const { execution, agents } = fixture()
+    const images = [{ type: 'image' as const, mimeType: 'image/png', data: 'iVBORw0KGgo=' }]
+    const receipt = await execution.start(project, 'inspect image', images)
+    await receipt.done
+    expect(agents.runPromptWithOutcome).toHaveBeenCalledWith('omp-runtime', {
+      type: 'prompt', message: 'inspect image', images,
+    })
+  })
+
   it('rejects a resume from another project before starting OMP', async () => {
     const { execution, agents } = fixture({
       summaryReader: vi.fn(async () => ({ projectPath: resolve('research') })),
     })
-    await expect(execution.start(project, 'inspect', sessionFile))
+    await expect(execution.start(project, 'inspect', undefined, undefined, sessionFile))
       .rejects.toThrow('different project')
     expect(agents.startUnattended).not.toHaveBeenCalled()
   })
@@ -85,7 +95,7 @@ describe('OMP plugin headless execution', () => {
   it('passes trusted Bot environment only through the unattended internal start', async () => {
     const { execution, agents } = fixture()
     const environment = { AIO_BOT_CAPABILITY: 'secret' }
-    const receipt = await execution.start(project, 'inspect', undefined, environment)
+    const receipt = await execution.start(project, 'inspect', undefined, undefined, undefined, environment)
     await receipt.done
     expect(agents.startUnattended).toHaveBeenCalledWith(
       { cwd: project, sessionPath: undefined }, undefined, { evictIdle: false, promptOnly: true, environment },

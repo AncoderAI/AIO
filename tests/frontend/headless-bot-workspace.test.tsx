@@ -61,6 +61,52 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => input.form!.requestSubmit())
   }
 
+  const pasteImage = async (name = 'capture.png') => {
+    const image = new File([Uint8Array.of(137, 80, 78, 71)], name, { type: 'image/png' })
+    Object.defineProperty(image, 'arrayBuffer', { value: async () => Uint8Array.of(137, 80, 78, 71).buffer })
+    const event = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: {
+      items: [{ kind: 'file', getAsFile: () => image }],
+      getData: () => '',
+    } })
+    await act(async () => container.querySelector('[data-testid="headless-bot-input"]')!.dispatchEvent(event))
+    expect(event.defaultPrevented).toBe(true)
+  }
+
+  it('keeps pasted images attached to their project draft and sends an image-only message', async () => {
+    await render()
+    await pasteImage('first.png')
+    await pasteImage('remove.png')
+    const remove = container.querySelector<HTMLButtonElement>('[aria-label="Remove remove.png"]')!
+    await act(async () => remove.click())
+    await render('project-b', '/elsewhere')
+    expect(container.querySelector('[aria-label="Remove first.png"]')).toBeNull()
+    await render()
+    expect(container.querySelector('[aria-label="Remove first.png"]')).not.toBeNull()
+    await typeAndSend('')
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: 'project-a', prompt: 'Describe the attached image or images.',
+      images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }],
+    }), expect.any(Function)))
+    expect(container.querySelector('[aria-label="Remove first.png"]')).toBeNull()
+  })
+
+  it('delivers queued pictures in the next turn instead of steering with text only', async () => {
+    await render()
+    await typeAndSend('first turn')
+    await pasteImage()
+    await typeAndSend('check attached image')
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: check attached image"]')!.click())
+    expect(steer).not.toHaveBeenCalled()
+    expect(run).toHaveBeenCalledTimes(1)
+    const first = pending.get('job-claude-0')!
+    await act(async () => first.result.resolve({ id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done' }))
+    await vi.waitFor(() => expect(run).toHaveBeenLastCalledWith(expect.objectContaining({
+      prompt: 'check attached image',
+      images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }],
+    }), expect.any(Function)))
+  })
+
   it('starts a headless Bot turn, streams only its scope and resumes it', async () => {
     await render()
     await typeAndSend('inspect this')

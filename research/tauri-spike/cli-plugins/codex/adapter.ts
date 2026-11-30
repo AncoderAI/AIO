@@ -42,8 +42,8 @@ export const codexAdapter: CodingCliAdapter = {
   createSessionIdentity: () => ({}),
   restoreSelectionRequired: (session) => !session.sessionId,
   detectExecutable: (options, host) => host.detectCoding('codex', options),
-  launch: ({ session, restoring }) => ({
-    args: withInteractiveConfig(restoring ? ['resume', ...(session?.sessionId ? [session.sessionId] : [])] : []),
+  launch: ({ session, restoring, model }) => ({
+    args: withInteractiveConfig([...(model ? ['--model', model] : []), ...(restoring ? ['resume', ...(session?.sessionId ? [session.sessionId] : [])] : [])]),
   }),
   systemPromptArgs,
   workerArgs: ({ model, systemPrompt, initialPrompt }) => [

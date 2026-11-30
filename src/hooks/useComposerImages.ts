@@ -31,6 +31,14 @@ function base64FromBuffer(buffer: ArrayBuffer): string {
   return window.btoa(binary)
 }
 
+export function isComposerImage(file: File): boolean {
+  return supportedImageTypes.has(file.type.toLowerCase())
+}
+
+export async function readPromptImage(file: File): Promise<PromptImage> {
+  return { type: 'image', mimeType: file.type.toLowerCase(), data: base64FromBuffer(await file.arrayBuffer()) }
+}
+
 function isFileDrag(event: DragEvent<HTMLElement>): boolean {
   return Array.from(event.dataTransfer.types).includes('Files')
 }
@@ -71,8 +79,8 @@ export function useComposerImages({ shortName }: UseComposerImagesOptions) {
       return
     }
 
-    const imageFiles = files.filter((file) => supportedImageTypes.has(file.type.toLowerCase()))
-    const otherFiles = files.filter((file) => !supportedImageTypes.has(file.type.toLowerCase()))
+    const imageFiles = files.filter(isComposerImage)
+    const otherFiles = files.filter((file) => !isComposerImage(file))
     if (otherFiles.length > 0) {
       const added = otherFiles.map((file, index): ComposerUnsupportedFile => ({
         id: crypto.randomUUID(),
@@ -103,9 +111,7 @@ export function useComposerImages({ shortName }: UseComposerImagesOptions) {
         id: crypto.randomUUID(),
         name: file.name || t('composer.images.fallbackImageName', { index: index + 1 }),
         size: file.size,
-        type: 'image',
-        mimeType: file.type.toLowerCase(),
-        data: base64FromBuffer(await file.arrayBuffer()),
+        ...await readPromptImage(file),
       })))
       if (!mountedRef.current) return
       const next = [...imagesRef.current, ...added]

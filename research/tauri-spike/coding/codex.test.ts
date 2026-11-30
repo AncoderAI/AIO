@@ -25,6 +25,7 @@ const fakeServer = [
   "  } else if (frame.method === 'initialized') {",
   "  } else if (frame.method === 'thread/start') {",
   "    appendFileSync('events.log', 'thread/start\n')",
+  "    if (frame.params.model) appendFileSync('events.log', 'model:' + frame.params.model + '\n')",
   "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== 'workspace-write') process.exit(10)",
   "    send({ id: frame.id, result: { thread: { id: 'thread-new' } } })",
   "  } else if (frame.method === 'thread/resume') {",
@@ -34,6 +35,7 @@ const fakeServer = [
   "  } else if (frame.method === 'turn/start') {",
   "    appendFileSync('events.log', 'turn/start\n')",
   "    prompt = frame.params.input[0].text",
+  "    if (prompt === 'image-input' && (frame.params.input[1]?.type !== 'image' || frame.params.input[1]?.url !== 'data:image/png;base64,iVBORw0KGgo=')) process.exit(18)",
   "    threadId = frame.params.threadId",
   "    const policy = frame.params.sandboxPolicy",
   "    if (frame.params.approvalPolicy !== 'never' || policy.networkAccess !== false) process.exit(12)",
@@ -99,6 +101,7 @@ async function fixture(): Promise<{ cwd: string; executable: string }> {
     .replaceAll("'initialize" + String.fromCharCode(10) + "'", "'initialize' + String.fromCharCode(10)")
     .replaceAll("'bot-environment" + String.fromCharCode(10) + "'", "'bot-environment' + String.fromCharCode(10)")
     .replaceAll("'thread/start" + String.fromCharCode(10) + "'", "'thread/start' + String.fromCharCode(10)")
+    .replaceAll("'model:' + frame.params.model + '" + String.fromCharCode(10) + "'", "'model:' + frame.params.model + String.fromCharCode(10)")
     .replaceAll("'thread/resume" + String.fromCharCode(10) + "'", "'thread/resume' + String.fromCharCode(10)")
     .replaceAll("'turn/start" + String.fromCharCode(10) + "'", "'turn/start' + String.fromCharCode(10)")
   await writeFile(join(cwd, 'app-server'), script, 'utf8')
@@ -149,6 +152,31 @@ describe('Codex app-server adapter', () => {
     expect(receipt).toEqual({ nativeId: 'thread-new', text: 'hello world' })
     expect(deltas).toEqual(['hello ', 'world'])
     expect(progress).toEqual(['connecting', 'waiting', 'reconnecting'])
+  })
+
+  it('sends image inputs through the native app-server protocol', async () => {
+    const { cwd, executable } = await fixture()
+    await expect(runCodex({
+      executable,
+      cwd,
+      prompt: 'image-input',
+      images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
+      signal: new AbortController().signal,
+      onDelta: () => undefined,
+    })).resolves.toMatchObject({ nativeId: 'thread-new' })
+  })
+
+  it('selects the requested model when opening a thread', async () => {
+    const { cwd, executable } = await fixture()
+    await runCodex({
+      executable,
+      cwd,
+      prompt: 'normal',
+      model: 'codex-test-model',
+      signal: new AbortController().signal,
+      onDelta: () => undefined,
+    })
+    expect(await readFile(join(cwd, 'events.log'), 'utf8')).toContain('model:codex-test-model')
   })
 
   it.each([undefined, 'thread-existing'])('sets the project-only write policy on a Bot turn with resume %s', async (nativeId) => {

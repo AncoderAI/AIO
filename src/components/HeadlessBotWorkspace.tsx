@@ -1,5 +1,5 @@
-import { Square, Send } from 'lucide-react'
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { Square, Send, X } from 'lucide-react'
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import type { BotChoice } from './BotSelector'
 import { MarkdownText } from './MarkdownText'
 import { IconButton } from './ui'
@@ -7,21 +7,46 @@ import { errorMessage } from '@/lib/errors'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
-import type { HeadlessJob, HeadlessSession, HeadlessTask, MessageEnterAction } from '@/types/api'
+import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
+import type { HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
 import './HeadlessBotWorkspace.css'
 
 interface HeadlessBotMessage {
   role: 'user' | 'assistant'
   text: string
+  images?: DraftImage[]
+}
+
+interface DraftImage {
+  id: string
+  file: File
+  name: string
+}
+
+function ImagePreview({ image, onRemove }: { image: DraftImage; onRemove?(): void }) {
+  const { t } = useI18n()
+  const [url, setUrl] = useState('')
+  useEffect(() => {
+    if (typeof URL.createObjectURL !== 'function') return
+    const preview = URL.createObjectURL(image.file)
+    setUrl(preview)
+    return () => URL.revokeObjectURL(preview)
+  }, [image.file])
+  return <span className="headless-image-preview" title={image.name}>
+    {url ? <img src={url} alt={image.name} /> : <span>{image.name}</span>}
+    {onRemove ? <IconButton size="small" label={t('composer.attachments.removeNamed', { name: image.name })} onClick={onRemove}><X size={12} /></IconButton> : null}
+  </span>
 }
 
 interface QueuedMessage {
   id: number
   text: string
+  images?: DraftImage[]
 }
 
 interface HeadlessBotScope {
   draft: string
+  images?: DraftImage[]
   messages: HeadlessBotMessage[]
   resume?: string
   job?: HeadlessJob
@@ -102,7 +127,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     aria: 'Headless coding workspace', select: 'Select a coding agent.', empty: `Send a task to ${providerName}.`, noProject: 'Open a project first.',
     unavailable: `${providerName} is unavailable.`, placeholder: `Ask ${providerName}…`, failed: 'The headless task failed.',
   }
-  const hasDraft = Boolean(scope?.draft.trim())
+  const hasDraft = Boolean(scope?.draft.trim() || scope?.images?.length)
   const queuedCount = scope?.queued?.length ?? 0
   const canContinue = !initialSession || Boolean(scope?.resume)
   const canSend = Boolean(key && available && canContinue && window.prime?.headless?.run)
@@ -112,24 +137,52 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     setScopes((current) => ({ ...current, [target]: change(current[target] ?? { draft: '', messages: [] }) }))
   }
 
+  const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!key || !canSend) return
+    const itemFiles = Array.from(event.clipboardData.items ?? []).flatMap((item) => {
+      const file = item.kind === 'file' ? item.getAsFile() : null
+      return file ? [file] : []
+    })
+    const files = (itemFiles.length ? itemFiles : Array.from(event.clipboardData.files ?? [])).filter((file) => /^image\//i.test(file.type))
+    if (!files.length) return
+    if (!event.clipboardData.getData('text/plain')) event.preventDefault()
+    const incoming = files.map((file, index) => ({
+      id: crypto.randomUUID(), file, name: file.name || t('composer.images.fallbackImageName', { index: index + 1 }),
+    }))
+    patch(key, (current) => {
+      const images = [...(current.images ?? []), ...incoming]
+      const unsupported = incoming.find(({ file }) => !isComposerImage(file))
+      if (unsupported) return { ...current, error: t('composer.attachment.unsupportedSingle', { name: unsupported.name }) }
+      if (images.length > MAX_COMPOSER_FILE_COUNT) return { ...current, error: t('composer.images.tooManyFiles', { max: MAX_COMPOSER_FILE_COUNT }) }
+      if (images.reduce((size, image) => size + image.file.size, 0) > MAX_COMPOSER_IMAGE_SOURCE_BYTES) {
+        return { ...current, error: t('composer.images.tooLarge') }
+      }
+      return { ...current, images, error: undefined }
+    })
+  }
+
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (!key || !canSubmit) return
     const id = ++queueSequence.current
     patch(key, (current) => {
-      const prompt = current.draft.trim()
-      if (!prompt) return { ...current, queuePaused: false }
+      const images = current.images
+      const text = current.draft.trim() || (images?.length ? t('composer.images.describe') : '')
+      if (!text) return { ...current, queuePaused: false }
       const queued = current.queued ?? []
+      const message = { id, text, images }
       return {
         ...current,
         draft: '',
-        queued: current.error ? [{ id, text: prompt }, ...queued] : [...queued, { id, text: prompt }],
+        images: undefined,
+        queued: current.error && !images?.length ? [message, ...queued] : [...queued, message],
         queuePaused: false,
       }
     })
   }
 
-  const startTurn = useStableCallback(async (prompt: string) => {
+  const startTurn = useStableCallback(async (message: QueuedMessage) => {
+    const prompt = message.text
     if (!key || !projectId || !cwd || choice === 'none' || inFlight.current.has(key)) return
     inFlight.current.add(key)
     let admitted = false
@@ -139,19 +192,25 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       job: undefined,
       processing: true,
       error: undefined,
-      messages: [...current.messages, { role: 'user', text: prompt }, { role: 'assistant', text: '' }],
+      messages: [...current.messages, { role: 'user', text: prompt, images: message.images }, { role: 'assistant', text: '' }],
     }))
     try {
       const run = window.prime?.headless?.run
       if (!run) throw new Error(role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable)
-      const task = await run({
+      const images = await Promise.all((message.images ?? []).map(({ file }) => readPromptImage(file)))
+      const options: HeadlessStartOptions = {
+        ...(images.length ? { images } : {}),
         pluginId: choice,
         projectId,
         cwd,
         prompt,
         resume: scope?.resume,
-        ...(role === 'bot' ? { role: 'bot' as const } : {}),
-      }, (job) => {
+        ...(role === 'bot' ? { role: 'bot' } : {}),
+      }
+      if (images.length && new TextEncoder().encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, channel: 'headless:start', args: [options] })).byteLength >= 2 * 1024 * 1024) {
+        throw new Error(t('composer.attachment.tooLarge'))
+      }
+      const task = await run(options, (job) => {
         if (job.status !== 'running') return
         patch(key, (current) => ({
           ...current,
@@ -181,7 +240,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       pendingCancels.current.delete(key)
       patch(key, (current) => ({
         ...current,
-        draft: admitted ? current.draft : current.draft ? `${prompt}\n${current.draft}` : prompt,
+        draft: admitted || message.images?.length ? current.draft : current.draft ? `${prompt}\n${current.draft}` : prompt,
+        queued: !admitted && message.images?.length ? [message, ...(current.queued ?? [])] : current.queued,
         messages: admitted ? current.messages : current.messages.slice(0, -2),
         error: errorMessage(error),
         job: undefined,
@@ -196,7 +256,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
 
   const nextMessage = scope?.queued?.[0]
   useEffect(() => {
-    if (canSend && !busy && !scope?.queuePaused && scope?.supplementing === undefined && nextMessage) void startTurn(nextMessage.text)
+    if (canSend && !busy && !scope?.queuePaused && scope?.supplementing === undefined && nextMessage) void startTurn(nextMessage)
   }, [canSend, busy, key, nextMessage, scope?.queuePaused, scope?.supplementing, startTurn])
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -236,7 +296,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         supplementError: undefined,
       }
     }
-    const task = busy && supportsSupplement ? tasks.current.get(key) : undefined
+    const task = busy && supportsSupplement && !message.images?.length ? tasks.current.get(key) : undefined
     const headless = window.prime?.headless
     if (!task || !headless?.steer) {
       patch(key, promote)
@@ -271,6 +331,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     <div className="headless-bot-workspace__messages scroll-area" aria-live="polite">
       {displayedMessages.map((message, index) => <article className={`headless-bot-message is-${message.role}`} key={`${message.role}:${index}`}>
         <strong>{message.role === 'user' ? t('headlessBot.you') : providerName}</strong>
+        {message.images?.length ? <div className="headless-image-strip">{message.images.map((image) => <ImagePreview key={image.id} image={image} />)}</div> : null}
         {message.role === 'assistant' ? <MarkdownText text={message.text} streaming={running && index === displayedMessages.length - 1} /> : <p>{message.text}</p>}
       </article>)}
       {showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot') ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
@@ -283,8 +344,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           <span className="composer-queue__text" title={message.text}>{message.text}</span>
           <button type="button" className="button button--compact" disabled={!canSend || scope?.supplementing !== undefined}
             aria-label={t('composer.queue.sendNowAria', { text: message.text })}
-            title={busy ? t(supportsSupplement ? 'headlessBot.supplementHint' : 'headlessBot.sendNextHint') : t('headlessBot.sendNow')}
+            title={busy ? t(supportsSupplement && !message.images?.length ? 'headlessBot.supplementHint' : 'headlessBot.sendNextHint') : t('headlessBot.sendNow')}
             onClick={() => void sendNow(message)}>{t('headlessBot.sendNow')}</button>
+          {message.images?.length ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
+            if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== message.id) }))
+          }}><X size={12} /></IconButton> : null}
         </li>)}
       </ol>
     </section> : null}
@@ -293,7 +357,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {!projectId || !cwd ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.noProject') : ordinaryCopy.noProject}</p> : null}
       {!available && choice !== 'none' ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable}</p> : null}
       {!canContinue ? <p className="headless-bot-workspace__hint">{locale === 'zh-CN' ? '此会话未保存续接点。' : 'This session has no saved continuation point.'}</p> : null}
+      {scope?.images?.length ? <div className="headless-image-strip" aria-label={t('composer.attachments.aria')}>
+        {scope.images.map((image) => <ImagePreview key={image.id} image={image} onRemove={() => {
+          if (key) patch(key, (current) => ({ ...current, images: current.images?.filter(({ id }) => id !== image.id), error: undefined }))
+        }} />)}
+      </div> : null}
       <textarea
+        onPaste={pasteImages}
         onMouseDown={preserveSelectionForRightClickPaste}
         onContextMenu={pasteIntoTextarea}
         data-testid="headless-bot-input"

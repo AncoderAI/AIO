@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
 
-import type { AgentWorktreeRecord, HeadlessStartOptions, TerminalAgent } from '../../src/types/api'
+import type { AgentWorktreeRecord, HeadlessStartOptions, PromptImage, TerminalAgent } from '../../src/types/api'
 import { isRecord } from '../../electron/main/validation'
+import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 
 export interface PendingHeadlessWorktreeTurn {
   worktreeId: string
@@ -12,6 +13,8 @@ export interface PendingHeadlessWorktreeTurn {
   pluginId: TerminalAgent
   role?: 'bot'
   prompt: string
+  model?: string
+  images?: PromptImage[]
   resume?: string
   createdAt: string
   updatedAt: string
@@ -21,8 +24,15 @@ export interface PendingHeadlessWorktreeTurn {
 
 interface RecoveryState { version: 1; pending: PendingHeadlessWorktreeTurn[] }
 
+function recoveryImages(value: unknown): PromptImage[] | undefined | null {
+  try { return validatePromptImages(value) }
+  catch { return null }
+}
+
 function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
+  const images = isRecord(value) ? recoveryImages(value.images) : null
   if (!isRecord(value)
+    || images === null
     || typeof value.worktreeId !== 'string'
     || typeof value.projectId !== 'string'
     || typeof value.cwd !== 'string' || !isAbsolute(value.cwd)
@@ -38,6 +48,8 @@ function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
     pluginId: value.pluginId,
     role: value.role,
     prompt: value.prompt,
+    model: typeof value.model === 'string' ? value.model : undefined,
+    images,
     resume: typeof value.resume === 'string' ? value.resume : undefined,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
@@ -87,6 +99,8 @@ export class HeadlessWorktreeRecovery {
       pluginId: options.pluginId,
       role: options.role,
       prompt: options.prompt,
+      model: options.model,
+      images: options.images,
       resume: options.resume,
       createdAt: now,
       updatedAt: now,

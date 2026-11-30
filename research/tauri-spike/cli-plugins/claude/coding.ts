@@ -57,7 +57,7 @@ function validateTurn(turn: CodingTurn): void {
   }
 }
 
-async function commandArgs(nativeId?: string, bot = false): Promise<string[]> {
+async function commandArgs(nativeId?: string, bot = false, model?: string): Promise<string[]> {
   const tools = bot ? 'Read,Glob,Grep,Edit,Write,Bash' : 'Read,Glob,Grep,Edit,Write'
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
@@ -68,6 +68,7 @@ async function commandArgs(nativeId?: string, bot = false): Promise<string[]> {
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     '--disable-slash-commands',
   ]
+  if (model) args.push('--model', model)
   const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
   if (isAbsolute(configDir)) {
     const settings = join(configDir, 'settings.json')
@@ -201,6 +202,7 @@ class ClaudeConnection {
   private constructor(
     readonly executable: string,
     readonly cwd: string,
+    readonly model: string | undefined,
     private readonly child: ChildProcessWithoutNullStreams,
   ) {
     child.stdout.on('data', (chunk: Buffer) => this.read(chunk))
@@ -220,7 +222,7 @@ class ClaudeConnection {
   }
 
   static async start(turn: CodingTurn, onLaunch?: CodingCliLaunchObserver): Promise<ClaudeConnection> {
-    const args = await commandArgs(turn.nativeId, Boolean(turn.environment?.AIO_BOT_CAPABILITY))
+    const args = await commandArgs(turn.nativeId, Boolean(turn.environment?.AIO_BOT_CAPABILITY), turn.model)
     if (turn.signal.aborted) throw abortError()
     turn.onProgress?.('connecting')
     const child = spawn(turn.executable, args, {
@@ -233,7 +235,7 @@ class ClaudeConnection {
       child.once('spawn', onSpawn)
       child.once('error', onError)
     })
-    const connection = new ClaudeConnection(turn.executable, turn.cwd, child)
+    const connection = new ClaudeConnection(turn.executable, turn.cwd, turn.model, child)
     try {
       await onLaunch?.({ agent: 'claude', cwd: turn.cwd })
       return connection
@@ -276,7 +278,12 @@ class ClaudeConnection {
     const frame = {
       type: 'user', uuid: randomUUID(), session_id: this._sessionId ?? turn.nativeId ?? '',
       parent_tool_use_id: null,
-      message: { role: 'user', content: [{ type: 'text', text: turn.prompt }] },
+      message: { role: 'user', content: [
+        { type: 'text', text: turn.prompt },
+        ...(turn.images ?? []).map((image) => ({
+          type: 'image', source: { type: 'base64', media_type: image.mimeType.toLowerCase(), data: image.data },
+        })),
+      ] },
     }
     this.child.stdin.write(JSON.stringify(frame) + '\n', (error) => { if (error) this.fail(error) })
     return completion
@@ -423,7 +430,10 @@ export function createClaudeRunner(options: { onLaunch?: CodingCliLaunchObserver
       if (key && connection) {
         clearTimeout(sessions.get(key)!.timer)
         sessions.delete(key)
-        if (!connection.alive) connection = undefined
+        if (!connection.alive || connection.model !== turn.model) {
+          await connection.close()
+          connection = undefined
+        }
       }
       if (!connection) {
         const idle = [...sessions.entries()]
