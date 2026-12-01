@@ -40,7 +40,6 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024
 const MAX_STDERR_CHARS = 8 * 1024
 const STARTUP_TIMEOUT_MS = 30_000
 const REQUEST_TIMEOUT_MS = 30_000
-const TURN_TIMEOUT_MS = 30 * 60_000
 const HOT_RUNTIME_IDLE_MS = 10 * 60_000
 const MAX_HOT_RUNTIMES = 6
 
@@ -226,7 +225,6 @@ class CodexRpcClient {
   private turnCompletion?: {
     resolve(value: CodingReceipt): void
     reject(error: Error): void
-    timer: ReturnType<typeof setTimeout>
   }
   private terminalError?: Error
   private disposed = false
@@ -348,11 +346,7 @@ class CodexRpcClient {
       throw new CodexAdapterError('aborted', 'Codex turn cancelled: ' + abortMessage(turn.signal))
     }
     const completion = new Promise<CodingReceipt>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.interrupt()
-        reject(new CodexAdapterError('turn-failed', 'Timed out waiting for Codex'))
-      }, TURN_TIMEOUT_MS)
-      this.turnCompletion = { resolve, reject, timer }
+      this.turnCompletion = { resolve, reject }
     })
     turn.onSteerReady?.(async (text) => {
       if (this.activeTurn !== turn || !this.turnCompletion || turn.signal.aborted) return false
@@ -398,7 +392,6 @@ class CodexRpcClient {
     }
     this.pending.clear()
     if (this.turnCompletion) {
-      clearTimeout(this.turnCompletion.timer)
       this.turnCompletion.reject(new CodexAdapterError('process-exit', 'Codex app-server is stopping'))
       this.turnCompletion = undefined
     }
@@ -610,7 +603,6 @@ class CodexRpcClient {
     if (this.threadId && params?.threadId !== this.threadId) return
     if (this.turnId && completedTurn?.id !== this.turnId) return
     this.turnCompletion = undefined
-    clearTimeout(completion.timer)
     const status = completedTurn?.status
     if (status !== 'completed') {
       const error = completedTurn?.error as Record<string, unknown> | undefined
@@ -653,7 +645,6 @@ class CodexRpcClient {
     }
     this.pending.clear()
     if (this.turnCompletion) {
-      clearTimeout(this.turnCompletion.timer)
       this.turnCompletion.reject(error)
       this.turnCompletion = undefined
     }
@@ -671,7 +662,6 @@ class CodexRpcClient {
 
   private failTurn(error: Error): void {
     if (!this.turnCompletion) return
-    clearTimeout(this.turnCompletion.timer)
     this.turnCompletion.reject(error)
     this.turnCompletion = undefined
   }

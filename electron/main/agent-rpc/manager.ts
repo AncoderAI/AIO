@@ -422,12 +422,15 @@ export class AgentRpcManager {
    * event listener is attached before the prompt is sent, observes that retry
    * lifecycle, and is always removed before this method settles.
    */
-  async runPromptWithOutcome(runtimeId: unknown, messageValue: unknown, timeoutMs = 30 * 60_000): Promise<PromptExecutionOutcome> {
+  async runPromptWithOutcome(runtimeId: unknown, messageValue: unknown, timeoutMs?: number): Promise<PromptExecutionOutcome> {
     const id = requireId(runtimeId, 'runtimeId')
     const message = requireString(messageValue, 'message', { min: 1, max: 1024 * 1024 })
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 60 * 60_000) throw new TypeError('Invalid scheduled run timeout')
+    if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 60 * 60_000)) {
+      throw new TypeError('Invalid scheduled run timeout')
+    }
     const runtime = this.requireRuntime(id)
     const startedAt = Date.now()
+    const deadline = timeoutMs === undefined ? undefined : startedAt + timeoutMs
     let observedBusy = runtime.snapshot().isStreaming || runtime.snapshot().isCompacting === true
     let retryPending = false
     let retryFailed = false
@@ -525,8 +528,7 @@ export class AgentRpcManager {
       for (;;) {
         if (immediate) return withSubagentTraces(immediate)
         if (this.closed) return withSubagentTraces({ kind: 'cancelled', message: 'Agent manager is shutting down', runtime: runtime.snapshot() })
-        const elapsedMs = Date.now() - startedAt
-        if (elapsedMs >= timeoutMs) {
+        if (deadline !== undefined && Date.now() >= deadline) {
           try { await runtime.command({ type: 'abort' }) } catch { /* timeout remains authoritative */ }
           return withSubagentTraces({ kind: 'timeout', message: 'Scheduled run timed out', runtime: runtime.snapshot() })
         }
@@ -553,7 +555,7 @@ export class AgentRpcManager {
           && (observedBusy || Date.now() - startedAt >= PROMPT_IDLE_GRACE_MS)) {
           return withSubagentTraces({ kind: 'success', runtime: current })
         }
-        await waitForPromptPoll(Math.min(PROMPT_POLL_MS, Math.max(1, timeoutMs - elapsedMs)))
+        await waitForPromptPoll(deadline === undefined ? PROMPT_POLL_MS : Math.min(PROMPT_POLL_MS, Math.max(1, deadline - Date.now())))
       }
     } finally {
       unsubscribe()
@@ -561,7 +563,7 @@ export class AgentRpcManager {
   }
 
   /** Legacy throwing API retained for the existing long-run service and IPC callers. */
-  async runPromptToCompletion(runtimeId: unknown, messageValue: unknown, timeoutMs = 30 * 60_000): Promise<RuntimeInfo> {
+  async runPromptToCompletion(runtimeId: unknown, messageValue: unknown, timeoutMs?: number): Promise<RuntimeInfo> {
     const outcome = await this.runPromptWithOutcome(runtimeId, messageValue, timeoutMs)
     if (outcome.kind === 'success' && outcome.runtime) return outcome.runtime
     throw new Error(outcome.message ?? `Scheduled run ended with ${outcome.kind}`)

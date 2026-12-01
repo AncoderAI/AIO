@@ -8,7 +8,6 @@ import { safeChildEnvironment } from '../../../../electron/main/process-utils'
 import { isRecord } from '../../../../electron/main/validation'
 import { MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../src/lib/coding-activities'
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
-import { CLAUDE_TURN_TIMEOUT_MESSAGE } from '../../../../src/lib/errors'
 import type { CodingCommandActivity, CodingToolActivity } from '../../../../src/types/coding'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
 
@@ -18,7 +17,6 @@ const MAX_STDERR_BYTES = 1024 * 1024
 const MAX_LINE_BYTES = 8 * 1024 * 1024
 const MAX_CONNECTIONS = 4
 const IDLE_TTL_MS = 2 * 60_000
-const TURN_TIMEOUT_MS = 30 * 60_000
 const NATIVE_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/
 
 interface ClaudeMessage {
@@ -43,7 +41,6 @@ interface ActiveTurn {
   pendingResults: number
   resolve(receipt: CodingReceipt): void
   reject(error: Error): void
-  timer: ReturnType<typeof setTimeout>
 }
 
 function abortError(): Error {
@@ -272,11 +269,9 @@ class ClaudeConnection {
     this.stderrText = ''
     turn.onProgress?.('waiting')
     const completion = new Promise<CodingReceipt>((resolveReceipt, reject) => {
-      const timer = setTimeout(() => this.fail(new Error(CLAUDE_TURN_TIMEOUT_MESSAGE)), TURN_TIMEOUT_MS)
-      timer.unref()
       this.current = {
         turn, output: new ClaudeText(turn.onDelta), tools: new Map(), resultError: '', resultFailed: false, pendingResults: 1,
-        resolve: resolveReceipt, reject, timer,
+        resolve: resolveReceipt, reject,
       }
     })
     turn.onSteerReady?.((text) => this.steer(text))
@@ -352,7 +347,10 @@ class ClaudeConnection {
     if (typeof message.session_id === 'string') {
       if (!NATIVE_ID_PATTERN.test(message.session_id)) throw new Error('Claude Code emitted an invalid session ID')
       if (this._sessionId && this._sessionId !== message.session_id) throw new Error('Claude Code changed session identity')
-      this._sessionId = message.session_id
+      if (!this._sessionId) {
+        this._sessionId = message.session_id
+        this.current?.turn.onNativeSession?.(message.session_id)
+      }
     }
     const active = this.current
     if (!active) return
@@ -407,7 +405,6 @@ class ClaudeConnection {
   private complete(active: ActiveTurn): void {
     if (this.current !== active) return
     this.current = undefined
-    clearTimeout(active.timer)
     active.turn.signal.removeEventListener('abort', this.cancel)
     this.lastUsed = Date.now()
     const text = active.output.finish(active.resultText ?? '')
@@ -421,7 +418,6 @@ class ClaudeConnection {
     const active = this.current
     if (!active) return
     this.current = undefined
-    clearTimeout(active.timer)
     active.turn.signal.removeEventListener('abort', this.cancel)
     active.reject(active.turn.signal.aborted ? abortError() : error instanceof Error ? error : new Error(String(error)))
   }

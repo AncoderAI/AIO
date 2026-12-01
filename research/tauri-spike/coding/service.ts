@@ -404,10 +404,22 @@ export class CodingCliService {
     const answer = session.messages[session.messages.length - 1]
     let answerBytes = Buffer.byteLength(answer.text)
     let isolatedPool: CodingHeadlessRunnerPool | undefined
+    const rememberNativeId = (nativeId: string): boolean => {
+      if (!nativeId || nativeId.length > 128 || (session.nativeId && session.nativeId !== nativeId)) {
+        throw new Error('The CLI returned an unexpected session identity')
+      }
+      if (session.nativeId === nativeId) return false
+      session.nativeId = nativeId
+      return true
+    }
     try {
       if (environment) isolatedPool = await this.createIsolatedRunner(session.provider)
       const receipt = await (isolatedPool?.run ?? this.run[session.provider])({
         executable, cwd: session.cwd, prompt, images, model, nativeId: session.nativeId, role: session.role, signal, environment,
+        onNativeSession: (nativeId) => {
+          // The final save retries a failed checkpoint and records the turn outcome.
+          if (rememberNativeId(nativeId)) void this.persist().catch(() => undefined)
+        },
         onSteerReady: (send) => { if (turn) turn.steer = send },
         onProgress: (phase) => {
           if (signal.aborted || session.progress === phase) return
@@ -442,10 +454,7 @@ export class CodingCliService {
           this.queueActivity(session, messageIndex, update)
         },
       })
-      if (!receipt.nativeId || receipt.nativeId.length > 128 || (session.nativeId && session.nativeId !== receipt.nativeId)) {
-        throw new Error('The CLI returned an unexpected session identity')
-      }
-      session.nativeId = receipt.nativeId
+      rememberNativeId(receipt.nativeId)
       if (receipt.text && Buffer.byteLength(receipt.text) > MAX_MESSAGE_BYTES) {
         throw new Error('Assistant reply exceeds the 8 MiB message limit')
       }

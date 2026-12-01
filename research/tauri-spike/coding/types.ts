@@ -11,8 +11,8 @@ export interface CodingTurn {
   role?: 'bot'
   /** Trusted, same-process-only environment additions for an isolated run. */
   environment?: NodeJS.ProcessEnv
-  /** Canonical project directories explicitly referenced in a read-only turn. */
   signal: AbortSignal
+  onNativeSession?(nativeId: string): void
   onDelta(text: string): void
   /** Reasoning and command execution updates for providers that expose them. */
   onActivity?(update: CodingActivityUpdate): void

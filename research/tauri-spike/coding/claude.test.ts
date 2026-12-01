@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { createClaudeRunner, runClaude } from './claude'
+import { CodingCliService } from './service'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
 const start = vi.mocked(spawn)
@@ -42,10 +43,57 @@ function fakeClaude(frames: (turn: number) => unknown[]) {
     setImmediate(() => child.emit('spawn'))
     return child as unknown as ReturnType<typeof spawn>
   })
-  return { input: () => input }
+  return {
+    input: () => input,
+    exit: (code: number) => {
+      child.exitCode = code
+      child.emit('close', code, null)
+    },
+  }
 }
 
 beforeEach(() => start.mockReset())
+
+it('keeps a long Claude Bot turn running and resumes it after an interrupted turn', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'aio-claude-resume-'))
+  const file = join(cwd, 'coding-sessions.json')
+  const makeService = () => new CodingCliService(file, async () => cwd, () => undefined, async () => process.execPath)
+  const trusted = { role: 'bot' as const, environment: { AIO_BOT_CAPABILITY: 'fixture' } }
+  try {
+    const fixture = fakeClaude(() => [
+      { type: 'system', subtype: 'init', session_id: sessionId },
+      { type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text: 'Partial reply' }] } },
+    ])
+    const service = makeService()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const first = await service.send({ provider: 'claude', cwd, prompt: 'Start' }, undefined, undefined, trusted)
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ status: 'running', nativeId: sessionId })
+    })
+    await vi.advanceTimersByTimeAsync(31 * 60_000)
+    fixture.exit(1)
+    vi.useRealTimers()
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({
+        status: 'failed', nativeId: sessionId, error: expect.stringContaining('Claude Code exited (1)'),
+        messages: [expect.anything(), expect.objectContaining({ text: 'Partial reply' })],
+      })
+    })
+
+    fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'Continued' }])
+    const reopened = makeService()
+    const next = await reopened.send({ provider: 'claude', cwd, prompt: 'Continue', sessionId: first.id }, undefined, undefined, trusted)
+    expect(next.id).toBe(first.id)
+    await vi.waitFor(async () => {
+      expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ status: 'idle', nativeId: sessionId })
+    })
+    const args = start.mock.calls[1][1] as string[]
+    expect(args.slice(args.indexOf('--resume'), args.indexOf('--resume') + 2)).toEqual(['--resume', sessionId])
+  } finally {
+    vi.useRealTimers()
+    await rm(cwd, { recursive: true, force: true })
+  }
+})
 
 it('gives ordinary Claude full file access and loads user settings for login', async () => {
   const configDir = await mkdtemp(join(tmpdir(), 'aio-claude-settings-'))
