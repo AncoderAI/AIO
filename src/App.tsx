@@ -641,6 +641,7 @@ export default function App() {
     openBrowserAction()
   }, [openBrowserAction])
   const openChanges = useCallback(() => {
+    setFilesOpen(false)
     setGitGraphMounted(true)
     setGitGraphOpen(true)
     setView('session')
@@ -1338,7 +1339,13 @@ export default function App() {
     }}>
     <div className="sidebar-rail" onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
       <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
-      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => { setFilesPaneMounted(true); setFilesOpen(!filesOpen) }}>
+      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => {
+        if (!filesOpen) {
+          setGitGraphOpen(false)
+          setFilesPaneMounted(true)
+        }
+        setFilesOpen(!filesOpen)
+      }}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
           <g data-folder-level="1"><path d="M8.5 14H4a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 4 3.5h3l1.7 1.7H13a1.5 1.5 0 0 1 1.5 1.5v3.4" /></g>
           <g data-folder-level="2">
