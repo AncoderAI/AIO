@@ -127,7 +127,9 @@ export class AgentWorktreeManager {
     const worktrees = await listGitWorktrees(owner.cwd)
     const current = worktrees.filter((item) => contains(item.path, owner.cwd)).sort((left, right) => right.path.length - left.path.length)[0]
     if (!current) throw new Error('The current project is not a linked Git worktree')
-    if (!/^[0-9a-f]{40,64}$/i.test(current.head)) throw new Error('The current project has no committed HEAD')
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(current.head) || /^0+$/.test(current.head)) {
+      throw new Error('This branch has no commits. Create the first commit in the project checkout before starting a Worktree session.')
+    }
     const id = randomUUID()
     const descriptor = `${input.agent}${input.role === 'bot' ? '-bot' : ''}-${id.slice(0, 8)}`
     const branch = `aio/session/${descriptor}`
