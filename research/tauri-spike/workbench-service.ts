@@ -576,6 +576,11 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'projects:list-files': return listProjectFiles(context, first)
     case 'projects:list-directory': return listProjectDirectory(context, first, second)
+    case 'projects:preview-html': {
+      const path = await authorizedCwd(context, requireString(first, 'HTML file', { min: 1, max: 4096 }))
+      if (!/\.html?$/i.test(path) || !(await stat(path)).isFile()) throw new TypeError('Select an HTML file in the project')
+      return path
+    }
     case 'projects:open-code-file': return context.codeReader.openCodeFile(first, second)
     case 'projects:read-code-lines': return context.codeReader.readCodeLines(first, second, third)
     case 'projects:read-code-text': return context.codeReader.readCodeText(first)

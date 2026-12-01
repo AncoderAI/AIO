@@ -925,6 +925,7 @@ export interface PrimeWorkApi {
     onChanged(callback: (state: AppUpdateState) => void): () => void
   }
   projects: {
+    previewHtml?(path: string): Promise<void>
     list(harness?: HarnessId): Promise<ProjectRecord[]>
     listInitial?(harness?: HarnessId, currentOnly?: boolean, recentLimit?: number): Promise<ProjectRecord[]>
     listFiles(root: string, harness?: HarnessId): Promise<ProjectFileListing>

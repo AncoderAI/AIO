@@ -59,6 +59,28 @@ describe('FilesPanel interactions', () => {
     expect(writeText).toHaveBeenLastCalledWith('/repo/src')
   })
 
+  it('opens HTML from the right-click menu and keeps the action off other entries', async () => {
+    const previewHtml = vi.fn(async () => undefined)
+    await render({
+      previewHtml,
+      listDirectory: vi.fn(async () => ({ entries: [{ path: 'folder.html', type: 'directory' }, { path: 'report.HTML', type: 'file' }, { path: 'README.md', type: 'file' }], skipped: 0, truncated: false })),
+    })
+    const openMenu = async (name: string) => {
+      const row = [...container.querySelectorAll('.file-tree__item')].find((item) => item.textContent?.includes(name))!
+      await act(async () => row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
+    }
+    const previewAction = () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((item) => item.textContent === 'Preview HTML')
+    await openMenu('README.md')
+    expect(previewAction()).toBeUndefined()
+    await openMenu('folder.html')
+    expect(previewAction()).toBeUndefined()
+    await openMenu('report.HTML')
+    await act(async () => previewAction()!.click())
+    expect(previewHtml).toHaveBeenCalledOnce()
+    expect(previewHtml).toHaveBeenCalledWith('/repo/report.HTML')
+    expect(previewAction()).toBeUndefined()
+  })
+
   it('shows filename and content matches above the unchanged file tree from one query', async () => {
     const searchProjectFiles = vi.fn(async () => ({ paths: ['src/match.ts'], truncated: false }))
     const searchProjectCode = vi.fn(async () => ({ matches: [
