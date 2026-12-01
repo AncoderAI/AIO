@@ -8,6 +8,7 @@ import { safeChildEnvironment } from '../../../../electron/main/process-utils'
 import { isRecord } from '../../../../electron/main/validation'
 import { MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../src/lib/coding-activities'
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
+import { CLAUDE_TURN_TIMEOUT_MESSAGE } from '../../../../src/lib/errors'
 import type { CodingCommandActivity, CodingToolActivity } from '../../../../src/types/coding'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
 
@@ -273,7 +274,7 @@ class ClaudeConnection {
     this.stderrText = ''
     turn.onProgress?.('waiting')
     const completion = new Promise<CodingReceipt>((resolveReceipt, reject) => {
-      const timer = setTimeout(() => this.fail(new Error('Claude Code turn timed out')), TURN_TIMEOUT_MS)
+      const timer = setTimeout(() => this.fail(new Error(CLAUDE_TURN_TIMEOUT_MESSAGE)), TURN_TIMEOUT_MS)
       timer.unref()
       this.current = {
         turn, output: new ClaudeText(turn.onDelta), tools: new Map(), resultError: '', resultFailed: false, pendingResults: 1,

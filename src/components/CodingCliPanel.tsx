@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Plus } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
-import { errorMessage } from '@/lib/errors'
+import { CLAUDE_TURN_TIMEOUT_MESSAGE, errorMessage } from '@/lib/errors'
 import type { CodingActivityDelta, CodingAvailability, CodingDelta, CodingProvider, CodingSession } from '@/types/coding'
 import type { CodingCliPluginStatus, TerminalAgent } from '@/types/api'
 import { applyCodingActivityUpdates } from '@/lib/coding-activities'
@@ -368,12 +368,14 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   }
   if (registryMode && !registeredPlugin) return <div className="coding-cli-panel__empty">{picker}</div>
 
+  const timedOut = active?.error === CLAUDE_TURN_TIMEOUT_MESSAGE
+
   return <>
     {renderOmp(provider ? null : picker, !provider)}
     {provider ? <section className="coding-cli-panel" aria-label={providerName}>
       <div className="coding-cli-panel__body">
-        {active || pendingTurn ? <header className="coding-cli-panel__header">
-          {active ? <span role="status" className={'coding-cli-panel__status is-' + active.status}>{active.status === 'running' ? active.progress ? progressLabels[active.progress] : workingText : copy[active.status]}</span>
+        {(active && !timedOut) || pendingTurn ? <header className="coding-cli-panel__header">
+          {active && !timedOut ? <span role="status" className={'coding-cli-panel__status is-' + active.status}>{active.status === 'running' ? active.progress ? progressLabels[active.progress] : workingText : copy[active.status]}</span>
             : pendingTurn ? <span role="status" className="coding-cli-panel__status is-running">{sendingText}</span> : null}
         </header> : null}
         <div className="coding-cli-panel__messages" ref={messagesRef} aria-live="polite" onScroll={(event) => {
@@ -390,7 +392,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
             <article className="coding-cli-message is-user is-pending"><strong>You</strong><p>{pendingTurn.prompt}</p></article>
             <article className="coding-cli-message is-assistant is-streaming"><strong>{pluginName(pendingTurn.provider)}</strong><p /></article>
           </> : null}
-          {active?.error ? <p className="coding-cli-panel__error" role="alert">{active.error}</p> : null}
+          {active?.error && !timedOut ? <p className="coding-cli-panel__error" role="alert">{active.error}</p> : null}
         </div>
       </div>
       <form className="coding-cli-composer" onSubmit={submit}>

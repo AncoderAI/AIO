@@ -78,6 +78,26 @@ describe('HeadlessBotWorkspace', () => {
     expect(event.defaultPrevented).toBe(true)
   }
 
+  it('retains the reply and resumes input silently after a Claude Code turn timeout', async () => {
+    await render()
+    await typeAndSend('Run a long task')
+    const id = 'job-claude-0'
+    await act(async () => pending.get(id)!.result.resolve({
+      id, pluginId: 'claude', role: 'bot', status: 'failed', text: 'Partial reply',
+      error: 'Claude Code turn timed out', resume: 'claude-session',
+    }))
+    expect(container.textContent).toContain('Partial reply')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+
+    await typeAndSend('Continue the task')
+    expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ resume: 'claude-session' }), expect.any(Function))
+    const nextId = 'job-claude-1'
+    await act(async () => pending.get(nextId)!.result.resolve({
+      id: nextId, pluginId: 'claude', role: 'bot', status: 'failed', text: '', error: 'Connection failed',
+    }))
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('Connection failed')
+  })
+
   it('keeps pasted images attached to their project draft and sends an image-only message', async () => {
     await render()
     await pasteImage('first.png')
