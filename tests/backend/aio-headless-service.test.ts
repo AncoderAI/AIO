@@ -16,9 +16,10 @@ describe('headless coding CLI service', () => {
     expect(codingCliAdapter('codex').headless).toMatchObject({ transport: 'coding-service', provider: 'codex' })
   })
 
-  it('delivers OMP text emitted before the startup receipt returns', async () => {
+  it('delivers ordinary OMP progress before the first reply and the startup receipt', async () => {
     const runtime = { runtimeId: 'fast-omp', harness: 'omp', cwd: '/project', isStreaming: true } as const
     const done = new Promise<never>(() => {})
+    const publish = vi.fn()
     const service = new HeadlessService({
       authorize: async (_project, cwd) => cwd,
       requireReady: async () => '/bin/omp',
@@ -26,14 +27,23 @@ describe('headless coding CLI service', () => {
       cancelCoding: vi.fn(),
       startOmp: async (_cwd, _prompt, _images, _model, _resume, _environment, ready) => {
         ready?.(runtime)
+        service.onPluginTextUpdate(runtime.runtimeId, { kind: 'tool', tool: { id: 'read-1', name: 'read', status: 'running' } })
         service.onPluginTextUpdate(runtime.runtimeId, { kind: 'append', text: 'First visible words' })
+        service.onPluginTextUpdate(runtime.runtimeId, { kind: 'complete', text: 'First visible words' })
+        service.onPluginTextUpdate(runtime.runtimeId, { kind: 'tool', tool: { id: 'read-2', name: 'read', status: 'running' } })
+        service.onPluginTextUpdate(runtime.runtimeId, { kind: 'append', text: 'More text' })
+        service.onPluginTextUpdate(runtime.runtimeId, { kind: 'complete', text: 'More text' })
         return { runtime, done }
       },
       cancelOmp: vi.fn(),
-      publish: vi.fn(),
+      publish,
     })
     await expect(service.start({ pluginId: 'omp', projectId: 'project-1', cwd: '/project', prompt: 'task' }))
-      .resolves.toMatchObject({ status: 'running', text: 'First visible words' })
+      .resolves.toMatchObject({ status: 'running', text: 'First visible words\n\nMore text', tools: [
+        { id: 'read-1', name: 'read', status: 'running' },
+        { id: 'read-2', name: 'read', status: 'running', textOffset: 'First visible words'.length },
+      ] })
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({ text: '', tools: [{ id: 'read-1', name: 'read', status: 'running' }] }))
   })
 
   it('scopes starts to the selected project and publishes a resumable completed job', async () => {
@@ -97,6 +107,31 @@ describe('headless coding CLI service', () => {
       pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'too large',
       images: [{ type: 'image', mimeType: 'image/png', data: oversized }],
     })).rejects.toThrow('must not exceed')
+  })
+
+  it('forwards reasoning and command activity to the running job', async () => {
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/codex',
+      startCoding: async () => ({ ...runningSession(), provider: 'codex' }),
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'codex', projectId: 'project-1', cwd: '/project', prompt: 'task' })
+    service.onCodingActivity({
+      id: 'coding-session', provider: 'codex', cwd: '/project', revision: 2, messageIndex: 1,
+      updates: [
+        { type: 'reasoning-delta', id: 'reason-1', delta: 'checking files' },
+        { type: 'upsert', activity: { id: 'command-1', kind: 'command', command: 'npm test', output: '', status: 'running' } },
+        { type: 'command-output', id: 'command-1', delta: 'PASS' },
+      ],
+    })
+    expect(service.get(job.id).activities).toEqual([
+      { id: 'reason-1', kind: 'reasoning', text: 'checking files', status: 'running' },
+      { id: 'command-1', kind: 'command', command: 'npm test', output: 'PASS', status: 'running' },
+    ])
   })
 
   it('passes a provider resume token and cancels only the active job', async () => {

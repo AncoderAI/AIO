@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { Plus } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 import { errorMessage } from '@/lib/errors'
-import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession } from '@/types/coding'
+import type { CodingActivityDelta, CodingAvailability, CodingDelta, CodingProvider, CodingSession } from '@/types/coding'
 import type { CodingCliPluginStatus, TerminalAgent } from '@/types/api'
+import { applyCodingActivityUpdates } from '@/lib/coding-activities'
+import { AssistantReply } from './CodingActivityList'
 import { IconButton, MenuSelect } from './ui'
 
 export type CodingChoice = TerminalAgent
@@ -63,6 +65,14 @@ function isCodingDelta(value: unknown): value is CodingDelta {
     && typeof delta.cwd === 'string' && Number.isSafeInteger(delta.revision)
     && Number.isSafeInteger(delta.messageIndex) && Number.isSafeInteger(delta.offset)
     && typeof delta.chunk === 'string' && delta.chunk.length > 0
+}
+
+function isCodingActivityDelta(value: unknown): value is CodingActivityDelta {
+  if (!value || typeof value !== 'object') return false
+  const delta = value as Partial<CodingActivityDelta>
+  return typeof delta.id === 'string' && (delta.provider === 'claude' || delta.provider === 'codex')
+    && typeof delta.cwd === 'string' && Number.isSafeInteger(delta.revision)
+    && Number.isSafeInteger(delta.messageIndex) && Array.isArray(delta.updates)
 }
 
 export function applyCodingDelta(current: CodingSession[], delta: CodingDelta): { sessions: CodingSession[]; needsRefresh: boolean } {
@@ -217,6 +227,27 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
         }
         return
       }
+      if (payload.event === 'coding:activity' && isCodingActivityDelta(payload.payload)) {
+        const delta = payload.payload
+        setSessions((current) => {
+          const index = current.findIndex((session) => session.id === delta.id)
+          if (index < 0) return current
+          const session = current[index]
+          if (session.provider !== delta.provider || !sameProject(session.cwd, delta.cwd)
+            || delta.revision <= session.revision
+            || delta.messageIndex < 0 || delta.messageIndex >= session.messages.length) return current
+          const message = session.messages[delta.messageIndex]
+          if (message.role !== 'assistant') return current
+          const activities = applyCodingActivityUpdates(message.activities ?? [], delta.updates)
+          if (activities === message.activities) return current
+          const messages = [...session.messages]
+          messages[delta.messageIndex] = { ...message, activities }
+          const sessions = [...current]
+          sessions[index] = { ...session, revision: delta.revision, messages }
+          return sessions
+        })
+        return
+      }
       if (payload.event !== 'coding:changed' || !isCodingSession(payload.payload)) return
       const session = payload.payload
       const pending = pendingTurnRef.current
@@ -350,7 +381,10 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
           followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
         }}>
           {active?.messages.map((message, index) => <article key={active.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active.status === 'running' ? ' is-streaming' : '')}>
-            <strong>{message.role === 'user' ? 'You' : pluginName(selected)}</strong><p>{message.text}</p>
+            <strong>{message.role === 'user' ? 'You' : pluginName(selected)}</strong>
+            {message.role === 'assistant'
+              ? <AssistantReply message={message} streaming={active.status === 'running' && index === active.messages.length - 1} />
+              : <p>{message.text}</p>}
           </article>)}
           {!active && pendingTurn ? <>
             <article className="coding-cli-message is-user is-pending"><strong>You</strong><p>{pendingTurn.prompt}</p></article>

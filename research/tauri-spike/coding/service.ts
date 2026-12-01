@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
-import type { CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
+import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
 import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
 import { validatePromptImages } from '../../../electron/main/agent-rpc/command-schema'
 import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
+import { applyCodingActivityUpdate, finalizeCodingActivities, isCodingActivity, MAX_CODING_ACTIVITIES } from '../../../src/lib/coding-activities'
 import { runProcess } from '../../../electron/main/process-utils'
 import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
 import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
@@ -42,8 +43,15 @@ interface PendingDelta {
   timer?: ReturnType<typeof setTimeout>
 }
 
+interface PendingActivity {
+  session: StoredSession
+  messageIndex: number
+  updates: CodingActivityUpdate[]
+  timer?: ReturnType<typeof setTimeout>
+}
+
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
-export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot' }
+export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot'; referenceDirectories?: readonly string[] }
 export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
 function isProvider(value: unknown): value is CodingProvider {
@@ -98,7 +106,13 @@ export async function detectCodingExecutable(
 
 function snapshot(session: StoredSession): CodingSession {
   const { nativeId: _nativeId, updatedAt: _updatedAt, ...publicSession } = session
-  return { ...publicSession, messages: session.messages.map((message) => ({ ...message })) }
+  return {
+    ...publicSession,
+    messages: session.messages.map(({ activities, ...message }) => ({
+      ...message,
+      ...(activities?.length ? { activities: activities.map((activity) => ({ ...activity })) } : {}),
+    })),
+  }
 }
 
 function storedSession(value: unknown): value is StoredSession {
@@ -115,13 +129,17 @@ function storedSession(value: unknown): value is StoredSession {
     && Array.isArray(value.messages) && value.messages.length <= MAX_MESSAGES_PER_SESSION
     && value.messages.every((message) => isRecord(message)
       && (message.role === 'user' || message.role === 'assistant')
-      && typeof message.text === 'string' && Buffer.byteLength(message.text) <= MAX_MESSAGE_BYTES)
+      && typeof message.text === 'string' && Buffer.byteLength(message.text) <= MAX_MESSAGE_BYTES
+      && (message.activities === undefined || (Array.isArray(message.activities)
+        && message.activities.length <= MAX_CODING_ACTIVITIES
+        && message.activities.every(isCodingActivity))))
 }
 
 export class CodingCliService {
   private readonly sessions = new Map<string, StoredSession>()
   private readonly active = new Map<string, ActiveTurn>()
   private readonly deltas = new Map<string, PendingDelta>()
+  private readonly activityDeltas = new Map<string, PendingActivity>()
   private readonly streamed = new Set<string>()
   private historyFileUpdatedAt = '1970-01-01T00:00:00.000Z'
   private readonly run: Record<CodingProvider, CodingRunner>
@@ -139,6 +157,7 @@ export class CodingCliService {
     private readonly publishDelta: (delta: CodingDelta) => void = () => undefined,
     private readonly onCliLaunch?: CodingCliLaunchObserver,
     private readonly createIsolatedRunner: IsolatedCodingRunnerFactory = (provider) => codingServiceAdapter(provider).headless.createRunner(this.onCliLaunch),
+    private readonly publishActivity: (delta: CodingActivityDelta) => void = () => undefined,
   ) {
     const lazyRunner = (load: () => Promise<CodingHeadlessRunnerPool>): CodingRunner => {
       let loading: Promise<CodingHeadlessRunnerPool> | undefined
@@ -263,9 +282,10 @@ export class CodingCliService {
     if (!session || !await ownsCwd(session.cwd)) return null
     return {
       ...this.historySummary(projectId, session),
-      messages: session.messages.map(({ role, text }) => ({
+      messages: session.messages.map(({ role, text, activities }) => ({
         role,
         text: session.role === 'bot' && role === 'user' ? visibleHeadlessPrompt(text) : text,
+        ...(activities?.length ? { activities: activities.map((activity) => ({ ...activity })) } : {}),
       })),
     }
   }
@@ -307,7 +327,7 @@ export class CodingCliService {
       messages: [
         ...(previous?.messages ?? []),
         { role: 'user', text: prompt },
-        { role: 'assistant', text: '' },
+        { role: 'assistant', text: '', activities: [] },
       ],
     }
     this.sessions.set(id, session)
@@ -321,7 +341,7 @@ export class CodingCliService {
     const controller = new AbortController()
     try { onAdmitted?.(snapshot(session)) } catch { /* Admission observers cannot break an accepted turn. */ }
     this.publish(snapshot(session))
-    const done = Promise.resolve().then(() => this.execute(session, executable, prompt, images, model, controller.signal, trusted?.environment))
+    const done = Promise.resolve().then(() => this.execute(session, executable, prompt, images, model, controller.signal, trusted))
     this.active.set(id, { controller, done, cwd })
     return snapshot(session)
   }
@@ -378,7 +398,8 @@ export class CodingCliService {
     return this.authorizeCwd(path)
   }
 
-  private async execute(session: StoredSession, executable: string, prompt: string, images: import('../../../src/types/api').PromptImage[] | undefined, model: string | undefined, signal: AbortSignal, environment?: NodeJS.ProcessEnv): Promise<void> {
+  private async execute(session: StoredSession, executable: string, prompt: string, images: import('../../../src/types/api').PromptImage[] | undefined, model: string | undefined, signal: AbortSignal, trusted?: TrustedCodingOptions): Promise<void> {
+    const { environment, referenceDirectories } = trusted ?? {}
     const turn = this.active.get(session.id)
     const answer = session.messages[session.messages.length - 1]
     let answerBytes = Buffer.byteLength(answer.text)
@@ -386,11 +407,12 @@ export class CodingCliService {
     try {
       if (environment) isolatedPool = await this.createIsolatedRunner(session.provider)
       const receipt = await (isolatedPool?.run ?? this.run[session.provider])({
-        executable, cwd: session.cwd, prompt, images, model, nativeId: session.nativeId, role: session.role, signal, environment,
+        executable, cwd: session.cwd, prompt, images, model, nativeId: session.nativeId, role: session.role, signal, environment, referenceDirectories,
         onSteerReady: (send) => { if (turn) turn.steer = send },
         onProgress: (phase) => {
           if (signal.aborted || session.progress === phase) return
           this.flushDelta(session.id)
+          this.flushActivity(session.id)
           session.progress = phase
           session.revision += 1
           this.publish(snapshot(session))
@@ -404,6 +426,20 @@ export class CodingCliService {
           answer.text += delta
           answerBytes += deltaBytes
           this.queueDelta(session, session.messages.length - 1, offset, delta)
+        },
+        onActivity: (update) => {
+          if (signal.aborted) return
+          const messageIndex = session.messages.length - 1
+          const message = session.messages[messageIndex]
+          if (message?.role !== 'assistant') return
+          if (update.type === 'upsert') {
+            const activity = update.activity
+            const previous = message.activities?.find(({ id }) => id === activity.id)
+            const textOffset = previous ? previous.textOffset : message.text.length
+            if (textOffset) update = { ...update, activity: { ...activity, textOffset } }
+          }
+          message.activities = applyCodingActivityUpdate(message.activities ?? [], update)
+          this.queueActivity(session, messageIndex, update)
         },
       })
       if (!receipt.nativeId || receipt.nativeId.length > 128 || (session.nativeId && session.nativeId !== receipt.nativeId)) {
@@ -422,6 +458,14 @@ export class CodingCliService {
       await turn?.steerPending?.catch(() => false)
       await isolatedPool?.close().catch(() => undefined)
       this.flushDelta(session.id)
+      this.flushActivity(session.id)
+      if (answer.activities?.length) {
+        const terminal = session.status === 'cancelled' ? 'interrupted'
+          : session.status === 'failed' ? 'failed'
+            : session.status === 'idle' ? 'completed'
+              : undefined
+        if (terminal) answer.activities = finalizeCodingActivities(answer.activities, terminal)
+      }
       this.streamed.delete(session.id)
       delete session.progress
       session.revision += 1
@@ -454,6 +498,40 @@ export class CodingCliService {
       pending.timer = setTimeout(() => this.flushDelta(session.id), DELTA_COALESCE_MS)
       pending.timer.unref?.()
     }
+  }
+
+  private queueActivity(session: StoredSession, messageIndex: number, update: CodingActivityUpdate): void {
+    const pending = this.activityDeltas.get(session.id)
+    if (pending && pending.messageIndex === messageIndex) {
+      pending.updates.push(update)
+      if (!pending.timer) {
+        pending.timer = setTimeout(() => this.flushActivity(session.id), DELTA_COALESCE_MS)
+        pending.timer.unref?.()
+      }
+      return
+    }
+    if (pending) this.flushActivity(session.id)
+    const created: PendingActivity = { session, messageIndex, updates: [update] }
+    created.timer = setTimeout(() => this.flushActivity(session.id), DELTA_COALESCE_MS)
+    created.timer.unref?.()
+    this.activityDeltas.set(session.id, created)
+  }
+
+  private flushActivity(id: string): void {
+    const pending = this.activityDeltas.get(id)
+    if (!pending) return
+    this.activityDeltas.delete(id)
+    if (pending.timer) clearTimeout(pending.timer)
+    pending.session.revision += 1
+    this.publishActivity({
+      id,
+      provider: pending.session.provider,
+      cwd: pending.session.cwd,
+      revision: pending.session.revision,
+      messageIndex: pending.messageIndex,
+      updates: pending.updates,
+      ...(pending.session.role ? { role: pending.session.role } : {}),
+    })
   }
 
   private flushDelta(id: string): void {

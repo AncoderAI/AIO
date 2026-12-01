@@ -4,6 +4,8 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { applyCodingActivityUpdate } from '../../../src/lib/coding-activities'
+import type { CodingActivity } from '../../../src/types/coding'
 import { CodexAdapterError, createCodexRunner, runCodex } from './codex'
 import { CodingCliService } from './service'
 
@@ -49,6 +51,16 @@ const fakeServer = [
   "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
   "    } else if (prompt === 'completed-only') {",
   "      send({ method: 'item/completed', params: { item: { id: 'final-only', type: 'agentMessage', text: 'only final' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
+  "    } else if (prompt === 'activity') {",
+  "      send({ method: 'item/started', params: { item: { id: 'reason-1', type: 'reasoning' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/reasoning/summaryTextDelta', params: { delta: 'Inspecting ', itemId: 'reason-1', summaryIndex: 0, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/reasoning/summaryTextDelta', params: { delta: 'files', itemId: 'reason-1', summaryIndex: 0, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/started', params: { item: { command: 'npm test', id: 'command-1', status: 'inProgress', type: 'commandExecution' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/commandExecution/outputDelta', params: { delta: 'PASS ', itemId: 'command-1', threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/completed', params: { item: { id: 'reason-1', summary: ['Inspecting files'], type: 'reasoning' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/completed', params: { item: { aggregatedOutput: 'PASS ', command: 'npm test', exitCode: 0, id: 'command-1', status: 'completed', type: 'commandExecution' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/completed', params: { item: { id: 'final', type: 'agentMessage', text: 'finished' }, threadId, turnId: 'turn-1' } })",
   "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
   "    } else if (prompt === 'steer') {",
   "      send({ method: 'item/agentMessage/delta', params: { delta: 'before ', itemId: 'active', threadId, turnId: 'turn-1' } })",
@@ -193,6 +205,38 @@ describe('Codex app-server adapter', () => {
     })
     expect(receipt.text).toBe('only final')
     expect(await readFile(join(cwd, 'events.log'), 'utf8')).toContain('bot-environment')
+  })
+
+  it('streams reasoning and command execution instead of only the final answer', async () => {
+    const { cwd, executable } = await fixture()
+    let activities: CodingActivity[] = []
+    const receipt = await runCodex({
+      executable,
+      cwd,
+      prompt: 'activity',
+      signal: new AbortController().signal,
+      onDelta: () => undefined,
+      onActivity: (update) => { activities = applyCodingActivityUpdate(activities, update) },
+    })
+    expect(receipt.text).toBe('finished')
+    expect(activities).toEqual([
+      { id: 'reason-1', kind: 'reasoning', text: 'Inspecting files', status: 'completed' },
+      { id: 'command-1', kind: 'command', command: 'npm test', output: 'PASS ', status: 'completed', exitCode: 0 },
+    ])
+  })
+
+  it('persists activity beside the assistant reply for headless transcripts', async () => {
+    const { cwd, executable } = await fixture()
+    const file = join(cwd, 'coding-sessions.json')
+    const service = new CodingCliService(file, async (path) => path, () => {}, async () => executable)
+    try {
+      const session = await service.send({ provider: 'codex', cwd, prompt: 'activity' })
+      await vi.waitFor(async () => expect((await service.read(cwd, session.id)).status).toBe('idle'))
+      expect((await service.read(cwd, session.id)).messages[1].activities).toEqual([
+        { id: 'reason-1', kind: 'reasoning', text: 'Inspecting files', status: 'completed' },
+        { id: 'command-1', kind: 'command', command: 'npm test', output: 'PASS ', status: 'completed', exitCode: 0 },
+      ])
+    } finally { await service.stopAll() }
   })
 
   it('resumes the requested native thread id', async () => {

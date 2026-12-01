@@ -72,6 +72,38 @@ it('lets restricted Claude edit only the active workspace and read the chosen us
   }
 })
 
+it('publishes Claude commands and file changes as structured activities', async () => {
+  fakeClaude(() => [
+    { type: 'assistant', session_id: sessionId, message: { content: [
+      { type: 'tool_use', id: 'cmd', name: 'Bash', input: { command: 'npm test' } },
+      { type: 'tool_use', id: 'edit', name: 'Edit', input: { file_path: 'src/example.ts' } },
+    ] } },
+    { type: 'user', session_id: sessionId, message: { content: [
+      { type: 'tool_result', tool_use_id: 'cmd', content: [{ type: 'text', text: 'PASS' }] },
+      { type: 'tool_result', tool_use_id: 'edit', content: 'updated' },
+    ] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, result: 'done' },
+  ])
+  const onActivity = vi.fn()
+  await runClaude({ executable: process.execPath, cwd: tmpdir(), prompt: 'test',
+    signal: new AbortController().signal, onDelta: () => undefined, onActivity })
+  expect(onActivity).toHaveBeenCalledWith({ type: 'upsert', activity: { id: 'cmd', kind: 'command', command: 'npm test', output: '', status: 'running' } })
+  expect(onActivity).toHaveBeenCalledWith({ type: 'upsert', activity: { id: 'cmd', kind: 'command', command: 'npm test', output: 'PASS', status: 'completed' } })
+  expect(onActivity).toHaveBeenCalledWith({ type: 'upsert', activity: { id: 'edit', kind: 'tool', name: 'Edit', filePaths: ['src/example.ts'], status: 'completed' } })
+})
+
+it('passes an approved reference directory as one argument and uses read-only tools', async () => {
+  const reference = join(tmpdir(), 'reference with spaces')
+  fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'test' }])
+  await runClaude({ executable: process.execPath, cwd: tmpdir(), prompt: 'compare projects', referenceDirectories: [reference],
+    signal: new AbortController().signal, onDelta: () => undefined })
+  const args = start.mock.calls[0][1] as string[]
+  expect(args).toContain('--restricted')
+  expect(args[args.indexOf('--add-dir') + 1]).toBe(reference)
+  expect(args[args.indexOf('--tools') + 1]).toBe('Read,Glob,Grep')
+  expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep')
+})
+
 it('grants Bash and scoped environment only to a trusted Bot turn', async () => {
   fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'bot' }])
   await runClaude({

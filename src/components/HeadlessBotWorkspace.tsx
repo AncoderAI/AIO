@@ -1,7 +1,6 @@
 import { Square, Send, X } from 'lucide-react'
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import type { BotChoice } from './BotSelector'
-import { MarkdownText } from './MarkdownText'
 import { IconButton } from './ui'
 import { errorMessage } from '@/lib/errors'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
@@ -9,12 +8,15 @@ import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
 import type { HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
+import type { CodingActivity } from '@/types/coding'
+import { AssistantReply } from './CodingActivityList'
 import './HeadlessBotWorkspace.css'
 
 interface HeadlessBotMessage {
   role: 'user' | 'assistant'
   text: string
   images?: DraftImage[]
+  activities?: CodingActivity[]
 }
 
 interface DraftImage {
@@ -64,11 +66,18 @@ function scopeKey(projectId: string | undefined, cwd: string | undefined, choice
   return projectId && cwd && choice !== 'none' ? `${projectId}\0${cwd}\0${choice}\0${role}` : undefined
 }
 
-function updateAssistant(messages: HeadlessBotMessage[], text: string): HeadlessBotMessage[] {
+function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): HeadlessBotMessage[] {
   const next = [...messages]
   const last = next.at(-1)
-  if (last?.role === 'assistant') next[next.length - 1] = { role: 'assistant', text }
-  else next.push({ role: 'assistant', text })
+  const activities = job.activities ?? job.tools?.map((tool): CodingActivity => {
+    const status = tool.status === 'running' && job.status !== 'running' ? 'interrupted' : tool.status
+    return /^(bash|powershell|shell)$/i.test(tool.name)
+      ? { id: tool.id, kind: 'command', command: tool.name, output: '', status, textOffset: tool.textOffset }
+      : { id: tool.id, kind: 'tool', name: tool.name, status, textOffset: tool.textOffset }
+  })
+  const value: HeadlessBotMessage = { role: 'assistant', text: job.text, activities: activities ?? (last?.role === 'assistant' ? last.activities : undefined) }
+  if (last?.role === 'assistant') next[next.length - 1] = value
+  else next.push(value)
   return next
 }
 
@@ -216,7 +225,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           ...current,
           job,
           resume: job.resume ?? current.resume,
-          messages: updateAssistant(current.messages, job.text),
+          messages: updateAssistant(current.messages, job),
         }))
       })
       admitted = true
@@ -233,7 +242,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         queuePaused: current.queuePaused || final.status !== 'completed',
         resume: final.resume ?? current.resume,
         error: final.status === 'failed' ? final.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed) : undefined,
-        messages: updateAssistant(current.messages, final.text),
+        messages: updateAssistant(current.messages, final),
       }))
     } catch (error) {
       pendingCancels.current.get(key)?.resolve(false)
@@ -325,14 +334,24 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   useEffect(() => { if (resume) reportResume(resume) }, [resume, reportResume])
 
   const displayedMessages = useMemo(() => scope?.messages ?? [], [scope?.messages])
+  const messagesRef = useRef<HTMLDivElement>(null)
+  const followMessages = useRef(true)
+  useLayoutEffect(() => { followMessages.current = true }, [key, visible])
+  useLayoutEffect(() => {
+    const messages = messagesRef.current
+    if (visible && messages && followMessages.current) messages.scrollTop = messages.scrollHeight
+  }, [visible, displayedMessages])
   if (!visible) return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} data-role={role} hidden />
   const selectCopy = role === 'bot' ? t('headlessBot.select') : ordinaryCopy.select
   return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} data-role={role} aria-label={role === 'bot' ? t('headlessBot.aria') : ordinaryCopy.aria}>
-    <div className="headless-bot-workspace__messages scroll-area" aria-live="polite">
+    <div className="headless-bot-workspace__messages scroll-area" ref={messagesRef} aria-live="polite" onScroll={(event) => {
+      const messages = event.currentTarget
+      followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
+    }}>
       {displayedMessages.map((message, index) => <article className={`headless-bot-message is-${message.role}`} key={`${message.role}:${index}`}>
         <strong>{message.role === 'user' ? t('headlessBot.you') : providerName}</strong>
         {message.images?.length ? <div className="headless-image-strip">{message.images.map((image) => <ImagePreview key={image.id} image={image} />)}</div> : null}
-        {message.role === 'assistant' ? <MarkdownText text={message.text} streaming={running && index === displayedMessages.length - 1} /> : <p>{message.text}</p>}
+        {message.role === 'assistant' ? <AssistantReply message={message} streaming={running && index === displayedMessages.length - 1} /> : <p>{message.text}</p>}
       </article>)}
       {showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot') ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
     </div>

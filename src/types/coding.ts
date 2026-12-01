@@ -1,11 +1,50 @@
 export type CodingProvider = 'codex' | 'claude'
 
+export type CodingActivityStatus = 'running' | 'completed' | 'failed' | 'interrupted'
+
+export interface CodingReasoningActivity {
+  id: string
+  kind: 'reasoning'
+  text: string
+  status: CodingActivityStatus
+}
+
+export interface CodingCommandActivity {
+  id: string
+  kind: 'command'
+  command: string
+  output: string
+  status: CodingActivityStatus
+  exitCode?: number
+}
+
+export interface CodingToolActivity {
+  id: string
+  kind: 'tool'
+  name: string
+  status: CodingActivityStatus
+  filePaths?: string[]
+}
+
+export type CodingActivity = (CodingReasoningActivity | CodingCommandActivity | CodingToolActivity) & { textOffset?: number }
+
+export type CodingActivityUpdate =
+  | { type: 'upsert'; activity: CodingActivity }
+  | { type: 'reasoning-delta'; id: string; delta: string }
+  | { type: 'command-output'; id: string; delta: string }
+
+export interface CodingMessage {
+  role: 'user' | 'assistant'
+  text: string
+  activities?: CodingActivity[]
+}
+
 export interface CodingSession {
   id: string
   provider: CodingProvider
   cwd: string
   status: 'running' | 'idle' | 'failed' | 'cancelled'
-  messages: { role: 'user' | 'assistant'; text: string }[]
+  messages: CodingMessage[]
   error?: string
   progress?: 'connecting' | 'waiting' | 'reconnecting'
   revision: number
@@ -32,6 +71,17 @@ export interface CodingDelta {
   messageIndex: number
   offset: number
   chunk: string
+  role?: 'bot'
+}
+
+/** Batched reasoning and command updates for the active assistant message. */
+export interface CodingActivityDelta {
+  id: string
+  provider: CodingProvider
+  cwd: string
+  revision: number
+  messageIndex: number
+  updates: CodingActivityUpdate[]
   role?: 'bot'
 }
 

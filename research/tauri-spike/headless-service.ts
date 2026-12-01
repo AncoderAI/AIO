@@ -1,16 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import type { CodingDelta, CodingSession } from '../../src/types/coding'
+import type { CodingActivityDelta, CodingDelta, CodingSession } from '../../src/types/coding'
 import type { HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, TerminalAgent } from '../../src/types/api'
 import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 import { isRecord, requireId, requireString } from '../../electron/main/validation'
 import { codingCliAdapter } from './cli-plugins/adapters'
+import { applyCodingActivityUpdate } from '../../src/lib/coding-activities'
 
 const MAX_JOBS = 200
 const MAX_TEXT_CHARS = 8 * 1024 * 1024
 const MAX_HEADLESS_IMAGE_BYTES = 1_350_000
 
-export type HeadlessTextUpdate = { kind: 'append' | 'replace'; text: string }
+export type HeadlessTextUpdate = { kind: 'append' | 'complete'; text: string }
+export type HeadlessOmpUpdate = HeadlessTextUpdate | { kind: 'tool'; tool: NonNullable<HeadlessJob['tools']>[number] }
 
 export interface OmpStartReceipt {
   runtime: RuntimeInfo
@@ -42,6 +44,7 @@ export interface HeadlessServiceDependencies {
 }
 
 interface ActiveJob {
+  ompMessageStart?: number
   codingSessionId?: string
   ompRuntimeId?: string
   botId?: string
@@ -72,11 +75,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
 }
 
 function snapshot(job: HeadlessJob): HeadlessJob {
-  return { ...job }
-}
-
-function assistantText(session: CodingSession): string {
-  return [...session.messages].reverse().find((message) => message.role === 'assistant')?.text ?? ''
+  return { ...job, ...(job.activities ? { activities: job.activities.map((activity) => ({ ...activity })) } : {}) }
 }
 
 export class HeadlessService {
@@ -139,7 +138,10 @@ export class HeadlessService {
         const receipt = await this.dependencies.startOmp(cwd, prompt, options.images, options.model, options.resume, bot?.environment, attach)
         if (!this.ompJobs.has(receipt.runtime.runtimeId)) attach(receipt.runtime)
         void receipt.done.then(({ outcome, text }) => {
-          if (text) job.text = text.slice(0, MAX_TEXT_CHARS)
+          if (text && !job.text.endsWith(text)) {
+            const prefix = job.text.slice(0, this.active.get(job.id)?.ompMessageStart ?? 0)
+            job.text = (prefix ? `${prefix}\n\n${text}` : text).slice(0, MAX_TEXT_CHARS)
+          }
           job.resume = outcome.runtime?.sessionFile ?? job.resume
           job.status = outcome.kind === 'success' ? 'completed' : outcome.kind === 'cancelled' ? 'cancelled' : 'failed'
           if (job.status === 'failed') job.error = outcome.message ?? `OMP ended with ${outcome.kind}`
@@ -206,7 +208,9 @@ export class HeadlessService {
     const job = this.jobs.get(jobId)
     if (!job) return
     const active = this.active.get(job.id)
-    job.text = assistantText(session)
+    const assistant = [...session.messages].reverse().find((message) => message.role === 'assistant')
+    job.text = assistant?.text ?? ''
+    job.activities = assistant?.activities
     job.resume = session.id
     if (session.status === 'idle') job.status = 'completed'
     else if (session.status === 'failed') { job.status = 'failed'; job.error = session.error ?? 'Coding CLI task failed' }
@@ -230,14 +234,42 @@ export class HeadlessService {
     this.publish(job)
   }
 
-  onPluginTextUpdate(runtimeId: string, update: HeadlessTextUpdate): void {
+  onCodingActivity(delta: CodingActivityDelta): void {
+    const jobId = this.codingJobs.get(delta.id)
+    if (!jobId) return
+    const job = this.jobs.get(jobId)
+    if (!job || job.status !== 'running' || !delta.updates.length) return
+    let activities = job.activities ?? []
+    for (const update of delta.updates) activities = applyCodingActivityUpdate(activities, update)
+    if (activities === job.activities) return
+    job.activities = activities
+    this.publish(job)
+  }
+
+  onPluginTextUpdate(runtimeId: string, update: HeadlessOmpUpdate): void {
     const jobId = this.ompJobs.get(runtimeId)
     if (!jobId) return
     const job = this.jobs.get(jobId)
     if (!job || job.status !== 'running') return
-    job.text = update.kind === 'append'
-      ? (job.text + update.text).slice(0, MAX_TEXT_CHARS)
-      : update.text.slice(0, MAX_TEXT_CHARS)
+    if (update.kind === 'tool') {
+      const tools = job.tools ?? []
+      const index = tools.findIndex((tool) => tool.id === update.tool.id)
+      if (index >= 0 && update.tool.status === 'running') return
+      job.tools = index < 0
+        ? [...tools, { ...update.tool, ...(job.text.length ? { textOffset: job.text.length } : {}) }].slice(-200)
+        : tools.map((tool, position) => position === index ? { ...tool, status: update.tool.status } : tool)
+    } else {
+      const active = this.active.get(job.id)
+      const start = active?.ompMessageStart ?? 0
+      if (update.kind === 'complete') {
+        const prefix = job.text.slice(0, start)
+        job.text = (prefix ? `${prefix}\n\n${update.text}` : update.text).slice(0, MAX_TEXT_CHARS)
+        if (active) active.ompMessageStart = job.text.length
+      } else {
+        const separator = start > 0 && start === job.text.length ? '\n\n' : ''
+        job.text = (job.text + separator + update.text).slice(0, MAX_TEXT_CHARS)
+      }
+    }
     this.publish(job)
   }
 

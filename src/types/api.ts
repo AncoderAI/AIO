@@ -3,6 +3,8 @@
  * webview attribute must match the main process's will-attach-webview gate
  * exactly, or webview attach is silently blocked.
  */
+import type { CodingActivity, CodingMessage } from './coding'
+
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
@@ -867,6 +869,13 @@ export interface HeadlessStartOptions {
   role?: 'bot'
 }
 
+export interface HeadlessToolProgress {
+  textOffset?: number
+  id: string
+  name: string
+  status: 'running' | 'completed' | 'failed'
+}
+
 export interface HeadlessJob {
   id: string
   pluginId: TerminalAgent
@@ -874,6 +883,9 @@ export interface HeadlessJob {
   cwd?: string
   status: 'running' | 'completed' | 'failed' | 'cancelled'
   text: string
+  tools?: HeadlessToolProgress[]
+  /** Reasoning and command activity for the assistant message currently streaming. */
+  activities?: CodingActivity[]
   resume?: string
   role?: 'bot'
   error?: string
@@ -897,7 +909,7 @@ export interface HeadlessSessionSummary {
 }
 
 export interface HeadlessSession extends HeadlessSessionSummary {
-  messages: { role: 'user' | 'assistant'; text: string }[]
+  messages: CodingMessage[]
 }
 
 export interface PrimeWorkApi {

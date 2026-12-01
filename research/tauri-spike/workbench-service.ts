@@ -855,7 +855,11 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       close: async () => undefined,
       closeProject: async () => undefined,
       taskSummaries: () => new Map(),
-    }) : undefined)
+    }) : undefined,
+    (activity) => {
+      headless?.onCodingActivity(activity)
+      if (activity.role !== 'bot') emit({ event: 'coding:activity', payload: activity })
+    })
   const terminalSessionsRoot = resolve(appDataPath, 'terminal-sessions')
   const codingCliHistory = new CodingActivityHistoryService({
     projects: () => listProjects(context, false),
@@ -958,12 +962,34 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   headless = new HeadlessService({
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => codingPlugins.requireReady(id),
-    startCoding: (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable) => coding.send(
-      { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
-      onAdmitted,
-      executable,
-      { environment, role: environment ? 'bot' : undefined },
-    ),
+    startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable) => {
+      const referenceDirectories: string[] = []
+      if (pluginId === 'claude' && !environment) {
+        const normalize = (value: string) => {
+          const slashes = value.replace(/\\/g, '/')
+          return process.platform === 'win32' ? slashes.toLowerCase() : slashes
+        }
+        const input = normalize(prompt)
+        for (const project of store.getProjects()) {
+          if (project.harness !== 'omp') continue
+          for (const folder of project.folders) {
+            if (!isAbsolute(folder) || isPathWithin(folder, cwd) || normalize(folder) === normalize(cwd)) continue
+            const path = normalize(folder).replace(/[.*+?^$\{\}()|[\]\\]/g, '\\$&')
+            if (!new RegExp('(^|[\\s"\'`：:（(，,])' + path + '(?=$|[\\s"\'`。.,，；;）)])').test(input)) continue
+            const canonical = await authorizedCwd(context, folder, project.id).catch(() => undefined)
+            if (canonical && !referenceDirectories.includes(canonical)) referenceDirectories.push(canonical)
+            if (referenceDirectories.length >= 4) break
+          }
+          if (referenceDirectories.length >= 4) break
+        }
+      }
+      return coding.send(
+        { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
+        onAdmitted,
+        executable,
+        { environment, role: environment ? 'bot' : undefined, referenceDirectories },
+      )
+    },
     cancelCoding: (id) => coding.cancel(id),
     steerCoding: (id, prompt) => coding.steer(id, prompt),
     startOmp: (cwd, prompt, images, model, resume, environment, onReady) => ompHeadless.start(cwd, prompt, images, model, resume, environment, onReady),

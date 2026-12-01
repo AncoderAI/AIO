@@ -5,6 +5,7 @@ import { StringDecoder } from 'node:string_decoder'
 
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
 import { systemProxyEnvironment } from '../../system-proxy'
+import type { CodingActivityStatus, CodingActivityUpdate } from '../../../../src/types/coding'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
 
 type CodexErrorCode = 'aborted' | 'invalid-input' | 'process-exit' | 'protocol' | 'startup' | 'turn-failed'
@@ -216,6 +217,8 @@ class CodexRpcClient {
   private stderrText = ''
   private deliveredText = ''
   private readonly itemText = new Map<string, string>()
+  private readonly activityText = new Map<string, string>()
+  private readonly commandOutput = new Map<string, string>()
   private readonly earlyCompletions = new Map<string, Record<string, unknown>>()
   private threadId?: string
   private turnId?: string
@@ -313,6 +316,8 @@ class CodexRpcClient {
     this.activeTurn = turn
     this.deliveredText = ''
     this.itemText.clear()
+    this.activityText.clear()
+    this.commandOutput.clear()
     this.turnId = undefined
     this.earlyCompletions.clear()
     this.abortListener = () => {
@@ -506,6 +511,39 @@ class CodexRpcClient {
       }
       return
     }
+    if (message.method === 'item/started') {
+      const item = params?.item as Record<string, unknown> | undefined
+      if (!this.isActiveNotification(params) || !item || typeof item.id !== 'string') return
+      if (item.type === 'reasoning') {
+        this.emitActivity({ type: 'upsert', activity: {
+          id: item.id, kind: 'reasoning', text: this.activityText.get(item.id) ?? '', status: 'running',
+        } })
+      } else if (item.type === 'commandExecution' && typeof item.command === 'string') {
+        this.emitActivity({ type: 'upsert', activity: {
+          id: item.id, kind: 'command', command: item.command,
+          output: this.commandOutput.get(item.id) ?? '', status: commandStatus(item.status),
+        } })
+      } else if (item.type === 'fileChange') {
+        this.emitActivity({ type: 'upsert', activity: { id: item.id, kind: 'tool', name: 'fileChange', status: 'running' } })
+      }
+      return
+    }
+    if (message.method === 'item/reasoning/summaryTextDelta' || message.method === 'item/reasoning/textDelta') {
+      const itemId = params?.itemId
+      const delta = params?.delta
+      if (!this.isActiveNotification(params) || typeof itemId !== 'string' || typeof delta !== 'string' || !delta) return
+      this.activityText.set(itemId, (this.activityText.get(itemId) ?? '') + delta)
+      this.emitActivity({ type: 'reasoning-delta', id: itemId, delta })
+      return
+    }
+    if (message.method === 'item/commandExecution/outputDelta') {
+      const itemId = params?.itemId
+      const delta = params?.delta
+      if (!this.isActiveNotification(params) || typeof itemId !== 'string' || typeof delta !== 'string' || !delta) return
+      this.commandOutput.set(itemId, (this.commandOutput.get(itemId) ?? '') + delta)
+      this.emitActivity({ type: 'command-output', id: itemId, delta })
+      return
+    }
     if (message.method === 'item/agentMessage/delta') {
       const delta = typeof params?.delta === 'string' ? params.delta : ''
       const itemId = typeof params?.itemId === 'string' ? params.itemId : 'unknown'
@@ -521,9 +559,37 @@ class CodexRpcClient {
     }
     if (message.method === 'item/completed') {
       const item = params?.item as Record<string, unknown> | undefined
-      if (item?.type === 'agentMessage' && typeof item.text === 'string' && this.activeTurn
-        && (!this.threadId || params?.threadId === this.threadId)
-        && (!this.turnId || params?.turnId === this.turnId)) {
+      if (!this.isActiveNotification(params)) return
+      if (item?.type === 'fileChange' && typeof item.id === 'string') {
+        const filePaths = Array.isArray(item.changes) ? item.changes.flatMap((change: unknown) => {
+          const path = change && typeof change === 'object' ? Reflect.get(change, 'path') : undefined
+          return typeof path === 'string' ? [path.slice(0, 4096)] : []
+        }).slice(0, 200) : []
+        this.emitActivity({ type: 'upsert', activity: { id: item.id, kind: 'tool', name: 'fileChange', filePaths, status: commandStatus(item.status) } })
+        return
+      }
+      if (item?.type === 'reasoning' && typeof item.id === 'string') {
+        const summary = Array.isArray(item.summary) ? item.summary.filter((part): part is string => typeof part === 'string') : []
+        const content = Array.isArray(item.content) ? item.content.filter((part): part is string => typeof part === 'string') : []
+        const text = [...summary, ...content].join('\n\n') || this.activityText.get(item.id) || ''
+        this.activityText.set(item.id, text)
+        this.emitActivity({ type: 'upsert', activity: { id: item.id, kind: 'reasoning', text, status: 'completed' } })
+        return
+      }
+      if (item?.type === 'commandExecution' && typeof item.id === 'string') {
+        const command = typeof item.command === 'string' ? item.command : ''
+        const output = typeof item.aggregatedOutput === 'string' && item.aggregatedOutput
+          ? item.aggregatedOutput
+          : this.commandOutput.get(item.id) ?? ''
+        this.commandOutput.set(item.id, output)
+        const exitCode = typeof item.exitCode === 'number' && Number.isSafeInteger(item.exitCode) ? item.exitCode : undefined
+        this.emitActivity({ type: 'upsert', activity: {
+          id: item.id, kind: 'command', command, output, status: commandStatus(item.status),
+          ...(exitCode === undefined ? {} : { exitCode }),
+        } })
+        return
+      }
+      if (item?.type === 'agentMessage' && typeof item.text === 'string' && this.activeTurn) {
         const itemId = typeof item.id === 'string' ? item.id : typeof params?.itemId === 'string' ? params.itemId : 'unknown'
         const streamed = this.itemText.get(itemId) ?? ''
         let remainder = ''
@@ -599,12 +665,29 @@ class CodexRpcClient {
     }
   }
 
+  private isActiveNotification(params: Record<string, unknown> | undefined): boolean {
+    return Boolean(this.activeTurn
+      && (!this.threadId || params?.threadId === this.threadId)
+      && (!this.turnId || params?.turnId === this.turnId))
+  }
+
+  private emitActivity(update: CodingActivityUpdate): void {
+    this.activeTurn?.onActivity?.(update)
+  }
+
   private failTurn(error: Error): void {
     if (!this.turnCompletion) return
     clearTimeout(this.turnCompletion.timer)
     this.turnCompletion.reject(error)
     this.turnCompletion = undefined
   }
+}
+
+function commandStatus(value: unknown): CodingActivityStatus {
+  if (value === 'completed') return 'completed'
+  if (value === 'failed') return 'failed'
+  if (value === 'declined') return 'interrupted'
+  return 'running'
 }
 
 function validateTurn(turn: CodingTurn): void {

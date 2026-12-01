@@ -126,6 +126,52 @@ describe('HeadlessBotWorkspace', () => {
     expect(run.mock.calls[1][0]).toEqual(expect.objectContaining({ resume: 'resume-1', role: 'bot' }))
   })
 
+  it('loads Codex activity details on demand and follows output until the reader scrolls up', async () => {
+    choice = 'codex'
+    await render()
+    await typeAndSend('inspect the failing test')
+    const first = pending.get('job-codex-0')!
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    Object.defineProperty(transcript, 'scrollHeight', { value: 1000 })
+    const lead = 'I will inspect the failing test.'
+    const update = async (text: string) => act(async () => first.update?.({
+      id: 'job-codex-0', pluginId: 'codex', role: 'bot', status: 'running', text: `${lead}\n\n${text}`,
+      activities: [
+        { id: 'reason-1', kind: 'reasoning', text: 'checking the adapter', status: 'running', textOffset: lead.length },
+        { id: 'command-1', kind: 'command', command: 'npm test', output: 'PASS', status: 'completed', exitCode: 0, textOffset: lead.length },
+      ],
+    }))
+    await update('Streaming reply')
+    expect(transcript.scrollTop).toBe(1000)
+    expect(transcript.textContent).toContain('Streaming reply')
+    expect(transcript.textContent).not.toContain('checking the adapter')
+    expect(transcript.textContent).not.toContain('npm test')
+    expect(transcript.querySelector('pre')).toBeNull()
+
+    const summary = transcript.querySelector<HTMLButtonElement>('.coding-activities__summary')!
+    expect(summary.getAttribute('aria-expanded')).toBe('false')
+    expect(summary.textContent).toContain('Commands (1)')
+    const rendered = transcript.textContent ?? ''
+    expect(rendered.indexOf(lead)).toBeLessThan(rendered.indexOf('Commands (1)'))
+    expect(rendered.indexOf('Commands (1)')).toBeLessThan(rendered.indexOf('Streaming reply'))
+    expect(transcript.querySelector('.coding-activity--command')).toBeNull()
+    await act(async () => summary.click())
+    const command = transcript.querySelector<HTMLButtonElement>('.coding-activity--command button')!
+    expect(command.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => command.click())
+    expect(transcript.querySelector('pre')?.textContent).toBe('PASS')
+    expect(transcript.textContent).toContain('npm test')
+    await act(async () => command.click())
+    expect(transcript.querySelector('pre')).toBeNull()
+    await act(async () => transcript.querySelector<HTMLButtonElement>('.coding-activity--reasoning button')!.click())
+    expect(transcript.textContent).toContain('checking the adapter')
+
+    transcript.scrollTop = 0
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    await update('More output')
+    expect(transcript.scrollTop).toBe(0)
+  })
+
   it('keeps drafts and transcripts separate by project and provider', async () => {
     await render()
     const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!

@@ -6,7 +6,7 @@ import { basename, dirname, resolve } from 'node:path'
 import type { AgentRpcManager } from '../../../../electron/main/agent-rpc/manager'
 import type { PrimeEventEnvelope, PromptImage, RuntimeInfo } from '../../../../src/types/api'
 import { isRecord } from '../../../../electron/main/validation'
-import type { HeadlessTextUpdate, OmpStartReceipt } from '../../headless-service'
+import type { HeadlessOmpUpdate, OmpStartReceipt } from '../../headless-service'
 
 interface OmpSessionMetadata { projectPath: string }
 
@@ -15,7 +15,7 @@ export interface OmpHeadlessOptions {
   agents: Pick<AgentRpcManager, 'startUnattended' | 'runPromptWithOutcome' | 'command' | 'stop' | 'has' | 'list'>
   requireSessionPath(path: string): Promise<string>
   summaryReader?: (path: string, stat: Stats) => Promise<OmpSessionMetadata>
-  publishText(runtimeId: string, update: HeadlessTextUpdate): void
+  publishText(runtimeId: string, update: HeadlessOmpUpdate): void
 }
 
 function responseText(value: unknown): string {
@@ -76,7 +76,7 @@ export class OmpHeadlessExecution {
   }
 
   onEvent(envelope: PrimeEventEnvelope): void {
-    const update = decodeTextUpdate(envelope.event)
+    const update = decodeUpdate(envelope.event)
     if (update) this.options.publishText(envelope.runtimeId, update)
   }
 
@@ -128,19 +128,30 @@ export class OmpHeadlessExecution {
   }
 }
 
-function decodeTextUpdate(event: PrimeEventEnvelope['event']): HeadlessTextUpdate | undefined {
+function decodeUpdate(event: PrimeEventEnvelope['event']): HeadlessOmpUpdate | undefined {
+  if ((event.type === 'tool_execution_start' || event.type === 'tool_execution_end')
+    && typeof event.toolCallId === 'string' && event.toolCallId
+    && typeof event.toolName === 'string' && event.toolName) {
+    return {
+      kind: 'tool',
+      tool: {
+        id: event.toolCallId,
+        name: event.toolName.slice(0, 100),
+        status: event.type === 'tool_execution_start' ? 'running' : event.isError === true ? 'failed' : 'completed',
+      },
+    }
+  }
   if (event.type === 'message_update') {
     const delta = isRecord(event.assistantMessageEvent) ? event.assistantMessageEvent
       : isRecord(event.delta) ? event.delta : undefined
     if (delta?.type === 'text_delta' && typeof delta.delta === 'string') return { kind: 'append', text: delta.delta }
-    if (delta?.type === 'text_end' && typeof delta.content === 'string') return { kind: 'replace', text: delta.content }
   }
   if (event.type === 'message_end' && isRecord(event.message) && event.message.role === 'assistant') {
     const { content } = event.message
-    if (typeof content === 'string' && content) return { kind: 'replace', text: content }
+    if (typeof content === 'string' && content) return { kind: 'complete', text: content }
     if (Array.isArray(content)) {
       const text = content.flatMap((block) => isRecord(block) && block.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('')
-      if (text) return { kind: 'replace', text }
+      if (text) return { kind: 'complete', text }
     }
   }
 }

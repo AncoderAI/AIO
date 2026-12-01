@@ -1,3 +1,5 @@
+import type { CodingActivityUpdate } from '../../../src/types/coding'
+
 export interface CodingTurn {
   executable: string
   cwd: string
@@ -9,8 +11,12 @@ export interface CodingTurn {
   role?: 'bot'
   /** Trusted, same-process-only environment additions for an isolated run. */
   environment?: NodeJS.ProcessEnv
+  /** Canonical project directories explicitly referenced in a read-only turn. */
+  referenceDirectories?: readonly string[]
   signal: AbortSignal
   onDelta(text: string): void
+  /** Reasoning and command execution updates for providers that expose them. */
+  onActivity?(update: CodingActivityUpdate): void
   onProgress?(phase: 'connecting' | 'waiting' | 'reconnecting'): void
   onSteerReady?(send: (text: string) => Promise<boolean>): void
 }

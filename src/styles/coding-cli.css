@@ -14,14 +14,12 @@
 .coding-cli-panel__messages { min-height: 0; flex: 1; padding: 20px clamp(16px, 6vw, 72px); overflow: auto; }
 .coding-cli-panel__empty { margin: 64px auto; color: var(--text-tertiary); text-align: center; }
 .coding-cli-message { max-width: 720px; margin: 0 auto 18px; }
-.coding-cli-message strong { display: block; margin-bottom: 4px; color: var(--text-tertiary); font-size: 10.5px; font-weight: 600; text-transform: uppercase; }
-.coding-cli-message p { margin: 0; color: var(--text); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.coding-cli-message > strong { display: block; margin-bottom: 4px; color: var(--text-tertiary); font-size: 10.5px; font-weight: 600; text-transform: uppercase; }
+.coding-cli-message > p { margin: 0; color: var(--text); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .coding-cli-message.is-user p { padding: 9px 11px; border-radius: 9px; background: var(--surface-subtle); }
 .coding-cli-message.is-pending { opacity: .78; }
-.coding-cli-message.is-assistant.is-streaming p:empty::after { content: '•••'; color: var(--text-tertiary); letter-spacing: 3px; animation: coding-stream-pulse 1.1s ease-in-out infinite; }
-.coding-cli-message.is-assistant.is-streaming p:not(:empty)::after { content: ''; display: inline-block; width: 2px; height: 1em; margin-left: 3px; vertical-align: -.12em; background: var(--accent); animation: coding-stream-caret .8s steps(1) infinite; }
+.coding-cli-message.is-assistant.is-streaming > p:empty::after { content: '•••'; color: var(--text-tertiary); letter-spacing: 3px; animation: coding-stream-pulse 1.1s ease-in-out infinite; }
 @keyframes coding-stream-pulse { 50% { opacity: .35; } }
-@keyframes coding-stream-caret { 50% { opacity: 0; } }
 .coding-cli-panel__error { max-width: 720px; margin: 0 auto; color: var(--danger); }
 .coding-cli-composer { box-sizing: border-box; display: flex; flex-direction: column; gap: 4px; padding: 7px; border: 1px solid var(--border-strong); border-radius: 20px; background: var(--surface-raised); }
 .coding-cli-composer textarea { flex: 1 0 54px; min-width: 0; min-height: 0; resize: none; padding: 6px 9px; border: 0; border-radius: 9px; outline: 0; color: var(--text); background: transparent; font: inherit; line-height: 1.45; }

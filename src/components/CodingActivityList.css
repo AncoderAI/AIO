@@ -1,0 +1,17 @@
+.coding-activities { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 10px; }
+.coding-activity { min-width: 0; padding: 7px 9px; border: 1px solid var(--border-subtle); border-radius: 7px; background: var(--surface-subtle); }
+.coding-activity--reasoning { color: var(--text-tertiary); }
+.coding-activity__header { display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; padding: 0; border: 0; color: var(--text-secondary); background: transparent; text-align: left; cursor: pointer; }
+.coding-activity__header[aria-expanded='true'] > svg { transform: rotate(90deg); }
+.coding-activities__summary { min-height: 28px; padding: 4px 2px; color: var(--text-tertiary); font-size: 12px; }
+.coding-activities__summary[aria-expanded='true'] > svg:not(:first-child) { transform: none; }
+.coding-activity__title { flex: 0 0 auto; color: var(--text-tertiary); font-size: 9px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+.coding-activity__status { flex: 0 0 auto; margin-left: auto; color: var(--text-tertiary); font-size: 10px; }
+.coding-activity__command { display: block; margin-top: 6px; color: var(--text-secondary); font-family: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.coding-activity__text { margin: 5px 0 0; color: var(--text-secondary); font-size: 11px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.coding-activity__output { max-height: 220px; margin: 6px 0 0; padding: 7px 8px; overflow: auto; border-radius: 5px; background: var(--code-background); color: var(--text-secondary); font-family: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 10.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.coding-activity--command.is-failed, .coding-activity--command.is-interrupted { border-color: color-mix(in srgb, var(--danger) 40%, var(--border-subtle)); }
+.coding-activity--command.is-failed .coding-activity__status, .coding-activity--command.is-interrupted .coding-activity__status { color: var(--danger); }
+.coding-activity__pulse { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); animation: coding-activity-pulse 1.1s ease-in-out infinite; }
+@keyframes coding-activity-pulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .coding-activity__pulse { animation: none; } }

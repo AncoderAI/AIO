@@ -5,7 +5,10 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { safeChildEnvironment } from '../../../../electron/main/process-utils'
+import { isRecord } from '../../../../electron/main/validation'
+import { MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../src/lib/coding-activities'
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
+import type { CodingCommandActivity, CodingToolActivity } from '../../../../src/types/coding'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
 
 const MAX_PROMPT_BYTES = 4 * 1024 * 1024
@@ -32,6 +35,7 @@ interface ClaudeMessage {
 interface ActiveTurn {
   turn: CodingTurn
   output: ClaudeText
+  tools: Map<string, CodingCommandActivity | CodingToolActivity>
   resultText?: string
   resultError: string
   resultFailed: boolean
@@ -57,8 +61,9 @@ function validateTurn(turn: CodingTurn): void {
   }
 }
 
-async function commandArgs(nativeId?: string, bot = false, model?: string): Promise<string[]> {
-  const tools = bot ? 'Read,Glob,Grep,Edit,Write,Bash' : 'Read,Glob,Grep,Edit,Write'
+async function commandArgs(turn: CodingTurn): Promise<string[]> {
+  const { nativeId, model, referenceDirectories } = turn
+  const tools = referenceDirectories?.length ? 'Read,Glob,Grep' : turn.environment?.AIO_BOT_CAPABILITY ? 'Read,Glob,Grep,Edit,Write,Bash' : 'Read,Glob,Grep,Edit,Write'
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--verbose',
@@ -69,6 +74,7 @@ async function commandArgs(nativeId?: string, bot = false, model?: string): Prom
     '--disable-slash-commands',
   ]
   if (model) args.push('--model', model)
+  if (referenceDirectories?.length) args.push('--add-dir', ...referenceDirectories)
   const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
   if (isAbsolute(configDir)) {
     const settings = join(configDir, 'settings.json')
@@ -203,6 +209,7 @@ class ClaudeConnection {
     readonly executable: string,
     readonly cwd: string,
     readonly model: string | undefined,
+    readonly referenceKey: string,
     private readonly child: ChildProcessWithoutNullStreams,
   ) {
     child.stdout.on('data', (chunk: Buffer) => this.read(chunk))
@@ -222,7 +229,7 @@ class ClaudeConnection {
   }
 
   static async start(turn: CodingTurn, onLaunch?: CodingCliLaunchObserver): Promise<ClaudeConnection> {
-    const args = await commandArgs(turn.nativeId, Boolean(turn.environment?.AIO_BOT_CAPABILITY), turn.model)
+    const args = await commandArgs(turn)
     if (turn.signal.aborted) throw abortError()
     turn.onProgress?.('connecting')
     const child = spawn(turn.executable, args, {
@@ -235,7 +242,7 @@ class ClaudeConnection {
       child.once('spawn', onSpawn)
       child.once('error', onError)
     })
-    const connection = new ClaudeConnection(turn.executable, turn.cwd, turn.model, child)
+    const connection = new ClaudeConnection(turn.executable, turn.cwd, turn.model, JSON.stringify(turn.referenceDirectories ?? []), child)
     try {
       await onLaunch?.({ agent: 'claude', cwd: turn.cwd })
       return connection
@@ -269,7 +276,7 @@ class ClaudeConnection {
       const timer = setTimeout(() => this.fail(new Error('Claude Code turn timed out')), TURN_TIMEOUT_MS)
       timer.unref()
       this.current = {
-        turn, output: new ClaudeText(turn.onDelta), resultError: '', resultFailed: false, pendingResults: 1,
+        turn, output: new ClaudeText(turn.onDelta), tools: new Map(), resultError: '', resultFailed: false, pendingResults: 1,
         resolve: resolveReceipt, reject, timer,
       }
     })
@@ -358,6 +365,7 @@ class ClaudeConnection {
     if (message.type === 'assistant') {
       active.output.snapshot(typeof message.uuid === 'string' ? message.uuid : undefined, textBlocks(message))
     }
+    if (message.type === 'assistant' || message.type === 'user') this.publishTools(active, message)
     if (message.type !== 'result') return
     active.resultFailed = message.is_error === true || message.subtype !== 'success'
     active.resultText = typeof message.result === 'string' ? message.result : ''
@@ -367,6 +375,34 @@ class ClaudeConnection {
     active.pendingResults -= 1
     if (active.pendingResults > 0 && !active.resultFailed) return
     this.complete(active)
+  }
+
+  private publishTools(active: ActiveTurn, message: ClaudeMessage): void {
+    if (!active.turn.onActivity || !Array.isArray(message.message?.content)) return
+    for (const block of message.message.content) {
+      if (!isRecord(block)) continue
+      if (message.type === 'assistant' && block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
+        if (active.tools.has(block.id)) continue
+        const input = isRecord(block.input) ? block.input : {}
+        const status = 'running' as const
+        const activity: CodingCommandActivity | CodingToolActivity = /^(bash|powershell)$/i.test(block.name)
+          ? { id: block.id, kind: 'command', command: typeof input.command === 'string' ? input.command.slice(0, MAX_CODING_ACTIVITY_CHARS) : block.name, output: '', status }
+          : { id: block.id, kind: 'tool', name: block.name.slice(0, 100), status,
+              ...(/^(Edit|Write|NotebookEdit)$/.test(block.name) && typeof input.file_path === 'string' ? { filePaths: [input.file_path.slice(0, 4096)] } : {}) }
+        active.tools.set(activity.id, activity)
+        if (active.tools.size > MAX_CODING_ACTIVITIES) active.tools.delete(active.tools.keys().next().value!)
+        active.turn.onActivity({ type: 'upsert', activity })
+      } else if (message.type === 'user' && block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+        const activity = active.tools.get(block.tool_use_id)
+        if (!activity || activity.status !== 'running') continue
+        const status = block.is_error === true ? 'failed' as const : 'completed' as const
+        const output = typeof block.content === 'string' ? block.content : Array.isArray(block.content)
+          ? block.content.filter((part) => isRecord(part) && part.type === 'text' && typeof part.text === 'string').map((part) => part.text).join('\n') : ''
+        const next = activity.kind === 'command' ? { ...activity, status, output: output.slice(0, MAX_CODING_ACTIVITY_CHARS) } : { ...activity, status }
+        active.tools.set(next.id, next)
+        active.turn.onActivity({ type: 'upsert', activity: next })
+      }
+    }
   }
 
   private complete(active: ActiveTurn): void {
@@ -430,7 +466,7 @@ export function createClaudeRunner(options: { onLaunch?: CodingCliLaunchObserver
       if (key && connection) {
         clearTimeout(sessions.get(key)!.timer)
         sessions.delete(key)
-        if (!connection.alive || connection.model !== turn.model) {
+        if (!connection.alive || connection.model !== turn.model || connection.referenceKey !== JSON.stringify(turn.referenceDirectories ?? [])) {
           await connection.close()
           connection = undefined
         }
