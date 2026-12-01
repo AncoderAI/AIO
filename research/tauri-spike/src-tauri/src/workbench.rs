@@ -280,14 +280,8 @@ fn pick_folder(app: &tauri::AppHandle) -> Result<Option<String>, String> {
     let owner = app
         .get_webview_window("main")
         .and_then(|window| window.hwnd().ok())
-        .map_or(0, |handle| handle.0 as isize);
-    let source = include_str!("windows_project_folder_picker.cs");
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition @'\n{source}\n'@\n\
-         $selected = [WindowsProjectFolderPicker]::Pick([IntPtr][Int64]{owner}); \
-         if ($null -ne $selected) {{ [Console]::Write($selected) }}"
-    );
-    pick_windows_path(&script, "The project folder dialog could not open")
+        .map_or(std::ptr::null_mut(), |handle| handle.0);
+    crate::windows_folder_picker::pick(owner)
 }
 
 #[cfg(windows)]

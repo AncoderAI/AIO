@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod windows_folder_picker;
 mod workbench;
 use std::{
     ffi::OsString,

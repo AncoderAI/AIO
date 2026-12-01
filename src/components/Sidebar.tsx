@@ -371,7 +371,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
             setSelectedProjectIds(new Set())
           }}>{t('sidebar.project.closeSelected', { count: selectedVisibleIds.length })}</button> : null}
           <IconButton size="small" label={t('sidebar.category.addRoot')} onClick={() => openCategoryEditor()}><FolderTree size={13} /></IconButton>
-          <IconButton size="small" label={t('sidebar.addProject')} onClick={onAddProject}><FolderPlus size={13} /></IconButton>
+          <IconButton size="small" label={t('sidebar.addProject')} data-testid="sidebar-add-project" onClick={onAddProject}><FolderPlus size={13} /></IconButton>
         </div>
         {catalogLoading ? <p className="sidebar__empty" role="status">{t('sidebar.catalogLoading')}</p>
           : projectRows.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
