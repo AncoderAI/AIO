@@ -576,6 +576,11 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'projects:list-files': return listProjectFiles(context, first)
     case 'projects:list-directory': return listProjectDirectory(context, first, second)
+    case 'projects:preview-html': {
+      const path = await authorizedCwd(context, requireString(first, 'HTML file', { min: 1, max: 4096 }))
+      if (!/\.html?$/i.test(path) || !(await stat(path)).isFile()) throw new TypeError('Select an HTML file in the project')
+      return path
+    }
     case 'projects:open-code-file': return context.codeReader.openCodeFile(first, second)
     case 'projects:read-code-lines': return context.codeReader.readCodeLines(first, second, third)
     case 'projects:read-code-text': return context.codeReader.readCodeText(first)
@@ -754,6 +759,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'git:diff': return context.git.diff(first, second, third)
     case 'git:history': return context.smoke ? { commits: [], branches: [], truncated: false } : context.git.history(first, second)
     case 'git:commit-details': return context.git.commitDetails(first, second)
+    case 'git:compare-commits': return context.git.compareCommits(first, second, third)
+    case 'git:commit-diff': return context.git.commitDiff(first, second, third, fourth)
     case 'git:stage': return context.git.stage(first, second)
     case 'git:unstage': return context.git.unstage(first, second)
     case 'git:restore': return context.git.restore(first, second)
@@ -1117,12 +1124,12 @@ async function main(): Promise<void> {
   const backgroundReads = new Set([
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
-    'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'git:history', 'git:commit-details',
+    'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
     'headless:list-sessions', 'headless:read-session',
   ])
   // Panel reads must not queue behind checkout or agent startup.
   const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory',
-    'projects:list-worktrees', 'projects:list-agent-worktrees', 'git:status', 'git:diff'])
+    'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:preview-html', 'git:status', 'git:diff', 'git:history'])
   lines.on('line', (line) => {
     try {
       if (Buffer.byteLength(line) > MAX_WIRE_LINE_BYTES) throw new TypeError('Request exceeded the wire limit')

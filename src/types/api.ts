@@ -495,7 +495,7 @@ export interface GitDiff { path?: string; staged: boolean; text: string; truncat
 export interface GitHistoryCommit { hash: string; parents: string[]; subject: string; author: string; date: string; refs: string[] }
 export interface GitHistoryBranch { name: string; ref: string; remote: boolean }
 export const GIT_HISTORY_MAX_LIMIT = 500
-export interface GitHistory { commits: GitHistoryCommit[]; branches: GitHistoryBranch[]; head?: string; truncated: boolean }
+export interface GitHistory { commits: GitHistoryCommit[]; branches: GitHistoryBranch[]; head?: string; truncated: boolean; refsIncomplete?: boolean }
 export interface GitCommitFile { path: string; status: string; previousPath?: string }
 export interface GitCommitDetails { hash: string; subject: string; body: string; author: string; date: string; files: GitCommitFile[] }
 
@@ -925,6 +925,7 @@ export interface PrimeWorkApi {
     onChanged(callback: (state: AppUpdateState) => void): () => void
   }
   projects: {
+    previewHtml?(path: string): Promise<void>
     list(harness?: HarnessId): Promise<ProjectRecord[]>
     listInitial?(harness?: HarnessId, currentOnly?: boolean, recentLimit?: number): Promise<ProjectRecord[]>
     listFiles(root: string, harness?: HarnessId): Promise<ProjectFileListing>
@@ -1015,7 +1016,7 @@ export interface PrimeWorkApi {
     onCreated?(callback: (event: TerminalCreatedEvent) => void): () => void
     adopt?(terminalId: string): Promise<TerminalReplay>
   }
-  git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; history?(cwd: string, options?: { limit?: number; branch?: string; includeRemotes?: boolean }): Promise<GitHistory>; commitDetails?(cwd: string, hash: string): Promise<GitCommitDetails>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
+  git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; history?(cwd: string, options?: { limit?: number; branch?: string; includeRemotes?: boolean }): Promise<GitHistory>; commitDetails?(cwd: string, hash: string): Promise<GitCommitDetails>; compareCommits?(cwd: string, baseHash: string, targetHash: string): Promise<GitCommitFile[]>; commitDiff?(cwd: string, targetHash: string, file: GitCommitFile, baseHash?: string): Promise<GitDiff>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
   plugins: {
     list(projectPath?: string, harness?: HarnessId): Promise<PluginCatalog>
     install(source: string, harness?: HarnessId): Promise<ProcessOutcome>

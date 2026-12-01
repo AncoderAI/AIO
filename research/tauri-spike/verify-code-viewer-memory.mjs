@@ -26,10 +26,11 @@ const fixtures = [
   { name: 'navigation.ts', mode: 'range', bytes: 16 * 1024, topMarker: 'AIO_NAVIGATION_TOP', marker: 'AIO_NAVIGATION_END', navigation: true },
 ]
 const verifyTreeRefresh = caseFilter === 'tree-refresh'
-const selectedFixtures = verifyTreeRefresh ? fixtures.filter(({ name }) => name === 'small-source.ts')
+const verifySidebarPicker = caseFilter === 'sidebar-picker'
+const selectedFixtures = verifyTreeRefresh || verifySidebarPicker ? fixtures.filter(({ name }) => name === 'small-source.ts')
   : caseFilter ? fixtures.filter((fixture) => fixture.name === caseFilter || fixture.mode === caseFilter) : fixtures
 if (!selectedFixtures.length || !Number.isInteger(iterations) || iterations < 1 || iterations > 10) {
-  throw new Error('Optional arguments: [case name, mode, or tree-refresh] [iterations 1..10]')
+  throw new Error('Optional arguments: [case name, mode, tree-refresh, or sidebar-picker] [iterations 1..10]')
 }
 
 const sleep = (ms) => new Promise((resolveDelay) => setTimeout(resolveDelay, ms))
@@ -197,6 +198,27 @@ async function runScenario(fixture, iteration) {
       await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', ...destination, buttons: 1 })
       await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...destination, button: 'left', clickCount: 1 })
       await waitFor(() => evaluate(`${read} < ${before - 8}`), 'resizing ' + measured)
+    }
+    if (verifySidebarPicker) {
+      const sidebarToggle = 'document.querySelector("[data-testid=sidebar-hover-trigger]")'
+      for (let attempt = 0; attempt < 2 && await evaluate(`${sidebarToggle}.getAttribute('aria-expanded') === 'true'`); attempt += 1) {
+        await evaluate(`${sidebarToggle}.click()`)
+        await evaluate('new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))')
+      }
+      await waitFor(() => evaluate('Boolean(document.querySelector("[data-testid=toolbar-new-terminal]"))'), 'desktop terminal button')
+      await evaluate('document.querySelector("[data-testid=toolbar-new-terminal]").click()')
+      await waitFor(() => evaluate('Boolean(document.querySelector(".app-shell[data-terminal-visible] .dual-workspace"))'), 'dual workspace with an active terminal')
+      const botAligned = (sidebarOpen) => evaluate(`(() => {
+        const edge = document.querySelector(${JSON.stringify(sidebarOpen ? '#workbench-sidebar' : '.sidebar-rail')})?.getBoundingClientRect()
+        const bot = document.querySelector('[data-workspace-pane="headless"]')?.getBoundingClientRect()
+        return Boolean(edge?.width && bot?.width && Math.abs(bot.left - edge.right) <= 1)
+      })()`)
+      await waitFor(() => botAligned(false), 'Bot workspace next to the collapsed sidebar rail')
+      await evaluate(`${sidebarToggle}.click()`)
+      await waitFor(() => botAligned(true), 'Bot workspace next to the expanded sidebar while the terminal is open')
+      await evaluate(`${sidebarToggle}.click()`)
+      await waitFor(() => botAligned(false), 'Bot workspace returns to the sidebar rail on collapse')
+      return { name: fixture.name, mode: 'sidebar-picker', iteration, pass: true }
     }
     if (fixture.navigation) {
       const left = '[data-testid=sidebar-hover-trigger]'

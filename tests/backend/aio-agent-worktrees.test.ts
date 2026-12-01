@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -38,6 +38,24 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it('explains how to proceed when the current branch has no commits', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-agent-worktrees-'))
+    roots.push(root)
+    const cwd = join(root, 'project')
+    await git(root, 'init', '-q', cwd)
+    const projectPath = await realpath(cwd)
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async () => ({ cwd: projectPath, ownerProjectId: 'owner-project' }),
+      registerProject: async () => { throw new Error('Unexpected project registration') },
+      status,
+    })
+    await expect(manager.create(projectPath, { kind: 'terminal', agent: 'claude' }))
+      .rejects.toThrow('Create the first commit in the project checkout before starting a Worktree session.')
+    await expect(stat(join(root, 'project.worktrees'))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await manager.list(projectPath, false)).toEqual([])
+  }, 30_000)
+
   it('refuses a redirected sibling worktree directory', async () => {
     const { root, cwd } = await repository()
     const outside = join(root, 'redirected')

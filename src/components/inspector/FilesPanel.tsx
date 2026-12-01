@@ -2,6 +2,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   Folder,
   FolderOpen,
   RefreshCw,
@@ -333,7 +334,8 @@ export function FilesPanel({
   const [searchLoading, setSearchLoading] = useState(false)
   const [searchError, setSearchError] = useState('')
   const [searchTruncated, setSearchTruncated] = useState(false)
-  const [contextMenu, setContextMenu] = useState<{ path: string; x: number; y: number }>()
+  const [contextMenu, setContextMenu] = useState<{ path: string; x: number; y: number; previewHtml: boolean }>()
+  const [htmlPreviewError, setHtmlPreviewError] = useState('')
   const loadToken = useRef(0)
   const loadedProject = useRef<string>(undefined)
   const searchRevision = useRef(0)
@@ -364,6 +366,7 @@ export function FilesPanel({
       setTreeRoots([])
       setExpandedIds(new Set())
       setError('')
+      setHtmlPreviewError('')
       setSkipped(0)
       setVisibleLimit(1_000)
       setExpandErrors(new Map())
@@ -562,10 +565,23 @@ export function FilesPanel({
     setQuery(value)
   }
 
-  const openContextMenu = (event: ReactMouseEvent, path: string) => {
+  const openContextMenu = (event: ReactMouseEvent, path: string, isFile = false) => {
     event.preventDefault()
     event.stopPropagation()
-    setContextMenu({ path, x: Math.min(event.clientX, window.innerWidth - 170), y: Math.min(event.clientY, window.innerHeight - 44) })
+    const previewHtml = isFile && /\.html?$/i.test(path) && typeof window.prime?.projects.previewHtml === 'function'
+    setContextMenu({ path, previewHtml, x: Math.min(event.clientX, window.innerWidth - 170), y: Math.min(event.clientY, window.innerHeight - (previewHtml ? 76 : 44)) })
+  }
+
+  const previewContextHtml = async () => {
+    const previewHtml = window.prime?.projects.previewHtml
+    if (!contextMenu?.previewHtml || !previewHtml) return
+    setContextMenu(undefined)
+    setHtmlPreviewError('')
+    try {
+      await previewHtml(contextMenu.path)
+    } catch (reason) {
+      setHtmlPreviewError(errorMessage(reason))
+    }
   }
 
   const copyContextPath = async () => {
@@ -667,6 +683,7 @@ export function FilesPanel({
 
         {loading ? <p>{t('inspector.files.loading')}</p> : null}
         {error ? <p>{t('inspector.files.listError', { error })}</p> : null}
+        {htmlPreviewError ? <p role="alert">{t('inspector.files.previewHtmlError', { error: htmlPreviewError })}</p> : null}
         {!loading && !error && skipped > 0 ? (
           <p className="file-tree__skipped">
             {t('inspector.files.skippedFolders', { count: skipped })}
@@ -740,7 +757,7 @@ export function FilesPanel({
                   style={{ paddingLeft: `${8 + node.depth * 14}px` }}
                   title={node.path}
                   aria-current={preview?.path === node.fullPath ? 'true' : undefined}
-                  onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path))}
+                  onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path), true)}
                   onClick={() => {
                     if (isReadOnlyPreviewFile(node.name) && typeof window.prime?.projects.openCodeFile === 'function') {
                       previewTabs.open({ root: node.root, path: node.fullPath, relativePath: node.path })
@@ -803,6 +820,7 @@ export function FilesPanel({
         />
       </div> : null}
       {contextMenu ? createPortal(<div className="file-tree-context-menu" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={(event) => event.stopPropagation()}>
+        {contextMenu.previewHtml ? <button type="button" role="menuitem" onClick={() => void previewContextHtml()}><ExternalLink size={13} />{t('inspector.files.previewHtml')}</button> : null}
         <button type="button" role="menuitem" data-testid="copy-path-menu-item" onClick={() => void copyContextPath()}><Copy size={13} />{t('inspector.files.copyPath')}</button>
       </div>, document.body) : null}
     </div>

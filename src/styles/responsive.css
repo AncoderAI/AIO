@@ -26,9 +26,9 @@
   visibility: hidden;
   transition-delay: 0s, var(--sidebar-transition);
 }
-/* Keep the terminal grid fixed when the sidebar appears over the workbench. */
+/* The classic terminal can keep its grid fixed while the sidebar overlays it. */
 .app-shell[data-native-titlebar][data-terminal-visible] { position: relative; }
-.app-shell[data-native-titlebar][data-terminal-visible]:not(:has(.workbench-files-pane)) .auto-hide-panel--sidebar {
+.app-shell[data-native-titlebar][data-terminal-visible]:not(:has(.workbench-files-pane, .dual-workspace)) .auto-hide-panel--sidebar {
   position: absolute;
   inset: 0 auto 0 var(--sidebar-rail-width);
   margin-left: 0;

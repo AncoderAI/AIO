@@ -164,6 +164,7 @@ export default function App() {
   const [pageHistory, setPageHistory] = useState<Exclude<WorkspaceView, 'session'>[]>([])
   const view: WorkspaceView = pageHistory.at(-1) ?? 'session'
   const [gitGraphOpen, setGitGraphOpen] = useState(false)
+  const [gitGraphMounted, setGitGraphMounted] = useState(false)
   const gitGraphVisible = gitGraphOpen && view === 'session'
   const setView = useCallback((nextView: WorkspaceView) => {
     setPageHistory((history) => {
@@ -401,7 +402,14 @@ export default function App() {
     closeSmallestPanels,
     terminalOpen: terminalVisible, terminalCompact: compactTerminalWorkspace, composerRuntime: codingChoice, view,
   })
-  const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>('hidden')
+  const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>(() => {
+    try { if (window.localStorage.getItem('aio.sidebar-pinned.v1') === 'true') return 'manual' } catch {}
+    return 'hidden'
+  })
+  const setSidebarPinnedPreference = useCallback((pinned: boolean) => {
+    setSidebarVisibility(pinned ? 'manual' : 'hidden')
+    try { window.localStorage.setItem('aio.sidebar-pinned.v1', String(pinned)) } catch {}
+  }, [])
   const sidebarHideTimer = useRef<number | undefined>(undefined)
   const [filesOpen, setFilesOpen] = useState(false)
   const [filesPaneMounted, setFilesPaneMounted] = useState(false)
@@ -607,16 +615,16 @@ export default function App() {
   const toggleSidebar = useCallback(() => {
     if (sidebarPinned) return
     if (!autoHidePanels) { persistToggleSidebar(); return }
-    setSidebarVisibility((current) => current === 'manual' ? 'hidden' : 'manual')
-  }, [autoHidePanels, persistToggleSidebar, sidebarPinned])
+    setSidebarPinnedPreference(sidebarVisibility !== 'manual')
+  }, [autoHidePanels, persistToggleSidebar, setSidebarPinnedPreference, sidebarPinned, sidebarVisibility])
   const closeSidebar = useCallback(() => {
     if (sidebarPinned) return
     if (!autoHidePanels) {
       if (settingsState.sidebarOpen) persistToggleSidebar()
       return
     }
-    setSidebarVisibility('hidden')
-  }, [autoHidePanels, persistToggleSidebar, settingsState.sidebarOpen, sidebarPinned])
+    setSidebarPinnedPreference(false)
+  }, [autoHidePanels, persistToggleSidebar, setSidebarPinnedPreference, settingsState.sidebarOpen, sidebarPinned])
   const toggleInspector = useCallback(() => {
     if (!autoHidePanels) { persistToggleInspector(); return }
     if (inspectorRevealed && inspectorManualRef.current) {
@@ -640,10 +648,12 @@ export default function App() {
     openBrowserAction()
   }, [openBrowserAction])
   const openChanges = useCallback(() => {
+    setFilesOpen(false)
+    setGitGraphMounted(true)
     setGitGraphOpen(true)
     setView('session')
-    void refreshGit()
-  }, [refreshGit, setView])
+    if (gitSnapshot.cwd === activeCwd) void refreshGit()
+  }, [activeCwd, gitSnapshot.cwd, refreshGit, setView])
   const hideSidebarOnExit = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (!autoHidePanels) return
     if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--sidebar, [data-testid="sidebar-hover-trigger"]')) return
@@ -1336,7 +1346,13 @@ export default function App() {
     }}>
     <div className="sidebar-rail" onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
       <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
-      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => { setFilesPaneMounted(true); setFilesOpen(!filesOpen) }}>
+      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => {
+        if (!filesOpen) {
+          setGitGraphOpen(false)
+          setFilesPaneMounted(true)
+        }
+        setFilesOpen(!filesOpen)
+      }}>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
           <g data-folder-level="1"><path d="M8.5 14H4a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 4 3.5h3l1.7 1.7H13a1.5 1.5 0 0 1 1.5 1.5v3.4" /></g>
           <g data-folder-level="2">
@@ -1345,9 +1361,8 @@ export default function App() {
         </svg>
       </IconButton>
       <IconButton id="workbench-git-button" data-testid="workbench-git-button" label={t('gitWorkspace.toggle')} aria-expanded={gitGraphVisible} aria-controls="workbench-git-pane" className={gitGraphVisible ? 'is-active' : ''} onClick={() => {
-        const open = !gitGraphVisible
-        setGitGraphOpen(open)
-        if (open) { setView('session'); void refreshGit() }
+        if (gitGraphVisible) setGitGraphOpen(false)
+        else openChanges()
       }}><GitBranch size={17} /></IconButton>
       <DesktopIdeMenu projectRoot={activeProject?.primaryFolder} />
       {dualWorkspaceEnabled ? <LongRunPanel
@@ -1381,9 +1396,9 @@ export default function App() {
           onRevealLog={bridge ? revealInFileManager : undefined}
         />
       </div>
-      {gitGraphVisible ? <section id="workbench-git-pane" className="workbench__content" aria-labelledby="workbench-git-button">
+      {gitGraphMounted ? <section id="workbench-git-pane" className="workbench__content" aria-labelledby="workbench-git-button" hidden={!gitGraphVisible}>
         <Suspense fallback={<LoadingPanel label="git-graph" />}>
-          <GitWorkspace key={activeCwd} projectRoot={activeCwd} projectName={activeProject?.name} status={git} onRefreshStatus={refreshGit} />
+          <GitWorkspace key={activeCwd} active={gitGraphVisible} projectRoot={activeCwd} projectName={activeProject?.name} status={git} statusPending={Boolean(bridge && activeCwd && !activeProject?.inferred && gitSnapshot.cwd !== activeCwd)} onRefreshStatus={refreshGit} />
         </Suspense>
       </section> : null}
       <div className="workbench__content" hidden={gitGraphVisible}><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>

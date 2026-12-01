@@ -7,7 +7,10 @@ use std::{
     sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
-use tauri::{path::BaseDirectory, Emitter, Manager};
+use tauri::{
+    path::BaseDirectory, webview::NewWindowResponse, Emitter, Manager, WebviewUrl,
+    WebviewWindowBuilder,
+};
 
 type Reply = Result<Value, String>;
 type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Reply>>>>;
@@ -235,13 +238,38 @@ pub async fn desktop_request(
             let (id, response) = transport.send(routed_channel, args)?;
             (id, response, transport.pending.clone())
         };
-        match response.recv_timeout(Duration::from_secs(90)) {
+        let result = match response.recv_timeout(Duration::from_secs(90)) {
             Ok(reply) => reply,
             Err(err) => {
                 pending.lock().expect("pending replies lock").remove(&id);
                 Err(format!("No response from AIO service: {err}"))
             }
+        }?;
+        if routed_channel == "projects:preview-html" {
+            let path = PathBuf::from(result.as_str().ok_or("Missing HTML preview path")?);
+            let url = tauri::Url::from_file_path(&path).map_err(|_| "Invalid HTML preview path")?;
+            let title = path
+                .file_name()
+                .ok_or("Missing HTML filename")?
+                .to_string_lossy();
+            WebviewWindowBuilder::new(
+                &app,
+                format!("html-preview-{id}"),
+                WebviewUrl::External(url.clone()),
+            )
+            .title(format!("{title} · AIO"))
+            .inner_size(1050.0, 740.0)
+            .on_navigation(move |candidate| {
+                let mut candidate = candidate.clone();
+                candidate.set_fragment(None);
+                candidate == url
+            })
+            .on_new_window(|_, _| NewWindowResponse::Deny)
+            .build()
+            .map_err(|error| error.to_string())?;
+            return Ok(Value::Null);
         }
+        Ok(result)
     })
     .await
     .map_err(|err| err.to_string())?
@@ -252,14 +280,8 @@ fn pick_folder(app: &tauri::AppHandle) -> Result<Option<String>, String> {
     let owner = app
         .get_webview_window("main")
         .and_then(|window| window.hwnd().ok())
-        .map_or(0, |handle| handle.0 as isize);
-    let source = include_str!("windows_project_folder_picker.cs");
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition @'\n{source}\n'@\n\
-         $selected = [WindowsProjectFolderPicker]::Pick([IntPtr][Int64]{owner}); \
-         if ($null -ne $selected) {{ [Console]::Write($selected) }}"
-    );
-    pick_windows_path(&script, "The project folder dialog could not open")
+        .map_or(std::ptr::null_mut(), |handle| handle.0);
+    crate::windows_folder_picker::pick(owner)
 }
 
 #[cfg(windows)]

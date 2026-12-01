@@ -40,6 +40,43 @@ afterEach(() => {
 })
 
 describe('app keyboard shortcuts lifecycle', () => {
+  it('restores a manually pinned sidebar and remembers closing it', async () => {
+    const tauriWindow = window as typeof window & { __TAURI__?: unknown }
+    tauriWindow.__TAURI__ = {
+      core: { invoke: async () => ({ claude: { available: false }, codex: { available: false } }) },
+      event: { listen: async () => () => undefined },
+    }
+    const container = document.body.appendChild(document.createElement('div'))
+    let root = createRoot(container)
+    const key = 'aio.sidebar-pinned.v1'
+    const trigger = () => container.querySelector<HTMLButtonElement>('[data-testid="sidebar-hover-trigger"]')!
+    const reopen = async () => {
+      await act(async () => root.unmount())
+      root = createRoot(container)
+      await act(async () => root.render(<App />))
+    }
+    window.localStorage.removeItem(key)
+    try {
+      await act(async () => root.render(<App />))
+      expect(trigger().getAttribute('aria-expanded')).toBe('false')
+      await act(async () => trigger().dispatchEvent(new PointerEvent('pointerover', { bubbles: true })))
+      expect(trigger().getAttribute('aria-expanded')).toBe('true')
+      expect(window.localStorage.getItem(key)).toBeNull()
+      await act(async () => trigger().click())
+      await reopen()
+      expect(trigger().getAttribute('aria-expanded')).toBe('true')
+      await act(async () => trigger().click())
+      expect(trigger().getAttribute('aria-expanded')).toBe('false')
+      await reopen()
+      expect(trigger().getAttribute('aria-expanded')).toBe('false')
+    } finally {
+      await act(async () => root.unmount())
+      window.localStorage.removeItem(key)
+      container.remove()
+      delete tauriWindow.__TAURI__
+    }
+  })
+
   it('reveals auto-hidden panels only from their visible toolbar buttons', async () => {
     const tauriWindow = window as typeof window & { __TAURI__?: unknown }
     tauriWindow.__TAURI__ = {
@@ -219,11 +256,21 @@ describe('app keyboard shortcuts lifecycle', () => {
       await click(toggle)
       await vi.waitFor(() => expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).not.toBeNull())
       const surface = container.querySelector('.terminal-surface')
+      await click('#workbench-files-button')
+      expect(container.querySelector('#inspector-panel-files:not([hidden])')).not.toBeNull()
       await click('[data-testid="workbench-git-button"]')
-      expect(container.querySelector('#workbench-git-pane')).not.toBeNull()
+      expect(container.querySelector('#inspector-panel-files:not([hidden])')).toBeNull()
+      expect(container.querySelector('#workbench-git-pane:not([hidden])')).not.toBeNull()
       expect(container.querySelector('.workbench__content[hidden] .terminal-surface')).toBe(surface)
+      await click('#workbench-files-button')
+      expect(container.querySelector('#inspector-panel-files:not([hidden])')).not.toBeNull()
+      expect(container.querySelector('#workbench-git-pane:not([hidden])')).toBeNull()
+      await click('#workbench-files-button')
+      expect(container.querySelector('#inspector-panel-files:not([hidden])')).toBeNull()
+      expect(container.querySelector('#workbench-git-pane:not([hidden])')).toBeNull()
+      await click('[data-testid="workbench-git-button"]')
       await click(toggle)
-      expect(container.querySelector('#workbench-git-pane')).toBeNull()
+      expect(container.querySelector('#workbench-git-pane:not([hidden])')).toBeNull()
       expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
       for (const title of ['项目', '动态', '插件', '技能', '设置']) {
         await click(`.sidebar__footer button[title="${title}"]`)

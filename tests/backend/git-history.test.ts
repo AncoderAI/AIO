@@ -39,13 +39,16 @@ describe('GitService history', () => {
   it('returns a bounded graph with parent links, branch refs and a truncation signal', async () => {
     const cwd = repository()
     const service = new GitService(async (candidate) => candidate)
+    git(cwd, 'tag', 'lightweight')
+    git(cwd, 'tag', '-a', 'release', '-m', 'release')
     const result = await service.history(cwd, { limit: 3, includeRemotes: true })
 
     expect(result.commits).toHaveLength(3)
     expect(result.truncated).toBe(true)
     expect(result.head).toBe(result.commits[0].hash)
     expect(result.commits[0]).toMatchObject({ subject: 'merge feature', parents: [expect.any(String), expect.any(String)] })
-    expect(result.commits[0].refs).toEqual(expect.arrayContaining(['refs/heads/main', 'refs/remotes/origin/main']))
+    expect(result.commits[0].refs).toEqual(expect.arrayContaining(['refs/heads/main', 'refs/remotes/origin/main', 'refs/tags/lightweight', 'refs/tags/release']))
+    expect(result.branches.some(({ ref }) => ref.startsWith('refs/tags/'))).toBe(false)
     expect(result.branches).toEqual(expect.arrayContaining([
       { name: 'main', ref: 'refs/heads/main', remote: false },
       { name: 'origin/main', ref: 'refs/remotes/origin/main', remote: true },
@@ -88,4 +91,46 @@ describe('GitService history', () => {
     await expect(service.history(cwd, { includeRemotes: 'yes' })).rejects.toThrow(/includeRemotes/)
     await expect(service.commitDetails(cwd, 'not-a-hash')).rejects.toThrow(/commit hex id/)
   })
+
+  it('reads historical file patches and compares commit trees without changing the checkout', async () => {
+    const cwd = repository()
+    const service = new GitService(async (candidate) => candidate)
+    const merge = git(cwd, 'rev-parse', 'HEAD')
+    const base = git(cwd, 'rev-parse', 'HEAD^1')
+    const root = git(cwd, 'rev-parse', 'HEAD^^')
+    const rename = (await service.compareCommits(cwd, base, merge))[0]
+    expect(rename).toMatchObject({ previousPath: 'alpha.txt', status: 'R100' })
+
+    for (const patch of [await service.commitDiff(cwd, merge, rename), await service.commitDiff(cwd, merge, rename, base)]) {
+      expect(patch).toMatchObject({ path: rename.path, staged: false, truncated: false })
+      expect(patch.text).toContain('rename from alpha.txt')
+      expect(patch.text).toContain('rename to ')
+      expect(patch.text.split('diff --git')).toHaveLength(2)
+    }
+    const rootFile = { path: 'alpha.txt', status: 'A' }
+    const rootPatch = await service.commitDiff(cwd, root, rootFile, null)
+    expect(rootPatch.text).toContain('+base')
+    expect((await service.commitDiff(cwd, merge, { path: 'main.txt', status: 'M' })).text).toBe('')
+    expect(await service.compareCommits(cwd, merge, base)).toEqual([{ path: 'alpha.txt', previousPath: rename.path, status: 'R100' }])
+    await expect(service.commitDiff(cwd, merge, { path: '../outside', status: 'M' })).rejects.toThrow(/invalid segment/)
+    await expect(service.compareCommits(cwd, '--all', merge)).rejects.toThrow(/commit hex id/)
+    expect(git(cwd, 'status', '--porcelain')).toBe('')
+    expect(git(cwd, 'rev-parse', 'HEAD')).toBe(merge)
+  }, 30_000)
+
+  it('keeps commit history and local refs available when remote refs exceed the display limit', async () => {
+    const cwd = repository()
+    const hash = git(cwd, 'rev-parse', 'HEAD')
+    const entries = Array.from({ length: 2_200 }, (_, index) => (
+      `${hash} refs/remotes/origin/topic-${String(index).padStart(4, '0')}-${'long-name-'.repeat(20)}\n`
+    )).join('')
+    writeFileSync(join(cwd, '.git', 'packed-refs'), `# pack-refs with: sorted\n${entries}`)
+    const service = new GitService(async (candidate) => candidate)
+    const history = await service.history(cwd, { limit: 2 })
+    expect(history.refsIncomplete).toBe(true)
+    expect(history.commits[0]).toMatchObject({ hash, subject: 'merge feature' })
+    expect(history.branches).toContainEqual({ name: 'main', ref: 'refs/heads/main', remote: false })
+    expect(history.branches.filter(({ remote }) => remote).length).toBeLessThanOrEqual(1_000)
+    expect((await service.history(cwd, { limit: 2, includeRemotes: false })).refsIncomplete).toBeUndefined()
+  }, 30_000)
 })

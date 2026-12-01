@@ -20,6 +20,8 @@ const GIT_WORKTREE_OUTPUT_LIMIT = 1024 * 1024
 const GIT_WORKTREE_LIMIT = 1_000
 const GIT_HISTORY_DEFAULT_LIMIT = 200
 const GIT_HISTORY_OUTPUT_LIMIT = 4 * 1024 * 1024
+const GIT_HISTORY_BRANCH_LIMIT = 1_000
+const GIT_HISTORY_TAG_LIMIT = 1_500
 const EMPTY_CONFIG_PATH = process.platform === 'win32' ? 'NUL' : '/dev/null'
 const BASE_GIT_CONFIG = [
   'core.fsmonitor=false',
@@ -118,10 +120,10 @@ function parseHistoryRefs(output: string, includeRemotes: boolean): { branches: 
     const ref = fields[index + 1]
     if (!/^[0-9a-f]{40,64}$/i.test(hash)) throw new Error('Git branches returned an invalid commit id')
     const remote = ref.startsWith('refs/remotes/')
-    if (!ref.startsWith('refs/heads/') && !remote) continue
+    const tag = ref.startsWith('refs/tags/')
+    if (!ref.startsWith('refs/heads/') && !remote && !tag) continue
     if (remote && (!includeRemotes || /\/HEAD$/.test(ref))) continue
-    const name = ref.replace(/^refs\/(?:heads|remotes)\//, '')
-    branches.push({ name, ref, remote })
+    if (!tag) branches.push({ name: ref.replace(/^refs\/(?:heads|remotes)\//, ''), ref, remote })
     const refs = refsByHash.get(hash) ?? []
     refs.push(ref)
     refsByHash.set(hash, refs)
@@ -602,12 +604,9 @@ export class GitService {
     const includeRemotesValue = options?.includeRemotes ?? true
     if (typeof includeRemotesValue !== 'boolean') throw new TypeError('includeRemotes must be a boolean')
     const branch = options?.branch === undefined ? undefined : historyRef(options.branch)
-    const { cwd, overrides } = await this.withRepositoryGuards(cwdValue)
-    const head = await runGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'], { timeoutMs: 5_000, maxBytes: 64 * 1024 }, overrides)
-    if (head.code === 1 && !head.timedOut && !head.outputExceeded) return { commits: [], branches: [], truncated: false }
-    requireProcessSuccess('Git HEAD inspection', head)
+    const cwd = await this.repositoryCwd(requireString(cwdValue, 'cwd', { min: 1, max: 4096 }))
     const historyArgs = [
-      'log', '--date-order', '--no-show-signature', '--format=h%H%x00p%P%x00s%s%x00a%an%x00d%aI%x00', '-z',
+      'log', '--date-order', '--no-decorate', '--no-show-signature', '--format=h%H%x00p%P%x00s%s%x00a%an%x00d%aI%x00', '-z',
       '-n', String(limit + 1),
     ]
     if (branch) historyArgs.push(branch)
@@ -615,21 +614,38 @@ export class GitService {
       historyArgs.push('HEAD', '--branches')
       if (includeRemotesValue) historyArgs.push('--remotes')
     }
-    const refsArgs = ['for-each-ref', '--format=%(objectname)%00%(refname)%00', 'refs/heads']
-    if (includeRemotesValue) refsArgs.push('refs/remotes')
-    const [historyResult, refsResult] = await Promise.all([
-      runGit(cwd, historyArgs, { timeoutMs: 20_000, maxBytes: GIT_HISTORY_OUTPUT_LIMIT }, overrides),
-      runGit(cwd, refsArgs, { timeoutMs: 10_000, maxBytes: GIT_CONFIG_OUTPUT_LIMIT }, overrides),
+    const refGroups = [
+      { prefix: 'refs/heads', format: '%(objectname)', limit: GIT_HISTORY_BRANCH_LIMIT },
+      ...(includeRemotesValue ? [{ prefix: 'refs/remotes', format: '%(objectname)', limit: GIT_HISTORY_BRANCH_LIMIT }] : []),
+      { prefix: 'refs/tags', format: '%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)', limit: GIT_HISTORY_TAG_LIMIT },
+    ]
+    const [head, historyResult, ...refResults] = await Promise.all([
+      runGit(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'], { timeoutMs: 5_000, maxBytes: 64 * 1024 }),
+      runGit(cwd, historyArgs, { timeoutMs: 20_000, maxBytes: GIT_HISTORY_OUTPUT_LIMIT }),
+      ...refGroups.map(({ prefix, limit, format }) => runGit(cwd, ['for-each-ref', `--count=${limit + 1}`,
+        `--format=${format}%00%(refname)%00`, prefix], { timeoutMs: 1_000, maxBytes: GIT_CONFIG_OUTPUT_LIMIT })),
     ])
+    if (head.code === 1 && !head.timedOut && !head.outputExceeded) return { commits: [], branches: [], truncated: false }
+    requireProcessSuccess('Git HEAD inspection', head)
     requireProcessSuccess('Git history', historyResult)
-    requireProcessSuccess('Git branches', refsResult)
     const commits = parseHistoryCommits(historyResult.stdout)
     const truncated = commits.length > limit
     if (truncated) commits.length = limit
-    const { branches, refsByHash } = parseHistoryRefs(refsResult.stdout, includeRemotesValue)
+    let refsIncomplete = false
+    const refOutput = refResults.flatMap((result, index) => {
+      if (result.code !== 0 || result.timedOut || result.outputExceeded) {
+        refsIncomplete = true
+        return []
+      }
+      const lines = result.stdout.split(/\r?\n/).filter(Boolean)
+      const { limit } = refGroups[index]
+      if (lines.length > limit) refsIncomplete = true
+      return lines.slice(0, limit)
+    })
+    const { branches, refsByHash } = parseHistoryRefs(refOutput.join('\n'), includeRemotesValue)
     for (const commit of commits) commit.refs = refsByHash.get(commit.hash) ?? []
     const headValue = head.stdout.trim().toLowerCase()
-    return { commits, branches, head: /^[0-9a-f]{40,64}$/.test(headValue) ? headValue : undefined, truncated }
+    return { commits, branches, head: /^[0-9a-f]{40,64}$/.test(headValue) ? headValue : undefined, truncated, ...(refsIncomplete ? { refsIncomplete } : {}) }
   }
 
   async commitDetails(cwdValue: unknown, hashValue: unknown): Promise<GitCommitDetails> {
@@ -656,6 +672,33 @@ export class GitService {
       date: fields[5],
       files: parseCommitFiles(changed.stdout),
     }
+  }
+
+  async compareCommits(cwdValue: unknown, baseValue: unknown, targetValue: unknown): Promise<GitCommitFile[]> {
+    const base = GitService.requireCommitish(baseValue, 'base commit')
+    const target = GitService.requireCommitish(targetValue, 'target commit')
+    const { cwd, overrides } = await this.withRepositoryGuards(cwdValue)
+    const result = await runGit(cwd, ['diff-tree', '--no-commit-id', '--name-status', '-r', '-z', '-M',
+      '--no-ext-diff', '--no-textconv', `${base}^{commit}`, `${target}^{commit}`],
+    { timeoutMs: 15_000, maxBytes: GIT_STATUS_OUTPUT_LIMIT }, overrides)
+    requireProcessSuccess('Git commit comparison', result)
+    return parseCommitFiles(result.stdout)
+  }
+
+  async commitDiff(cwdValue: unknown, targetValue: unknown, fileValue: unknown, baseValue?: unknown): Promise<GitDiff> {
+    const target = GitService.requireCommitish(targetValue, 'target commit')
+    const base = baseValue == null ? undefined : GitService.requireCommitish(baseValue, 'base commit')
+    if (!isRecord(fileValue)) throw new TypeError('Invalid Git commit file')
+    const path = requireGitPath(fileValue.path)
+    const previousPath = fileValue.previousPath === undefined ? undefined : requireGitPath(fileValue.previousPath, 'previous path')
+    const paths = previousPath && previousPath !== path ? [previousPath, path] : [path]
+    const revisions = base === undefined
+      ? ['--root', '--diff-merges=first-parent', `${target}^{commit}`]
+      : [`${base}^{commit}`, `${target}^{commit}`]
+    // Both endpoints are Git objects, so no worktree file or clean/smudge filter is read.
+    const { cwd, overrides } = await this.withRepositoryGuards(cwdValue)
+    return this.readDiff(cwd, ['diff-tree', '--no-commit-id', '-r', '-p', '-M', '--no-ext-diff',
+      '--no-textconv', '--no-color', '--submodule=short', ...revisions, '--', ...paths], overrides, path, false)
   }
 
   private static requireCommitish(value: unknown, label: string): string {
@@ -735,6 +778,10 @@ export class GitService {
       requireProcessSuccess('Git status', statusResult)
       await rejectFilteredPaths(cwd, [...changedPathStatesFromStatus(statusResult.stdout).keys()], overrides)
     }
+    return this.readDiff(cwd, args, overrides, path, staged)
+  }
+
+  private async readDiff(cwd: string, args: string[], overrides: readonly string[], path: string | undefined, staged: boolean): Promise<GitDiff> {
     const result = await runGit(cwd, args, { timeoutMs: 30_000, maxBytes: GIT_DIFF_OUTPUT_LIMIT }, overrides)
     if (result.outputExceeded) {
       const error = `Diff output exceeded ${GIT_DIFF_OUTPUT_LIMIT / (1024 * 1024)} MiB and was not displayed.`
