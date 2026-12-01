@@ -47,7 +47,8 @@ interface TerminalDrawerProps {
   showPaneActions?: boolean
   launches?: TerminalLaunchRequest[]
   onLaunchesConsumed(ids: string[]): void
-  onActiveAgentChange?(agent?: TerminalAgent, role?: 'bot', isolated?: boolean): void
+  onActiveAgentChange?(agent?: TerminalAgent, role?: 'bot', isolated?: boolean, tabId?: string): void
+  onTabInteract?(tabId: string): void
   onBotChange?(agent?: TerminalAgent): void
   onBotTerminated?(agent: TerminalAgent): void
   onRestoreSettled?(id: string, started: boolean): void
@@ -95,6 +96,7 @@ interface TerminalViewProps {
   label: string
   visible: boolean
   preserveInputFocus?: boolean
+  onInteract?(): void
   onRestoreSettled?(id: string, started: boolean): void
   onStateChange(state: Pick<TerminalTab, 'shellName' | 'connected'>): void
   onSelectionChange(text: string, truncated: boolean): void
@@ -162,7 +164,7 @@ function readTerminalContent(terminal: Terminal): { content: string; contentTrun
   return { content: bounded.text, contentTruncated: bounded.truncated }
 }
 
-const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, branch, ownerProjectId, sessionPath, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, label, visible, preserveInputFocus, onRestoreSettled, onStateChange, onSelectionChange, onTerminated, onError }, ref) {
+const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, branch, ownerProjectId, sessionPath, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, label, visible, preserveInputFocus, onInteract, onRestoreSettled, onStateChange, onSelectionChange, onTerminated, onError }, ref) {
   const { t } = useI18n()
   const [starting, setStarting] = useState(Boolean(agent && cwd && window.prime))
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
@@ -560,6 +562,9 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       className="terminal-surface"
       ref={containerRef}
       hidden={!visible}
+      onPointerDownCapture={(event) => {
+        if (visible && event.button === 0) onInteract?.()
+      }}
       onMouseDownCapture={(event) => {
         // Keep the xterm selection and remember it before the TUI can clear it.
         if (event.button !== 2) return
@@ -604,7 +609,7 @@ function createTab(number: number, launch: TerminalLaunch): TerminalTab {
   }
 }
 
-export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, preserveInputFocus, showPaneActions = true, launches, onLaunchesConsumed, onActiveAgentChange, onBotChange, onBotTerminated, onRestoreSettled, onHeightChange, onHide, onClose, onError, onSelectionChange }, ref) {
+export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerProps>(function TerminalDrawer({ visible, initialLaunch, workspaceGeneration, sessionPath, onNewTerminal, height, minHeight, maxHeight, defaultHeight, preserveInputFocus, showPaneActions = true, launches, onLaunchesConsumed, onActiveAgentChange, onTabInteract, onBotChange, onBotTerminated, onRestoreSettled, onHeightChange, onHide, onClose, onError, onSelectionChange }, ref) {
   const { t } = useI18n()
   const nextNumberRef = useRef(2)
   const viewRefs = useRef(new Map<string, TerminalViewHandle>())
@@ -703,8 +708,8 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   }), [cwd, selectionAvailable, t, visible])
 
   useLayoutEffect(() => {
-    if (visible) onActiveAgentChangeRef.current?.(activeAgent, activeTab?.launch.role, Boolean(activeTab?.launch.branch))
-  }, [activeAgent, activeTab?.launch.role, activeTab?.launch.branch, visible])
+    if (visible) onActiveAgentChangeRef.current?.(activeAgent, activeTab?.launch.role, Boolean(activeTab?.launch.branch), activeTab?.id)
+  }, [activeAgent, activeTab?.launch.role, activeTab?.launch.branch, activeTab?.id, visible])
 
   useEffect(() => {
     onBotChangeRef.current?.(tabs.find((tab) => tab.launch.role === 'bot')?.agent)
@@ -780,6 +785,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
             adoptedShell={tab.launch.adoptedShell}
             onConnect={tab.launch.onConnect}
             preserveInputFocus={preserveInputFocus}
+            onInteract={onTabInteract && (() => onTabInteract(tab.id))}
             onRestoreSettled={onRestoreSettled}
             label={`${tab.shellName} ${tab.number}`}
             visible={visible && tab.id === activeTabId}
@@ -803,6 +809,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
         {tabs.map((tab) => (
           <div className={`terminal-tab ${tab.id === activeTabId ? 'is-active' : ''}`} key={tab.id}>
             <button type="button" role="tab" aria-label={`${tab.shellName} ${tab.number}`} aria-selected={tab.id === activeTabId} onClick={() => {
+              onTabInteract?.(tab.id)
               if (activeTabId === tab.id) viewRefs.current.get(tab.id)?.focus()
               else setActiveTabId(tab.id)
             }}>

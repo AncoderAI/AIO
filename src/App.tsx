@@ -131,6 +131,7 @@ interface ProjectTerminalGroup {
   activeAgent?: CodingChoice
   activeRole?: 'bot'
   activeIsolated?: boolean
+  activeTabId?: string
 }
 
 interface TerminalLaunchContext {
@@ -561,6 +562,7 @@ export default function App() {
   const workspaceTerminalRole = selectedTerminalDraft ? selectedTerminalDraft.role : activeTerminalGroup?.activeRole
   const workspaceTerminalBot = workspaceTerminalRole === 'bot' ? workspaceTerminalAgent : 'none'
   const [terminalWorktreeGeneration, setTerminalWorktreeGeneration] = useState<number>()
+  const [selectedTerminalTab, setSelectedTerminalTab] = useState<{ projectKey: string; tabId: string }>()
   const terminalUseWorktree = !nonGitProject && terminalWorktreeGeneration === workspace.workspaceGeneration
   const ompTerminalActive = terminalOpen && terminalAgent === 'omp'
   const sendComposerToTerminal = useCallback(async (prompt: string) => {
@@ -967,8 +969,11 @@ export default function App() {
   }
   const submitTerminalWorkspaceInput = async (prompt: string) => {
     const generation = workspace.workspaceRef.current.generation
-    const existing = !selectedTerminalDraft && Boolean(activeTerminalGroup?.activeIsolated) === terminalUseWorktree
+    const selectedActiveTab = !selectedTerminalDraft && Boolean(terminalAgent)
+      && selectedTerminalTab?.projectKey === terminalProjectKey && selectedTerminalTab?.tabId === activeTerminalGroup?.activeTabId
+    const existing = !selectedTerminalDraft && (selectedActiveTab || Boolean(activeTerminalGroup?.activeIsolated) === terminalUseWorktree)
       ? terminalDrawerRef.current?.getActiveWorkspaceAgent(workspaceTerminalAgent, workspaceTerminalRole) : undefined
+    if (selectedActiveTab && !existing) throw new Error(t('terminal.agentNotReady'))
     const terminal = await (existing ?? ensureWorkspaceAgent(workspaceTerminalAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
     if (workspace.workspaceRef.current.generation !== generation) throw new Error(t('terminal.agentNotReady'))
     setTerminalSelectionDraft((current) => current === selectedTerminalDraft ? undefined : current)
@@ -1258,12 +1263,17 @@ export default function App() {
             if (!terminalGroup) return current
             return { ...current, [key]: { ...terminalGroup, launches: terminalGroup.launches.filter((request) => !ids.includes(request.id)) } }
           })}
-          onActiveAgentChange={(agent, role, isolated) => {
+          onTabInteract={dualWorkspaceEnabled && visible ? (tabId) => {
+            setSelectedTerminalTab({ projectKey: key, tabId })
+            setTerminalSelectionDraft((current) => current?.projectKey === key ? undefined : current)
+          } : undefined}
+          onActiveAgentChange={(agent, role, isolated, tabId) => {
             if (!visible) return
             setProjectTerminals((current) => {
               const terminalGroup = current[key]
-              if (!terminalGroup || (terminalGroup.activeAgent === agent && terminalGroup.activeRole === role && terminalGroup.activeIsolated === isolated)) return current
-              return { ...current, [key]: { ...terminalGroup, activeAgent: agent, activeRole: role, activeIsolated: isolated } }
+              if (!terminalGroup || (terminalGroup.activeAgent === agent && terminalGroup.activeRole === role
+                && terminalGroup.activeIsolated === isolated && terminalGroup.activeTabId === tabId)) return current
+              return { ...current, [key]: { ...terminalGroup, activeAgent: agent, activeRole: role, activeIsolated: isolated, activeTabId: tabId } }
             })
             if (dualWorkspaceEnabled && agent) {
               setTerminalChoice(agent)
@@ -1409,7 +1419,10 @@ export default function App() {
                   agent={workspaceTerminalAgent}
                   worktreeAvailable={!nonGitProject}
                   useWorktree={terminalUseWorktree}
-                  onUseWorktreeChange={(enabled) => setTerminalWorktreeGeneration(enabled ? workspace.workspaceGeneration : undefined)}
+                  onUseWorktreeChange={(enabled) => {
+                    setSelectedTerminalTab(undefined)
+                    setTerminalWorktreeGeneration(enabled ? workspace.workspaceGeneration : undefined)
+                  }}
                   cliPlugins={registry ? cliPlugins : undefined}
                   onSelect={selectTerminalChoice}
                   botPicker={terminalBotPicker}

@@ -11,6 +11,7 @@ const workspaceOnly = process.argv.includes('--workspace-only')
 const pluginOnly = process.argv.includes('--plugin-only')
 const sidebarOnly = process.argv.includes('--sidebar-only')
 const dualOnly = process.argv.includes('--dual-only')
+const terminalTargetOnly = process.argv.includes('--terminal-target')
 const terminalEditOnly = process.argv.includes('--terminal-edit-mode')
 const headlessImagesOnly = process.argv.includes('--headless-images')
 const rightClickPasteOnly = process.argv.includes('--right-click-paste')
@@ -1082,8 +1083,36 @@ async function verifyDualWorkspaces(browser, catalog) {
       assert.equal(await terminalCount(), before, 'Sending from a selected tab must reuse its terminal')
     }
     await clickTerminalAndSend(/Claude Code 2/, 'Claude Code', 'layout-terminal-2')
+    const selectDraftCli = async (name) => {
+      await cliPicker.click()
+      await left.getByRole('menuitemradio', { name, exact: true }).click()
+      assert.equal(await cliPicker.locator('.menu-select__value').textContent(), name)
+    }
+    const editInWorktree = left.getByRole('checkbox', { name: 'Edit in worktree' })
+    await editInWorktree.uncheck()
+    await selectDraftCli('Codex')
     await clickTerminalAndSend(/OMP 1/, 'OMP', 'layout-terminal')
+    assert.equal(await editInWorktree.isChecked(), false)
+    await selectDraftCli('Claude Code')
+    await clickTerminalAndSend(/OMP 1/, 'OMP', 'layout-terminal')
+    await selectDraftCli('Claude Code')
+    const surfacePrompt = 'Send after clicking inside OMP'
+    await leftInput.fill(surfacePrompt)
+    await left.locator('.terminal-surface:not([hidden])').click()
+    assert.equal(await cliPicker.locator('.menu-select__value').textContent(), 'OMP')
+    assert.match(await leftInput.getAttribute('placeholder'), /OMP/)
+    const beforeSurfaceSend = await terminalCount()
+    assert.equal(await leftInput.inputValue(), surfacePrompt)
+    await leftInput.press('Enter')
+    await page.waitForFunction((text) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+      channel === 'terminal:submit-task' && args[0] === 'layout-terminal' && args[1] === text), surfacePrompt)
+    assert.equal(await terminalCount(), beforeSurfaceSend)
+    await editInWorktree.check()
     await clickTerminalAndSend(/Codex 3/, 'Codex', 'layout-terminal-3')
+    if (terminalTargetOnly) {
+      console.log('Terminal tab and surface clicks synchronize the CLI and submit to the selected terminal ID')
+      return
+    }
     await left.locator('.terminal-tab.is-active .terminal-tab__close').click()
     assert.match(await left.getByRole('tab', { selected: true }).textContent(), /Claude Code 2/)
     assert.equal(await cliPicker.locator('.menu-select__value').textContent(), 'Claude Code')
@@ -1577,6 +1606,8 @@ try {
     await verifyHeadlessImages(browser, catalog)
   } else if (terminalEditOnly) {
     await verifyTerminalEditMode(browser, catalog)
+  } else if (terminalTargetOnly) {
+    await verifyDualWorkspaces(browser, catalog)
   } else if (dualOnly) {
     await verifyDualWorkspaces(browser, catalog)
     await verifyMenuFrequency(browser, catalog)
