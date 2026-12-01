@@ -70,21 +70,21 @@ describe('TerminalWorkspaceInput', () => {
     expect(input().value).toBe('')
   })
 
-  it('keeps a Git draft unsent until editing is enabled and reuses an isolated terminal without another toggle', async () => {
-    const { onSend } = await render({ requireEditMode: true })
-    const send = () => container.querySelector<HTMLButtonElement>('[type="submit"]')!
+  it('sends with Worktree unchecked and lets the user opt in or out', async () => {
+    const onUseWorktreeChange = vi.fn()
+    const { onSend } = await render({ worktreeAvailable: true, onUseWorktreeChange })
+    const checkbox = () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+    expect(checkbox().checked).toBe(false)
     write('update a file')
-    expect(send().disabled).toBe(true)
     await act(async () => input().form!.requestSubmit())
-    expect(onSend).not.toHaveBeenCalled()
-    await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click())
-    await act(async () => send().click())
     expect(onSend).toHaveBeenCalledWith('update a file')
 
-    await render({ requireEditMode: true, editing: true, onSend })
-    write('continue editing')
-    await act(async () => send().click())
-    expect(onSend).toHaveBeenLastCalledWith('continue editing')
+    await act(async () => checkbox().click())
+    expect(onUseWorktreeChange).toHaveBeenLastCalledWith(true)
+    await render({ worktreeAvailable: true, useWorktree: true, onUseWorktreeChange })
+    expect(checkbox().checked).toBe(true)
+    await act(async () => checkbox().click())
+    expect(onUseWorktreeChange).toHaveBeenLastCalledWith(false)
   })
 
   it('turns a pasted image into a temporary file path in the draft', async () => {

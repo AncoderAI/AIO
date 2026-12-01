@@ -10,7 +10,7 @@ import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes
 import type { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
 import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
 import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
-import { GitService, listGitWorktrees } from '../../electron/main/git'
+import { GitService, isNotARepositoryFailure, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
@@ -615,7 +615,12 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'projects:list-worktrees': {
       if (context.smoke) return []
       const cwd = await authorizedCwd(context, requireString(first, 'cwd', { min: 1, max: 4096 }))
-      return listGitWorktrees(cwd)
+      try {
+        return await listGitWorktrees(cwd)
+      } catch (error) {
+        if (isNotARepositoryFailure(error)) return []
+        throw error
+      }
     }
     case 'projects:create-agent-worktree': {
       const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })

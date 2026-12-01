@@ -13,8 +13,9 @@ export interface TerminalWorkspaceInputProps {
   cwd?: string
   agent: CodingChoice
   selectionPending?: boolean
-  requireEditMode?: boolean
-  editing?: boolean
+  worktreeAvailable?: boolean
+  useWorktree?: boolean
+  onUseWorktreeChange?(enabled: boolean): void
   cliPlugins?: readonly CodingCliPluginStatus[]
   onSelect(agent: CodingChoice): void
   botPicker: ReactNode
@@ -30,12 +31,10 @@ const agentLabelKeys: Record<CodingChoice, MessageKey> = {
   codex: 'dualWorkspace.agent.codex',
 }
 
-export function TerminalWorkspaceInput({ cwd, agent, selectionPending, requireEditMode, editing, cliPlugins, onSelect, botPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
+export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeAvailable, useWorktree = false, onUseWorktreeChange, cliPlugins, onSelect, botPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
   const { t } = useI18n()
   const { countSelection, rankOptions } = useChoiceFrequency('terminal-cli')
   const [draft, setDraft] = useState('')
-  const [editMode, setEditMode] = useState(false)
-  const canSend = !requireEditMode || editing || editMode
   const [sending, setSending] = useState(false)
   const [attaching, setAttaching] = useState(false)
   const [error, setError] = useState('')
@@ -97,7 +96,7 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, requireEd
   const submit = async (event?: FormEvent) => {
     event?.preventDefault()
     const prompt = draft.trim()
-    if (!cwd || !prompt || !canSend || selectionPending || inFlight.current) return
+    if (!cwd || !prompt || selectionPending || inFlight.current) return
     inFlight.current = true
     setSending(true)
     setError('')
@@ -146,8 +145,8 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, requireEd
         onChange={(value) => { countSelection(value); onSelect(value as CodingChoice) }}
       />
       {botPicker}
-      {requireEditMode ? <label className="terminal-workspace-input__edit"><input type="checkbox" checked={Boolean(editing || editMode)} disabled={!cwd || editing || sending} onChange={(event) => setEditMode(event.currentTarget.checked)} />{t('dualWorkspace.terminal.editMode')}</label> : null}
-      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || !canSend || sending || attaching || selectionPending}><Send size={14} /></button>
+      {worktreeAvailable ? <label className="terminal-workspace-input__edit"><input type="checkbox" checked={useWorktree} disabled={!cwd || sending} onChange={(event) => onUseWorktreeChange?.(event.currentTarget.checked)} />{t('dualWorkspace.terminal.editMode')}</label> : null}
+      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || sending || attaching || selectionPending}><Send size={14} /></button>
     </div>
   </form>
 }

@@ -873,7 +873,8 @@ async function verifyTerminalEditMode(browser, catalog) {
       await prompt.fill('Update the example')
       if (isGit) {
         await checkbox.waitFor()
-        assert(await send.isDisabled())
+        assert.equal(await checkbox.isChecked(), false)
+        assert(await send.isEnabled())
         await checkbox.check()
       } else {
         await checkbox.waitFor({ state: 'detached' })
@@ -893,6 +894,23 @@ async function verifyTerminalEditMode(browser, catalog) {
       await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'terminal:submit-task').length === 2)
       assert.equal((await calls('projects:create-agent-worktree')).length, isGit ? 1 : 0)
       assert.equal((await calls('terminal:create')).length, 1)
+      await page.getByTestId('toolbar-new-terminal').click()
+      await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'terminal:create').length === 2)
+      await terminal.getByRole('button', { name: 'New terminal', exact: true }).click()
+      await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'terminal:create').length === 3)
+      assert.equal((await calls('projects:create-agent-worktree')).length, isGit ? 1 : 0)
+      for (const { args: [launch] } of (await calls('terminal:create')).slice(1)) {
+        assert.equal(launch.cwd, source)
+        assert.equal(launch.agent, undefined)
+      }
+      if (isGit) {
+        await checkbox.uncheck()
+        await prompt.fill('Continue in the project folder')
+        await send.click()
+        await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'terminal:submit-task').length === 3)
+        assert.equal((await calls('projects:create-agent-worktree')).length, 1)
+        assert.equal((await calls('terminal:create')).at(-1).args[0].cwd, source)
+      }
       if (!isGit) {
         const bot = page.locator('[data-workspace-pane="headless"]')
         const input = bot.locator('[data-testid="headless-bot-input"]:visible')

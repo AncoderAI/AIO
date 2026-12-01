@@ -195,6 +195,10 @@ async function keepsImportedProjectsBeyondTheRecentLimit() {
   assert.equal(recent.length, 20)
   assert(recent.some((item) => item.id === added.at(-1).id))
   await reloaded.close()
+
+  const live = new WireService({ dataPath, smoke: false })
+  assert.deepEqual(await live.request('projects:list-worktrees', added[0].primaryFolder), [])
+  await live.close()
 }
 
 async function isolatesDisabledProviderFromReadyProvider() {

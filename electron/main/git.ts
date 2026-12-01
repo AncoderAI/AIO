@@ -24,6 +24,7 @@ const GIT_HISTORY_BRANCH_LIMIT = 1_000
 const GIT_HISTORY_TAG_LIMIT = 1_500
 const EMPTY_CONFIG_PATH = process.platform === 'win32' ? 'NUL' : '/dev/null'
 const BASE_GIT_CONFIG = [
+  ...(process.platform === 'win32' ? ['core.longpaths=true'] : []),
   'core.fsmonitor=false',
   `core.hooksPath=${EMPTY_CONFIG_PATH}`,
   'diff.external=',

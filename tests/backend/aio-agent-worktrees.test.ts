@@ -38,6 +38,24 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it.skipIf(process.platform !== 'win32')('checks out long paths without changing repository Git configuration', async () => {
+    const { root, cwd } = await repository()
+    const file = join('a'.repeat(75), 'b'.repeat(75), 'source.c')
+    const target = join(root, 'worktree-' + 'c'.repeat(120))
+    const source = join(cwd, file)
+    expect(join(target, file).length).toBeGreaterThan(260)
+    await mkdir(dirname(source), { recursive: true })
+    await writeFile(source, 'source\n')
+    await git(cwd, '-c', 'core.longpaths=true', 'add', '--', file)
+    await git(cwd, '-c', 'core.longpaths=true', 'commit', '-qm', 'add nested file')
+    await git(cwd, 'config', '--local', 'core.longpaths', 'false')
+
+    await createGitWorktree(cwd, target, 'aio/session/long-path')
+
+    await expect(readFile(join(target, file), 'utf8')).resolves.toBe('source\n')
+    expect((await git(cwd, 'config', '--local', 'core.longpaths')).stdout.trim()).toBe('false')
+  }, 30_000)
+
   it('explains how to proceed when the current branch has no commits', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-agent-worktrees-'))
     roots.push(root)

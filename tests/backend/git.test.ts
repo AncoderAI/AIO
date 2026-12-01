@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createGitWorktree, GIT_DIFF_LINE_LIMIT, GIT_STATUS_ENTRY_LIMIT, GitService, listGitWorktrees, removeGitWorktree } from '../../electron/main/git'
@@ -325,7 +325,7 @@ printf 'mutated by filter\n'
 
     expect(worktrees).toEqual(expect.arrayContaining([
       expect.objectContaining({ path: realpathSync(cwd), current: true, detached: false }),
-      expect.objectContaining({ path: realpathSync(target), name: target.split('/').at(-1), branch: 'feature/test', current: false, detached: false }),
+      expect.objectContaining({ path: realpathSync(target), name: basename(target), branch: 'feature/test', current: false, detached: false }),
     ]))
     await expect(createGitWorktree(cwd, `${cwd}-invalid`, '../unsafe')).rejects.toThrow(/branch validation/i)
   })

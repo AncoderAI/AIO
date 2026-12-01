@@ -560,7 +560,8 @@ export default function App() {
   const workspaceTerminalAgent = selectedTerminalDraft?.agent ?? terminalAgent ?? terminalChoice
   const workspaceTerminalRole = selectedTerminalDraft ? selectedTerminalDraft.role : activeTerminalGroup?.activeRole
   const workspaceTerminalBot = workspaceTerminalRole === 'bot' ? workspaceTerminalAgent : 'none'
-  const terminalEditing = !selectedTerminalDraft && activeTerminalGroup?.activeIsolated === true
+  const [terminalWorktreeGeneration, setTerminalWorktreeGeneration] = useState<number>()
+  const terminalUseWorktree = !nonGitProject && terminalWorktreeGeneration === workspace.workspaceGeneration
   const ompTerminalActive = terminalOpen && terminalAgent === 'omp'
   const sendComposerToTerminal = useCallback(async (prompt: string) => {
     if (!terminalDrawerRef.current || !terminalAgent) throw new Error(t('terminal.agentNotReady'))
@@ -919,7 +920,7 @@ export default function App() {
   const ensureWorkspaceAgent = (agent: CodingChoice, fresh = false, role?: 'bot') => {
     if (!terminalProjectKey || !activeCwd) return Promise.reject(new Error(t('terminal.noProject')))
     const projectKey = terminalProjectKey
-    const launchKey = `${projectKey}\0${activeCwd}\0${agent}\0${role ?? ''}`
+    const launchKey = `${projectKey}\0${activeCwd}\0${agent}\0${role ?? ''}\0${terminalUseWorktree}`
     const pending = startingWorkspaceAgents.current
     if (!fresh) {
       const existingLaunch = pending.get(launchKey)
@@ -927,7 +928,8 @@ export default function App() {
     }
     const pendingKey = fresh ? `${launchKey}\0${crypto.randomUUID()}` : launchKey
     let ready!: Promise<TerminalTaskTarget>
-    ready = createIsolatedTerminalContext(agent, role).then((launchContext) => new Promise<TerminalTaskTarget>((resolve, reject) => {
+    const context = terminalUseWorktree ? createIsolatedTerminalContext(agent, role) : Promise.resolve(undefined)
+    ready = context.then((launchContext) => new Promise<TerminalTaskTarget>((resolve, reject) => {
       const onConnect: NonNullable<TerminalLaunch['onConnect']> = (result) => {
         if (result instanceof Error) reject(result)
         else resolve(result)
@@ -965,7 +967,7 @@ export default function App() {
   }
   const submitTerminalWorkspaceInput = async (prompt: string) => {
     const generation = workspace.workspaceRef.current.generation
-    const existing = !selectedTerminalDraft && (terminalEditing || nonGitProject)
+    const existing = !selectedTerminalDraft && Boolean(activeTerminalGroup?.activeIsolated) === terminalUseWorktree
       ? terminalDrawerRef.current?.getActiveWorkspaceAgent(workspaceTerminalAgent, workspaceTerminalRole) : undefined
     const terminal = await (existing ?? ensureWorkspaceAgent(workspaceTerminalAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
     if (workspace.workspaceRef.current.generation !== generation) throw new Error(t('terminal.agentNotReady'))
@@ -986,8 +988,7 @@ export default function App() {
   })
   const createTerminal = async () => {
     try {
-      const context = dualWorkspaceEnabled ? await createIsolatedTerminalContext(workspaceTerminalAgent) : undefined
-      if (!await openTerminal(undefined, true, undefined, undefined, undefined, context)) return
+      if (!await openTerminal(undefined, true)) return
       expandTerminalPane()
       setGitGraphOpen(false)
       setView('session')
@@ -1247,13 +1248,9 @@ export default function App() {
           initialLaunch={group.initialLaunch} workspaceGeneration={isCurrent ? workspace.workspaceGeneration : -1}
           sessionPath={isCurrent ? activeTerminalSessionPath : undefined}
           onRestoreSettled={terminalRestoreSettled}
-          onNewTerminal={async () => {
+          onNewTerminal={() => {
             if (!dualWorkspaceEnabled) return resolveTerminalLaunch(key)
-            if (!isCurrent) return undefined
-            try {
-              const context = await createIsolatedTerminalContext(workspaceTerminalAgent)
-              return resolveTerminalLaunch(key, undefined, true, undefined, undefined, context)
-            } catch (error) { reportError(error); return undefined }
+            return isCurrent ? resolveTerminalLaunch(key, undefined, true) : Promise.resolve(undefined)
           }}
           launches={group.launches}
           onLaunchesConsumed={(ids) => setProjectTerminals((current) => {
@@ -1410,8 +1407,9 @@ export default function App() {
                   key={`${terminalProjectKey ?? ''}\0${activeCwd ?? ''}`}
                   cwd={activeCwd}
                   agent={workspaceTerminalAgent}
-                  requireEditMode={!nonGitProject}
-                  editing={terminalEditing}
+                  worktreeAvailable={!nonGitProject}
+                  useWorktree={terminalUseWorktree}
+                  onUseWorktreeChange={(enabled) => setTerminalWorktreeGeneration(enabled ? workspace.workspaceGeneration : undefined)}
                   cliPlugins={registry ? cliPlugins : undefined}
                   onSelect={selectTerminalChoice}
                   botPicker={terminalBotPicker}
