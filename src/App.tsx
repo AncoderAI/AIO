@@ -402,7 +402,14 @@ export default function App() {
     closeSmallestPanels,
     terminalOpen: terminalVisible, terminalCompact: compactTerminalWorkspace, composerRuntime: codingChoice, view,
   })
-  const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>('hidden')
+  const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>(() => {
+    try { if (window.localStorage.getItem('aio.sidebar-pinned.v1') === 'true') return 'manual' } catch {}
+    return 'hidden'
+  })
+  const setSidebarPinnedPreference = useCallback((pinned: boolean) => {
+    setSidebarVisibility(pinned ? 'manual' : 'hidden')
+    try { window.localStorage.setItem('aio.sidebar-pinned.v1', String(pinned)) } catch {}
+  }, [])
   const sidebarHideTimer = useRef<number | undefined>(undefined)
   const [filesOpen, setFilesOpen] = useState(false)
   const [filesPaneMounted, setFilesPaneMounted] = useState(false)
@@ -608,16 +615,16 @@ export default function App() {
   const toggleSidebar = useCallback(() => {
     if (sidebarPinned) return
     if (!autoHidePanels) { persistToggleSidebar(); return }
-    setSidebarVisibility((current) => current === 'manual' ? 'hidden' : 'manual')
-  }, [autoHidePanels, persistToggleSidebar, sidebarPinned])
+    setSidebarPinnedPreference(sidebarVisibility !== 'manual')
+  }, [autoHidePanels, persistToggleSidebar, setSidebarPinnedPreference, sidebarPinned, sidebarVisibility])
   const closeSidebar = useCallback(() => {
     if (sidebarPinned) return
     if (!autoHidePanels) {
       if (settingsState.sidebarOpen) persistToggleSidebar()
       return
     }
-    setSidebarVisibility('hidden')
-  }, [autoHidePanels, persistToggleSidebar, settingsState.sidebarOpen, sidebarPinned])
+    setSidebarPinnedPreference(false)
+  }, [autoHidePanels, persistToggleSidebar, setSidebarPinnedPreference, settingsState.sidebarOpen, sidebarPinned])
   const toggleInspector = useCallback(() => {
     if (!autoHidePanels) { persistToggleInspector(); return }
     if (inspectorRevealed && inspectorManualRef.current) {

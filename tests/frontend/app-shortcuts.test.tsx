@@ -40,6 +40,43 @@ afterEach(() => {
 })
 
 describe('app keyboard shortcuts lifecycle', () => {
+  it('restores a manually pinned sidebar and remembers closing it', async () => {
+    const tauriWindow = window as typeof window & { __TAURI__?: unknown }
+    tauriWindow.__TAURI__ = {
+      core: { invoke: async () => ({ claude: { available: false }, codex: { available: false } }) },
+      event: { listen: async () => () => undefined },
+    }
+    const container = document.body.appendChild(document.createElement('div'))
+    let root = createRoot(container)
+    const key = 'aio.sidebar-pinned.v1'
+    const trigger = () => container.querySelector<HTMLButtonElement>('[data-testid="sidebar-hover-trigger"]')!
+    const reopen = async () => {
+      await act(async () => root.unmount())
+      root = createRoot(container)
+      await act(async () => root.render(<App />))
+    }
+    window.localStorage.removeItem(key)
+    try {
+      await act(async () => root.render(<App />))
+      expect(trigger().getAttribute('aria-expanded')).toBe('false')
+      await act(async () => trigger().dispatchEvent(new PointerEvent('pointerover', { bubbles: true })))
+      expect(trigger().getAttribute('aria-expanded')).toBe('true')
+      expect(window.localStorage.getItem(key)).toBeNull()
+      await act(async () => trigger().click())
+      await reopen()
+      expect(trigger().getAttribute('aria-expanded')).toBe('true')
+      await act(async () => trigger().click())
+      expect(trigger().getAttribute('aria-expanded')).toBe('false')
+      await reopen()
+      expect(trigger().getAttribute('aria-expanded')).toBe('false')
+    } finally {
+      await act(async () => root.unmount())
+      window.localStorage.removeItem(key)
+      container.remove()
+      delete tauriWindow.__TAURI__
+    }
+  })
+
   it('reveals auto-hidden panels only from their visible toolbar buttons', async () => {
     const tauriWindow = window as typeof window & { __TAURI__?: unknown }
     tauriWindow.__TAURI__ = {
