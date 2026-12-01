@@ -205,7 +205,7 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   // Codex is the only CLI that ignores the WinINET proxy browsers use. Claude
   // Code and OMP talk to their own relays, which reset when sent abroad.
   const proxy = agent === 'codex' ? systemProxyEnvironment() : undefined
-  return { executable, args: launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit, ...(proxy ? { env: proxy } : {}) }
+  return { executable, args: launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit, retryArgs: launch.retryArgs, ...(proxy ? { env: proxy } : {}) }
 }
 
 type AgentTerminalPurpose = 'user' | 'bot' | 'worker'
@@ -968,31 +968,11 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => codingPlugins.requireReady(id),
     startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable) => {
-      const referenceDirectories: string[] = []
-      if (pluginId === 'claude' && !environment) {
-        const normalize = (value: string) => {
-          const slashes = value.replace(/\\/g, '/')
-          return process.platform === 'win32' ? slashes.toLowerCase() : slashes
-        }
-        const input = normalize(prompt)
-        for (const project of store.getProjects()) {
-          if (project.harness !== 'omp') continue
-          for (const folder of project.folders) {
-            if (!isAbsolute(folder) || isPathWithin(folder, cwd) || normalize(folder) === normalize(cwd)) continue
-            const path = normalize(folder).replace(/[.*+?^$\{\}()|[\]\\]/g, '\\$&')
-            if (!new RegExp('(^|[\\s"\'`：:（(，,])' + path + '(?=$|[\\s"\'`。.,，；;）)])').test(input)) continue
-            const canonical = await authorizedCwd(context, folder, project.id).catch(() => undefined)
-            if (canonical && !referenceDirectories.includes(canonical)) referenceDirectories.push(canonical)
-            if (referenceDirectories.length >= 4) break
-          }
-          if (referenceDirectories.length >= 4) break
-        }
-      }
       return coding.send(
         { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
         onAdmitted,
         executable,
-        { environment, role: environment ? 'bot' : undefined, referenceDirectories },
+        { environment, role: environment ? 'bot' : undefined },
       )
     },
     cancelCoding: (id) => coding.cancel(id),

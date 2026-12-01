@@ -277,14 +277,14 @@ class CodexRpcClient {
             cwd: turn.cwd,
             model: turn.model,
             approvalPolicy: 'never',
-            sandbox: 'workspace-write',
+            sandbox: 'danger-full-access',
             excludeTurns: true,
           }
         : {
             cwd: turn.cwd,
             model: turn.model,
             approvalPolicy: 'never',
-            sandbox: 'workspace-write',
+            sandbox: 'danger-full-access',
             ephemeral: false,
           },
       REQUEST_TIMEOUT_MS,
@@ -331,13 +331,7 @@ class CodexRpcClient {
       threadId: nativeId,
       cwd: turn.cwd,
       approvalPolicy: 'never',
-      sandboxPolicy: {
-        type: 'workspaceWrite',
-        writableRoots: [turn.cwd],
-        networkAccess: false,
-        excludeTmpdirEnvVar: true,
-        excludeSlashTmp: true,
-      },
+      sandboxPolicy: { type: 'dangerFullAccess' },
       input: [
         { type: 'text', text: turn.prompt, text_elements: [] },
         ...(turn.images ?? []).map((image) => ({

@@ -43,12 +43,17 @@ describe('TerminalService', () => {
       label: 'Claude Code',
       agent: 'claude',
       retryWithoutArgsOnExit: message,
+      retryArgs: ['-e', "console.log('AIO-RETRY-OK'); setInterval(() => {}, 1000)"],
     })
     const output = () => owner.send.mock.calls.filter(([channel]) => channel === 'terminal:data')
       .map(([, event]) => event.data).join('')
     try {
       // Output after the reset comes from the newly spawned process.
-      await vi.waitFor(() => expect(output().split('\x1bc')[1]).toBeTruthy(), 4_000)
+      await vi.waitFor(() => {
+        const text = output()
+        expect(text).toContain('\x1bc')
+        expect(text).toContain('AIO-RETRY-OK')
+      }, 8_000)
       expect(owner.send.mock.calls.some(([channel]) => channel === 'terminal:exit')).toBe(false)
     } finally {
       await service.kill(owner, terminalId)

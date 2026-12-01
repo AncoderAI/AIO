@@ -77,6 +77,7 @@ export interface CodingCliLaunchOptions {
 export interface CodingCliLaunch {
   args: string[]
   retryWithoutArgsOnExit?: string
+  retryArgs?: string[]
 }
 
 export interface CodingCliWorkerOptions {

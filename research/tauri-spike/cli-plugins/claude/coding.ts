@@ -63,19 +63,18 @@ function validateTurn(turn: CodingTurn): void {
 }
 
 async function commandArgs(turn: CodingTurn): Promise<string[]> {
-  const { nativeId, model, referenceDirectories } = turn
-  const tools = referenceDirectories?.length ? 'Read,Glob,Grep' : turn.environment?.AIO_BOT_CAPABILITY ? 'Read,Glob,Grep,Edit,Write,Bash' : 'Read,Glob,Grep,Edit,Write'
+  const { nativeId, model } = turn
+  const tools = 'Read,Glob,Grep,Edit,Write,Bash'
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--verbose',
-    '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
-    '--safe-mode', '--restricted',
+    '--permission-mode', 'bypassPermissions', '--permission-prompts', 'none',
+    '--safe-mode',
     '--tools', tools, '--allowedTools', tools,
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     '--disable-slash-commands',
   ]
   if (model) args.push('--model', model)
-  if (referenceDirectories?.length) args.push('--add-dir', ...referenceDirectories)
   const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
   if (isAbsolute(configDir)) {
     const settings = join(configDir, 'settings.json')
@@ -210,7 +209,6 @@ class ClaudeConnection {
     readonly executable: string,
     readonly cwd: string,
     readonly model: string | undefined,
-    readonly referenceKey: string,
     private readonly child: ChildProcessWithoutNullStreams,
   ) {
     child.stdout.on('data', (chunk: Buffer) => this.read(chunk))
@@ -243,7 +241,7 @@ class ClaudeConnection {
       child.once('spawn', onSpawn)
       child.once('error', onError)
     })
-    const connection = new ClaudeConnection(turn.executable, turn.cwd, turn.model, JSON.stringify(turn.referenceDirectories ?? []), child)
+    const connection = new ClaudeConnection(turn.executable, turn.cwd, turn.model, child)
     try {
       await onLaunch?.({ agent: 'claude', cwd: turn.cwd })
       return connection
@@ -467,7 +465,7 @@ export function createClaudeRunner(options: { onLaunch?: CodingCliLaunchObserver
       if (key && connection) {
         clearTimeout(sessions.get(key)!.timer)
         sessions.delete(key)
-        if (!connection.alive || connection.model !== turn.model || connection.referenceKey !== JSON.stringify(turn.referenceDirectories ?? [])) {
+        if (!connection.alive || connection.model !== turn.model) {
           await connection.close()
           connection = undefined
         }

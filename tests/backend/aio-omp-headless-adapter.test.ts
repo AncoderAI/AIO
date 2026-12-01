@@ -77,7 +77,7 @@ describe('OMP plugin headless execution', () => {
     })
     expect(options.requireSessionPath).toHaveBeenCalledWith(sessionFile)
     expect(agents.startUnattended).toHaveBeenCalledWith(
-      { cwd: project, sessionPath: sessionFile }, undefined, { evictIdle: false, promptOnly: true },
+      { cwd: project, sessionPath: sessionFile }, 'yolo', { evictIdle: false, promptOnly: true },
     )
     expect(agents.command).toHaveBeenCalledWith('omp-runtime', { type: 'get_last_assistant_text' })
     expect(agents.stop).toHaveBeenCalledWith('omp-runtime')
@@ -114,7 +114,7 @@ describe('OMP plugin headless execution', () => {
     const receipt = await execution.start(project, 'inspect', undefined, undefined, undefined, environment)
     await receipt.done
     expect(agents.startUnattended).toHaveBeenCalledWith(
-      { cwd: project, sessionPath: undefined }, undefined, { evictIdle: false, promptOnly: true, environment },
+      { cwd: project, sessionPath: undefined }, 'yolo', { evictIdle: false, promptOnly: true, environment },
     )
   })
 

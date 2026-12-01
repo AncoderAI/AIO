@@ -47,7 +47,7 @@ function fakeClaude(frames: (turn: number) => unknown[]) {
 
 beforeEach(() => start.mockReset())
 
-it('lets restricted Claude edit only the active workspace and read the chosen user settings path for login', async () => {
+it('gives ordinary Claude full file access and loads user settings for login', async () => {
   const configDir = await mkdtemp(join(tmpdir(), 'aio-claude-settings-'))
   const settings = join(configDir, 'settings.json')
   await writeFile(settings, '{}')
@@ -58,9 +58,9 @@ it('lets restricted Claude edit only the active workspace and read the chosen us
     await runClaude({ executable: process.execPath, cwd: tmpdir(), prompt: 'test', model: 'claude-test-model',
       signal: new AbortController().signal, onDelta: () => undefined })
     const args = start.mock.calls[0][1] as string[]
-    expect(args).toContain('--restricted')
-    expect(args[args.indexOf('--permission-mode') + 1]).toBe('acceptEdits')
-    expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write')
+    expect(args).not.toContain('--restricted')
+    expect(args[args.indexOf('--permission-mode') + 1]).toBe('bypassPermissions')
+    expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write,Bash')
     expect(args).toContain('stream-json')
     expect(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2)).toEqual(['--model', 'claude-test-model'])
     expect(args[args.indexOf('--settings') + 1]).toBe(settings)
@@ -92,19 +92,7 @@ it('publishes Claude commands and file changes as structured activities', async 
   expect(onActivity).toHaveBeenCalledWith({ type: 'upsert', activity: { id: 'edit', kind: 'tool', name: 'Edit', filePaths: ['src/example.ts'], status: 'completed' } })
 })
 
-it('passes an approved reference directory as one argument and uses read-only tools', async () => {
-  const reference = join(tmpdir(), 'reference with spaces')
-  fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'test' }])
-  await runClaude({ executable: process.execPath, cwd: tmpdir(), prompt: 'compare projects', referenceDirectories: [reference],
-    signal: new AbortController().signal, onDelta: () => undefined })
-  const args = start.mock.calls[0][1] as string[]
-  expect(args).toContain('--restricted')
-  expect(args[args.indexOf('--add-dir') + 1]).toBe(reference)
-  expect(args[args.indexOf('--tools') + 1]).toBe('Read,Glob,Grep')
-  expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep')
-})
-
-it('grants Bash and scoped environment only to a trusted Bot turn', async () => {
+it('gives a trusted Bot the same file tools and passes its scoped environment', async () => {
   fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'bot' }])
   await runClaude({
     executable: process.execPath,
@@ -117,7 +105,7 @@ it('grants Bash and scoped environment only to a trusted Bot turn', async () => 
   const args = start.mock.calls[0][1] as string[]
   const options = start.mock.calls[0][2]
   expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write,Bash')
-  expect(args[args.indexOf('--permission-mode') + 1]).toBe('acceptEdits')
+  expect(args[args.indexOf('--permission-mode') + 1]).toBe('bypassPermissions')
   expect(args[args.indexOf('--permission-prompts') + 1]).toBe('none')
   expect(options?.env?.AIO_BOT_CAPABILITY).toBe('secret')
 })

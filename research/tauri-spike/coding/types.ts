@@ -12,7 +12,6 @@ export interface CodingTurn {
   /** Trusted, same-process-only environment additions for an isolated run. */
   environment?: NodeJS.ProcessEnv
   /** Canonical project directories explicitly referenced in a read-only turn. */
-  referenceDirectories?: readonly string[]
   signal: AbortSignal
   onDelta(text: string): void
   /** Reasoning and command execution updates for providers that expose them. */

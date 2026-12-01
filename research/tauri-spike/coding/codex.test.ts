@@ -28,11 +28,11 @@ const fakeServer = [
   "  } else if (frame.method === 'thread/start') {",
   "    appendFileSync('events.log', 'thread/start\n')",
   "    if (frame.params.model) appendFileSync('events.log', 'model:' + frame.params.model + '\n')",
-  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== 'workspace-write') process.exit(10)",
+  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== 'danger-full-access') process.exit(10)",
   "    send({ id: frame.id, result: { thread: { id: 'thread-new' } } })",
   "  } else if (frame.method === 'thread/resume') {",
   "    appendFileSync('events.log', 'thread/resume\n')",
-  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== 'workspace-write') process.exit(11)",
+  "    if (frame.params.approvalPolicy !== 'never' || frame.params.sandbox !== 'danger-full-access') process.exit(11)",
   "    send({ id: frame.id, result: { thread: { id: frame.params.threadId } } })",
   "  } else if (frame.method === 'turn/start') {",
   "    appendFileSync('events.log', 'turn/start\n')",
@@ -40,8 +40,8 @@ const fakeServer = [
   "    if (prompt === 'image-input' && (frame.params.input[1]?.type !== 'image' || frame.params.input[1]?.url !== 'data:image/png;base64,iVBORw0KGgo=')) process.exit(18)",
   "    threadId = frame.params.threadId",
   "    const policy = frame.params.sandboxPolicy",
-  "    if (frame.params.approvalPolicy !== 'never' || policy.networkAccess !== false) process.exit(12)",
-  "    if (policy.type !== 'workspaceWrite' || policy.writableRoots.length !== 1 || policy.writableRoots[0] !== frame.params.cwd || !policy.excludeTmpdirEnvVar || !policy.excludeSlashTmp) process.exit(17)",
+  "    if (frame.params.approvalPolicy !== 'never') process.exit(12)",
+  "    if (policy.type !== 'dangerFullAccess') process.exit(17)",
   "    send({ id: frame.id, result: { turn: { id: 'turn-1' } } })",
   "    if (prompt === 'multiple-visible') {",
   "      send({ method: 'item/completed', params: { item: { id: 'first', type: 'agentMessage', text: 'first answer' }, threadId, turnId: 'turn-1' } })",
@@ -149,7 +149,7 @@ describe('Codex app-server adapter', () => {
     } finally { await service.stopAll() }
   })
 
-  it('starts a project-writable thread, rejects approval, and streams text', async () => {
+  it('starts a thread with full file access, rejects approval, and streams text', async () => {
     const { cwd, executable } = await fixture()
     const deltas: string[] = []
     const progress: string[] = []

@@ -2,7 +2,7 @@ import { isAbsolute, join } from 'node:path'
 
 import { bracketedSubmission, codingCliExecutableCandidates, type CodingCliAdapter } from '../adapter'
 
-const withInteractiveConfig = (args: readonly string[]) => ['-c', 'disable_paste_burst=true', ...args]
+const withInteractiveConfig = (args: readonly string[]) => ['--sandbox', 'danger-full-access', '--ask-for-approval', 'never', '-c', 'disable_paste_burst=true', ...args]
 const systemPromptArgs = (prompt: string) => ['-c', `developer_instructions=${JSON.stringify(prompt)}`]
 
 export const codexAdapter: CodingCliAdapter = {

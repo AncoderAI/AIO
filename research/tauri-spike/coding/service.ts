@@ -51,7 +51,7 @@ interface PendingActivity {
 }
 
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
-export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot'; referenceDirectories?: readonly string[] }
+export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot' }
 export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
 function isProvider(value: unknown): value is CodingProvider {
@@ -399,7 +399,7 @@ export class CodingCliService {
   }
 
   private async execute(session: StoredSession, executable: string, prompt: string, images: import('../../../src/types/api').PromptImage[] | undefined, model: string | undefined, signal: AbortSignal, trusted?: TrustedCodingOptions): Promise<void> {
-    const { environment, referenceDirectories } = trusted ?? {}
+    const environment = trusted?.environment
     const turn = this.active.get(session.id)
     const answer = session.messages[session.messages.length - 1]
     let answerBytes = Buffer.byteLength(answer.text)
@@ -407,7 +407,7 @@ export class CodingCliService {
     try {
       if (environment) isolatedPool = await this.createIsolatedRunner(session.provider)
       const receipt = await (isolatedPool?.run ?? this.run[session.provider])({
-        executable, cwd: session.cwd, prompt, images, model, nativeId: session.nativeId, role: session.role, signal, environment, referenceDirectories,
+        executable, cwd: session.cwd, prompt, images, model, nativeId: session.nativeId, role: session.role, signal, environment,
         onSteerReady: (send) => { if (turn) turn.steer = send },
         onProgress: (phase) => {
           if (signal.aborted || session.progress === phase) return

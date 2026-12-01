@@ -38,7 +38,7 @@ export class OmpHeadlessExecution {
     if (this.options.smoke) return this.startSmoke(cwd, prompt, resume)
     await this.validateResume(cwd, resume)
     const runtime = await this.options.agents.startUnattended(
-      { cwd, sessionPath: resume, ...(model ? { model } : {}) }, undefined, { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}) },
+      { cwd, sessionPath: resume, ...(model ? { model } : {}) }, 'yolo', { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}) },
     )
     try { onReady?.(runtime) }
     catch (error) {

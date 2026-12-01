@@ -24,6 +24,7 @@ export interface TerminalProgram {
   env?: Record<string, string>
   interaction?: TerminalInteractionPolicy
   retryWithoutArgsOnExit?: string
+  retryArgs?: string[]
 }
 
 export interface TerminalInteractionPolicy {
@@ -258,7 +259,7 @@ export class TerminalService {
             owned.editorReady = owned.editorReadyTexts.length === 0
             owned.editorOutputWindow = ''
             owned.modeScanTail = ''
-            owned.terminal = spawnTerminal([], child.cols, child.rows)
+            owned.terminal = spawnTerminal(program?.retryArgs ?? [], child.cols, child.rows)
             this.forwardOutput(terminalId, owned, '\x1bc')
             watch(owned.terminal)
             return
