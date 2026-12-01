@@ -164,6 +164,7 @@ export default function App() {
   const [pageHistory, setPageHistory] = useState<Exclude<WorkspaceView, 'session'>[]>([])
   const view: WorkspaceView = pageHistory.at(-1) ?? 'session'
   const [gitGraphOpen, setGitGraphOpen] = useState(false)
+  const [gitGraphMounted, setGitGraphMounted] = useState(false)
   const gitGraphVisible = gitGraphOpen && view === 'session'
   const setView = useCallback((nextView: WorkspaceView) => {
     setPageHistory((history) => {
@@ -640,10 +641,11 @@ export default function App() {
     openBrowserAction()
   }, [openBrowserAction])
   const openChanges = useCallback(() => {
+    setGitGraphMounted(true)
     setGitGraphOpen(true)
     setView('session')
-    void refreshGit()
-  }, [refreshGit, setView])
+    if (gitSnapshot.cwd === activeCwd) void refreshGit()
+  }, [activeCwd, gitSnapshot.cwd, refreshGit, setView])
   const hideSidebarOnExit = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (!autoHidePanels) return
     if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--sidebar, [data-testid="sidebar-hover-trigger"]')) return
@@ -1345,9 +1347,8 @@ export default function App() {
         </svg>
       </IconButton>
       <IconButton id="workbench-git-button" data-testid="workbench-git-button" label={t('gitWorkspace.toggle')} aria-expanded={gitGraphVisible} aria-controls="workbench-git-pane" className={gitGraphVisible ? 'is-active' : ''} onClick={() => {
-        const open = !gitGraphVisible
-        setGitGraphOpen(open)
-        if (open) { setView('session'); void refreshGit() }
+        if (gitGraphVisible) setGitGraphOpen(false)
+        else openChanges()
       }}><GitBranch size={17} /></IconButton>
       <DesktopIdeMenu projectRoot={activeProject?.primaryFolder} />
       {dualWorkspaceEnabled ? <LongRunPanel
@@ -1381,9 +1382,9 @@ export default function App() {
           onRevealLog={bridge ? revealInFileManager : undefined}
         />
       </div>
-      {gitGraphVisible ? <section id="workbench-git-pane" className="workbench__content" aria-labelledby="workbench-git-button">
+      {gitGraphMounted ? <section id="workbench-git-pane" className="workbench__content" aria-labelledby="workbench-git-button" hidden={!gitGraphVisible}>
         <Suspense fallback={<LoadingPanel label="git-graph" />}>
-          <GitWorkspace key={activeCwd} projectRoot={activeCwd} projectName={activeProject?.name} status={git} onRefreshStatus={refreshGit} />
+          <GitWorkspace key={activeCwd} active={gitGraphVisible} projectRoot={activeCwd} projectName={activeProject?.name} status={git} statusPending={Boolean(bridge && activeCwd && !activeProject?.inferred && gitSnapshot.cwd !== activeCwd)} onRefreshStatus={refreshGit} />
         </Suspense>
       </section> : null}
       <div className="workbench__content" hidden={gitGraphVisible}><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>

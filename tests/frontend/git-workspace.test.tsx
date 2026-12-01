@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GitWorkspace } from '../../src/components/GitWorkspace'
 import { layoutGitGraph } from '../../src/lib/git-graph-layout'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { GitHistoryCommit } from '../../src/types/api'
+import type { GitHistory, GitHistoryCommit } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -48,12 +48,30 @@ describe('GitWorkspace', () => {
     vi.restoreAllMocks()
   })
 
+  it('shows local commits before remote refs and status finish loading', async () => {
+    const local = { commits, branches: [], truncated: false }
+    let finishRemote!: (value: GitHistory) => void
+    const remote = new Promise<GitHistory>((resolve) => { finishRemote = resolve })
+    const history = vi.fn(async (_cwd: string, options: { includeRemotes: boolean }) => options.includeRemotes ? remote : local)
+    Object.defineProperty(window, 'prime', { configurable: true, value: { git: { history } } })
+    await act(async () => {
+      root.render(<I18nProvider preference="en"><GitWorkspace projectRoot="/repo" statusPending status={{ isRepo: false, files: [] }} onRefreshStatus={vi.fn()} /></I18nProvider>)
+    })
+    expect(container.querySelectorAll('[data-testid="git-history-row"]')).toHaveLength(commits.length)
+    expect(container.querySelector('.git-workspace__history')?.getAttribute('aria-busy')).toBe('true')
+    await act(async () => finishRemote({ ...local, refsIncomplete: true }))
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Commit history is still available')
+    expect(container.querySelectorAll('[data-testid="git-history-row"]')).toHaveLength(commits.length)
+  })
+
   it('renders working changes, commit lanes and selected commit details', async () => {
     const projectRoot = String.raw`C:\repo`
     const history = vi.fn(async () => ({ commits, branches: [{ name: 'main', ref: 'refs/heads/main', remote: false }], head: 'dddddddd', truncated: true }))
-    const commitDetails = vi.fn(async (_cwd: string, hash: string) => ({ hash, subject: 'Merge topic', body: 'Merge body', author: 'Ada', date: '2026-01-04T00:00:00Z', files: [{ path: 'src/main.ts', status: 'M' }] }))
+    const commitDetails = vi.fn(async (_cwd: string, hash: string) => ({ hash, subject: commits.find((commit) => commit.hash === hash)?.subject ?? 'Commit', body: 'Merge body', author: 'Ada', date: '2026-01-04T00:00:00Z', files: [{ path: 'src/main.ts', status: 'M' }] }))
     const diff = vi.fn(async () => ({ path: 'src/new.ts', staged: false, text: '+new line', truncated: false }))
-    Object.defineProperty(window, 'prime', { configurable: true, value: { git: { history, commitDetails, diff } } })
+    const compareCommits = vi.fn(async () => [{ path: 'src/compared.ts', status: 'M' }])
+    const commitDiff = vi.fn(async () => ({ path: 'src/main.ts', staged: false, text: '+historical line', truncated: false }))
+    Object.defineProperty(window, 'prime', { configurable: true, value: { git: { history, commitDetails, diff, compareCommits, commitDiff } } })
 
     await act(async () => {
       root.render(<I18nProvider preference="en"><GitWorkspace projectRoot={projectRoot} projectName="Example" status={{ isRepo: true, branch: 'main', files: [{ path: 'src/main.ts', status: 'M', staged: true, additions: 2, deletions: 1 }, { path: 'src/new.ts', status: '??', staged: false, additions: 1, deletions: 0 }] }} onRefreshStatus={vi.fn()} /></I18nProvider>)
@@ -61,15 +79,49 @@ describe('GitWorkspace', () => {
     })
     await vi.waitFor(() => expect(container.querySelectorAll('[data-testid="git-history-row"]')).toHaveLength(4))
     expect(history).toHaveBeenCalledWith(projectRoot, { limit: 200, branch: undefined, includeRemotes: true })
-    expect(history).toHaveBeenCalledTimes(1)
+    expect(history).toHaveBeenCalledTimes(2)
     expect(container.textContent).toContain('Uncommitted changes (2)')
     expect(container.textContent).toContain('Merge topic')
-    await vi.waitFor(() => expect(container.querySelector('[data-testid="git-commit-details"]')?.textContent).toContain('src/main.ts'))
+    expect(commitDetails).not.toHaveBeenCalled()
+    const selectedRow = container.querySelector<HTMLButtonElement>('[data-testid="git-history-row"][data-hash="dddddddd"]')!
+    await act(async () => selectedRow.click())
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="git-commit-details"]')?.textContent).toContain('main.ts'))
+    expect(container.querySelector('.git-workspace__file-folder')?.textContent).toBe('src')
     expect(commitDetails).toHaveBeenCalledWith(projectRoot, 'dddddddd')
     expect(commitDetails).toHaveBeenCalledTimes(1)
     expect(container.textContent).toContain('Show more commits')
-    expect(container.querySelector('.git-history-row__graph path[d$="V19"]')).not.toBeNull()
+    expect(container.querySelector('.git-history-row__graph path[d$="V17"]')).not.toBeNull()
     expect(new Set([...container.querySelectorAll('[data-testid="git-history-row"] .git-history-row__graph')].map((svg) => svg.getAttribute('width'))).size).toBe(1)
+    expect(selectedRow.querySelector('.git-history-row__description')?.firstElementChild?.classList.contains('git-history-row__refs')).toBe(true)
+    expect(selectedRow.querySelector('.git-history-row__refs .is-head')?.textContent).toBe('HEAD')
+    expect(selectedRow.nextElementSibling?.getAttribute('data-testid')).toBe('git-commit-details')
+    expect(selectedRow.nextElementSibling?.querySelectorAll('.git-workspace__detail-graph span')).toHaveLength(2)
+
+    await act(async () => selectedRow.click())
+    expect(selectedRow.getAttribute('aria-expanded')).toBe('false')
+    expect(container.querySelector('[data-testid="git-commit-details"]')).toBeNull()
+    await act(async () => selectedRow.click())
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="git-commit-details"]')).not.toBeNull())
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('.git-workspace__detail-files button')!.click()
+      await Promise.resolve()
+    })
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="git-commit-diff"]')?.textContent).toContain('+historical line'))
+    expect(commitDiff).toHaveBeenCalledWith(projectRoot, 'dddddddd', { path: 'src/main.ts', status: 'M' }, undefined)
+
+    const targetRow = container.querySelector<HTMLButtonElement>('[data-testid="git-history-row"][data-hash="cccccccc"]')!
+    await act(async () => targetRow.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })))
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="git-commit-details"]')?.textContent).toContain('Commit comparison'))
+    expect(compareCommits).toHaveBeenCalledWith(projectRoot, 'dddddddd', 'cccccccc')
+    expect(container.querySelector('[data-testid="git-commit-details"]')?.textContent).toContain('compared.ts')
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('.git-workspace__detail-files button')!.click()
+      await Promise.resolve()
+    })
+    await vi.waitFor(() => expect(commitDiff).toHaveBeenLastCalledWith(projectRoot, 'cccccccc', { path: 'src/compared.ts', status: 'M' }, 'dddddddd'))
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="Swap comparison direction"]')).not.toBeNull()
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="Close comparison"]')).not.toBeNull()
 
     await act(async () => {
       container.querySelector<HTMLButtonElement>('.git-workspace__change[data-status="??"]')!.click()
@@ -92,5 +144,20 @@ describe('GitWorkspace', () => {
     await act(async () => root.render(<I18nProvider preference="en"><GitWorkspace status={{ isRepo: false, files: [] }} onRefreshStatus={vi.fn()} /></I18nProvider>))
     expect(container.textContent).toContain('No Git repository')
     expect(history).not.toHaveBeenCalled()
+  })
+
+  it('defers history while inactive and refreshes when reopened', async () => {
+    const history = vi.fn(async () => ({ commits, branches: [], head: 'dddddddd', truncated: false }))
+    Object.defineProperty(window, 'prime', { configurable: true, value: { git: { history } } })
+    const view = (active: boolean) => <I18nProvider preference="en"><GitWorkspace projectRoot="/repo" active={active} status={{ isRepo: true, branch: 'main', files: [] }} onRefreshStatus={vi.fn()} /></I18nProvider>
+    await act(async () => root.render(view(false)))
+    expect(history).not.toHaveBeenCalled()
+    await act(async () => root.render(view(true)))
+    await vi.waitFor(() => expect(history).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(container.querySelectorAll('[data-testid="git-history-row"]')).toHaveLength(4))
+    await act(async () => root.render(view(false)))
+    expect(container.querySelectorAll('[data-testid="git-history-row"]')).toHaveLength(4)
+    await act(async () => root.render(view(true)))
+    await vi.waitFor(() => expect(history).toHaveBeenCalledTimes(3))
   })
 })
