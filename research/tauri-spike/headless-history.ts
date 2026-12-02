@@ -37,10 +37,23 @@ export function ompHeadlessTranscript(messages: TranscriptMessage[]): HeadlessSe
     if (message.role !== 'user' && message.role !== 'assistant') continue
     const raw = message.parts.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')
     const text = message.role === 'user' ? visibleHeadlessPrompt(raw) : raw
-    const bytes = Buffer.byteLength(JSON.stringify({ role: message.role, text })) + 1
+    const start = messageTime(message.startedAt)
+    const end = messageTime(message.completedAt)
+    const timestamp = end ?? messageTime(message.timestamp)
+    const entry = {
+      role: message.role, text,
+      ...(timestamp !== undefined ? { timestamp } : {}),
+      ...(start !== undefined && end !== undefined ? { durationMs: Math.max(0, end - start) } : {}),
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(entry)) + 1
     if (bytes > remaining) break
-    if (text) transcript.push({ role: message.role, text })
+    if (text) transcript.push(entry)
     remaining -= bytes
   }
   return transcript.reverse()
+}
+
+function messageTime(value: string | number | undefined): number | undefined {
+  const time = typeof value === 'string' ? Date.parse(value) : value
+  return time !== undefined && Number.isFinite(time) ? time : undefined
 }

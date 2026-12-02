@@ -121,7 +121,7 @@ export class HeadlessService {
     const prompt = bot ? `${bot.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
     const job: HeadlessJob = {
       id: randomUUID(), pluginId: options.pluginId, projectId: options.projectId, cwd,
-      status: 'running', text: '', ...(options.role ? { role: options.role } : {}),
+      status: 'running', text: '', startedAt: Date.now(), ...(options.role ? { role: options.role } : {}),
     }
     this.retain(job)
     this.publish(job)
@@ -314,6 +314,7 @@ export class HeadlessService {
   }
 
   private publish(job: HeadlessJob): void {
+    if (job.status !== 'running') job.completedAt ??= Date.now()
     this.dependencies.publish(snapshot(job))
   }
 }

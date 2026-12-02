@@ -130,6 +130,8 @@ function storedSession(value: unknown): value is StoredSession {
     && value.messages.every((message) => isRecord(message)
       && (message.role === 'user' || message.role === 'assistant')
       && typeof message.text === 'string' && Buffer.byteLength(message.text) <= MAX_MESSAGE_BYTES
+      && (message.timestamp === undefined || typeof message.timestamp === 'number' && Number.isFinite(message.timestamp))
+      && (message.durationMs === undefined || typeof message.durationMs === 'number' && Number.isFinite(message.durationMs) && message.durationMs >= 0)
       && (message.activities === undefined || (Array.isArray(message.activities)
         && message.activities.length <= MAX_CODING_ACTIVITIES
         && message.activities.every(isCodingActivity))))
@@ -282,9 +284,11 @@ export class CodingCliService {
     if (!session || !await ownsCwd(session.cwd)) return null
     return {
       ...this.historySummary(projectId, session),
-      messages: session.messages.map(({ role, text, activities }) => ({
+      messages: session.messages.map(({ role, text, timestamp, durationMs, activities }) => ({
         role,
         text: session.role === 'bot' && role === 'user' ? visibleHeadlessPrompt(text) : text,
+        ...(timestamp !== undefined ? { timestamp } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
         ...(activities?.length ? { activities: activities.map((activity) => ({ ...activity })) } : {}),
       })),
     }
@@ -326,7 +330,7 @@ export class CodingCliService {
       updatedAt: new Date().toISOString(),
       messages: [
         ...(previous?.messages ?? []),
-        { role: 'user', text: prompt },
+        { role: 'user', text: prompt, timestamp: Date.now() },
         { role: 'assistant', text: '', activities: [] },
       ],
     }
@@ -402,6 +406,7 @@ export class CodingCliService {
     const environment = trusted?.environment
     const turn = this.active.get(session.id)
     const answer = session.messages[session.messages.length - 1]
+    const startedAt = session.messages[session.messages.length - 2].timestamp
     let answerBytes = Buffer.byteLength(answer.text)
     let isolatedPool: CodingHeadlessRunnerPool | undefined
     const rememberNativeId = (nativeId: string): boolean => {
@@ -476,6 +481,8 @@ export class CodingCliService {
         if (terminal) answer.activities = finalizeCodingActivities(answer.activities, terminal)
       }
       this.streamed.delete(session.id)
+      answer.timestamp = Date.now()
+      if (startedAt !== undefined) answer.durationMs = Math.max(0, answer.timestamp - startedAt)
       delete session.progress
       session.revision += 1
       session.updatedAt = new Date().toISOString()

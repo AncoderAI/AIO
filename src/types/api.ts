@@ -885,6 +885,8 @@ export interface HeadlessJob {
   cwd?: string
   status: 'running' | 'completed' | 'failed' | 'cancelled'
   text: string
+  startedAt?: number
+  completedAt?: number
   tools?: HeadlessToolProgress[]
   /** Reasoning and command activity for the assistant message currently streaming. */
   activities?: CodingActivity[]

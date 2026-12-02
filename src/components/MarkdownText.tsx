@@ -1,8 +1,9 @@
-import { memo, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import type { Components } from 'react-markdown'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { openExternalUrl } from '@/lib/desktop-actions'
+import { parseFilePreviewLink, type FilePreviewLink } from '@/lib/file-preview-link'
 import { useI18n } from '@/lib/i18n'
 import { rendererLog } from '@/lib/log'
 
@@ -10,7 +11,10 @@ interface MarkdownTextProps {
   text: string
   /** Actively streaming text throttles Markdown re-parses to a coherent committed snapshot. */
   streaming?: boolean
+  onOpenFileLink?(file: FilePreviewLink): void
 }
+
+const OpenFileLinkContext = createContext<MarkdownTextProps['onOpenFileLink']>(undefined)
 
 function openMarkdownLink(event: MouseEvent<HTMLAnchorElement>, href?: string): void {
   if (!href) return
@@ -34,6 +38,11 @@ function openMarkdownLink(event: MouseEvent<HTMLAnchorElement>, href?: string): 
 const markdownPlugins = [remarkGfm]
 const MarkdownLink: Components['a'] = ({ node: _node, href, children, ...props }) => {
   const { t } = useI18n()
+  const openFileLink = useContext(OpenFileLinkContext)
+  const file = openFileLink && href ? parseFilePreviewLink(href) : undefined
+  if (file && openFileLink) {
+    return <button type="button" className="markdown-file-preview" title={file.path} onClick={() => openFileLink(file)}>{children}</button>
+  }
   return href && (/^(https?:|mailto:|#)/i.test(href))
     ? <a {...props} href={href} rel="noreferrer" onClick={(event) => openMarkdownLink(event, href)}>{children}</a>
     : <span className="markdown-link-unsupported" title={href ? t('transcript.projectRelativeLink', { href }) : undefined}>{children}</span>
@@ -78,7 +87,7 @@ export function advanceStreamingParse(
 }
 
 /** Render model-authored Markdown without enabling raw HTML or remote images. */
-export const MarkdownText = memo(function MarkdownText({ text, streaming = false }: MarkdownTextProps) {
+export const MarkdownText = memo(function MarkdownText({ text, streaming = false, onOpenFileLink }: MarkdownTextProps) {
   const parseStateRef = useRef<StreamingParseState>({ boundary: text.length, lastParseAt: 0 })
   const [, setParseRevision] = useState(0)
 
@@ -111,9 +120,13 @@ export const MarkdownText = memo(function MarkdownText({ text, streaming = false
   // Keep the committed Markdown subtree intact between parses. Rendering the
   // unparsed suffix as a sibling block makes punctuation and partial words
   // jump onto separate lines while tokens are still arriving.
+  const previewEnabled = Boolean(onOpenFileLink)
   const markdown = useMemo(
-    () => <ReactMarkdown remarkPlugins={markdownPlugins} skipHtml components={markdownComponents}>{parsedText}</ReactMarkdown>,
-    [parsedText],
+    () => <ReactMarkdown remarkPlugins={markdownPlugins} skipHtml components={markdownComponents}
+      urlTransform={previewEnabled ? (url, key) => key === 'href' && parseFilePreviewLink(url) ? url : defaultUrlTransform(url) : undefined}>
+      {parsedText}
+    </ReactMarkdown>,
+    [parsedText, previewEnabled],
   )
-  return <div className="prose">{markdown}</div>
+  return <OpenFileLinkContext.Provider value={onOpenFileLink}><div className="prose">{markdown}</div></OpenFileLinkContext.Provider>
 })

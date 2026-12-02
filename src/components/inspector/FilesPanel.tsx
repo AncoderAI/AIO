@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom'
 import { codeFileKind } from '@/lib/code-file-kind'
 import { basename } from '@/lib/data'
 import { errorMessage } from '@/lib/errors'
+import { absoluteProjectPath, type FilePreviewRequest } from '@/lib/file-preview-link'
 import { useI18n } from '@/lib/i18n'
 import type { GitStatus, ProjectFileEntry, ProjectRecord } from '@/types/api'
 import { EmptyState } from '../ui'
@@ -44,11 +45,6 @@ type ProjectSearchApi = typeof window.prime.projects & {
   searchProjectFiles?(root: string, query: string, requestId: string): Promise<{ paths: string[]; truncated: boolean }>
   searchProjectCode?(root: string, query: string, requestId: string): Promise<{ matches: Array<{ path: string; line: number; column: number; preview: string }>; truncated: boolean }>
   cancelProjectSearch?(requestId: string): Promise<void>
-}
-
-function absoluteProjectPath(root: string, path: string): string {
-  const separator = root.includes('\\') ? '\\' : '/'
-  return `${root.replace(/[\\/]$/, '')}${separator}${path.split('/').join(separator)}`
 }
 
 function fileLocationQuery(value: string): { query: string; line?: number; column?: number } {
@@ -309,6 +305,7 @@ export function FilesPanel({
   onTreeWidthChange = () => undefined,
   onPreviewVisibilityChange,
   onReveal,
+  previewRequest,
 }: {
   project?: ProjectRecord
   git: GitStatus
@@ -318,6 +315,7 @@ export function FilesPanel({
   onTreeWidthChange?(value: number): void
   onPreviewVisibilityChange?(open: boolean): void
   onReveal(path: string): void
+  previewRequest?: FilePreviewRequest
 }) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
@@ -341,6 +339,19 @@ export function FilesPanel({
   const searchRevision = useRef(0)
   const navigationRevision = useRef(0)
   const previewTabs = useFilePreviewTabs(project?.id)
+  const openPreviewTab = previewTabs.open
+  const consumedPreviewRequest = useRef<FilePreviewRequest>(undefined)
+  useEffect(() => {
+    if (!previewRequest || previewRequest === consumedPreviewRequest.current || previewRequest.projectId !== project?.id) return
+    consumedPreviewRequest.current = previewRequest
+    const { root, relativePath, line, column } = previewRequest
+    openPreviewTab({
+      root,
+      relativePath,
+      path: absoluteProjectPath(root, relativePath),
+      ...(line ? { target: { line, column, revision: ++navigationRevision.current } } : {}),
+    })
+  }, [openPreviewTab, previewRequest, project?.id])
   const previewVisible = Boolean(previewTabs.active)
   useLayoutEffect(() => { onPreviewVisibilityChange?.(visible && previewVisible) }, [onPreviewVisibilityChange, previewVisible, visible])
 

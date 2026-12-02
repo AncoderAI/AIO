@@ -1,6 +1,7 @@
 import { ChevronRight, Hammer } from 'lucide-react'
 import { Fragment, useState } from 'react'
 import type { CodingActivity, CodingActivityStatus } from '@/types/coding'
+import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { MarkdownText } from './MarkdownText'
 import './CodingActivityList.css'
@@ -69,7 +70,11 @@ function CodingActivityItem({ activity }: { activity: CodingActivity }) {
 }
 
 
-export function AssistantReply({ message, streaming }: { message: { text: string; activities?: CodingActivity[] }; streaming: boolean }) {
+export function AssistantReply({ message, streaming, onOpenFileLink }: {
+  message: { text: string; activities?: CodingActivity[] }
+  streaming: boolean
+  onOpenFileLink?(file: FilePreviewLink): void
+}) {
   const groups = new Map<number, CodingActivity[]>()
   for (const activity of message.activities ?? []) {
     const offset = Math.min(activity.textOffset ?? 0, message.text.length)
@@ -82,9 +87,9 @@ export function AssistantReply({ message, streaming }: { message: { text: string
     const text = message.text.slice(consumed, offset)
     consumed = offset
     return <Fragment key={activities[0].id}>
-      {text.trim() ? <MarkdownText text={text} /> : null}
+      {text.trim() ? <MarkdownText text={text} onOpenFileLink={onOpenFileLink} /> : null}
       <CodingActivityList activities={activities} />
     </Fragment>
   })
-  return <>{parts}<MarkdownText text={message.text.slice(consumed)} streaming={streaming} /></>
+  return <>{parts}<MarkdownText text={message.text.slice(consumed)} streaming={streaming} onOpenFileLink={onOpenFileLink} /></>
 }

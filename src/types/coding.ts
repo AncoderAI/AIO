@@ -37,6 +37,8 @@ export type CodingActivityUpdate =
 export interface CodingMessage {
   role: 'user' | 'assistant'
   text: string
+  timestamp?: number
+  durationMs?: number
   activities?: CodingActivity[]
 }
 

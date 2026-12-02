@@ -3,6 +3,7 @@ import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, u
 import type { BotChoice } from './BotSelector'
 import { IconButton } from './ui'
 import { CLAUDE_TURN_TIMEOUT_MESSAGE, errorMessage } from '@/lib/errors'
+import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
@@ -10,6 +11,7 @@ import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYT
 import type { HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
 import type { CodingActivity } from '@/types/coding'
 import { AssistantReply } from './CodingActivityList'
+import { HeadlessMessageActions } from './HeadlessMessageActions'
 import './HeadlessBotWorkspace.css'
 
 interface HeadlessBotMessage {
@@ -17,6 +19,8 @@ interface HeadlessBotMessage {
   text: string
   images?: DraftImage[]
   activities?: CodingActivity[]
+  timestamp?: number
+  durationMs?: number
 }
 
 interface DraftImage {
@@ -75,7 +79,12 @@ function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): Head
       ? { id: tool.id, kind: 'command', command: tool.name, output: '', status, textOffset: tool.textOffset }
       : { ...tool, kind: 'tool', status }
   })
-  const value: HeadlessBotMessage = { role: 'assistant', text: job.text, activities: activities ?? (last?.role === 'assistant' ? last.activities : undefined) }
+  const value: HeadlessBotMessage = {
+    role: 'assistant', text: job.text,
+    activities: activities ?? (last?.role === 'assistant' ? last.activities : undefined),
+    timestamp: job.completedAt,
+    durationMs: job.startedAt !== undefined && job.completedAt !== undefined ? Math.max(0, job.completedAt - job.startedAt) : undefined,
+  }
   if (last?.role === 'assistant') next[next.length - 1] = value
   else next.push(value)
   return next
@@ -100,6 +109,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   initialSession?: HeadlessSession
   onResumeChange?(resume: string): void
   onRunningChange?(running: boolean): void
+  onOpenFileLink?(cwd: string, file: FilePreviewLink): void
 }>(function HeadlessBotWorkspace({
   projectId,
   cwd,
@@ -113,9 +123,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   initialSession,
   onResumeChange,
   onRunningChange,
+  onOpenFileLink,
 }, forwardedRef) {
   const { locale, t } = useI18n()
+  const openFileLink = useMemo(() => cwd && onOpenFileLink
+    ? (file: FilePreviewLink) => onOpenFileLink(cwd, file)
+    : undefined, [cwd, onOpenFileLink])
   const key = scopeKey(projectId, cwd, choice, role)
+  const [editing, setEditing] = useState<{ key: string; index: number; text: string }>()
+  const [actionError, setActionError] = useState<{ key: string; message: string }>()
   const [scopes, setScopes] = useState<ScopeMap>(() => key && initialSession
     ? { [key]: { draft: '', messages: initialSession.messages, resume: initialSession.resume } }
     : {})
@@ -195,13 +211,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (!key || !projectId || !cwd || choice === 'none' || inFlight.current.has(key)) return
     inFlight.current.add(key)
     let admitted = false
+    const startedAt = Date.now()
     patch(key, (current) => ({
       ...current,
       queued: current.queued?.slice(1),
       job: undefined,
       processing: true,
       error: undefined,
-      messages: [...current.messages, { role: 'user', text: prompt, images: message.images }, { role: 'assistant', text: '' }],
+      messages: [...current.messages, { role: 'user', text: prompt, images: message.images, timestamp: startedAt }, { role: 'assistant', text: '' }],
     }))
     try {
       const run = window.prime?.headless?.run
@@ -242,7 +259,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         queuePaused: current.queuePaused || final.status !== 'completed',
         resume: final.resume ?? current.resume,
         error: final.status === 'failed' ? final.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed) : undefined,
-        messages: updateAssistant(current.messages, final),
+        messages: updateAssistant(current.messages, { ...final, startedAt: final.startedAt ?? startedAt, completedAt: final.completedAt ?? Date.now() }),
       }))
     } catch (error) {
       pendingCancels.current.get(key)?.resolve(false)
@@ -343,16 +360,66 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }, [visible, displayedMessages])
   if (!visible) return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} data-role={role} hidden />
   const selectCopy = role === 'bot' ? t('headlessBot.select') : ordinaryCopy.select
+  const formatTime = (time: number) => new Date(time).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
+  const today = new Date().toDateString()
+  let previousUserDate: string | undefined
+  let previousUserTime: number | undefined
+  const formatDuration = (durationMs: number) => {
+    const seconds = Math.round(durationMs / 1_000)
+    const units = [['hour', Math.floor(seconds / 3600)], ['minute', Math.floor(seconds / 60) % 60], ['second', seconds % 60]] as const
+    return units.filter(([unit, value]) => value || (unit === 'second' && seconds === 0))
+      .map(([unit, value]) => new Intl.NumberFormat(locale, { style: 'unit', unit, unitDisplay: 'short' }).format(value)).join(' ')
+  }
   return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} data-role={role} aria-label={role === 'bot' ? t('headlessBot.aria') : ordinaryCopy.aria}>
     <div className="headless-bot-workspace__messages scroll-area" ref={messagesRef} aria-live="polite" onScroll={(event) => {
       const messages = event.currentTarget
       followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
     }}>
-      {displayedMessages.map((message, index) => <article className={`headless-bot-message is-${message.role}`} key={`${message.role}:${index}`}>
+      {displayedMessages.map((message, index) => {
+        const candidateDate = message.timestamp === undefined ? undefined : new Date(message.timestamp)
+        const date = candidateDate && Number.isFinite(candidateDate.getTime()) ? candidateDate : undefined
+        const time = date?.getTime()
+        const isUser = message.role === 'user'
+        const isEditing = editing && editing.key === key && editing.index === index ? editing : undefined
+        const showDate = isUser && date && (previousUserDate !== date.toDateString()
+          || (previousUserTime !== undefined && date.getTime() - previousUserTime >= 30 * 60_000))
+        if (isUser && date) { previousUserDate = date.toDateString(); previousUserTime = time }
+        const editingAllowed = isUser && Boolean(key && canSend && (message.text || message.images?.length))
+        return <article className={`headless-bot-message is-${message.role}`} key={`${key}:${message.role}:${index}`}>
+        {showDate && date ? <time className="headless-message-date" dateTime={date.toISOString()}>
+          {date.toDateString() === today ? t('headlessBot.today') : date.toLocaleDateString(locale, { dateStyle: 'medium' })} {formatTime(date.getTime())}
+        </time> : null}
         <strong>{message.role === 'user' ? t('headlessBot.you') : providerName}</strong>
         {message.images?.length ? <div className="headless-image-strip">{message.images.map((image) => <ImagePreview key={image.id} image={image} />)}</div> : null}
-        {message.role === 'assistant' ? <AssistantReply message={message} streaming={running && index === displayedMessages.length - 1} /> : <p>{message.text}</p>}
-      </article>)}
+        {!isUser && time !== undefined && message.durationMs !== undefined ? <details className="headless-message-duration">
+          <summary>{t('transcript.workedFor', { duration: formatDuration(message.durationMs) })}</summary>
+          <span>{formatTime(time - message.durationMs)} – {formatTime(time)}</span>
+        </details> : null}
+        {message.role === 'assistant' ? <AssistantReply message={message} streaming={running && index === displayedMessages.length - 1} onOpenFileLink={openFileLink} /> : <p>{message.text}</p>}
+        {(isUser || !busy || index < displayedMessages.length - 1) ? <HeadlessMessageActions
+          role={message.role} text={message.text} timestamp={time}
+          onError={(error) => { if (key) setActionError({ key, message: errorMessage(error) }) }}
+          onEdit={editingAllowed && key ? () => setEditing({ key, index, text: message.text }) : undefined}
+        /> : null}
+        {isEditing && key ? <form className="headless-message-edit" onSubmit={(event) => {
+          event.preventDefault()
+          const text = isEditing.text.trim() || (message.images?.length ? t('composer.images.describe') : '')
+          if (!text || !canSend) return
+          const id = ++queueSequence.current
+          patch(key, (current) => ({
+            ...current, queuePaused: false, queued: [...(current.queued ?? []), { id, text, images: message.images }],
+          }))
+          setEditing(undefined)
+        }}>
+          <textarea aria-label={t('headlessBot.editMessage')} value={isEditing.text} rows={3}
+            onChange={(event) => setEditing({ ...isEditing, text: event.target.value })} />
+          <footer>
+            <button type="button" className="button button--compact" onClick={() => setEditing(undefined)}>{t('common.cancel')}</button>
+            <button type="submit" className="button button--compact" disabled={!canSend || (!isEditing.text.trim() && !message.images?.length)}>{t('headlessBot.sendEdited')}</button>
+          </footer>
+        </form> : null}
+      </article>
+      })}
       {showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot') ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
     </div>
     {queuedCount ? <section className="headless-bot-workspace__queue composer-queue" aria-label={t('composer.queue.title')}>
@@ -372,6 +439,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       </ol>
     </section> : null}
     <form className="headless-bot-workspace__composer" onSubmit={submit}>
+      {actionError?.key === key && actionError ? <p className="headless-bot-workspace__error" role="alert">{actionError.message}</p> : null}
       {scope?.error && scope.error !== CLAUDE_TURN_TIMEOUT_MESSAGE ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}
       {!projectId || !cwd ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.noProject') : ordinaryCopy.noProject}</p> : null}
       {!available && choice !== 'none' ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable}</p> : null}

@@ -118,6 +118,13 @@ async function installBridge(page, fixture) {
         }
         case 'projects:touch': return true
         case 'projects:list-worktrees': return []
+        case 'projects:list-directory': return { entries: [], skipped: 0 }
+        case 'projects:preview-html': case 'projects:close-code-file': return null
+        case 'projects:open-code-file': {
+          const fileName = args[1].split(/[\\/]/).at(-1)
+          return { id: fileName, fileName, byteLength: 40, totalLines: 3, kind: fileName.endsWith('.md') ? 'markdown' : 'source' }
+        }
+        case 'projects:read-code-lines': return { start: 0, lines: ['first', 'second', 'third'] }
         case 'projects:list-agent-worktrees': return structuredClone(state.agentWorktrees)
         case 'projects:create-agent-worktree': {
           if (state.failNextWorktree) {
@@ -918,10 +925,17 @@ async function verifyTerminalEditMode(browser, catalog) {
         await input.fill('Fixture streaming read the project')
         await input.press('Enter')
         await page.waitForFunction(() => Object.values(window.__AIO_PLUGIN_TEST__.jobs).some((job) => job.status === 'running'))
+        const userMessage = bot.locator('.headless-bot-message.is-user:visible').first()
+        const userActions = userMessage.locator('.headless-message-actions')
+        await page.mouse.move(0, 0)
+        assert.equal(await userActions.evaluate((element) => getComputedStyle(element).opacity), '0')
+        await userMessage.locator('p').hover()
+        assert.equal(await userActions.evaluate((element) => getComputedStyle(element).opacity), '1')
+        assert.equal(await userActions.getByRole('button', { name: 'Edit message' }).count(), 1)
         await page.evaluate(() => {
           const state = window.__AIO_PLUGIN_TEST__
           const job = Object.values(state.jobs).find(({ status }) => status === 'running')
-          job.text = 'Fixture reply typography.'
+          job.text = 'Fixture reply typography. [Open HTML](./report.html) [Read Markdown](./README.md) [Jump to code](file:///C:/fixtures/first/src/main.c#L2C3)'
           for (const { listener } of state.listeners) {
             listener({ payload: { event: 'headless:event', payload: job } })
           }
@@ -931,8 +945,18 @@ async function verifyTerminalEditMode(browser, catalog) {
           return { fontFamily: style.fontFamily, fontSize: style.fontSize, lineHeight: style.lineHeight }
         })
         assert.match(replyStyle.fontFamily, /OpenAI Sans.*Segoe UI/)
-        assert.equal(replyStyle.fontSize, '16px')
-        assert.equal(replyStyle.lineHeight, '26.4px')
+        assert.equal(replyStyle.fontSize, '15px')
+        assert.equal(replyStyle.lineHeight, '24.75px')
+        await bot.getByRole('button', { name: 'Open HTML' }).click()
+        assert.deepEqual((await calls('projects:preview-html')).at(-1).args, [source + '\\report.html'])
+        await bot.getByRole('button', { name: 'Read Markdown' }).click()
+        const viewer = page.getByTestId('read-only-code-viewer')
+        await viewer.locator('.code-viewer__source').waitFor()
+        assert.deepEqual((await calls('projects:open-code-file')).at(-1).args, [source, source + '\\README.md'])
+        await bot.getByRole('button', { name: 'Jump to code' }).click()
+        await viewer.locator('.code-viewer__line[aria-current="true"]').waitFor()
+        assert.equal(await viewer.locator('.code-viewer__line[aria-current="true"] > span').textContent(), '2')
+        assert.deepEqual((await calls('projects:open-code-file')).at(-1).args, [source, source + '\\src\\main.c'])
         await bot.getByTestId('headless-new-runtime').locator('button:visible').first().click()
         await bot.getByRole('menuitemradio', { name: 'Claude Code', exact: true }).click()
         await bot.getByRole('tab', { name: 'Claude Code 1' }).waitFor()

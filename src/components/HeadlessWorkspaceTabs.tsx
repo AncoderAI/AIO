@@ -1,6 +1,7 @@
 import { Bot, SquareTerminal, X } from 'lucide-react'
 import { forwardRef, useCallback, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
+import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { isNotGitRepository } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
 import { MenuSelect } from './ui'
@@ -50,7 +51,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange, onError }, forwardedRef) {
+  onOpenFileLink?(cwd: string, file: FilePreviewLink): void
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const cliFrequency = useChoiceFrequency('headless-cli')
   const botFrequency = useChoiceFrequency('headless-bot')
@@ -239,6 +241,7 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           messageEnterAction={messageEnterAction}
           visible={scope === currentScope && visibleScope.activeId === tab.id}
           onRunningChange={(running) => setRunning(scope, tab.id, running)}
+          onOpenFileLink={onOpenFileLink}
         />
       </div>)}
     </div>

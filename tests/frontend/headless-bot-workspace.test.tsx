@@ -99,6 +99,46 @@ describe('HeadlessBotWorkspace', () => {
     expect(event.defaultPrevented).toBe(true)
   }
 
+  it('shows turn timing, copies a reply, and sends an edited prompt while preserving the composer draft', async () => {
+    const writeText = vi.fn(async () => undefined)
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    try {
+      await render()
+      await typeAndSend('Original prompt')
+      const id = 'job-claude-0'
+      const startedAt = Date.now() - 61_000
+      await act(async () => pending.get(id)!.result.resolve({
+        id, pluginId: 'claude', role: 'bot', status: 'completed', text: 'Assistant reply', startedAt, completedAt: startedAt + 61_000,
+      }))
+      expect(container.querySelector('.headless-message-date')?.textContent).toContain('Today')
+      expect(container.querySelector('.headless-message-duration summary')?.textContent).toMatch(/Worked for 1 min 1 sec/)
+      const copy = container.querySelector<HTMLButtonElement>('[aria-label="Copy assistant message"]')!
+      expect(copy.parentElement?.querySelector('button[aria-pressed]')).toBeNull()
+      await act(async () => copy.click())
+      expect(writeText).toHaveBeenCalledWith('Assistant reply')
+      const edit = container.querySelector<HTMLButtonElement>('button[aria-label="Edit message"]')!
+      await act(async () => edit.click())
+      const editor = container.querySelector<HTMLTextAreaElement>('.headless-message-edit textarea')!
+      expect(editor.value).toBe('Original prompt')
+      const draft = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+      await act(async () => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+        setValue.call(draft, 'Unsent draft')
+        draft.dispatchEvent(new Event('input', { bubbles: true }))
+        setValue.call(editor, 'Revised prompt')
+        editor.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await act(async () => editor.form!.requestSubmit())
+      expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: 'Revised prompt' }), expect.any(Function))
+      expect(draft.value).toBe('Unsent draft')
+      expect(container.textContent).toContain('Original prompt')
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+      else Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
   it('retains the reply and resumes input silently after a Claude Code turn timeout', async () => {
     await render()
     await typeAndSend('Run a long task')

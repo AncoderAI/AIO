@@ -44,6 +44,7 @@
 .prose li + li { margin-top: 3px; }
 .prose blockquote { padding-left: 11px; border-left: 3px solid var(--border-strong); color: var(--text-secondary); }
 .prose a { color: var(--annotation); text-decoration: underline; text-underline-offset: 2px; }
+.prose .markdown-file-preview { padding: 0; border: 0; background: none; color: var(--annotation); font: inherit; text-align: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; max-width: 100%; overflow-wrap: anywhere; }
 .prose code { padding: 1px 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--surface-subtle); font-size: .9em; }
 .prose pre { max-width: 100%; padding: 11px 13px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--canvas); font-size: 12px; line-height: 1.55; }
 .prose pre code { padding: 0; border: 0; background: transparent; font-size: inherit; white-space: pre; overflow-wrap: normal; }

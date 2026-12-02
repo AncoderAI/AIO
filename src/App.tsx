@@ -24,6 +24,8 @@ import { createAppKeydownHandler, isOverlayOpen } from '@/lib/app-shortcuts'
 import { detectRendererPlatform, shortcutLabel } from '@/lib/platform-shortcuts'
 import { readClearedAttention, sessionCompanionNotificationSignature } from '@/app/session-attention'
 import { errorMessage, isNotGitRepository } from '@/lib/errors'
+import { absoluteProjectPath, type FilePreviewLink, type FilePreviewRequest } from '@/lib/file-preview-link'
+import { resolveProjectPath } from '@/lib/long-run-intent'
 import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
 import { openExternalUrl, revealPath } from '@/lib/desktop-actions'
 import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
@@ -415,6 +417,26 @@ export default function App() {
   const [filesOpen, setFilesOpen] = useState(false)
   const [filesPaneMounted, setFilesPaneMounted] = useState(false)
   const [filePreviewOpen, setFilePreviewOpen] = useState(false)
+  const [filePreviewRequest, setFilePreviewRequest] = useState<FilePreviewRequest>()
+  const openTranscriptFile = useCallback((cwd: string, file: FilePreviewLink) => {
+    const path = file.absolute ? file.path : absoluteProjectPath(cwd, file.path)
+    if (/\.html?$/i.test(path)) {
+      if (!bridge?.projects.previewHtml) return reportError(t('transcript.filePreviewUnavailable'))
+      void bridge.projects.previewHtml(path).catch((error) => reportError(t('inspector.files.previewHtmlError', { error: errorMessage(error) })))
+      return
+    }
+    if (!activeProject || !bridge?.projects.openCodeFile) return reportError(t('transcript.filePreviewUnavailable'))
+    for (const root of [...activeProject.folders, cwd]) {
+      const relativePath = resolveProjectPath(path, root).path
+      if (!relativePath) continue
+      setGitGraphOpen(false)
+      setFilesPaneMounted(true)
+      setFilesOpen(true)
+      setFilePreviewRequest({ projectId: activeProject.id, root, relativePath, line: file.line, column: file.column })
+      return
+    }
+    reportError(t('transcript.filePreviewOutside'))
+  }, [activeProject, bridge, reportError, t])
   const [filesDockWidth, setFilesDockWidth] = useState(() => readStoredPaneSize('aio.files-dock-width.v1', FILES_DOCK_DEFAULT))
   const [filesTreeWidth, setFilesTreeWidth] = useState(() => readStoredPaneSize('aio.files-tree-width.v1', FILES_TREE_DEFAULT))
   const hideAutomaticSidebar = useCallback(() => {
@@ -1386,7 +1408,7 @@ export default function App() {
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
-      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} /></Suspense>
+      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} previewRequest={filePreviewRequest} /></Suspense>
     </aside> : null}
     {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t(filePreviewOpen ? 'inspector.files.resizeDock' : 'inspector.files.resizeTree')} value={filesPaneWidth} min={filesPaneMin} max={filePreviewOpen ? filesDockMax : filesTreeMax} defaultValue={filePreviewOpen ? FILES_DOCK_DEFAULT : FILES_TREE_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={filePreviewOpen ? resizeFilesDock : resizeFilesTree} /> : null}
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
@@ -1432,6 +1454,7 @@ export default function App() {
                 headless={<HeadlessWorkspaceTabs
                   ref={headlessTabsRef}
                   onError={reportError}
+                  onOpenFileLink={bridge ? openTranscriptFile : undefined}
                   nonGitProject={nonGitProject}
                   projectId={activeProject?.id}
                   cwd={activeCwd}
@@ -1450,6 +1473,7 @@ export default function App() {
                       available={!registry || ompReady}
                       visible={visible && !workspace.activeSessionId}
                       messageEnterAction={settingsState.settings.messageEnterAction}
+                      onOpenFileLink={bridge ? openTranscriptFile : undefined}
                     />
                   </>}
                   messageEnterAction={settingsState.settings.messageEnterAction}
