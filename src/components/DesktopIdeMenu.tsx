@@ -72,6 +72,7 @@ export function DesktopIdeMenu({ projectRoot }: { projectRoot?: string }) {
   const [loading, setLoading] = useState(false)
   const [ides, setIdes] = useState<DesktopIde[]>([])
   const [usage, setUsage] = useState<UsageCounts>(readUsage)
+  const usageRef = useRef(usage)
   const [failure, setFailure] = useState('')
   const [launching, setLaunching] = useState<DesktopIdeId>()
 
@@ -131,7 +132,8 @@ export function DesktopIdeMenu({ projectRoot }: { projectRoot?: string }) {
 
   const launch = async (ide: DesktopIde) => {
     setFailure('')
-    const nextUsage = { ...usage, [ide.id]: (usage[ide.id] ?? 0) + 1 }
+    const nextUsage = { ...usageRef.current, [ide.id]: (usageRef.current[ide.id] ?? 0) + 1 }
+    usageRef.current = nextUsage
     setUsage(nextUsage)
     writeUsage(nextUsage)
     setLaunching(ide.id)

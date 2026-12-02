@@ -93,6 +93,35 @@ describe('DesktopIdeMenu', () => {
     expect(trigger.querySelector('[data-ide-icon="cursor"] img')).not.toBeNull()
   })
 
+  it('counts only IDE item clicks and restores the winner after reopening the workspace', async () => {
+    installApi()
+    await renderMenu()
+    const key = 'aio.desktop-ide-usage.v1'
+    const trigger = () => container.querySelector('[data-testid="desktop-ide-menu-trigger"]')!
+    await openMenu()
+    expect(window.localStorage.getItem(key)).toBeNull()
+
+    const pick = async (ide: string, clicks = 1) => {
+      await act(async () => {
+        const item = container.querySelector<HTMLButtonElement>(`[role="menuitem"]:has([data-ide-icon="${ide}"])`)!
+        for (let click = 0; click < clicks; click += 1) item.click()
+        await flush()
+      })
+    }
+    await pick('vscode')
+    await openMenu()
+    await pick('cursor', 2)
+    await openMenu()
+    await pick('trae')
+
+    expect(JSON.parse(window.localStorage.getItem(key)!)).toEqual({ vscode: 1, cursor: 2, trae: 1 })
+    expect(trigger().querySelector('[data-ide-icon="cursor"]')).not.toBeNull()
+    await act(async () => root.unmount())
+    root = createRoot(container)
+    await renderMenu()
+    expect(trigger().querySelector('[data-ide-icon="cursor"]')).not.toBeNull()
+  })
+
   it('counts an enabled IDE click even when launch fails and leaves the error visible', async () => {
     installApi(vi.fn(async () => { throw new Error('blocked') }))
     await renderMenu()
