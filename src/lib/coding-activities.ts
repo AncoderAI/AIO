@@ -2,10 +2,24 @@ import type {
   CodingActivity,
   CodingActivityStatus,
   CodingActivityUpdate,
+  CodingToolActivity,
 } from '../types/coding'
 
 export const MAX_CODING_ACTIVITIES = 200
 export const MAX_CODING_ACTIVITY_CHARS = 32 * 1024
+
+export function fileToolDetails(name: string, args: unknown): Pick<CodingToolActivity, 'filePaths' | 'pattern'> {
+  if (!args || typeof args !== 'object') return {}
+  const input = args as Record<string, unknown>
+  const search = /^(grep|glob)$/i.test(name)
+  const path = /^notebookEdit$/i.test(name) ? input.notebook_path
+    : /^(read|edit|write|grep|glob)$/i.test(name) ? input.file_path ?? input.path
+      : undefined
+  return {
+    ...(typeof path === 'string' && path.trim() ? { filePaths: [path.slice(0, 4096)] } : {}),
+    ...(search && typeof input.pattern === 'string' && input.pattern.trim() ? { pattern: input.pattern.slice(0, 4096) } : {}),
+  }
+}
 
 function appendBounded(current: string, delta: string): string {
   if (!delta || current.length >= MAX_CODING_ACTIVITY_CHARS) return current
@@ -98,6 +112,7 @@ export function isCodingActivity(value: unknown): value is CodingActivity {
   if (activity.textOffset !== undefined && (typeof activity.textOffset !== 'number' || !Number.isSafeInteger(activity.textOffset) || activity.textOffset < 0)) return false
   if (activity.kind === 'reasoning') return typeof activity.text === 'string'
   if (activity.kind === 'tool') return typeof activity.name === 'string'
+    && (activity.pattern === undefined || typeof activity.pattern === 'string')
     && (activity.filePaths === undefined || (Array.isArray(activity.filePaths) && activity.filePaths.every((path) => typeof path === 'string')))
   if (activity.kind === 'command') {
     return typeof activity.command === 'string' && typeof activity.output === 'string'

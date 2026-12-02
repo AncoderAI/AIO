@@ -515,7 +515,7 @@ class CodexRpcClient {
       }
       return
     }
-    if (message.method === 'item/reasoning/summaryTextDelta' || message.method === 'item/reasoning/textDelta') {
+    if (message.method === 'item/reasoning/summaryTextDelta') {
       const itemId = params?.itemId
       const delta = params?.delta
       if (!this.isActiveNotification(params) || typeof itemId !== 'string' || typeof delta !== 'string' || !delta) return
@@ -557,8 +557,7 @@ class CodexRpcClient {
       }
       if (item?.type === 'reasoning' && typeof item.id === 'string') {
         const summary = Array.isArray(item.summary) ? item.summary.filter((part): part is string => typeof part === 'string') : []
-        const content = Array.isArray(item.content) ? item.content.filter((part): part is string => typeof part === 'string') : []
-        const text = [...summary, ...content].join('\n\n') || this.activityText.get(item.id) || ''
+        const text = summary.filter((part) => part.trim()).join('\n\n') || this.activityText.get(item.id) || ''
         this.activityText.set(item.id, text)
         this.emitActivity({ type: 'upsert', activity: { id: item.id, kind: 'reasoning', text, status: 'completed' } })
         return

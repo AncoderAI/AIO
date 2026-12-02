@@ -20,7 +20,8 @@ export function CodingActivityList({ activities }: { activities: CodingActivity[
   let other = 0
   for (const activity of activities) {
     if (activity.kind === 'command') commands += 1
-    else if (activity.kind === 'tool' && activity.status === 'completed' && activity.filePaths?.length) {
+    else if (activity.kind === 'tool' && /^(fileChange|edit|write|notebookEdit)$/i.test(activity.name)
+      && activity.status === 'completed' && activity.filePaths?.length) {
       for (const path of activity.filePaths) paths.add(path)
     } else other += 1
   }
@@ -41,21 +42,29 @@ function CodingActivityItem({ activity }: { activity: CodingActivity }) {
   const { t } = useI18n()
   const [expanded, setExpanded] = useState(false)
   const reason = activity.kind === 'reasoning'
-  return <section className={`coding-activity coding-activity--${activity.kind} is-${activity.status}`}>
-    <button type="button" className="coding-activity__header" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}>
-      <ChevronRight size={13} aria-hidden="true" />
+  const hasDetails = reason ? Boolean(activity.text.trim())
+    : activity.kind === 'command' ? Boolean(activity.command.trim() || activity.output.trim())
+      : Boolean(activity.filePaths?.length || activity.pattern?.trim())
+  const label = <>
       <span className="coding-activity__title">{activity.kind === 'tool' ? (activity.name === 'fileChange' ? t('coding.activity.fileChange') : activity.name) : t(reason ? 'coding.activity.thinking' : 'coding.activity.command')}</span>
       {reason && activity.status === 'running' ? <span className="coding-activity__pulse" aria-hidden="true" /> : null}
       <span className="coding-activity__status">{activity.kind === 'command' && activity.exitCode !== undefined
         ? t('coding.activity.exit', { code: activity.exitCode })
         : t(STATUS_KEYS[activity.status])}</span>
-    </button>
-    {expanded && (reason
+  </>
+  return <section className={`coding-activity coding-activity--${activity.kind} is-${activity.status}`}>
+    {hasDetails ? <button type="button" className="coding-activity__header" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}>
+      <ChevronRight size={13} aria-hidden="true" />{label}
+    </button> : <div className="coding-activity__header">{label}</div>}
+    {hasDetails && expanded && (reason
       ? (activity.text ? <p className="coding-activity__text">{activity.text}</p> : null)
       : activity.kind === 'command' ? <>
         {activity.command ? <code className="coding-activity__command">{activity.command}</code> : null}
         {activity.output ? <pre className="coding-activity__output">{activity.output}</pre> : null}
-      </> : activity.filePaths?.length ? <ul className="coding-activity__text">{activity.filePaths.map((path, index) => <li key={`${index}:${path}`}>{path}</li>)}</ul> : null)}
+      </> : <>
+        {activity.pattern ? <code className="coding-activity__command">{activity.pattern}</code> : null}
+        {activity.filePaths?.length ? <ul className="coding-activity__text">{activity.filePaths.map((path, index) => <li key={`${index}:${path}`}>{path}</li>)}</ul> : null}
+      </>)}
   </section>
 }
 

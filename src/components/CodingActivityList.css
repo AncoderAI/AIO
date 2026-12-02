@@ -1,7 +1,8 @@
 .coding-activities { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 10px; }
 .coding-activity { min-width: 0; padding: 7px 9px; border: 1px solid var(--border-subtle); border-radius: 7px; background: var(--surface-subtle); }
 .coding-activity--reasoning { color: var(--text-tertiary); }
-.coding-activity__header { display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; padding: 0; border: 0; color: var(--text-secondary); background: transparent; text-align: left; cursor: pointer; }
+.coding-activity__header { display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; padding: 0; border: 0; color: var(--text-secondary); background: transparent; text-align: left; }
+button.coding-activity__header { cursor: pointer; }
 .coding-activity__header[aria-expanded='true'] > svg { transform: rotate(90deg); }
 .coding-activities__summary { min-height: 28px; padding: 4px 2px; color: var(--text-tertiary); font-size: 12px; }
 .coding-activities__summary[aria-expanded='true'] > svg:not(:first-child) { transform: none; }

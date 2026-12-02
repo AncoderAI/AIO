@@ -918,6 +918,21 @@ async function verifyTerminalEditMode(browser, catalog) {
         await input.fill('Fixture streaming read the project')
         await input.press('Enter')
         await page.waitForFunction(() => Object.values(window.__AIO_PLUGIN_TEST__.jobs).some((job) => job.status === 'running'))
+        await page.evaluate(() => {
+          const state = window.__AIO_PLUGIN_TEST__
+          const job = Object.values(state.jobs).find(({ status }) => status === 'running')
+          job.text = 'Fixture reply typography.'
+          for (const { listener } of state.listeners) {
+            listener({ payload: { event: 'headless:event', payload: job } })
+          }
+        })
+        const replyStyle = await bot.locator('.headless-bot-message.is-assistant > .prose:visible').first().evaluate((element) => {
+          const style = getComputedStyle(element)
+          return { fontFamily: style.fontFamily, fontSize: style.fontSize, lineHeight: style.lineHeight }
+        })
+        assert.match(replyStyle.fontFamily, /OpenAI Sans.*Segoe UI/)
+        assert.equal(replyStyle.fontSize, '16px')
+        assert.equal(replyStyle.lineHeight, '26.4px')
         await bot.getByTestId('headless-new-runtime').locator('button:visible').first().click()
         await bot.getByRole('menuitemradio', { name: 'Claude Code', exact: true }).click()
         await bot.getByRole('tab', { name: 'Claude Code 1' }).waitFor()

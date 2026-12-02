@@ -73,7 +73,7 @@ function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): Head
     const status = tool.status === 'running' && job.status !== 'running' ? 'interrupted' : tool.status
     return /^(bash|powershell|shell)$/i.test(tool.name)
       ? { id: tool.id, kind: 'command', command: tool.name, output: '', status, textOffset: tool.textOffset }
-      : { id: tool.id, kind: 'tool', name: tool.name, status, textOffset: tool.textOffset }
+      : { ...tool, kind: 'tool', status }
   })
   const value: HeadlessBotMessage = { role: 'assistant', text: job.text, activities: activities ?? (last?.role === 'assistant' ? last.activities : undefined) }
   if (last?.role === 'assistant') next[next.length - 1] = value

@@ -6,7 +6,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { safeChildEnvironment } from '../../../../electron/main/process-utils'
 import { isRecord } from '../../../../electron/main/validation'
-import { MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../src/lib/coding-activities'
+import { fileToolDetails, MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../src/lib/coding-activities'
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
 import type { CodingCommandActivity, CodingToolActivity } from '../../../../src/types/coding'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
@@ -385,7 +385,7 @@ class ClaudeConnection {
         const activity: CodingCommandActivity | CodingToolActivity = /^(bash|powershell)$/i.test(block.name)
           ? { id: block.id, kind: 'command', command: typeof input.command === 'string' ? input.command.slice(0, MAX_CODING_ACTIVITY_CHARS) : block.name, output: '', status }
           : { id: block.id, kind: 'tool', name: block.name.slice(0, 100), status,
-              ...(/^(Edit|Write|NotebookEdit)$/.test(block.name) && typeof input.file_path === 'string' ? { filePaths: [input.file_path.slice(0, 4096)] } : {}) }
+              ...fileToolDetails(block.name, input) }
         active.tools.set(activity.id, activity)
         if (active.tools.size > MAX_CODING_ACTIVITIES) active.tools.delete(active.tools.keys().next().value!)
         active.turn.onActivity({ type: 'upsert', activity })

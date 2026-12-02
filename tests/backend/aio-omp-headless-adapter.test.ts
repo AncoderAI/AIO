@@ -31,17 +31,17 @@ function fixture(overrides: Partial<OmpHeadlessOptions> = {}) {
 }
 
 describe('OMP plugin headless execution', () => {
-  it('publishes reply text and tool status without thinking, arguments, or tool output', () => {
+  it('publishes reply text and file paths without raw thinking, extra arguments, or tool output', () => {
     const { execution, options } = fixture()
     const runtimeId = runtime.runtimeId
     const tool = { toolCallId: 'call-1', toolName: 'read' }
     execution.onEvent({ runtimeId, event: { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'internal' } } })
-    execution.onEvent({ runtimeId, event: { type: 'tool_execution_start', ...tool, args: { path: 'private' } } })
+    execution.onEvent({ runtimeId, event: { type: 'tool_execution_start', ...tool, args: { path: 'src/example.ts', extra: 'private' } } })
     execution.onEvent({ runtimeId, event: { type: 'tool_execution_update', ...tool, partialResult: 'raw output' } })
     execution.onEvent({ runtimeId, event: { type: 'tool_execution_end', ...tool, isError: true, result: 'raw error' } })
     execution.onEvent({ runtimeId, event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Answer' } } })
     expect(vi.mocked(options.publishText).mock.calls).toEqual([
-      [runtimeId, { kind: 'tool', tool: { id: 'call-1', name: 'read', status: 'running' } }],
+      [runtimeId, { kind: 'tool', tool: { id: 'call-1', name: 'read', status: 'running', filePaths: ['src/example.ts'] } }],
       [runtimeId, { kind: 'tool', tool: { id: 'call-1', name: 'read', status: 'failed' } }],
       [runtimeId, { kind: 'append', text: 'Answer' }],
     ])

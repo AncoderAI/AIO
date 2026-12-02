@@ -24,6 +24,7 @@ export interface CodingToolActivity {
   name: string
   status: CodingActivityStatus
   filePaths?: string[]
+  pattern?: string
 }
 
 export type CodingActivity = (CodingReasoningActivity | CodingCommandActivity | CodingToolActivity) & { textOffset?: number }

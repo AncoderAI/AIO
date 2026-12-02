@@ -874,6 +874,8 @@ export interface HeadlessToolProgress {
   id: string
   name: string
   status: 'running' | 'completed' | 'failed'
+  filePaths?: string[]
+  pattern?: string
 }
 
 export interface HeadlessJob {

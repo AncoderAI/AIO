@@ -257,7 +257,7 @@ export class HeadlessService {
       if (index >= 0 && update.tool.status === 'running') return
       job.tools = index < 0
         ? [...tools, { ...update.tool, ...(job.text.length ? { textOffset: job.text.length } : {}) }].slice(-200)
-        : tools.map((tool, position) => position === index ? { ...tool, status: update.tool.status } : tool)
+        : tools.map((tool, position) => position === index ? { ...tool, ...update.tool } : tool)
     } else {
       const active = this.active.get(job.id)
       const start = active?.ompMessageStart ?? 0

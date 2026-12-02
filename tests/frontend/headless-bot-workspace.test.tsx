@@ -66,6 +66,27 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => input.form!.requestSubmit())
   }
 
+  it('expands search details and presents empty activity rows as status only', async () => {
+    await render()
+    await typeAndSend('Find a symbol')
+    const id = 'job-claude-0'
+    await act(async () => pending.get(id)!.result.resolve({
+      id, pluginId: 'claude', role: 'bot', status: 'completed', text: '**Symbol** found.',
+      activities: [
+        { id: 'empty-thinking', kind: 'reasoning', text: '  ', status: 'completed' },
+        { id: 'empty-read', kind: 'tool', name: 'Read', status: 'completed' },
+        { id: 'grep', kind: 'tool', name: 'Grep', pattern: 'Symbol', filePaths: ['src/'], status: 'completed' },
+      ],
+    }))
+    expect(container.querySelector('.headless-bot-message.is-assistant > .prose p strong')?.textContent).toBe('Symbol')
+    await act(async () => container.querySelector<HTMLButtonElement>('.coding-activities__summary')!.click())
+    expect(container.querySelectorAll('.coding-activity button')).toHaveLength(1)
+    expect(container.querySelector('.coding-activities__summary')?.textContent).not.toContain('Files changed')
+    await act(async () => container.querySelector<HTMLButtonElement>('.coding-activity button')!.click())
+    expect(container.querySelector('.coding-activity__command')?.textContent).toBe('Symbol')
+    expect(container.querySelector('.coding-activity__text')?.textContent).toBe('src/')
+  })
+
   const pasteImage = async (name = 'capture.png') => {
     const image = new File([Uint8Array.of(137, 80, 78, 71)], name, { type: 'image/png' })
     Object.defineProperty(image, 'arrayBuffer', { value: async () => Uint8Array.of(137, 80, 78, 71).buffer })
