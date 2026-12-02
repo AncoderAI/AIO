@@ -2,7 +2,7 @@ import { dialog, shell, type BrowserWindow } from 'electron'
 import { statSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import type { DiagnosticsExportResult, DiagnosticsSummary } from '../../src/types/api'
+import type { DiagnosticsExportResult, DiagnosticsSummary } from '../../shared/types/api'
 import { errorMessage } from './validation'
 import type { AppLogger, LogRecord } from './logging'
 

@@ -9,7 +9,7 @@ import type {
   GitStatus,
   GitDiff,
   ProjectRecord,
-} from '../../src/types/api'
+} from '../../shared/types/api'
 import { createGitWorktree, listGitWorktrees } from '../../electron/main/git'
 import { isRecord } from '../../electron/main/validation'
 import { runProcess } from '../../electron/main/process-utils'

@@ -4,8 +4,8 @@ import { realpath, stat } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 
 import type { AgentRpcManager } from '../../../../electron/main/agent-rpc/manager'
-import type { PrimeEventEnvelope, PromptImage, RuntimeInfo } from '../../../../src/types/api'
-import { fileToolDetails } from '../../../../src/lib/coding-activities'
+import type { PrimeEventEnvelope, PromptImage, RuntimeInfo } from '../../../../shared/types/api'
+import { fileToolDetails } from '../../../../shared/lib/coding-activities'
 import { isRecord } from '../../../../electron/main/validation'
 import type { HeadlessOmpUpdate, OmpStartReceipt } from '../../headless-service'
 

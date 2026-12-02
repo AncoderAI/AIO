@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { AgentWorktreeRecord } from '../../src/types/api'
+import type { AgentWorktreeRecord } from '../../shared/types/api'
 import { runWorktreeGit } from '../../electron/main/git'
 
 export interface TerminalPendingTask {

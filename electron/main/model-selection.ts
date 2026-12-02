@@ -1,5 +1,5 @@
-import { PRIME_THINKING_LEVELS } from '../../src/types/api'
-import type { PrimeModelDescriptor, PrimeThinkingLevel } from '../../src/types/api'
+import { PRIME_THINKING_LEVELS } from '../../shared/types/api'
+import type { PrimeModelDescriptor, PrimeThinkingLevel } from '../../shared/types/api'
 import type { ModelCatalogProvider } from './model-catalog'
 
 const SPOKEN_NUMBER_TOKENS: Record<string, string> = {

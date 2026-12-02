@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { cp, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
-import type { SkillRunEvidence, SkillRunPhase, SkillRunReport, SkillRunSample, SkillRunSnapshot, SkillRunStopReason } from '../../../src/types/api'
+import type { SkillRunEvidence, SkillRunPhase, SkillRunReport, SkillRunSample, SkillRunSnapshot, SkillRunStopReason } from '../../../shared/types/api'
 import type { AgentRpcManager } from '../agent-rpc'
 import { addUsage, emptyUsage, readSessionUsage, type IterationUsage } from '../long-run/budget'
 import { isRecord, requireRecord, requireString } from '../validation'

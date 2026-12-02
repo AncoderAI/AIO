@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import type { CodingActivityDelta, CodingDelta, CodingSession } from '../../src/types/coding'
-import type { HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, TerminalAgent } from '../../src/types/api'
+import type { CodingActivityDelta, CodingDelta, CodingSession } from '../../shared/types/coding'
+import type { HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, TerminalAgent } from '../../shared/types/api'
 import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 import { isRecord, requireId, requireString } from '../../electron/main/validation'
 import { codingCliAdapter } from './cli-plugins/adapters'
-import { applyCodingActivityUpdate } from '../../src/lib/coding-activities'
+import { applyCodingActivityUpdate } from '../../shared/lib/coding-activities'
 
 const MAX_JOBS = 200
 const MAX_TEXT_CHARS = 8 * 1024 * 1024

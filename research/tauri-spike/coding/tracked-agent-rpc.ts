@@ -1,4 +1,4 @@
-import type { RuntimeInfo } from '../../../src/types/api'
+import type { RuntimeInfo } from '../../../shared/types/api'
 import { AgentRpcManager, type UnattendedStartExtras } from '../../../electron/main/agent-rpc/manager'
 import type { CodingCliLaunchLedger } from './launch-ledger'
 

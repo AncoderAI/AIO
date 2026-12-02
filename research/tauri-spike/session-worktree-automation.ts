@@ -3,7 +3,7 @@ import { access } from 'node:fs/promises'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
 import { runVerifyCommand } from '../../electron/main/long-run/verify'
-import type { AgentWorktreeAutomationStatus, AgentWorktreeRecord } from '../../src/types/api'
+import type { AgentWorktreeAutomationStatus, AgentWorktreeRecord } from '../../shared/types/api'
 import { integrateSessionWorktrees, type SessionDelivery } from './session-worktree-merge'
 import { projectWorktreeDirectory } from './project-worktree-directory'
 

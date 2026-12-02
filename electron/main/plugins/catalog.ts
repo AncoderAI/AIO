@@ -3,14 +3,14 @@ import type { Dir } from 'node:fs'
 import { lstat, opendir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
-import type { HarnessId, PluginCatalog, PluginWarning, SkillDocument, SkillDocumentFile, SkillRecord } from '../../../src/types/api'
+import type { HarnessId, PluginCatalog, PluginWarning, SkillDocument, SkillDocumentFile, SkillRecord } from '../../../shared/types/api'
 import {
   isAppManageableLocalMcpKey,
   isNetworkMcpDefinition,
   LOCAL_MCP_STATE_UNAVAILABLE_DETAIL,
   MAX_MCP_DEFINITION_KEY_LENGTH,
   NETWORK_MCP_UNAVAILABLE_DETAIL,
-} from '../../../src/lib/mcp-policy'
+} from '../../../shared/lib/mcp-policy'
 import { HARNESSES } from '../harness'
 import { mapLimit } from '../lib/async'
 import { isPathWithin, isRecord } from '../validation'

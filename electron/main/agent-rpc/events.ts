@@ -1,4 +1,4 @@
-import type { PrimeEventEnvelope } from '../../../src/types/api'
+import type { PrimeEventEnvelope } from '../../../shared/types/api'
 import type { RpcObject } from './types'
 
 export interface AgentEventLimits {

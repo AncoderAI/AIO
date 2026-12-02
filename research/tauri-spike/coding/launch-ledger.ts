@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { TerminalAgent } from '../../../src/types/api'
+import type { TerminalAgent } from '../../../shared/types/api'
 
 const MAX_PATH_LENGTH = 4_096
 

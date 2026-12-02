@@ -3,7 +3,7 @@ import { lstat, readdir, realpath, stat } from 'node:fs/promises'
 import { basename, join, relative, sep } from 'node:path'
 import { mapLimit } from '../lib/async'
 import { isPathWithin, isRecord } from '../validation'
-import { DISCARDED_RETRY_FALLBACK } from '../../../src/lib/transcript-fallbacks'
+import { DISCARDED_RETRY_FALLBACK } from '../../../shared/lib/transcript-fallbacks'
 import type { SessionCatalogEntry, SessionCatalogIo } from './catalog'
 import {
   ingestMessageActivity,

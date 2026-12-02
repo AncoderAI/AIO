@@ -3,7 +3,7 @@ import { access, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/prom
 import { renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Notification, powerSaveBlocker } from 'electron'
-import type { LongRunBudgetKind, LongRunDiscardResult, LongRunSessionSnapshot, LongRunStopReason } from '../../../src/types/api'
+import type { LongRunBudgetKind, LongRunDiscardResult, LongRunSessionSnapshot, LongRunStopReason } from '../../../shared/types/api'
 import type { AgentRpcManager, UnattendedStartExtras } from '../agent-rpc'
 import type { GitService } from '../git'
 import { noopLogger, type Logger } from '../logging'

@@ -1,5 +1,5 @@
 import { supportsFastMode } from 'prime-agent-ai'
-import type { PrimeModelCatalog, PrimeModelDescriptor, PrimeProviderDescriptor } from '../../src/types/api'
+import type { PrimeModelCatalog, PrimeModelDescriptor, PrimeProviderDescriptor } from '../../shared/types/api'
 import { catalogLimitWarnings, limitCatalogRelations, type ModelCatalogProvider } from './model-catalog'
 import { noopLogger, type Logger } from './logging'
 import { withModelVisibility } from './model-visibility'

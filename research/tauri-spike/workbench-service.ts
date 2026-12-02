@@ -4,8 +4,8 @@ import { lstat, mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promis
 import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
-import type { AgentWorktreeCreateOptions, AppSettings, HeadlessJob, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
-import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
+import type { AgentWorktreeCreateOptions, AppSettings, HeadlessJob, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../shared/types/api'
+import { MAX_OPEN_PROJECTS } from '../../shared/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
 import type { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
 import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
@@ -103,7 +103,7 @@ const terminalOwner: TerminalOwner = {
   send: (event, payload) => {
     emit({ event, payload })
     if (event === 'terminal:exit') {
-      const exit = payload as import('../../src/types/api').TerminalExitEvent
+      const exit = payload as import('../../shared/types/api').TerminalExitEvent
       activeBotControl?.onTerminalExit(exit)
       void activeTerminalDelivery?.detach(exit.terminalId).catch((error) => diagnostic(errorMessage(error)))
     }
@@ -902,7 +902,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     status: (cwd) => git.status(cwd),
   })
   const headlessRecovery = new HeadlessWorktreeRecovery(resolve(appDataPath, 'headless-worktree-recovery-v1.json'))
-  const ownerRepository = (record: import('../../src/types/api').AgentWorktreeRecord): string | undefined => (
+  const ownerRepository = (record: import('../../shared/types/api').AgentWorktreeRecord): string | undefined => (
     context.store.getProjects().find((project) => project.id === record.ownerProjectId)?.primaryFolder
   )
   const worktreeAutomation = new SessionWorktreeAutomation({

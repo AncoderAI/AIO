@@ -1,8 +1,8 @@
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import type { TerminalAgent } from '../../src/types/api'
-import { summarizeCodingTask } from '../../src/lib/coding-task-summary'
+import type { TerminalAgent } from '../../shared/types/api'
+import { summarizeCodingTask } from '../../shared/lib/coding-task-summary'
 
 interface NativeProcessIdentity {
   agent: TerminalAgent

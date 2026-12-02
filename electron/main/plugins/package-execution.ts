@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
-import type { ProcessOutcome } from '../../../src/types/api'
+import type { ProcessOutcome } from '../../../shared/types/api'
 import { processOutcome, runProcess } from '../process-utils'
 import { isLoopbackHostname, requireString, stripAnsi } from '../validation'
 

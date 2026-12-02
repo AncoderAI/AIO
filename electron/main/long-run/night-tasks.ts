@@ -11,7 +11,7 @@ import type {
   NightTaskSnapshot,
   NightTaskStatus,
   NightTaskWorkflow,
-} from '../../../src/types/api'
+} from '../../../shared/types/api'
 import type { AgentRpcManager, PromptSubagentTrace, UnattendedStartExtras } from '../agent-rpc'
 import type { GitService } from '../git'
 import { isRecord, requireRecord, requireString } from '../validation'

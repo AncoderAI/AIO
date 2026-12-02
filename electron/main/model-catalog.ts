@@ -1,4 +1,4 @@
-import type { PrimeModelCatalog, PrimeModelDescriptor, PrimeProviderDescriptor } from '../../src/types/api'
+import type { PrimeModelCatalog, PrimeModelDescriptor, PrimeProviderDescriptor } from '../../shared/types/api'
 import type { ProviderCatalog } from './agent-rpc'
 
 /**

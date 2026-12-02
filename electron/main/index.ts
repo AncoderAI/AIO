@@ -4,7 +4,7 @@ import { extname, isAbsolute, join, relative, resolve, win32 as win32Path } from
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { pathToFileURL } from 'node:url'
-import { BROWSER_PARTITION, type ApplicationMenuName, type AppMeta, type AppUpdateState, type PrimeEventEnvelope, type RuntimeInfo, type ThemeMode } from '../../src/types/api'
+import { BROWSER_PARTITION, type ApplicationMenuName, type AppMeta, type AppUpdateState, type PrimeEventEnvelope, type RuntimeInfo, type ThemeMode } from '../../shared/types/api'
 import { AgentRpcManager, OMP_RPC_ADAPTER } from './agent-rpc'
 import { installApplicationMenu } from './application-menu'
 import { MacBackgroundController, shouldStartInBackground } from './background'

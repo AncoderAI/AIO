@@ -2,12 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
-import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
-import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../src/types/api'
+import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../shared/types/coding'
+import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../shared/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
 import { validatePromptImages } from '../../../electron/main/agent-rpc/command-schema'
-import { summarizeCodingTask } from '../../../src/lib/coding-task-summary'
-import { applyCodingActivityUpdate, finalizeCodingActivities, isCodingActivity, MAX_CODING_ACTIVITIES } from '../../../src/lib/coding-activities'
+import { summarizeCodingTask } from '../../../shared/lib/coding-task-summary'
+import { applyCodingActivityUpdate, finalizeCodingActivities, isCodingActivity, MAX_CODING_ACTIVITIES } from '../../../shared/lib/coding-activities'
 import { runProcess } from '../../../electron/main/process-utils'
 import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
 import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
@@ -402,7 +402,7 @@ export class CodingCliService {
     return this.authorizeCwd(path)
   }
 
-  private async execute(session: StoredSession, executable: string, prompt: string, images: import('../../../src/types/api').PromptImage[] | undefined, model: string | undefined, signal: AbortSignal, trusted?: TrustedCodingOptions): Promise<void> {
+  private async execute(session: StoredSession, executable: string, prompt: string, images: import('../../../shared/types/api').PromptImage[] | undefined, model: string | undefined, signal: AbortSignal, trusted?: TrustedCodingOptions): Promise<void> {
     const environment = trusted?.environment
     const turn = this.active.get(session.id)
     const answer = session.messages[session.messages.length - 1]

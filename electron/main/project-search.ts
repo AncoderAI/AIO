@@ -1,8 +1,8 @@
 import { open, readdir, realpath, stat } from 'node:fs/promises'
 import { relative, resolve } from 'node:path'
 
-import { codeFileKind } from '../../src/lib/code-file-kind'
-import type { ProjectCodeSearchResult, ProjectFileSearchResult } from '../../src/types/api'
+import { codeFileKind } from '../../shared/lib/code-file-kind'
+import type { ProjectCodeSearchResult, ProjectFileSearchResult } from '../../shared/types/api'
 import { isPathWithin, requireId, requireString } from './validation'
 
 const MAX_QUERY_CHARS = 512

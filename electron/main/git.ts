@@ -1,8 +1,8 @@
 import { realpathSync } from 'node:fs'
 import { appendFile, mkdir, readFile } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
-import { GIT_HISTORY_MAX_LIMIT } from '../../src/types/api'
-import type { GitCommitDetails, GitCommitFile, GitDiff, GitFileChange, GitHistory, GitHistoryBranch, GitHistoryCommit, GitStatus, GitWorktree, ProcessOutcome } from '../../src/types/api'
+import { GIT_HISTORY_MAX_LIMIT } from '../../shared/types/api'
+import type { GitCommitDetails, GitCommitFile, GitDiff, GitFileChange, GitHistory, GitHistoryBranch, GitHistoryCommit, GitStatus, GitWorktree, ProcessOutcome } from '../../shared/types/api'
 import { restrictedGitEnvironment, runProcess, userGitPushEnvironment, type ProcessResult } from './process-utils'
 import { errorMessage, isRecord, requireGitPath, requireString, stripAnsi } from './validation'
 

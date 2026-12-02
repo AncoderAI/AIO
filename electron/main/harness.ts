@@ -1,6 +1,6 @@
 import { join, win32 } from 'node:path'
 
-import type { HarnessId } from '../../src/types/api'
+import type { HarnessId } from '../../shared/types/api'
 
 /**
  * Static description of one agent harness: how its executable is discovered

@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, statSync } from 'node:fs'
 import { open, rename, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
-import { INTERFACE_FONT_SCALES, type AppSettings, type HarnessId, type ProjectRecord, type TerminalRestoreEntry } from '../../src/types/api'
+import { INTERFACE_FONT_SCALES, type AppSettings, type HarnessId, type ProjectRecord, type TerminalRestoreEntry } from '../../shared/types/api'
 import { noopLogger, type Logger } from './logging'
 import { isRecord } from './validation'
 

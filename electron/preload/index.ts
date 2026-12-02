@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, DiagnosticsExportResult, DiagnosticsLogLevel, DiagnosticsSummary, LongRunSessionSnapshot, NightTaskSnapshot, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, SkillRunSnapshot, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AppUpdateState, DiagnosticsExportResult, DiagnosticsLogLevel, DiagnosticsSummary, LongRunSessionSnapshot, NightTaskSnapshot, OmpInstallPhase, PrimeEventEnvelope, PrimeWorkApi, SessionChangeEvent, SkillRunSnapshot, TerminalDataEvent, TerminalExitEvent } from '../../shared/types/api'
 
 function subscribe<T>(channel: string, callback: (payload: T) => void): () => void {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')

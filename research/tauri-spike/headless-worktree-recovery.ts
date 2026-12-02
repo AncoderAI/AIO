@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
 
-import type { AgentWorktreeRecord, HeadlessStartOptions, PromptImage, TerminalAgent } from '../../src/types/api'
+import type { AgentWorktreeRecord, HeadlessStartOptions, PromptImage, TerminalAgent } from '../../shared/types/api'
 import { isRecord } from '../../electron/main/validation'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 

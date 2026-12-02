@@ -1,4 +1,4 @@
-import { HARNESS_IDS, type AppSettings, type HarnessId, type HarnessStatus } from '../../src/types/api'
+import { HARNESS_IDS, type AppSettings, type HarnessId, type HarnessStatus } from '../../shared/types/api'
 import { HARNESSES, type HarnessDescriptor } from './harness'
 import { findHarnessExecutable, runProcess } from './process-utils'
 import type { JsonStateStore } from './store'

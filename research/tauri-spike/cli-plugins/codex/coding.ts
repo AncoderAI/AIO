@@ -3,9 +3,9 @@ import { stat } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
-import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
+import { summarizeCodingTask } from '../../../../shared/lib/coding-task-summary'
 import { systemProxyEnvironment } from '../../system-proxy'
-import type { CodingActivityStatus, CodingActivityUpdate } from '../../../../src/types/coding'
+import type { CodingActivityStatus, CodingActivityUpdate } from '../../../../shared/types/coding'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
 
 type CodexErrorCode = 'aborted' | 'invalid-input' | 'process-exit' | 'protocol' | 'startup' | 'turn-failed'

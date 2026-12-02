@@ -1,5 +1,5 @@
 import { ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from 'electron'
-import type { ApplicationMenuName, AppMeta, HarnessId, InstalledOmp, LongRunSessionSnapshot, OmpInstallPhase, SessionChangeEvent, ThemeMode } from '../../src/types/api'
+import type { ApplicationMenuName, AppMeta, HarnessId, InstalledOmp, LongRunSessionSnapshot, OmpInstallPhase, SessionChangeEvent, ThemeMode } from '../../shared/types/api'
 import type { AgentRpcManager } from './agent-rpc'
 import { listCodingCliProcesses } from './coding-cli-processes'
 import type { DiagnosticsService } from './diagnostics'
@@ -388,7 +388,7 @@ export function registerIpc(services: Services, expectedRendererUrl: string): Ip
     }
   }
   const unsubscribeLongRunChanges = services.longRun.onDidChange(forwardLongRunChange)
-  const forwardNightTaskChange = (tasks: import('../../src/types/api').NightTaskSnapshot[]): void => {
+  const forwardNightTaskChange = (tasks: import('../../shared/types/api').NightTaskSnapshot[]): void => {
     for (const [id, contents] of authorized) {
       if (contents.isDestroyed()) { authorized.delete(id); continue }
       if (isTrustedRendererUrl(contents.getURL(), expectedRendererUrl)

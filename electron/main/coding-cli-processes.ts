@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
-import type { CodingCliProcess, TerminalAgent } from '../../src/types/api'
-import { summarizeCodingTask } from '../../src/lib/coding-task-summary'
+import type { CodingCliProcess, TerminalAgent } from '../../shared/types/api'
+import { summarizeCodingTask } from '../../shared/lib/coding-task-summary'
 import { discoverNativeTaskTitles } from './cli-session-titles'
 
 interface ProcessEntry {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { HeadlessSession, HeadlessSessionSummary, SessionRecord, TranscriptMessage } from '../../src/types/api'
+import type { HeadlessSession, HeadlessSessionSummary, SessionRecord, TranscriptMessage } from '../../shared/types/api'
 
 const BOT_INTRO = 'You are the AIO Bot for this workspace.'
 const BOT_PROMPT_BOUNDARY = '\n\nUser task:\n'

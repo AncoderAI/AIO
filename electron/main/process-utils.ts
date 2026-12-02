@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { createAdmissionQueue } from './lib/async'
 import type { HarnessDescriptor } from './harness'
 
-import type { ProcessFailureReason, ProcessOutcome } from '../../src/types/api'
+import type { ProcessFailureReason, ProcessOutcome } from '../../shared/types/api'
 
 export interface ProcessResult {
   code: number

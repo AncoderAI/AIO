@@ -1,4 +1,4 @@
-import type { TerminalAgent } from '../../src/types/api'
+import type { TerminalAgent } from '../../shared/types/api'
 import type { SavedTerminalRestore } from '../../electron/main/store'
 
 export function reconcileTerminalRestores(input: {

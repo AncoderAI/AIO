@@ -4,8 +4,8 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { applyCodingActivityUpdate } from '../../../src/lib/coding-activities'
-import type { CodingActivity } from '../../../src/types/coding'
+import { applyCodingActivityUpdate } from '../../../shared/lib/coding-activities'
+import type { CodingActivity } from '../../../shared/types/coding'
 import { CodexAdapterError, createCodexRunner, runCodex } from './codex'
 import { CodingCliService } from './service'
 

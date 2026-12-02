@@ -4,7 +4,7 @@ import { access, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
 
-import type { DesktopIde, DesktopIdeId } from '../../src/types/api'
+import type { DesktopIde, DesktopIdeId } from '../../shared/types/api'
 
 interface DesktopIdeDefinition {
   id: DesktopIdeId

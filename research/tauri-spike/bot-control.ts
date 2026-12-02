@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 
-import type { TerminalAgent, TerminalExitEvent } from '../../src/types/api'
+import type { TerminalAgent, TerminalExitEvent } from '../../shared/types/api'
 import { codingCliAdapter } from './cli-plugins/adapters'
 
 const MAX_BODY_BYTES = 128 * 1024

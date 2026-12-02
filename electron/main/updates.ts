@@ -1,5 +1,5 @@
 import electronUpdater, { type AppUpdater, type ProgressInfo, type UpdateInfo } from 'electron-updater'
-import type { AppUpdateState } from '../../src/types/api'
+import type { AppUpdateState } from '../../shared/types/api'
 
 export const DEFAULT_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000
 const INITIAL_CHECK_DELAY_MS = 8_000

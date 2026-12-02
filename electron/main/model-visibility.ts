@@ -1,4 +1,4 @@
-import type { PrimeModelCatalog } from '../../src/types/api'
+import type { PrimeModelCatalog } from '../../shared/types/api'
 
 /** Applies AncoderWork's synchronized provider/model visibility policy to a raw harness catalog. */
 export function withModelVisibility(

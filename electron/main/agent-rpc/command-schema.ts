@@ -1,4 +1,4 @@
-import { PRIME_THINKING_LEVELS, type PrimeThinkingLevel } from '../../../src/types/api'
+import { PRIME_THINKING_LEVELS, type PrimeThinkingLevel } from '../../../shared/types/api'
 import { rejectUnknownKeys, requireBoolean, requireId, requireRecord, requireString } from '../validation'
 import { MAX_RPC_WRITE_FRAME_BYTES, rpcRequestFrameBytes } from './limits'
 import type { RpcObject } from './types'

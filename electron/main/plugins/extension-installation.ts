@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, extname, isAbsolute, join } from 'node:path'
-import type { ProcessOutcome } from '../../../src/types/api'
+import type { ProcessOutcome } from '../../../shared/types/api'
 import { isRecord, requireString } from '../validation'
 import { errorCode, readAtMost } from './file-io'
 import { prepareProjectSettingsPath } from './mcp'

@@ -1,5 +1,5 @@
-import type { TerminalAgent } from '../../../src/types/api'
-import type { CodingProvider } from '../../../src/types/coding'
+import type { TerminalAgent } from '../../../shared/types/api'
+import type { CodingProvider } from '../../../shared/types/coding'
 import type { CodingCliAdapter, CodingServiceHeadless } from './adapter'
 import { claudeAdapter } from './claude/adapter'
 import { codexAdapter } from './codex/adapter'

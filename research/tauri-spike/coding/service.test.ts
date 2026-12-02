@@ -3,7 +3,7 @@ import { mkdtemp, readFile, realpath, rm, rmdir, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import type { CodingDelta, CodingSession } from '../../../src/types/coding'
+import type { CodingDelta, CodingSession } from '../../../shared/types/coding'
 import { CodingCliService, detectCodingExecutable, type CodingRunner } from './service'
 
 const testService = async (run: CodingRunner, opts: { available?: boolean } = {}) => {

@@ -6,9 +6,9 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { safeChildEnvironment } from '../../../../electron/main/process-utils'
 import { isRecord } from '../../../../electron/main/validation'
-import { fileToolDetails, MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../src/lib/coding-activities'
-import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
-import type { CodingCommandActivity, CodingToolActivity } from '../../../../src/types/coding'
+import { fileToolDetails, MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../shared/lib/coding-activities'
+import { summarizeCodingTask } from '../../../../shared/lib/coding-task-summary'
+import type { CodingCommandActivity, CodingToolActivity } from '../../../../shared/types/coding'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
 
 const MAX_PROMPT_BYTES = 4 * 1024 * 1024

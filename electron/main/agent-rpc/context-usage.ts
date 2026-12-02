@@ -1,4 +1,4 @@
-import type { PrimeContextUsage } from '../../../src/types/api'
+import type { PrimeContextUsage } from '../../../shared/types/api'
 import { isRecord } from '../validation'
 import type { RpcObject } from './types'
 

@@ -1,6 +1,6 @@
 import { app, Menu, nativeImage, Tray } from 'electron'
 import type { BrowserWindow, MenuItemConstructorOptions, NativeImage } from 'electron'
-import type { AppSettings } from '../../src/types/api'
+import type { AppSettings } from '../../shared/types/api'
 import { noopLogger, type Logger } from './logging'
 
 export const BACKGROUND_START_ARG = '--background'

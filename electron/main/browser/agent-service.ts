@@ -1,6 +1,6 @@
 import type { WebContents } from 'electron'
 import { randomBytes } from 'node:crypto'
-import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AgentBrowserTabRecord } from '../../../src/types/api'
+import type { AgentBrowserActivityEvent, AgentBrowserPointerEvent, AgentBrowserState, AgentBrowserTabRecord } from '../../../shared/types/api'
 import { noopLogger, type Logger } from '../logging'
 import { canonicalSessionPath } from '../session-paths'
 import { requireRecord, requireString } from '../validation'

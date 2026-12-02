@@ -1,4 +1,4 @@
-import type { HarnessId, PrimeContextUsage } from '../../../src/types/api'
+import type { HarnessId, PrimeContextUsage } from '../../../shared/types/api'
 import { HARNESSES } from '../harness'
 import { isRecord } from '../validation'
 import type { RpcObject } from './types'
