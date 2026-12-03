@@ -12,7 +12,7 @@ import { runProcess } from '../../../electron/main/process-utils'
 import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
 import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
-import { visibleHeadlessPrompt } from '../headless-history'
+import { aioBotConversationId, visibleHeadlessPrompt } from '../headless-history'
 
 const MAX_SESSIONS = 200
 const MAX_MESSAGES_PER_SESSION = 10_000
@@ -265,6 +265,7 @@ export class CodingCliService {
       cwd: session.cwd,
       pluginId: session.provider,
       ...(session.role ? { role: session.role } : {}),
+      ...(session.role === 'bot' && aioBotConversationId(prompt) ? { botConversationId: aioBotConversationId(prompt) } : {}),
       title: summarizeCodingTask(session.role === 'bot' ? visibleHeadlessPrompt(prompt) : prompt) || 'Conversation',
       updatedAt: session.updatedAt ?? this.historyFileUpdatedAt,
       ...(session.nativeId ? { resume: session.id } : {}),

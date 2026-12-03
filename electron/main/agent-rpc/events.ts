@@ -1,6 +1,10 @@
 import type { PrimeEventEnvelope } from '../../../src/types/api'
 import type { RpcObject } from './types'
 
+export function isSubagentTool(value: unknown): boolean {
+  return typeof value === 'string' && /(?:^|[_.:-])(?:task|subagent|agent)(?:$|[_.:-])/i.test(value)
+}
+
 export interface AgentEventLimits {
   maxEvents: number
   maxEnvelopeBytes: number

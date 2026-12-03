@@ -27,6 +27,7 @@ describe('HeadlessWorktreeRecovery', () => {
     const first = new HeadlessWorktreeRecovery(statePath)
     await first.checkpoint(record(root), {
       pluginId: 'claude', projectId: 'grant', cwd: root, prompt: 'continue the task', role: 'bot', model: 'vision-model',
+      botConversationId: 'bot-conversation-1',
       images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
     })
     await first.updateResume('grant', 'provider-session')
@@ -37,7 +38,7 @@ describe('HeadlessWorktreeRecovery', () => {
     await expect(new HeadlessWorktreeRecovery(statePath).list()).resolves.toEqual([
       expect.objectContaining({
         worktreeId: 'worktree-1', projectId: 'grant', prompt: 'continue the task',
-        resume: 'provider-session', role: 'bot', model: 'vision-model',
+        resume: 'provider-session', role: 'bot', model: 'vision-model', botConversationId: 'bot-conversation-1',
         images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
       }),
     ])
@@ -55,5 +56,21 @@ describe('HeadlessWorktreeRecovery', () => {
     expect(await recovery.list()).toHaveLength(1)
     await recovery.clearProject('grant')
     expect(await recovery.list()).toEqual([])
+  })
+
+  it('keeps an interrupted Bot turn visible and accepts an explicit follow-up in its original conversation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-interrupted-bot-'))
+    roots.push(root)
+    const path = join(root, 'recovery.json')
+    const first = new HeadlessWorktreeRecovery(path)
+    const options = { pluginId: 'omp' as const, projectId: 'grant', cwd: root, role: 'bot' as const,
+      botConversationId: 'original-bot', prompt: 'Apply the change' }
+    await first.checkpoint(record(root), options)
+    const restarted = new HeadlessWorktreeRecovery(path)
+    expect((await restarted.list())[0]?.lastError).toContain('before confirming')
+    await expect(restarted.checkpoint(record(root), { ...options, botConversationId: 'other-bot' })).rejects.toThrow('pending')
+    await restarted.checkpoint(record(root), { ...options, prompt: 'Inspect the work from the interrupted turn' })
+    expect(await restarted.list()).toMatchObject([{ prompt: 'Inspect the work from the interrupted turn' }])
+    await expect(restarted.checkpoint(record(root), options)).rejects.toThrow('pending')
   })
 })

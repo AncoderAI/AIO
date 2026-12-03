@@ -293,6 +293,7 @@ class CodexRpcClient {
       throw new CodexAdapterError('protocol', 'Codex resumed a different thread')
     }
     this.threadId = threadId
+    turn.onNativeSession?.(threadId)
     return threadId
   }
 
@@ -491,6 +492,8 @@ class CodexRpcClient {
     if (!message.method) return
     const params = message.params as Record<string, unknown> | undefined
     if (message.method === 'error') {
+      if ((params?.threadId && params.threadId !== this.threadId)
+        || (this.turnId && params?.turnId && params.turnId !== this.turnId)) return
       if (params?.willRetry === true) {
         this.activeTurn?.onProgress?.('reconnecting')
       } else if (params?.willRetry === false) {
@@ -595,11 +598,11 @@ class CodexRpcClient {
   private completeTurn(params: Record<string, unknown> | undefined): void {
     const completion = this.turnCompletion
     const completedTurn = params?.turn as Record<string, unknown> | undefined
+    if (this.threadId && params?.threadId !== this.threadId) return
     if (!completion) {
       if (typeof completedTurn?.id === 'string') this.earlyCompletions.set(completedTurn.id, params ?? {})
       return
     }
-    if (this.threadId && params?.threadId !== this.threadId) return
     if (this.turnId && completedTurn?.id !== this.turnId) return
     this.turnCompletion = undefined
     const status = completedTurn?.status

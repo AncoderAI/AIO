@@ -257,7 +257,7 @@ describe('headless coding CLI service', () => {
   })
 
   it('runs a Bot controller headlessly with scoped credentials and revokes them at completion', async () => {
-    const prepareBot = vi.fn(async () => ({
+    const prepareBot = vi.fn(async (_cwd: string, _projectId: string, _conversationId: string) => ({
       id: 'bot-scope',
       environment: { AIO_BOT_CAPABILITY: 'secret', AIO_BOT_API_URL: 'http://127.0.0.1:1' },
       systemPrompt: 'Bot system instructions',
@@ -283,9 +283,14 @@ describe('headless coding CLI service', () => {
     })
 
     const job = await service.start({
-      pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'coordinate workers', role: 'bot',
+      pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'coordinate workers', role: 'bot', botConversationId: 'conversation-1',
     })
+    expect(prepareBot).toHaveBeenCalledOnce()
+    const conversationId = prepareBot.mock.calls[0][2]
+    expect(conversationId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(conversationId).not.toBe('conversation-1')
     expect(job).toMatchObject({ pluginId: 'claude', role: 'bot', status: 'running', resume: 'bot-session' })
+    expect(job.botConversationId).toBe(conversationId)
     expect(JSON.stringify(job)).not.toContain('secret')
     service.onCodingSession({
       ...runningSession('bot-session'), status: 'idle', revision: 2,
@@ -293,6 +298,57 @@ describe('headless coding CLI service', () => {
     })
     await vi.waitFor(() => expect(closeBot).toHaveBeenCalledWith('bot-scope'))
     expect(service.get(job.id)).toMatchObject({ role: 'bot', status: 'completed', text: 'done' })
+  })
+
+  it('routes interleaved Bot conversations and agents to their own native sessions exactly once', async () => {
+    const prepareBot = vi.fn(async (_cwd: string, _projectId: string, conversationId: string) => ({
+      id: `scope-${conversationId}`, environment: { AIO_OWNER: conversationId }, systemPrompt: 'Bot system instructions',
+    }))
+    const starts: Array<{ plugin: string; prompt: string; resume?: string; environment?: NodeJS.ProcessEnv }> = []
+    const bindings = new Map<string, string>()
+    let sequence = 0
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async (plugin) => `/bin/${plugin}`,
+      startCoding: async (plugin, cwd, prompt, _images, _model, resume, admitted, environment) => {
+        starts.push({ plugin, prompt, resume, environment })
+        const session = { ...runningSession(resume ?? `native-${plugin}-${++sequence}`), provider: plugin, cwd }
+        admitted(session)
+        return session
+      },
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      prepareBot,
+      resolveBotConversation: async (pluginId, resume) => bindings.get(`${pluginId}\0${resume}`),
+      bindBotConversation: async (pluginId, resume, _projectId, _cwd, conversationId) => { bindings.set(`${pluginId}\0${resume}`, conversationId) },
+      closeBot: vi.fn(async () => undefined),
+      publish: vi.fn(),
+    })
+
+    const claude = await service.start({
+      pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'claude first', role: 'bot', botConversationId: 'conversation-a',
+    })
+    const codex = await service.start({
+      pluginId: 'codex', projectId: 'project-1', cwd: '/project', prompt: 'codex first', role: 'bot', botConversationId: 'conversation-b',
+    })
+    expect(starts).toHaveLength(2)
+    const claudeConversation = prepareBot.mock.calls[0][2]
+    const codexConversation = prepareBot.mock.calls[1][2]
+    expect(claudeConversation).not.toBe(codexConversation)
+    expect(starts[0]).toMatchObject({ plugin: 'claude', environment: { AIO_OWNER: claudeConversation } })
+    expect(starts[1]).toMatchObject({ plugin: 'codex', environment: { AIO_OWNER: codexConversation } })
+
+    service.onCodingSession({ ...runningSession(claude.resume), status: 'idle', revision: 2 })
+    const continued = await service.start({
+      pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'claude follow-up', resume: claude.resume,
+      role: 'bot', botConversationId: 'conversation-a',
+    })
+    expect(continued.resume).toBe(claude.resume)
+    expect(starts).toHaveLength(3)
+    expect(starts[2]).toMatchObject({ plugin: 'claude', resume: claude.resume, environment: { AIO_OWNER: claudeConversation } })
+    expect(prepareBot.mock.calls[2][2]).toBe(claudeConversation)
+    expect(service.get(codex.id)).toMatchObject({ status: 'running', resume: codex.resume })
   })
 
   it('closes a prepared Bot scope when a headless start fails', async () => {

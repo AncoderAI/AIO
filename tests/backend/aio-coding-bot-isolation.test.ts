@@ -73,7 +73,7 @@ describe('coding Bot session isolation', () => {
         { id: 'plain', provider: 'codex', cwd, status: 'idle', revision: 2, nativeId: 'native-private',
           messages: [{ role: 'user', text: 'Open history' }, { role: 'assistant', text: 'Prior result' }] },
         { id: 'bot', provider: 'claude', cwd, status: 'idle', revision: 2, role: 'bot',
-          messages: [{ role: 'user', text: 'You are the AIO Bot for this workspace.\nInternal help\n\nUser task:\nReview tests' }] },
+          messages: [{ role: 'user', text: 'You are the AIO Bot for this workspace.\nInternal help\nAIO Bot conversation ID: conversation-1\n\nUser task:\nReview tests' }] },
         { id: 'other', provider: 'claude', cwd: other, status: 'idle', revision: 2,
           messages: [{ role: 'user', text: 'Other project' }] },
       ]))
@@ -81,7 +81,7 @@ describe('coding Bot session isolation', () => {
       const ownsCwd = async (path: string) => path === cwd
       const history = await reopened.listHeadlessHistory('project-1', ownsCwd)
       expect(history.map(({ id }) => id)).toEqual(['coding:bot', 'coding:plain'])
-      expect(history[0]).toMatchObject({ pluginId: 'claude', role: 'bot', title: 'Review tests' })
+      expect(history[0]).toMatchObject({ pluginId: 'claude', role: 'bot', title: 'Review tests', botConversationId: 'conversation-1' })
       expect(history[0]).not.toHaveProperty('resume')
       expect(history[1]).toMatchObject({ pluginId: 'codex', resume: 'plain' })
       await expect(reopened.readHeadlessHistory('project-1', 'other', ownsCwd)).resolves.toBeNull()

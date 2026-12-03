@@ -22,6 +22,7 @@ const NATIVE_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/
 interface ClaudeMessage {
   type?: unknown
   subtype?: unknown
+  parent_tool_use_id?: unknown
   is_error?: unknown
   result?: unknown
   errors?: unknown
@@ -61,24 +62,27 @@ function validateTurn(turn: CodingTurn): void {
 
 async function commandArgs(turn: CodingTurn): Promise<string[]> {
   const { nativeId, model } = turn
-  const tools = 'Read,Glob,Grep,Edit,Write,Bash'
+  const bot = turn.role === 'bot'
+  const tools = bot ? 'Read,Glob,Grep,Edit,Write,Bash,Agent,Skill' : 'Read,Glob,Grep,Edit,Write,Bash'
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--verbose',
     '--permission-mode', 'bypassPermissions', '--permission-prompts', 'none',
-    '--safe-mode',
     '--tools', tools, '--allowedTools', tools,
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-    '--disable-slash-commands',
   ]
+  if (bot) args.push('--forward-subagent-text', '--settings', '{"hooks":{}}')
+  else args.push('--safe-mode', '--disable-slash-commands')
   if (model) args.push('--model', model)
-  const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
-  if (isAbsolute(configDir)) {
-    const settings = join(configDir, 'settings.json')
-    try {
-      if ((await stat(settings)).isFile()) args.push('--settings', settings)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  if (!bot) {
+    const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+    if (isAbsolute(configDir)) {
+      const settings = join(configDir, 'settings.json')
+      try {
+        if ((await stat(settings)).isFile()) args.push('--settings', settings)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
     }
   }
   if (nativeId) args.push('--resume', nativeId)
@@ -326,10 +330,14 @@ class ClaudeConnection {
 
   private read(chunk: Buffer): void {
     this.stdoutBytes += chunk.length
-    if (this.stdoutBytes > MAX_STDOUT_BYTES) return this.fail(new Error('Claude Code stdout exceeded 32 MiB'))
+    if (this.stdoutBytes > MAX_STDOUT_BYTES) {
+      this.fail(new Error('Claude Code stdout exceeded 32 MiB'))
+      return
+    }
     this.pendingText += this.decoder.write(chunk)
     if (Buffer.byteLength(this.pendingText) > MAX_LINE_BYTES && !this.pendingText.includes('\n')) {
-      return this.fail(new Error('Claude Code emitted an oversized JSONL frame'))
+      this.fail(new Error('Claude Code emitted an oversized JSONL frame'))
+      return
     }
     while (this.pendingText.includes('\n')) {
       const newline = this.pendingText.indexOf('\n')
@@ -344,6 +352,11 @@ class ClaudeConnection {
     if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw new Error('Claude Code emitted an oversized JSONL frame')
     const message = JSON.parse(line) as ClaudeMessage
     if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Claude Code emitted an invalid JSONL frame')
+    if (message.parent_tool_use_id !== undefined && message.parent_tool_use_id !== null
+      && typeof message.parent_tool_use_id !== 'string') {
+      throw new Error('Claude Code emitted an invalid parent tool use ID')
+    }
+    if (typeof message.parent_tool_use_id === 'string' && message.parent_tool_use_id) return
     if (typeof message.session_id === 'string') {
       if (!NATIVE_ID_PATTERN.test(message.session_id)) throw new Error('Claude Code emitted an invalid session ID')
       if (this._sessionId && this._sessionId !== message.session_id) throw new Error('Claude Code changed session identity')

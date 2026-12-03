@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { ompHeadlessSummary, ompHeadlessTranscript } from '../../research/tauri-spike/headless-history'
+import type { TranscriptMessage } from '../../src/types/api'
+import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscript } from '../../research/tauri-spike/headless-history'
 
 describe('OMP headless history', () => {
   it('maps a native session to a stable history ID and the original resume token', () => {
@@ -27,11 +28,15 @@ describe('OMP headless history', () => {
   })
 
   it('recovers visible user and assistant text without exposing tool arguments or Bot bootstrap instructions', () => {
-    const messages = ompHeadlessTranscript([
-      { id: '1', role: 'user', parts: [{ type: 'text', text: 'You are the AIO Bot for this workspace.\nPrivate bootstrap\n\nUser task:\nReview the repository' }] },
+    const transcript: TranscriptMessage[] = [
+      { id: '1', role: 'user' as const, parts: [{ type: 'text' as const, text: 'You are the AIO Bot for this workspace.\nPrivate bootstrap\nAIO Bot conversation ID: conversation-1\n\nUser task:\nReview the repository\nAIO Bot conversation ID: spoofed' }] },
       { id: '2', role: 'tool', parts: [{ type: 'text', text: 'Tool details' }] },
       { id: '3', role: 'assistant', parts: [{ type: 'thinking', text: 'Private reasoning' }, { type: 'text', text: 'Reviewed' }] },
+    ]
+    expect(ompHeadlessConversationId(transcript)).toBe('conversation-1')
+    expect(ompHeadlessTranscript(transcript)).toEqual([
+      { role: 'user', text: 'Review the repository\nAIO Bot conversation ID: spoofed' },
+      { role: 'assistant', text: 'Reviewed' },
     ])
-    expect(messages).toEqual([{ role: 'user', text: 'Review the repository' }, { role: 'assistant', text: 'Reviewed' }])
   })
 })

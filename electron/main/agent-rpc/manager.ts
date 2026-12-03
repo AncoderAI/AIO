@@ -7,6 +7,7 @@ import { resolveExecutable, type ExecutableSource } from '../process-utils'
 import { canonicalSessionPath } from '../session-paths'
 import { isPathWithin, isRecord, rejectUnknownKeys, requireId, requireRecord, requireString } from '../validation'
 import { isThinkingLevel, validateRpcCommand } from './command-schema'
+import { isSubagentTool } from './events'
 import { OMP_RPC_ADAPTER, type HarnessRpcAdapter } from './harness-adapter'
 import { RpcRuntime } from './runtime'
 import type { RpcObject } from './types'
@@ -752,10 +753,6 @@ function terminalObservationFromEvent(event: RpcObject): PromptTerminalObservati
     retryAfterMs: retryAfterMsFromEvent(event, details),
     cancelled,
   }
-}
-
-function isSubagentTool(value: unknown): boolean {
-  return typeof value === 'string' && /(?:^|[_.:-])(?:task|subagent|agent)(?:$|[_.:-])/i.test(value)
 }
 
 /**

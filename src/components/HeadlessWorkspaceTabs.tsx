@@ -14,8 +14,12 @@ interface HeadlessWorkspaceTab {
   id: string
   projectId: string
   cwd: string
+  ownerProjectId: string
+  sourceCwd: string
+  sourceBranch?: string
   provider: HeadlessProvider
   role?: 'bot'
+  botConversationId?: string
   ordinal: number
   running: boolean
   initialSession?: HeadlessSession
@@ -57,6 +61,7 @@ function scopeKey(projectId?: string, cwd?: string): string | undefined {
 export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   projectId?: string
   cwd?: string
+  branch?: string
   nonGitProject?: boolean
   defaultProvider?: TerminalAgent
   cliPlugins?: CodingCliPluginStatus[]
@@ -66,7 +71,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -150,9 +155,13 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         id,
         projectId,
         cwd,
+        ownerProjectId: projectId,
+        sourceCwd: cwd,
+        sourceBranch: branch,
         preparing,
         provider,
         role,
+        ...(role === 'bot' ? { botConversationId: crypto.randomUUID() } : {}),
         ordinal,
         running: false,
       }
@@ -163,7 +172,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       preparations.current.set(id, entry)
       void prepareTab(id, entry)
     }
-  }, [cwd, grokBuildReady, nonGitProject, prepareTab, projectId])
+  }, [branch, cwd, grokBuildReady, nonGitProject, prepareTab, projectId])
 
   const showConversation = useCallback((targetProjectId = projectId, targetCwd = cwd) => {
     const targetScope = scopeKey(targetProjectId, targetCwd)
@@ -183,8 +192,11 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         id: `history-${session.id}`,
         projectId: session.projectId,
         cwd: session.cwd,
+        ownerProjectId,
+        sourceCwd: projectCwd,
         provider: session.pluginId,
         role: session.role,
+        botConversationId: session.botConversationId ?? (session.role === 'bot' ? session.id : undefined),
         ordinal: 0,
         running: false,
         initialSession: session,
@@ -316,10 +328,14 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           preparationError={tab.preparationError}
           projectId={tab.preparing || tab.preparationError ? undefined : tab.projectId}
           cwd={tab.preparing || tab.preparationError ? undefined : tab.cwd}
+          ownerProjectId={tab.ownerProjectId}
+          sourceCwd={tab.sourceCwd}
+          sourceBranch={tab.sourceBranch}
           choice={tab.provider}
           role={tab.role ?? 'ordinary'}
           botPicker={creationMenus(tab)}
           initialSession={tab.initialSession}
+          botConversationId={tab.botConversationId}
           onResumeChange={(resume) => setScopes((current) => {
             const stored = current[scope]
             if (!stored) return current

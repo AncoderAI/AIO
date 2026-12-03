@@ -526,6 +526,7 @@ export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell
 export interface TerminalRestoreEntry {
   id: string
   agent: TerminalAgent
+  model?: string
   cwd: string
   /** Project grant that authorizes the isolated worktree. */
   projectId?: string
@@ -882,6 +883,8 @@ export interface HeadlessStartOptions {
   model?: string
   resume?: string
   role?: 'bot'
+  /** Stable owner for child tasks delegated by a Bot across headless turns. */
+  botConversationId?: string
 }
 
 export interface HeadlessToolProgress {
@@ -907,6 +910,7 @@ export interface HeadlessJob {
   activities?: CodingActivity[]
   resume?: string
   role?: 'bot'
+  botConversationId?: string
   error?: string
 }
 
@@ -922,6 +926,7 @@ export interface HeadlessSessionSummary {
   cwd: string
   pluginId: HeadlessProvider
   role?: 'bot'
+  botConversationId?: string
   title: string
   updatedAt: string
   resume?: string

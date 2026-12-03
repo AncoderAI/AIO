@@ -1466,6 +1466,7 @@ export default function App() {
                   nonGitProject={nonGitProject}
                   projectId={activeProject?.id}
                   cwd={activeCwd}
+                  branch={git.branch ?? activeProject?.gitBranch}
                   cliPlugins={registry ? cliPlugins : undefined}
                   defaultProvider={defaultWorkspaceCli}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}

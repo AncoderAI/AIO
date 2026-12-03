@@ -21,6 +21,54 @@ The environment variables `AIO_BOT_NODE` and `AIO_BOT_CLI` point to AIO's bundle
 & $env:AIO_BOT_NODE $env:AIO_BOT_CLI close <terminal-id> --json
 ```
 
+Use a named task when the user may return in a later Bot turn and ask the
+same coding agent to continue with its earlier context. The task name is
+stable within the Bot conversation. AIO stores the agent's native resume
+point after each turn and restores it after the original worker exits.
+The command and JavaScript methods wait for the admitted generation to reach
+`idle` or `failed`. The host accepts each turn promptly while the client polls
+durable task state, allowing coding work to run beyond normal HTTP timeouts.
+
+```powershell
+@'
+Fix the settings save failure and run focused tests.
+'@ | & $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-start settings-fix codex --stdin --json
+
+@'
+Add regression coverage for the fix from the previous turn.
+'@ | & $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-continue settings-fix --stdin --json
+
+& $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-list --json
+```
+
+Task-specific JavaScript can use the same persistent interface:
+
+```js
+await bot.startTask({
+  task: 'settings-fix',
+  agent: 'codex',
+  prompt: 'Fix the settings save failure and run focused tests.',
+})
+await bot.continueTask({
+  task: 'settings-fix',
+  prompt: 'Add regression coverage for the previous fix.',
+})
+const knownTasks = await bot.listTasks()
+```
+
+Choose a distinct task name for each independent line of work, including
+multiple tasks assigned to the same agent. Use `continueTask` only when the
+new instruction depends on the previous task's context. A task that is still
+running rejects a concurrent continuation.
+
+Every named child can use the same three task commands to delegate a nested
+task in its own namespace. For example, the main Bot can resume a Claude task,
+Claude can resume its OMP child, and OMP can resume its Codex child. Each
+level uses its own task names. After a context compaction or an interrupted
+turn, call `listTasks()` to recover those names and inspect task status before
+continuing. Check the original worktree and native history for an interrupted
+turn whose final result is unknown.
+
 For a new Claude Code or Codex worker, prefer supplying its first task natively at creation. This passes the complete UTF-8 task as the CLI's single positional prompt and avoids terminal readiness, focus, paste-mode, and submit-timing races.
 
 ```powershell
@@ -61,7 +109,7 @@ In PowerShell, pass a multiline string variable directly as the prompt argument.
 6. Close idle terminals after their results are integrated. Preserve a terminal when its context is still needed for a follow-up.
 7. When a worker exits, fails, or reports a blocker, revise the task or choose another CLI. Do not repeatedly send the same failing instruction.
 
-The `--model` value is passed to the selected CLI's native `--model` option. Pick an installed model ID supported by that CLI. Create strong-model planning and verification workers explicitly, then create lower-cost execution workers for bounded tasks. Omitting `--model` uses the CLI's configured default. Every worker starts fresh so it cannot resume an unrelated user conversation.
+The `--model` value is passed to the selected CLI's native `--model` option. Pick an installed model ID supported by that CLI. Create strong-model planning and verification workers explicitly, then create lower-cost execution workers for bounded tasks. Omitting `--model` uses the CLI's configured default. Ordinary `create` workers start fresh. Named tasks resume only their own saved conversation.
 
 ## Feedback
 

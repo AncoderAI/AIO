@@ -316,6 +316,17 @@ describe('OMP discovery candidates', () => {
     })
   })
 
+  it('runs only explicit JavaScript fixture shims through the current Node process on Windows', () => {
+    expect(prepareExecutableSpawn('C:\\fixtures\\omp.cjs', ['--mode', 'rpc'], {}, { platform: 'win32' })).toMatchObject({
+      file: process.execPath,
+      args: ['C:\\fixtures\\omp.cjs', '--mode', 'rpc'],
+    })
+    expect(prepareExecutableSpawn('C:\\Tools\\omp.exe', ['--mode', 'rpc'], {}, { platform: 'win32' })).toMatchObject({
+      file: 'C:\\Tools\\omp.exe',
+      args: ['--mode', 'rpc'],
+    })
+  })
+
   it('keeps E2E discovery hermetic when a fixture executable disappears', async () => {
     const env = { PRIME_WORK_E2E_HIDE_WINDOWS: '1', PATH: '/fixture/bin' }
     expect(harnessExecutableCandidates(HARNESSES.omp, env, 'darwin', undefined, '/fixture/home')).toEqual(['/fixture/bin/omp'])

@@ -37,7 +37,10 @@ export interface HeadlessServiceDependencies {
   startOmp(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
   steerOmp?(runtimeId: string, prompt: string): Promise<boolean>
-  prepareBot?(cwd: string, projectId: string): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  prepareBot?(cwd: string, projectId: string, conversationId: string): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string): Promise<string | undefined>
+  resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string): Promise<string | undefined>
+  bindBotConversation?(pluginId: HeadlessProvider, resume: string, projectId: string, cwd: string, conversationId: string): Promise<void>
   closeBot?(id: string): Promise<void>
   publish(job: HeadlessJob): void
 }
@@ -70,6 +73,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
     model: value.model === undefined ? undefined : requireString(value.model, 'model', { min: 1, max: 256, trim: true }),
     resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
     role: value.role === undefined ? undefined : value.role === 'bot' ? 'bot' : (() => { throw new TypeError('Invalid headless role') })(),
+    botConversationId: value.botConversationId === undefined ? undefined : requireId(value.botConversationId, 'Bot conversation id'),
   }
 }
 
@@ -114,20 +118,30 @@ export class HeadlessService {
       this.dependencies.requireReady(options.pluginId),
       this.dependencies.authorize(options.projectId, options.cwd),
     ])
+    if (options.botConversationId && options.role !== 'bot') throw new TypeError('Bot conversation id requires the Bot role')
+    const indexedConversationId = options.role === 'bot' && options.resume
+      ? await this.dependencies.resolveBotConversation?.(options.pluginId, options.resume, cwd)
+      : options.role === 'bot' && options.botConversationId
+        ? await this.dependencies.resolveBotConversationId?.(options.pluginId, options.botConversationId, cwd)
+      : undefined
+    const botConversationId = options.role === 'bot' ? indexedConversationId ?? randomUUID() : undefined
     const bot = options.role === 'bot'
-      ? await this.dependencies.prepareBot?.(cwd, options.projectId) ?? (() => { throw new Error('Headless Bot control is unavailable') })()
+      ? await this.dependencies.prepareBot?.(cwd, options.projectId, botConversationId!) ?? (() => { throw new Error('Headless Bot control is unavailable') })()
       : undefined
     const prompt = bot ? `${bot.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
     const job: HeadlessJob = {
       id: randomUUID(), pluginId: options.pluginId, projectId: options.projectId, cwd,
       status: 'running', text: '', startedAt: Date.now(), ...(options.role ? { role: options.role } : {}),
+      ...(botConversationId ? { botConversationId } : {}),
     }
     this.retain(job)
     this.publish(job)
     try {
+      let botBinding: Promise<void> | undefined
       if (options.pluginId === 'omp') {
         const attach = (runtime: RuntimeInfo): void => {
           job.resume = runtime.sessionFile
+          if (botConversationId && runtime.sessionFile) botBinding = this.dependencies.bindBotConversation?.(options.pluginId, runtime.sessionFile, options.projectId, cwd, botConversationId)
           this.reserveResume(job)
           this.active.set(job.id, { ompRuntimeId: runtime.runtimeId, ...(bot ? { botId: bot.id } : {}) })
           this.ompJobs.set(runtime.runtimeId, job.id)
@@ -135,12 +149,16 @@ export class HeadlessService {
         }
         const receipt = await this.dependencies.startOmp(cwd, prompt, options.images, options.model, options.resume, bot?.environment, attach)
         if (!this.ompJobs.has(receipt.runtime.runtimeId)) attach(receipt.runtime)
-        void receipt.done.then(({ outcome, text }) => {
+        await botBinding
+        void receipt.done.then(async ({ outcome, text }) => {
           if (text && !job.text.endsWith(text)) {
             const prefix = job.text.slice(0, this.active.get(job.id)?.ompMessageStart ?? 0)
             job.text = (prefix ? `${prefix}\n\n${text}` : text).slice(0, MAX_TEXT_CHARS)
           }
           job.resume = outcome.runtime?.sessionFile ?? job.resume
+          if (botConversationId && job.resume) {
+            await this.dependencies.bindBotConversation?.(options.pluginId, job.resume, options.projectId, cwd, botConversationId)
+          }
           job.status = outcome.kind === 'success' ? 'completed' : outcome.kind === 'cancelled' ? 'cancelled' : 'failed'
           if (job.status === 'failed') job.error = outcome.message ?? `OMP ended with ${outcome.kind}`
           this.active.delete(job.id)
@@ -148,12 +166,13 @@ export class HeadlessService {
           this.releaseResume(job.id)
           void this.closeBot(bot?.id)
           this.publish(job)
-        }, (error) => this.fail(job, error))
+        }, (error) => this.fail(job, error)).catch((error) => this.fail(job, error))
       } else {
         let admitted = false
         const attach = (session: CodingSession): void => {
           admitted = true
           job.resume = session.id
+          if (botConversationId) botBinding = this.dependencies.bindBotConversation?.(options.pluginId, session.id, options.projectId, cwd, botConversationId)
           this.reserveResume(job)
           this.active.set(job.id, { codingSessionId: session.id, ...(bot ? { botId: bot.id } : {}) })
           this.codingJobs.set(session.id, job.id)
@@ -161,6 +180,7 @@ export class HeadlessService {
         }
         const session = await this.dependencies.startCoding(options.pluginId, cwd, prompt, options.images, options.model, options.resume, attach, bot?.environment, executable)
         if (!admitted) attach(session)
+        await botBinding
       }
       return snapshot(job)
     } catch (error) {
