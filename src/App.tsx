@@ -178,7 +178,7 @@ export default function App() {
   const closePage = useCallback(() => setPageHistory((history) => history.slice(0, -1)), [])
   const [codingChoice, setCodingChoice] = useState<CodingChoice>('omp')
   const [terminalChoice, setTerminalChoice] = useState<CodingChoice>('omp')
-  const [terminalSelectionDraft, setTerminalSelectionDraft] = useState<{ projectKey: string; agent: CodingChoice; role?: 'bot' }>()
+  const [terminalSelectionDraft, setTerminalSelectionDraft] = useState<{ projectKey: string; agent: CodingChoice; role?: 'bot'; launch?: Promise<TerminalTaskTarget> }>()
   const [dualWorkspaceLayout, setDualWorkspaceLayout] = useDualWorkspaceLayout()
   const terminalPaneCollapsed = dualWorkspaceLayout === 'terminal-collapsed'
   const headlessPaneCollapsed = dualWorkspaceLayout === 'bot-collapsed'
@@ -973,7 +973,14 @@ export default function App() {
   }
   const selectTerminalChoice = (agent: CodingChoice) => {
     expandTerminalPane()
-    selectWorkspaceTerminal(agent)
+    if (!terminalProjectKey) return
+    const launch = ensureWorkspaceAgent(agent)
+    const selection = { projectKey: terminalProjectKey, agent, launch }
+    setTerminalSelectionDraft(selection)
+    setSelectedTerminalTab(undefined)
+    void launch.catch(reportError).finally(() => {
+      setTerminalSelectionDraft((current) => current === selection ? undefined : current)
+    })
   }
   const selectTerminalBot = (choice: BotChoice) => {
     expandTerminalPane()
@@ -996,7 +1003,8 @@ export default function App() {
     const existing = !selectedTerminalDraft && (selectedActiveTab || Boolean(activeTerminalGroup?.activeIsolated) === terminalUseWorktree)
       ? terminalDrawerRef.current?.getActiveWorkspaceAgent(workspaceTerminalAgent, workspaceTerminalRole) : undefined
     if (selectedActiveTab && !existing) throw new Error(t('terminal.agentNotReady'))
-    const terminal = await (existing ?? ensureWorkspaceAgent(workspaceTerminalAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
+    const terminal = await (existing ?? selectedTerminalDraft?.launch
+      ?? ensureWorkspaceAgent(workspaceTerminalAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
     if (workspace.workspaceRef.current.generation !== generation) throw new Error(t('terminal.agentNotReady'))
     setTerminalSelectionDraft((current) => current === selectedTerminalDraft ? undefined : current)
     await terminal.submit(prompt)

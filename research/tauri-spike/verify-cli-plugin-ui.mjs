@@ -1086,10 +1086,14 @@ async function verifyDualWorkspaces(browser, catalog) {
         window.__AIO_PLUGIN_TEST__.holdTerminalLaunch = true
         window.__AIO_PLUGIN_TEST__.releaseTerminalLaunch = undefined
       })
-      await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
-      await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
       const edit = left.getByRole('checkbox', { name: 'Edit in worktree' })
       if (!await edit.isChecked()) await edit.check()
+      await left.getByRole('button', { name: 'Select terminal agent', exact: true }).click()
+      await left.getByRole('menuitemradio', { name: plugin.name, exact: true }).click()
+      const sequence = plugins.indexOf(plugin) + 1
+      await left.getByRole('tab', { name: new RegExp(`${plugin.name} ${sequence}`) }).waitFor()
+      await page.waitForFunction(() => typeof window.__AIO_PLUGIN_TEST__.releaseTerminalLaunch === 'function')
+      assert.equal(await terminalCount(), sequence, 'Selecting the CLI must launch before any text is entered')
       const prompt = 'Send while startup is pending: ' + plugin.id
       await leftInput.fill(prompt)
       await leftInput.press('Enter')
@@ -1100,7 +1104,6 @@ async function verifyDualWorkspaces(browser, catalog) {
         state.holdTerminalLaunch = false
         state.releaseTerminalLaunch()
       })
-      const sequence = plugins.indexOf(plugin) + 1
       await page.waitForFunction(({ id, prompt }) => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
         channel === 'terminal:submit-task' && args[0] === id && args[1] === prompt),
       { id: sequence === 1 ? 'layout-terminal' : 'layout-terminal-' + sequence, prompt })
@@ -1122,19 +1125,10 @@ async function verifyDualWorkspaces(browser, catalog) {
       assert.equal(await terminalCount(), before, 'Sending from a selected tab must reuse its terminal')
     }
     await clickTerminalAndSend(/Claude Code 2/, 'Claude Code', 'layout-terminal-2')
-    const selectDraftCli = async (name) => {
-      await cliPicker.click()
-      await left.getByRole('menuitemradio', { name, exact: true }).click()
-      assert.equal(await cliPicker.locator('.menu-select__value').textContent(), name)
-    }
     const editInWorktree = left.getByRole('checkbox', { name: 'Edit in worktree' })
     await editInWorktree.uncheck()
-    await selectDraftCli('Codex')
     await clickTerminalAndSend(/OMP 1/, 'OMP', 'layout-terminal')
     assert.equal(await editInWorktree.isChecked(), false)
-    await selectDraftCli('Claude Code')
-    await clickTerminalAndSend(/OMP 1/, 'OMP', 'layout-terminal')
-    await selectDraftCli('Claude Code')
     const surfacePrompt = 'Send after clicking inside OMP'
     await leftInput.fill(surfacePrompt)
     await left.locator('.terminal-surface:not([hidden])').click()
