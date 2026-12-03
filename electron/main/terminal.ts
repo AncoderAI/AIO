@@ -23,6 +23,7 @@ export interface TerminalProgram {
   agent?: TerminalAgent
   env?: Record<string, string>
   interaction?: TerminalInteractionPolicy
+  diagnoseCodexStartup?: boolean
   retryWithoutArgsOnExit?: string
   retryArgs?: string[]
 }
@@ -222,19 +223,29 @@ export class TerminalService {
     const formatSubmission = interaction?.formatSubmission ?? ((text: string) => `${text}\r`)
     const owned: OwnedTerminal = { terminal, owner, ownerId: owner.id, cwd, shell, agent: program?.agent, sessionPath, outputWindowStartedAt: Date.now(), outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, bracketedPasteExpected: interaction?.bracketedPasteExpected === true, bracketedPasteMode: false, editorReadyTexts, editorBusyTexts: [...(interaction?.busyTexts ?? [])], editorReady: editorReadyTexts.length === 0, editorOutputWindow: '', modeScanTail: '', formatSubmission, terminating: false, exited: false }
     this.terminals.set(terminalId, owned)
-    const finish = ({ exitCode, signal }: { exitCode: number; signal?: number }) => {
+    const finish = ({ exitCode, signal }: { exitCode: number; signal?: number }, diagnostic?: TerminalExitEvent['diagnostic']) => {
       owned.exited = true
       owned.taskSummary = undefined
       this.terminals.delete(terminalId)
       this.removeActive(terminalId, owned)
       if (owned.flushTimer) clearTimeout(owned.flushTimer)
       this.flushOutput(terminalId, owned)
-      if (!owner.isDestroyed()) { try { owner.send('terminal:exit', { terminalId, exitCode, signal } satisfies TerminalExitEvent) } catch { /* renderer exited */ } }
+      if (!owner.isDestroyed()) {
+        try { owner.send('terminal:exit', { terminalId, exitCode, signal, ...(diagnostic ? { diagnostic } : {}) }) } catch { /* renderer exited */ }
+      }
     }
     const watch = (child: pty.IPty, retryMessage?: string) => {
       let recentOutput = ''
+      const scanCodexStartup = program?.diagnoseCodexStartup === true
+      let codexStateDbUnavailable = false
       const dataListener = child.onData((data) => {
-        if (retryMessage) recentOutput = (recentOutput + data).slice(-4096)
+        if (retryMessage || (scanCodexStartup && !codexStateDbUnavailable)) {
+          recentOutput = (recentOutput + data).slice(scanCodexStartup ? -8192 : -4096)
+          if (scanCodexStartup) {
+            codexStateDbUnavailable = /failed to open state DB\b|failed to initialize sqlite local db\b|Codex couldn't start because its local database appears to be damaged/i
+              .test(stripVTControlCharacters(recentOutput))
+          }
+        }
         const modeScan = owned.modeScanTail + data
         const enabledAt = modeScan.lastIndexOf(BRACKETED_PASTE_ON)
         const disabledAt = modeScan.lastIndexOf(BRACKETED_PASTE_OFF)
@@ -267,7 +278,9 @@ export class TerminalService {
             this.forwardOutput(terminalId, owned, `\r\n${error instanceof Error ? error.message : String(error)}\r\n`)
           }
         }
-        finish(event)
+        const diagnostic = codexStateDbUnavailable && event.exitCode === 1 && !owned.terminating
+          ? 'codex-state-db-unavailable' : undefined
+        finish(event, diagnostic)
       })
     }
     watch(terminal, program?.retryWithoutArgsOnExit)

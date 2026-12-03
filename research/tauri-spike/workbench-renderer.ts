@@ -29,6 +29,7 @@ const tauri = tauriGlobals
 const domainNames: Record<DesktopDomain, string> = {
   app: 'app',
   codingPlugins: 'coding-plugins',
+  grokBuild: 'grok-build',
   headless: 'headless',
   updates: 'updates',
   projects: 'projects',

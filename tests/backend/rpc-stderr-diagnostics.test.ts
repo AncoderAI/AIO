@@ -44,7 +44,38 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   return executable
 }
 
+function databaseFailureAgent(cwd: string): string {
+  const executable = join(cwd, 'database-failure-agent.cjs')
+  writeFileSync(executable, `#!/usr/bin/env node
+const readline = require('node:readline')
+const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const command = JSON.parse(line)
+  if (command.type === 'negotiate_protocol') { send({ id: command.id, type: 'response', command: 'negotiate_protocol', success: true }); return }
+  if (command.type === 'get_state') {
+    send({ id: command.id, type: 'response', command: 'get_state', success: true, data: { sessionId: 'database-failure', isStreaming: false } })
+  } else if (command.type === 'prompt') {
+    process.stderr.write('SQLiteError: Database C:\\\\Users\\\\fixture\\\\.omp\\\\agent\\\\agent.db: unable to open database file (SQLITE_CANTOPEN)\\n')
+    process.exit(1)
+  }
+})
+`)
+  chmodSync(executable, 0o755)
+  return executable
+}
+
 describe('RPC stderr capture', () => {
+  it('returns a safe classified OMP database failure without exposing its path', async () => {
+    const cwd = temp('ancoderwork-rpc-sqlite-')
+    const executable = databaseFailureAgent(cwd)
+    const runtime = new RpcRuntime(process.execPath, [executable], cwd, () => undefined, () => undefined)
+    runtimes.push(runtime)
+    await runtime.handshake()
+    const failure = runtime.command({ type: 'prompt', message: 'go' })
+    await expect(failure).rejects.toThrow('OMP RPC could not open its local agent database (SQLITE_CANTOPEN)')
+    await expect(failure).rejects.not.toThrow('C:\\Users\\fixture')
+  })
+
   it('logs stderr locally on abnormal exit, redacted, and never forwards it as an agent event', async () => {
     const cwd = temp('ancoderwork-rpc-stderr-')
     const logsDir = temp('ancoderwork-rpc-stderr-logs-')

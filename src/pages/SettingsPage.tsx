@@ -11,6 +11,7 @@ import { AppearanceSettings } from './settings/AppearanceSettings'
 import { BrowserSettings } from './settings/BrowserSettings'
 import type { SettingsSection, SettingsUpdate } from './settings/contracts'
 import { GeneralSettings } from './settings/GeneralSettings'
+import { GrokBuildProviderSettings } from './settings/GrokBuildProviderSettings'
 import { PrivacySettings } from './settings/PrivacySettings'
 import { ProvidersSettings } from './settings/ProviderSettings'
 import { TerminalSettings } from './settings/TerminalSettings'
@@ -56,6 +57,7 @@ export function SettingsPage({ cliSettings, showOmpSettings = true, settings, me
   const [resetError, setResetError] = useState('')
   const { t } = useI18n()
   const platform = meta?.platform ?? detectRendererPlatform()
+  const hasGrokBuild = Boolean(window.prime?.grokBuild)
 
   useEffect(() => { setSection(initialSection) }, [initialSection, initialSectionRequestId])
 
@@ -77,7 +79,10 @@ export function SettingsPage({ cliSettings, showOmpSettings = true, settings, me
       case 'general': return <GeneralSettings settings={settings} onUpdate={onUpdate} platform={platform} />
       case 'appearance': return <AppearanceSettings settings={settings} onUpdate={onUpdate} />
       case 'agent': return <>{cliSettings}{showOmpSettings && <AgentSettings settings={settings} meta={meta} onUpdate={onUpdate} onRefreshHarnesses={onRefreshHarnesses} />}</>
-      case 'providers': return !showOmpSettings ? cliSettings : <ProvidersSettings harness={settings.activeHarness} catalog={providerCatalog} onRefresh={onRefreshProviders} onSetEnabled={onSetProviderEnabled} onSetAllEnabled={onSetAllProvidersEnabled} onSetAllDisabled={onSetAllProvidersDisabled} onSetModelEnabled={onSetModelEnabled} onOpenDocs={onOpenDocs} />
+      case 'providers': return <>
+        {hasGrokBuild ? <GrokBuildProviderSettings /> : null}
+        {showOmpSettings ? <ProvidersSettings harness={settings.activeHarness} catalog={providerCatalog} onRefresh={onRefreshProviders} onSetEnabled={onSetProviderEnabled} onSetAllEnabled={onSetAllProvidersEnabled} onSetAllDisabled={onSetAllProvidersDisabled} onSetModelEnabled={onSetModelEnabled} onOpenDocs={onOpenDocs} /> : hasGrokBuild ? null : cliSettings}
+      </>
       case 'browser': return <BrowserSettings settings={settings} onUpdate={onUpdate} onRequestReset={() => { setResetError(''); setConfirmReset(true) }} />
       case 'terminal': return <TerminalSettings settings={settings} onUpdate={onUpdate} platform={platform} />
       case 'privacy': return <PrivacySettings settings={settings} onUpdate={onUpdate} />
@@ -88,7 +93,7 @@ export function SettingsPage({ cliSettings, showOmpSettings = true, settings, me
   return (
     <div className="settings-page">
       <nav className="settings-nav" aria-label={t('settings.sections')}>
-        {sections.filter((item) => showOmpSettings || item.id !== 'providers').map((item) => {
+        {sections.filter((item) => showOmpSettings || hasGrokBuild || item.id !== 'providers').map((item) => {
           const Icon = item.icon
           return (
             <button type="button" key={item.id} className={section === item.id ? 'is-active' : ''} onClick={() => setSection(item.id)}>

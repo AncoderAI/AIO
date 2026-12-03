@@ -186,7 +186,12 @@ export class RpcRuntime {
         this.logger.error('runtime exited unexpectedly', exitDetail)
         for (const line of this.stderrTail) this.logger.error(line, { runtimeId: this.runtimeId, stderrTail: true })
       }
-      this.fail(new Error(`${this.adapter.agentName} RPC exited (${code ?? signal ?? 'unknown'})`))
+      const databaseUnavailable = this.adapter.id === 'omp'
+        && this.stderrTail.some((line) => /SQLITE_CANTOPEN|unable to open database file/i.test(line))
+      const exitError = databaseUnavailable
+        ? new Error('OMP RPC could not open its local agent database (SQLITE_CANTOPEN)')
+        : new Error(`${this.adapter.agentName} RPC exited (${code ?? signal ?? 'unknown'})`)
+      this.fail(exitError)
       this.emit({ type: 'runtime_exit', code, signal, expected })
       this.onExit(this)
     })

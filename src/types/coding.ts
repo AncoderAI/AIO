@@ -1,4 +1,5 @@
 export type CodingProvider = 'codex' | 'claude'
+export type CodingSessionProvider = CodingProvider | 'grok-build'
 
 export type CodingActivityStatus = 'running' | 'completed' | 'failed' | 'interrupted'
 
@@ -44,7 +45,7 @@ export interface CodingMessage {
 
 export interface CodingSession {
   id: string
-  provider: CodingProvider
+  provider: CodingSessionProvider
   cwd: string
   status: 'running' | 'idle' | 'failed' | 'cancelled'
   messages: CodingMessage[]
@@ -56,7 +57,7 @@ export interface CodingSession {
 
 export interface CodingSessionSummary {
   id: string
-  provider: CodingProvider
+  provider: CodingSessionProvider
   cwd: string
   status: CodingSession['status']
   error?: string
@@ -68,7 +69,7 @@ export interface CodingSessionSummary {
 /** Lightweight append-only assistant text update between full session snapshots. */
 export interface CodingDelta {
   id: string
-  provider: CodingProvider
+  provider: CodingSessionProvider
   cwd: string
   revision: number
   messageIndex: number
@@ -80,7 +81,7 @@ export interface CodingDelta {
 /** Batched reasoning and command updates for the active assistant message. */
 export interface CodingActivityDelta {
   id: string
-  provider: CodingProvider
+  provider: CodingSessionProvider
   cwd: string
   revision: number
   messageIndex: number

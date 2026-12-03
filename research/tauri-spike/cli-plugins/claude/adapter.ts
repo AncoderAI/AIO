@@ -38,7 +38,7 @@ export const claudeAdapter: CodingCliAdapter = {
     },
   },
   sessionDirectoryRequired: false,
-  supportsInitialPrompt: false,
+  supportsInitialPrompt: true,
   interaction: {
     bracketedPasteExpected: true,
     readyTexts: ['❯'],
@@ -56,7 +56,10 @@ export const claudeAdapter: CodingCliAdapter = {
   },
   systemPromptArgs,
   workerArgs: ({ model, systemPrompt, initialPrompt }) => {
-    if (initialPrompt !== undefined) throw new TypeError('Initial prompt is supported only for Codex')
-    return [...(model ? ['--model', model] : []), ...(systemPrompt ? systemPromptArgs(systemPrompt) : [])]
+    return [
+      ...(model ? ['--model', model] : []),
+      ...(systemPrompt ? systemPromptArgs(systemPrompt) : []),
+      ...(initialPrompt !== undefined ? ['--', initialPrompt] : []),
+    ]
   },
 }

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
 
-import type { AgentWorktreeRecord, HeadlessStartOptions, PromptImage, TerminalAgent } from '../../src/types/api'
+import type { AgentWorktreeRecord, HeadlessStartOptions, PromptImage, HeadlessProvider } from '../../src/types/api'
 import { isRecord } from '../../electron/main/validation'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 
@@ -10,7 +10,7 @@ export interface PendingHeadlessWorktreeTurn {
   worktreeId: string
   projectId: string
   cwd: string
-  pluginId: TerminalAgent
+  pluginId: HeadlessProvider
   role?: 'bot'
   prompt: string
   model?: string
@@ -36,7 +36,7 @@ function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
     || typeof value.worktreeId !== 'string'
     || typeof value.projectId !== 'string'
     || typeof value.cwd !== 'string' || !isAbsolute(value.cwd)
-    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex')
+    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex' && value.pluginId !== 'grok-build')
     || (value.role !== undefined && value.role !== 'bot')
     || typeof value.prompt !== 'string' || !value.prompt
     || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))

@@ -68,7 +68,7 @@ interface HeadlessBotScope {
 
 type ScopeMap = Record<string, HeadlessBotScope>
 
-function scopeKey(projectId: string | undefined, cwd: string | undefined, choice: BotChoice, role: 'bot' | 'ordinary'): string | undefined {
+function scopeKey(projectId: string | undefined, cwd: string | undefined, choice: BotChoice | 'grok-build', role: 'bot' | 'ordinary'): string | undefined {
   return projectId && cwd && choice !== 'none' ? `${projectId}\0${cwd}\0${choice}\0${role}` : undefined
 }
 
@@ -96,7 +96,7 @@ export interface HeadlessBotWorkspaceHandle {
   cancel(): Promise<boolean>
 }
 
-const PROVIDER_NAMES = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' } as const
+const PROVIDER_NAMES = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' } as const
 
 export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId?: string
@@ -104,7 +104,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   preparationError?: string
   projectId?: string
   cwd?: string
-  choice: BotChoice
+  choice: BotChoice | 'grok-build'
   role?: 'bot' | 'ordinary'
   botPicker?: ReactNode
   available?: boolean

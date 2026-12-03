@@ -146,7 +146,7 @@ function terminalAgentName(plugins: ReadonlyMap<TerminalAgent, CodingCliPluginSt
 }
 
 function headlessAgentName(plugins: ReadonlyMap<TerminalAgent, CodingCliPluginStatus>, session: HeadlessSessionSummary): string {
-  const provider = terminalAgentName(plugins, session.pluginId)
+  const provider = session.pluginId === 'grok-build' ? 'Grok Build' : terminalAgentName(plugins, session.pluginId)
   return session.role === 'bot' ? `${provider} Bot` : provider
 }
 const NO_PENDING_TERMINAL_RESTORES: ReadonlySet<string> = new Set()

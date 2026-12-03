@@ -511,6 +511,16 @@ export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
 export type TerminalAgent = 'omp' | 'claude' | 'codex'
+export type HeadlessProvider = TerminalAgent | 'grok-build'
+
+export interface GrokBuildStatus {
+  status: 'logged-out' | 'waiting' | 'logged-in' | 'expired' | 'failed'
+  email?: string
+  expiresAt?: number
+  url?: string
+  error?: string
+  enabled?: boolean
+}
 export interface CodingCliProcess { agent: TerminalAgent; pid: number; taskSummary?: string }
 export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell?: string; cols?: number; rows?: number; agent?: TerminalAgent; fresh?: boolean; projectId?: string; ownerProjectId?: string; branch?: string; restoreId?: string; role?: 'bot' }
 export interface TerminalRestoreEntry {
@@ -527,7 +537,12 @@ export interface TerminalRestoreEntry {
   selectionRequired?: boolean
 }
 export interface TerminalDataEvent { terminalId: string; data: string }
-export interface TerminalExitEvent { terminalId: string; exitCode: number; signal?: number }
+export interface TerminalExitEvent {
+  terminalId: string
+  exitCode: number
+  signal?: number
+  diagnostic?: 'codex-state-db-unavailable'
+}
 export interface TerminalCreatedEvent { terminalId: string; shell: string; agent: TerminalAgent; cwd: string; projectId?: string }
 export interface TerminalReplay { data: string; exit?: TerminalExitEvent }
 export interface TerminalSelectionContext { tabId: string; label: string; text: string; truncated: boolean }
@@ -858,7 +873,7 @@ export interface CodingCliPluginStatus {
 }
 
 export interface HeadlessStartOptions {
-  pluginId: TerminalAgent
+  pluginId: HeadlessProvider
   projectId: string
   cwd: string
   prompt: string
@@ -880,7 +895,7 @@ export interface HeadlessToolProgress {
 
 export interface HeadlessJob {
   id: string
-  pluginId: TerminalAgent
+  pluginId: HeadlessProvider
   projectId?: string
   cwd?: string
   status: 'running' | 'completed' | 'failed' | 'cancelled'
@@ -905,7 +920,7 @@ export interface HeadlessSessionSummary {
   id: string
   projectId: string
   cwd: string
-  pluginId: TerminalAgent
+  pluginId: HeadlessProvider
   role?: 'bot'
   title: string
   updatedAt: string
@@ -917,6 +932,13 @@ export interface HeadlessSession extends HeadlessSessionSummary {
 }
 
 export interface PrimeWorkApi {
+  grokBuild?: {
+    status(): Promise<GrokBuildStatus>
+    login(): Promise<GrokBuildStatus>
+    cancelLogin(): Promise<GrokBuildStatus>
+    logout(): Promise<GrokBuildStatus>
+    setEnabled(enabled: boolean): Promise<GrokBuildStatus>
+  }
   codingPlugins?: {
     list(detectAgain?: boolean): Promise<CodingCliPluginStatus[]>
     set(id: TerminalAgent, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>

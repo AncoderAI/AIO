@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import type { CodingActivityDelta, CodingDelta, CodingSession } from '../../src/types/coding'
-import type { HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, TerminalAgent } from '../../src/types/api'
+import type { CodingActivityDelta, CodingDelta, CodingSession, CodingSessionProvider } from '../../src/types/coding'
+import type { HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, HeadlessProvider } from '../../src/types/api'
 import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 import { isRecord, requireId, requireString } from '../../electron/main/validation'
-import { codingCliAdapter } from './cli-plugins/adapters'
 import { applyCodingActivityUpdate } from '../../src/lib/coding-activities'
 
 const MAX_JOBS = 200
@@ -21,9 +20,9 @@ export interface OmpStartReceipt {
 
 export interface HeadlessServiceDependencies {
   authorize(projectId: string, cwd: string): Promise<string>
-  requireReady(pluginId: TerminalAgent): Promise<string>
+  requireReady(pluginId: HeadlessProvider): Promise<string>
   startCoding(
-    pluginId: 'claude' | 'codex',
+    pluginId: CodingSessionProvider,
     cwd: string,
     prompt: string,
     images: readonly PromptImage[] | undefined,
@@ -50,8 +49,8 @@ interface ActiveJob {
   botId?: string
 }
 
-function pluginId(value: unknown): TerminalAgent {
-  if (value !== 'omp' && value !== 'claude' && value !== 'codex') throw new TypeError('Invalid headless plugin')
+function pluginId(value: unknown): HeadlessProvider {
+  if (value !== 'omp' && value !== 'claude' && value !== 'codex' && value !== 'grok-build') throw new TypeError('Invalid headless plugin')
   return value
 }
 
@@ -126,8 +125,7 @@ export class HeadlessService {
     this.retain(job)
     this.publish(job)
     try {
-      const adapter = codingCliAdapter(options.pluginId)
-      if (adapter.headless.transport === 'omp-rpc') {
+      if (options.pluginId === 'omp') {
         const attach = (runtime: RuntimeInfo): void => {
           job.resume = runtime.sessionFile
           this.reserveResume(job)
@@ -161,7 +159,7 @@ export class HeadlessService {
           this.codingJobs.set(session.id, job.id)
           this.onCodingSession(session)
         }
-        const session = await this.dependencies.startCoding(adapter.headless.provider, cwd, prompt, options.images, options.model, options.resume, attach, bot?.environment, executable)
+        const session = await this.dependencies.startCoding(options.pluginId, cwd, prompt, options.images, options.model, options.resume, attach, bot?.environment, executable)
         if (!admitted) attach(session)
       }
       return snapshot(job)
@@ -196,7 +194,7 @@ export class HeadlessService {
     const active = this.active.get(id)
     if (job?.status !== 'running' || !active) return false
     if (active.ompRuntimeId && this.dependencies.steerOmp) return this.dependencies.steerOmp(active.ompRuntimeId, prompt)
-    if ((job.pluginId === 'codex' || job.pluginId === 'claude') && active.codingSessionId && this.dependencies.steerCoding) {
+    if (active.codingSessionId && this.dependencies.steerCoding) {
       return this.dependencies.steerCoding(active.codingSessionId, prompt)
     }
     return false

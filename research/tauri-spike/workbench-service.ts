@@ -1,10 +1,12 @@
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { promisify } from 'node:util'
 import { createInterface } from 'node:readline'
-import { lstat, mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
-import type { AgentWorktreeCreateOptions, AppSettings, HeadlessJob, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import type { AgentWorktreeCreateOptions, AppSettings, GrokBuildStatus, HeadlessJob, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
 import type { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
@@ -19,7 +21,7 @@ import { SessionService } from '../../electron/main/sessions'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
-import { isPathWithin, isRecord, requireId, requireInteger, requireString } from '../../electron/main/validation'
+import { isPathWithin, isRecord, requireId, requireInteger, requireString, requireWebUrl } from '../../electron/main/validation'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 import { CodingCliService, detectCodingExecutable } from './coding/service'
 import { CodingActivityHistoryService } from './coding/activity-history'
@@ -35,8 +37,10 @@ import { reconcileTerminalRestores } from './terminal-restore'
 import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
 import { BotControlService } from './bot-control'
 import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
+import { GrokBuildProvider } from './cli-plugins/grok-build/client'
 import type { CodingCliExecutableHost } from './cli-plugins/adapter'
 import { OmpHeadlessExecution } from './cli-plugins/omp/headless'
+import { runOmpQueueTask } from './cli-plugins/omp/queue-runner'
 import { AgentWorktreeManager } from './agent-worktrees'
 import { SessionWorktreeAutomation } from './session-worktree-automation'
 import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
@@ -59,6 +63,8 @@ interface ServiceContext {
   codingCliHistory: CodingActivityHistoryService
   launchLedger: CodingCliLaunchLedger
   codingPlugins: CodingCliPluginRegistry
+  ompHeadless: OmpHeadlessExecution
+  grokBuild: ReturnType<typeof grokBuildControl>
   headless: HeadlessService
   agentWorktrees: AgentWorktreeManager
   worktreeAutomation: SessionWorktreeAutomation
@@ -179,7 +185,7 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 
 declare const AIO_BOT_SKILL_TEXT: string
 const BOT_SYSTEM_PROMPT = 'You are the AIO Bot for this workspace. Follow the bundled skill below.\n' + AIO_BOT_SKILL_TEXT
-const BOT_WORKER_SYSTEM_PROMPT = 'You are a worker terminal owned by an AIO Bot. Complete the bounded task sent to this terminal. Report meaningful progress, blockers, and completion by running the controller named by AIO_BOT_NODE and AIO_BOT_CLI with the report command. Never print or disclose AIO_BOT_CAPABILITY.'
+const BOT_WORKER_SYSTEM_PROMPT = 'You are a worker terminal owned by an AIO Bot. Complete the bounded task sent to this terminal. Report meaningful progress, blockers, and completion by running the controller named by AIO_BOT_NODE and AIO_BOT_CLI with the report command. For multiline reports, redirect a UTF-8 file into report <status> --stdin so the shell does not parse the report text. Never print or disclose AIO_BOT_CAPABILITY.'
 
 async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown, entry?: SavedTerminalRestore, restoring = false, model?: string): Promise<TerminalProgram> {
   if (!isTerminalAgent(agent)) throw new TypeError('Invalid terminal agent')
@@ -252,6 +258,7 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
   const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), request.model)
   if (request.purpose === 'worker') {
     const proxy = request.agent === 'codex' ? systemProxyEnvironment() : undefined
+    if (request.agent === 'codex') launch.diagnoseCodexStartup = true
     launch.env = { ...(proxy ?? {}), ...request.environment }
     launch.args.push(...adapter.workerArgs({
       model: request.model,
@@ -457,9 +464,76 @@ function validateSettingsPatch(current: AppSettings, raw: unknown): Partial<AppS
   return next as Partial<AppSettings>
 }
 
+function grokBuildControl(provider: GrokBuildProvider, enabled: boolean, disabledFile: string, stop: () => Promise<void>) {
+  let login: Promise<unknown> | undefined
+  let url: string | undefined
+  let failure: string | undefined
+  let changing = false
+  const status = async (): Promise<GrokBuildStatus> => {
+    if (login) return { status: 'waiting', enabled, ...(url ? { url } : {}) }
+    if (failure) return { status: 'failed', enabled, error: failure }
+    try { return { ...await provider.status(), enabled } }
+    catch (error) { return { status: 'failed', enabled, error: errorMessage(error) } }
+  }
+  const cancelLogin = async () => {
+    if (login) {
+      await provider.cancelLogin()
+      await login
+    }
+    url = undefined
+    failure = undefined
+  }
+  const change = async (operation: () => Promise<void>): Promise<GrokBuildStatus> => {
+    if (changing) throw new Error('Grok Build settings are already changing')
+    changing = true
+    try {
+      await cancelLogin()
+      await stop()
+      await operation()
+      return await status()
+    } finally { changing = false }
+  }
+  return {
+    provider, status,
+    async login(): Promise<GrokBuildStatus> {
+      if (!enabled || changing) throw new Error('Grok Build is disabled or its settings are changing')
+      if (!login) {
+        failure = undefined
+        login = provider.login((candidate) => {
+          const parsed = new URL(candidate)
+          const host = parsed.hostname.toLowerCase()
+          if (parsed.protocol === 'https:' && !parsed.username && !parsed.password
+            && ['cursor.com', 'grok.com'].some((domain) => host === domain || host.endsWith('.' + domain))) url = parsed.href
+        }).catch((error) => { failure = errorMessage(error) }).finally(() => { login = undefined; url = undefined })
+      }
+      return status()
+    },
+    async cancelLogin() { await cancelLogin(); return status() },
+    logout: () => change(async () => { await provider.logout() }),
+    setEnabled: (next: boolean) => change(async () => {
+      if (next) await unlink(disabledFile).catch((error) => { if (error?.code !== 'ENOENT') throw error })
+      else await writeFile(disabledFile, '', { mode: 0o600 })
+      enabled = next
+    }),
+    async requireReady() {
+      if (changing || !enabled || (await status()).status !== 'logged-in' || changing || !enabled) {
+        throw new Error('Sign in to Grok Build in Provider settings before sending')
+      }
+      return process.execPath
+    },
+  }
+}
+
 async function dispatch(context: ServiceContext, request: WireRequest): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
+    case 'grok-build:status': return context.grokBuild.status()
+    case 'grok-build:login': return context.grokBuild.login()
+    case 'grok-build:cancel-login': return context.grokBuild.cancelLogin()
+    case 'grok-build:logout': return context.grokBuild.logout()
+    case 'grok-build:set-enabled':
+      if (typeof first !== 'boolean') throw new TypeError('Grok Build enabled must be a boolean')
+      return context.grokBuild.setEnabled(first)
     case 'coding-plugins:list':
       if (first === true && !context.smoke) {
         await context.initialDiscovery
@@ -483,13 +557,14 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (!isRecord(first)) throw new TypeError('Headless options must be an object')
       const projectId = requireId(first.projectId, 'project id')
       context.agentWorktrees.markUsed(projectId)
-      if (!isTerminalAgent(first.pluginId)) throw new TypeError('Invalid headless plugin')
+      if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build') throw new TypeError('Invalid headless plugin')
       const options = {
         pluginId: first.pluginId,
         projectId,
         cwd: requireString(first.cwd, 'project directory', { min: 1, max: 4096 }),
         prompt: requireString(first.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
         images: validatePromptImages(first.images),
+        ...(first.model !== undefined ? { model: requireString(first.model, 'model', { min: 1, max: 256, trim: true }) } : {}),
         resume: first.resume === undefined ? undefined : requireString(first.resume, 'resume token', { min: 1, max: 4096 }),
         role: first.role === undefined ? undefined : first.role === 'bot' ? 'bot' as const : (() => { throw new TypeError('Invalid headless role') })(),
       }
@@ -546,6 +621,22 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'app:list-coding-cli-processes': return listCodingCliProcesses(new Map([
       ...(context.terminals?.taskSummaries() ?? []), ...context.agents.taskSummaries(), ...context.coding.taskSummaries(),
     ]))
+    case 'app:open-external': {
+      try {
+        const url = requireWebUrl(first, { mailto: true })
+        const run = promisify(execFile)
+        if (process.platform === 'win32') {
+          await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -FilePath $env:AIO_EXTERNAL_URL -ErrorAction Stop'], {
+            env: { ...process.env, AIO_EXTERNAL_URL: url }, windowsHide: true, timeout: 10_000,
+          })
+        } else {
+          await run(process.platform === 'darwin' ? 'open' : 'xdg-open', [url], { timeout: 10_000 })
+        }
+        return true
+      } catch {
+        return false
+      }
+    }
     case 'app:list-desktop-ides': return context.desktopIdes.list()
     case 'app:open-desktop-ide': return context.desktopIdes.open(first, second)
     case 'app:list-coding-cli-history': return context.codingCliHistory.list()
@@ -858,13 +949,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     (cwd) => authorizedCwd(context, cwd),
     (payload) => {
       headless?.onCodingSession(payload)
-      if (payload.role !== 'bot') emit({ event: 'coding:changed', payload })
+      if (payload.role !== 'bot' && payload.provider !== 'grok-build') emit({ event: 'coding:changed', payload })
     },
     smoke && !liveCli ? async () => process.execPath : undefined,
     smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
     (delta) => {
       headless?.onCodingDelta(delta)
-      if (delta.role !== 'bot') emit({ event: 'coding:delta', payload: delta })
+      if (delta.role !== 'bot' && delta.provider !== 'grok-build') emit({ event: 'coding:delta', payload: delta })
     },
     recordCodingLaunch,
     smoke && !liveCli ? async () => ({
@@ -875,8 +966,18 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     }) : undefined,
     (activity) => {
       headless?.onCodingActivity(activity)
-      if (activity.role !== 'bot') emit({ event: 'coding:activity', payload: activity })
+      if (activity.role !== 'bot' && activity.provider !== 'grok-build') emit({ event: 'coding:activity', payload: activity })
     })
+  const grokBuildDisabled = resolve(appDataPath, 'grok-build-disabled')
+  const grokBuild = grokBuildControl(
+    new GrokBuildProvider(appDataPath),
+    !await stat(grokBuildDisabled).then(() => true, (error) => {
+      if (error?.code !== 'ENOENT') throw error
+      return false
+    }),
+    grokBuildDisabled,
+    () => coding.stopProvider('grok-build'),
+  )
   const terminalSessionsRoot = resolve(appDataPath, 'terminal-sessions')
   const codingCliHistory = new CodingActivityHistoryService({
     projects: () => listProjects(context, false),
@@ -978,13 +1079,18 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const recoveringHeadlessProjects = new Set<string>()
   headless = new HeadlessService({
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
-    requireReady: (id) => codingPlugins.requireReady(id),
+    requireReady: (id) => id === 'grok-build' ? grokBuild.requireReady() : codingPlugins.requireReady(id),
     startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable) => {
       return coding.send(
         { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
         onAdmitted,
         executable,
-        { environment, role: environment ? 'bot' : undefined },
+        { environment, role: environment ? 'bot' : undefined,
+          ...(pluginId === 'grok-build' ? { run: async (turn) => {
+            await grokBuild.requireReady()
+            return grokBuild.provider.run(turn)
+          } } : {}),
+        },
       )
     },
     cancelCoding: (id) => coding.cancel(id),
@@ -1036,7 +1142,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 30_000)
   worktreeRetryTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, coding, codingCliHistory, launchLedger, codingPlugins, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, shuttingDown: false, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, coding, codingCliHistory, launchLedger, codingPlugins, ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, shuttingDown: false, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
@@ -1096,6 +1202,55 @@ async function main(): Promise<void> {
     },
     submit: async (terminalId, data) => (await terminalService(context)).submitTask(terminalOwner, terminalId, data),
     kill: (terminalId) => terminalService(context).then((service) => service.kill(terminalOwner, terminalId)),
+  }, {
+    directory: resolve(appDataPath, 'bot-task-queues-v1'),
+    createWorkspace: (cwd) => context.agentWorktrees.create(cwd, { kind: 'terminal', agent: 'omp' }),
+    runCodex: async ({ cwd, projectId, prompt, model, environment, signal }) => {
+      const workspace = await authorizedCwd(context, cwd, projectId)
+      const executable = await context.codingPlugins.requireReady('codex')
+      const { createCodexRunner } = await import('./cli-plugins/codex/coding')
+      const runner = createCodexRunner({ onLaunch: (launch) => context.launchLedger.record(launch) })
+      try {
+        const result = await runner.run({
+          executable, cwd: workspace, prompt, model, signal, onDelta: () => undefined,
+          environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
+        })
+        return result.text
+      } finally {
+        await runner.close()
+      }
+    },
+    runOmp: async ({ cwd, projectId, prompt, model, environment, signal }) => {
+      const workspace = await authorizedCwd(context, cwd, projectId)
+      return runOmpQueueTask(context.ompHeadless, {
+        cwd: workspace, prompt, model, signal,
+        environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
+      })
+    },
+    runClaude: async ({ cwd, projectId, prompt, environment, signal }) => {
+      const workspace = await authorizedCwd(context, cwd, projectId)
+      const executable = await context.codingPlugins.requireReady('claude')
+      const { createClaudeRunner } = await import('./cli-plugins/claude/coding')
+      const runner = createClaudeRunner({ onLaunch: (launch) => context.launchLedger.record(launch) })
+      try {
+        const result = await runner.run({
+          executable, cwd: workspace, prompt, signal, onDelta: () => undefined,
+          environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
+        })
+        return result.text
+      } finally {
+        await runner.close()
+      }
+    },
+    runGrok: async ({ cwd, projectId, prompt, model, environment, signal }) => {
+      const workspace = await authorizedCwd(context, cwd, projectId)
+      await context.grokBuild.requireReady()
+      const result = await context.grokBuild.provider.run({
+        executable: process.execPath, cwd: workspace, prompt, model, signal, onDelta: () => undefined,
+        environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
+      })
+      return result.text
+    },
   })
   activeBotControl = context.botControl
   const recoverHeadless = async () => {
@@ -1203,11 +1358,12 @@ async function main(): Promise<void> {
   context.projectSearch.cancelAll()
   context.stopWorktreeRetry()
   context.terminalWorktreeDelivery.stop()
-  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.initialDiscovery, ...backgroundReplies])
-  await recovery
-  await context.headlessRecovery.flush()
   await context.botControl?.stop()
   activeBotControl = undefined
+  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.initialDiscovery, ...backgroundReplies])
+  await context.grokBuild.provider.close()
+  await recovery
+  await context.headlessRecovery.flush()
   await context.launchLedger.close()
   await context.store.beginShutdown()
   await context.flushOmpMetadata()

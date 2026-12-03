@@ -1,6 +1,6 @@
 {
   "name": "ancoder-work",
-  "version": "2.0.11",
+  "version": "2.0.12",
   "private": true,
   "description": "A skill-first desktop workspace for oh-my-pi (OMP)",
   "main": "out/main/index.js",
@@ -54,6 +54,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.8",
+    "@cursor/sdk": "1.4.2",
     "@electron/asar": "^4.2.1",
     "@electron/fuses": "^2.1.3",
     "@playwright/test": "^1.62.1",

@@ -2,6 +2,7 @@
 /sidecar/node.exe
 /sidecar/aio-terminal-host.exe
 /sidecar/node_modules/
+/sidecar/grok-build-runtime/
 /sidecar/workbench-service.cjs
 /sidecar/omp-metadata-worker.cjs
 /workbench-dist/

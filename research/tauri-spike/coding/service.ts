@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
-import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, CodingDelta, CodingProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
+import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, CodingDelta, CodingProvider, CodingSessionProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
 import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
 import { validatePromptImages } from '../../../electron/main/agent-rpc/command-schema'
@@ -51,11 +51,11 @@ interface PendingActivity {
 }
 
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
-export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot' }
+export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot'; run?: CodingRunner }
 export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
-function isProvider(value: unknown): value is CodingProvider {
-  return isCodingServiceProvider(value)
+function isProvider(value: unknown): value is CodingSessionProvider {
+  return value === 'grok-build' || isCodingServiceProvider(value)
 }
 
 async function findExecutable(provider: CodingProvider): Promise<string | undefined> {
@@ -308,8 +308,9 @@ export class CodingCliService {
     const model = request.model === undefined ? undefined : requireString(request.model, 'model', { min: 1, max: 256, trim: true })
     if (Buffer.byteLength(prompt) > MAX_MESSAGE_BYTES) throw new TypeError('Prompt exceeds the 8 MiB message limit')
     const cwd = await this.requireCwd(request.cwd)
-    const executable = resolvedExecutable ?? await this.resolveExecutable(provider)
-    if (!executable) throw new Error(codingServiceAdapter(provider).headless.unavailableMessage)
+    if (provider === 'grok-build' && !trusted?.run) throw new TypeError('Grok Build sessions must start through the Bot workspace')
+    const executable = provider === 'grok-build' ? process.execPath : resolvedExecutable ?? await this.resolveExecutable(provider)
+    if (!executable) throw new Error(provider === 'grok-build' ? 'Grok Build is unavailable' : codingServiceAdapter(provider).headless.unavailableMessage)
     await this.restore()
     const id = request.sessionId === undefined || request.sessionId === null
       ? randomUUID()
@@ -388,6 +389,12 @@ export class CodingCliService {
     await Promise.all(this.pools.map((pool) => pool.closeProject(roots)))
   }
 
+  async stopProvider(provider: CodingSessionProvider): Promise<void> {
+    const turns = [...this.active].filter(([id]) => this.sessions.get(id)?.provider === provider).map(([, turn]) => turn)
+    for (const turn of turns) turn.controller.abort()
+    await Promise.all(turns.map(({ done }) => done))
+  }
+
   async stopAll(): Promise<void> {
     this.closing = true
     const turns = [...this.active.values()]
@@ -418,8 +425,10 @@ export class CodingCliService {
       return true
     }
     try {
-      if (environment) isolatedPool = await this.createIsolatedRunner(session.provider)
-      const receipt = await (isolatedPool?.run ?? this.run[session.provider])({
+      if (environment && !trusted?.run && session.provider !== 'grok-build') isolatedPool = await this.createIsolatedRunner(session.provider)
+      const runner = trusted?.run ?? isolatedPool?.run ?? (session.provider === 'grok-build' ? undefined : this.run[session.provider])
+      if (!runner) throw new Error('Grok Build runner is unavailable')
+      const receipt = await runner({
         executable, cwd: session.cwd, prompt, images, model, nativeId: session.nativeId, role: session.role, signal, environment,
         onNativeSession: (nativeId) => {
           // The final save retries a failed checkpoint and records the turn outcome.

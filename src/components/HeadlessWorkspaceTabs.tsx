@@ -6,14 +6,15 @@ import { isNotGitRepository } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
 import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
-import type { CodingCliPluginStatus, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
+import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
+import type { CodingCliPluginStatus, HeadlessProvider, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
 interface HeadlessWorkspaceTab {
   id: string
   projectId: string
   cwd: string
-  provider: TerminalAgent
+  provider: HeadlessProvider
   role?: 'bot'
   ordinal: number
   running: boolean
@@ -41,13 +42,13 @@ interface TabPreparation {
 }
 
 export interface HeadlessWorkspaceTabsHandle {
-  openTab(provider: TerminalAgent, role?: 'bot'): void
+  openTab(provider: HeadlessProvider, role?: 'bot'): void
   showConversation(projectId?: string, cwd?: string): void
   restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string): void
 }
 
 const LEGACY_ID = 'conversation'
-const PROVIDER_NAMES: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
+const PROVIDER_NAMES: Record<HeadlessProvider, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' }
 
 function scopeKey(projectId?: string, cwd?: string): string | undefined {
   return projectId && cwd ? `${projectId}\0${cwd}` : undefined
@@ -67,6 +68,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
 }>(function HeadlessWorkspaceTabs({ projectId, cwd, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
+  const grokBuild = useGrokBuildStatus()
+  const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
   const cliFrequency = useChoiceFrequency('headless-cli')
   const botFrequency = useChoiceFrequency('headless-bot')
   const [scopes, setScopes] = useState<Record<string, TabScope>>({})
@@ -134,11 +137,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     }
   }
 
-  const openTab = useCallback((provider: TerminalAgent, role?: 'bot') => {
+  const openTab = useCallback((provider: HeadlessProvider, role?: 'bot') => {
     if (!projectId || !cwd) return
+    if (provider === 'grok-build' && !grokBuildReady) return
     const key = scopeKey(projectId, cwd)!
     const id = `${provider}-${role ?? 'ordinary'}-${++sequence.current}`
-    const preparing = !nonGitProject
+    const preparing = !nonGitProject && provider !== 'grok-build'
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const ordinal = Math.max(0, ...scope.tabs.filter((tab) => tab.provider === provider && tab.role === role).map((tab) => tab.ordinal)) + 1
@@ -159,7 +163,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       preparations.current.set(id, entry)
       void prepareTab(id, entry)
     }
-  }, [cwd, nonGitProject, prepareTab, projectId])
+  }, [cwd, grokBuildReady, nonGitProject, prepareTab, projectId])
 
   const showConversation = useCallback((targetProjectId = projectId, targetCwd = cwd) => {
     const targetScope = scopeKey(targetProjectId, targetCwd)
@@ -225,7 +229,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }
 
   const status = (provider: TerminalAgent) => cliPlugins?.find((plugin) => plugin.id === provider)
-  const optionDisabled = (provider: TerminalAgent) => {
+  const optionDisabled = (provider: HeadlessProvider) => {
+    if (provider === 'grok-build') return !grokBuildReady
     const plugin = status(provider)
     return Boolean(cliPlugins && (!plugin?.installed || !plugin.enabled || !plugin.compatible || !plugin.ready))
   }
@@ -243,12 +248,13 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
 
   const menuOptions = (bot: boolean) => {
-    const providers: TerminalAgent[] = ['omp', 'claude', 'codex']
+    const providers: HeadlessProvider[] = ['omp', 'claude', 'codex']
+    if (window.prime?.grokBuild) providers.push('grok-build')
     return providers.map((provider) => ({
       value: provider,
       label: bot ? t(`bot.option.${provider}`) : PROVIDER_NAMES[provider],
       disabled: optionDisabled(provider),
-      hint: optionDisabled(provider) ? copy.unavailable : undefined,
+      hint: optionDisabled(provider) ? provider === 'grok-build' ? t('settings.grokBuild.loginHint') : copy.unavailable : undefined,
     }))
   }
   const creationMenus = (tab?: HeadlessWorkspaceTab) => {
@@ -258,14 +264,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       <div data-testid="headless-new-runtime"><MenuSelect compact label={copy.ordinary} icon={<SquareTerminal size={13} />}
         value={provider ?? ''} valueLabel={provider ? PROVIDER_NAMES[provider] : '—'}
         disabled={!currentScope} groups={[{ key: 'runtime', options: cliFrequency.rankOptions(menuOptions(false)) }]}
-        onChange={(value) => { cliFrequency.countSelection(value); openTab(value as TerminalAgent) }} /></div>
+        onChange={(value) => { cliFrequency.countSelection(value); openTab(value as HeadlessProvider) }} /></div>
       <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
         value={bot ?? 'none'} valueLabel={t(`bot.option.${bot ?? 'none'}`)}
         disabled={!currentScope} groups={[{ key: 'bot', options: botFrequency.rankOptions([...menuOptions(true), { value: 'none', label: t('bot.option.none') }]) }]}
         onChange={(value) => {
           botFrequency.countSelection(value)
           if (value !== 'none') {
-            openTab(value as TerminalAgent, 'bot')
+            openTab(value as HeadlessProvider, 'bot')
           } else if (bot) {
             select([...visibleScope.tabs].reverse().find((candidate) => candidate.provider === bot && !candidate.role)?.id ?? LEGACY_ID)
           }

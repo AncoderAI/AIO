@@ -76,9 +76,8 @@ describe('coding CLI adapters', () => {
 
   it('owns model, system prompt and native first-task arguments per plugin', () => {
     expect(codingCliAdapter('omp').workerArgs({ model: 'cheap', systemPrompt: 'work' })).toEqual(['--model', 'cheap', '--append-system-prompt=work'])
-    expect(codingCliAdapter('claude').workerArgs({ model: 'sonnet', systemPrompt: 'work' })).toEqual(['--model', 'sonnet', '--append-system-prompt', 'work'])
+    expect(codingCliAdapter('claude').workerArgs({ model: 'sonnet', systemPrompt: 'work', initialPrompt: 'first' })).toEqual(['--model', 'sonnet', '--append-system-prompt', 'work', '--', 'first'])
     expect(codingCliAdapter('codex').workerArgs({ model: 'codex', systemPrompt: 'work', initialPrompt: 'first' })).toEqual(['--model', 'codex', '-c', 'developer_instructions="work"', '--', 'first'])
-    expect(() => codingCliAdapter('claude').workerArgs({ initialPrompt: 'unsupported' })).toThrow(/only for Codex/)
   })
 
   it('finds native coding CLIs from common macOS desktop-app locations', () => {
