@@ -48,6 +48,8 @@ interface QueuedMessage {
   id: number
   text: string
   images?: DraftImage[]
+  awaitingWorkspace?: boolean
+  submittedAt?: number
 }
 
 interface HeadlessBotScope {
@@ -97,6 +99,9 @@ export interface HeadlessBotWorkspaceHandle {
 const PROVIDER_NAMES = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' } as const
 
 export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
+  tabId?: string
+  preparing?: boolean
+  preparationError?: string
   projectId?: string
   cwd?: string
   choice: BotChoice
@@ -109,8 +114,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   initialSession?: HeadlessSession
   onResumeChange?(resume: string): void
   onRunningChange?(running: boolean): void
+  onDraftContentChange?(hasContent: boolean): void
+  onMessageAccepted?(): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
 }>(function HeadlessBotWorkspace({
+  tabId,
+  preparing = false,
+  preparationError,
   projectId,
   cwd,
   choice,
@@ -123,13 +133,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   initialSession,
   onResumeChange,
   onRunningChange,
+  onDraftContentChange,
+  onMessageAccepted,
   onOpenFileLink,
 }, forwardedRef) {
   const { locale, t } = useI18n()
   const openFileLink = useMemo(() => cwd && onOpenFileLink
     ? (file: FilePreviewLink) => onOpenFileLink(cwd, file)
     : undefined, [cwd, onOpenFileLink])
-  const key = scopeKey(projectId, cwd, choice, role)
+  const key = tabId ?? scopeKey(projectId, cwd, choice, role)
   const [editing, setEditing] = useState<{ key: string; index: number; text: string }>()
   const [actionError, setActionError] = useState<{ key: string; message: string }>()
   const [scopes, setScopes] = useState<ScopeMap>(() => key && initialSession
@@ -139,6 +151,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const inFlight = useRef(new Set<string>())
   const pendingCancels = useRef(new Map<string, { promise: Promise<boolean>; resolve(value: boolean): void }>())
   const queueSequence = useRef(0)
+  const composing = useRef(false)
   const runningChangeRef = useRef(onRunningChange)
   runningChangeRef.current = onRunningChange
   const scope = key ? scopes[key] ?? { draft: '', messages: [] } : undefined
@@ -155,7 +168,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const hasDraft = Boolean(scope?.draft.trim() || scope?.images?.length)
   const queuedCount = scope?.queued?.length ?? 0
   const canContinue = !initialSession || Boolean(scope?.resume)
-  const canSend = Boolean(key && available && canContinue && window.prime?.headless?.run)
+  const canSend = Boolean(key && !preparationError && available && canContinue && window.prime?.headless?.run)
+  const canDispatch = Boolean(canSend && !preparing && projectId && cwd)
   const canSubmit = canSend && (hasDraft || Boolean(!busy && scope?.queuePaused && queuedCount))
 
   const patch = (target: string, change: (current: HeadlessBotScope) => HeadlessBotScope) => {
@@ -174,6 +188,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     const incoming = files.map((file, index) => ({
       id: crypto.randomUUID(), file, name: file.name || t('composer.images.fallbackImageName', { index: index + 1 }),
     }))
+    const nextImages = [...(scope?.images ?? []), ...incoming]
+    if (incoming.every(({ file }) => isComposerImage(file)) && nextImages.length <= MAX_COMPOSER_FILE_COUNT
+      && nextImages.reduce((size, image) => size + image.file.size, 0) <= MAX_COMPOSER_IMAGE_SOURCE_BYTES) {
+      onDraftContentChange?.(true)
+    }
     patch(key, (current) => {
       const images = [...(current.images ?? []), ...incoming]
       const unsupported = incoming.find(({ file }) => !isComposerImage(file))
@@ -190,40 +209,49 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     event.preventDefault()
     if (!key || !canSubmit) return
     const id = ++queueSequence.current
+    if (hasDraft) {
+      onMessageAccepted?.()
+      if (canDispatch && !busy && !queuedCount && !inFlight.current.has(key) && scope) {
+        const text = scope.draft.trim() || t('composer.images.describe')
+        void startTurn({ id, text, images: scope.images }, true)
+        return
+      }
+    }
+    const submittedAt = Date.now()
     patch(key, (current) => {
       const images = current.images
       const text = current.draft.trim() || (images?.length ? t('composer.images.describe') : '')
       if (!text) return { ...current, queuePaused: false }
       const queued = current.queued ?? []
-      const message = { id, text, images }
+      const message = { id, text, images, awaitingWorkspace: preparing, submittedAt }
       return {
         ...current,
         draft: '',
         images: undefined,
-        queued: current.error && !images?.length ? [message, ...queued] : [...queued, message],
+        queued: !preparing && current.error && !images?.length ? [message, ...queued] : [...queued, message],
         queuePaused: false,
       }
     })
   }
 
-  const startTurn = useStableCallback(async (message: QueuedMessage) => {
+  const startTurn = useStableCallback(async (message: QueuedMessage, fromDraft = false) => {
     const prompt = message.text
-    if (!key || !projectId || !cwd || choice === 'none' || inFlight.current.has(key)) return
+    if (!canDispatch || !key || !projectId || !cwd || choice === 'none' || inFlight.current.has(key)) return
     inFlight.current.add(key)
     let admitted = false
     const startedAt = Date.now()
     patch(key, (current) => ({
       ...current,
-      queued: current.queued?.slice(1),
+      ...(fromDraft ? { draft: '', images: undefined, queuePaused: false } : { queued: current.queued?.slice(1) }),
       job: undefined,
       processing: true,
       error: undefined,
-      messages: [...current.messages, { role: 'user', text: prompt, images: message.images, timestamp: startedAt }, { role: 'assistant', text: '' }],
+      messages: [...current.messages, { role: 'user', text: prompt, images: message.images, timestamp: message.submittedAt ?? startedAt }, { role: 'assistant', text: '' }],
     }))
     try {
       const run = window.prime?.headless?.run
       if (!run) throw new Error(role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable)
-      const images = await Promise.all((message.images ?? []).map(({ file }) => readPromptImage(file)))
+      const images = message.images?.length ? await Promise.all(message.images.map(({ file }) => readPromptImage(file))) : []
       const options: HeadlessStartOptions = {
         ...(images.length ? { images } : {}),
         pluginId: choice,
@@ -282,8 +310,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
 
   const nextMessage = scope?.queued?.[0]
   useEffect(() => {
-    if (canSend && !busy && !scope?.queuePaused && scope?.supplementing === undefined && nextMessage) void startTurn(nextMessage)
-  }, [canSend, busy, key, nextMessage, scope?.queuePaused, scope?.supplementing, startTurn])
+    if (canDispatch && !busy && !scope?.queuePaused && scope?.supplementing === undefined && nextMessage) void startTurn(nextMessage)
+  }, [canDispatch, busy, key, nextMessage, scope?.queuePaused, scope?.supplementing, startTurn])
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
@@ -311,7 +339,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
 
   const supportsSupplement = choice === 'omp' || choice === 'codex' || choice === 'claude'
   const sendNow = async (message: QueuedMessage) => {
-    if (!key || !canSend || scope?.supplementing !== undefined) return
+    if (!key || !canDispatch || scope?.supplementing !== undefined) return
     const promote = (current: HeadlessBotScope): HeadlessBotScope => {
       const queued = current.queued ?? []
       if (!queued.some(({ id }) => id === message.id)) return current
@@ -322,7 +350,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         supplementError: undefined,
       }
     }
-    const task = busy && supportsSupplement && !message.images?.length ? tasks.current.get(key) : undefined
+    const task = busy && supportsSupplement && !message.awaitingWorkspace && !message.images?.length ? tasks.current.get(key) : undefined
     const headless = window.prime?.headless
     if (!task || !headless?.steer) {
       patch(key, promote)
@@ -350,7 +378,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const resume = scope?.resume
   useEffect(() => { if (resume) reportResume(resume) }, [resume, reportResume])
 
-  const displayedMessages = useMemo(() => scope?.messages ?? [], [scope?.messages])
+  const pendingMessage = !busy && nextMessage?.awaitingWorkspace ? nextMessage : undefined
+  const queuedMessages = pendingMessage ? scope?.queued?.slice(1) : scope?.queued
+  const displayedMessages = useMemo<HeadlessBotMessage[]>(() => {
+    const messages = scope?.messages ?? []
+    return pendingMessage
+      ? [...messages, { role: 'user', text: pendingMessage.text, images: pendingMessage.images, timestamp: pendingMessage.submittedAt }]
+      : messages
+  }, [pendingMessage, scope?.messages])
   const messagesRef = useRef<HTMLDivElement>(null)
   const followMessages = useRef(true)
   useLayoutEffect(() => { followMessages.current = true }, [key, visible])
@@ -384,7 +419,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         const showDate = isUser && date && (previousUserDate !== date.toDateString()
           || (previousUserTime !== undefined && date.getTime() - previousUserTime >= 30 * 60_000))
         if (isUser && date) { previousUserDate = date.toDateString(); previousUserTime = time }
-        const editingAllowed = isUser && Boolean(key && canSend && (message.text || message.images?.length))
+        const isPending = Boolean(pendingMessage && index === displayedMessages.length - 1)
+        const editingAllowed = !isPending && isUser && Boolean(key && canSend && (message.text || message.images?.length))
         return <article className={`headless-bot-message is-${message.role}`} key={`${key}:${message.role}:${index}`}>
         {showDate && date ? <time className="headless-message-date" dateTime={date.toISOString()}>
           {date.toDateString() === today ? t('headlessBot.today') : date.toLocaleDateString(locale, { dateStyle: 'medium' })} {formatTime(date.getTime())}
@@ -396,7 +432,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           <span>{formatTime(time - message.durationMs)} – {formatTime(time)}</span>
         </details> : null}
         {message.role === 'assistant' ? <AssistantReply message={message} streaming={running && index === displayedMessages.length - 1} onOpenFileLink={openFileLink} /> : <p>{message.text}</p>}
-        {(isUser || !busy || index < displayedMessages.length - 1) ? <HeadlessMessageActions
+        {isPending && preparing ? <small role="status">{locale === 'zh-CN' ? '正在准备工作目录…' : 'Preparing working directory…'}</small> : null}
+        {isPending ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
+          if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== pendingMessage?.id) }))
+        }}><X size={12} /></IconButton> : (isUser || !busy || index < displayedMessages.length - 1) ? <HeadlessMessageActions
           role={message.role} text={message.text} timestamp={time}
           onError={(error) => { if (key) setActionError({ key, message: errorMessage(error) }) }}
           onEdit={editingAllowed && key ? () => setEditing({ key, index, text: message.text }) : undefined}
@@ -422,17 +461,17 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       })}
       {showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot') ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
     </div>
-    {queuedCount ? <section className="headless-bot-workspace__queue composer-queue" aria-label={t('composer.queue.title')}>
-      <div className="composer-queue__header" aria-live="polite">{t('composer.queue.title')} · {queuedCount}</div>
+    {queuedMessages?.length ? <section className="headless-bot-workspace__queue composer-queue" aria-label={t('composer.queue.title')}>
+      <div className="composer-queue__header" aria-live="polite">{t('composer.queue.title')} · {queuedMessages.length}</div>
       {scope?.supplementError ? <p className="headless-bot-workspace__error" role="alert">{scope.supplementError}</p> : null}
       <ol className="composer-queue__list scroll-area">
-        {scope?.queued?.map((message) => <li key={message.id} className="composer-queue__item">
+        {queuedMessages.map((message) => <li key={message.id} className="composer-queue__item">
           <span className="composer-queue__text" title={message.text}>{message.text}</span>
-          <button type="button" className="button button--compact" disabled={!canSend || scope?.supplementing !== undefined}
+          <button type="button" className="button button--compact" disabled={!canDispatch || scope?.supplementing !== undefined}
             aria-label={t('composer.queue.sendNowAria', { text: message.text })}
             title={busy ? t(supportsSupplement && !message.images?.length ? 'headlessBot.supplementHint' : 'headlessBot.sendNextHint') : t('headlessBot.sendNow')}
             onClick={() => void sendNow(message)}>{t('headlessBot.sendNow')}</button>
-          {message.images?.length ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
+          {message.awaitingWorkspace || message.images?.length ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
             if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== message.id) }))
           }}><X size={12} /></IconButton> : null}
         </li>)}
@@ -441,11 +480,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     <form className="headless-bot-workspace__composer" onSubmit={submit}>
       {actionError?.key === key && actionError ? <p className="headless-bot-workspace__error" role="alert">{actionError.message}</p> : null}
       {scope?.error && scope.error !== CLAUDE_TURN_TIMEOUT_MESSAGE ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}
-      {!projectId || !cwd ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.noProject') : ordinaryCopy.noProject}</p> : null}
+      {preparationError ? <p className="headless-bot-workspace__error" role="alert">{preparationError}</p> : null}
+      {!preparing && !preparationError && (!projectId || !cwd) ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.noProject') : ordinaryCopy.noProject}</p> : null}
       {!available && choice !== 'none' ? <p className="headless-bot-workspace__hint">{role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable}</p> : null}
       {!canContinue ? <p className="headless-bot-workspace__hint">{locale === 'zh-CN' ? '此会话未保存续接点。' : 'This session has no saved continuation point.'}</p> : null}
       {scope?.images?.length ? <div className="headless-image-strip" aria-label={t('composer.attachments.aria')}>
         {scope.images.map((image) => <ImagePreview key={image.id} image={image} onRemove={() => {
+          if (!composing.current) onDraftContentChange?.(Boolean(scope.draft.trim() || scope.images?.some((item) => item.id !== image.id)))
           if (key) patch(key, (current) => ({ ...current, images: current.images?.filter(({ id }) => id !== image.id), error: undefined }))
         }} />)}
       </div> : null}
@@ -458,7 +499,18 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         rows={3}
         disabled={!key || !available || !canContinue}
         placeholder={choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.placeholder', { bot: providerName }) : ordinaryCopy.placeholder}
-        onChange={(event) => { if (key) patch(key, (current) => ({ ...current, draft: event.target.value })) }}
+        onChange={(event) => {
+          const draft = event.target.value
+          if (!composing.current && !(event.nativeEvent as InputEvent).isComposing) {
+            onDraftContentChange?.(Boolean(draft.trim() || scope?.images?.length))
+          }
+          if (key) patch(key, (current) => ({ ...current, draft }))
+        }}
+        onCompositionStart={() => { composing.current = true }}
+        onCompositionEnd={(event) => {
+          composing.current = false
+          onDraftContentChange?.(Boolean(event.currentTarget.value.trim() || scope?.images?.length))
+        }}
         onKeyDown={onKeyDown}
       />
       <footer>

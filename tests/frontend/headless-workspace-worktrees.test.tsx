@@ -8,6 +8,116 @@ import { I18nProvider } from '../../src/lib/i18n'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
+}
+
+it.each(['pending', 'ready', 'submitted'] as const)('tracks a %s worktree when the draft is cleared', async (phase) => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const original = { id: 'original-id', projectId: 'original-project', cwd: '/original', branch: 'original' }
+  const replacement = { id: 'replacement-id', projectId: 'replacement-project', cwd: '/replacement', branch: 'replacement' }
+  const originalWorktree = deferred<typeof original>()
+  const create = vi.fn().mockReturnValueOnce(originalWorktree.promise).mockResolvedValueOnce(replacement)
+  const discard = vi.fn().mockResolvedValue(true)
+  const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    projects: { createAgentWorktree: create, discardUnusedAgentWorktree: discard },
+    headless: { run },
+  } })
+  const input = () => container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
+  const type = async (value: string) => act(async () => {
+    const element = input()
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(element, value)
+    element.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
+    await act(async () => ref.current!.openTab('claude'))
+    await type('original draft')
+    if (phase === 'ready') await act(async () => originalWorktree.resolve(original))
+    if (phase === 'submitted') {
+      await act(async () => input().form!.requestSubmit())
+      expect(input().value).toBe('')
+      await type('unsent follow-up')
+    }
+    await type('')
+    if (phase === 'pending') {
+      expect(discard).not.toHaveBeenCalled()
+      // A late response belongs to the abandoned draft even after a replacement is ready.
+      await type('replacement prompt')
+    }
+    if (phase !== 'ready') await act(async () => originalWorktree.resolve(original))
+    if (phase === 'submitted') {
+      expect(discard).not.toHaveBeenCalled()
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'original draft', projectId: original.projectId, cwd: original.cwd })
+      await type('another follow-up')
+      await type('')
+      expect(discard).not.toHaveBeenCalled()
+    } else {
+      expect(discard).toHaveBeenCalledExactlyOnceWith('/source', original.id)
+      expect(run).not.toHaveBeenCalled()
+      if (phase === 'ready') await type('replacement prompt')
+      expect(create).toHaveBeenCalledTimes(2)
+      await act(async () => input().form!.requestSubmit())
+      expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'replacement prompt', projectId: replacement.projectId, cwd: replacement.cwd })
+      expect(discard).toHaveBeenCalledTimes(1)
+    }
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it.each(['retry', 'close'] as const)('handles %s while a prompt is waiting for a worktree', async (action) => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const target = { projectId: 'isolated', cwd: '/isolated', branch: 'isolated' }
+  const waiting = deferred<typeof target>()
+  const create = vi.fn().mockReturnValueOnce(waiting.promise).mockResolvedValueOnce(target)
+  const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
+  Object.defineProperty(window, 'prime', {
+    configurable: true, value: { projects: { createAgentWorktree: create }, headless: { run } },
+  })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
+    await act(async () => ref.current!.openTab('claude', 'bot'))
+    const input = container.querySelector<HTMLTextAreaElement>('textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'retained prompt')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.form!.requestSubmit())
+    expect(run).not.toHaveBeenCalled()
+    if (action === 'retry') {
+      await act(async () => waiting.reject(new Error('Git unavailable')))
+      expect(run).not.toHaveBeenCalled()
+      const retry = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Retry session creation')!
+      await act(async () => retry.click())
+      expect(run).toHaveBeenCalledTimes(1)
+      expect(run.mock.calls[0][0]).toMatchObject({ role: 'bot', projectId: 'isolated', cwd: '/isolated', prompt: 'retained prompt' })
+    } else {
+      await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
+      await act(async () => waiting.resolve(target))
+      expect(container.querySelector('[role="tab"]')).toBeNull()
+      expect(run).not.toHaveBeenCalled()
+    }
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
 it('binds concurrent ordinary and Bot sessions to separate worktrees owned by the source project', async () => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
@@ -49,11 +159,62 @@ it('binds concurrent ordinary and Bot sessions to separate worktrees owned by th
     expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 'worktree-1', cwd: '/trees/1' }), expect.any(Function))
     await act(async () => ref.current!.openTab('omp'))
     expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'Git failed' }))
-    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(2)
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3)
     await render('another', '/another')
     expect(container.querySelectorAll('[role="tab"]')).toHaveLength(0)
     await render('source', '/source')
-    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(2)
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('opens an editable composer within 400 ms and runs pending prompts in FIFO order only inside the new worktree', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const worktree = deferred<{ projectId: string; cwd: string; branch: string }>()
+  const firstTurn = deferred<{ id: string; pluginId: string; status: string; text: string; resume: string }>()
+  const run = vi.fn()
+    .mockResolvedValueOnce({ id: 'job-1', result: firstTurn.promise, cancel: async () => true })
+    .mockResolvedValueOnce({ id: 'job-2', result: new Promise(() => {}), cancel: async () => true })
+  Object.defineProperty(window, 'prime', {
+    configurable: true, value: { projects: { createAgentWorktree: () => worktree.promise }, headless: { run } },
+  })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs projectId="source" cwd="/source"
+      legacy={(_visible, controls) => controls} /></I18nProvider>))
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="headless-new-runtime"] button')!.click())
+    const option = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((item) => item.textContent === 'Claude Code')!
+    const before = performance.now()
+    await act(async () => option.click())
+    expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('Claude Code 1')
+    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
+    expect(input.disabled).toBe(false)
+    const elapsed = performance.now() - before
+    expect(elapsed).toBeLessThan(400)
+    if (process.env.AIO_MEASURE_MENU) console.info('Menu selection to editable DOM (ms)', elapsed.toFixed(1))
+    for (const prompt of ['first prompt', 'next prompt']) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, prompt)
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      const send = input.form!.querySelector<HTMLButtonElement>('button[type="submit"]')!
+      expect(send.disabled).toBe(false)
+      await act(async () => send.click())
+      if (prompt === 'first prompt') {
+        expect(container.querySelector('.headless-bot-message.is-user')?.textContent).toContain(prompt)
+        expect(container.querySelector('.composer-queue')).toBeNull()
+      }
+    }
+    expect(run).not.toHaveBeenCalled()
+    await act(async () => worktree.resolve({ projectId: 'child', cwd: '/trees/child', branch: 'child' }))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ projectId: 'child', cwd: '/trees/child', prompt: 'first prompt' })
+    await act(async () => firstTurn.resolve({ id: 'job-1', pluginId: 'claude', status: 'completed', text: 'ok', resume: 'resume-1' }))
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({ projectId: 'child', cwd: '/trees/child', prompt: 'next prompt', resume: 'resume-1' })
   } finally {
     act(() => root.unmount())
     container.remove()

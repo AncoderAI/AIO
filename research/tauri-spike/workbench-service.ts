@@ -482,6 +482,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'headless:start': {
       if (!isRecord(first)) throw new TypeError('Headless options must be an object')
       const projectId = requireId(first.projectId, 'project id')
+      context.agentWorktrees.markUsed(projectId)
       if (!isTerminalAgent(first.pluginId)) throw new TypeError('Invalid headless plugin')
       const options = {
         pluginId: first.pluginId,
@@ -638,7 +639,18 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
           createdAt: now, updatedAt: now, dirty: false, changeCount: 0,
         }
       }
-      return context.agentWorktrees.create(cwd, second as AgentWorktreeCreateOptions)
+      return context.agentWorktrees.create(cwd, second as AgentWorktreeCreateOptions, true)
+    }
+    case 'projects:discard-unused-agent-worktree': {
+      const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
+      const removed = await context.agentWorktrees.discardUnused(cwd, requireId(second, 'worktree id'), async (record) => {
+        if (context.headless.isProjectRunning(record.projectId) || context.worktreeAutomation.isRunning(record.id)
+          || context.settlingWorktreeProjects.has(record.projectId)) return false
+        return await authorizedCwd(context, record.cwd, record.projectId) === record.cwd
+      })
+      if (!removed) return false
+      await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== removed.projectId) })
+      return true
     }
     case 'projects:list-agent-worktrees': {
       if (context.smoke) return []

@@ -38,6 +38,33 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it('discards only untouched provisional worktrees', async () => {
+    const { root, cwd } = await repository()
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async (directory) => ({
+        id: directory, path: directory, folders: [directory], primaryFolder: directory,
+        name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+      }),
+      status,
+    })
+    const options = { kind: 'headless', agent: 'claude' } as const
+    const provisional = await manager.create(cwd, options, true)
+    const used = await manager.create(cwd, options, true)
+    const dirty = await manager.create(cwd, options, true)
+    manager.markUsed(used.projectId)
+    await writeFile(join(dirty.cwd, 'untracked.txt'), 'keep')
+
+    expect(await manager.discardUnused(cwd, used.id, async () => true)).toBeUndefined()
+    expect(await manager.discardUnused(cwd, dirty.id, async () => true)).toBeUndefined()
+    expect(await manager.discardUnused(cwd, provisional.id, async () => true)).toMatchObject({ id: provisional.id })
+    await expect(stat(provisional.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'branch', '--list', provisional.branch)).stdout).toBe('')
+    expect((await manager.list(cwd, false)).map(({ id }) => id)).toEqual([dirty.id, used.id])
+    expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
+  })
+
   it.skipIf(process.platform !== 'win32')('checks out long paths without changing repository Git configuration', async () => {
     const { root, cwd } = await repository()
     const file = join('a'.repeat(75), 'b'.repeat(75), 'source.c')

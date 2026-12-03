@@ -20,11 +20,24 @@ interface HeadlessWorkspaceTab {
   initialSession?: HeadlessSession
   resume?: string
   branch?: string
+  preparing?: boolean
+  preparationError?: string
 }
 
 interface TabScope {
   tabs: HeadlessWorkspaceTab[]
   activeId: string
+}
+
+interface TabPreparation {
+  scope: string
+  root: string
+  provider: TerminalAgent
+  role?: 'bot'
+  generation: number
+  idle: boolean
+  submitted: boolean
+  worktreeId?: string
 }
 
 export interface HeadlessWorkspaceTabsHandle {
@@ -58,6 +71,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const botFrequency = useChoiceFrequency('headless-bot')
   const [scopes, setScopes] = useState<Record<string, TabScope>>({})
   const sequence = useRef(0)
+  const preparations = useRef(new Map<string, TabPreparation>())
   const workspaceRefs = useRef(new Map<string, HeadlessBotWorkspaceHandle>())
   const activeTabRef = useRef<HTMLButtonElement>(null)
   const currentScope = scopeKey(projectId, cwd)
@@ -68,17 +82,71 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     conversation: 'Conversation', ordinary: 'New headless task', bot: 'New headless Bot', close: 'Close {name}', cancelClose: 'Cancel task and close {name}', unavailable: 'Unavailable', running: 'Running',
   }
 
+  const updateTab = useCallback((key: string, id: string, changes: Partial<HeadlessWorkspaceTab>) => {
+    setScopes((current) => {
+      const scope = current[key]
+      if (!scope?.tabs.some((tab) => tab.id === id)) return current
+      return { ...current, [key]: { ...scope, tabs: scope.tabs.map((tab) => tab.id === id ? { ...tab, ...changes } : tab) } }
+    })
+  }, [])
+
+  const discardWorktree = useCallback((root: string, id: string) => {
+    void window.prime?.projects.discardUnusedAgentWorktree?.(root, id).catch((error: unknown) => onError?.(error))
+  }, [onError])
+
+  const prepareTab = useCallback(async (id: string, entry: TabPreparation) => {
+    const generation = ++entry.generation
+    entry.idle = false
+    const current = () => preparations.current.get(id) === entry && entry.generation === generation
+    try {
+      const create = window.prime?.projects.createAgentWorktree
+      if (!create) throw new Error('Session worktree creation is unavailable')
+      const target = await create(entry.root, { kind: 'headless', agent: entry.provider, role: entry.role })
+      if (!current()) {
+        discardWorktree(entry.root, target.id)
+        return
+      }
+      entry.worktreeId = target.id
+      updateTab(entry.scope, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch })
+    } catch (error) {
+      if (!current()) return
+      if (isNotGitRepository(error)) {
+        preparations.current.delete(id)
+        updateTab(entry.scope, id, { preparing: false, cwd: entry.root })
+      } else {
+        updateTab(entry.scope, id, { preparing: false, preparationError: (error instanceof Error ? error.message : String(error)) || 'Session worktree creation failed' })
+        onError?.(error)
+      }
+    }
+  }, [discardWorktree, onError, updateTab])
+
+  const draftChanged = (id: string, hasContent: boolean) => {
+    const entry = preparations.current.get(id)
+    if (!entry || entry.submitted) return
+    if (hasContent) {
+      if (entry.idle) void prepareTab(id, entry)
+    } else if (!entry.idle) {
+      entry.idle = true
+      entry.generation++
+      if (entry.worktreeId) discardWorktree(entry.root, entry.worktreeId)
+      entry.worktreeId = undefined
+      updateTab(entry.scope, id, { preparing: true, preparationError: undefined, branch: undefined })
+    }
+  }
+
   const openTab = useCallback((provider: TerminalAgent, role?: 'bot') => {
     if (!projectId || !cwd) return
     const key = scopeKey(projectId, cwd)!
-    const appendTab = (target: { projectId: string; cwd: string; branch?: string }) => setScopes((current) => {
+    const id = `${provider}-${role ?? 'ordinary'}-${++sequence.current}`
+    const preparing = !nonGitProject
+    setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const ordinal = Math.max(0, ...scope.tabs.filter((tab) => tab.provider === provider && tab.role === role).map((tab) => tab.ordinal)) + 1
       const tab: HeadlessWorkspaceTab = {
-        id: `${provider}-${role ?? 'ordinary'}-${++sequence.current}`,
-        projectId: target.projectId,
-        cwd: target.cwd,
-        branch: target.branch,
+        id,
+        projectId,
+        cwd,
+        preparing,
         provider,
         role,
         ordinal,
@@ -86,20 +154,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       }
       return { ...current, [key]: { tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
-    if (nonGitProject) {
-      appendTab({ projectId, cwd })
-      return
+    if (preparing) {
+      const entry = { scope: key, root: cwd, provider, role, generation: 0, idle: false, submitted: false }
+      preparations.current.set(id, entry)
+      void prepareTab(id, entry)
     }
-    const create = window.prime?.projects.createAgentWorktree
-    if (!create) {
-      onError?.(new Error('Session worktree creation is unavailable'))
-      return
-    }
-    void create(cwd, { kind: 'headless', agent: provider, role }).then(appendTab, (error: unknown) => {
-      if (isNotGitRepository(error)) appendTab({ projectId, cwd })
-      else onError?.(error)
-    })
-  }, [cwd, nonGitProject, onError, projectId])
+  }, [cwd, nonGitProject, prepareTab, projectId])
 
   const showConversation = useCallback((targetProjectId = projectId, targetCwd = cwd) => {
     const targetScope = scopeKey(targetProjectId, targetCwd)
@@ -150,6 +210,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const tab = scope?.tabs.find((candidate) => candidate.id === id)
     if (!scope || !tab) return
     if (tab.running) await workspaceRefs.current.get(id)?.cancel()
+    const entry = preparations.current.get(id)
+    preparations.current.delete(id)
+    if (entry?.worktreeId && !entry.submitted) discardWorktree(entry.root, entry.worktreeId)
     setScopes((current) => {
       const latest = current[scopeKeyValue]
       if (!latest) return current
@@ -179,12 +242,15 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const activeHistoryId = selectedTab?.initialSession?.id
   useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
 
-  const menuOptions = (bot: boolean) => (['omp', 'claude', 'codex'] as const).map((provider) => ({
-    value: provider,
-    label: bot ? t(`bot.option.${provider}`) : PROVIDER_NAMES[provider],
-    disabled: optionDisabled(provider),
-    hint: optionDisabled(provider) ? copy.unavailable : undefined,
-  }))
+  const menuOptions = (bot: boolean) => {
+    const providers: TerminalAgent[] = ['omp', 'claude', 'codex']
+    return providers.map((provider) => ({
+      value: provider,
+      label: bot ? t(`bot.option.${provider}`) : PROVIDER_NAMES[provider],
+      disabled: optionDisabled(provider),
+      hint: optionDisabled(provider) ? copy.unavailable : undefined,
+    }))
+  }
   const creationMenus = (tab?: HeadlessWorkspaceTab) => {
     const provider = tab?.provider ?? defaultProvider
     const bot = tab?.role === 'bot' ? tab.provider : undefined
@@ -224,10 +290,26 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
     <div className="headless-workspace-tabs__pages">
       <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={visibleScope.activeId !== LEGACY_ID}>{legacy(visibleScope.activeId === LEGACY_ID, creationMenus())}</div>
       {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} hidden={scope !== currentScope || visibleScope.activeId !== tab.id} key={`${scope}:${tab.id}`}>
+        {tab.preparationError && <button className="button button--compact" type="button" onClick={() => {
+          const entry = preparations.current.get(tab.id)
+          if (!entry) return
+          updateTab(scope, tab.id, { preparing: true, preparationError: undefined })
+          void prepareTab(tab.id, entry)
+        }}>{locale === 'zh-CN' ? '重试创建会话' : 'Retry session creation'}</button>}
         <HeadlessBotWorkspace
           ref={(value) => { if (value) workspaceRefs.current.set(tab.id, value); else workspaceRefs.current.delete(tab.id) }}
-          projectId={tab.projectId}
-          cwd={tab.cwd}
+          tabId={tab.id}
+          onDraftContentChange={(hasContent) => draftChanged(tab.id, hasContent)}
+          onMessageAccepted={() => {
+            const entry = preparations.current.get(tab.id)
+            if (!entry) return
+            if (entry.idle) void prepareTab(tab.id, entry)
+            entry.submitted = true
+          }}
+          preparing={tab.preparing}
+          preparationError={tab.preparationError}
+          projectId={tab.preparing || tab.preparationError ? undefined : tab.projectId}
+          cwd={tab.preparing || tab.preparationError ? undefined : tab.cwd}
           choice={tab.provider}
           role={tab.role ?? 'ordinary'}
           botPicker={creationMenus(tab)}
