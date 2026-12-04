@@ -568,13 +568,24 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       ? [...messages, { role: 'user', text: pendingMessage.text, images: pendingMessage.images, timestamp: pendingMessage.submittedAt }]
       : messages
   }, [pendingMessage, scope?.messages])
+  const pageSize = 12
+  const [historyPage, setHistoryPage] = useState<{ key: typeof key; end: number }>()
+  const pageEnd = historyPage?.key === key && historyPage
+    ? Math.min(historyPage.end, displayedMessages.length)
+    : displayedMessages.length
+  const pageStart = Math.max(0, pageEnd - pageSize)
+  const changeHistoryPage = (end?: number) => {
+    followMessages.current = end === undefined
+    setHistoryPage(end === undefined ? undefined : { key, end })
+    if (end !== undefined && messagesRef.current) messagesRef.current.scrollTop = 0
+  }
   const messagesRef = useRef<HTMLDivElement>(null)
   const followMessages = useRef(true)
   useLayoutEffect(() => { followMessages.current = true }, [key, visible])
   useLayoutEffect(() => {
     const messages = messagesRef.current
     if (visible && messages && followMessages.current) messages.scrollTop = messages.scrollHeight
-  }, [visible, displayedMessages])
+  }, [visible, displayedMessages, pageEnd])
   if (!visible) return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} data-role={role} hidden />
   const selectCopy = role === 'bot' ? t('headlessBot.select') : ordinaryCopy.select
   const formatTime = (time: number) => new Date(time).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
@@ -592,7 +603,19 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       const messages = event.currentTarget
       followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
     }}>
-      {displayedMessages.map((message, index) => {
+      {pageStart > 0 ? <button type="button" onClick={() => changeHistoryPage(pageStart)}>
+        {locale === 'zh-CN' ? '上一页消息' : 'Older messages'}
+      </button> : null}
+      {pageEnd < displayedMessages.length ? <>
+        <button type="button" onClick={() => changeHistoryPage(Math.min(displayedMessages.length, pageEnd + pageSize))}>
+          {locale === 'zh-CN' ? '下一页消息' : 'Newer messages'}
+        </button>
+        <button type="button" onClick={() => changeHistoryPage()}>
+          {locale === 'zh-CN' ? '最新消息' : 'Latest messages'}
+        </button>
+      </> : null}
+      {displayedMessages.slice(pageStart, pageEnd).map((message, pageIndex) => {
+        const index = pageStart + pageIndex
         const candidateDate = message.timestamp === undefined ? undefined : new Date(message.timestamp)
         const date = candidateDate && Number.isFinite(candidateDate.getTime()) ? candidateDate : undefined
         const time = date?.getTime()

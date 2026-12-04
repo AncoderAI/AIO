@@ -3,6 +3,8 @@ import { Fragment, useState } from 'react'
 import type { CodingActivity, CodingActivityStatus } from '@/types/coding'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { useI18n, type MessageKey } from '@/lib/i18n'
+import { MAX_MARKDOWN_RENDER_UNITS } from '@/lib/message-display-budget'
+import { PagedMessageText } from './PagedMessageText'
 import { MarkdownText } from './MarkdownText'
 import './CodingActivityList.css'
 
@@ -61,7 +63,7 @@ function CodingActivityItem({ activity }: { activity: CodingActivity }) {
       ? (activity.text ? <p className="coding-activity__text">{activity.text}</p> : null)
       : activity.kind === 'command' ? <>
         {activity.command ? <code className="coding-activity__command">{activity.command}</code> : null}
-        {activity.output ? <pre className="coding-activity__output">{activity.output}</pre> : null}
+        {activity.output ? (activity.output.length > MAX_MARKDOWN_RENDER_UNITS ? <PagedMessageText text={activity.output} /> : <pre className="coding-activity__output">{activity.output}</pre>) : null}
       </> : <>
         {activity.pattern ? <code className="coding-activity__command">{activity.pattern}</code> : null}
         {activity.filePaths?.length ? <ul className="coding-activity__text">{activity.filePaths.map((path, index) => <li key={`${index}:${path}`}>{path}</li>)}</ul> : null}
@@ -75,6 +77,12 @@ export function AssistantReply({ message, streaming, onOpenFileLink }: {
   streaming: boolean
   onOpenFileLink?(file: FilePreviewLink): void
 }) {
+  if (message.text.length > MAX_MARKDOWN_RENDER_UNITS) {
+    return <>
+      <PagedMessageText text={message.text} streaming={streaming} />
+      {message.activities?.length ? <CodingActivityList activities={message.activities} /> : null}
+    </>
+  }
   const groups = new Map<number, CodingActivity[]>()
   for (const activity of message.activities ?? []) {
     const offset = Math.min(activity.textOffset ?? 0, message.text.length)

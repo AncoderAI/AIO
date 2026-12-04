@@ -6,6 +6,8 @@ import { openExternalUrl } from '@/lib/desktop-actions'
 import { parseFilePreviewLink, type FilePreviewLink } from '@/lib/file-preview-link'
 import { useI18n } from '@/lib/i18n'
 import { rendererLog } from '@/lib/log'
+import { MAX_MARKDOWN_RENDER_UNITS } from '@/lib/message-display-budget'
+import { PagedMessageText } from './PagedMessageText'
 
 interface MarkdownTextProps {
   text: string
@@ -87,7 +89,13 @@ export function advanceStreamingParse(
 }
 
 /** Render model-authored Markdown without enabling raw HTML or remote images. */
-export const MarkdownText = memo(function MarkdownText({ text, streaming = false, onOpenFileLink }: MarkdownTextProps) {
+export const MarkdownText = memo(function MarkdownText(props: MarkdownTextProps) {
+  return props.text.length > MAX_MARKDOWN_RENDER_UNITS
+    ? <PagedMessageText text={props.text} streaming={props.streaming} />
+    : <FormattedMarkdown {...props} />
+})
+
+function FormattedMarkdown({ text, streaming = false, onOpenFileLink }: MarkdownTextProps) {
   const parseStateRef = useRef<StreamingParseState>({ boundary: text.length, lastParseAt: 0 })
   const [, setParseRevision] = useState(0)
 
@@ -129,4 +137,4 @@ export const MarkdownText = memo(function MarkdownText({ text, streaming = false
     [parsedText, previewEnabled],
   )
   return <OpenFileLinkContext.Provider value={onOpenFileLink}><div className="prose">{markdown}</div></OpenFileLinkContext.Provider>
-})
+}
