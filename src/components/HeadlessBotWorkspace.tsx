@@ -88,7 +88,7 @@ interface HeadlessBotScope {
 
 type ScopeMap = Record<string, HeadlessBotScope>
 
-function scopeKey(projectId: string | undefined, cwd: string | undefined, choice: BotChoice | 'grok-build', role: 'bot' | 'ordinary'): string | undefined {
+function scopeKey(projectId: string | undefined, cwd: string | undefined, choice: BotChoice | 'grok-build' | 'pi', role: 'bot' | 'ordinary'): string | undefined {
   return projectId && cwd && choice !== 'none' ? `${projectId}\0${cwd}\0${choice}\0${role}` : undefined
 }
 
@@ -117,7 +117,7 @@ export interface HeadlessBotWorkspaceHandle {
   cancel(): Promise<boolean>
 }
 
-const PROVIDER_NAMES = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' } as const
+const PROVIDER_NAMES = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' } as const
 
 export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId?: string
@@ -128,7 +128,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   ownerProjectId?: string
   sourceCwd?: string
   sourceBranch?: string
-  choice: BotChoice | 'grok-build'
+  choice: BotChoice | 'grok-build' | 'pi'
   role?: 'bot' | 'ordinary'
   botPicker?: ReactNode
   available?: boolean
@@ -260,7 +260,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (!restored.length) return
     patch(key, (current) => {
       const existing = new Set(current.queued?.map(({ persistenceId }) => persistenceId).filter(Boolean))
-      const queued = restored.filter(({ id }) => !existing.has(id)).map((entry): QueuedMessage => ({
+      if (current.pendingDelivery?.persistenceId) existing.add(current.pendingDelivery.persistenceId)
+      const queued = restored.filter(({ id }) => !existing.has(id) && !confirmedDeliveries.current.has(id)).map((entry): QueuedMessage => ({
         id: ++queueSequence.current,
         persistenceId: entry.id,
         text: entry.text,

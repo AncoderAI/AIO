@@ -37,7 +37,7 @@ interface TabScope {
 interface TabPreparation {
   scope: string
   root: string
-  provider: TerminalAgent
+  provider: Exclude<HeadlessProvider, 'grok-build'>
   role?: 'bot'
   generation: number
   idle: boolean
@@ -52,7 +52,7 @@ export interface HeadlessWorkspaceTabsHandle {
 }
 
 const LEGACY_ID = 'conversation'
-const PROVIDER_NAMES: Record<HeadlessProvider, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' }
+const PROVIDER_NAMES: Record<HeadlessProvider, string> = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' }
 
 function scopeKey(projectId?: string, cwd?: string): string | undefined {
   return projectId && cwd ? `${projectId}\0${cwd}` : undefined
@@ -240,9 +240,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     })
   }
 
-  const status = (provider: TerminalAgent) => cliPlugins?.find((plugin) => plugin.id === provider)
+  const status = (provider: HeadlessProvider) => cliPlugins?.find((plugin) => plugin.id === provider)
   const optionDisabled = (provider: HeadlessProvider) => {
     if (provider === 'grok-build') return !grokBuildReady
+    if (provider === 'pi') return status(provider)?.ready !== true
     const plugin = status(provider)
     return Boolean(cliPlugins && (!plugin?.installed || !plugin.enabled || !plugin.compatible || !plugin.ready))
   }
@@ -262,6 +263,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const menuOptions = (bot: boolean) => {
     const providers: HeadlessProvider[] = ['omp', 'claude', 'codex']
     if (window.prime?.grokBuild) providers.push('grok-build')
+    if (status('pi')) providers.push('pi')
     return providers.map((provider) => ({
       value: provider,
       label: bot ? t(`bot.option.${provider}`) : PROVIDER_NAMES[provider],

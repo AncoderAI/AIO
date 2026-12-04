@@ -61,7 +61,7 @@ export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 
 export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
 function isProvider(value: unknown): value is CodingSessionProvider {
-  return value === 'grok-build' || isCodingServiceProvider(value)
+  return value === 'pi' || value === 'grok-build' || isCodingServiceProvider(value)
 }
 
 async function findExecutable(provider: CodingProvider): Promise<string | undefined> {
@@ -321,8 +321,10 @@ export class CodingCliService {
     const model = request.model === undefined ? undefined : requireString(request.model, 'model', { min: 1, max: 256, trim: true })
     if (Buffer.byteLength(prompt) > MAX_MESSAGE_BYTES) throw new TypeError('Prompt exceeds the 8 MiB message limit')
     const cwd = await this.requireCwd(request.cwd)
+    if (provider === 'pi' && !trusted?.run) throw new TypeError('PI requires the headless workspace')
     if (provider === 'grok-build' && !trusted?.run) throw new TypeError('Grok Build sessions must start through the Bot workspace')
-    const executable = provider === 'grok-build' ? process.execPath : resolvedExecutable ?? await this.resolveExecutable(provider)
+    const executable = provider === 'grok-build' ? process.execPath : resolvedExecutable ?? (provider === 'pi' ? undefined : await this.resolveExecutable(provider))
+    if (!executable && provider === 'pi') throw new Error('PI CLI is unavailable')
     if (!executable) throw new Error(provider === 'grok-build' ? 'Grok Build is unavailable' : codingServiceAdapter(provider).headless.unavailableMessage)
     await this.restore()
     const id = request.sessionId === undefined || request.sessionId === null
@@ -438,8 +440,8 @@ export class CodingCliService {
       return true
     }
     try {
-      if (environment && !trusted?.run && session.provider !== 'grok-build') isolatedPool = await this.createIsolatedRunner(session.provider)
-      const runner = trusted?.run ?? isolatedPool?.run ?? (session.provider === 'grok-build' ? undefined : this.run[session.provider])
+      if (environment && !trusted?.run && session.provider !== 'grok-build' && session.provider !== 'pi') isolatedPool = await this.createIsolatedRunner(session.provider)
+      const runner = trusted?.run ?? isolatedPool?.run ?? (session.provider === 'grok-build' || session.provider === 'pi' ? undefined : this.run[session.provider])
       if (!runner) throw new Error('Grok Build runner is unavailable')
       const receipt = await runner({
         executable, cwd: session.cwd, prompt, images, model, nativeId: session.nativeId, role: session.role, signal, environment,

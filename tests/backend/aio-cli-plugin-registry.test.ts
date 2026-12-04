@@ -3,11 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CodingCliPluginRegistry } from '../../research/tauri-spike/cli-plugins/registry'
-import type { TerminalAgent } from '../../src/types/api'
+import type { CodingCliPluginId } from '../../src/types/api'
 
 const directories: string[] = []
 
-async function setup(detect: (id: TerminalAgent) => Promise<string | null | undefined> = async () => process.execPath) {
+async function setup(detect: (id: CodingCliPluginId) => Promise<string | null | undefined> = async () => process.execPath) {
   const directory = await mkdtemp(join(tmpdir(), 'aio-cli-plugins-'))
   directories.push(directory)
   const statePath = join(directory, 'plugins.json')
@@ -21,15 +21,16 @@ afterEach(async () => {
 
 describe('CodingCliPluginRegistry', () => {
   it('starts with no installed plugins and reports independently detected CLIs', async () => {
-    const detect = vi.fn(async (id: TerminalAgent) => id === 'claude' ? process.execPath : undefined)
+    const detect = vi.fn(async (id: CodingCliPluginId) => id === 'claude' ? process.execPath : undefined)
     const { registry } = await setup(detect)
 
     expect(await registry.list()).toEqual([
       { id: 'omp', name: 'OMP', version: '1.0.0', installed: false, enabled: false, compatible: true, available: false, ready: false },
       { id: 'claude', name: 'Claude Code', version: '1.0.0', installed: false, enabled: false, compatible: true, available: true, ready: false },
       { id: 'codex', name: 'Codex', version: '1.0.0', installed: false, enabled: false, compatible: true, available: false, ready: false },
+      { id: 'pi', name: 'PI', version: '1.0.0', installed: false, enabled: false, compatible: true, available: false, ready: false },
     ])
-    expect(detect).toHaveBeenCalledTimes(3)
+    expect(detect).toHaveBeenCalledTimes(4)
   })
 
   it('persists install, disable, enable and uninstall transitions atomically', async () => {
@@ -60,7 +61,7 @@ describe('CodingCliPluginRegistry', () => {
     const selected = join(directory, 'claude.exe')
     await writeFile(selected, 'fixture')
     let moved = false
-    const detect = vi.fn(async (_id: TerminalAgent, options?: { refresh?: boolean; explicitPath?: string }) => {
+    const detect = vi.fn(async (_id: CodingCliPluginId, options?: { refresh?: boolean; explicitPath?: string }) => {
       if (options?.explicitPath === selected && !moved) return { path: selected, version: '2.1.321', source: 'configured' as const }
       if (options?.explicitPath) return { issue: 'invalid-path' as const }
       return { path: process.execPath, version: '2.1.321', source: 'path' as const }
@@ -162,7 +163,7 @@ describe('CodingCliPluginRegistry', () => {
 
   it('requires an installed, enabled, compatible plugin with a real executable', async () => {
     const missing = join(tmpdir(), 'aio-missing-cli-executable')
-    const detect = vi.fn(async (id: TerminalAgent) => id === 'omp' ? process.execPath : missing)
+    const detect = vi.fn(async (id: CodingCliPluginId) => id === 'omp' ? process.execPath : missing)
     const { registry } = await setup(detect)
     await registry.set('omp', 'install')
     await registry.set('claude', 'install')

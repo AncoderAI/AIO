@@ -9,6 +9,41 @@ import type { HeadlessJob, HeadlessStartOptions } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
+it.each([undefined, 'bot'] as const)('opens PI from the %s headless menu and routes submissions to its worktree', async (role) => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
+  const create = vi.fn().mockResolvedValue({ id: 'pi-tree', projectId: 'pi-project', cwd: '/pi-tree', branch: 'pi-bot' })
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    headless: { run }, projects: { createAgentWorktree: create },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" legacy={(_visible, controls) => controls}
+      cliPlugins={[{ id: 'pi', name: 'PI', version: '1.0.0', installed: true, enabled: true, compatible: true, available: true, ready: true }]}
+    /></I18nProvider>))
+    const menu = container.querySelector<HTMLButtonElement>(`[data-testid="headless-new-${role ? 'bot' : 'runtime'}"] button`)!
+    await act(async () => menu.click())
+    const option = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+      .find((button) => button.textContent?.trim() === (role ? 'PI Bot' : 'PI'))!
+    await act(async () => option.click())
+    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'PI prompt')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.form!.requestSubmit())
+    expect(create).toHaveBeenCalledExactlyOnceWith('/source', { kind: 'headless', agent: 'pi', role })
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'pi', projectId: 'pi-project', cwd: '/pi-tree', prompt: 'PI prompt' })
+    expect(run.mock.calls[0][0].role).toBe(role)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
 function deferred<T>() {
   let resolve!: (value: T) => void
   let reject!: (error: Error) => void

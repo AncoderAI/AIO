@@ -42,11 +42,12 @@ import { BotConversationIndex, restoreIndexedBotSession } from './bot-conversati
 import { NamedBotTaskService, type NamedBotTaskRunner } from './named-bot-tasks'
 import { resolveNamedBotWorkspaceIdentity } from './named-bot-workspace'
 import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
+import { detectPi, runPi } from './cli-plugins/pi/adapter'
 import { GrokBuildProvider } from './cli-plugins/grok-build/client'
 import type { CodingCliExecutableHost } from './cli-plugins/adapter'
 import { OmpHeadlessExecution } from './cli-plugins/omp/headless'
 import { runOmpQueueTask } from './cli-plugins/omp/queue-runner'
-import { AgentWorktreeManager } from './agent-worktrees'
+import { AgentWorktreeManager, isAgentWorktreeInput } from './agent-worktrees'
 import { SessionWorktreeAutomation } from './session-worktree-automation'
 import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
@@ -74,7 +75,8 @@ interface ServiceContext {
   agentWorktrees: AgentWorktreeManager
   worktreeAutomation: SessionWorktreeAutomation
   terminalWorktreeDelivery: TerminalWorktreeDelivery
-  settlingWorktreeProjects: Set<string>
+  settlingWorktreeProjects: Map<string, Promise<void>>
+  startingWorktreeProjects: Set<string>
   recoveringHeadlessProjects: Set<string>
   stopWorktreeRetry(): void
   headlessRecovery: HeadlessWorktreeRecovery
@@ -571,7 +573,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (!isRecord(first)) throw new TypeError('Headless options must be an object')
       const projectId = requireId(first.projectId, 'project id')
       context.agentWorktrees.markUsed(projectId)
-      if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build') throw new TypeError('Invalid headless plugin')
+      if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build' && first.pluginId !== 'pi') throw new TypeError('Invalid headless plugin')
       const options: HeadlessStartOptions = {
         pluginId: first.pluginId,
         projectId,
@@ -584,15 +586,20 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         botConversationId: first.botConversationId === undefined ? undefined : requireId(first.botConversationId, 'Bot conversation id'),
       }
       const record = await context.agentWorktrees.findByProjectId(projectId)
-      if (record && (context.headless.isProjectRunning(projectId)
-        || context.worktreeAutomation.isRunning(record.id)
-        || context.settlingWorktreeProjects.has(projectId))) {
+      if (!record) return context.headless.start(options)
+      await context.settlingWorktreeProjects.get(projectId)
+      if (context.startingWorktreeProjects.has(projectId) || context.headless.isProjectRunning(projectId)
+        || context.worktreeAutomation.isRunning(record.id)) {
         throw new Error('This session worktree is finishing its current task or integration')
       }
-      if (!record) return context.headless.start(options)
-      await context.headlessRecovery.checkpoint(record, options)
-      try { return await context.headless.start(options) }
-      catch (error) { await context.headlessRecovery.clearProject(projectId); throw error }
+      context.startingWorktreeProjects.add(projectId)
+      try {
+        await context.headlessRecovery.checkpoint(record, options)
+        try { return await context.headless.start(options) }
+        catch (error) { await context.headlessRecovery.clearProject(projectId); throw error }
+      } finally {
+        context.startingWorktreeProjects.delete(projectId)
+      }
     }
     case 'headless:get': return context.headless.get(first)
     case 'headless:cancel': {
@@ -741,10 +748,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
       if (context.smoke) {
         const owner = await agentWorktreeOwner(context, cwd)
-        const input = second as AgentWorktreeCreateOptions
-        if (!isRecord(input) || !isTerminalAgent(input.agent)
-          || (input.kind !== 'terminal' && input.kind !== 'headless')
-          || (input.role !== undefined && input.role !== 'bot')) throw new TypeError('Invalid agent worktree options')
+        const input = second
+        if (!isAgentWorktreeInput(input)) throw new TypeError('Invalid agent worktree options')
         const now = new Date().toISOString()
         return {
           id: randomUUID(), ownerProjectId: owner.ownerProjectId, projectId: owner.ownerProjectId, cwd: owner.cwd,
@@ -758,7 +763,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'projects:discard-unused-agent-worktree': {
       const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
       const removed = await context.agentWorktrees.discardUnused(cwd, requireId(second, 'worktree id'), async (record) => {
-        if (context.headless.isProjectRunning(record.projectId) || context.worktreeAutomation.isRunning(record.id)
+        if (context.startingWorktreeProjects.has(record.projectId) || context.headless.isProjectRunning(record.projectId) || context.worktreeAutomation.isRunning(record.id)
           || context.settlingWorktreeProjects.has(record.projectId)) return false
         return await authorizedCwd(context, record.cwd, record.projectId) === record.cwd
       })
@@ -1024,7 +1029,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }
   const codingPlugins = new CodingCliPluginRegistry(
     resolve(appDataPath, 'coding-cli-plugins.json'),
-    (id, options) => smoke && !liveCli ? Promise.resolve(process.execPath) : codingCliAdapter(id).detectExecutable(options, executableHost),
+    (id, options) => id === 'pi' ? detectPi() : smoke && !liveCli ? Promise.resolve(process.execPath) : codingCliAdapter(id).detectExecutable(options, executableHost),
   )
   const ompHeadless = new OmpHeadlessExecution({
     smoke: smoke && !liveCli,
@@ -1058,7 +1063,9 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         'Finish only after every listed conflict marker is removed, then stage the resolved conflict files. Do not commit.',
       ].join('\n')
       try {
-        let job = await headless.start({ pluginId: record.agent, projectId: project.id, cwd: path, prompt })
+        let job = await headless.start({ pluginId: record.agent, projectId: project.id, cwd: path, prompt,
+          ...(record.agent === 'pi' && record.role === 'bot' ? { role: 'bot' } : {}),
+        })
         const deadline = Date.now() + 10 * 60_000
         while (job.status === 'running' && Date.now() < deadline) {
           await new Promise((resolveWait) => setTimeout(resolveWait, 100))
@@ -1102,7 +1109,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     await worktreeAutomation.deliver(record, repository)
     return true
   }
-  const settlingWorktreeProjects = new Set<string>()
+  const settlingWorktreeProjects = new Map<string, Promise<void>>()
+  const startingWorktreeProjects = new Set<string>()
   const recoveringHeadlessProjects = new Set<string>()
   headless = new HeadlessService({
     maxActiveJobs: () => store.getSettings().headlessMaxActiveJobs,
@@ -1114,7 +1122,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         onAdmitted,
         executable,
         { environment, role: environment ? 'bot' : undefined,
-          ...(pluginId === 'grok-build' ? { run: async (turn) => {
+          ...(pluginId === 'pi' ? { run: runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
             await grokBuild.requireReady()
             return grokBuild.provider.run(turn)
           } } : {}),
@@ -1146,12 +1154,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
           .catch((error) => diagnostic(`[workbench-service] checkpoint headless resume: ${errorMessage(error)}`))
       }
       if (job.status === 'completed' && job.projectId) {
-        settlingWorktreeProjects.add(job.projectId)
-        void headlessRecovery.markCompleted(job.projectId)
+        const projectId = job.projectId
+        const settling = headlessRecovery.markCompleted(projectId)
           .then(() => deliverCompletedHeadlessWorktree(job))
-          .then((delivered) => delivered ? headlessRecovery.clearProject(job.projectId!) : undefined)
+          .then((delivered) => delivered ? headlessRecovery.clearProject(projectId) : undefined)
           .catch((error) => diagnostic(`[workbench-service] automatic worktree delivery: ${errorMessage(error)}`))
-          .finally(() => settlingWorktreeProjects.delete(job.projectId!))
+          .finally(() => { settlingWorktreeProjects.delete(projectId) })
+        settlingWorktreeProjects.set(projectId, settling)
       } else if ((job.status === 'failed' || job.status === 'cancelled') && job.projectId && !context.shuttingDown && !recoveringHeadlessProjects.has(job.projectId)) {
         void headlessRecovery.clearProject(job.projectId)
           .catch((error) => diagnostic(`[workbench-service] clear finished headless checkpoint: ${errorMessage(error)}`))
@@ -1173,7 +1182,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 30_000)
   worktreeRetryTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, coding, codingCliHistory, launchLedger, codingPlugins, ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, coding, codingCliHistory, launchLedger, codingPlugins, ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true

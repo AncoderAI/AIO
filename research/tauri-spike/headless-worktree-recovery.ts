@@ -37,7 +37,7 @@ function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
     || typeof value.worktreeId !== 'string'
     || typeof value.projectId !== 'string'
     || typeof value.cwd !== 'string' || !isAbsolute(value.cwd)
-    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex' && value.pluginId !== 'grok-build')
+    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex' && value.pluginId !== 'grok-build' && value.pluginId !== 'pi')
     || (value.role !== undefined && value.role !== 'bot')
     || typeof value.prompt !== 'string' || !value.prompt
     || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))

@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, lstat, mkdir, readFile, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { CodingCliPluginStatus, TerminalAgent } from '../../../src/types/api'
-import { CODING_CLI_IDS as IDS, codingCliAdapter } from './adapters'
+import type { CodingCliPluginStatus, CodingCliPluginId } from '../../../src/types/api'
+import { CODING_CLI_IDS, codingCliAdapter } from './adapters'
 import type { CodingCliExecutableDetection, CodingCliExecutableOptions } from './adapter'
 import claudeManifest from './claude/manifest.json'
 import codexManifest from './codex/manifest.json'
 import ompManifest from './omp/manifest.json'
 
+import piManifest from './pi/manifest.json'
+
+const IDS: readonly CodingCliPluginId[] = [...CODING_CLI_IDS, 'pi']
 const HOST_API_VERSION = 1
 const STATE_VERSION = 1
 const MAX_STATE_BYTES = 64 * 1024
@@ -17,23 +20,23 @@ type PluginAction = typeof ACTIONS[number]
 
 interface PluginManifest {
   schemaVersion: 1
-  id: TerminalAgent
+  id: CodingCliPluginId
   name: string
   version: string
   kind: 'coding-cli'
-  adapter: TerminalAgent
+  adapter: CodingCliPluginId
   minHostApi: number
   maxHostApi?: number
 }
 
 interface PluginState {
   version: 1
-  plugins: Partial<Record<TerminalAgent, { installed: boolean; enabled: boolean; executablePath?: string }>>
+  plugins: Partial<Record<CodingCliPluginId, { installed: boolean; enabled: boolean; executablePath?: string }>>
 }
 
 export type { CodingCliExecutableDetection, CodingCliExecutableIssue, CodingCliExecutableSource } from './adapter'
 type ExecutableDetector = (
-  id: TerminalAgent,
+  id: CodingCliPluginId,
   options?: CodingCliExecutableOptions,
 ) => Promise<string | null | undefined | CodingCliExecutableDetection>
 type RecordedDetection = CodingCliExecutableDetection & { detailed?: boolean }
@@ -43,7 +46,7 @@ function manifest(value: unknown): PluginManifest {
   const row = value as Record<string, unknown>
   const allowed = new Set(['schemaVersion', 'id', 'name', 'version', 'kind', 'adapter', 'minHostApi', 'maxHostApi'])
   if (Object.keys(row).some((key) => !allowed.has(key))
-    || row.schemaVersion !== 1 || row.kind !== 'coding-cli' || !IDS.includes(row.id as TerminalAgent)
+    || row.schemaVersion !== 1 || row.kind !== 'coding-cli' || !IDS.includes(row.id as CodingCliPluginId)
     || row.adapter !== row.id || typeof row.name !== 'string' || !row.name.trim() || row.name.length > 80
     || typeof row.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(row.version)
     || !Number.isInteger(row.minHostApi) || (row.maxHostApi !== undefined && !Number.isInteger(row.maxHostApi))) {
@@ -52,8 +55,8 @@ function manifest(value: unknown): PluginManifest {
   return row as unknown as PluginManifest
 }
 
-const MANIFESTS = new Map<TerminalAgent, PluginManifest>([
-  manifest(ompManifest), manifest(claudeManifest), manifest(codexManifest),
+const MANIFESTS = new Map<CodingCliPluginId, PluginManifest>([
+  manifest(ompManifest), manifest(claudeManifest), manifest(codexManifest), manifest(piManifest),
 ].map((entry) => [entry.id, entry]))
 
 function emptyState(): PluginState {
@@ -82,9 +85,9 @@ function parseState(value: unknown): PluginState | undefined {
   return result
 }
 
-function pluginId(value: unknown): TerminalAgent {
-  if (typeof value !== 'string' || !IDS.includes(value as TerminalAgent)) throw new TypeError('Unknown coding CLI plugin')
-  return value as TerminalAgent
+function pluginId(value: unknown): CodingCliPluginId {
+  if (typeof value !== 'string' || !IDS.includes(value as CodingCliPluginId)) throw new TypeError('Unknown coding CLI plugin')
+  return value as CodingCliPluginId
 }
 
 function pluginAction(value: unknown): PluginAction {
@@ -103,8 +106,8 @@ async function validatedExecutable(path: string | null | undefined): Promise<str
 }
 
 export class CodingCliPluginRegistry {
-  private readonly executablePaths = new Map<TerminalAgent, string>()
-  private readonly executableDetections = new Map<TerminalAgent, RecordedDetection>()
+  private readonly executablePaths = new Map<CodingCliPluginId, string>()
+  private readonly executableDetections = new Map<CodingCliPluginId, RecordedDetection>()
   private state = emptyState()
   private stateExists = false
   private loaded = false
@@ -115,7 +118,7 @@ export class CodingCliPluginRegistry {
     private readonly detect: ExecutableDetector,
   ) {}
 
-  async initialize(existingIds: TerminalAgent[] | (() => Promise<TerminalAgent[]>)): Promise<CodingCliPluginStatus[]> {
+  async initialize(existingIds: CodingCliPluginId[] | (() => Promise<CodingCliPluginId[]>)): Promise<CodingCliPluginStatus[]> {
     return this.serial(async () => {
       if (this.stateExists) return this.statuses()
       const detected = typeof existingIds === 'function' ? await existingIds() : existingIds
@@ -138,6 +141,7 @@ export class CodingCliPluginRegistry {
 
   async setExecutable(idValue: unknown, pathValue: unknown): Promise<CodingCliPluginStatus[]> {
     const id = pluginId(idValue)
+    if (id === 'pi') throw new TypeError('PI is detected automatically')
     const adapter = codingCliAdapter(id)
     const policy = adapter.executable
     if (!policy.configurable) throw new TypeError(`${adapter.label} executable cannot be configured manually`)
@@ -198,8 +202,8 @@ export class CodingCliPluginRegistry {
       if (!plugin?.installed || !await this.installedManifest(id)) throw new Error(`${definition.name} plugin is not installed`)
       if (!plugin.enabled) throw new Error(`${definition.name} plugin is disabled`)
       if (!this.compatible(definition)) throw new Error(`${definition.name} plugin is incompatible with this AIO version`)
-      const policy = codingCliAdapter(id).executable
-      const executable = policy.preferCached
+      const policy = id === 'pi' ? undefined : codingCliAdapter(id).executable
+      const executable = policy?.preferCached
         ? await validatedExecutable(this.executablePaths.get(id)) ?? await this.detectExecutable(id)
         : await this.detectExecutable(id)
       if (!executable) throw new Error(`${definition.name} CLI is not installed or configured`)
@@ -233,7 +237,7 @@ export class CodingCliPluginRegistry {
   }
 
   private async runDetection(
-    id: TerminalAgent,
+    id: CodingCliPluginId,
     options: { refresh?: boolean; explicitPath?: string } = {},
   ): Promise<RecordedDetection> {
     try {
@@ -248,7 +252,7 @@ export class CodingCliPluginRegistry {
     } catch { return { issue: 'cannot-run' } }
   }
 
-  private async detectExecutable(id: TerminalAgent, refresh = false): Promise<string | undefined> {
+  private async detectExecutable(id: CodingCliPluginId, refresh = false): Promise<string | undefined> {
     const configuredPath = this.state.plugins[id]?.executablePath
     const result = await this.runDetection(id, { refresh, ...(configuredPath ? { explicitPath: configuredPath } : {}) })
     const detection: RecordedDetection = configuredPath && !result.source
@@ -293,15 +297,15 @@ export class CodingCliPluginRegistry {
     } finally { await unlink(temporary).catch(() => undefined) }
   }
 
-  private packageDirectory(id: TerminalAgent): string {
+  private packageDirectory(id: CodingCliPluginId): string {
     return join(dirname(this.statePath), 'coding-cli-plugins', id)
   }
 
-  private packageManifestPath(id: TerminalAgent): string {
+  private packageManifestPath(id: CodingCliPluginId): string {
     return join(this.packageDirectory(id), 'manifest.json')
   }
 
-  private async installedManifest(id: TerminalAgent): Promise<PluginManifest | undefined> {
+  private async installedManifest(id: CodingCliPluginId): Promise<PluginManifest | undefined> {
     const path = this.packageManifestPath(id)
     try {
       if (!await this.safePackageDirectories(id)) return
@@ -314,7 +318,7 @@ export class CodingCliPluginRegistry {
     } catch { return }
   }
 
-  private async installPackage(id: TerminalAgent): Promise<void> {
+  private async installPackage(id: CodingCliPluginId): Promise<void> {
     const root = join(dirname(this.statePath), 'coding-cli-plugins')
     const directory = this.packageDirectory(id)
     const parentInfo = await lstat(dirname(root))
@@ -335,7 +339,7 @@ export class CodingCliPluginRegistry {
     } finally { await unlink(temporary).catch(() => undefined) }
   }
 
-  private async retirePackage(id: TerminalAgent): Promise<void> {
+  private async retirePackage(id: CodingCliPluginId): Promise<void> {
     if (!await this.safePackageDirectories(id)) return
     // The committed registry state is authoritative. A locked stale package is
     // ignored by readers and can be replaced by a later install.
@@ -343,7 +347,7 @@ export class CodingCliPluginRegistry {
     await rmdir(this.packageDirectory(id)).catch(() => undefined)
   }
 
-  private async safePackageDirectories(id: TerminalAgent): Promise<boolean> {
+  private async safePackageDirectories(id: CodingCliPluginId): Promise<boolean> {
     const root = join(dirname(this.statePath), 'coding-cli-plugins')
     try {
       for (const directory of [dirname(root), root, this.packageDirectory(id)]) {

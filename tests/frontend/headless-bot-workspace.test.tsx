@@ -20,7 +20,7 @@ function deferred<T>() {
 describe('HeadlessBotWorkspace', () => {
   let container: HTMLDivElement
   let root: Root
-  let choice: BotChoice
+  let choice: BotChoice | 'pi'
   let run: ReturnType<typeof vi.fn>
   let steer: ReturnType<typeof vi.fn>
   const pending = new Map<string, { update?: (job: HeadlessJob) => void; result: ReturnType<typeof deferred<HeadlessJob>>; cancel: ReturnType<typeof vi.fn> }>()
@@ -68,6 +68,34 @@ describe('HeadlessBotWorkspace', () => {
     })
     await act(async () => input.form!.requestSubmit())
   }
+
+  it('drains PI follow-ups in order with the same resume token and no overlap', async () => {
+    choice = 'pi'
+    const admitted = deferred<void>()
+    const start = run.getMockImplementation() as (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => Promise<HeadlessTask>
+    run.mockImplementationOnce(async (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => {
+      const task = await start(options, update)
+      update?.({ id: task.id, pluginId: 'pi', status: 'running', text: '', botConversationId: 'server-conversation' })
+      await admitted.promise
+      return task
+    })
+    await render()
+    await typeAndSend('first PI message')
+    await typeAndSend('second PI message')
+    await typeAndSend('third PI message')
+    expect([...container.querySelectorAll('.composer-queue__text')].map((element) => element.textContent))
+      .toEqual(['second PI message', 'third PI message'])
+    expect(run).toHaveBeenCalledTimes(1)
+    await act(async () => admitted.resolve())
+    for (const [index, next] of ['second PI message', 'third PI message'].entries()) {
+      await act(async () => pending.get(`job-pi-${index}`)!.result.resolve({
+        id: `job-pi-${index}`, pluginId: 'pi', role: 'bot', status: 'completed', text: 'reply', resume: 'pi-resume',
+      }))
+      expect(run).toHaveBeenCalledTimes(index + 2)
+      expect(run.mock.calls[index + 1][0]).toMatchObject({ pluginId: 'pi', role: 'bot', prompt: next, resume: 'pi-resume' })
+    }
+    expect(steer).not.toHaveBeenCalled()
+  })
 
   it('loads an earlier bounded history page through the desktop bridge', async () => {
     const readSession = vi.fn(async () => ({

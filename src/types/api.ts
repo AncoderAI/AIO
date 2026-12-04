@@ -450,7 +450,7 @@ export interface AgentWorktreeAutomationStatus {
 
 export interface AgentWorktreeCreateOptions {
   kind: AgentWorktreeKind
-  agent: TerminalAgent
+  agent: CodingCliPluginId
   role?: 'bot'
 }
 
@@ -464,7 +464,7 @@ export interface AgentWorktreeRecord {
   baseCommit: string
   targetBranch?: string
   kind: AgentWorktreeKind
-  agent: TerminalAgent
+  agent: CodingCliPluginId
   role?: 'bot'
   status: AgentWorktreeStatus
   createdAt: string
@@ -511,7 +511,8 @@ export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
 export type TerminalAgent = 'omp' | 'claude' | 'codex'
-export type HeadlessProvider = TerminalAgent | 'grok-build'
+export type CodingCliPluginId = TerminalAgent | 'pi'
+export type HeadlessProvider = CodingCliPluginId | 'grok-build'
 
 export interface GrokBuildStatus {
   status: 'logged-out' | 'waiting' | 'logged-in' | 'expired' | 'failed'
@@ -871,7 +872,7 @@ export type DiagnosticsExportResult =
 
 export type CodingCliPluginAction = 'install' | 'enable' | 'disable' | 'uninstall'
 export interface CodingCliPluginStatus {
-  id: TerminalAgent
+  id: CodingCliPluginId
   name: string
   version: string
   installed: boolean
@@ -962,7 +963,7 @@ export interface PrimeWorkApi {
   }
   codingPlugins?: {
     list(detectAgain?: boolean): Promise<CodingCliPluginStatus[]>
-    set(id: TerminalAgent, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>
+    set(id: CodingCliPluginId, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>
     setExecutable(id: TerminalAgent, path: string | null): Promise<CodingCliPluginStatus[]>
     chooseExecutable(): Promise<string | null>
   }

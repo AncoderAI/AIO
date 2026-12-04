@@ -29,11 +29,17 @@ interface AgentWorktreeManagerOptions {
 
 const emptyState = (): AgentWorktreeState => ({ version: 1, worktrees: [] })
 const validAgent = (value: unknown): value is AgentWorktreeCreateOptions['agent'] => (
-  value === 'omp' || value === 'claude' || value === 'codex'
+  value === 'omp' || value === 'claude' || value === 'codex' || value === 'pi'
 )
 
+export function isAgentWorktreeInput(input: unknown): input is AgentWorktreeCreateOptions {
+  return isRecord(input) && (input.kind === 'terminal' || input.kind === 'headless') && validAgent(input.agent)
+    && (input.role === undefined || input.role === 'bot')
+    && (input.agent !== 'pi' || input.kind === 'headless')
+}
+
 function parseRecord(value: unknown): AgentWorktreeRecord | undefined {
-  if (!isRecord(value)
+  if (!isRecord(value) || !isAgentWorktreeInput(value)
     || typeof value.id !== 'string'
     || typeof value.ownerProjectId !== 'string'
     || typeof value.projectId !== 'string'
@@ -41,9 +47,6 @@ function parseRecord(value: unknown): AgentWorktreeRecord | undefined {
     || typeof value.branch !== 'string'
     || typeof value.baseCommit !== 'string'
     || (value.targetBranch !== undefined && typeof value.targetBranch !== 'string')
-    || (value.kind !== 'terminal' && value.kind !== 'headless')
-    || !validAgent(value.agent)
-    || (value.role !== undefined && value.role !== 'bot')
     || (value.status !== 'ready' && value.status !== 'missing' && value.status !== 'failed')
     || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
     || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) return undefined
@@ -123,8 +126,7 @@ export class AgentWorktreeManager {
 
   async create(cwdValue: string, input: AgentWorktreeCreateOptions, provisional = false): Promise<AgentWorktreeRecord> {
     await this.load()
-    if (!isRecord(input) || (input.kind !== 'terminal' && input.kind !== 'headless') || !validAgent(input.agent)
-      || (input.role !== undefined && input.role !== 'bot')) throw new TypeError('Invalid agent worktree options')
+    if (!isAgentWorktreeInput(input)) throw new TypeError('Invalid agent worktree options')
     const owner = await this.options.authorizeOwner(cwdValue)
     const worktrees = await listGitWorktrees(owner.cwd)
     const current = worktrees.filter((item) => contains(item.path, owner.cwd)).sort((left, right) => right.path.length - left.path.length)[0]

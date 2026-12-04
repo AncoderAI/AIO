@@ -76,7 +76,7 @@ function liveTextTail(text: string): { text: string; removedChars: number } {
 }
 
 function pluginId(value: unknown): HeadlessProvider {
-  if (value !== 'omp' && value !== 'claude' && value !== 'codex' && value !== 'grok-build') throw new TypeError('Invalid headless plugin')
+  if (value !== 'omp' && value !== 'claude' && value !== 'codex' && value !== 'grok-build' && value !== 'pi') throw new TypeError('Invalid headless plugin')
   return value
 }
 

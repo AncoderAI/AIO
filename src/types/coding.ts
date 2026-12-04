@@ -1,5 +1,5 @@
 export type CodingProvider = 'codex' | 'claude'
-export type CodingSessionProvider = CodingProvider | 'grok-build'
+export type CodingSessionProvider = CodingProvider | 'grok-build' | 'pi'
 
 export type CodingActivityStatus = 'running' | 'completed' | 'failed' | 'interrupted'
 

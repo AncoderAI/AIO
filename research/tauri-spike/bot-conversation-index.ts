@@ -17,7 +17,7 @@ interface BotConversationState { version: 1; bindings: BotConversationBinding[] 
 
 function binding(value: unknown): BotConversationBinding | undefined {
   if (!isRecord(value)
-    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex' && value.pluginId !== 'grok-build')
+    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex' && value.pluginId !== 'grok-build' && value.pluginId !== 'pi')
     || typeof value.resume !== 'string' || !value.resume
     || typeof value.projectId !== 'string' || !value.projectId
     || typeof value.cwd !== 'string' || !value.cwd

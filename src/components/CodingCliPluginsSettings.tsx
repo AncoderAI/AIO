@@ -6,7 +6,7 @@ import { useI18n } from '@/lib/i18n'
 
 interface CodingCliPluginsSettingsProps {
   plugins: readonly CodingCliPluginStatus[]
-  onChange(id: TerminalAgent, action: CodingCliPluginAction): Promise<void>
+  onChange(id: CodingCliPluginStatus['id'], action: CodingCliPluginAction): Promise<void>
   onRefresh?(): Promise<void>
   onSetExecutable?(id: TerminalAgent, path: string | null): Promise<void>
   onChooseExecutable?(): Promise<string | null>
@@ -53,7 +53,7 @@ export function CodingCliPluginsSettings({ plugins, onChange, onRefresh, onSetEx
     ])))
   }, [plugins])
 
-  const mutate = async (id: TerminalAgent, action: CodingCliPluginAction) => {
+  const mutate = async (id: CodingCliPluginStatus['id'], action: CodingCliPluginAction) => {
     if (busy) return
     setBusy(`${id}:${action}`)
     setFailure('')
@@ -110,10 +110,10 @@ export function CodingCliPluginsSettings({ plugins, onChange, onRefresh, onSetEx
           : !plugin.enabled ? copy.disabled
             : !plugin.available ? issue ?? copy.missing
               : plugin.ready ? copy.ready : copy.available
-      const isClaude = executableConfiguration && plugin.id === 'claude' && Boolean(onSetExecutable)
+      const claudeId = plugin.id === 'claude' ? plugin.id : undefined
       const path = paths[plugin.id] ?? ''
       const configured = plugin.executableSource === 'configured' || plugin.executableIssue === 'invalid-path'
-      return <div className={`runtime-card${isClaude ? ' runtime-card--configurable' : ''}`} key={plugin.id}>
+      return <div className={`runtime-card${claudeId && executableConfiguration && onSetExecutable ? ' runtime-card--configurable' : ''}`} key={plugin.id}>
         <span className={plugin.ready ? 'is-online' : ''}><Bot size={17} /></span>
         <div><strong>{plugin.name}</strong><small>{status}</small>
           {plugin.executablePath ? <small title={plugin.executablePath}>{plugin.executablePath}</small> : null}
@@ -129,19 +129,19 @@ export function CodingCliPluginsSettings({ plugins, onChange, onRefresh, onSetEx
             <button type="button" className="button button--compact" disabled={Boolean(busy)} onClick={() => { void mutate(plugin.id, plugin.enabled ? 'disable' : 'enable') }}>{plugin.enabled ? copy.disable : copy.enable}</button>
             <button type="button" className="button button--compact" disabled={Boolean(busy)} onClick={() => { void mutate(plugin.id, 'uninstall') }}>{copy.uninstall}</button>
           </>}
-        {isClaude ? <div className="runtime-card__executable">
+        {claudeId && executableConfiguration && onSetExecutable ? <div className="runtime-card__executable">
           <label><span>{copy.executablePath}</span><input value={path} disabled={Boolean(busy)} onChange={(event) => {
             setPaths((current) => ({ ...current, [plugin.id]: event.target.value }))
           }} onKeyDown={(event) => {
-            if (event.key === 'Enter' && path.trim()) { event.preventDefault(); void configureExecutable(plugin.id, path.trim()) }
+            if (event.key === 'Enter' && path.trim()) { event.preventDefault(); void configureExecutable(claudeId, path.trim()) }
           }} /></label>
-          {onChooseExecutable ? <button type="button" className="button button--compact" disabled={Boolean(busy)} onClick={() => { void chooseExecutable(plugin.id) }}>
+          {onChooseExecutable ? <button type="button" className="button button--compact" disabled={Boolean(busy)} onClick={() => { void chooseExecutable(claudeId) }}>
             <FolderOpen size={13} /> {copy.choose}
           </button> : null}
-          <button type="button" className="button button--compact" disabled={Boolean(busy) || !path.trim()} onClick={() => { void configureExecutable(plugin.id, path.trim()) }}>{copy.save}</button>
+          <button type="button" className="button button--compact" disabled={Boolean(busy) || !path.trim()} onClick={() => { void configureExecutable(claudeId, path.trim()) }}>{copy.save}</button>
           <button type="button" className="button button--compact" disabled={Boolean(busy) || !configured} onClick={() => {
             setPaths((current) => ({ ...current, [plugin.id]: '' }))
-            void configureExecutable(plugin.id, null)
+            void configureExecutable(claudeId, null)
           }}>{copy.automatic}</button>
         </div> : null}
       </div>
