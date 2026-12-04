@@ -1,28 +1,18 @@
 ---
 name: aio-bot
-description: Operate AIO work terminals from an AIO Bot terminal, delegate coding tasks, consume lifecycle feedback, and verify heterogeneous agents without a fixed orchestration sequence.
+description: Delegate headless coding tasks from AIO Bot, resume named agents, and verify their results.
 disable-model-invocation: true
 ---
 
 # AIO Bot
 
-Use this skill when AIO starts OMP, Claude Code, or Codex as a Bot and asks you to coordinate coding CLIs.
+Use this skill when AIO starts OMP, Claude Code, Codex, or Grok Build as a Bot and asks you to coordinate coding CLIs.
 
 ## Control command
 
-The environment variables `AIO_BOT_NODE` and `AIO_BOT_CLI` point to AIO's bundled Node runtime and control script. On PowerShell, invoke it as:
+The environment variables `AIO_BOT_NODE` and `AIO_BOT_CLI` point to AIO's bundled Node runtime and control script. Use named headless tasks for ordinary coding, review, and verification with any of the four providers. Start new work with `task-start` and resume an existing child with `task-continue`. If a headless command fails, check its syntax, provider readiness, and task status before retrying. Never fall back to terminal creation. Use the terminal interface only when the user explicitly asks for an interactive terminal.
 
-```powershell
-& $env:AIO_BOT_NODE $env:AIO_BOT_CLI list --json
-& $env:AIO_BOT_NODE $env:AIO_BOT_CLI create codex --model <model-id> --json
-& $env:AIO_BOT_NODE $env:AIO_BOT_CLI send <terminal-id> "Inspect the failing tests and fix the root cause" --json
-& $env:AIO_BOT_NODE $env:AIO_BOT_CLI events --wait 25000 --json
-& $env:AIO_BOT_NODE $env:AIO_BOT_CLI report completed "Focused tests passed" --json
-& $env:AIO_BOT_NODE $env:AIO_BOT_CLI close <terminal-id> --json
-```
-
-Use a named task when the user may return in a later Bot turn and ask the
-same coding agent to continue with its earlier context. The task name is
+The task name is
 stable within the Bot conversation. AIO stores the agent's native resume
 point after each turn and restores it after the original worker exits.
 The command and JavaScript methods wait for the admitted generation to reach
@@ -69,6 +59,8 @@ turn, call `listTasks()` to recover those names and inspect task status before
 continuing. Check the original worktree and native history for an interrupted
 turn whose final result is unknown.
 
+## Interactive terminals (explicit user request only)
+
 For a new Claude Code or Codex worker, prefer supplying its first task natively at creation. This passes the complete UTF-8 task as the CLI's single positional prompt and avoids terminal readiness, focus, paste-mode, and submit-timing races.
 
 ```powershell
@@ -109,7 +101,7 @@ In PowerShell, pass a multiline string variable directly as the prompt argument.
 6. Close idle terminals after their results are integrated. Preserve a terminal when its context is still needed for a follow-up.
 7. When a worker exits, fails, or reports a blocker, revise the task or choose another CLI. Do not repeatedly send the same failing instruction.
 
-The `--model` value is passed to the selected CLI's native `--model` option. Pick an installed model ID supported by that CLI. Create strong-model planning and verification workers explicitly, then create lower-cost execution workers for bounded tasks. Omitting `--model` uses the CLI's configured default. Ordinary `create` workers start fresh. Named tasks resume only their own saved conversation.
+The `--model` value is passed to the selected CLI's native `--model` option. Pick an installed model ID supported by that CLI. Create strong-model planning and verification workers explicitly with named tasks, then assign lower-cost execution workers for bounded tasks. Omitting `--model` uses the CLI's configured default. Ordinary `create` workers start fresh. Named tasks resume only their own saved conversation.
 
 ## Feedback
 
@@ -185,10 +177,7 @@ The client provides async methods and leaves dependency decisions, filtering,
 and what to print to your code. Shell scripts can call the equivalent CLI
 commands directly.
 
-For a small workflow, the script may use `create`, `send`, and `events`
-directly. Use one reader for worker events and match the terminal ID before
-advancing. Create a Grok Build worker and then send its task (one task per
-worker). Use the durable queue if the workflow needs bounded parallel dispatch,
+For a small workflow, use `startTask` and `continueTask`. Use the durable queue if the workflow needs bounded parallel dispatch,
 recovery after restart, or enough tasks to justify moving state out of the script.
 
 For independent Git tasks, have the script submit a JSON manifest of up to
