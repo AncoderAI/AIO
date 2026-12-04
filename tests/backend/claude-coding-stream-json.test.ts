@@ -73,7 +73,7 @@ it('keeps parallel native subagent and Skill streams out of the parent result', 
     executable: process.execPath, cwd: tmpdir(), prompt: 'delegate', role: 'bot', signal: new AbortController().signal,
     onDelta: (text) => deltas.push(text), onActivity: (activity) => activities.push(activity),
   })
-  expect(receipt).toEqual({ nativeId: sessionId, text: 'public parent answer' })
+  expect(receipt).toEqual({ nativeId: sessionId, text: 'public parent answer', finalText: 'public parent answer' })
   expect(deltas.join('')).toBe('public parent answer')
   expect(deltas.join('')).not.toMatch(/private|nested failure/)
   expect(activities).toEqual(expect.arrayContaining([
@@ -105,7 +105,7 @@ it('counts only root results when appended input overlaps forwarded subagent out
   })
   await vi.waitFor(() => expect(steer).toBeTypeOf('function'))
   await expect(steer('additional context')).resolves.toBe(true)
-  await expect(running).resolves.toEqual({ nativeId: sessionId, text: 'first answer\n\nsecond answer' })
+  await expect(running).resolves.toEqual({ nativeId: sessionId, text: 'first answer\n\nsecond answer', finalText: 'second answer' })
 })
 
 it('cancels safely across a compaction boundary and resumes the root session in a new process', async () => {
@@ -133,7 +133,7 @@ it('cancels safely across a compaction boundary and resumes the root session in 
     executable: process.execPath, cwd: tmpdir(), prompt: 'resume', nativeId: sessionId, role: 'bot',
     signal: new AbortController().signal, onDelta: () => undefined,
   })
-  expect(resumed).toEqual({ nativeId: sessionId, text: 'resumed parent' })
+  expect(resumed).toEqual({ nativeId: sessionId, text: 'resumed parent', finalText: 'resumed parent' })
   const args = start.mock.calls[1]![1] as string[]
   expect(args.slice(args.indexOf('--resume'), args.indexOf('--resume') + 2)).toEqual(['--resume', sessionId])
   await runner.close()

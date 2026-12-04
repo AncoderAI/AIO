@@ -44,10 +44,13 @@ const fakeServer = [
   "    if (policy.type !== 'dangerFullAccess') process.exit(17)",
   "    send({ id: frame.id, result: { turn: { id: 'turn-1' } } })",
   "    if (prompt === 'multiple-visible') {",
-  "      send({ method: 'item/completed', params: { item: { id: 'first', type: 'agentMessage', text: 'first answer' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/completed', params: { item: { id: 'first', type: 'agentMessage', phase: 'commentary', text: 'first answer' }, threadId, turnId: 'turn-1' } })",
   "      send({ method: 'item/completed', params: { item: { id: 'hidden', type: 'reasoning', text: 'secret reasoning' }, threadId, turnId: 'turn-1' } })",
   "      send({ method: 'item/agentMessage/delta', params: { delta: 'second ', itemId: 'second', threadId, turnId: 'turn-1' } })",
-  "      send({ method: 'item/completed', params: { item: { id: 'second', type: 'agentMessage', text: 'second answer' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'item/completed', params: { item: { id: 'second', type: 'agentMessage', phase: 'final_answer', text: 'second answer' }, threadId, turnId: 'turn-1' } })",
+  "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
+  "    } else if (prompt === 'commentary-only') {",
+  "      send({ method: 'item/completed', params: { item: { id: 'progress', type: 'agentMessage', phase: 'commentary', text: 'AIO status: approved\\nStill reviewing.' }, threadId, turnId: 'turn-1' } })",
   "      send({ method: 'turn/completed', params: { threadId, turn: { id: 'turn-1', status: 'completed' } } })",
   "    } else if (prompt === 'completed-only') {",
   "      send({ method: 'item/completed', params: { item: { id: 'final-only', type: 'agentMessage', text: 'only final' }, threadId, turnId: 'turn-1' } })",
@@ -162,7 +165,7 @@ describe('Codex app-server adapter', () => {
       onDelta: (delta) => deltas.push(delta),
       onProgress: (phase) => progress.push(phase),
     })
-    expect(receipt).toEqual({ nativeId: 'thread-new', text: 'hello world' })
+    expect(receipt).toEqual({ nativeId: 'thread-new', text: 'hello world', finalText: 'hello world' })
     expect(deltas).toEqual(['hello ', 'world'])
     expect(progress).toEqual(['connecting', 'waiting', 'reconnecting'])
   })
@@ -282,7 +285,7 @@ describe('Codex app-server adapter', () => {
       executable, cwd, prompt: 'completed-only', nativeId: first.nativeId,
       signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta),
     })
-    expect(second).toEqual({ nativeId: first.nativeId, text: 'only final' })
+    expect(second).toEqual({ nativeId: first.nativeId, text: 'only final', finalText: 'only final' })
     expect(deltas).toEqual(['only final'])
     expect((await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')).toEqual([
       'initialize', 'thread/start', 'turn/start', 'turn/start',
@@ -301,6 +304,17 @@ describe('Codex app-server adapter', () => {
     expect(deltas).toEqual(['first answer', String.fromCharCode(10, 10) + 'second ', 'answer'])
     expect(receipt.text).toBe('first answer' + String.fromCharCode(10, 10) + 'second answer')
     expect(receipt.text).not.toContain('secret reasoning')
+    expect(receipt.finalText).toBe('second answer')
+  })
+
+  it('does not treat commentary containing a status line as a final reply', async () => {
+    const { cwd, executable } = await fixture()
+    const receipt = await runCodex({
+      executable, cwd, prompt: 'commentary-only', signal: new AbortController().signal,
+      onDelta: () => undefined,
+    })
+    expect(receipt.text).toBe('AIO status: approved\nStill reviewing.')
+    expect(receipt.finalText).toBe('')
   })
 
   it('closes a newly spawned app-server when launch recording fails', async () => {

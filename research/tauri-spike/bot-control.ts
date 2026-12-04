@@ -468,6 +468,10 @@ export class BotControlService {
 
   private async recordHeadlessOutcome(queue: BotTaskQueue, task: BotQueueDispatch, result: string, provider: string): Promise<void> {
     const text = result.trim()
+    if (!text) {
+      await queue.report(task.id, task.attemptId, 'failed', `${provider} completed without a final response.`)
+      return
+    }
     const statusLine = /^AIO status:[ \t]+([a-z_]+)[ \t]*(?:\r?\n|$)/i.exec(text)
     const status = statusLine?.[1]?.toLowerCase()
     const summary = statusLine ? text.slice(statusLine[0].length).trim() : text

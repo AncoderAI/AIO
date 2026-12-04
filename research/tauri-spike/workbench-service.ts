@@ -1301,7 +1301,7 @@ After context compaction or a restart, use task-list --json to find your existin
           executable, cwd: workspace, prompt, model, signal, onDelta: () => undefined,
           environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
         })
-        return result.text
+        return result.finalText
       } finally {
         await runner.close()
       }
@@ -1323,7 +1323,7 @@ After context compaction or a restart, use task-list --json to find your existin
           executable, cwd: workspace, prompt, signal, onDelta: () => undefined,
           environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
         })
-        return result.text
+        return result.finalText
       } finally {
         await runner.close()
       }
@@ -1335,7 +1335,7 @@ After context compaction or a restart, use task-list --json to find your existin
         executable: process.execPath, cwd: workspace, prompt, model, signal, onDelta: () => undefined,
         environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
       })
-      return result.text
+      return result.finalText
     },
   })
   activeBotControl = context.botControl

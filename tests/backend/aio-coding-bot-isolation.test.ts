@@ -17,7 +17,7 @@ describe('coding Bot session isolation', () => {
     const run = vi.fn(async (turn) => {
       expect(turn.environment).toEqual({ AIO_BOT_CAPABILITY: 'secret' })
       turn.onDelta('bot reply')
-      return { nativeId: 'bot-native', text: 'bot reply' }
+      return { nativeId: 'bot-native', text: 'bot reply', finalText: 'bot reply' }
     })
     const pool: CodingHeadlessRunnerPool = {
       run,
@@ -65,7 +65,7 @@ describe('coding Bot session isolation', () => {
     const cwd = join(directory, 'project')
     const other = join(directory, 'other')
     const file = join(directory, 'coding.json')
-    const run = vi.fn(async (turn) => ({ nativeId: turn.nativeId ?? 'native-history', text: 'Resumed' }))
+    const run = vi.fn(async (turn) => ({ nativeId: turn.nativeId ?? 'native-history', text: 'Resumed', finalText: 'Resumed' }))
     const make = () => new CodingCliService(file, async (path) => path, () => {},
       async () => process.execPath, { claude: run, codex: run })
     try {

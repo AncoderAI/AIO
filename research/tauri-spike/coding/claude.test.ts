@@ -192,7 +192,7 @@ it('keeps one process warm and preserves distinct public assistant messages', as
   const deltas: string[] = []
   const first = await runner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'first',
     signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta) })
-  expect(first).toEqual({ nativeId: sessionId, text: 'A\n\nB' })
+  expect(first).toEqual({ nativeId: sessionId, text: 'A\n\nB', finalText: 'B' })
   expect(deltas.join('')).toBe('A\n\nB')
   expect(deltas.join('')).not.toContain('secret')
   const second = await runner.run({ executable: process.execPath, cwd: tmpdir(), prompt: 'second',
@@ -223,7 +223,7 @@ it('accepts supplemental input while Claude is still replying', async () => {
   })
   await vi.waitFor(() => expect(steer).toBeTypeOf('function'))
   await expect(steer('more context')).resolves.toBe(true)
-  await expect(running).resolves.toEqual({ nativeId: sessionId, text: 'first\n\nsecond' })
+  await expect(running).resolves.toEqual({ nativeId: sessionId, text: 'first\n\nsecond', finalText: 'second' })
 })
 
 it('uses native resume when a warm process is unavailable', async () => {

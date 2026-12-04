@@ -424,7 +424,7 @@ class ClaudeConnection {
     const detail = active.resultError || boundedError(active.resultText ?? '') || boundedError(this.stderrText)
     if (active.resultFailed) active.reject(new Error('Claude Code turn failed: ' + (detail || 'unknown error')))
     else if (!this._sessionId) active.reject(new Error('Claude Code returned no session ID'))
-    else active.resolve({ nativeId: this._sessionId, text })
+    else active.resolve({ nativeId: this._sessionId, text, finalText: active.resultText ?? '' })
   }
 
   private rejectCurrent(error: unknown): void {

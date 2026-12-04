@@ -215,6 +215,8 @@ class CodexRpcClient {
   private stdoutBytes = 0
   private stderrText = ''
   private deliveredText = ''
+  private finalText: string | undefined
+  private hasMessagePhases = false
   private readonly itemText = new Map<string, string>()
   private readonly activityText = new Map<string, string>()
   private readonly commandOutput = new Map<string, string>()
@@ -314,6 +316,8 @@ class CodexRpcClient {
     if (this.terminalError) throw this.terminalError
     this.activeTurn = turn
     this.deliveredText = ''
+    this.finalText = undefined
+    this.hasMessagePhases = false
     this.itemText.clear()
     this.activityText.clear()
     this.commandOutput.clear()
@@ -579,6 +583,8 @@ class CodexRpcClient {
         return
       }
       if (item?.type === 'agentMessage' && typeof item.text === 'string' && this.activeTurn) {
+        if (typeof item.phase === 'string') this.hasMessagePhases = true
+        if (item.phase === 'final_answer') this.finalText = item.text
         const itemId = typeof item.id === 'string' ? item.id : typeof params?.itemId === 'string' ? params.itemId : 'unknown'
         const streamed = this.itemText.get(itemId) ?? ''
         let remainder = ''
@@ -618,7 +624,9 @@ class CodexRpcClient {
     if (!this.threadId) {
       completion.reject(new CodexAdapterError('protocol', 'Codex completed without a thread id'))
     } else {
-      completion.resolve({ nativeId: this.threadId, text })
+      // Older app servers omit phases. Use the last message item as their final reply.
+      const finalText = this.finalText ?? (this.hasMessagePhases ? '' : [...this.itemText.values()].at(-1) ?? '')
+      completion.resolve({ nativeId: this.threadId, text, finalText })
     }
   }
 
