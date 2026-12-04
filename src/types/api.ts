@@ -799,6 +799,18 @@ export interface AppSettings {
   ompApprovalMode: OmpApprovalMode
   /** True once the first-run wizard has been completed or explicitly skipped. */
   onboardingCompleted: boolean
+  /** Maximum Claude Code stdout accepted during one turn, in MiB. */
+  claudeMaxTurnOutputMiB: number
+  /** Maximum number of warm or active Claude Code processes. */
+  claudeMaxConnections: number
+  /** Maximum number of warm Codex runtimes retained by the workbench. */
+  codexMaxRuntimes: number
+  /** Maximum number of concurrently running Headless Bot jobs. */
+  headlessMaxActiveJobs: number
+  /** Diagnostic stderr retained per coding CLI process, in MiB. */
+  cliDiagnosticRetentionMiB: number
+  /** Number of recent coding sessions retained in the live history store. */
+  codingHistoryRetentionSessions: number
 }
 
 /** One agent-controlled browser tab. The registry lives in the main process; the renderer hosts the webview guests and mirrors this state. */
@@ -903,6 +915,8 @@ export interface HeadlessJob {
   cwd?: string
   status: 'running' | 'completed' | 'failed' | 'cancelled'
   text: string
+  /** Number of leading characters omitted from the bounded live-text window. */
+  textStartOffset?: number
   startedAt?: number
   completedAt?: number
   tools?: HeadlessToolProgress[]
@@ -934,6 +948,8 @@ export interface HeadlessSessionSummary {
 
 export interface HeadlessSession extends HeadlessSessionSummary {
   messages: CodingMessage[]
+  /** Opaque cursor for loading the preceding bounded page. */
+  olderCursor?: string
 }
 
 export interface PrimeWorkApi {
@@ -958,7 +974,7 @@ export interface PrimeWorkApi {
     steer?(id: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
-    readSession?(projectId: string, id: string): Promise<HeadlessSession | null>
+    readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
   }
   app: { readPasteText?(): Promise<string>; getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
   updates: {

@@ -69,6 +69,37 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => input.form!.requestSubmit())
   }
 
+  it('loads an earlier bounded history page through the desktop bridge', async () => {
+    const readSession = vi.fn(async () => ({
+      id: 'coding:session-1', projectId: 'project-a', cwd: '/repo', pluginId: 'claude' as const,
+      title: 'History', updatedAt: new Date().toISOString(), messages: [{ role: 'user' as const, text: 'older prompt' }],
+    }))
+    Object.defineProperty(window, 'prime', {
+      configurable: true,
+      value: { headless: { run, steer, readSession } },
+    })
+    await act(async () => root.render(
+      <I18nProvider preference="en">
+        {/* biome-ignore lint/a11y/useValidAriaRole: role is a HeadlessBotWorkspace prop, not an ARIA role */}
+        <HeadlessBotWorkspace
+          projectId="project-a"
+          cwd="/repo"
+          choice="claude"
+          role="bot"
+          initialSession={{
+            id: 'coding:session-1', projectId: 'project-a', cwd: '/repo', pluginId: 'claude',
+            title: 'History', updatedAt: new Date().toISOString(), olderCursor: '1',
+            messages: [{ role: 'assistant', text: 'latest reply' }],
+          }}
+        />
+      </I18nProvider>,
+    ))
+    const load = Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'Load earlier output')!
+    await act(async () => load.click())
+    expect(readSession).toHaveBeenCalledWith('project-a', 'coding:session-1', '1')
+    expect(container.querySelector('.headless-bot-message.is-user')?.textContent).toContain('older prompt')
+  })
+
   it('expands search details and presents empty activity rows as status only', async () => {
     await render()
     await typeAndSend('Find a symbol')

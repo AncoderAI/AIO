@@ -7,6 +7,7 @@ import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
 import type { AgentWorktreeCreateOptions, AppSettings, GrokBuildStatus, HeadlessJob, HeadlessStartOptions, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import { configureCodingCliResourceLimits, codingCliResourceLimits } from './cli-plugins/resource-limits'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
 import type { AgentRpcManager } from '../../electron/main/agent-rpc/manager'
@@ -30,7 +31,7 @@ import type { CodingCliLaunchObserver } from './coding/types'
 import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { HeadlessService } from './headless-service'
-import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscript } from './headless-history'
+import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
 import { reconcileTerminalRestores } from './terminal-restore'
@@ -466,6 +467,12 @@ function validateSettingsPatch(current: AppSettings, raw: unknown): Partial<AppS
     } else if (isRecord(existing)) {
       if (!isRecord(value) || Object.values(value).some((item) => typeof item !== 'string')) throw new TypeError('Invalid setting: ' + key)
     } else if (typeof value !== typeof existing) throw new TypeError('Invalid setting: ' + key)
+    const bounds: Partial<Record<keyof AppSettings, readonly [number, number]>> = {
+      claudeMaxTurnOutputMiB: [0, 1_024], claudeMaxConnections: [1, 32], codexMaxRuntimes: [1, 32],
+      headlessMaxActiveJobs: [1, 128], cliDiagnosticRetentionMiB: [1, 64], codingHistoryRetentionSessions: [20, 5_000],
+    }
+    const range = bounds[key as keyof AppSettings]
+    if (range && (!Number.isSafeInteger(value) || Number(value) < range[0] || Number(value) > range[1])) throw new TypeError('Invalid setting: ' + key)
     next[key] = value
   }
   return next as Partial<AppSettings>
@@ -608,8 +615,9 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'headless:read-session': {
       const scope = await projectHistoryScope(context, first)
       const id = requireString(second, 'headless session id', { min: 1, max: 136 })
+      const before = third === undefined ? undefined : requireString(third, 'headless history cursor', { min: 1, max: 64 })
       if (id.startsWith('coding:')) {
-        const session = await context.coding.readHeadlessHistory(scope.projectId, id.slice('coding:'.length), scope.ownsCwd)
+        const session = await context.coding.readHeadlessHistory(scope.projectId, id.slice('coding:'.length), scope.ownsCwd, before)
         if (!session?.resume) return session
         return restoreIndexedBotSession(context.botConversations, session)
       }
@@ -618,7 +626,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (!summary?.resume) return null
       const transcript = await context.sessions.read(summary.resume)
       const botConversationId = ompHeadlessConversationId(transcript)
-      return { ...summary, ...(botConversationId ? { botConversationId } : {}), messages: ompHeadlessTranscript(transcript) }
+      return { ...summary, ...(botConversationId ? { botConversationId } : {}), ...ompHeadlessTranscriptPage(transcript, before) }
     }
     case 'coding:status': {
       const plugins = await context.codingPlugins.list()
@@ -903,6 +911,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     stat(resolve(appDataPath, 'coding-sessions.json')),
   ].map((request) => request.then(() => true, () => false))).then((results) => results.some(Boolean))
   const store = await openDesktopStateStore(appDataPath)
+  configureCodingCliResourceLimits(() => store.getSettings())
   if (smoke && !store.getSettings().onboardingCompleted) {
     await store.update((state) => { state.settings.onboardingCompleted = true })
   }
@@ -982,7 +991,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     (activity) => {
       headless?.onCodingActivity(activity)
       if (activity.role !== 'bot' && activity.provider !== 'grok-build') emit({ event: 'coding:activity', payload: activity })
-    })
+    },
+    () => store.getSettings().codingHistoryRetentionSessions)
   const grokBuildDisabled = resolve(appDataPath, 'grok-build-disabled')
   const grokBuild = grokBuildControl(
     new GrokBuildProvider(appDataPath),
@@ -1095,6 +1105,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const settlingWorktreeProjects = new Set<string>()
   const recoveringHeadlessProjects = new Set<string>()
   headless = new HeadlessService({
+    maxActiveJobs: () => store.getSettings().headlessMaxActiveJobs,
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => id === 'grok-build' ? grokBuild.requireReady() : codingPlugins.requireReady(id),
     startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable) => {
@@ -1212,6 +1223,17 @@ async function main(): Promise<void> {
   }
   const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
   const onLaunch: CodingCliLaunchObserver = async (launch) => { await context.launchLedger.record(launch) }
+  const codexRunnerOptions = () => ({
+    onLaunch,
+    maxRuntimes: () => codingCliResourceLimits().codexMaxRuntimes,
+    maxStderrBytes: () => codingCliResourceLimits().cliDiagnosticRetentionMiB * 1024 * 1024,
+  })
+  const claudeRunnerOptions = () => ({
+    onLaunch,
+    maxStdoutBytes: () => codingCliResourceLimits().claudeMaxTurnOutputMiB * 1024 * 1024,
+    maxStderrBytes: () => codingCliResourceLimits().cliDiagnosticRetentionMiB * 1024 * 1024,
+    maxConnections: () => codingCliResourceLimits().claudeMaxConnections,
+  })
   const nestedTaskPrompt = (prompt: string): string => `${prompt}
 
 You may delegate bounded implementation or verification work through your temporary AIO Bot capability. Start an OMP, Claude Code, Codex, or Grok Build child task by piping its full UTF-8 prompt to:
@@ -1234,8 +1256,8 @@ After context compaction or a restart, use task-list --json to find your existin
     }
     const executable = await context.codingPlugins.requireReady(agent)
     const runner = agent === 'codex'
-      ? (await import('./cli-plugins/codex/coding')).createCodexRunner({ onLaunch })
-      : (await import('./cli-plugins/claude/coding')).createClaudeRunner({ onLaunch })
+      ? (await import('./cli-plugins/codex/coding')).createCodexRunner(codexRunnerOptions())
+      : (await import('./cli-plugins/claude/coding')).createClaudeRunner(claudeRunnerOptions())
     try {
       const result = await runner.run({
         executable, cwd: workspace, prompt, model: turn.model,
@@ -1295,7 +1317,7 @@ After context compaction or a restart, use task-list --json to find your existin
       const workspace = await authorizedCwd(context, cwd, projectId)
       const executable = await context.codingPlugins.requireReady('codex')
       const { createCodexRunner } = await import('./cli-plugins/codex/coding')
-      const runner = createCodexRunner({ onLaunch })
+      const runner = createCodexRunner(codexRunnerOptions())
       try {
         const result = await runner.run({
           executable, cwd: workspace, prompt, model, signal, onDelta: () => undefined,
@@ -1317,7 +1339,7 @@ After context compaction or a restart, use task-list --json to find your existin
       const workspace = await authorizedCwd(context, cwd, projectId)
       const executable = await context.codingPlugins.requireReady('claude')
       const { createClaudeRunner } = await import('./cli-plugins/claude/coding')
-      const runner = createClaudeRunner({ onLaunch })
+      const runner = createClaudeRunner(claudeRunnerOptions())
       try {
         const result = await runner.run({
           executable, cwd: workspace, prompt, signal, onDelta: () => undefined,

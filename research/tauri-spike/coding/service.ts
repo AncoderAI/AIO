@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
+import { access, appendFile, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
 import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, CodingDelta, CodingProvider, CodingSessionProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
 import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
@@ -12,7 +12,7 @@ import { runProcess } from '../../../electron/main/process-utils'
 import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
 import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
-import { aioBotConversationId, visibleHeadlessPrompt } from '../headless-history'
+import { aioBotConversationId, paginateHeadlessMessages, visibleHeadlessPrompt } from '../headless-history'
 
 const MAX_SESSIONS = 200
 const MAX_MESSAGES_PER_SESSION = 10_000
@@ -20,6 +20,12 @@ const MAX_MESSAGE_BYTES = 8 * 1024 * 1024
 const MAX_PROMPT_CHARS = 1024 * 1024
 // Leaves headroom for the transport envelope under the 32 MiB desktop frame limit.
 const MAX_PROFILE_BYTES = 24 * 1024 * 1024
+// The persisted profile is normally compacted below MAX_PROFILE_BYTES. A larger
+// read ceiling lets AIO recover profiles written while several large turns were
+// active without making the retention target a lifetime failure threshold.
+const MAX_PROFILE_LOAD_BYTES = 256 * 1024 * 1024
+const MAX_SESSION_HISTORY_BYTES = 16 * 1024 * 1024
+const MAX_ARCHIVE_PAGE_BYTES = 24 * 1024 * 1024
 const DELTA_COALESCE_MS = 16
 
 interface StoredSession extends CodingSession {
@@ -126,7 +132,7 @@ function storedSession(value: unknown): value is StoredSession {
     && (value.nativeId === undefined || typeof value.nativeId === 'string')
     && (value.updatedAt === undefined || typeof value.updatedAt === 'string')
     && (value.role === undefined || value.role === 'bot')
-    && Array.isArray(value.messages) && value.messages.length <= MAX_MESSAGES_PER_SESSION
+    && Array.isArray(value.messages)
     && value.messages.every((message) => isRecord(message)
       && (message.role === 'user' || message.role === 'assistant')
       && typeof message.text === 'string' && Buffer.byteLength(message.text) <= MAX_MESSAGE_BYTES
@@ -160,6 +166,7 @@ export class CodingCliService {
     private readonly onCliLaunch?: CodingCliLaunchObserver,
     private readonly createIsolatedRunner: IsolatedCodingRunnerFactory = (provider) => codingServiceAdapter(provider).headless.createRunner(this.onCliLaunch),
     private readonly publishActivity: (delta: CodingActivityDelta) => void = () => undefined,
+    private readonly historyRetentionSessions: () => number = () => MAX_SESSIONS,
   ) {
     const lazyRunner = (load: () => Promise<CodingHeadlessRunnerPool>): CodingRunner => {
       let loading: Promise<CodingHeadlessRunnerPool> | undefined
@@ -186,7 +193,7 @@ export class CodingCliService {
     let raw: string
     try {
       const info = await stat(this.file)
-      if (info.size > MAX_PROFILE_BYTES) throw new Error('Coding CLI history exceeds its size limit')
+      if (info.size > MAX_PROFILE_LOAD_BYTES) throw new Error('Coding CLI history exceeds its safe load limit')
       this.historyFileUpdatedAt = info.mtime.toISOString()
       raw = await readFile(this.file, 'utf8')
     } catch (error) {
@@ -194,7 +201,7 @@ export class CodingCliService {
       throw error
     }
     const stored: unknown = JSON.parse(raw)
-    if (!Array.isArray(stored) || stored.length > MAX_SESSIONS || !stored.every(storedSession)) {
+    if (!Array.isArray(stored) || !stored.every(storedSession)) {
       throw new Error('Coding CLI history has an unsupported format')
     }
     for (const session of stored) {
@@ -203,8 +210,11 @@ export class CodingCliService {
         session.error = 'The previous AIO process closed before the turn completed.'
         session.revision += 1
       }
+      this.trimMessages(session)
+      this.trimSessionBytes(session)
       this.sessions.set(session.id, session)
     }
+    if (this.sessions.size > this.retentionSessionLimit() || Buffer.byteLength(raw) > MAX_PROFILE_BYTES) await this.persist()
   }
 
   async status(): Promise<CodingAvailability> {
@@ -230,7 +240,8 @@ export class CodingCliService {
     const cwd = await this.requireCwd(path)
     if (!isProvider(providerValue)) throw new TypeError('Invalid coding CLI provider')
     await this.restore()
-    return [...this.sessions.values()]
+    const archived = await this.readArchivedSessions()
+    return [...archived.filter((session) => !this.sessions.has(session.id)), ...this.sessions.values()]
       .filter((session) => session.cwd === cwd && session.provider === providerValue && session.role !== 'bot')
       .reverse()
       .map((session) => {
@@ -252,7 +263,7 @@ export class CodingCliService {
     const cwd = await this.requireCwd(path)
     const id = requireString(idValue, 'coding session id', { min: 1, max: 128 })
     await this.restore()
-    const session = this.sessions.get(id)
+    const session = await this.findSession(id)
     if (!session || session.cwd !== cwd || session.role === 'bot') throw new Error('Coding session was not found')
     return snapshot(session)
   }
@@ -274,24 +285,25 @@ export class CodingCliService {
 
   async listHeadlessHistory(projectId: string, ownsCwd: (cwd: string) => Promise<boolean>): Promise<HeadlessSessionSummary[]> {
     await this.restore()
-    const sessions = [...this.sessions.values()].reverse()
+    const archived = await this.readArchivedSessions()
+    const sessions = [...archived.filter((session) => !this.sessions.has(session.id)), ...this.sessions.values()].reverse()
     const allowed = await Promise.all(sessions.map((session) => ownsCwd(session.cwd)))
     return sessions.flatMap((session, index) => allowed[index] ? [this.historySummary(projectId, session)] : [])
   }
 
-  async readHeadlessHistory(projectId: string, id: string, ownsCwd: (cwd: string) => Promise<boolean>): Promise<HeadlessSession | null> {
+  async readHeadlessHistory(projectId: string, id: string, ownsCwd: (cwd: string) => Promise<boolean>, before?: string): Promise<HeadlessSession | null> {
     await this.restore()
-    const session = this.sessions.get(id)
+    const session = await this.findSession(id)
     if (!session || !await ownsCwd(session.cwd)) return null
     return {
       ...this.historySummary(projectId, session),
-      messages: session.messages.map(({ role, text, timestamp, durationMs, activities }) => ({
+      ...paginateHeadlessMessages(session.messages.map(({ role, text, timestamp, durationMs, activities }) => ({
         role,
         text: session.role === 'bot' && role === 'user' ? visibleHeadlessPrompt(text) : text,
         ...(timestamp !== undefined ? { timestamp } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(activities?.length ? { activities: activities.map((activity) => ({ ...activity })) } : {}),
-      })),
+      })), before),
     }
   }
 
@@ -316,14 +328,14 @@ export class CodingCliService {
     const id = request.sessionId === undefined || request.sessionId === null
       ? randomUUID()
       : requireString(request.sessionId, 'session id', { min: 1, max: 128 })
-    const previous = this.sessions.get(id)
+    const previous = request.sessionId == null ? undefined : await this.findSession(id)
     const role = trusted?.role
     if (request.sessionId != null && (!previous || previous.cwd !== cwd || previous.provider !== provider || previous.role !== role)) {
       throw new Error('This coding session belongs to a different project or provider')
     }
     if (this.active.has(id) || previous?.status === 'running') throw new Error('A turn is already running for this session')
     if (previous && !previous.nativeId) throw new Error('This session has no native resume point. Start a new session.')
-    if (!previous && this.sessions.size >= MAX_SESSIONS) throw new Error('AIO coding CLI history has reached its session limit')
+    if (previous) this.trimMessages(previous, 2)
     const session: StoredSession = {
       id, provider, cwd, ...(role ? { role } : {}),
       status: 'running',
@@ -365,7 +377,7 @@ export class CodingCliService {
     const active = this.active.get(sessionId)
     const session = this.sessions.get(sessionId)
     if (!active?.steer || active.steerPending || active.controller.signal.aborted || session?.status !== 'running') return false
-    if (session.messages.length >= MAX_MESSAGES_PER_SESSION) throw new Error('AIO coding CLI history has reached its message limit')
+    this.trimMessages(session, 1)
     const request = active.steer(text).then((accepted) => {
       if (!accepted) return false
       this.flushDelta(sessionId)
@@ -578,14 +590,135 @@ export class CodingCliService {
     })
   }
 
+  private trimMessages(session: StoredSession, reserve = 0): void {
+    const overflow = session.messages.length + reserve - MAX_MESSAGES_PER_SESSION
+    if (overflow <= 0) return
+    // Keep the first prompt for stable history titles. The Claude/Codex native
+    // transcript identified by nativeId remains the complete resume/context
+    // source, so this bounded AIO display cache can drop its oldest messages.
+    const removable = Math.min(session.messages.length - 1, overflow)
+    session.messages.splice(1, removable)
+  }
+
+  private trimSessionBytes(session: StoredSession): void {
+    let bytes = Buffer.byteLength(JSON.stringify(session))
+    while (bytes > MAX_SESSION_HISTORY_BYTES && session.messages.length > 2) {
+      const removed = session.messages.splice(1, 1)[0]
+      bytes -= Buffer.byteLength(JSON.stringify(removed)) + 1
+    }
+  }
+
+  private persistenceSnapshot(): { data: string; displaced: StoredSession[] } {
+    const sessions = [...this.sessions.values()]
+    for (const session of sessions) {
+      this.trimMessages(session)
+      this.trimSessionBytes(session)
+    }
+    const serialized = sessions.map((session) => JSON.stringify(session))
+    let bytes = 2 + serialized.reduce((total, value) => total + Buffer.byteLength(value), 0) + Math.max(0, serialized.length - 1)
+    let retainedCount = sessions.length
+    const displaced: StoredSession[] = []
+    const retentionSessions = this.retentionSessionLimit()
+    for (let index = 0; index < sessions.length && (retainedCount > retentionSessions || bytes > MAX_PROFILE_BYTES); index += 1) {
+      const session = sessions[index]
+      if (session.status === 'running' || this.active.has(session.id)) continue
+      displaced.push(session)
+      retainedCount -= 1
+      bytes -= Buffer.byteLength(serialized[index]) + (retainedCount ? 1 : 0)
+    }
+    const displacedIds = new Set(displaced.map(({ id }) => id))
+    return { data: `[${serialized.filter((_, index) => !displacedIds.has(sessions[index].id)).join(',')}]`, displaced }
+  }
+
+  private retentionSessionLimit(): number {
+    const value = this.historyRetentionSessions()
+    return Number.isSafeInteger(value) ? Math.min(5_000, Math.max(20, value)) : MAX_SESSIONS
+  }
+
+  private archiveDirectory(): string {
+    return this.file + '.archive'
+  }
+
+  private async archiveFiles(): Promise<string[]> {
+    try {
+      return (await readdir(this.archiveDirectory()))
+        .filter((name) => /^page-\d{6}\.jsonl$/.test(name))
+        .sort()
+        .map((name) => join(this.archiveDirectory(), name))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw error
+    }
+  }
+
+  private async archiveSessions(sessions: readonly StoredSession[]): Promise<void> {
+    if (!sessions.length) return
+    await mkdir(this.archiveDirectory(), { recursive: true })
+    const files = await this.archiveFiles()
+    let pageNumber = files.length ? Number(/page-(\d{6})\.jsonl$/.exec(files.at(-1)!)?.[1]) : 0
+    let page = files.at(-1)
+    let pageBytes = page ? (await stat(page)).size : 0
+    for (const session of sessions) {
+      const line = JSON.stringify(session) + '\n'
+      const lineBytes = Buffer.byteLength(line)
+      if (!page || pageBytes + lineBytes > MAX_ARCHIVE_PAGE_BYTES) {
+        pageNumber += 1
+        page = join(this.archiveDirectory(), `page-${String(pageNumber).padStart(6, '0')}.jsonl`)
+        pageBytes = 0
+      }
+      await appendFile(page, line, { encoding: 'utf8', flush: true })
+      pageBytes += lineBytes
+    }
+  }
+
+  private async readArchivePage(file: string): Promise<StoredSession[]> {
+    const raw = await readFile(file, 'utf8')
+    return raw.split('\n').filter(Boolean).flatMap((line) => {
+      try {
+        const session: unknown = JSON.parse(line)
+        return storedSession(session) ? [session] : []
+      } catch { return [] }
+    })
+  }
+
+  private async readArchivedSessions(): Promise<StoredSession[]> {
+    const files = await this.archiveFiles()
+    const sessions = new Map<string, StoredSession>()
+    for (const file of files) {
+      for (const session of await this.readArchivePage(file)) {
+        sessions.delete(session.id)
+        sessions.set(session.id, { ...session, messages: session.messages.slice(0, 1) })
+      }
+    }
+    return [...sessions.values()]
+  }
+
+  private async findSession(id: string): Promise<StoredSession | undefined> {
+    const current = this.sessions.get(id)
+    if (current) return current
+    const files = (await this.archiveFiles()).reverse()
+    for (const file of files) {
+      const sessions = await this.readArchivePage(file)
+      const archived = sessions.reverse().find((session) => session.id === id)
+      if (!archived) continue
+      this.trimMessages(archived)
+      this.trimSessionBytes(archived)
+      return archived
+    }
+    return undefined
+  }
+
   private persist(): Promise<void> {
-    const data = JSON.stringify([...this.sessions.values()])
-    if (Buffer.byteLength(data) > MAX_PROFILE_BYTES) return Promise.reject(new Error('Coding CLI history exceeds its size limit'))
     const next = this.writeQueue.then(async () => {
+      const { data, displaced } = this.persistenceSnapshot()
+      await this.archiveSessions(displaced)
       const temp = this.file + '.' + randomUUID() + '.tmp'
       try {
         await writeFile(temp, data, { flag: 'wx', mode: 0o600, flush: true })
         await rename(temp, this.file)
+        for (const session of displaced) {
+          if (this.sessions.get(session.id) === session) this.sessions.delete(session.id)
+        }
       } catch (error) {
         await unlink(temp).catch(() => undefined)
         throw error

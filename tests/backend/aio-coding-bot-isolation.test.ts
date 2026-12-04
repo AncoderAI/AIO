@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -94,6 +94,55 @@ describe('coding Bot session isolation', () => {
       await vi.waitFor(() => expect(run).toHaveBeenCalledWith(expect.objectContaining({ nativeId: 'native-private' })))
       await reopened.stopAll()
     } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('compacts old sessions and messages instead of rejecting new long-running history', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-coding-retention-'))
+    const cwd = join(directory, 'project')
+    const file = join(directory, 'coding.json')
+    const oldSessions = Array.from({ length: 201 }, (_, index) => ({
+      id: `old-${index}`,
+      provider: 'claude',
+      cwd,
+      status: 'idle',
+      revision: 1,
+      nativeId: `native-${index}`,
+      messages: [{ role: 'user', text: `Prompt ${index}` }, { role: 'assistant', text: 'Done' }],
+    }))
+    oldSessions[200].messages = [
+      { role: 'user', text: 'Original prompt' },
+      ...Array.from({ length: 10_000 }, (_, index) => ({ role: index % 2 ? 'assistant' : 'user', text: `Message ${index}` })),
+    ]
+    const run = vi.fn(async (turn) => ({ nativeId: turn.nativeId ?? 'native-new', text: 'Resumed', finalText: 'Resumed' }))
+    let service: CodingCliService | undefined
+    try {
+      await writeFile(file, JSON.stringify(oldSessions))
+      const created = new CodingCliService(file, async () => cwd, () => {}, async () => process.execPath, { claude: run, codex: run })
+      service = created
+      const restored = await created.list(cwd)
+      expect(restored).toHaveLength(200)
+      expect(restored.some(({ id }) => id === 'old-0')).toBe(false)
+      expect(restored.find(({ id }) => id === 'old-200')?.messages).toHaveLength(10_000)
+      const summaries = await created.listSummaries(cwd, 'claude')
+      expect(summaries).toHaveLength(201)
+      expect(summaries.at(-1)?.id).toBe('old-0')
+      const latestPage = await created.readHeadlessHistory('project-1', 'old-200', async () => true)
+      expect(latestPage?.messages).toHaveLength(200)
+      expect(latestPage?.olderCursor).toBeTruthy()
+      const olderPage = await created.readHeadlessHistory('project-1', 'old-200', async () => true, latestPage?.olderCursor)
+      expect(olderPage?.messages).toHaveLength(200)
+      await expect(created.read(cwd, 'old-0')).resolves.toMatchObject({ id: 'old-0' })
+
+      await created.send({ cwd, provider: 'claude', sessionId: 'old-200', prompt: 'Continue' })
+      await vi.waitFor(async () => expect((await created.read(cwd, 'old-200')).status).toBe('idle'))
+      const saved = JSON.parse(await readFile(file, 'utf8')) as CodingSession[]
+      expect(saved).toHaveLength(200)
+      expect(saved.find(({ id }) => id === 'old-200')?.messages).toHaveLength(10_000)
+      expect(saved.find(({ id }) => id === 'old-200')?.messages[0]?.text).toBe('Original prompt')
+    } finally {
+      await service?.stopAll()
       await rm(directory, { recursive: true, force: true })
     }
   })

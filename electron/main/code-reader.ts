@@ -15,7 +15,7 @@ const MAX_LINE_BYTES = 256 * 1024
 const INDEX_INTERVAL_LINES = 4_096
 const BUFFER_BYTES = 64 * 1024
 const SNIFF_BYTES = 8 * 1024
-type TextEncodingName = 'utf-8' | 'utf-16le' | 'utf-16be'
+type TextEncodingName = 'utf-8' | 'utf-16le' | 'utf-16be' | 'gb18030' | 'windows-1252'
 
 interface TextEncoding {
   name: TextEncodingName
@@ -60,7 +60,9 @@ function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
     && left.device === right.device && left.inode === right.inode
 }
 
-function textEncoding(prefix: Uint8Array): TextEncoding {
+class InvalidTextEncodingError extends Error {}
+
+function textEncoding(prefix: Uint8Array): TextEncoding | undefined {
   if (prefix[0] === 0xef && prefix[1] === 0xbb && prefix[2] === 0xbf) {
     return { name: 'utf-8', bomBytes: 3, unitBytes: 1 }
   }
@@ -71,11 +73,23 @@ function textEncoding(prefix: Uint8Array): TextEncoding {
     return { name: 'utf-16be', bomBytes: 2, unitBytes: 2 }
   }
   if (prefix.includes(0)) throw new TypeError('Binary files cannot be viewed as code')
-  return { name: 'utf-8', bomBytes: 0, unitBytes: 1 }
+  return undefined
 }
 
 function decoder(encoding: TextEncoding): TextDecoder {
   return new TextDecoder(encoding.name, { fatal: true, ignoreBOM: true })
+}
+
+function decode(
+  textDecoder: TextDecoder,
+  bytes?: AllowSharedBufferSource,
+  options?: TextDecodeOptions,
+): string {
+  try {
+    return textDecoder.decode(bytes, options)
+  } catch (error) {
+    throw new InvalidTextEncodingError(error instanceof Error ? error.message : String(error))
+  }
 }
 
 function validateText(text: string): void {
@@ -114,9 +128,23 @@ export class CodeReaderService {
       if (!stat.isFile()) throw new TypeError('Code viewer path must be a regular file')
       if (stat.size > MAX_FILE_BYTES) throw new TypeError('Code viewer files are limited to 256 MiB')
       const prefix = await this.readBytes(file, 0, Math.min(SNIFF_BYTES, stat.size))
-      const encoding = textEncoding(prefix)
-
-      const index = await this.indexLines(file, stat.size, encoding)
+      const declaredEncoding = textEncoding(prefix)
+      const candidates: TextEncoding[] = declaredEncoding ? [declaredEncoding] : [
+        { name: 'utf-8', bomBytes: 0, unitBytes: 1 },
+        { name: 'gb18030', bomBytes: 0, unitBytes: 1 },
+        { name: 'windows-1252', bomBytes: 0, unitBytes: 1 },
+      ]
+      let selected: { encoding: TextEncoding; index: { totalLines: number; checkpoints: number[] } } | undefined
+      for (const encoding of candidates) {
+        try {
+          selected = { encoding, index: await this.indexLines(file, stat.size, encoding) }
+          break
+        } catch (error) {
+          if (!(error instanceof InvalidTextEncodingError) || declaredEncoding) throw error
+        }
+      }
+      if (!selected) throw new TypeError('The file encoding is not supported')
+      const { encoding, index } = selected
       const id = randomUUID()
       const opened: OpenCodeFile = {
         id,
@@ -171,7 +199,7 @@ export class CodeReaderService {
       opened.identity.size - opened.encoding.bomBytes,
     )
     opened.touchedAt = Date.now()
-    return decoder(opened.encoding).decode(bytes)
+    return decode(decoder(opened.encoding), bytes)
   }
 
   async closeCodeFile(idValue: unknown): Promise<void> {
@@ -226,7 +254,7 @@ export class CodeReaderService {
     while (position < size) {
       const bytesRead = await this.fillBuffer(file, buffer, position, Math.min(buffer.length, size - position))
       if (!bytesRead) break
-      validateText(textDecoder.decode(buffer.subarray(0, bytesRead), { stream: position + bytesRead < size }))
+      validateText(decode(textDecoder, buffer.subarray(0, bytesRead), { stream: position + bytesRead < size }))
       const completeBytes = bytesRead - bytesRead % encoding.unitBytes
       for (let index = 0; index < completeBytes; index += encoding.unitBytes) {
         const unit = codeUnit(buffer, index, encoding)
@@ -247,7 +275,7 @@ export class CodeReaderService {
       }
       position += bytesRead
     }
-    if (position === encoding.bomBytes) validateText(textDecoder.decode())
+    if (position === encoding.bomBytes) validateText(decode(textDecoder))
     const totalLines = size === encoding.bomBytes ? 0 : line + 1
     return { totalLines, checkpoints }
   }
@@ -265,7 +293,7 @@ export class CodeReaderService {
     const finish = (): boolean => {
       if (line >= skip && lines.length < count) {
         if (outputBytes + bytes.length > MAX_PAGE_BYTES && lines.length) return false
-        lines.push(lineDecoder.decode(Uint8Array.from(bytes)))
+        lines.push(decode(lineDecoder, Uint8Array.from(bytes)))
         outputBytes += bytes.length
       }
       bytes.length = 0

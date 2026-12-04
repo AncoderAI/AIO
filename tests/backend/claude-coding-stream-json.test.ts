@@ -155,3 +155,26 @@ it('keeps ordinary Claude coding isolated without enabling nested Agent or Skill
   expect(args).not.toContain('--bare')
   expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write,Bash')
 })
+
+it('applies the configured stdout budget on the next turn and allows disabling it', async () => {
+  fakeClaude(() => [
+    { type: 'system', subtype: 'init', session_id: sessionId },
+    { type: 'system', subtype: 'ignored', padding: 'x'.repeat(1200) },
+    { type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text: 'done' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, result: 'done' },
+  ])
+  let maxStdoutBytes = 0
+  const runner = createClaudeRunner({ maxStdoutBytes: () => maxStdoutBytes })
+  const turn = {
+    executable: process.execPath, cwd: tmpdir(), prompt: 'test budget', role: 'bot' as const,
+    signal: new AbortController().signal, onDelta: () => undefined,
+  }
+  try {
+    await expect(runner.run(turn)).resolves.toMatchObject({ nativeId: sessionId, text: 'done' })
+    maxStdoutBytes = 1024
+    await expect(runner.run({ ...turn, nativeId: sessionId })).rejects.toThrow('Claude Code stdout exceeded')
+    expect(start).toHaveBeenCalledTimes(1)
+  } finally {
+    await runner.close()
+  }
+})

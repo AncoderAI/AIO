@@ -7,7 +7,10 @@ import { isRecord, requireId, requireString } from '../../electron/main/validati
 import { applyCodingActivityUpdate } from '../../src/lib/coding-activities'
 
 const MAX_JOBS = 200
-const MAX_TEXT_CHARS = 8 * 1024 * 1024
+// Keep the live text well below the 32 MiB desktop frame cap. A job event can
+// also carry up to 200 bounded activities, so the text cannot consume the
+// entire transport budget by itself.
+const MAX_TEXT_BYTES = 4 * 1024 * 1024
 const MAX_HEADLESS_IMAGE_BYTES = 1_350_000
 
 export type HeadlessTextUpdate = { kind: 'append' | 'complete'; text: string }
@@ -19,6 +22,7 @@ export interface OmpStartReceipt {
 }
 
 export interface HeadlessServiceDependencies {
+  maxActiveJobs?: number | (() => number)
   authorize(projectId: string, cwd: string): Promise<string>
   requireReady(pluginId: HeadlessProvider): Promise<string>
   startCoding(
@@ -47,9 +51,28 @@ export interface HeadlessServiceDependencies {
 
 interface ActiveJob {
   ompMessageStart?: number
+  ompMessageAbsoluteStart?: number
   codingSessionId?: string
   ompRuntimeId?: string
   botId?: string
+}
+
+function shiftedTextOffset(offset: number | undefined, removed: number): number | undefined {
+  return offset === undefined ? undefined : Math.max(0, offset - removed)
+}
+
+function maxActiveJobs(value: HeadlessServiceDependencies['maxActiveJobs']): number {
+  const resolved = typeof value === 'function' ? value() : value
+  return typeof resolved === 'number' && Number.isSafeInteger(resolved) && resolved > 0 ? resolved : MAX_JOBS
+}
+
+function liveTextTail(text: string): { text: string; removedChars: number } {
+  const encoded = Buffer.from(text)
+  if (encoded.byteLength <= MAX_TEXT_BYTES) return { text, removedChars: 0 }
+  let start = encoded.byteLength - MAX_TEXT_BYTES
+  while (start < encoded.byteLength && (encoded[start] & 0xc0) === 0x80) start++
+  const tail = encoded.subarray(start).toString('utf8')
+  return { text: tail, removedChars: text.length - tail.length }
 }
 
 function pluginId(value: unknown): HeadlessProvider {
@@ -111,6 +134,9 @@ export class HeadlessService {
   }
 
   private async startReserved(options: HeadlessStartOptions): Promise<HeadlessJob> {
+    if ([...this.jobs.values()].filter((job) => job.status === 'running').length >= maxActiveJobs(this.dependencies.maxActiveJobs)) {
+      throw new Error('Headless task concurrency limit reached')
+    }
     if (this.jobs.size >= MAX_JOBS && ![...this.jobs.values()].some((job) => job.status !== 'running')) {
       throw new Error('Headless task history is full')
     }
@@ -143,7 +169,7 @@ export class HeadlessService {
           job.resume = runtime.sessionFile
           if (botConversationId && runtime.sessionFile) botBinding = this.dependencies.bindBotConversation?.(options.pluginId, runtime.sessionFile, options.projectId, cwd, botConversationId)
           this.reserveResume(job)
-          this.active.set(job.id, { ompRuntimeId: runtime.runtimeId, ...(bot ? { botId: bot.id } : {}) })
+          this.active.set(job.id, { ompRuntimeId: runtime.runtimeId, ompMessageAbsoluteStart: 0, ...(bot ? { botId: bot.id } : {}) })
           this.ompJobs.set(runtime.runtimeId, job.id)
           this.publish(job)
         }
@@ -152,8 +178,13 @@ export class HeadlessService {
         await botBinding
         void receipt.done.then(async ({ outcome, text }) => {
           if (text && !job.text.endsWith(text)) {
-            const prefix = job.text.slice(0, this.active.get(job.id)?.ompMessageStart ?? 0)
-            job.text = (prefix ? `${prefix}\n\n${text}` : text).slice(0, MAX_TEXT_CHARS)
+            const active = this.active.get(job.id)
+            const prefix = job.text.slice(0, active?.ompMessageStart ?? 0)
+            this.replaceVisibleText(
+              job,
+              prefix ? `${prefix}\n\n${text}` : text,
+              prefix ? job.textStartOffset ?? 0 : active?.ompMessageAbsoluteStart ?? 0,
+            )
           }
           job.resume = outcome.runtime?.sessionFile ?? job.resume
           if (botConversationId && job.resume) {
@@ -227,8 +258,8 @@ export class HeadlessService {
     if (!job) return
     const active = this.active.get(job.id)
     const assistant = [...session.messages].reverse().find((message) => message.role === 'assistant')
-    job.text = assistant?.text ?? ''
     job.activities = assistant?.activities
+    this.replaceText(job, assistant?.text ?? '')
     job.resume = session.id
     if (session.status === 'idle') job.status = 'completed'
     else if (session.status === 'failed') { job.status = 'failed'; job.error = session.error ?? 'Coding CLI task failed' }
@@ -247,8 +278,8 @@ export class HeadlessService {
     if (!jobId) return
     const job = this.jobs.get(jobId)
     if (!job || job.status !== 'running') return
-    if (delta.offset < job.text.length) return
-    job.text = (job.text + delta.chunk).slice(0, MAX_TEXT_CHARS)
+    if (delta.offset < (job.textStartOffset ?? 0) + job.text.length) return
+    this.appendText(job, delta.chunk)
     this.publish(job)
   }
 
@@ -281,11 +312,18 @@ export class HeadlessService {
       const start = active?.ompMessageStart ?? 0
       if (update.kind === 'complete') {
         const prefix = job.text.slice(0, start)
-        job.text = (prefix ? `${prefix}\n\n${update.text}` : update.text).slice(0, MAX_TEXT_CHARS)
-        if (active) active.ompMessageStart = job.text.length
+        this.replaceVisibleText(
+          job,
+          prefix ? `${prefix}\n\n${update.text}` : update.text,
+          prefix ? job.textStartOffset ?? 0 : active?.ompMessageAbsoluteStart ?? 0,
+        )
+        if (active) {
+          active.ompMessageStart = job.text.length
+          active.ompMessageAbsoluteStart = (job.textStartOffset ?? 0) + job.text.length
+        }
       } else {
         const separator = start > 0 && start === job.text.length ? '\n\n' : ''
-        job.text = (job.text + separator + update.text).slice(0, MAX_TEXT_CHARS)
+        this.appendText(job, separator + update.text)
       }
     }
     this.publish(job)
@@ -297,6 +335,32 @@ export class HeadlessService {
       if (completed) this.jobs.delete(completed[0])
     }
     this.jobs.set(job.id, job)
+  }
+
+  private appendText(job: HeadlessJob, text: string): void {
+    this.replaceVisibleText(job, job.text + text)
+  }
+
+  private replaceText(job: HeadlessJob, text: string): void {
+    job.textStartOffset = undefined
+    this.replaceVisibleText(job, text)
+  }
+
+  private replaceVisibleText(job: HeadlessJob, text: string, baseOffset = job.textStartOffset ?? 0): void {
+    const tail = liveTextTail(text)
+    const removed = tail.removedChars
+    job.text = tail.text
+    const startOffset = baseOffset + removed
+    job.textStartOffset = startOffset || undefined
+    if (!removed) return
+    const active = this.active.get(job.id)
+    if (active?.ompMessageStart !== undefined) active.ompMessageStart = Math.max(0, active.ompMessageStart - removed)
+    if (job.tools) job.tools = job.tools.map((tool) => tool.textOffset === undefined
+      ? tool
+      : { ...tool, textOffset: shiftedTextOffset(tool.textOffset, removed) })
+    if (job.activities) job.activities = job.activities.map((activity) => activity.textOffset === undefined
+      ? activity
+      : { ...activity, textOffset: shiftedTextOffset(activity.textOffset, removed) })
   }
 
   private fail(job: HeadlessJob, error: unknown): void {

@@ -33,6 +33,7 @@ interface HeadlessBotMessage {
   activities?: CodingActivity[]
   timestamp?: number
   durationMs?: number
+  textStartOffset?: number
 }
 
 interface DraftImage {
@@ -81,6 +82,8 @@ interface HeadlessBotScope {
   supplementing?: number
   supplementError?: string
   pendingDelivery?: QueuedMessage
+  olderCursor?: string
+  loadingOlder?: boolean
 }
 
 type ScopeMap = Record<string, HeadlessBotScope>
@@ -100,6 +103,7 @@ function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): Head
   })
   const value: HeadlessBotMessage = {
     role: 'assistant', text: job.text,
+    textStartOffset: job.textStartOffset,
     activities: activities ?? (last?.role === 'assistant' ? last.activities : undefined),
     timestamp: job.completedAt,
     durationMs: job.startedAt !== undefined && job.completedAt !== undefined ? Math.max(0, job.completedAt - job.startedAt) : undefined,
@@ -171,7 +175,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const [actionError, setActionError] = useState<{ key: string; message: string }>()
   const [recoveryCandidates, setRecoveryCandidates] = useState<BotPendingInputCandidate[]>([])
   const [scopes, setScopes] = useState<ScopeMap>(() => key && initialSession
-    ? { [key]: { draft: '', messages: initialSession.messages, resume: initialSession.resume, botConversationId: initialSession.botConversationId } }
+    ? { [key]: { draft: '', messages: initialSession.messages, resume: initialSession.resume, botConversationId: initialSession.botConversationId, olderCursor: initialSession.olderCursor } }
     : {})
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
@@ -359,6 +363,28 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       return { ...current, images, error: undefined }
     })
   }
+
+  const loadOlderHistory = useStableCallback(async () => {
+    if (!key || !projectId || !initialSession || !scope?.olderCursor || scope.loadingOlder) return
+    const readSession = window.prime?.headless?.readSession
+    if (!readSession) return
+    patch(key, (current) => ({ ...current, loadingOlder: true }))
+    try {
+      const page = await readSession(projectId, initialSession.id, scope.olderCursor)
+      if (page?.messages.length) {
+        followMessages.current = false
+        setHistoryPage({ key, end: page.messages.length })
+      }
+      patch(key, (current) => page ? {
+        ...current,
+        messages: [...page.messages, ...current.messages],
+        olderCursor: page.olderCursor,
+        loadingOlder: false,
+      } : { ...current, olderCursor: undefined, loadingOlder: false })
+    } catch (error) {
+      patch(key, (current) => ({ ...current, loadingOlder: false, error: errorMessage(error) }))
+    }
+  })
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
@@ -603,6 +629,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       const messages = event.currentTarget
       followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
     }}>
+      {initialSession && scope?.olderCursor ? <button type="button" disabled={scope.loadingOlder} onClick={() => void loadOlderHistory()}>
+        {scope.loadingOlder
+          ? locale === 'zh-CN' ? '正在加载…' : 'Loading…'
+          : locale === 'zh-CN' ? '加载更早内容' : 'Load earlier output'}
+      </button> : null}
       {pageStart > 0 ? <button type="button" onClick={() => changeHistoryPage(pageStart)}>
         {locale === 'zh-CN' ? '上一页消息' : 'Older messages'}
       </button> : null}
@@ -636,7 +667,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           <summary>{t('transcript.workedFor', { duration: formatDuration(message.durationMs) })}</summary>
           <span>{formatTime(time - message.durationMs)} – {formatTime(time)}</span>
         </details> : null}
-        {message.role === 'assistant' ? <AssistantReply message={message} streaming={running && index === displayedMessages.length - 1} onOpenFileLink={openFileLink} /> : <p>{message.text}</p>}
+        {message.role === 'assistant' ? <>
+          {message.textStartOffset ? <small className="headless-bot-workspace__hint" role="status">
+            {locale === 'zh-CN'
+              ? `较早的 ${message.textStartOffset.toLocaleString(locale)} 个字符已从实时视图移除，任务仍在继续运行。`
+              : `${message.textStartOffset.toLocaleString(locale)} earlier characters were removed from the live view while the task continues.`}
+          </small> : null}
+          <AssistantReply message={message} streaming={running && index === displayedMessages.length - 1} onOpenFileLink={openFileLink} />
+        </> : <p>{message.text}</p>}
         {isPending && preparing ? <small role="status">{locale === 'zh-CN' ? '正在准备工作目录…' : 'Preparing working directory…'}</small> : null}
         {isPending ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
           if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== pendingMessage?.id) }))

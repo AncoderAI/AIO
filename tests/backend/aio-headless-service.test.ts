@@ -16,6 +16,22 @@ describe('headless coding CLI service', () => {
     expect(codingCliAdapter('codex').headless).toMatchObject({ transport: 'coding-service', provider: 'codex' })
   })
 
+  it('enforces a configurable active-task limit without consuming history capacity', async () => {
+    const service = new HeadlessService({
+      maxActiveJobs: 1,
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(),
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'first' })
+    await expect(service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'second' }))
+      .rejects.toThrow('concurrency limit reached')
+  })
+
   it('delivers ordinary OMP progress before the first reply and the startup receipt', async () => {
     const runtime = { runtimeId: 'fast-omp', harness: 'omp', cwd: '/project', isStreaming: true } as const
     const done = new Promise<never>(() => {})
@@ -80,6 +96,32 @@ describe('headless coding CLI service', () => {
     })
     expect(service.get(job.id)).toMatchObject({ status: 'completed', text: 'complete', resume: 'coding-session' })
     expect(events.at(-1)).toMatchObject({ status: 'completed', text: 'complete' })
+  })
+
+  it('keeps the latest live output and continues accepting absolute coding offsets after truncation', async () => {
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(),
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
+    const first = 'a'.repeat(4 * 1024 * 1024)
+    service.onCodingDelta({
+      id: 'coding-session', provider: 'claude', cwd: '/project', revision: 2,
+      messageIndex: 1, offset: 0, chunk: first,
+    })
+    service.onCodingDelta({
+      id: 'coding-session', provider: 'claude', cwd: '/project', revision: 3,
+      messageIndex: 1, offset: first.length, chunk: 'latest',
+    })
+    expect(service.get(job.id)).toMatchObject({
+      text: `${'a'.repeat(4 * 1024 * 1024 - 'latest'.length)}latest`,
+      textStartOffset: 'latest'.length,
+    })
   })
 
   it('validates image payloads and forwards them to the selected coding provider', async () => {

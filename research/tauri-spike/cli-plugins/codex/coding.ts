@@ -3,6 +3,9 @@ import { stat } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
+import { appendDiagnosticTail } from '../diagnostic-tail'
+
+import { MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../src/lib/coding-activities'
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
 import { systemProxyEnvironment } from '../../system-proxy'
 import type { CodingActivityStatus, CodingActivityUpdate } from '../../../../src/types/coding'
@@ -35,9 +38,8 @@ interface PendingRequest {
 }
 
 const MAX_PROMPT_BYTES = 4 * 1024 * 1024
-const MAX_STDOUT_BYTES = 32 * 1024 * 1024
 const MAX_FRAME_BYTES = 16 * 1024 * 1024
-const MAX_STDERR_CHARS = 8 * 1024
+const MAX_STDERR_BYTES = 8 * 1024
 const STARTUP_TIMEOUT_MS = 30_000
 const REQUEST_TIMEOUT_MS = 30_000
 const HOT_RUNTIME_IDLE_MS = 10 * 60_000
@@ -47,7 +49,7 @@ export async function runCodex(turn: CodingTurn): Promise<CodingReceipt> {
   validateTurn(turn)
   if (turn.signal.aborted) throw new CodexAdapterError('aborted', abortMessage(turn.signal))
   await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)])
-  const client = await spawnClient(turn.executable, turn.cwd, turn.environment)
+  const client = await spawnClient(turn.executable, turn.cwd, MAX_STDERR_BYTES, turn.environment)
   try {
     await client.initialize(turn)
     const nativeId = await client.openThread(turn)
@@ -78,13 +80,13 @@ interface HotRuntime {
 }
 
 export function createCodexRunner(options: {
-  maxRuntimes?: number
+  maxRuntimes?: number | (() => number)
+  maxStderrBytes?: number | (() => number)
   idleMs?: number
   onLaunch?: CodingCliLaunchObserver
 } = {}): CodexRunner {
   const runtimes = new Map<string, HotRuntime>()
   const activeRuntimes = new Set<HotRuntime>()
-  const maxRuntimes = options.maxRuntimes ?? MAX_HOT_RUNTIMES
   const idleMs = options.idleMs ?? HOT_RUNTIME_IDLE_MS
   let closed = false
 
@@ -104,6 +106,8 @@ export function createCodexRunner(options: {
   }
   const sweep = async (): Promise<void> => {
     const now = Date.now()
+    const configured = options.maxRuntimes
+    const maxRuntimes = (typeof configured === 'function' ? configured() : configured) ?? MAX_HOT_RUNTIMES
     const idle = [...runtimes.values()].filter((runtime) => !runtime.busy && now - runtime.touchedAt >= idleMs)
     await Promise.all(idle.map((runtime) => disposeRuntime(runtime.threadId)))
     const overflow = [...runtimes.values()].filter((runtime) => !runtime.busy)
@@ -131,7 +135,9 @@ export function createCodexRunner(options: {
       let retained = true
       if (!runtime) {
         await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)])
-        const client = await spawnClient(turn.executable, turn.cwd, turn.environment)
+        const stderr = options.maxStderrBytes
+        const maxStderrBytes = (typeof stderr === 'function' ? stderr() : stderr) ?? MAX_STDERR_BYTES
+        const client = await spawnClient(turn.executable, turn.cwd, maxStderrBytes, turn.environment)
         try {
           await options.onLaunch?.({ agent: 'codex', cwd: turn.cwd })
           await client.initialize(turn)
@@ -186,7 +192,7 @@ export function createCodexRunner(options: {
   }
 }
 
-async function spawnClient(executable: string, cwd: string, environment?: NodeJS.ProcessEnv): Promise<CodexRpcClient> {
+async function spawnClient(executable: string, cwd: string, maxStderrBytes: number, environment?: NodeJS.ProcessEnv): Promise<CodexRpcClient> {
   const child = spawn(executable, ['app-server', '--disable', 'unbounded_connection_retries', '--listen', 'stdio://'], {
     cwd,
     env: sanitizedEnvironment({ ...(systemProxyEnvironment() ?? {}), ...environment }),
@@ -204,7 +210,7 @@ async function spawnClient(executable: string, cwd: string, environment?: NodeJS
     child.once('spawn', onSpawn)
     child.once('error', onError)
   })
-  return new CodexRpcClient(child)
+  return new CodexRpcClient(child, maxStderrBytes)
 }
 
 class CodexRpcClient {
@@ -212,8 +218,7 @@ class CodexRpcClient {
   private readonly pending = new Map<number, PendingRequest>()
   private readonly decoder = new StringDecoder('utf8')
   private stdoutText = ''
-  private stdoutBytes = 0
-  private stderrText = ''
+  private stderrTail: Buffer = Buffer.alloc(0)
   private deliveredText = ''
   private finalText: string | undefined
   private hasMessagePhases = false
@@ -234,16 +239,16 @@ class CodexRpcClient {
   private activeTurn?: CodingTurn
   private abortListener?: () => void
 
-  constructor(private readonly child: ChildProcessWithoutNullStreams) {
+  constructor(private readonly child: ChildProcessWithoutNullStreams, maxStderrBytes: number) {
     child.stdout.on('data', (chunk: Buffer) => this.handleStdout(chunk))
     child.stderr.on('data', (chunk: Buffer) => {
-      this.stderrText = (this.stderrText + chunk.toString('utf8')).slice(-MAX_STDERR_CHARS)
+      this.stderrTail = appendDiagnosticTail(this.stderrTail, chunk, maxStderrBytes)
     })
     child.once('error', (error) => this.fail(new CodexAdapterError('startup', error.message, { cause: error })))
     child.stdin.on('error', (error) => this.fail(new CodexAdapterError('process-exit', error.message, { cause: error })))
     child.once('close', (code, signal) => {
       if (!this.disposed) {
-        const detail = this.stderrText ? ': ' + sanitize(this.stderrText) : ''
+        const detail = this.stderrTail.length ? ': ' + sanitize(this.stderrTail.toString('utf8')) : ''
         this.fail(new CodexAdapterError('process-exit', 'Codex app-server exited (' + (code ?? signal ?? 'unknown') + ')' + detail))
       }
     })
@@ -423,7 +428,7 @@ class CodexRpcClient {
     const response = new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        const detail = this.stderrText ? ': ' + sanitize(this.stderrText) : ''
+        const detail = this.stderrTail.length ? ': ' + sanitize(this.stderrTail.toString('utf8')) : ''
         reject(new CodexAdapterError('protocol', 'Timed out during Codex ' + this.phase + ' (' + method + ')' + detail))
       }, timeoutMs)
       this.pending.set(id, { method, resolve, reject, timer })
@@ -444,11 +449,6 @@ class CodexRpcClient {
 
   private handleStdout(chunk: Buffer): void {
     if (this.terminalError) return
-    this.stdoutBytes += chunk.length
-    if (this.stdoutBytes > MAX_STDOUT_BYTES) {
-      this.fail(new CodexAdapterError('protocol', 'Codex output exceeded the turn limit'))
-      return
-    }
     this.stdoutText += this.decoder.write(chunk)
     while (true) {
       const newline = this.stdoutText.indexOf('\n')
@@ -526,16 +526,16 @@ class CodexRpcClient {
       const itemId = params?.itemId
       const delta = params?.delta
       if (!this.isActiveNotification(params) || typeof itemId !== 'string' || typeof delta !== 'string' || !delta) return
-      this.activityText.set(itemId, (this.activityText.get(itemId) ?? '') + delta)
-      this.emitActivity({ type: 'reasoning-delta', id: itemId, delta })
+      const retained = appendActivityText(this.activityText, itemId, delta)
+      if (retained) this.emitActivity({ type: 'reasoning-delta', id: itemId, delta: retained })
       return
     }
     if (message.method === 'item/commandExecution/outputDelta') {
       const itemId = params?.itemId
       const delta = params?.delta
       if (!this.isActiveNotification(params) || typeof itemId !== 'string' || typeof delta !== 'string' || !delta) return
-      this.commandOutput.set(itemId, (this.commandOutput.get(itemId) ?? '') + delta)
-      this.emitActivity({ type: 'command-output', id: itemId, delta })
+      const retained = appendActivityText(this.commandOutput, itemId, delta)
+      if (retained) this.emitActivity({ type: 'command-output', id: itemId, delta: retained })
       return
     }
     if (message.method === 'item/agentMessage/delta') {
@@ -565,8 +565,10 @@ class CodexRpcClient {
       if (item?.type === 'reasoning' && typeof item.id === 'string') {
         const summary = Array.isArray(item.summary) ? item.summary.filter((part): part is string => typeof part === 'string') : []
         const text = summary.filter((part) => part.trim()).join('\n\n') || this.activityText.get(item.id) || ''
-        this.activityText.set(item.id, text)
-        this.emitActivity({ type: 'upsert', activity: { id: item.id, kind: 'reasoning', text, status: 'completed' } })
+        this.activityText.delete(item.id)
+        this.emitActivity({ type: 'upsert', activity: {
+          id: item.id, kind: 'reasoning', text: text.slice(0, MAX_CODING_ACTIVITY_CHARS), status: 'completed',
+        } })
         return
       }
       if (item?.type === 'commandExecution' && typeof item.id === 'string') {
@@ -574,10 +576,10 @@ class CodexRpcClient {
         const output = typeof item.aggregatedOutput === 'string' && item.aggregatedOutput
           ? item.aggregatedOutput
           : this.commandOutput.get(item.id) ?? ''
-        this.commandOutput.set(item.id, output)
+        this.commandOutput.delete(item.id)
         const exitCode = typeof item.exitCode === 'number' && Number.isSafeInteger(item.exitCode) ? item.exitCode : undefined
         this.emitActivity({ type: 'upsert', activity: {
-          id: item.id, kind: 'command', command, output, status: commandStatus(item.status),
+          id: item.id, kind: 'command', command, output: output.slice(0, MAX_CODING_ACTIVITY_CHARS), status: commandStatus(item.status),
           ...(exitCode === undefined ? {} : { exitCode }),
         } })
         return
@@ -682,6 +684,16 @@ function commandStatus(value: unknown): CodingActivityStatus {
   if (value === 'failed') return 'failed'
   if (value === 'declined') return 'interrupted'
   return 'running'
+}
+
+function appendActivityText(items: Map<string, string>, id: string, delta: string): string {
+  const current = items.get(id) ?? ''
+  const retained = delta.slice(0, MAX_CODING_ACTIVITY_CHARS - current.length)
+  if (retained) {
+    items.set(id, current + retained)
+    if (items.size > MAX_CODING_ACTIVITIES) items.delete(items.keys().next().value!)
+  }
+  return retained
 }
 
 function validateTurn(turn: CodingTurn): void {
