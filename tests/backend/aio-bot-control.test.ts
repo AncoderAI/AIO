@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 
 import { runBotCli } from '../../research/tauri-spike/bot-cli'
 import { BotControlService, type BotTerminalCreate } from '../../research/tauri-spike/bot-control'
+import type { ContinueNamedBotTaskOptions, StartNamedBotTaskInput } from '../../research/tauri-spike/named-bot-tasks'
 
 const active: BotControlService[] = []
 afterEach(async () => { await Promise.all(active.splice(0).map((service) => service.stop())) })
@@ -27,6 +28,77 @@ async function request(env: Record<string, string>, path: string, init: RequestI
 }
 
 describe('BotControlService', () => {
+  it('scopes named child tasks to the stable Bot conversation and blocks worker tokens', async () => {
+    const taskSummary = {
+      task: 'settings-fix', agent: 'codex' as const, cwd: 'D:\\workspace', status: 'idle' as const,
+      generation: 1, createdAt: '2026-12-03T00:00:00.000Z', updatedAt: '2026-12-03T00:01:00.000Z',
+    }
+    const list = vi.fn(async (_ownerId: string) => [taskSummary])
+    const get = vi.fn(async (_ownerId: string, _task: string) => taskSummary)
+    const start = vi.fn(async (_ownerId: string, _cwd: string, _projectId: string | undefined, _input: StartNamedBotTaskInput) => taskSummary)
+    const continueTask = vi.fn(async (_ownerId: string, _task: string, _prompt: string, _options: ContinueNamedBotTaskOptions) => taskSummary)
+    const create = vi.fn(async (_options: BotTerminalCreate) => ({ terminalId: 'child-worker', shell: 'Codex' }))
+    const service = new BotControlService({ create, submit: vi.fn(), kill: vi.fn(async () => true) }, {
+      directory: '', createWorkspace: vi.fn(), namedTasks: { list, get, start, continue: continueTask, close: vi.fn() },
+    })
+    active.push(service)
+
+    const first = await service.prepare('D:\\workspace', 'project', 'conversation-1')
+    expect(first.env.AIO_BOT_CONVERSATION_ID).toBe('conversation-1')
+    expect((await request(first.env, '/v1/tasks', {
+      method: 'POST', body: JSON.stringify({ task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test' }),
+    })).status).toBe(202)
+    expect(start).toHaveBeenCalledWith('conversation-1', 'D:\\workspace', 'project', expect.objectContaining({
+      task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test', environment: {},
+      trustedEnvironment: expect.objectContaining({ AIO_BOT_PARENT_TASK: 'settings-fix' }),
+      onSettled: expect.any(Function),
+    }))
+
+    const delegatedInput = start.mock.calls[0]![3]
+    const delegatedEnvironment = delegatedInput.trustedEnvironment!
+    await service.close(first.id)
+    expect((await request(delegatedEnvironment, '/v1/terminals')).status).toBe(403)
+    expect((await request(delegatedEnvironment, '/v1/queues/nested')).status).toBe(403)
+    expect((await request(delegatedEnvironment, '/v1/events')).status).toBe(403)
+    expect((await request(delegatedEnvironment, '/v1/tasks')).status).toBe(200)
+    const delegatedOwner = (list.mock.calls as unknown as [string][]).at(-1)![0]
+    expect(delegatedOwner).not.toBe('conversation-1')
+    expect((await request(delegatedEnvironment, '/v1/tasks', {
+      method: 'POST', body: JSON.stringify({ task: 'nested-grok', agent: 'grok-build', prompt: 'Inspect nested task' }),
+    })).status).toBe(202)
+    expect(start).toHaveBeenLastCalledWith(delegatedOwner, 'D:\\workspace', 'project', expect.objectContaining({
+      task: 'nested-grok', agent: 'grok-build', prompt: 'Inspect nested task',
+    }))
+    const nestedInput = start.mock.calls[1]![3]
+    expect((await request(nestedInput.trustedEnvironment!, '/v1/tasks')).status).toBe(200)
+    const nestedOwner = list.mock.calls.at(-1)![0]
+    expect(nestedOwner).not.toBe(delegatedOwner)
+    await delegatedInput.onSettled!()
+    expect((await request(delegatedEnvironment, '/v1/tasks')).status).toBe(401)
+    expect((await request(nestedInput.trustedEnvironment!, '/v1/tasks')).status).toBe(200)
+    await nestedInput.onSettled!()
+    expect((await request(nestedInput.trustedEnvironment!, '/v1/tasks')).status).toBe(401)
+
+    const nextTurn = await service.prepare('D:\\workspace', 'project', 'conversation-1')
+    expect((await request(nextTurn.env, '/v1/tasks/settings-fix/input', {
+      method: 'POST', body: JSON.stringify({ prompt: 'Add regression coverage' }),
+    })).status).toBe(202)
+    expect(continueTask).toHaveBeenCalledWith('conversation-1', 'settings-fix', 'Add regression coverage', expect.objectContaining({
+      environment: {}, trustedEnvironment: expect.objectContaining({ AIO_BOT_PARENT_TASK: 'settings-fix' }),
+      onSettled: expect.any(Function),
+    }))
+    expect(continueTask.mock.calls[0]![3].trustedEnvironment?.AIO_BOT_CONVERSATION_ID)
+      .toBe(delegatedEnvironment.AIO_BOT_CONVERSATION_ID)
+    expect(await (await request(nextTurn.env, '/v1/tasks')).json()).toEqual({ tasks: [taskSummary] })
+    expect(list).toHaveBeenCalledWith('conversation-1')
+    expect(await (await request(nextTurn.env, '/v1/tasks/settings-fix')).json()).toEqual(taskSummary)
+    expect(get).toHaveBeenCalledWith('conversation-1', 'settings-fix')
+
+    await request(nextTurn.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'codex' }) })
+    const workerEnvironment = create.mock.calls[0]![0].environment!
+    expect((await request(workerEnvironment, '/v1/tasks')).status).toBe(403)
+  })
+
   it('lets an orchestration script run Grok Build directly and receives a scoped SDK result', async () => {
     const create = vi.fn()
     const submit = vi.fn()

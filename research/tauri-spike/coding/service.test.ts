@@ -51,7 +51,7 @@ test('streams replies and resumes the original provider session after restart', 
     turn.onDelta('first ')
     turn.onDelta('seg')
     turn.onDelta('ment')
-    return { nativeId: 'native-id', text: 'first segment' }
+    return { nativeId: 'native-id', text: 'first segment', finalText: 'first segment' }
   })
   t.after(harness.cleanup)
   const first = harness.make()
@@ -81,7 +81,7 @@ test('persists complete long replies and more than sixteen historic messages', a
     const text = turn++ === 0 ? longReply : 'follow-up-' + turn
     request.onDelta(text.slice(0, 7))
     request.onDelta(text.slice(7))
-    return { nativeId: 'durable-native', text }
+    return { nativeId: 'durable-native', text, finalText: text }
   })
   t.after(harness.cleanup)
   const service = harness.make()
@@ -142,7 +142,7 @@ test('does not read or rewrite coding history until history is accessed', async 
 })
 
 test('lists lightweight provider summaries and reads one selected conversation', async (t) => {
-  const harness = await testService(async (turn) => ({ nativeId: 'native-' + turn.prompt, text: 'reply' }))
+  const harness = await testService(async (turn) => ({ nativeId: 'native-' + turn.prompt, text: 'reply', finalText: 'reply' }))
   t.after(harness.cleanup)
   const service = harness.make()
 

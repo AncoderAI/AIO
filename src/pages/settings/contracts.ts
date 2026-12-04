@@ -42,4 +42,10 @@ export const SETTINGS_FIELD_SECTIONS = {
   activeHarness: 'agent',
   ompApprovalMode: 'agent',
   onboardingCompleted: 'general',
+  claudeMaxTurnOutputMiB: 'agent',
+  claudeMaxConnections: 'agent',
+  codexMaxRuntimes: 'agent',
+  headlessMaxActiveJobs: 'agent',
+  cliDiagnosticRetentionMiB: 'agent',
+  codingHistoryRetentionSessions: 'agent',
 } as const satisfies Record<keyof AppSettings, SettingsSection>

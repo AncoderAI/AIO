@@ -450,7 +450,7 @@ export interface AgentWorktreeAutomationStatus {
 
 export interface AgentWorktreeCreateOptions {
   kind: AgentWorktreeKind
-  agent: TerminalAgent
+  agent: CodingCliPluginId
   role?: 'bot'
 }
 
@@ -464,7 +464,7 @@ export interface AgentWorktreeRecord {
   baseCommit: string
   targetBranch?: string
   kind: AgentWorktreeKind
-  agent: TerminalAgent
+  agent: CodingCliPluginId
   role?: 'bot'
   status: AgentWorktreeStatus
   createdAt: string
@@ -511,7 +511,8 @@ export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
 export type TerminalAgent = 'omp' | 'claude' | 'codex'
-export type HeadlessProvider = TerminalAgent | 'grok-build'
+export type CodingCliPluginId = TerminalAgent | 'pi'
+export type HeadlessProvider = CodingCliPluginId | 'grok-build'
 
 export interface GrokBuildStatus {
   status: 'logged-out' | 'waiting' | 'logged-in' | 'expired' | 'failed'
@@ -526,6 +527,7 @@ export interface TerminalSpawnOptions { cwd: string; sessionPath?: string; shell
 export interface TerminalRestoreEntry {
   id: string
   agent: TerminalAgent
+  model?: string
   cwd: string
   /** Project grant that authorizes the isolated worktree. */
   projectId?: string
@@ -798,6 +800,18 @@ export interface AppSettings {
   ompApprovalMode: OmpApprovalMode
   /** True once the first-run wizard has been completed or explicitly skipped. */
   onboardingCompleted: boolean
+  /** Maximum Claude Code stdout accepted during one turn, in MiB. */
+  claudeMaxTurnOutputMiB: number
+  /** Maximum number of warm or active Claude Code processes. */
+  claudeMaxConnections: number
+  /** Maximum number of warm Codex runtimes retained by the workbench. */
+  codexMaxRuntimes: number
+  /** Maximum number of concurrently running Headless Bot jobs. */
+  headlessMaxActiveJobs: number
+  /** Diagnostic stderr retained per coding CLI process, in MiB. */
+  cliDiagnosticRetentionMiB: number
+  /** Number of recent coding sessions retained in the live history store. */
+  codingHistoryRetentionSessions: number
 }
 
 /** One agent-controlled browser tab. The registry lives in the main process; the renderer hosts the webview guests and mirrors this state. */
@@ -858,7 +872,7 @@ export type DiagnosticsExportResult =
 
 export type CodingCliPluginAction = 'install' | 'enable' | 'disable' | 'uninstall'
 export interface CodingCliPluginStatus {
-  id: TerminalAgent
+  id: CodingCliPluginId
   name: string
   version: string
   installed: boolean
@@ -882,6 +896,8 @@ export interface HeadlessStartOptions {
   model?: string
   resume?: string
   role?: 'bot'
+  /** Stable owner for child tasks delegated by a Bot across headless turns. */
+  botConversationId?: string
 }
 
 export interface HeadlessToolProgress {
@@ -900,6 +916,8 @@ export interface HeadlessJob {
   cwd?: string
   status: 'running' | 'completed' | 'failed' | 'cancelled'
   text: string
+  /** Number of leading characters omitted from the bounded live-text window. */
+  textStartOffset?: number
   startedAt?: number
   completedAt?: number
   tools?: HeadlessToolProgress[]
@@ -907,6 +925,7 @@ export interface HeadlessJob {
   activities?: CodingActivity[]
   resume?: string
   role?: 'bot'
+  botConversationId?: string
   error?: string
 }
 
@@ -922,6 +941,7 @@ export interface HeadlessSessionSummary {
   cwd: string
   pluginId: HeadlessProvider
   role?: 'bot'
+  botConversationId?: string
   title: string
   updatedAt: string
   resume?: string
@@ -929,6 +949,8 @@ export interface HeadlessSessionSummary {
 
 export interface HeadlessSession extends HeadlessSessionSummary {
   messages: CodingMessage[]
+  /** Opaque cursor for loading the preceding bounded page. */
+  olderCursor?: string
 }
 
 export interface PrimeWorkApi {
@@ -941,7 +963,7 @@ export interface PrimeWorkApi {
   }
   codingPlugins?: {
     list(detectAgain?: boolean): Promise<CodingCliPluginStatus[]>
-    set(id: TerminalAgent, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>
+    set(id: CodingCliPluginId, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>
     setExecutable(id: TerminalAgent, path: string | null): Promise<CodingCliPluginStatus[]>
     chooseExecutable(): Promise<string | null>
   }
@@ -953,7 +975,7 @@ export interface PrimeWorkApi {
     steer?(id: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
-    readSession?(projectId: string, id: string): Promise<HeadlessSession | null>
+    readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
   }
   app: { readPasteText?(): Promise<string>; getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
   updates: {

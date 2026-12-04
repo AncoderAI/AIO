@@ -292,7 +292,7 @@ export default function App() {
     if (registryRevision.current === revision) setCliPlugins(plugins)
   }, [registry])
   const redetectCliPlugins = useCallback(() => refreshCliPlugins(true), [refreshCliPlugins])
-  const changeCliPlugin = useCallback(async (id: TerminalAgent, action: CodingCliPluginAction) => {
+  const changeCliPlugin = useCallback(async (id: CodingCliPluginStatus['id'], action: CodingCliPluginAction) => {
     if (!registry) return
     const revision = ++registryRevision.current
     const plugins = await registry.set(id, action)
@@ -1466,6 +1466,7 @@ export default function App() {
                   nonGitProject={nonGitProject}
                   projectId={activeProject?.id}
                   cwd={activeCwd}
+                  branch={git.branch ?? activeProject?.gitBranch}
                   cliPlugins={registry ? cliPlugins : undefined}
                   defaultProvider={defaultWorkspaceCli}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}

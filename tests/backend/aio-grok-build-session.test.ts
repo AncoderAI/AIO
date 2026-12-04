@@ -13,7 +13,7 @@ it('runs an authorized Grok Build turn through the Bot workspace and resumes its
     const nativeId = turn.nativeId ?? 'agent-fixture'
     turn.onNativeSession?.(nativeId)
     turn.onDelta('fixture reply')
-    return { nativeId, text: 'fixture reply' }
+    return { nativeId, text: 'fixture reply', finalText: 'fixture reply' }
   })
   const makeWorkspace = () => {
     const coding = new CodingCliService(profile, async () => cwd, (session) => headless.onCodingSession(session),

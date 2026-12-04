@@ -30,4 +30,5 @@ export type CodingCliLaunchObserver = (launch: CodingCliLaunch) => void | Promis
 export interface CodingReceipt {
   nativeId: string
   text: string
+  finalText: string
 }

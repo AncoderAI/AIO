@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import type { TerminalAgent, TerminalExitEvent } from '../../src/types/api'
 import { codingCliAdapter } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
+import { NamedBotTaskConflict, type NamedBotTaskService } from './named-bot-tasks'
 
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_QUEUE_BODY_BYTES = 8 * 1024 * 1024
@@ -12,6 +13,7 @@ const CODEX_STATE_DB_FAILURE = 'Codex could not open its local state database (S
 
 interface BotSession {
   id: string
+  ownerId: string
   token: string
   cwd: string
   projectId?: string
@@ -22,7 +24,12 @@ interface BotSession {
   eventReaderActive: boolean
 }
 
-interface BotAuthorization { session: BotSession; workerId?: string; ready?: Promise<void> }
+interface BotAuthorization {
+  session: BotSession
+  workerId?: string
+  ready?: Promise<void>
+  delegatedNamedTasks?: true
+}
 
 export interface BotTerminalCreate {
   agent: TerminalAgent
@@ -47,6 +54,7 @@ export interface BotQueueOptions {
   runClaude?: HeadlessQueueRunner
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
+  namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'start' | 'continue' | 'close'>
 }
 
 type HeadlessQueueRunner = (task: {
@@ -126,18 +134,24 @@ export class BotControlService {
     finally { this.startPromise = undefined }
   }
 
-  async prepare(cwd: string, projectId?: string): Promise<{ id: string; env: Record<string, string> }> {
+  async prepare(cwd: string, projectId?: string, ownerId?: string): Promise<{ id: string; env: Record<string, string> }> {
     if (this.stopping) throw new Error('Bot control service is stopping')
     await this.start()
     const baseUrl = this.baseUrl
     if (!baseUrl) throw new Error('Bot control service is not running')
+    const id = randomUUID()
     const session: BotSession = {
-      id: randomUUID(), token: randomBytes(32).toString('hex'), cwd, projectId,
+      id, ownerId: ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
       workers: new Set(), events: [], waiters: new Set(), eventReaderActive: false,
     }
     this.sessions.set(session.id, session)
     this.tokens.set(session.token, { session })
-    return { id: session.id, env: { AIO_BOT_API_URL: baseUrl, AIO_BOT_SESSION_ID: session.id, AIO_BOT_CAPABILITY: session.token } }
+    return { id: session.id, env: {
+      AIO_BOT_API_URL: baseUrl,
+      AIO_BOT_SESSION_ID: session.id,
+      AIO_BOT_CONVERSATION_ID: session.ownerId,
+      AIO_BOT_CAPABILITY: session.token,
+    } }
   }
 
   attach(id: string, terminalId: string): void {
@@ -204,6 +218,7 @@ export class BotControlService {
     await Promise.allSettled([...this.queues.values()].map(async (loading) => (await loading).pause()))
     await Promise.allSettled([...this.queueWorkers.keys()].map((id) => this.closeQueueWorker(id)))
     await Promise.all([...this.directGrokWorkers.keys()].map((id) => this.closeWorker(id)))
+    await this.queueOptions?.namedTasks?.close()
     for (const session of this.sessions.values()) for (const wake of session.waiters) wake()
     await new Promise<void>((resolve) => setImmediate(resolve))
     server.closeIdleConnections()
@@ -287,6 +302,32 @@ export class BotControlService {
 
   private workerEnvironment(token: string): Record<string, string> {
     return { AIO_BOT_API_URL: this.baseUrl!, AIO_BOT_CAPABILITY: token }
+  }
+
+  private delegatedNamedTaskEnvironment(parent: BotSession, task: string): {
+    environment: Record<string, string>
+    release(): void
+  } {
+    const ownerId = createHash('sha256').update(JSON.stringify([parent.ownerId, task])).digest('hex')
+    const token = randomBytes(32).toString('hex')
+    const session: BotSession = {
+      id: randomUUID(), ownerId, token, cwd: parent.cwd, projectId: parent.projectId,
+      workers: new Set(), events: [], waiters: new Set(), eventReaderActive: false,
+    }
+    const authorization: BotAuthorization = { session, delegatedNamedTasks: true }
+    this.tokens.set(token, authorization)
+    return {
+      environment: {
+        AIO_BOT_API_URL: this.baseUrl!,
+        AIO_BOT_SESSION_ID: session.id,
+        AIO_BOT_CONVERSATION_ID: ownerId,
+        AIO_BOT_CAPABILITY: token,
+        AIO_BOT_PARENT_TASK: task,
+        AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'),
+        AIO_BOT_NODE: process.execPath,
+      },
+      release: () => { if (this.tokens.get(token) === authorization) this.tokens.delete(token) },
+    }
   }
 
   private registerWorker(session: BotSession, id: string, token: string, authorization?: BotAuthorization): void {
@@ -427,6 +468,10 @@ export class BotControlService {
 
   private async recordHeadlessOutcome(queue: BotTaskQueue, task: BotQueueDispatch, result: string, provider: string): Promise<void> {
     const text = result.trim()
+    if (!text) {
+      await queue.report(task.id, task.attemptId, 'failed', `${provider} completed without a final response.`)
+      return
+    }
     const statusLine = /^AIO status:[ \t]+([a-z_]+)[ \t]*(?:\r?\n|$)/i.exec(text)
     const status = statusLine?.[1]?.toLowerCase()
     const summary = statusLine ? text.slice(statusLine[0].length).trim() : text
@@ -523,6 +568,47 @@ export class BotControlService {
       const url = new URL(request.url ?? '/', this.baseUrl)
       if ((authorization.workerId || authorization.ready) && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
+      }
+      const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)
+      if (authorization.delegatedNamedTasks && !taskRoute) {
+        return json(response, 403, { error: 'Delegated token can only manage named child tasks' })
+      }
+      if (taskRoute) {
+        const namedTasks = this.queueOptions?.namedTasks
+        if (!namedTasks) throw new TypeError('Named Bot tasks are unavailable')
+        if (request.method === 'GET' && !taskRoute[1]) {
+          return json(response, 200, { tasks: await namedTasks.list(session.ownerId) })
+        }
+        if (request.method === 'GET' && taskRoute[1] && !taskRoute[2]) {
+          const task = await namedTasks.get(session.ownerId, taskRoute[1])
+          return json(response, task ? 200 : 404, task ?? { error: 'Named Bot task was not found' })
+        }
+        if (request.method === 'POST' && !taskRoute[1]) {
+          const data = await body(request)
+          const task = data.task
+          const prompt = data.prompt
+          const model = data.model
+          if (typeof task !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(task)) throw new TypeError('Invalid named task')
+          if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')
+          if (model !== undefined && (typeof model !== 'string' || !model.trim() || model.length > 256 || hasControlCharacter(model))) throw new TypeError('Invalid model')
+          const agent = data.agent
+          if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex' && agent !== 'grok-build') throw new TypeError('Invalid named task agent')
+          const delegated = this.delegatedNamedTaskEnvironment(session, task)
+          const result = await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
+            task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), environment: {},
+            trustedEnvironment: delegated.environment, onSettled: delegated.release,
+          })
+          return json(response, 202, result)
+        }
+        if (request.method === 'POST' && taskRoute[1] && taskRoute[2] === 'input') {
+          const data = await body(request)
+          const prompt = data.prompt
+          if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')
+          const delegated = this.delegatedNamedTaskEnvironment(session, taskRoute[1])
+          return json(response, 202, await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
+            environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
+          }))
+        }
       }
       const queueRoute = /^\/v1\/queues\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(\/(?:resume|pause))?$/.exec(url.pathname)
       if (queueRoute && (request.method === 'POST' || (request.method === 'GET' && !queueRoute[2]))) {
@@ -647,6 +733,7 @@ export class BotControlService {
       }
       return json(response, 404, { error: 'Unknown Bot control route' })
     } catch (error) {
+      if (error instanceof NamedBotTaskConflict) return json(response, 409, { error: message(error) })
       return json(response, error instanceof SyntaxError || error instanceof TypeError ? 400 : 500, { error: message(error) })
     }
   }

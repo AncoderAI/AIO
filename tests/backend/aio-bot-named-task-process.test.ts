@@ -1,0 +1,438 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { createInterface } from 'node:readline'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { describe, expect, it } from 'vitest'
+
+const require = createRequire(import.meta.url)
+const esbuild = require(require.resolve('esbuild', {
+  paths: [dirname(require.resolve('vite/package.json'))],
+})) as { build(options: Record<string, unknown>): Promise<void> }
+
+class WorkbenchProcess {
+  private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>()
+  private sequence = 0
+  private stderr = ''
+  private readonly ready: Promise<void>
+
+  constructor(private readonly child: ChildProcessWithoutNullStreams) {
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => { this.stderr = (this.stderr + chunk).slice(-32 * 1024) })
+    this.ready = new Promise((resolveReady, reject) => {
+      const timer = setTimeout(() => reject(this.failure('ready timed out')), 20_000)
+      createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
+        const message = JSON.parse(line) as { id?: number; event?: string; result?: unknown; error?: string }
+        if (message.event === 'workbench:ready') {
+          clearTimeout(timer)
+          resolveReady()
+          return
+        }
+        if (message.id === undefined) return
+        const request = this.pending.get(message.id)
+        if (!request) return
+        clearTimeout(request.timer)
+        this.pending.delete(message.id)
+        if (message.error) request.reject(new Error(message.error))
+        else request.resolve(message.result)
+      })
+      child.once('error', reject)
+      child.once('exit', (code) => reject(this.failure(`exited before ready (${code})`)))
+    })
+  }
+
+  async request<T>(channel: string, ...args: unknown[]): Promise<T> {
+    await this.ready
+    const id = ++this.sequence
+    return new Promise<T>((resolveRequest, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(this.failure(`${channel} timed out`))
+      }, 30_000)
+      this.pending.set(id, { resolve: resolveRequest as (value: unknown) => void, reject, timer })
+      this.child.stdin.write(`${JSON.stringify({ id, channel, args })}\n`)
+    })
+  }
+
+  async close(): Promise<void> {
+    const exited = new Promise<number | null>((resolveExit, reject) => {
+      this.child.once('error', reject)
+      this.child.once('exit', resolveExit)
+    })
+    this.child.stdin.end()
+    const timeout = new Promise<never>((_resolve, reject) => setTimeout(() => reject(this.failure('shutdown timed out')), 30_000))
+    expect(await Promise.race([exited, timeout])).toBe(0)
+  }
+
+  async forceKill(): Promise<void> {
+    const exited = new Promise<void>((resolveExit) => this.child.once('exit', () => resolveExit()))
+    if (process.platform === 'win32' && this.child.pid) {
+      const killer = spawn(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
+        ['/pid', String(this.child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+      await new Promise<void>((resolveKill) => killer.once('exit', () => resolveKill()))
+    } else this.child.kill('SIGKILL')
+    await exited
+  }
+
+  private failure(message: string): Error {
+    return new Error(`${message}${this.stderr ? `\n${this.stderr}` : ''}`)
+  }
+}
+
+async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ id?: string; projectId?: string; cwd?: string; status: string; text: string; error?: string; resume?: string; botConversationId?: string }> {
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const job = await service.request<{ id?: string; projectId?: string; cwd?: string; status: string; text: string; error?: string; resume?: string; botConversationId?: string }>('headless:get', id)
+    if (job.status !== 'running') return job
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+  }
+  throw new Error('Headless Bot job timed out')
+}
+
+async function waitForFile(path: string): Promise<void> {
+  const deadline = Date.now() + 15_000
+  while (Date.now() < deadline) {
+    if (await stat(path).then(() => true, () => false)) return
+    await new Promise((resolveWait) => setTimeout(resolveWait, 25))
+  }
+  throw new Error(`Timed out waiting for ${path}`)
+}
+
+async function waitForNamedResume(profile: string, task: string): Promise<string> {
+  const path = join(profile, 'named-bot-tasks-v1.json')
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    const state = await readFile(path, 'utf8').then((text) => JSON.parse(text) as { tasks: Array<{ task: string; resume?: string }> }, () => undefined)
+    const resume = state?.tasks.find((candidate) => candidate.task === task)?.resume
+    if (resume) return resume
+    await new Promise((resolveWait) => setTimeout(resolveWait, 25))
+  }
+  throw new Error(`Timed out waiting for ${task} resume checkpoint`)
+}
+
+async function buildSidecars(directory: string): Promise<{ service: string }> {
+  const output = join(directory, 'sidecar')
+  await mkdir(output)
+  await esbuild.build({
+    entryPoints: {
+      'workbench-service': resolve('research/tauri-spike/workbench-service.ts'),
+      'aio-bot-cli': resolve('research/tauri-spike/bot-cli.ts'),
+    },
+    outdir: output,
+    outExtension: { '.js': '.cjs' },
+    bundle: true,
+    external: ['node-pty', '@cursor/sdk', '@opentelemetry/api'],
+    platform: 'node',
+    target: 'node24',
+    format: 'cjs',
+    define: { AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.') },
+    logLevel: 'silent',
+  })
+  return { service: join(output, 'workbench-service.cjs') }
+}
+
+async function configureCodex(profile: string): Promise<void> {
+  const packageDirectory = join(profile, 'coding-cli-plugins', 'codex')
+  await mkdir(packageDirectory, { recursive: true })
+  await writeFile(join(packageDirectory, 'manifest.json'), await readFile(resolve('research/tauri-spike/cli-plugins/codex/manifest.json'), 'utf8'))
+  await writeFile(join(profile, 'coding-cli-plugins.json'), JSON.stringify({
+    version: 1,
+    plugins: { codex: { installed: true, enabled: true, executablePath: process.execPath } },
+  }))
+}
+
+const fakeCodex = String.raw`
+const { spawn } = require('node:child_process')
+const readline = require('node:readline')
+let threadId
+let turn = 0
+let resumed = false
+const send = (value) => process.stdout.write(JSON.stringify(value) + '\n')
+const runCli = (args) => new Promise((resolve, reject) => {
+  const child = spawn(process.env.AIO_BOT_NODE, [process.env.AIO_BOT_CLI, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.on('data', (chunk) => { stdout += chunk })
+  child.stderr.on('data', (chunk) => { stderr += chunk })
+  child.once('error', reject)
+  child.once('close', (code) => code === 0 ? resolve(stdout.trim()) : reject(new Error(stderr || 'Bot CLI failed: ' + code)))
+})
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+  const message = JSON.parse(line)
+  if (message.method === 'initialize') return send({ id: message.id, result: {} })
+  if (message.method === 'thread/start') {
+    threadId = process.env.AIO_BOT_PARENT_TASK ? 'child-thread' : 'main-' + (process.env.AIO_BOT_CONVERSATION_ID || 'unscoped').slice(0, 12)
+    if (process.env.AIO_BOT_PARENT_TASK && process.env.AIO_TEST_BLOCK_MODE === 'before-native') {
+      require('node:fs').writeFileSync(process.env.AIO_TEST_PHASE_FILE, 'before-native')
+      return
+    }
+    return send({ id: message.id, result: { thread: { id: threadId } } })
+  }
+  if (message.method === 'thread/resume') {
+    threadId = message.params.threadId
+    resumed = true
+    return send({ id: message.id, result: { thread: { id: threadId } } })
+  }
+  if (message.method !== 'turn/start') return
+  const turnId = 'turn-' + (++turn)
+  send({ id: message.id, result: { turn: { id: turnId } } })
+  try {
+    const prompt = message.params.input.map((entry) => entry.text || '').join('\n')
+    let text
+    if (prompt.includes('FIRST BOT TURN') || prompt.includes('SECOND BOT TURN')) {
+      send({ method: 'error', params: { threadId: 'native-subagent-thread', turnId: 'native-subagent-turn', willRetry: false, error: { message: 'subagent-only failure' } } })
+      send({ method: 'item/completed', params: { threadId: 'native-subagent-thread', turnId: 'native-subagent-turn', item: { id: 'sub-answer', type: 'agentMessage', text: 'SUBAGENT TEXT MUST NOT COMPLETE PARENT' } } })
+      send({ method: 'turn/completed', params: { threadId: 'native-subagent-thread', turn: { id: 'native-subagent-turn', status: 'completed' } } })
+      send({ method: 'item/started', params: { threadId, turnId, item: { id: 'parent-skill', type: 'commandExecution', command: 'Skill(named-task)', status: 'inProgress' } } })
+      send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'parent-skill', type: 'commandExecution', command: 'Skill(named-task)', status: 'completed', exitCode: 0, aggregatedOutput: 'skill completed' } } })
+      send({ method: 'thread/compacted', params: { threadId, turnId } })
+      text = prompt.includes('FIRST BOT TURN')
+        ? await runCli(['task-start', 'persistent-child', 'codex', 'remember-secret', '--json'])
+        : await runCli(['task-continue', 'persistent-child', 'recall-secret', '--json'])
+    } else if (prompt.includes('KILL BOT TURN')) {
+      text = await runCli(['task-start', 'interrupted-child', 'codex', 'hang-before-result', '--json'])
+    } else if (prompt.includes('INSPECT KILLED TASK')) {
+      text = await runCli(['task-list', '--json'])
+    } else if (prompt.includes('RECOVER KILLED TASK') || prompt.includes('TRY UNKNOWN TASK')) {
+      text = await runCli(['task-continue', 'interrupted-child', 'recall-secret', '--json'])
+    } else if (prompt.includes('OVERLAP ')) {
+      const marker = /OVERLAP (SLOW|FAST) ([A-Z0-9_-]+)/.exec(prompt)
+      const delay = marker && marker[1] === 'SLOW' ? 600 : 100
+      const log = process.env.AIO_TEST_OVERLAP_FILE
+      if (log) require('node:fs').appendFileSync(log, JSON.stringify({ phase: 'start', label: marker && marker[2], cwd: process.cwd(), at: Date.now() }) + '\n')
+      await new Promise((resolve) => setTimeout(resolve, delay))
+      if (log) require('node:fs').appendFileSync(log, JSON.stringify({ phase: 'end', label: marker && marker[2], cwd: process.cwd(), at: Date.now() }) + '\n')
+      text = 'OVERLAP_DONE:' + (marker && marker[2])
+    } else {
+      if (process.env.AIO_TEST_INVOCATION_FILE) require('node:fs').appendFileSync(process.env.AIO_TEST_INVOCATION_FILE, prompt + '\n')
+      if (prompt.includes('hang-before-result')) {
+        require('node:fs').writeFileSync(process.env.AIO_TEST_PHASE_FILE, 'native-started')
+        setInterval(() => {}, 1000)
+        return
+      }
+      text = resumed && message.params.threadId === 'child-thread'
+        ? 'CHILD_RESUMED:child-thread'
+        : 'CHILD_CREATED:child-thread'
+    }
+    send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'answer-' + turnId, type: 'agentMessage', text } } })
+    send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
+  } catch (error) {
+    send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed', error: { message: error.message } } } })
+  }
+})
+`
+
+describe('named Bot tasks through a restarted workbench process', () => {
+  it('restores the main Bot history and resumes its named Codex child through the bundled CLI', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-resume-'))
+    const profile = join(root, 'profile')
+    await mkdir(profile)
+    const sidecars = await buildSidecars(root)
+    await configureCodex(profile)
+    let service: WorkbenchProcess | undefined
+    try {
+      const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      }))
+      service = start()
+      const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      await writeFile(join(project.primaryFolder, 'app-server'), fakeCodex)
+
+      const first = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'FIRST BOT TURN', role: 'bot', botConversationId: 'process-conversation',
+      })
+      const firstResult = await waitForJob(service, first.id)
+      expect(firstResult).toMatchObject({ status: 'completed' })
+      expect(firstResult.text).toContain('CHILD_CREATED:child-thread')
+      expect(firstResult.resume).toBeTruthy()
+      expect(firstResult.botConversationId).toBeTruthy()
+      const namedState = JSON.parse(await readFile(join(profile, 'named-bot-tasks-v1.json'), 'utf8')) as { tasks: Array<{ task: string; resume?: string }> }
+      expect(namedState.tasks.find(({ task }) => task === 'persistent-child')?.resume).toBe('child-thread')
+      await service.close()
+      service = undefined
+
+      service = start()
+      const sessions = await service.request<Array<{ resume?: string; botConversationId?: string }>>('headless:list-sessions', project.id)
+      const restored = sessions.find(({ botConversationId }) => botConversationId === firstResult.botConversationId)
+      expect(restored?.resume).toBe(firstResult.resume)
+      const second = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'SECOND BOT TURN', resume: restored?.resume, role: 'bot', botConversationId: firstResult.botConversationId,
+      })
+      const secondResult = await waitForJob(service, second.id)
+      expect(secondResult).toMatchObject({ status: 'completed' })
+      expect(secondResult.text).toContain('CHILD_RESUMED:child-thread')
+    } finally {
+      await service?.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 90_000)
+
+  it('recovers a checkpointed child after a process-tree kill without silently repeating its interrupted turn', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-checkpoint-'))
+    const profile = join(root, 'profile')
+    const phaseFile = join(root, 'phase.txt')
+    const invocationFile = join(root, 'invocations.txt')
+    await mkdir(profile)
+    const sidecars = await buildSidecars(root)
+    await configureCodex(profile)
+    let service: WorkbenchProcess | undefined
+    try {
+      const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        env: { ...process.env, AIO_TEST_BLOCK_MODE: 'after-native', AIO_TEST_PHASE_FILE: phaseFile, AIO_TEST_INVOCATION_FILE: invocationFile },
+      }))
+      service = start()
+      const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      await writeFile(join(project.primaryFolder, 'app-server'), fakeCodex)
+      const interrupted = await service.request<{ id: string; botConversationId: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'KILL BOT TURN', role: 'bot', botConversationId: 'checkpoint-conversation',
+      })
+      await waitForFile(phaseFile)
+      expect(await waitForNamedResume(profile, 'interrupted-child')).toBe('child-thread')
+      const beforeKill = JSON.parse(await readFile(join(profile, 'named-bot-tasks-v1.json'), 'utf8')) as { tasks: Array<{ task: string; status: string; resume?: string }> }
+      expect(beforeKill.tasks.find(({ task }) => task === 'interrupted-child')).toMatchObject({ status: 'running', resume: 'child-thread' })
+      await service.forceKill()
+      service = undefined
+
+      service = start()
+      const inspected = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'INSPECT KILLED TASK', role: 'bot', botConversationId: interrupted.botConversationId,
+      })
+      const inspection = await waitForJob(service, inspected.id)
+      expect(inspection.text).toContain('interrupted-child')
+      expect(inspection.text).toContain('AIO stopped while this task was running')
+      expect((await readFile(invocationFile, 'utf8').then((text) => text.match(/hang-before-result/g)?.length))).toBe(1)
+
+      const recovered = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'RECOVER KILLED TASK', resume: inspection.resume, role: 'bot', botConversationId: interrupted.botConversationId,
+      })
+      const result = await waitForJob(service, recovered.id)
+      expect(result).toMatchObject({ status: 'completed' })
+      expect(result.text).toContain('CHILD_RESUMED:child-thread')
+      const invocations = await readFile(invocationFile, 'utf8')
+      expect(invocations.match(/hang-before-result/g)?.length).toBe(1)
+      expect(invocations.match(/recall-secret/g)?.length).toBe(1)
+    } finally {
+      await service?.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 90_000)
+
+  it('marks a killed pre-checkpoint child unknown and refuses to replay it as a continuation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-unknown-'))
+    const profile = join(root, 'profile')
+    const phaseFile = join(root, 'phase.txt')
+    await mkdir(profile)
+    const sidecars = await buildSidecars(root)
+    await configureCodex(profile)
+    let service: WorkbenchProcess | undefined
+    try {
+      const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        env: { ...process.env, AIO_TEST_BLOCK_MODE: 'before-native', AIO_TEST_PHASE_FILE: phaseFile },
+      }))
+      service = start()
+      const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      await writeFile(join(project.primaryFolder, 'app-server'), fakeCodex)
+      const interrupted = await service.request<{ id: string; botConversationId: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'KILL BOT TURN', role: 'bot', botConversationId: 'unknown-conversation',
+      })
+      await waitForFile(phaseFile)
+      const beforeKill = JSON.parse(await readFile(join(profile, 'named-bot-tasks-v1.json'), 'utf8')) as { tasks: Array<{ task: string; status: string; resume?: string }> }
+      expect(beforeKill.tasks.find(({ task }) => task === 'interrupted-child')).toMatchObject({ status: 'running' })
+      expect(beforeKill.tasks.find(({ task }) => task === 'interrupted-child')).not.toHaveProperty('resume')
+      await service.forceKill()
+      service = undefined
+
+      service = start()
+      const inspected = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'INSPECT KILLED TASK', role: 'bot', botConversationId: interrupted.botConversationId,
+      })
+      const inspection = await waitForJob(service, inspected.id)
+      expect(inspection.text).toContain('AIO stopped while this task was running')
+      const retried = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'TRY UNKNOWN TASK', resume: inspection.resume, role: 'bot', botConversationId: interrupted.botConversationId,
+      })
+      const result = await waitForJob(service, retried.id)
+      expect(result.status).toBe('failed')
+      expect(result.text + (result.error ?? '')).toContain('no saved continuation point')
+    } finally {
+      await service?.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 90_000)
+
+  it('runs isolated Bot conversations across two authorized projects with observable overlap and persisted mappings', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-projects-'))
+    const profile = join(root, 'profile')
+    const overlapFile = join(root, 'overlap.jsonl')
+    const secondDirectory = join(root, 'second-project')
+    await mkdir(profile)
+    await mkdir(secondDirectory)
+    const sidecars = await buildSidecars(root)
+    await configureCodex(profile)
+    let service: WorkbenchProcess | undefined
+    try {
+      const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        env: { ...process.env, AIO_TEST_OVERLAP_FILE: overlapFile },
+      }))
+      service = start()
+      const [firstProject] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      const secondProject = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', secondDirectory)
+      await Promise.all([
+        writeFile(join(firstProject.primaryFolder, 'app-server'), fakeCodex),
+        writeFile(join(secondProject.primaryFolder, 'app-server'), fakeCodex),
+      ])
+      const runWave = async (left: 'SLOW' | 'FAST', right: 'SLOW' | 'FAST', wave: number) => {
+        const leftStarted = await service!.request<{ id: string }>('headless:start', {
+          pluginId: 'codex', projectId: firstProject.id, cwd: firstProject.primaryFolder,
+          prompt: `OVERLAP ${left} P1_W${wave}`, role: 'bot', botConversationId: `p1-wave-${wave}`,
+        })
+        const rightStarted = await service!.request<{ id: string }>('headless:start', {
+          pluginId: 'codex', projectId: secondProject.id, cwd: secondProject.primaryFolder,
+          prompt: `OVERLAP ${right} P2_W${wave}`, role: 'bot', botConversationId: `p2-wave-${wave}`,
+        })
+        return Promise.all([waitForJob(service!, leftStarted.id), waitForJob(service!, rightStarted.id)])
+      }
+      const jobs = [...await runWave('SLOW', 'FAST', 1), ...await runWave('FAST', 'SLOW', 2)]
+      expect(jobs.map(({ id }) => id)).toHaveLength(new Set(jobs.map(({ id }) => id)).size)
+      expect(jobs.filter(({ projectId }) => projectId === firstProject.id)).toHaveLength(2)
+      expect(jobs.filter(({ projectId }) => projectId === secondProject.id)).toHaveLength(2)
+      expect(jobs.filter(({ cwd }) => cwd === firstProject.primaryFolder)).toHaveLength(2)
+      expect(jobs.filter(({ cwd }) => cwd === secondProject.primaryFolder)).toHaveLength(2)
+      expect(new Set(jobs.map(({ botConversationId }) => botConversationId)).size).toBe(4)
+      expect(new Set(jobs.map(({ resume }) => resume)).size).toBe(4)
+
+      const events = (await readFile(overlapFile, 'utf8')).trim().split(/\r?\n/).map(line => JSON.parse(line) as { phase: string; label: string; at: number })
+      for (const wave of [1, 2]) {
+        const left = events.filter(({ label }) => label === `P1_W${wave}`)
+        const right = events.filter(({ label }) => label === `P2_W${wave}`)
+        expect(left).toHaveLength(2)
+        expect(right).toHaveLength(2)
+        expect(Math.max(left[0]!.at, right[0]!.at)).toBeLessThan(Math.min(left[1]!.at, right[1]!.at))
+      }
+      await service.close()
+      service = start()
+      const firstHistory = await service.request<Array<{ projectId?: string; cwd: string; botConversationId?: string }>>('headless:list-sessions', firstProject.id)
+      const secondHistory = await service.request<Array<{ projectId?: string; cwd: string; botConversationId?: string }>>('headless:list-sessions', secondProject.id)
+      expect(firstHistory).toHaveLength(2)
+      expect(secondHistory).toHaveLength(2)
+      expect(firstHistory.every(({ projectId, cwd }) => projectId === firstProject.id && cwd === firstProject.primaryFolder)).toBe(true)
+      expect(secondHistory.every(({ projectId, cwd }) => projectId === secondProject.id && cwd === secondProject.primaryFolder)).toBe(true)
+      expect(new Set([...firstHistory, ...secondHistory].map(({ botConversationId }) => botConversationId)).size).toBe(4)
+    } finally {
+      await service?.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 90_000)
+})

@@ -8,7 +8,7 @@ import { noopLogger, type Logger } from '../logging'
 import { killProcessTree, prepareExecutableSpawn, safeChildEnvironment, waitForProcessExit } from '../process-utils'
 import { canonicalSessionPath } from '../session-paths'
 import { errorMessage, isRecord } from '../validation'
-import { AgentEventForwarder } from './events'
+import { AgentEventForwarder, isSubagentTool } from './events'
 import { OMP_RPC_ADAPTER, parseContextUsage, type HarnessRpcAdapter } from './harness-adapter'
 import { LiveContextUsageTracker, withLiveContextUsage } from './context-usage'
 import { FramedRpcTransport, type QueuedRpcWrite } from './transport'
@@ -113,6 +113,7 @@ export class RpcRuntime {
   // outside info so get_state refreshes (which report isStreaming false
   // during the backoff) cannot clear it.
   private retryPending = false
+  private readonly activeSubagentTools = new Set<string>()
   // Compaction watchdog: some Prime Agent event paths buffer compaction_start
   // until the surrounding RPC command settles, so the desktop would learn
   // about a compaction only after it finished. get_state responses are never
@@ -579,8 +580,13 @@ export class RpcRuntime {
       this.handleChunkFrame(raw)
       return
     }
+    if (raw.type === 'tool_execution_start' && isSubagentTool(raw.toolName) && typeof raw.toolCallId === 'string') {
+      this.activeSubagentTools.add(raw.toolCallId)
+    }
+    if (raw.type === 'agent_end' && raw.isTerminal === undefined && this.activeSubagentTools.size > 0) return
     const value = this.adapter.normalizeEvent(raw)
     if (!value) return
+    if (value.type === 'tool_execution_end' && typeof value.toolCallId === 'string') this.activeSubagentTools.delete(value.toolCallId)
     const liveUsageUpdate = this.liveContextUsage.handleEvent(value)
     if (liveUsageUpdate.reset) {
       this.contextUsageActivityBaseline = 0
@@ -603,6 +609,7 @@ export class RpcRuntime {
         this.emit({ type: 'compaction_end', synthetic: true, aborted: false, willRetry: true })
       }
     } else if (value.type === 'agent_end') {
+      this.activeSubagentTools.clear()
       // retryPending is cleared only by agent_start or auto_retry_end, never
       // by agent_end: a failed run's agent_end is followed by auto_retry_start
       // when the agent will continue the turn after backoff.
@@ -920,6 +927,7 @@ export class RpcRuntime {
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error) }
     this.pending.clear()
     this.uncertainDeliveries.clear()
+    this.activeSubagentTools.clear()
     this.pendingBytes = 0
   }
 }

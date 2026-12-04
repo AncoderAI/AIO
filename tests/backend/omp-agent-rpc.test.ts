@@ -1,4 +1,5 @@
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -12,6 +13,7 @@ import {
 } from '../../electron/main/agent-rpc/runtime'
 import { RPC_READ_FRAME_LIMIT_BYTES } from '../../electron/main/jsonl-limits'
 import { OmpModelCatalogService, MAX_CATALOG_PROVIDERS } from '../../electron/main/providers-omp'
+import { OmpHeadlessExecution } from '../../research/tauri-spike/cli-plugins/omp/headless'
 import type { PrimeModelDescriptor } from '../../src/types/api'
 import { waitUntil } from '../helpers/wait'
 
@@ -35,6 +37,8 @@ interface FakeOmpOptions {
   sessionActions?: Record<string, unknown>
   /** Optional model payload served when the same fake is probed as an OMP catalog CLI. */
   catalogModels?: unknown[]
+  lastAssistantText?: string
+  abortScript?: string
 }
 
 function fakeOmpAgent(options: FakeOmpOptions = {}): { cwd: string; executable: string } {
@@ -47,6 +51,8 @@ if (process.argv[2] === 'models' && process.argv[3] === '--json') { process.stdo
 const readline = require('node:readline')
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 const sessionActions = ${JSON.stringify(options.sessionActions)}
+const resumeIndex = process.argv.indexOf('--resume')
+const sessionFile = resumeIndex >= 0 ? process.argv[resumeIndex + 1] : undefined
 let negotiated = false
 let streaming = false
 send({ type: 'ready', protocolVersion: 1, supportedProtocolVersions: [1, 2] })
@@ -69,13 +75,15 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (command.type === 'get_state') {
     send({ id: command.id, type: 'response', command: 'get_state', success: true, data: {
-      sessionId: 'omp-session', isStreaming: streaming, isCompacting: false, thinkingLevel: 'medium',
+      sessionId: 'omp-session', ...(sessionFile ? { sessionFile } : {}), isStreaming: streaming, isCompacting: false, thinkingLevel: 'medium',
       fastModeEnabled: true, model: { provider: 'openai-codex', id: 'gpt-5.6-luna', name: 'Luna GPT-5.6' },
       contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 },
       ...(sessionActions ? { sessionActions } : {}),
     } })
   } else if (command.type === 'get_session_stats') {
     send({ id: command.id, type: 'response', command: 'get_session_stats', success: true, data: { contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 } } })
+  } else if (command.type === 'get_last_assistant_text') {
+    send({ id: command.id, type: 'response', command: 'get_last_assistant_text', success: true, data: { text: ${JSON.stringify(options.lastAssistantText ?? 'fixture answer')} } })
   } else if (command.type === 'branch' || command.type === 'get_branch_messages') {
     send({ id: command.id, type: 'response', command: command.type, success: true, data: { received: command.type, entryId: command.entryId } })
   } else if (command.type === 'fork' || command.type === 'get_fork_messages') {
@@ -89,9 +97,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     send({ id: command.id, type: 'response', command: 'prompt', success: true, data: { agentInvoked: true } })
     ${options.promptScript ?? ''}
   } else if (command.type === 'steer') {
+    send({ type: 'fake_received', command: 'steer', message: command.message })
     send({ id: command.id, type: 'response', command: 'steer', success: true, data: { accepted: true } })
   } else if (command.type === 'abort') {
     send({ id: command.id, type: 'response', command: 'abort', success: true })
+    ${options.abortScript ?? ''}
   }
 })
 `)
@@ -277,7 +287,7 @@ describe('OMP RPC handshake', () => {
     expect(ended).not.toHaveBeenCalled()
     await manager.stop(runtime.runtimeId)
     expect(ended).toHaveBeenCalledOnce()
-    expect(ended.mock.calls[0][0]).toBe(environment)
+    expect(ended.mock.calls[0][0]).toStrictEqual(environment)
     expect(ended.mock.calls[0][1]).toMatchObject({ runtimeId: runtime.runtimeId, harness: 'omp' })
   })
 
@@ -481,6 +491,138 @@ describe('OMP RPC event normalization', () => {
     expect(manager.list()[0]).toMatchObject({ isStreaming: false, isCompacting: false })
   })
 
+  it('keeps the parent headless turn alive across native skill, subagent, and compaction retry events', async () => {
+    const fake = fakeOmpAgent({
+      lastAssistantText: 'parent completed after child failure',
+      promptScript: `
+      streaming = true
+      send({ type: 'agent_start' })
+      send({ type: 'tool_execution_start', toolCallId: 'skill-1', toolName: 'Skill', args: { skill: 'review' } })
+      send({ type: 'tool_execution_end', toolCallId: 'skill-1', toolName: 'Skill', result: 'loaded' })
+      send({ type: 'tool_execution_start', toolCallId: 'task-1', toolName: 'Task', args: { agent: 'explore' } })
+      send({ type: 'agent_end' })
+      send({ type: 'tool_execution_end', toolCallId: 'task-1', toolName: 'Task', isError: true, result: 'child failed but parent can continue' })
+      send({ type: 'auto_compaction_start', reason: 'overflow' })
+      send({ type: 'auto_compaction_end', reason: 'overflow', aborted: false, willRetry: true })
+      send({ type: 'agent_start' })
+      setTimeout(() => {
+        send({ type: 'message_end', message: { role: 'assistant', content: 'parent completed after child failure' } })
+        streaming = false
+        send({ type: 'agent_end', isTerminal: true })
+      }, 80)`,
+    })
+    const manager = ompManager(fake.executable)
+    const updates: unknown[] = []
+    const events: Array<Record<string, unknown>> = []
+    const execution = new OmpHeadlessExecution({
+      smoke: false,
+      agents: manager,
+      requireSessionPath: async (path) => path,
+      summaryReader: async () => ({ projectPath: fake.cwd }),
+      publishText: (_runtimeId, update) => updates.push(update),
+    })
+    manager.setEventSink((event) => { events.push(event.event); execution.onEvent(event) })
+
+    const receipt = await execution.start(fake.cwd, 'run the skill and subagent')
+    await waitUntil(() => manager.list()[0]?.isStreaming === true)
+    await expect(execution.steer(receipt.runtime.runtimeId, 'extra parent context')).resolves.toBe(true)
+    await waitUntil(() => events.some((event) => event.type === 'fake_received' && event.command === 'steer'))
+    await expect(receipt.done).resolves.toMatchObject({
+      outcome: {
+        kind: 'success',
+        subagentTraces: [{ toolCallId: 'task-1', toolName: 'Task', isError: true }],
+      },
+      text: 'parent completed after child failure',
+    })
+    expect(updates).toEqual(expect.arrayContaining([
+      { kind: 'tool', tool: { id: 'skill-1', name: 'Skill', status: 'running' } },
+      { kind: 'tool', tool: { id: 'skill-1', name: 'Skill', status: 'completed' } },
+      { kind: 'tool', tool: { id: 'task-1', name: 'Task', status: 'running' } },
+      { kind: 'tool', tool: { id: 'task-1', name: 'Task', status: 'failed' } },
+      { kind: 'complete', text: 'parent completed after child failure' },
+    ]))
+  })
+
+  it('cancels an active native headless turn without turning the child boundary into success', async () => {
+    const fake = fakeOmpAgent({
+      promptScript: `streaming = true; send({ type: 'agent_start' }); send({ type: 'agent_end' })`,
+      abortScript: `streaming = false; send({ type: 'agent_end', isTerminal: true, message: { stopReason: 'aborted', errorMessage: 'cancelled by user' } })`,
+    })
+    const manager = ompManager(fake.executable)
+    const execution = new OmpHeadlessExecution({
+      smoke: false, agents: manager, requireSessionPath: async (path) => path,
+      summaryReader: async () => ({ projectPath: fake.cwd }), publishText: () => undefined,
+    })
+    const receipt = await execution.start(fake.cwd, 'long task')
+    await waitUntil(() => manager.list()[0]?.isStreaming === true)
+    await expect(execution.cancel(receipt.runtime.runtimeId)).resolves.toBe(true)
+    await expect(receipt.done).resolves.toMatchObject({ outcome: { kind: 'cancelled' }, text: '' })
+    expect(manager.has(receipt.runtime.runtimeId)).toBe(false)
+  })
+
+  it('surfaces a native subagent quota failure instead of hiding it behind the parent terminal boundary', async () => {
+    const fake = fakeOmpAgent({ promptScript: `
+      streaming = true
+      send({ type: 'agent_start' })
+      send({ type: 'tool_execution_start', toolCallId: 'task-quota', toolName: 'Task', args: { agent: 'researcher' } })
+      send({ type: 'agent_end' })
+      send({ type: 'tool_execution_end', toolCallId: 'task-quota', toolName: 'Task', isError: true, result: 'quota exceeded; retry-after-ms: 2000' })
+      streaming = false
+      send({ type: 'agent_end', isTerminal: true })`,
+    })
+    const manager = ompManager(fake.executable)
+    const execution = new OmpHeadlessExecution({
+      smoke: false, agents: manager, requireSessionPath: async (path) => path,
+      summaryReader: async () => ({ projectPath: fake.cwd }), publishText: () => undefined,
+    })
+    const receipt = await execution.start(fake.cwd, 'delegate quota task')
+    await expect(receipt.done).resolves.toMatchObject({
+      outcome: {
+        kind: 'quota', retryAfterMs: 2000,
+        subagentTraces: [{ toolCallId: 'task-quota', toolName: 'Task', isError: true }],
+      },
+      text: '',
+    })
+  })
+
+  it('reports an externally stopped native runtime and resumes the saved session in a new manager', async () => {
+    const stoppedFake = fakeOmpAgent({ promptScript: `streaming = true; send({ type: 'agent_start' })` })
+    const stoppedManager = ompManager(stoppedFake.executable)
+    const stoppedExecution = new OmpHeadlessExecution({
+      smoke: false, agents: stoppedManager, requireSessionPath: async (path) => path,
+      summaryReader: async () => ({ projectPath: stoppedFake.cwd }), publishText: () => undefined,
+    })
+    const stopped = await stoppedExecution.start(stoppedFake.cwd, 'stop this runtime')
+    await waitUntil(() => stoppedManager.list()[0]?.isStreaming === true)
+    await stoppedManager.stop(stopped.runtime.runtimeId)
+    await expect(stopped.done).resolves.toMatchObject({ outcome: { kind: 'cancelled' } })
+
+    const resumedFake = fakeOmpAgent({
+      lastAssistantText: 'resumed answer',
+      promptScript: `streaming = true; send({ type: 'agent_start' }); setTimeout(() => { streaming = false; send({ type: 'agent_end', isTerminal: true }) }, 20)`,
+    })
+    const resumedCwd = await realpath(resumedFake.cwd)
+    const savedSession = join(resumedCwd, 'saved-session.jsonl')
+    writeFileSync(savedSession, '{}\n')
+    const firstManager = ompManager(resumedFake.executable)
+    const firstExecution = new OmpHeadlessExecution({
+      smoke: false, agents: firstManager, requireSessionPath: async (path) => path,
+      summaryReader: async () => ({ projectPath: resumedCwd }), publishText: () => undefined,
+    })
+    const first = await firstExecution.start(resumedCwd, 'resume after restart', undefined, undefined, savedSession)
+    await expect(first.done).resolves.toMatchObject({ outcome: { kind: 'success' }, text: 'resumed answer' })
+    expect(first.runtime.sessionFile).toBe(savedSession)
+
+    const restartedManager = ompManager(resumedFake.executable)
+    const restartedExecution = new OmpHeadlessExecution({
+      smoke: false, agents: restartedManager, requireSessionPath: async (path) => path,
+      summaryReader: async () => ({ projectPath: resumedCwd }), publishText: () => undefined,
+    })
+    const restarted = await restartedExecution.start(resumedCwd, 'continue again', undefined, undefined, savedSession)
+    await expect(restarted.done).resolves.toMatchObject({ outcome: { kind: 'success' }, text: 'resumed answer' })
+    expect(restarted.runtime.sessionFile).toBe(savedSession)
+  })
+
   it('swallows non-terminal agent_end turn boundaries and forwards the terminal one', async () => {
     const fake = fakeOmpAgent({ promptScript: `
     streaming = true
@@ -503,6 +645,17 @@ describe('OMP RPC event normalization', () => {
     const ends = events.filter((event) => event.type === 'agent_end')
     expect(ends).toHaveLength(1)
     expect(ends[0].isTerminal).toBe(true)
+  })
+
+  it('keeps a legacy root agent_end that has no terminal marker', async () => {
+    const fake = fakeOmpAgent({ promptScript: `streaming = false; send({ type: 'agent_end' })` })
+    const manager = ompManager(fake.executable)
+    const events: Array<Record<string, unknown>> = []
+    manager.setEventSink(({ event }) => events.push(event))
+    const runtime = await manager.start({ cwd: fake.cwd })
+    await manager.command(runtime.runtimeId, { type: 'prompt', message: 'legacy root turn' })
+    await waitUntil(() => events.some((event) => event.type === 'agent_end'))
+    expect(events.filter((event) => event.type === 'agent_end')).toHaveLength(1)
   })
 })
 

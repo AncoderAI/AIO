@@ -170,6 +170,12 @@ describe('settings field ownership', () => {
       activeHarness: 'agent',
       ompApprovalMode: 'agent',
       onboardingCompleted: 'general',
+      claudeMaxTurnOutputMiB: 'agent',
+      claudeMaxConnections: 'agent',
+      codexMaxRuntimes: 'agent',
+      headlessMaxActiveJobs: 'agent',
+      cliDiagnosticRetentionMiB: 'agent',
+      codingHistoryRetentionSessions: 'agent',
     })
   })
 })

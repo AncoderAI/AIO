@@ -141,12 +141,12 @@ function SessionStatusMark({ status, attention }: { status: SessionRecord['statu
 const HARNESS_MARKS: Record<HarnessId, (props: { size?: number }) => ReactElement> = { omp: OmpMark }
 const TERMINAL_AGENT_NAMES: Record<TerminalRestoreEntry['agent'], string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
 
-function terminalAgentName(plugins: ReadonlyMap<TerminalAgent, CodingCliPluginStatus>, agent: TerminalAgent): string {
+function terminalAgentName(plugins: ReadonlyMap<CodingCliPluginStatus['id'], CodingCliPluginStatus>, agent: TerminalAgent): string {
   return plugins.get(agent)?.name ?? TERMINAL_AGENT_NAMES[agent]
 }
 
-function headlessAgentName(plugins: ReadonlyMap<TerminalAgent, CodingCliPluginStatus>, session: HeadlessSessionSummary): string {
-  const provider = session.pluginId === 'grok-build' ? 'Grok Build' : terminalAgentName(plugins, session.pluginId)
+function headlessAgentName(plugins: ReadonlyMap<CodingCliPluginStatus['id'], CodingCliPluginStatus>, session: HeadlessSessionSummary): string {
+  const provider = session.pluginId === 'grok-build' ? 'Grok Build' : session.pluginId === 'pi' ? 'PI' : terminalAgentName(plugins, session.pluginId)
   return session.role === 'bot' ? `${provider} Bot` : provider
 }
 const NO_PENDING_TERMINAL_RESTORES: ReadonlySet<string> = new Set()

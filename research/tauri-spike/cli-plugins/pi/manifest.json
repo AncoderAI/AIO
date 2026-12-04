@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "pi",
+  "name": "PI",
+  "version": "1.0.0",
+  "kind": "coding-cli",
+  "adapter": "pi",
+  "minHostApi": 1
+}

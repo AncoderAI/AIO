@@ -69,6 +69,17 @@ describe('OMP plugin headless execution', () => {
     await expect(execution.start(resolve(project, 'research'), 'other project', undefined, undefined, firstSession)).rejects.toThrow('different project')
   })
 
+  it('leaves a supplement queued during compaction and accepts it once streaming resumes', async () => {
+    let compacting = true
+    const { execution, agents } = fixture()
+    agents.list.mockImplementation(() => [{ ...runtime, isCompacting: compacting }])
+    await expect(execution.steer(runtime.runtimeId, 'include the follow-up')).resolves.toBe(false)
+    expect(agents.command).not.toHaveBeenCalled()
+    compacting = false
+    await expect(execution.steer(runtime.runtimeId, 'include the follow-up')).resolves.toBe(true)
+    expect(agents.command).toHaveBeenCalledExactlyOnceWith(runtime.runtimeId, { type: 'steer', message: 'include the follow-up' })
+  })
+
   it('validates the native resume owner and maps the final assistant text', async () => {
     const { execution, agents, options } = fixture()
     const receipt = await execution.start(project, 'inspect', undefined, undefined, sessionFile)

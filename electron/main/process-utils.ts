@@ -250,6 +250,9 @@ export function prepareExecutableSpawn(
 ): ExecutableSpawnInvocation {
   const platform = options.platform ?? process.platform
   const childEnvironment = executableChildEnvironment(file, env, platform)
+  if (platform === 'win32' && /\.(?:c|m)?js$/i.test(file)) {
+    return { file: process.execPath, args: [file, ...args], env: childEnvironment }
+  }
   return { file, args: [...args], env: childEnvironment }
 }
 

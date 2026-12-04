@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute, join } from 'node:path'
 
 import { bracketedSubmission, codingCliExecutableCandidates, type CodingCliAdapter } from '../adapter'
+import { codingCliResourceLimits } from '../resource-limits'
 
 const systemPromptArgs = (prompt: string) => ['--append-system-prompt', prompt]
 
@@ -23,7 +24,12 @@ export const claudeAdapter: CodingCliAdapter = {
       return candidates
     },
     async createRunner(onLaunch) {
-      return (await import('./coding')).createClaudeRunner({ onLaunch })
+      return (await import('./coding')).createClaudeRunner({
+        onLaunch,
+        maxStdoutBytes: () => codingCliResourceLimits().claudeMaxTurnOutputMiB * 1024 * 1024,
+        maxStderrBytes: () => codingCliResourceLimits().cliDiagnosticRetentionMiB * 1024 * 1024,
+        maxConnections: () => codingCliResourceLimits().claudeMaxConnections,
+      })
     },
   },
   executable: {

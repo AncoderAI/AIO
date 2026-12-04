@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -88,6 +88,37 @@ describe('CodeReaderService', () => {
     await service.closeAll()
   })
 
+  it('reads Windows ANSI and GB18030 source files without changing their bytes', async () => {
+    const { root, service } = await fixture()
+    const windowsAnsi = join(root, 'windows-ansi.c')
+    const gb18030 = join(root, 'gb18030.c')
+    const ansiBytes = Buffer.from([0x2f, 0x2a, 0x20, 0xa9, 0x20, 0x2a, 0x2f, 0x0a])
+    const gbBytes = Buffer.from([0x2f, 0x2a, 0x20, 0xd6, 0xd0, 0xce, 0xc4, 0x20, 0x2a, 0x2f, 0x0a])
+    await writeFile(windowsAnsi, ansiBytes)
+    await writeFile(gb18030, gbBytes)
+
+    const ansi = await service.openCodeFile(root, windowsAnsi)
+    const gb = await service.openCodeFile(root, gb18030)
+    expect(await service.readCodeLines(ansi.id, 0, 2)).toEqual({ start: 0, lines: ['/* © */', ''] })
+    expect(await service.readCodeLines(gb.id, 0, 2)).toEqual({ start: 0, lines: ['/* 中文 */', ''] })
+    expect(await readFile(windowsAnsi)).toEqual(ansiBytes)
+    expect(await readFile(gb18030)).toEqual(gbBytes)
+    await service.closeAll()
+  })
+
+  it('detects legacy encoding after an ASCII prefix and keeps BOM declarations strict', async () => {
+    const { root, service } = await fixture()
+    const delayedAnsi = join(root, 'delayed-ansi.c')
+    const malformedBom = join(root, 'malformed-bom.c')
+    await writeFile(delayedAnsi, Buffer.concat([Buffer.from('a'.repeat(9_000)), Buffer.from([0xa9, 0x0a])]))
+    await writeFile(malformedBom, Buffer.from([0xef, 0xbb, 0xbf, 0xa9]))
+
+    const opened = await service.openCodeFile(root, delayedAnsi)
+    expect((await service.readCodeLines(opened.id, 0, 1)).lines[0]?.endsWith('©')).toBe(true)
+    await expect(service.openCodeFile(root, malformedBom)).rejects.toThrow(/utf-8/i)
+    await service.closeAll()
+  })
+
   it('rejects unsupported, binary, oversized preview, and outside-root paths', async () => {
     const { root, service } = await fixture()
     const image = join(root, 'image.png')
@@ -110,7 +141,7 @@ describe('CodeReaderService', () => {
     }
   })
 
-  it('rejects invalid UTF-8 and disallowed control characters', async () => {
+  it('reads legacy text and rejects disallowed control characters', async () => {
     const { root, service } = await fixture()
     const invalidUtf8 = join(root, 'invalid.ts')
     const controlled = join(root, 'controlled.ts')
@@ -121,7 +152,8 @@ describe('CodeReaderService', () => {
     await writeFile(controlledUtf16, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('alpha\u0001beta', 'utf16le')]))
     await writeFile(allowedControls, 'alpha\tbeta\fnext\n')
 
-    await expect(service.openCodeFile(root, invalidUtf8)).rejects.toThrow()
+    const legacy = await service.openCodeFile(root, invalidUtf8)
+    expect(await service.readCodeLines(legacy.id, 0, 1)).toEqual({ start: 0, lines: ['aÃ('] })
     await expect(service.openCodeFile(root, controlled)).rejects.toThrow(/control characters/)
     await expect(service.openCodeFile(root, controlledUtf16)).rejects.toThrow(/control characters/)
     const opened = await service.openCodeFile(root, allowedControls)

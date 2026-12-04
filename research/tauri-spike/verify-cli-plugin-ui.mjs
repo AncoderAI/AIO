@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { execFileSync } from 'node:child_process'
 import { readFile, stat } from 'node:fs/promises'
 import { extname, join, normalize, resolve, sep } from 'node:path'
 import { chromium } from 'playwright'
@@ -13,6 +14,7 @@ const sidebarOnly = process.argv.includes('--sidebar-only')
 const dualOnly = process.argv.includes('--dual-only')
 const terminalTargetOnly = process.argv.includes('--terminal-target')
 const terminalEditOnly = process.argv.includes('--terminal-edit-mode')
+const headlessMemoryOnly = process.argv.includes('--headless-memory')
 const headlessImagesOnly = process.argv.includes('--headless-images')
 const rightClickPasteOnly = process.argv.includes('--right-click-paste')
 const dualTyping = process.argv.includes('--dual-typing')
@@ -1615,6 +1617,72 @@ async function verifyDualPluginIsolation(browser, catalog) {
 await stat(join(root, 'index.html'))
 const indexHtml = await readFile(join(root, 'index.html'), 'utf8')
 assert.match(indexHtml, /<html[^>]+data-theme=["']dark["']/, 'built workbench should render a dark first frame')
+async function verifyHeadlessMemory(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
+  const page = await openScenario(browser, plugins)
+  try {
+    await page.addInitScript(() => {
+      window.__AIO_SAVED_HISTORY__ = [{
+        id: 'six-worker-memory',
+        projectId: 'project-one',
+        cwd: 'C:/fixtures/first',
+        pluginId: 'claude',
+        title: 'Six worker memory fixture',
+        updatedAt: new Date().toISOString(),
+        get messages() {
+          const text = 'BEGIN_MEMORY_FIXTURE\n\n' + Array.from({ length: 108_000 }, (_, i) =>
+            '- **Worker ' + (i % 6) + '** command step ' + i + ' ran node --test with PASS results.\n').join('') + 'END_MEMORY_FIXTURE'
+          const activities = Array.from({ length: 23 }, (_, i) => ({
+            id: 'command-' + i, kind: 'command', command: 'node --test', output: '', status: 'completed',
+            textOffset: text.indexOf('\n', Math.floor(text.length * (i + 1) / 24)) + 1,
+          }))
+          return [{ role: 'user', text: 'Measure rendering' }, { role: 'assistant', text, activities }]
+        },
+      }]
+    })
+    await page.reload()
+    await page.locator('.app-shell[data-ready="true"]').waitFor()
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('HeapProfiler.collectGarbage')
+    const baseline = await cdp.send('Runtime.getHeapUsage')
+    await page.getByTestId('sidebar-hover-trigger').hover()
+    const group = page.locator('.project-group').filter({ has: page.getByRole('button', { name: 'First project', exact: true }) })
+    const expand = group.locator('.project-row__collapse')
+    if (await expand.getAttribute('aria-expanded') !== 'true') await expand.click()
+    await group.getByText('Six worker memory fixture', { exact: true }).click()
+    const pager = page.getByTestId('paged-message-text')
+    await pager.getByText('BEGIN_MEMORY_FIXTURE', { exact: false }).waitFor()
+    assert((await pager.locator('pre').textContent()).length <= 8193)
+    await pager.getByRole('button', { name: 'Next page' }).click()
+    assert(!(await pager.locator('pre').textContent()).includes('BEGIN_MEMORY_FIXTURE'))
+    const nodes = await page.locator('.headless-bot-workspace__messages *').count()
+    assert(nodes <= 10_000, 'The six worker fixture must keep the mounted DOM bounded')
+    await cdp.send('HeapProfiler.collectGarbage')
+    const loaded = await cdp.send('Runtime.getHeapUsage')
+    const heapDelta = loaded.usedSize - baseline.usedSize
+    assert(heapDelta < 50_000_000, 'Renderer JS heap grew by ' + heapDelta + ' bytes')
+    let rendererWorkingSets
+    if (process.platform === 'win32') {
+      const browserCdp = await browser.newBrowserCDPSession()
+      try {
+        const { processInfo } = await browserCdp.send('SystemInfo.getProcessInfo')
+        const ids = processInfo.filter(({ type }) => type === 'renderer').map(({ id }) => id)
+        assert(ids.length > 0 && ids.every(Number.isSafeInteger))
+        const command = 'Get-Process -Id ' + ids.join(',') +
+          ' | Select-Object Id,WorkingSet64,PeakWorkingSet64 | ConvertTo-Json -Compress'
+        rendererWorkingSets = JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-Command', command], {
+          encoding: 'utf8', windowsHide: true,
+        }))
+      } finally {
+        await browserCdp.detach()
+      }
+    }
+    console.log(JSON.stringify({ scenario: 'six-worker-history', nodes, heapDelta, rendererWorkingSets }))
+  } finally {
+    await page.close()
+  }
+}
+
 const server = createServer(async (request, response) => {
   try {
     const path = safeAsset(request.url ?? '/')
@@ -1633,7 +1701,9 @@ const browser = await chromium.launch({ executablePath: browserPath, headless: t
 try {
   const catalog = [plugin('omp', 'OMP'), plugin('claude', 'Claude Code'), plugin('codex', 'Codex')]
 
-  if (rightClickPasteOnly) {
+  if (headlessMemoryOnly) {
+    await verifyHeadlessMemory(browser, catalog)
+  } else if (rightClickPasteOnly) {
     await verifyRightClickPaste(browser, catalog)
   } else if (headlessImagesOnly) {
     await verifyHeadlessImages(browser, catalog)

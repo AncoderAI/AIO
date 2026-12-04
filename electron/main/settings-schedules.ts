@@ -3,7 +3,7 @@ import { isAbsolute } from 'node:path'
 import { BROWSER_PARTITION, HARNESS_IDS, INTERFACE_FONT_SCALES, type AppSettings } from '../../src/types/api'
 import { noopLogger, type Logger } from './logging'
 import type { JsonStateStore } from './store'
-import { isRecord, rejectUnknownKeys, requireBoolean, requireString, requireWebUrl } from './validation'
+import { isRecord, rejectUnknownKeys, requireBoolean, requireInteger, requireString, requireWebUrl } from './validation'
 
 export class SettingsService {
   constructor(
@@ -86,6 +86,12 @@ export class SettingsService {
         return value
       },
       onboardingCompleted: (value) => requireBoolean(value, 'onboardingCompleted'),
+      claudeMaxTurnOutputMiB: (value) => requireInteger(value, 'claudeMaxTurnOutputMiB', 0, 1_024),
+      claudeMaxConnections: (value) => requireInteger(value, 'claudeMaxConnections', 1, 32),
+      codexMaxRuntimes: (value) => requireInteger(value, 'codexMaxRuntimes', 1, 32),
+      headlessMaxActiveJobs: (value) => requireInteger(value, 'headlessMaxActiveJobs', 1, 128),
+      cliDiagnosticRetentionMiB: (value) => requireInteger(value, 'cliDiagnosticRetentionMiB', 1, 64),
+      codingHistoryRetentionSessions: (value) => requireInteger(value, 'codingHistoryRetentionSessions', 20, 5_000),
       ompDisabledProviders: (value) => {
         if (!Array.isArray(value) || value.length > 256) throw new TypeError('ompDisabledProviders must be a bounded array')
         return [...new Set(value.map((entry, index) => {

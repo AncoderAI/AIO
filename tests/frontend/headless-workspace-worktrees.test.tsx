@@ -5,8 +5,44 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
 import { I18nProvider } from '../../src/lib/i18n'
+import type { HeadlessJob, HeadlessStartOptions } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+it.each([undefined, 'bot'] as const)('opens PI from the %s headless menu and routes submissions to its worktree', async (role) => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
+  const create = vi.fn().mockResolvedValue({ id: 'pi-tree', projectId: 'pi-project', cwd: '/pi-tree', branch: 'pi-bot' })
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    headless: { run }, projects: { createAgentWorktree: create },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" legacy={(_visible, controls) => controls}
+      cliPlugins={[{ id: 'pi', name: 'PI', version: '1.0.0', installed: true, enabled: true, compatible: true, available: true, ready: true }]}
+    /></I18nProvider>))
+    const menu = container.querySelector<HTMLButtonElement>(`[data-testid="headless-new-${role ? 'bot' : 'runtime'}"] button`)!
+    await act(async () => menu.click())
+    const option = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+      .find((button) => button.textContent?.trim() === (role ? 'PI Bot' : 'PI'))!
+    await act(async () => option.click())
+    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'PI prompt')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.form!.requestSubmit())
+    expect(create).toHaveBeenCalledExactlyOnceWith('/source', { kind: 'headless', agent: 'pi', role })
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'pi', projectId: 'pi-project', cwd: '/pi-tree', prompt: 'PI prompt' })
+    expect(run.mock.calls[0][0].role).toBe(role)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -218,6 +254,136 @@ it('opens an editable composer within 400 ms and runs pending prompts in FIFO or
   } finally {
     act(() => root.unmount())
     container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('recovers a pre-worktree Bot prompt explicitly across a new grant while isolating project owners', async () => {
+  window.localStorage.clear()
+  const container = document.body.appendChild(document.createElement('div'))
+  let root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const firstGrant = deferred<{ projectId: string; cwd: string; branch: string }>()
+  const otherGrant = deferred<{ projectId: string; cwd: string; branch: string }>()
+  const restartedGrant = deferred<{ projectId: string; cwd: string; branch: string }>()
+  const create = vi.fn()
+    .mockReturnValueOnce(firstGrant.promise)
+    .mockReturnValueOnce(otherGrant.promise)
+    .mockReturnValueOnce(restartedGrant.promise)
+  const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
+  Object.defineProperty(window, 'prime', {
+    configurable: true,
+    value: { projects: { createAgentWorktree: create }, headless: { run } },
+  })
+  const render = async (projectId: string, cwd: string, branch: string) => act(async () => root.render(
+    <I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref} projectId={projectId} cwd={cwd} branch={branch} legacy={() => null} /></I18nProvider>,
+  ))
+  const openBot = async () => act(async () => ref.current!.openTab('claude', 'bot'))
+  const submit = async (text: string) => {
+    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.form!.requestSubmit())
+  }
+  try {
+    await render('source-owner', '/source', 'main')
+    await openBot()
+    await submit('queued before worktree grant')
+    expect(run).not.toHaveBeenCalled()
+    expect(window.localStorage.length).toBeGreaterThan(0)
+
+    act(() => root.unmount())
+    root = createRoot(container)
+    await render('different-owner', '/different', 'other')
+    await openBot()
+    expect(container.textContent).not.toContain('Pending input from this project and agent')
+
+    await render('source-owner', '/source', 'main')
+    await openBot()
+    expect(container.textContent).toContain('Pending input from this project and agent')
+    expect(container.textContent).toContain('Source: main · /source')
+    expect(run).not.toHaveBeenCalled()
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Recover pending Bot input: queued before worktree grant"]',
+    )!.click())
+    expect(run).not.toHaveBeenCalled()
+
+    await act(async () => restartedGrant.resolve({ projectId: 'new-grant', cwd: '/trees/new-grant', branch: 'bot/restarted' }))
+    expect(run).not.toHaveBeenCalled()
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Send queued message immediately: queued before worktree grant"]',
+    )!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+    expect(run.mock.calls[0][0]).toMatchObject({
+      projectId: 'new-grant', cwd: '/trees/new-grant', prompt: 'queued before worktree grant', role: 'bot',
+    })
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('does not expose an active Bot tab queue as recoverable until its source tab closes', async () => {
+  window.localStorage.clear()
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  let worktree = 0
+  const create = vi.fn(async () => ({
+    projectId: `grant-${++worktree}`, cwd: `/trees/${worktree}`, branch: `bot/${worktree}`,
+  }))
+  const cancel = vi.fn(async () => true)
+  const run = vi.fn(async (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => {
+    update?.({
+      id: 'running-job', pluginId: options.pluginId, role: 'bot', status: 'running', text: '',
+      botConversationId: 'official-source-conversation',
+    })
+    return { id: 'running-job', result: new Promise(() => {}), cancel }
+  })
+  Object.defineProperty(window, 'prime', {
+    configurable: true,
+    value: { projects: { createAgentWorktree: create }, headless: { run } },
+  })
+  const typeAndSend = async (text: string) => {
+    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.form!.requestSubmit())
+  }
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    await act(async () => ref.current!.openTab('claude', 'bot'))
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+    await typeAndSend('active task')
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    await typeAndSend('private queued follow-up')
+    expect(run).toHaveBeenCalledOnce()
+
+    await act(async () => {
+      ref.current!.openTab('claude', 'bot')
+      ref.current!.openTab('claude', 'bot')
+    })
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(3))
+    expect(container.textContent).not.toContain('Pending input from this project and agent')
+
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Cancel task and close Claude Code Bot 1"]',
+    )!.click())
+    expect(cancel).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(container.textContent).toContain('Pending input from this project and agent'))
+    expect(container.textContent).toContain('private queued follow-up')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
     Reflect.deleteProperty(window, 'prime')
   }
 })

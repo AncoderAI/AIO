@@ -173,7 +173,7 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     if (signal.aborted || result.status === 'cancelled') throw new GrokBuildRunError('Grok Build run cancelled.')
     if (result.status !== 'finished') throw new GrokBuildRunError(sdkExecutionFailure(stage, result.error))
     if (result.result && Buffer.byteLength(result.result) > MAX_REPLY_BYTES) throw new GrokBuildRunError('Grok Build reply exceeded the output limit.')
-    return { nativeId: agent.agentId, text: result.result ?? partial }
+    return { nativeId: agent.agentId, text: result.result ?? partial, finalText: result.result ?? '' }
   } catch (error) {
     // SDK errors may contain credentials or request headers.
     if (signal.aborted) throw new Error('Grok Build run cancelled.')

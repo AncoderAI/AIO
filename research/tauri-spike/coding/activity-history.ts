@@ -5,7 +5,7 @@ import { isRecord } from '../../../electron/main/validation'
 import type { CodingCliLaunchPathSummary } from './launch-ledger'
 import type { CodingCliActivityAgent, CodingCliActivityEntry, ProjectCodingCliActivity } from './activity-types'
 
-const MAX_CODING_HISTORY_BYTES = 24 * 1024 * 1024
+const MAX_CODING_HISTORY_READ_BYTES = 256 * 1024 * 1024
 const MAX_DIRECTORY_BYTES = BigInt(Number.MAX_SAFE_INTEGER)
 const DIRECTORY_SCAN_CACHE_MS = 5_000
 
@@ -51,7 +51,7 @@ function entryKey(agent: CodingCliActivityAgent, cwd: string): string {
 
 async function readStoredCodingHistory(file: string, info: Stats): Promise<Array<{ agent: 'codex' | 'claude'; cwd: string }>> {
   try {
-    if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_CODING_HISTORY_BYTES) return []
+    if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_CODING_HISTORY_READ_BYTES) return []
     const value: unknown = JSON.parse(await readFile(file, 'utf8'))
     if (!Array.isArray(value)) return []
     return value.flatMap((session) => {

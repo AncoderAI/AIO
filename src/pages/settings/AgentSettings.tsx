@@ -16,6 +16,15 @@ const APPROVAL_MODE_LABEL_KEYS: Record<OmpApprovalMode, MessageKey> = {
   'yolo': 'settings.agent.approvalMode.yolo',
 }
 
+const RESOURCE_FIELDS = [
+  { key: 'claudeMaxTurnOutputMiB', minimum: 0, maximum: 1024, label: 'settings.agent.resources.claudeOutput.label', description: 'settings.agent.resources.claudeOutput.description' },
+  { key: 'claudeMaxConnections', minimum: 1, maximum: 32, label: 'settings.agent.resources.claudeConnections.label', description: 'settings.agent.resources.claudeConnections.description' },
+  { key: 'codexMaxRuntimes', minimum: 1, maximum: 32, label: 'settings.agent.resources.codexRuntimes.label', description: 'settings.agent.resources.codexRuntimes.description' },
+  { key: 'headlessMaxActiveJobs', minimum: 1, maximum: 128, label: 'settings.agent.resources.headlessJobs.label', description: 'settings.agent.resources.headlessJobs.description' },
+  { key: 'cliDiagnosticRetentionMiB', minimum: 1, maximum: 64, label: 'settings.agent.resources.diagnostics.label', description: 'settings.agent.resources.diagnostics.description' },
+  { key: 'codingHistoryRetentionSessions', minimum: 20, maximum: 5000, label: 'settings.agent.resources.history.label', description: 'settings.agent.resources.history.description' },
+] as const
+
 export function AgentSettings({ settings, meta, onUpdate, onRefreshHarnesses }: SettingsMetaSectionProps) {
   const { t } = useI18n()
   const activeHarness = settings.activeHarness
@@ -97,6 +106,24 @@ export function AgentSettings({ settings, meta, onUpdate, onRefreshHarnesses }: 
         <h2>{t('settings.agent.transcript.title')}</h2>
         <SettingsToggle checked={settings.showReasoningSummaries} onChange={(showReasoningSummaries) => { void onUpdate({ showReasoningSummaries }) }} label={t('settings.agent.transcript.reasoning.label')} description={t('settings.agent.transcript.reasoning.description')} />
         <SettingsToggle checked={settings.showToolCalls} onChange={(showToolCalls) => { void onUpdate({ showToolCalls }) }} label={t('settings.agent.transcript.toolCalls.label')} description={t('settings.agent.transcript.toolCalls.description')} />
+      </section>
+      <section className="settings-group">
+        <h2>{t('settings.agent.resources.title')}</h2>
+        <p className="settings-group__description">{t('settings.agent.resources.description')}</p>
+        {RESOURCE_FIELDS.map((field) => <DraftSettingField
+          key={field.key}
+          id={`resource-limit-${field.key}`}
+          label={t(field.label)}
+          description={t(field.description)}
+          committedValue={String(settings[field.key])}
+          validate={(raw) => {
+            const value = Number(raw)
+            return /^\d+$/.test(raw.trim()) && Number.isSafeInteger(value) && value >= field.minimum && value <= field.maximum
+              ? '' : t('settings.agent.resources.invalid', { minimum: field.minimum, maximum: field.maximum })
+          }}
+          normalize={(raw) => String(Number(raw))}
+          onCommit={(raw) => onUpdate({ [field.key]: Number(raw) })}
+        />)}
       </section>
       <section className="settings-group">
         <h2>{t('settings.agent.shortcuts.title')}</h2>

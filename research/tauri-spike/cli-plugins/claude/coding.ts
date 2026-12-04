@@ -4,6 +4,8 @@ import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
+
+import { appendDiagnosticTail } from '../diagnostic-tail'
 import { safeChildEnvironment } from '../../../../electron/main/process-utils'
 import { isRecord } from '../../../../electron/main/validation'
 import { fileToolDetails, MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../src/lib/coding-activities'
@@ -22,6 +24,7 @@ const NATIVE_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/
 interface ClaudeMessage {
   type?: unknown
   subtype?: unknown
+  parent_tool_use_id?: unknown
   is_error?: unknown
   result?: unknown
   errors?: unknown
@@ -61,24 +64,27 @@ function validateTurn(turn: CodingTurn): void {
 
 async function commandArgs(turn: CodingTurn): Promise<string[]> {
   const { nativeId, model } = turn
-  const tools = 'Read,Glob,Grep,Edit,Write,Bash'
+  const bot = turn.role === 'bot'
+  const tools = bot ? 'Read,Glob,Grep,Edit,Write,Bash,Agent,Skill' : 'Read,Glob,Grep,Edit,Write,Bash'
   const args = [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
     '--include-partial-messages', '--verbose',
     '--permission-mode', 'bypassPermissions', '--permission-prompts', 'none',
-    '--safe-mode',
     '--tools', tools, '--allowedTools', tools,
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-    '--disable-slash-commands',
   ]
+  if (bot) args.push('--forward-subagent-text', '--settings', '{"hooks":{}}')
+  else args.push('--safe-mode', '--disable-slash-commands')
   if (model) args.push('--model', model)
-  const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
-  if (isAbsolute(configDir)) {
-    const settings = join(configDir, 'settings.json')
-    try {
-      if ((await stat(settings)).isFile()) args.push('--settings', settings)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  if (!bot) {
+    const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+    if (isAbsolute(configDir)) {
+      const settings = join(configDir, 'settings.json')
+      try {
+        if ((await stat(settings)).isFile()) args.push('--settings', settings)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
     }
   }
   if (nativeId) args.push('--resume', nativeId)
@@ -194,8 +200,9 @@ class ClaudeText {
 class ClaudeConnection {
   private readonly decoder = new StringDecoder('utf8')
   private pendingText = ''
-  private stderrText = ''
-  private stderrBytes = 0
+  private stderrTail: Buffer = Buffer.alloc(0)
+  private stdoutLimit = MAX_STDOUT_BYTES
+  private stderrLimit = MAX_STDERR_BYTES
   private stdoutBytes = 0
   private current?: ActiveTurn
   private _sessionId?: string
@@ -210,17 +217,14 @@ class ClaudeConnection {
   ) {
     child.stdout.on('data', (chunk: Buffer) => this.read(chunk))
     child.stderr.on('data', (chunk: Buffer) => {
-      this.stderrBytes += chunk.length
-      if (this.stderrBytes <= MAX_STDERR_BYTES) {
-        this.stderrText += chunk.toString('utf8', 0, Math.min(chunk.length, MAX_STDERR_BYTES - (this.stderrBytes - chunk.length)))
-      }
+      this.stderrTail = appendDiagnosticTail(this.stderrTail, chunk, this.stderrLimit)
     })
     child.stdin.on('error', (error) => this.fail(error))
     child.once('error', (error) => this.fail(error))
     child.once('close', (code, signal) => {
       this.closed = true
       this.fail(new Error('Claude Code exited (' + String(code ?? signal ?? 'unknown') + '): '
-        + (boundedError(this.stderrText) || 'no diagnostic output')))
+        + (boundedError(this.stderrTail.toString('utf8')) || 'no diagnostic output')))
     })
   }
 
@@ -255,7 +259,7 @@ class ClaudeConnection {
     return this.current ? summarizeCodingTask(this.current.turn.prompt) : undefined
   }
 
-  run(turn: CodingTurn): Promise<CodingReceipt> {
+  run(turn: CodingTurn, stdoutLimit = MAX_STDOUT_BYTES, stderrLimit = MAX_STDERR_BYTES): Promise<CodingReceipt> {
     validateTurn(turn)
     if (!this.alive) return Promise.reject(new Error('Claude Code connection is closed'))
     if (this.current) return Promise.reject(new Error('Claude Code connection already has a running turn'))
@@ -265,8 +269,9 @@ class ClaudeConnection {
     if (turn.signal.aborted) return Promise.reject(abortError())
     this.lastUsed = Date.now()
     this.stdoutBytes = 0
-    this.stderrBytes = 0
-    this.stderrText = ''
+    this.stdoutLimit = stdoutLimit
+    this.stderrLimit = stderrLimit
+    this.stderrTail = Buffer.alloc(0)
     turn.onProgress?.('waiting')
     const completion = new Promise<CodingReceipt>((resolveReceipt, reject) => {
       this.current = {
@@ -325,11 +330,15 @@ class ClaudeConnection {
   }
 
   private read(chunk: Buffer): void {
-    this.stdoutBytes += chunk.length
-    if (this.stdoutBytes > MAX_STDOUT_BYTES) return this.fail(new Error('Claude Code stdout exceeded 32 MiB'))
+    if (this.current && this.stdoutLimit > 0) this.stdoutBytes += chunk.length
+    if (this.current && this.stdoutLimit > 0 && this.stdoutBytes > this.stdoutLimit) {
+      this.fail(new Error('Claude Code stdout exceeded ' + (this.stdoutLimit / (1024 * 1024)) + ' MiB'))
+      return
+    }
     this.pendingText += this.decoder.write(chunk)
     if (Buffer.byteLength(this.pendingText) > MAX_LINE_BYTES && !this.pendingText.includes('\n')) {
-      return this.fail(new Error('Claude Code emitted an oversized JSONL frame'))
+      this.fail(new Error('Claude Code emitted an oversized JSONL frame'))
+      return
     }
     while (this.pendingText.includes('\n')) {
       const newline = this.pendingText.indexOf('\n')
@@ -344,6 +353,11 @@ class ClaudeConnection {
     if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw new Error('Claude Code emitted an oversized JSONL frame')
     const message = JSON.parse(line) as ClaudeMessage
     if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error('Claude Code emitted an invalid JSONL frame')
+    if (message.parent_tool_use_id !== undefined && message.parent_tool_use_id !== null
+      && typeof message.parent_tool_use_id !== 'string') {
+      throw new Error('Claude Code emitted an invalid parent tool use ID')
+    }
+    if (typeof message.parent_tool_use_id === 'string' && message.parent_tool_use_id) return
     if (typeof message.session_id === 'string') {
       if (!NATIVE_ID_PATTERN.test(message.session_id)) throw new Error('Claude Code emitted an invalid session ID')
       if (this._sessionId && this._sessionId !== message.session_id) throw new Error('Claude Code changed session identity')
@@ -408,10 +422,10 @@ class ClaudeConnection {
     active.turn.signal.removeEventListener('abort', this.cancel)
     this.lastUsed = Date.now()
     const text = active.output.finish(active.resultText ?? '')
-    const detail = active.resultError || boundedError(active.resultText ?? '') || boundedError(this.stderrText)
+    const detail = active.resultError || boundedError(active.resultText ?? '') || boundedError(this.stderrTail.toString('utf8'))
     if (active.resultFailed) active.reject(new Error('Claude Code turn failed: ' + (detail || 'unknown error')))
     else if (!this._sessionId) active.reject(new Error('Claude Code returned no session ID'))
-    else active.resolve({ nativeId: this._sessionId, text })
+    else active.resolve({ nativeId: this._sessionId, text, finalText: active.resultText ?? '' })
   }
 
   private rejectCurrent(error: unknown): void {
@@ -434,9 +448,15 @@ export interface ClaudeRunner {
   taskSummaries(): Map<number, { agent: 'claude'; summary: string }>
 }
 
-export function createClaudeRunner(options: { onLaunch?: CodingCliLaunchObserver } = {}): ClaudeRunner {
+export function createClaudeRunner(options: {
+  onLaunch?: CodingCliLaunchObserver
+  maxStdoutBytes?: number | (() => number)
+  maxStderrBytes?: number | (() => number)
+  maxConnections?: number | (() => number)
+} = {}): ClaudeRunner {
   const sessions = new Map<string, { connection: ClaudeConnection; timer: ReturnType<typeof setTimeout> }>()
   const active = new Set<ClaudeConnection>()
+  let starting = 0
   const retire = async (key: string): Promise<void> => {
     const entry = sessions.get(key)
     if (!entry) return
@@ -467,18 +487,28 @@ export function createClaudeRunner(options: { onLaunch?: CodingCliLaunchObserver
         }
       }
       if (!connection) {
+        const configured = options.maxConnections
+        const maxConnections = (typeof configured === 'function' ? configured() : configured) ?? MAX_CONNECTIONS
         const idle = [...sessions.entries()]
           .filter(([, entry]) => !entry.connection.busy)
           .sort((left, right) => left[1].connection.lastUsed - right[1].connection.lastUsed)
-        while (sessions.size + active.size >= MAX_CONNECTIONS && idle.length) await retire(idle.shift()![0])
-        if (sessions.size + active.size >= MAX_CONNECTIONS) {
+        while (sessions.size + active.size + starting >= maxConnections && idle.length) await retire(idle.shift()![0])
+        if (sessions.size + active.size + starting >= maxConnections) {
           throw new Error('All warm Claude Code connection slots are busy')
         }
-        connection = await ClaudeConnection.start(turn, options.onLaunch)
+        starting++
+        try { connection = await ClaudeConnection.start(turn, options.onLaunch) }
+        finally { starting-- }
       }
       active.add(connection)
       try {
-        const receipt = await connection.run(turn)
+        const stdout = options.maxStdoutBytes
+        const stderr = options.maxStderrBytes
+        const receipt = await connection.run(
+          turn,
+          (typeof stdout === 'function' ? stdout() : stdout) ?? MAX_STDOUT_BYTES,
+          (typeof stderr === 'function' ? stderr() : stderr) ?? MAX_STDERR_BYTES,
+        )
         keep(connection, receipt.nativeId)
         return receipt
       } catch (error) {

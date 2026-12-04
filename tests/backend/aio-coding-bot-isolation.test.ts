@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -17,7 +17,7 @@ describe('coding Bot session isolation', () => {
     const run = vi.fn(async (turn) => {
       expect(turn.environment).toEqual({ AIO_BOT_CAPABILITY: 'secret' })
       turn.onDelta('bot reply')
-      return { nativeId: 'bot-native', text: 'bot reply' }
+      return { nativeId: 'bot-native', text: 'bot reply', finalText: 'bot reply' }
     })
     const pool: CodingHeadlessRunnerPool = {
       run,
@@ -65,7 +65,7 @@ describe('coding Bot session isolation', () => {
     const cwd = join(directory, 'project')
     const other = join(directory, 'other')
     const file = join(directory, 'coding.json')
-    const run = vi.fn(async (turn) => ({ nativeId: turn.nativeId ?? 'native-history', text: 'Resumed' }))
+    const run = vi.fn(async (turn) => ({ nativeId: turn.nativeId ?? 'native-history', text: 'Resumed', finalText: 'Resumed' }))
     const make = () => new CodingCliService(file, async (path) => path, () => {},
       async () => process.execPath, { claude: run, codex: run })
     try {
@@ -73,7 +73,7 @@ describe('coding Bot session isolation', () => {
         { id: 'plain', provider: 'codex', cwd, status: 'idle', revision: 2, nativeId: 'native-private',
           messages: [{ role: 'user', text: 'Open history' }, { role: 'assistant', text: 'Prior result' }] },
         { id: 'bot', provider: 'claude', cwd, status: 'idle', revision: 2, role: 'bot',
-          messages: [{ role: 'user', text: 'You are the AIO Bot for this workspace.\nInternal help\n\nUser task:\nReview tests' }] },
+          messages: [{ role: 'user', text: 'You are the AIO Bot for this workspace.\nInternal help\nAIO Bot conversation ID: conversation-1\n\nUser task:\nReview tests' }] },
         { id: 'other', provider: 'claude', cwd: other, status: 'idle', revision: 2,
           messages: [{ role: 'user', text: 'Other project' }] },
       ]))
@@ -81,7 +81,7 @@ describe('coding Bot session isolation', () => {
       const ownsCwd = async (path: string) => path === cwd
       const history = await reopened.listHeadlessHistory('project-1', ownsCwd)
       expect(history.map(({ id }) => id)).toEqual(['coding:bot', 'coding:plain'])
-      expect(history[0]).toMatchObject({ pluginId: 'claude', role: 'bot', title: 'Review tests' })
+      expect(history[0]).toMatchObject({ pluginId: 'claude', role: 'bot', title: 'Review tests', botConversationId: 'conversation-1' })
       expect(history[0]).not.toHaveProperty('resume')
       expect(history[1]).toMatchObject({ pluginId: 'codex', resume: 'plain' })
       await expect(reopened.readHeadlessHistory('project-1', 'other', ownsCwd)).resolves.toBeNull()
@@ -94,6 +94,55 @@ describe('coding Bot session isolation', () => {
       await vi.waitFor(() => expect(run).toHaveBeenCalledWith(expect.objectContaining({ nativeId: 'native-private' })))
       await reopened.stopAll()
     } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('compacts old sessions and messages instead of rejecting new long-running history', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-coding-retention-'))
+    const cwd = join(directory, 'project')
+    const file = join(directory, 'coding.json')
+    const oldSessions = Array.from({ length: 201 }, (_, index) => ({
+      id: `old-${index}`,
+      provider: 'claude',
+      cwd,
+      status: 'idle',
+      revision: 1,
+      nativeId: `native-${index}`,
+      messages: [{ role: 'user', text: `Prompt ${index}` }, { role: 'assistant', text: 'Done' }],
+    }))
+    oldSessions[200].messages = [
+      { role: 'user', text: 'Original prompt' },
+      ...Array.from({ length: 10_000 }, (_, index) => ({ role: index % 2 ? 'assistant' : 'user', text: `Message ${index}` })),
+    ]
+    const run = vi.fn(async (turn) => ({ nativeId: turn.nativeId ?? 'native-new', text: 'Resumed', finalText: 'Resumed' }))
+    let service: CodingCliService | undefined
+    try {
+      await writeFile(file, JSON.stringify(oldSessions))
+      const created = new CodingCliService(file, async () => cwd, () => {}, async () => process.execPath, { claude: run, codex: run })
+      service = created
+      const restored = await created.list(cwd)
+      expect(restored).toHaveLength(200)
+      expect(restored.some(({ id }) => id === 'old-0')).toBe(false)
+      expect(restored.find(({ id }) => id === 'old-200')?.messages).toHaveLength(10_000)
+      const summaries = await created.listSummaries(cwd, 'claude')
+      expect(summaries).toHaveLength(201)
+      expect(summaries.at(-1)?.id).toBe('old-0')
+      const latestPage = await created.readHeadlessHistory('project-1', 'old-200', async () => true)
+      expect(latestPage?.messages).toHaveLength(200)
+      expect(latestPage?.olderCursor).toBeTruthy()
+      const olderPage = await created.readHeadlessHistory('project-1', 'old-200', async () => true, latestPage?.olderCursor)
+      expect(olderPage?.messages).toHaveLength(200)
+      await expect(created.read(cwd, 'old-0')).resolves.toMatchObject({ id: 'old-0' })
+
+      await created.send({ cwd, provider: 'claude', sessionId: 'old-200', prompt: 'Continue' })
+      await vi.waitFor(async () => expect((await created.read(cwd, 'old-200')).status).toBe('idle'))
+      const saved = JSON.parse(await readFile(file, 'utf8')) as CodingSession[]
+      expect(saved).toHaveLength(200)
+      expect(saved.find(({ id }) => id === 'old-200')?.messages).toHaveLength(10_000)
+      expect(saved.find(({ id }) => id === 'old-200')?.messages[0]?.text).toBe('Original prompt')
+    } finally {
+      await service?.stopAll()
       await rm(directory, { recursive: true, force: true })
     }
   })

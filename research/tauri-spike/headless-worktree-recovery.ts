@@ -12,6 +12,7 @@ export interface PendingHeadlessWorktreeTurn {
   cwd: string
   pluginId: HeadlessProvider
   role?: 'bot'
+  botConversationId?: string
   prompt: string
   model?: string
   images?: PromptImage[]
@@ -36,7 +37,7 @@ function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
     || typeof value.worktreeId !== 'string'
     || typeof value.projectId !== 'string'
     || typeof value.cwd !== 'string' || !isAbsolute(value.cwd)
-    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex' && value.pluginId !== 'grok-build')
+    || (value.pluginId !== 'omp' && value.pluginId !== 'claude' && value.pluginId !== 'codex' && value.pluginId !== 'grok-build' && value.pluginId !== 'pi')
     || (value.role !== undefined && value.role !== 'bot')
     || typeof value.prompt !== 'string' || !value.prompt
     || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
@@ -47,6 +48,7 @@ function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
     cwd: value.cwd,
     pluginId: value.pluginId,
     role: value.role,
+    botConversationId: typeof value.botConversationId === 'string' ? value.botConversationId : undefined,
     prompt: value.prompt,
     model: typeof value.model === 'string' ? value.model : undefined,
     images,
@@ -60,6 +62,7 @@ function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
 
 export class HeadlessWorktreeRecovery {
   private state: RecoveryState = { version: 1, pending: [] }
+  private readonly interruptedBots = new Set<string>()
   private loaded?: Promise<void>
   private writes = Promise.resolve()
 
@@ -70,6 +73,11 @@ export class HeadlessWorktreeRecovery {
       const parsed: unknown = JSON.parse(text)
       if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.pending)) return
       this.state = { version: 1, pending: parsed.pending.map(parsePending).filter((item): item is PendingHeadlessWorktreeTurn => Boolean(item)) }
+      for (const turn of this.state.pending) {
+        if (turn.role !== 'bot' || turn.completed) continue
+        this.interruptedBots.add(turn.worktreeId)
+        turn.lastError ??= 'AIO stopped before confirming this Bot turn. Review the session and its named tasks before continuing.'
+      }
     }, (error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error
     })
@@ -78,7 +86,7 @@ export class HeadlessWorktreeRecovery {
 
   private async persist(): Promise<void> {
     const text = `${JSON.stringify(this.state, null, 2)}\n`
-    this.writes = this.writes.then(async () => {
+    this.writes = this.writes.catch(() => undefined).then(async () => {
       await mkdir(dirname(this.statePath), { recursive: true })
       const temporary = `${this.statePath}.${randomUUID()}.tmp`
       await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })
@@ -90,7 +98,10 @@ export class HeadlessWorktreeRecovery {
   async checkpoint(record: AgentWorktreeRecord, options: HeadlessStartOptions): Promise<PendingHeadlessWorktreeTurn> {
     await this.load()
     const existing = this.state.pending.find((item) => item.worktreeId === record.id)
-    if (existing) throw new Error('This session worktree already has a pending background turn')
+    const replacingInterrupted = existing && options.role === 'bot' && options.pluginId === existing.pluginId
+      && this.interruptedBots.has(record.id) && (options.resume && options.resume === existing.resume
+        || options.botConversationId && options.botConversationId === existing.botConversationId)
+    if (existing && !replacingInterrupted) throw new Error('This session worktree already has a pending background turn')
     const now = new Date().toISOString()
     const pending: PendingHeadlessWorktreeTurn = {
       worktreeId: record.id,
@@ -98,6 +109,7 @@ export class HeadlessWorktreeRecovery {
       cwd: record.cwd,
       pluginId: options.pluginId,
       role: options.role,
+      botConversationId: options.botConversationId,
       prompt: options.prompt,
       model: options.model,
       images: options.images,
@@ -105,8 +117,18 @@ export class HeadlessWorktreeRecovery {
       createdAt: now,
       updatedAt: now,
     }
-    this.state.pending.push(pending)
-    await this.persist()
+    this.interruptedBots.delete(record.id)
+    if (existing) this.state.pending.splice(this.state.pending.indexOf(existing), 1, pending)
+    else this.state.pending.push(pending)
+    try { await this.persist() }
+    catch (error) {
+      const index = this.state.pending.indexOf(pending)
+      if (existing) {
+        this.state.pending.splice(index, 1, existing)
+        this.interruptedBots.add(record.id)
+      } else this.state.pending.splice(index, 1)
+      throw error
+    }
     return { ...pending }
   }
 

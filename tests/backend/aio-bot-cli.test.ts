@@ -37,6 +37,72 @@ describe('AIO Bot CLI', () => {
     expect(() => createBotClient({ AIO_BOT_API_URL: 'https://example.test', AIO_BOT_CAPABILITY: 'fixture' })).toThrow('Invalid AIO Bot control address')
   })
 
+  it('exposes persistent named child tasks through the script client', async () => {
+    const fetchMock = vi.fn<(url: URL, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json({ task: 'settings-fix', status: 'running', generation: 1 }))
+      .mockResolvedValueOnce(Response.json({ task: 'settings-fix', status: 'idle', generation: 1, lastResult: 'fixed' }))
+      .mockResolvedValueOnce(Response.json({ task: 'settings-fix', status: 'running', generation: 2 }))
+      .mockResolvedValueOnce(Response.json({ task: 'settings-fix', status: 'idle', generation: 2, lastResult: 'tested' }))
+      .mockResolvedValueOnce(Response.json({ tasks: [{ task: 'settings-fix', agent: 'codex' }] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const bot = createBotClient({ AIO_BOT_API_URL: 'http://127.0.0.1:12345', AIO_BOT_CAPABILITY: 'fixture' })
+
+    await bot.startTask({ task: 'settings-fix', agent: 'codex', model: 'gpt-5.6-codex', prompt: 'Fix saving.' })
+    await bot.continueTask({ task: 'settings-fix', prompt: 'Add regression coverage.' })
+    await expect(bot.listTasks()).resolves.toEqual({ tasks: [{ task: 'settings-fix', agent: 'codex' }] })
+
+    expect(fetchMock.mock.calls.map(([url]) => url.pathname)).toEqual([
+      '/v1/tasks', '/v1/tasks/settings-fix', '/v1/tasks/settings-fix/input', '/v1/tasks/settings-fix', '/v1/tasks',
+    ])
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1].body))).toEqual({
+      task: 'settings-fix', agent: 'codex', model: 'gpt-5.6-codex', prompt: 'Fix saving.',
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls[2]![1].body))).toEqual({ prompt: 'Add regression coverage.' })
+    await expect(bot.continueTask({ task: 'settings-fix', prompt: '' })).rejects.toThrow(/requires a prompt/)
+    await expect(bot.continueTask('../foreign', 'test')).rejects.toThrow(/valid task name/)
+  })
+
+  it('parses named child task lifecycle commands', () => {
+    expect(parseBotCliArgs(['task-list', '--json'])).toEqual({ command: 'task-list', args: {}, json: true })
+    expect(parseBotCliArgs(['task-start', 'settings-fix', 'claude', 'Fix', 'saving.', '--model', 'sonnet'])).toEqual({
+      command: 'task-start',
+      args: { task: 'settings-fix', agent: 'claude', prompt: 'Fix saving.', model: 'sonnet' },
+      json: false,
+    })
+    expect(parseBotCliArgs(['task-start', 'settings-fix', 'omp', '--stdin', '--json'])).toEqual({
+      command: 'task-start', args: { task: 'settings-fix', agent: 'omp', stdin: true }, json: true,
+    })
+    expect(parseBotCliArgs(['task-continue', 'settings-fix', '--stdin'])).toEqual({
+      command: 'task-continue', args: { task: 'settings-fix', stdin: true }, json: false,
+    })
+    expect(() => parseBotCliArgs(['task-start', '../other', 'codex', 'Fix it'])).toThrow(/task name/)
+    expect(() => parseBotCliArgs(['task-continue', 'settings-fix'])).toThrow(/prompt/)
+  })
+
+  it('routes named child task CLI requests to the persistent task API', async () => {
+    const fetchMock = vi.fn<(url: URL, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json({ task: 'settings-fix', status: 'running', generation: 1 }))
+      .mockResolvedValueOnce(Response.json({ task: 'settings-fix', status: 'idle', generation: 1 }))
+      .mockResolvedValueOnce(Response.json({ task: 'settings-fix', status: 'running', generation: 2 }))
+      .mockResolvedValueOnce(Response.json({ task: 'settings-fix', status: 'idle', generation: 2 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const start = parseBotCliArgs(['task-start', 'settings-fix', 'grok-build', '--stdin'])
+    if ('help' in start) throw new Error('Unexpected help')
+    delete start.args.stdin
+    start.args.prompt = 'Inspect state.\nImplement the fix.'
+    await requestBotControl('http://127.0.0.1:12345', 'secret', start)
+    const continuation = parseBotCliArgs(['task-continue', 'settings-fix', 'Add', 'tests'])
+    if ('help' in continuation) throw new Error('Unexpected help')
+    await requestBotControl('http://127.0.0.1:12345', 'secret', continuation)
+
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('http://127.0.0.1:12345/v1/tasks')
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1].body))).toEqual({
+      task: 'settings-fix', agent: 'grok-build', prompt: 'Inspect state.\nImplement the fix.',
+    })
+    expect(String(fetchMock.mock.calls[2]![0])).toBe('http://127.0.0.1:12345/v1/tasks/settings-fix/input')
+    expect(JSON.parse(String(fetchMock.mock.calls[2]![1].body))).toEqual({ prompt: 'Add tests' })
+  })
+
   it('parses queue commands and rejects invalid batch ids and wait bounds', () => {
     expect(parseBotCliArgs(['queue-start', 'batch-1', 'tasks.json', '--json'])).toEqual({
       command: 'queue-start', args: { batchId: 'batch-1', manifestPath: 'tasks.json' }, json: true,

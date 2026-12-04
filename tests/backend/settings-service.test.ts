@@ -45,6 +45,12 @@ describe('SettingsService.update', () => {
       ompDisabledModels: ['anthropic/claude-sonnet-4'],
       activeHarness: 'omp',
       ompApprovalMode: 'always-ask',
+      claudeMaxTurnOutputMiB: 512,
+      claudeMaxConnections: 8,
+      codexMaxRuntimes: 10,
+      headlessMaxActiveJobs: 24,
+      cliDiagnosticRetentionMiB: 4,
+      codingHistoryRetentionSessions: 500,
     })
     expect(next).toMatchObject({
       theme: 'dark', locale: 'zh-CN', interfaceFontScale: 105, sidebarOpen: false, inspectorOpen: true, showFileChangesPopup: false, keepRunningInBackground: true, launchAtLogin: true, terminalOpen: true,
@@ -55,6 +61,9 @@ describe('SettingsService.update', () => {
       telemetry: false, askUserEnabled: false, ompDisabledProviders: ['anthropic'],
       ompDisabledModels: ['anthropic/claude-sonnet-4'],
       activeHarness: 'omp', ompApprovalMode: 'always-ask',
+      claudeMaxTurnOutputMiB: 512, claudeMaxConnections: 8, codexMaxRuntimes: 10,
+      headlessMaxActiveJobs: 24, cliDiagnosticRetentionMiB: 4,
+      codingHistoryRetentionSessions: 500,
     })
     expect(service.get()).toEqual(next)
   })
@@ -93,6 +102,12 @@ describe('SettingsService.update', () => {
     await expect(service.update({ ompDisabledModels: ['missing-slash'] })).rejects.toThrow(/model key/)
     await expect(service.update({ activeHarness: 'codex' })).rejects.toThrow(/Invalid harness/)
     await expect(service.update({ ompApprovalMode: 'sudo' })).rejects.toThrow(/Invalid OMP approval mode/)
+    await expect(service.update({ claudeMaxTurnOutputMiB: 1_025 })).rejects.toThrow(/integer from 0 to 1024/)
+    await expect(service.update({ claudeMaxConnections: 0 })).rejects.toThrow(/integer from 1 to 32/)
+    await expect(service.update({ codexMaxRuntimes: 1.5 })).rejects.toThrow(/integer/)
+    await expect(service.update({ headlessMaxActiveJobs: 129 })).rejects.toThrow(/integer from 1 to 128/)
+    await expect(service.update({ cliDiagnosticRetentionMiB: 65 })).rejects.toThrow(/integer from 1 to 64/)
+    await expect(service.update({ codingHistoryRetentionSessions: 19 })).rejects.toThrow(/integer from 20 to 5000/)
     expect(service.get()).toEqual(before)
   })
 

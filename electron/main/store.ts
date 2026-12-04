@@ -156,6 +156,12 @@ export function defaultSettings(): AppSettings {
     activeHarness: 'omp',
     ompApprovalMode: 'inherit',
     onboardingCompleted: false,
+    claudeMaxTurnOutputMiB: 256,
+    claudeMaxConnections: 4,
+    codexMaxRuntimes: 6,
+    headlessMaxActiveJobs: 32,
+    cliDiagnosticRetentionMiB: 1,
+    codingHistoryRetentionSessions: 200,
   }
 }
 
@@ -171,6 +177,10 @@ function parseHarness(value: unknown, preHarnessState: boolean): HarnessId | nul
 
 function validDate(value: unknown): value is string {
   return typeof value === 'string' && Number.isFinite(Date.parse(value))
+}
+
+function boundedInteger(value: unknown, minimum: number, maximum: number, fallback: number): number {
+  return Number.isSafeInteger(value) && Number(value) >= minimum && Number(value) <= maximum ? Number(value) : fallback
 }
 
 function parseProject(value: unknown, preHarnessState: boolean): PersistedProject | null {
@@ -255,6 +265,12 @@ function parseSettings(value: unknown, legacyState = false): AppSettings {
     activeHarness,
     ompApprovalMode: value.ompApprovalMode === 'inherit' || value.ompApprovalMode === 'always-ask' || value.ompApprovalMode === 'write' || value.ompApprovalMode === 'yolo' ? value.ompApprovalMode : defaults.ompApprovalMode,
     onboardingCompleted: typeof value.onboardingCompleted === 'boolean' ? value.onboardingCompleted : defaults.onboardingCompleted,
+    claudeMaxTurnOutputMiB: boundedInteger(value.claudeMaxTurnOutputMiB, 0, 1_024, defaults.claudeMaxTurnOutputMiB),
+    claudeMaxConnections: boundedInteger(value.claudeMaxConnections, 1, 32, defaults.claudeMaxConnections),
+    codexMaxRuntimes: boundedInteger(value.codexMaxRuntimes, 1, 32, defaults.codexMaxRuntimes),
+    headlessMaxActiveJobs: boundedInteger(value.headlessMaxActiveJobs, 1, 128, defaults.headlessMaxActiveJobs),
+    cliDiagnosticRetentionMiB: boundedInteger(value.cliDiagnosticRetentionMiB, 1, 64, defaults.cliDiagnosticRetentionMiB),
+    codingHistoryRetentionSessions: boundedInteger(value.codingHistoryRetentionSessions, 20, 5_000, defaults.codingHistoryRetentionSessions),
   }
 }
 

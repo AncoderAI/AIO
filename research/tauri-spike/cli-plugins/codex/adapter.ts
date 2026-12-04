@@ -1,6 +1,7 @@
 import { isAbsolute, join } from 'node:path'
 
 import { bracketedSubmission, codingCliExecutableCandidates, type CodingCliAdapter } from '../adapter'
+import { codingCliResourceLimits } from '../resource-limits'
 
 const withInteractiveConfig = (args: readonly string[]) => ['--sandbox', 'danger-full-access', '--ask-for-approval', 'never', '-c', 'disable_paste_burst=true', ...args]
 const systemPromptArgs = (prompt: string) => ['-c', `developer_instructions=${JSON.stringify(prompt)}`]
@@ -24,7 +25,11 @@ export const codexAdapter: CodingCliAdapter = {
       return candidates
     },
     async createRunner(onLaunch) {
-      return (await import('./coding')).createCodexRunner({ onLaunch })
+      return (await import('./coding')).createCodexRunner({
+        onLaunch,
+        maxRuntimes: () => codingCliResourceLimits().codexMaxRuntimes,
+        maxStderrBytes: () => codingCliResourceLimits().cliDiagnosticRetentionMiB * 1024 * 1024,
+      })
     },
   },
   executable: {
