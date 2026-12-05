@@ -89,7 +89,7 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => admitted.resolve())
     for (const [index, next] of ['second PI message', 'third PI message'].entries()) {
       await act(async () => pending.get(`job-pi-${index}`)!.result.resolve({
-        id: `job-pi-${index}`, pluginId: 'pi', role: 'bot', status: 'completed', text: 'reply', resume: 'pi-resume',
+        id: `job-pi-${index}`, pluginId: 'pi', role: 'bot', status: 'idle', text: 'reply', resume: 'pi-resume',
       }))
       expect(run).toHaveBeenCalledTimes(index + 2)
       expect(run.mock.calls[index + 1][0]).toMatchObject({ pluginId: 'pi', role: 'bot', prompt: next, resume: 'pi-resume' })

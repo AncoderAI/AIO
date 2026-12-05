@@ -584,6 +584,11 @@ export class RpcRuntime {
       this.activeSubagentTools.add(raw.toolCallId)
     }
     if (raw.type === 'agent_end' && raw.isTerminal === undefined && this.activeSubagentTools.size > 0) return
+    // OMP marks an idle scheduling boundary as non-terminal while an async
+    // result is still expected to wake the session. The adapter hides that
+    // boundary from renderer consumers, but the runtime must retain it so a
+    // get_state poll cannot turn the temporary idle snapshot into completion.
+    if (raw.type === 'agent_end' && raw.isTerminal === false) this.continuationPending = true
     const value = this.adapter.normalizeEvent(raw)
     if (!value) return
     if (value.type === 'tool_execution_end' && typeof value.toolCallId === 'string') this.activeSubagentTools.delete(value.toolCallId)

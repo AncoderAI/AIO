@@ -190,7 +190,9 @@ export class HeadlessService {
           if (botConversationId && job.resume) {
             await this.dependencies.bindBotConversation?.(options.pluginId, job.resume, options.projectId, cwd, botConversationId)
           }
-          job.status = outcome.kind === 'success' ? 'completed' : outcome.kind === 'cancelled' ? 'cancelled' : 'failed'
+          job.status = outcome.kind === 'success'
+            ? job.role === 'bot' ? 'idle' : 'completed'
+            : outcome.kind === 'cancelled' ? 'cancelled' : 'failed'
           if (job.status === 'failed') job.error = outcome.message ?? `OMP ended with ${outcome.kind}`
           this.active.delete(job.id)
           this.ompJobs.delete(receipt.runtime.runtimeId)
@@ -261,7 +263,7 @@ export class HeadlessService {
     job.activities = assistant?.activities
     this.replaceText(job, assistant?.text ?? '')
     job.resume = session.id
-    if (session.status === 'idle') job.status = 'completed'
+    if (session.status === 'idle') job.status = job.role === 'bot' ? 'idle' : 'completed'
     else if (session.status === 'failed') { job.status = 'failed'; job.error = session.error ?? 'Coding CLI task failed' }
     else if (session.status === 'cancelled') job.status = 'cancelled'
     if (job.status !== 'running') {

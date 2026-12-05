@@ -914,7 +914,8 @@ export interface HeadlessJob {
   pluginId: HeadlessProvider
   projectId?: string
   cwd?: string
-  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  /** Bot turns settle to idle so the host does not infer that the Bot's overall task is complete. */
+  status: 'running' | 'idle' | 'completed' | 'failed' | 'cancelled'
   text: string
   /** Number of leading characters omitted from the bounded live-text window. */
   textStartOffset?: number

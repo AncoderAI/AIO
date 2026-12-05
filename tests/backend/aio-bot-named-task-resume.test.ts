@@ -242,7 +242,7 @@ describe('named Bot task continuation', () => {
         prompt: JSON.stringify({ roots: roots.get(provider) }),
         ...(mainResumes.get(provider) ? { resume: mainResumes.get(provider) } : {}),
       })
-      await vi.waitFor(() => expect(headless.get(started.id)).toMatchObject({ status: 'completed' }), { timeout: 20_000 })
+      await vi.waitFor(() => expect(headless.get(started.id)).toMatchObject({ status: 'idle' }), { timeout: 20_000 })
       const completed = headless.get(started.id)
       mainResumes.set(provider, completed.resume!)
       const previousConversation = mainConversations.get(provider)

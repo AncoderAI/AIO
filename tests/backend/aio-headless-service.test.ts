@@ -247,6 +247,33 @@ describe('headless coding CLI service', () => {
     await vi.waitFor(() => expect(service.get(job.id)).toMatchObject({ status: 'completed', text: 'live answer' }))
   })
 
+  it('settles a successful OMP Bot turn as idle without declaring its overall task complete', async () => {
+    const runtime: RuntimeInfo = {
+      runtimeId: 'omp-bot-runtime', harness: 'omp', cwd: '/project', sessionFile: '/sessions/bot.jsonl', isStreaming: true,
+    }
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/omp',
+      startCoding: vi.fn(),
+      cancelCoding: vi.fn(),
+      startOmp: async () => ({
+        runtime,
+        done: Promise.resolve({
+          outcome: { kind: 'success' as const, runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
+          text: 'progress update',
+        }),
+      }),
+      cancelOmp: vi.fn(),
+      prepareBot: vi.fn(async () => ({ id: 'bot-scope', environment: {}, systemPrompt: 'Bot instructions' })),
+      closeBot: vi.fn(async () => undefined),
+      publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'omp', projectId: 'project-1', cwd: '/project', prompt: 'task', role: 'bot' })
+    await vi.waitFor(() => expect(service.get(job.id)).toMatchObject({
+      role: 'bot', status: 'idle', text: 'progress update', resume: '/sessions/bot.jsonl',
+    }))
+  })
+
   it('rejects concurrent work against the same native resume identity', async () => {
     let finish!: (session: CodingSession) => void
     let markAdmitted!: () => void
@@ -339,7 +366,7 @@ describe('headless coding CLI service', () => {
       messages: [{ role: 'user', text: 'coordinate workers' }, { role: 'assistant', text: 'done' }],
     })
     await vi.waitFor(() => expect(closeBot).toHaveBeenCalledWith('bot-scope'))
-    expect(service.get(job.id)).toMatchObject({ role: 'bot', status: 'completed', text: 'done' })
+    expect(service.get(job.id)).toMatchObject({ role: 'bot', status: 'idle', text: 'done' })
   })
 
   it('routes interleaved Bot conversations and agents to their own native sessions exactly once', async () => {

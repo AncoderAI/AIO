@@ -482,7 +482,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         job: final,
         processing: false,
         pendingDelivery: undefined,
-        queuePaused: current.queuePaused || final.status !== 'completed',
+        queuePaused: current.queuePaused || (final.status !== 'completed' && final.status !== 'idle'),
         resume: final.resume ?? current.resume,
         botConversationId: final.botConversationId ?? current.botConversationId,
         error: final.status === 'failed' ? final.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed) : undefined,

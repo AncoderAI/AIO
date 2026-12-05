@@ -185,7 +185,7 @@ describe('PI RPC adapter', () => {
           job = await bridge.request<HeadlessJob>('headless:get', job.id)
           if (job.status === 'running') throw new Error('Waiting for PI response')
         }, { timeout: 10_000 })
-        expect(job).toMatchObject({ status: 'completed', cwd: worktree.cwd })
+        expect(job).toMatchObject({ status: 'idle', cwd: worktree.cwd })
         return job
       }
       const first = await send(service, 'pi-marker-first')

@@ -1148,12 +1148,19 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     },
     closeBot: (id) => context.botControl?.close(id) ?? Promise.resolve(),
     publish: (job: HeadlessJob) => {
+      if (job.status === 'idle' && job.role === 'bot' && job.projectId) {
+        const projectId = job.projectId
+        const settling = headlessRecovery.clearProject(projectId)
+          .catch((error) => diagnostic(`[workbench-service] clear idle Bot checkpoint: ${errorMessage(error)}`))
+          .finally(() => { settlingWorktreeProjects.delete(projectId) })
+        settlingWorktreeProjects.set(projectId, settling)
+      }
       emit({ event: 'headless:event', payload: job })
       if (job.status === 'running' && job.projectId && job.resume) {
         void headlessRecovery.updateResume(job.projectId, job.resume)
           .catch((error) => diagnostic(`[workbench-service] checkpoint headless resume: ${errorMessage(error)}`))
       }
-      if (job.status === 'completed' && job.projectId) {
+      if (job.status === 'completed' && job.role !== 'bot' && job.projectId) {
         const projectId = job.projectId
         const settling = headlessRecovery.markCompleted(projectId)
           .then(() => deliverCompletedHeadlessWorktree(job))
