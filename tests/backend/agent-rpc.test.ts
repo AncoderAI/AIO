@@ -11,6 +11,7 @@ import { MAX_RPC_WRITE_FRAME_BYTES, rpcRequestFrameBytes } from '../../electron/
 import { RpcRuntime } from '../../electron/main/agent-rpc/runtime'
 import { FramedRpcTransport } from '../../electron/main/agent-rpc/transport'
 import type { RpcObject } from '../../electron/main/agent-rpc/types'
+import { OmpHeadlessExecution } from '../../research/tauri-spike/cli-plugins/omp/headless'
 import type { RuntimeInfo } from '../../src/types/api'
 import { waitUntil } from '../helpers/wait'
 
@@ -67,6 +68,8 @@ input.on('line', (line) => {
     send({ id: command.id, type: 'response', command: 'get_session_stats', success: true, data: { contextUsage: { tokens: 25000, contextWindow: 100000, percent: 25 } } })
   } else if (command.type === 'prompt') {
     send(${promptResponse})
+  } else if (command.type === 'get_last_assistant_text') {
+    send({ id: command.id, type: 'response', command: 'get_last_assistant_text', success: true, data: { text: 'Image received' } })
   } else if (command.type === 'abort') {
     send({ id: command.id, type: 'response', command: 'abort', success: true })
   } else if (command.type === 'set_service_tier') {
@@ -85,6 +88,24 @@ function managerFor(executable: string): AgentRpcManager {
   managers.push(manager)
   return manager
 }
+
+it.each(['Read this image', '[Attached image]'])('sends an OMP attachment over RPC with prompt %s', async (message) => {
+  const images = [{ type: 'image' as const, mimeType: 'image/png', data: 'iVBORw0KGgo=' }]
+  const fake = fakeAgent(`{
+    id: command.id, type: 'response', command: 'prompt',
+    success: require('node:util').isDeepStrictEqual(
+      { message: command.message, images: command.images }, ${JSON.stringify({ message, images })}
+    ),
+    error: 'Unexpected image prompt payload'
+  }`)
+  const manager = managerFor(fake.executable)
+  const execution = new OmpHeadlessExecution({
+    agents: manager, smoke: false, requireSessionPath: async (path) => path, publishText: () => {},
+  })
+
+  const receipt = await execution.start(fake.cwd, message, images)
+  await expect(receipt.done).resolves.toMatchObject({ outcome: { kind: 'success' }, text: 'Image received' })
+})
 
 const processExists = (pid: number): boolean => {
   try { process.kill(pid, 0); return true } catch { return false }
