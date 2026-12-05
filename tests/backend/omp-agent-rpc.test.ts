@@ -258,6 +258,13 @@ describe('OMP RPC adapter argv', () => {
     expect(() => OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, appendSystemPromptPath: '--evil' })).toThrow('Invalid append-system-prompt path')
   })
 
+  it('adds a validated per-process config overlay', () => {
+    expect(OMP_RPC_ADAPTER.buildStartArgs(baseInput)).not.toContain('--config')
+    const args = OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, configOverlayPath: '/app/omp-bot-config.yml' })
+    expect(args.slice(-2)).toEqual(['--config', '/app/omp-bot-config.yml'])
+    expect(() => OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, configOverlayPath: '--evil' })).toThrow('Invalid config overlay path')
+  })
+
   it('forwards the scoped app extensions', () => {
     const environment = {
       PRIME_WORK_BROWSER_SKILL_PATH: '/skills/browser.md',

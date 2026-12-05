@@ -66,6 +66,7 @@ export interface ContinueNamedBotTaskOptions {
 
 const TASK_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const MAX_RESULT_BYTES = 1024 * 1024
+const MAX_WAIT_MS = 24 * 60 * 60_000
 
 function limitedResult(text: string): string {
   if (Buffer.byteLength(text) <= MAX_RESULT_BYTES) return text
@@ -142,6 +143,7 @@ export class NamedBotTaskService {
   private loaded?: Promise<void>
   private writes = Promise.resolve()
   private readonly active = new Map<string, AbortController>()
+  private readonly waiters = new Map<string, Set<() => void>>()
   private readonly admissions = new Map<Promise<void>, () => string | undefined>()
   private readonly turns = new Map<Promise<NamedBotTaskSummary>, string | undefined>()
 
@@ -164,6 +166,36 @@ export class NamedBotTaskService {
     const result = task ? summary(task) : undefined
     if (result) await this.writes
     return result
+  }
+
+  async wait(ownerId: string, taskName: string, generation: number, waitMs: number, signal?: AbortSignal): Promise<NamedBotTaskSummary | undefined> {
+    await this.load()
+    if (!Number.isSafeInteger(generation) || generation < 1) throw new TypeError('Named Bot task generation is invalid')
+    if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) throw new TypeError('Named Bot task wait is invalid')
+    const task = this.find(ownerId, taskName)
+    if (!task) return undefined
+    if (task.generation !== generation) throw new NamedBotTaskConflict('Named Bot task changed while waiting for this turn')
+    if (task.status !== 'running') return summary(task)
+    const key = this.key(ownerId, taskName)
+    await new Promise<void>((resolve) => {
+      const waiters = this.waiters.get(key) ?? new Set<() => void>()
+      this.waiters.set(key, waiters)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const done = () => {
+        if (timer) clearTimeout(timer)
+        signal?.removeEventListener('abort', done)
+        waiters.delete(done)
+        if (!waiters.size) this.waiters.delete(key)
+        resolve()
+      }
+      waiters.add(done)
+      if (waitMs > 0) timer = setTimeout(done, waitMs)
+      signal?.addEventListener('abort', done, { once: true })
+      if (signal?.aborted || task.status !== 'running' || task.generation !== generation) done()
+    })
+    signal?.throwIfAborted()
+    if (task.generation !== generation) throw new NamedBotTaskConflict('Named Bot task changed while waiting for this turn')
+    return summary(task)
   }
 
   start(ownerId: string, cwd: string, projectId: string | undefined, input: StartNamedBotTaskInput): Promise<NamedBotTaskSummary> {
@@ -302,7 +334,10 @@ export class NamedBotTaskService {
       this.active.delete(key)
       task.updatedAt = new Date().toISOString()
       try { await this.persist() }
-      finally { await onSettled?.() }
+      finally {
+        for (const wake of [...(this.waiters.get(key) ?? [])]) wake()
+        await onSettled?.()
+      }
     }
     return summary(task)
   }

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 
-import { runBotCli } from '../../research/tauri-spike/bot-cli'
+import { createBotClient, runBotCli } from '../../research/tauri-spike/bot-cli'
 import { BotControlService, type BotTerminalCreate } from '../../research/tauri-spike/bot-control'
 import type { ContinueNamedBotTaskOptions, StartNamedBotTaskInput } from '../../research/tauri-spike/named-bot-tasks'
 
@@ -39,7 +39,7 @@ describe('BotControlService', () => {
     const continueTask = vi.fn(async (_ownerId: string, _task: string, _prompt: string, _options: ContinueNamedBotTaskOptions) => taskSummary)
     const create = vi.fn(async (_options: BotTerminalCreate) => ({ terminalId: 'child-worker', shell: 'Codex' }))
     const service = new BotControlService({ create, submit: vi.fn(), kill: vi.fn(async () => true) }, {
-      directory: '', createWorkspace: vi.fn(), namedTasks: { list, get, start, continue: continueTask, close: vi.fn() },
+      directory: '', createWorkspace: vi.fn(), namedTasks: { list, get, wait: get, start, continue: continueTask, close: vi.fn() },
     })
     active.push(service)
 
@@ -189,7 +189,7 @@ describe('BotControlService', () => {
       expect(await (await report(omp, 'approved')).json()).toEqual({ accepted: false })
       await service.close(bot.id)
       const observer = await service.prepare('D:\\workspace', 'project')
-      const waiting = request(observer.env, path + '?waitMs=25000')
+      const waiting = request(observer.env, path + '?waitUntil=terminal')
       expect(await (await report(omp, 'completed')).json()).toEqual({ accepted: true })
       await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))
       expect(submit).toHaveBeenCalledTimes(1)
@@ -497,6 +497,52 @@ describe('BotControlService', () => {
     await service.stop()
     expect(Date.now() - startedAt).toBeLessThan(1_000)
     expect((await waiting).status).toBe(200)
+  })
+
+  it('waits for the next event without a polling timeout', async () => {
+    const { service, create } = fixture()
+    const bot = await service.prepare('D:\\workspace')
+    await request(bot.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'codex' }) })
+    await request(bot.env, '/v1/events')
+
+    const client = createBotClient(bot.env)
+    const waiting = client.events('next')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const workerEnvironment = create.mock.calls[0]![0].environment!
+    await request(workerEnvironment, '/v1/events', {
+      method: 'POST', body: JSON.stringify({ status: 'completed', summary: 'Checks passed' }),
+    })
+    expect(await waiting).toEqual([
+      expect.objectContaining({ type: 'agent_event', terminalId: 'worker-1' }),
+    ])
+  })
+
+  it('wakes an unbounded event reader when its Bot scope closes', async () => {
+    const { service } = fixture()
+    const bot = await service.prepare('D:\\workspace')
+    const waiting = createBotClient(bot.env).events('next')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    await service.close(bot.id)
+    await expect(waiting).resolves.toEqual([])
+  })
+
+  it('releases an unbounded event reader when its client disconnects', async () => {
+    const { service } = fixture()
+    const bot = await service.prepare('D:\\workspace')
+    const controller = new AbortController()
+    const waiting = request(bot.env, '/v1/events?wait=next', { signal: controller.signal })
+    controller.abort()
+    await expect(waiting).rejects.toThrow()
+    await vi.waitFor(async () => {
+      expect((await request(bot.env, '/v1/events')).status).toBe(200)
+    })
+  })
+
+  it('rejects an invalid wait mode without retaining the event reader', async () => {
+    const { service } = fixture()
+    const bot = await service.prepare('D:\\workspace')
+    expect((await request(bot.env, '/v1/events?wait=poll')).status).toBe(400)
+    expect((await request(bot.env, '/v1/events')).status).toBe(200)
   })
 
   it('preserves events for the active reader when another event request competes with it', async () => {

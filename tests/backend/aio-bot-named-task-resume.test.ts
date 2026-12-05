@@ -86,13 +86,12 @@ function taskRunners(memory: Map<string, NativeMemory>): Record<NamedBotTaskAgen
 }
 
 async function waitForHttpTask(environment: Record<string, string>, taskName: string, generation: number) {
-  for (let attempt = 0; attempt < 2_000; attempt += 1) {
-    const response = await request(environment, `/v1/tasks/${taskName}`)
-    const task = await response.json()
-    if (response.ok && task.status !== 'running' && task.generation === generation) return task
-    await new Promise<void>((resolve) => setImmediate(resolve))
+  const response = await request(environment, `/v1/tasks/${taskName}?generation=${generation}&waitMs=10000`)
+  const task = await response.json()
+  if (!response.ok || task.generation !== generation || task.status === 'running') {
+    throw new Error(`Expected ${taskName} generation ${generation} to settle: ${response.status} ${JSON.stringify(task)}`)
   }
-  throw new Error(`Timed out waiting for ${taskName} generation ${generation}`)
+  return task
 }
 
 function matrixSpec(path: NamedBotTaskAgent[], depth: number): MatrixSpec {
@@ -139,6 +138,26 @@ function matrixRunners(memory: Map<string, MatrixNativeMemory>, scopedCalls: str
 }
 
 describe('named Bot task continuation', () => {
+  it('waits on a named task generation without polling and supports a bounded wait', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-named-wait-'))
+    directories.push(directory)
+    let finish!: (value: { resume: string; text: string }) => void
+    const result = new Promise<{ resume: string; text: string }>((resolve) => { finish = resolve })
+    const run: NamedBotTaskRunner = async (turn) => {
+      turn.onResume('native-wait-session')
+      return result
+    }
+    const tasks = namedTasks(join(directory, 'tasks.json'), { omp: run, claude: run, codex: run, 'grok-build': run })
+    const admitted = await tasks.start('owner', directory, 'project', {
+      task: 'event-wait', agent: 'claude', prompt: 'work', environment: {},
+    })
+
+    await expect(tasks.wait('owner', 'event-wait', admitted.generation, 5)).resolves.toMatchObject({ status: 'running' })
+    const waiting = tasks.wait('owner', 'event-wait', admitted.generation, 0)
+    finish({ resume: 'native-wait-session', text: 'complete' })
+    await expect(waiting).resolves.toMatchObject({ status: 'idle', lastResult: 'complete' })
+  })
+
   it('routes three real Headless Bot providers through every three-agent nested path across restart and compaction', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-bot-nested-matrix-'))
     directories.push(directory)

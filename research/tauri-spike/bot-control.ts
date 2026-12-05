@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import type { TerminalAgent, TerminalExitEvent } from '../../src/types/api'
 import { codingCliAdapter } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
-import { NamedBotTaskConflict, type NamedBotTaskService } from './named-bot-tasks'
+import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_QUEUE_BODY_BYTES = 8 * 1024 * 1024
@@ -21,6 +21,7 @@ interface BotSession {
   workers: Set<string>
   events: Record<string, unknown>[]
   waiters: Set<() => void>
+  closed: AbortController
   eventReaderActive: boolean
 }
 
@@ -54,7 +55,7 @@ export interface BotQueueOptions {
   runClaude?: HeadlessQueueRunner
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
-  namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'start' | 'continue' | 'close'>
+  namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
 }
 
 type HeadlessQueueRunner = (task: {
@@ -75,6 +76,23 @@ interface DirectGrokWorker {
 }
 
 class QueueConflict extends Error {}
+class BotScopeClosed extends Error {}
+
+async function waitInScope<T>(session: BotSession, response: ServerResponse, wait: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const connection = new AbortController()
+  const disconnected = () => connection.abort()
+  response.once('close', disconnected)
+  if (response.destroyed) disconnected()
+  const signal = AbortSignal.any([session.closed.signal, connection.signal])
+  try {
+    signal.throwIfAborted()
+    const result = await wait(signal)
+    signal.throwIfAborted()
+    return result
+  } finally {
+    response.off('close', disconnected)
+  }
+}
 
 function json(response: ServerResponse, status: number, value: unknown): void {
   const body = JSON.stringify(value)
@@ -142,7 +160,7 @@ export class BotControlService {
     const id = randomUUID()
     const session: BotSession = {
       id, ownerId: ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
-      workers: new Set(), events: [], waiters: new Set(), eventReaderActive: false,
+      workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
     }
     this.sessions.set(session.id, session)
     this.tokens.set(session.token, { session })
@@ -164,6 +182,7 @@ export class BotControlService {
     const session = this.sessions.get(id)
     if (!session) return
     this.sessions.delete(id)
+    session.closed.abort(new BotScopeClosed('Bot session closed'))
     this.tokens.delete(session.token)
     for (const terminalId of session.workers) this.workerOwners.delete(terminalId)
     for (const [token, authorization] of this.tokens) if (authorization.session === session) this.tokens.delete(token)
@@ -312,7 +331,7 @@ export class BotControlService {
     const token = randomBytes(32).toString('hex')
     const session: BotSession = {
       id: randomUUID(), ownerId, token, cwd: parent.cwd, projectId: parent.projectId,
-      workers: new Set(), events: [], waiters: new Set(), eventReaderActive: false,
+      workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
     }
     const authorization: BotAuthorization = { session, delegatedNamedTasks: true }
     this.tokens.set(token, authorization)
@@ -326,7 +345,10 @@ export class BotControlService {
         AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'),
         AIO_BOT_NODE: process.execPath,
       },
-      release: () => { if (this.tokens.get(token) === authorization) this.tokens.delete(token) },
+      release: () => {
+        session.closed.abort(new BotScopeClosed('Bot task scope closed'))
+        if (this.tokens.get(token) === authorization) this.tokens.delete(token)
+      },
     }
   }
 
@@ -580,7 +602,16 @@ export class BotControlService {
           return json(response, 200, { tasks: await namedTasks.list(session.ownerId) })
         }
         if (request.method === 'GET' && taskRoute[1] && !taskRoute[2]) {
-          const task = await namedTasks.get(session.ownerId, taskRoute[1])
+          const generationText = url.searchParams.get('generation')
+          const waitText = url.searchParams.get('waitMs')
+          let task: NamedBotTaskSummary | undefined
+          if (generationText !== null || waitText !== null) {
+            if (!generationText || !/^\d+$/.test(generationText) || waitText === null || !/^\d+$/.test(waitText)) {
+              throw new TypeError('Named Bot task wait requires generation and waitMs')
+            }
+            task = await waitInScope(session, response, (signal) =>
+              namedTasks.wait(session.ownerId, taskRoute[1], Number(generationText), Number(waitText), signal))
+          } else task = await namedTasks.get(session.ownerId, taskRoute[1])
           return json(response, task ? 200 : 404, task ?? { error: 'Named Bot task was not found' })
         }
         if (request.method === 'POST' && !taskRoute[1]) {
@@ -623,8 +654,17 @@ export class BotControlService {
         if (manifest !== undefined) await queue.start()
         if (queueRoute[2] === '/resume') await queue.resume()
         if (queueRoute[2] === '/pause') await queue.hold()
+        const terminalWait = url.searchParams.get('waitUntil') === 'terminal'
+        const timeoutValue = url.searchParams.get('timeoutMs')
+        const timeoutMs = timeoutValue === null ? undefined : Number(timeoutValue)
+        if (terminalWait && (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 86_400_000))) {
+          throw new TypeError('Invalid queue wait timeout')
+        }
         const waitMs = Math.min(Math.max(Number(url.searchParams.get('waitMs') ?? 0) || 0, 0), 25_000)
-        const { tasks, ...summary } = waitMs ? await queue.wait(waitMs) : queue.summary()
+        const result = terminalWait
+          ? await waitInScope(session, response, (signal) => queue.waitForTerminal(timeoutMs, signal))
+          : waitMs ? await queue.wait(waitMs) : queue.summary()
+        const { tasks, ...summary } = result
         const taskId = url.searchParams.get('taskId')
         if (taskId !== null) {
           const task = tasks.find(({ id }) => id === taskId)
@@ -641,21 +681,24 @@ export class BotControlService {
         return json(response, 200, { terminals: [...session.workers] })
       }
       if (request.method === 'GET' && url.pathname === '/v1/events') {
+        const waitMode = url.searchParams.get('wait')
+        if (waitMode !== null && waitMode !== 'next') throw new TypeError('Invalid Bot event wait mode')
         if (session.eventReaderActive) {
           return json(response, 409, { error: 'Another Bot event reader is already active' })
         }
         session.eventReaderActive = true
+        const waitForNext = waitMode === 'next'
         const waitMs = Math.min(Math.max(Number(url.searchParams.get('waitMs') ?? 0) || 0, 0), 25_000)
         try {
-          if (!session.events.length && waitMs) await new Promise<void>((resolve) => {
-            let timer: ReturnType<typeof setTimeout>
+          if (!session.events.length && (waitForNext || waitMs)) await new Promise<void>((resolve) => {
+            let timer: ReturnType<typeof setTimeout> | undefined
             const done = () => {
-              clearTimeout(timer)
+              if (timer) clearTimeout(timer)
               response.off('close', done)
               session.waiters.delete(done)
               resolve()
             }
-            timer = setTimeout(done, waitMs)
+            if (!waitForNext) timer = setTimeout(done, waitMs)
             response.once('close', done)
             session.waiters.add(done)
           })
@@ -733,6 +776,8 @@ export class BotControlService {
       }
       return json(response, 404, { error: 'Unknown Bot control route' })
     } catch (error) {
+      if (response.destroyed) return
+      if (error instanceof BotScopeClosed) return json(response, 401, { error: error.message })
       if (error instanceof NamedBotTaskConflict) return json(response, 409, { error: message(error) })
       return json(response, error instanceof SyntaxError || error instanceof TypeError ? 400 : 500, { error: message(error) })
     }

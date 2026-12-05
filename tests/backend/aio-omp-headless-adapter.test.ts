@@ -25,6 +25,7 @@ function fixture(overrides: Partial<OmpHeadlessOptions> = {}) {
     requireSessionPath: vi.fn(async (path) => path),
     summaryReader: vi.fn(async () => ({ projectPath: project })),
     publishText: vi.fn(),
+    botConfigOverlayPath: resolve('omp-bot-config.yml'),
     ...overrides,
   }
   return { execution: new OmpHeadlessExecution(options), agents, options }
@@ -125,8 +126,31 @@ describe('OMP plugin headless execution', () => {
     const receipt = await execution.start(project, 'inspect', undefined, undefined, undefined, environment)
     await receipt.done
     expect(agents.startUnattended).toHaveBeenCalledWith(
-      { cwd: project, sessionPath: undefined }, 'yolo', { evictIdle: false, promptOnly: true, environment },
+      { cwd: project, sessionPath: undefined }, 'yolo', {
+        evictIdle: false, promptOnly: true, environment, configOverlayPath: resolve('omp-bot-config.yml'),
+      },
     )
+  })
+
+  it('retries a Bot start without the optional config overlay for older OMP releases', async () => {
+    const { execution, agents } = fixture()
+    agents.startUnattended.mockRejectedValueOnce(new Error('OMP RPC exited (1)'))
+    const environment = { AIO_BOT_CAPABILITY: 'secret' }
+    const receipt = await execution.start(project, 'inspect', undefined, undefined, undefined, environment)
+    await receipt.done
+    expect(agents.startUnattended).toHaveBeenCalledTimes(2)
+    expect(agents.startUnattended).toHaveBeenNthCalledWith(1,
+      { cwd: project, sessionPath: undefined }, 'yolo', expect.objectContaining({ configOverlayPath: resolve('omp-bot-config.yml') }))
+    expect(agents.startUnattended).toHaveBeenNthCalledWith(2,
+      { cwd: project, sessionPath: undefined }, 'yolo', { evictIdle: false, promptOnly: true, environment })
+  })
+
+  it('does not hide unrelated Bot start failures behind the compatibility fallback', async () => {
+    const { execution, agents } = fixture()
+    agents.startUnattended.mockRejectedValueOnce(new Error('Access denied'))
+    await expect(execution.start(project, 'inspect', undefined, undefined, undefined, { AIO_BOT_CAPABILITY: 'secret' }))
+      .rejects.toThrow('Access denied')
+    expect(agents.startUnattended).toHaveBeenCalledOnce()
   })
 
   it('decodes native OMP deltas and completed assistant messages inside the plugin', () => {

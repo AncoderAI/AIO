@@ -1,4 +1,5 @@
 import { open } from 'node:fs/promises'
+import { request as httpRequest } from 'node:http'
 import { Readable } from 'node:stream'
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import type { BotQueueAgent } from './bot-task-queue'
@@ -7,8 +8,8 @@ type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | '
 
 const MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024
 const MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1000
-const NAMED_TASK_POLL_MS = 500
 const MAX_REPORT_BODY_BYTES = 128 * 1024
+const MAX_EVENT_RESPONSE_BYTES = 32 * 1024 * 1024
 const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const TASK_NAME = BATCH_ID
 
@@ -25,11 +26,11 @@ Usage:
   aio-bot create <omp|claude|codex|grok-build> [--model <model-id>] [--stdin] [--json]
   aio-bot send <terminal-id> <prompt>|--stdin [--json]
   aio-bot close <terminal-id> [--json]
-  aio-bot events [--wait <milliseconds>] [--json]
+  aio-bot events [--wait <milliseconds|next>] [--json]
   aio-bot report <status> <summary>|--stdin [--json]
   aio-bot task-list [--json]
-  aio-bot task-start <task> <omp|claude|codex|grok-build> <prompt>|--stdin [--model <model-id>] [--json]
-  aio-bot task-continue <task> <prompt>|--stdin [--json]
+  aio-bot task-start <task> <omp|claude|codex|grok-build> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
+  aio-bot task-continue <task> <prompt>|--stdin [--timeout-ms <milliseconds>] [--json]
   aio-bot queue-start <batch-id> <manifest.json> [--json]
   aio-bot queue-status <batch-id> [--task-id <task-id>] [--json]
   aio-bot queue-wait <batch-id> --timeout-ms <milliseconds> [--json]
@@ -66,8 +67,8 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
     }
     if (command === 'queue-wait') {
       const timeoutMs = Number(values[1])
-      if (values.length !== 2 || values[0] !== '--timeout-ms' || !/^\d+$/.test(values[1]) || timeoutMs < 1 || timeoutMs > MAX_QUEUE_WAIT_MS) {
-        fail('queue-wait requires --timeout-ms between 1 and 86400000')
+      if (values.length !== 2 || values[0] !== '--timeout-ms' || !/^\d+$/.test(values[1]) || timeoutMs < 0 || timeoutMs > MAX_QUEUE_WAIT_MS) {
+        fail('queue-wait requires --timeout-ms between 0 and 86400000')
       }
       return { command, args: { batchId, timeoutMs }, json }
     }
@@ -100,21 +101,37 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
       if (!model || model.length > 256 || hasControlCharacter(model)) fail('task-start --model requires a valid model id')
       values.splice(modelIndex, 2)
     }
+    const timeoutIndex = values.indexOf('--timeout-ms')
+    let timeoutMs = 0
+    if (timeoutIndex >= 0) {
+      const value = values[timeoutIndex + 1]
+      timeoutMs = Number(value)
+      if (!value || !/^\d+$/.test(value) || timeoutMs > MAX_QUEUE_WAIT_MS) fail('task-start --timeout-ms must be between 0 and 86400000')
+      values.splice(timeoutIndex, 2)
+    }
     const task = values.shift()
     const agent = values.shift()
     if (!task || !TASK_NAME.test(task)) fail('task-start requires a valid task name')
     if (!isTerminalAgent(agent) && agent !== 'grok-build') fail('task-start requires omp, claude, codex, or grok-build')
     const prompt = values.join(' ')
     if (stdin ? values.length : !prompt) fail('task-start requires a prompt or --stdin')
-    return { command, args: { task, agent, ...(stdin ? { stdin: true } : { prompt }), ...(model ? { model } : {}) }, json }
+    return { command, args: { task, agent, ...(stdin ? { stdin: true } : { prompt }), ...(model ? { model } : {}), timeoutMs }, json }
   }
   if (command === 'task-continue') {
+    const timeoutIndex = values.indexOf('--timeout-ms')
+    let timeoutMs = 0
+    if (timeoutIndex >= 0) {
+      const value = values[timeoutIndex + 1]
+      timeoutMs = Number(value)
+      if (!value || !/^\d+$/.test(value) || timeoutMs > MAX_QUEUE_WAIT_MS) fail('task-continue --timeout-ms must be between 0 and 86400000')
+      values.splice(timeoutIndex, 2)
+    }
     const task = values.shift()
     if (!task || !TASK_NAME.test(task)) fail('task-continue requires a valid task name')
-    if (values.length === 1 && values[0] === '--stdin') return { command, args: { task, stdin: true }, json }
+    if (values.length === 1 && values[0] === '--stdin') return { command, args: { task, stdin: true, timeoutMs }, json }
     const prompt = values.join(' ')
     if (!prompt) fail('task-continue requires a prompt or --stdin')
-    return { command, args: { task, prompt }, json }
+    return { command, args: { task, prompt, timeoutMs }, json }
   }
   if (command === 'create') {
     const stdinIndex = values.indexOf('--stdin')
@@ -149,16 +166,19 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
   }
   if (command === 'events') {
     const waitIndex = values.indexOf('--wait')
-    let waitMs = 0
+    let wait: number | 'next' = 0
     if (waitIndex >= 0) {
       const value = values[waitIndex + 1]
-      if (!value || !/^\d+$/.test(value)) fail('events --wait requires a non-negative integer')
-      waitMs = Number(value)
-      if (waitMs > 25_000) fail('events --wait cannot exceed 25000 milliseconds')
+      if (value === 'next') wait = value
+      else {
+        if (!value || !/^\d+$/.test(value)) fail('events --wait requires next or a non-negative integer')
+        wait = Number(value)
+        if (wait > 25_000) fail('events --wait cannot exceed 25000 milliseconds')
+      }
       values.splice(waitIndex, 2)
     }
     if (values.length) fail('events accepts only --wait')
-    return { command, args: { waitMs }, json }
+    return { command, args: { wait }, json }
   }
   if (command === 'report') {
     const status = values.shift()
@@ -179,10 +199,14 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
   if (parsed.command === 'create') { method = 'POST'; body = parsed.args }
   if (parsed.command === 'send') { path += `/${terminalId}/input`; method = 'POST'; body = { data: parsed.args.prompt } }
   if (parsed.command === 'close') { path += `/${terminalId}`; method = 'DELETE' }
-  if (parsed.command === 'events') path = `/v1/events?waitMs=${parsed.args.waitMs}`
+  if (parsed.command === 'events') path = parsed.args.wait === 'next' ? '/v1/events?wait=next' : `/v1/events?waitMs=${parsed.args.wait}`
   if (parsed.command === 'report') { path = '/v1/events'; method = 'POST'; body = { status: parsed.args.status, summary: parsed.args.summary } }
   if (parsed.command === 'task-list') path = '/v1/tasks'
-  if (parsed.command === 'task-start') { path = '/v1/tasks'; method = 'POST'; body = parsed.args }
+  if (parsed.command === 'task-start') {
+    path = '/v1/tasks'; method = 'POST'
+    const { timeoutMs: _timeoutMs, ...input } = parsed.args
+    body = input
+  }
   if (parsed.command === 'task-continue') { path = `/v1/tasks/${encodeURIComponent(String(parsed.args.task))}/input`; method = 'POST'; body = { prompt: parsed.args.prompt } }
   if (typeof parsed.args.batchId === 'string') {
     path = `/v1/queues/${encodeURIComponent(parsed.args.batchId)}`
@@ -193,10 +217,14 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     if (parsed.command === 'queue-wait') return waitForQueue(baseUrl, token, path, Number(parsed.args.timeoutMs))
   }
   if (parsed.command === 'task-start' || parsed.command === 'task-continue') {
+    const namedTaskTimeoutMs = namedTaskWaitTimeout(parsed.args.timeoutMs)
     const admitted = await request(baseUrl, token, path, method, body, timeoutMs)
-    return waitForNamedTask(baseUrl, token, String(parsed.args.task), admitted)
+    return waitForNamedTask(baseUrl, token, String(parsed.args.task), admitted, namedTaskTimeoutMs)
   }
-  const requestTimeout = parsed.command === 'events' ? Math.max(timeoutMs, Number(parsed.args.waitMs) + 2_000) : timeoutMs
+  if (parsed.command === 'events' && parsed.args.wait === 'next') return requestBotEvent(baseUrl, token, path, 0)
+  const requestTimeout = parsed.command === 'events' && parsed.args.wait === 'next'
+    ? 0
+    : parsed.command === 'events' ? Math.max(timeoutMs, Number(parsed.args.wait) + 2_000) : timeoutMs
   return request(baseUrl, token, path, method, body, requestTimeout)
 }
 
@@ -239,24 +267,29 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
     },
     send: (id: string, prompt: string) => call(terminalPath(id) + '/input', 'POST', { data: prompt }),
     close: (id: string) => call(terminalPath(id), 'DELETE'),
-    async events(waitMs = 0): Promise<BotEvent[]> {
-      if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 25_000) fail('events wait must be between 0 and 25000 ms')
-      const result = await call('/v1/events?waitMs=' + waitMs, 'GET', undefined, waitMs + 2_000)
+    async events(wait: number | 'next' = 0): Promise<BotEvent[]> {
+      if (wait !== 'next' && (!Number.isInteger(wait) || wait < 0 || wait > 25_000)) fail('events wait must be next or between 0 and 25000 ms')
+      const result = wait === 'next'
+        ? await requestBotEvent(baseUrl, token, '/v1/events?wait=next', 0)
+        : await call('/v1/events?waitMs=' + wait, 'GET', undefined, wait + 2_000)
       if (!Array.isArray(result.events)) fail('AIO Bot control returned an invalid event response')
       return result.events as BotEvent[]
     },
     report: (status: string, summary: string) => call('/v1/events', 'POST', { status, summary }),
-    async startTask(options: { task: string; agent: BotQueueAgent; prompt: string; model?: string }) {
+    async startTask(options: { task: string; agent: BotQueueAgent; prompt: string; model?: string; timeoutMs?: number }) {
       taskPath(options.task)
-      const admitted = await call('/v1/tasks', 'POST', { ...options })
-      return waitForNamedTask(baseUrl, token, options.task, admitted)
+      const { timeoutMs = 0, ...input } = options
+      namedTaskWaitTimeout(timeoutMs)
+      const admitted = await call('/v1/tasks', 'POST', input)
+      return waitForNamedTask(baseUrl, token, options.task, admitted, timeoutMs)
     },
-    async continueTask(taskOrOptions: string | { task: string; prompt: string }, prompt?: string) {
+    async continueTask(taskOrOptions: string | { task: string; prompt: string; timeoutMs?: number }, prompt?: string) {
       const task = typeof taskOrOptions === 'string' ? taskOrOptions : taskOrOptions.task
       const turnPrompt = typeof taskOrOptions === 'string' ? prompt : taskOrOptions.prompt
+      const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === 'string' ? 0 : taskOrOptions.timeoutMs ?? 0)
       if (typeof turnPrompt !== 'string' || !turnPrompt.trim()) fail('Named task continuation requires a prompt')
       const admitted = await call(taskPath(task) + '/input', 'POST', { prompt: turnPrompt })
-      return waitForNamedTask(baseUrl, token, task, admitted)
+      return waitForNamedTask(baseUrl, token, task, admitted, timeoutMs)
     },
     listTasks: () => call('/v1/tasks'),
     queueStart: (batchId: string, manifest: BotQueueManifest) => call(queuePath(batchId), 'POST', { ...manifest }),
@@ -265,7 +298,7 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
     queuePause: (batchId: string) => call(queuePath(batchId) + '/pause', 'POST', {}),
     queueResume: (batchId: string) => call(queuePath(batchId) + '/resume', 'POST', {}),
     queueWait(batchId: string, timeoutMs: number) {
-      if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_QUEUE_WAIT_MS) fail('Invalid queue wait timeout')
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_QUEUE_WAIT_MS) fail('Invalid queue wait timeout')
       return waitForQueue(baseUrl, token, queuePath(batchId), timeoutMs)
     },
   }
@@ -293,42 +326,65 @@ async function readQueueManifest(path: string): Promise<Record<string, unknown>>
 }
 
 async function waitForQueue(baseUrl: string, token: string, path: string, timeoutMs: number): Promise<unknown> {
-  const deadline = performance.now() + timeoutMs
-  let summary = await request(baseUrl, token, `${path}?waitMs=0`, 'GET', undefined, 10_000)
-  let consecutiveTimeouts = 0
-  while (true) {
-    if (summary.status === 'completed' || summary.status === 'failed' || summary.status === 'blocked') return summary
-    if (summary.status !== 'running' && summary.status !== 'queued') fail('AIO Bot control returned an invalid queue status')
-    const remainingMs = Math.floor(deadline - performance.now())
-    if (remainingMs <= 0) return { ...summary, timedOut: true }
-    const waitMs = Math.min(25_000, remainingMs)
-    try {
-      summary = await request(baseUrl, token, `${path}?waitMs=${waitMs}`, 'GET', undefined, waitMs + 2_000)
-      consecutiveTimeouts = 0
-    } catch (error) {
-      if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error
-      consecutiveTimeouts += 1
-      if (consecutiveTimeouts === 3) {
-        return { ...summary, timedOut: true, consecutiveTimeouts, requiresStatusCheck: true }
-      }
-    }
-  }
+  const query = timeoutMs === 0 ? '?waitUntil=terminal' : `?waitUntil=terminal&timeoutMs=${timeoutMs}`
+  const summary = await requestBotEvent(baseUrl, token, `${path}${query}`, timeoutMs === 0 ? 0 : timeoutMs + 2_000)
+  if (summary.status === 'completed' || summary.status === 'failed' || summary.status === 'blocked') return summary
+  if (summary.status !== 'running' && summary.status !== 'queued') fail('AIO Bot control returned an invalid queue status')
+  return { ...summary, timedOut: true }
 }
 
-async function waitForNamedTask(baseUrl: string, token: string, task: string, admitted: Record<string, unknown>): Promise<Record<string, unknown>> {
+export function requestBotEvent(baseUrl: string, token: string, path: string, timeoutMs: number): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const target = new URL(path, baseUrl)
+    const request = httpRequest(target, { method: 'GET', headers: { authorization: `Bearer ${token}` } }, (response) => {
+      const chunks: Buffer[] = []
+      let length = 0
+      response.on('data', (chunk: Buffer) => {
+        length += chunk.length
+        if (length > MAX_EVENT_RESPONSE_BYTES) {
+          request.destroy(new Error('AIO Bot event response exceeds 32 MiB'))
+          return
+        }
+        chunks.push(chunk)
+      })
+      response.on('end', () => {
+        try {
+          const result = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+          if ((response.statusCode ?? 500) >= 400) fail(typeof result.error === 'string' ? result.error : `AIO Bot control request failed (${response.statusCode})`)
+          resolve(result)
+        } catch (error) { reject(error) }
+      })
+      response.on('aborted', () => reject(new Error('AIO Bot event response was aborted')))
+      response.on('error', reject)
+    })
+    request.on('error', reject)
+    if (timeoutMs > 0) request.setTimeout(timeoutMs, () => request.destroy(new DOMException('Request timed out', 'TimeoutError')))
+    request.end()
+  })
+}
+
+async function waitForNamedTask(baseUrl: string, token: string, task: string, admitted: Record<string, unknown>, timeoutMs = 0): Promise<Record<string, unknown>> {
   const generation = admitted.generation
   if (admitted.task !== task || !Number.isInteger(generation) || Number(generation) < 1 || admitted.status !== 'running') {
     fail('AIO Bot control returned an invalid named task receipt')
   }
   const path = `/v1/tasks/${encodeURIComponent(task)}`
-  let summary = admitted
-  while (summary.status === 'running') {
-    await new Promise((resolve) => setTimeout(resolve, NAMED_TASK_POLL_MS))
-    summary = await request(baseUrl, token, path, 'GET', undefined, 10_000)
-    if (summary.task !== task || summary.generation !== generation) fail('Named Bot task changed while waiting for this turn')
-  }
+  namedTaskWaitTimeout(timeoutMs)
+  const summary = await requestBotEvent(
+    baseUrl, token, `${path}?generation=${generation}&waitMs=${timeoutMs}`,
+    timeoutMs === 0 ? 0 : timeoutMs + 2_000,
+  )
+  if (summary.task !== task || summary.generation !== generation) fail('Named Bot task changed while waiting for this turn')
+  if (summary.status === 'running' && timeoutMs > 0) return { ...summary, timedOut: true }
   if (summary.status !== 'idle' && summary.status !== 'failed') fail('AIO Bot control returned an invalid named task status')
   return summary
+}
+
+function namedTaskWaitTimeout(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > MAX_QUEUE_WAIT_MS) {
+    fail('Invalid named task wait timeout')
+  }
+  return value
 }
 
 async function request(baseUrl: string, token: string, path: string, method: string, body: Record<string, unknown> | undefined, timeoutMs: number): Promise<Record<string, unknown>> {
@@ -336,7 +392,7 @@ async function request(baseUrl: string, token: string, path: string, method: str
     method,
     headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(timeoutMs),
+    ...(timeoutMs === 0 ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
   })
   const result = await response.json() as Record<string, unknown>
   if (!response.ok) fail(typeof result.error === 'string' ? result.error : `AIO Bot control request failed (${response.status})`)

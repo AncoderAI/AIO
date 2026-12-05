@@ -25,6 +25,8 @@ export interface ProviderCatalog {
 export interface UnattendedStartExtras {
   noTitle?: boolean
   appendSystemPromptPath?: string
+  /** Trusted OMP configuration overlay for this unattended process only. */
+  configOverlayPath?: string
   promptOnly?: boolean
   /** Trusted, same-process-only environment additions. Never renderer input. */
   environment?: NodeJS.ProcessEnv
@@ -251,6 +253,7 @@ export class AgentRpcManager {
         approvalMode: approvalModeOverride ?? this.approvalMode(),
         noTitle: extras?.noTitle,
         appendSystemPromptPath: extras?.appendSystemPromptPath,
+        configOverlayPath: extras?.configOverlayPath,
         environment: runtimeEnvironment,
       })
       runtime = await this.admitRuntime(() => {

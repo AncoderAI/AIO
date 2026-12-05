@@ -18,6 +18,8 @@ export interface HarnessStartArgsInput {
   noTitle?: boolean
   /** Absolute path whose contents are appended to the system prompt (omp `--append-system-prompt`). */
   appendSystemPromptPath?: string
+  /** OMP-only per-process configuration overlay. */
+  configOverlayPath?: string
   environment: NodeJS.ProcessEnv
 }
 
@@ -100,6 +102,10 @@ export const OMP_RPC_ADAPTER: HarnessRpcAdapter = {
     if (input.appendSystemPromptPath) {
       if (unsafeArgValue(input.appendSystemPromptPath)) throw new TypeError('Invalid append-system-prompt path')
       args.push('--append-system-prompt', input.appendSystemPromptPath)
+    }
+    if (input.configOverlayPath) {
+      if (unsafeArgValue(input.configOverlayPath)) throw new TypeError('Invalid config overlay path')
+      args.push('--config', input.configOverlayPath)
     }
     // OMP has no --skill flag: app capabilities are injected as explicit,
     // self-contained extensions while normal OMP skills remain discovery-based.

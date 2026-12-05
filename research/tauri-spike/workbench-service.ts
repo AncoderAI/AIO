@@ -908,6 +908,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
 async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean, liveCli: boolean): Promise<ServiceContext> {
   if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Workbench paths must be absolute')
   await mkdir(appDataPath, { recursive: true })
+  const ompBotConfigOverlayPath = resolve(appDataPath, 'omp-bot-config.yml')
+  await writeFile(ompBotConfigOverlayPath, 'wait:\n  idleTimeout: none\n', { mode: 0o600 })
   const resourceInfo = await lstat(resourceRoot)
   if (!resourceInfo.isDirectory() || resourceInfo.isSymbolicLink()) throw new TypeError('Workbench resource root must be a stable directory')
   const legacyProfile = await Promise.all([
@@ -1037,6 +1039,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     requireSessionPath: (path) => sessions.requireSessionPath(path),
     summaryReader: ompSessionServiceOptions().summaryReader,
     publishText: (runtimeId, update) => headless.onPluginTextUpdate(runtimeId, update),
+    botConfigOverlayPath: ompBotConfigOverlayPath,
   })
   const agentWorktrees = new AgentWorktreeManager({
     statePath: resolve(appDataPath, 'agent-worktrees-v1.json'),
