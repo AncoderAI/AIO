@@ -5,6 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
 import { botPendingInputStorageKey } from '../../src/lib/bot-pending-input'
+import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
 import type { HeadlessJob, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
 import type { BotChoice } from '../../src/components/BotSelector'
@@ -48,6 +49,7 @@ describe('HeadlessBotWorkspace', () => {
     pending.clear()
     Reflect.deleteProperty(window, 'prime')
     vi.restoreAllMocks()
+    vi.useRealTimers()
     window.localStorage.clear()
   })
 
@@ -68,6 +70,48 @@ describe('HeadlessBotWorkspace', () => {
     })
     await act(async () => input.form!.requestSubmit())
   }
+
+  it('sends an OMP follow-up once the backend worktree is free, without duplicating the transcript', async () => {
+    vi.useFakeTimers()
+    choice = 'omp'
+    run.mockRejectedValueOnce(HEADLESS_WORKTREE_BUSY_MESSAGE)
+    run.mockRejectedValueOnce(new Error(HEADLESS_WORKTREE_BUSY_MESSAGE))
+    await render()
+    await typeAndSend('OMP follow-up')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('when the session worktree is available')
+    await act(async () => vi.advanceTimersByTimeAsync(2_000))
+    expect(run).toHaveBeenCalledTimes(3)
+    expect(run.mock.calls.map(([options]) => options.prompt)).toEqual(Array(3).fill('OMP follow-up'))
+    expect(container.querySelectorAll('.headless-bot-message.is-user')).toHaveLength(1)
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).not.toContain('when the session worktree is available')
+  })
+
+  it('restores a waiting OMP message when Stop is clicked, without another start attempt', async () => {
+    vi.useFakeTimers()
+    choice = 'omp'
+    run.mockRejectedValueOnce(HEADLESS_WORKTREE_BUSY_MESSAGE)
+    await render()
+    await typeAndSend('keep this draft')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="headless-bot-cancel"]')!.click())
+    await act(async () => vi.advanceTimersByTimeAsync(2_000))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('keep this draft')
+    expect(container.querySelector('.headless-bot-message.is-user')).toBeNull()
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('restores the OMP draft after the worktree wait limit', async () => {
+    vi.useFakeTimers()
+    choice = 'omp'
+    run.mockRejectedValue(HEADLESS_WORKTREE_BUSY_MESSAGE)
+    await render()
+    await typeAndSend('retry later')
+    await act(async () => vi.advanceTimersByTimeAsync(120_000))
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('retry later')
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('still busy')
+  })
 
   it('drains PI follow-ups in order with the same resume token and no overlap', async () => {
     choice = 'pi'

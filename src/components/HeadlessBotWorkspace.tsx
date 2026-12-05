@@ -2,7 +2,7 @@ import { Square, Send, X } from 'lucide-react'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import type { BotChoice } from './BotSelector'
 import { IconButton } from './ui'
-import { CLAUDE_TURN_TIMEOUT_MESSAGE, errorMessage } from '@/lib/errors'
+import { CLAUDE_TURN_TIMEOUT_MESSAGE, HEADLESS_WORKTREE_BUSY_MESSAGE, errorMessage } from '@/lib/errors'
 import {
   botPendingInputStorageKey,
   findBotPendingInputCandidates,
@@ -76,6 +76,7 @@ interface HeadlessBotScope {
   botConversationId?: string
   job?: HeadlessJob
   processing?: boolean
+  waitingForWorktree?: boolean
   error?: string
   queued?: QueuedMessage[]
   queuePaused?: boolean
@@ -180,6 +181,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
   const inFlight = useRef(new Set<string>())
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const hydratedStorageKeys = useRef(new Set<string>())
   const skipStorageSave = useRef(new Set<string>())
   const activePendingStorage = useRef<{ key: string; projectId: string; provider: string } | undefined>(undefined)
@@ -427,6 +433,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (!canDispatch || !key || !projectId || !cwd || choice === 'none' || inFlight.current.has(key)) return
     inFlight.current.add(key)
     let admitted = false
+    let withdrewWhileWaiting = false
     const startedAt = Date.now()
     savePendingNow([...(scope?.queued ?? []).filter(({ id }) => id !== message.id), delivery])
     patch(key, (current) => ({
@@ -455,7 +462,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       if (images.length && new TextEncoder().encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, channel: 'headless:start', args: [options] })).byteLength >= 2 * 1024 * 1024) {
         throw new Error(t('composer.attachment.tooLarge'))
       }
-      const task = await run(options, (job) => {
+      const onUpdate = (job: HeadlessJob) => {
         if (job.status !== 'running') return
         patch(key, (current) => ({
           ...current,
@@ -464,14 +471,31 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           botConversationId: job.botConversationId ?? current.botConversationId,
           messages: updateAssistant(current.messages, job),
         }))
-      })
+      }
+      const waitUntil = Date.now() + 120_000
+      let task: HeadlessTask
+      for (;;) {
+        try {
+          task = await run(options, onUpdate)
+          break
+        } catch (error) {
+          if (errorMessage(error) !== HEADLESS_WORKTREE_BUSY_MESSAGE) throw error
+          patch(key, (current) => current.waitingForWorktree ? current : { ...current, waitingForWorktree: true })
+          await new Promise<void>((resolve) => setTimeout(resolve, 1_000))
+          if (!mounted.current || pendingCancels.current.has(key)) {
+            withdrewWhileWaiting = true
+            throw error
+          }
+          if (Date.now() >= waitUntil) throw new Error(t('headlessBot.worktreeWaitExpired'))
+        }
+      }
       admitted = true
       tasks.current.set(key, task)
       if (draftProjectId && delivery.persistenceId) {
         confirmedDeliveries.current.add(delivery.persistenceId)
         removeBotPendingInput(window.localStorage, draftProjectId, choice, delivery.persistenceId)
       }
-      patch(key, (current) => ({ ...current, pendingDelivery: undefined }))
+      patch(key, (current) => ({ ...current, pendingDelivery: undefined, waitingForWorktree: false }))
       const pendingCancel = pendingCancels.current.get(key)
       if (pendingCancel) {
         void task.cancel().then(pendingCancel.resolve, () => pendingCancel.resolve(false)).finally(() => pendingCancels.current.delete(key))
@@ -489,16 +513,17 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         messages: updateAssistant(current.messages, { ...final, startedAt: final.startedAt ?? startedAt, completedAt: final.completedAt ?? Date.now() }),
       }))
     } catch (error) {
-      pendingCancels.current.get(key)?.resolve(false)
+      pendingCancels.current.get(key)?.resolve(withdrewWhileWaiting)
       pendingCancels.current.delete(key)
       patch(key, (current) => ({
         ...current,
         draft: admitted || message.images?.length ? current.draft : current.draft ? `${prompt}\n${current.draft}` : prompt,
         queued: !admitted && message.images?.length ? [message, ...(current.queued ?? [])] : current.queued,
         messages: admitted ? current.messages : current.messages.slice(0, -2),
-        error: errorMessage(error),
+        error: withdrewWhileWaiting ? undefined : errorMessage(error),
         job: undefined,
         processing: false,
+        waitingForWorktree: false,
         pendingDelivery: undefined,
         queuePaused: true,
       }))
@@ -749,6 +774,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       </ol>
     </section> : null}
     <form className="headless-bot-workspace__composer" onSubmit={submit}>
+      {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t('headlessBot.waitingForWorktree')}</p> : null}
       {actionError?.key === key && actionError ? <p className="headless-bot-workspace__error" role="alert">{actionError.message}</p> : null}
       {scope?.error && scope.error !== CLAUDE_TURN_TIMEOUT_MESSAGE ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}
       {preparationError ? <p className="headless-bot-workspace__error" role="alert">{preparationError}</p> : null}

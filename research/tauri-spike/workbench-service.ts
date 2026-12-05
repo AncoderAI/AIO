@@ -52,6 +52,7 @@ import { SessionWorktreeAutomation } from './session-worktree-automation'
 import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 import { systemProxyEnvironment } from './system-proxy'
+import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -590,7 +591,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       await context.settlingWorktreeProjects.get(projectId)
       if (context.startingWorktreeProjects.has(projectId) || context.headless.isProjectRunning(projectId)
         || context.worktreeAutomation.isRunning(record.id)) {
-        throw new Error('This session worktree is finishing its current task or integration')
+        throw new Error(HEADLESS_WORKTREE_BUSY_MESSAGE)
       }
       context.startingWorktreeProjects.add(projectId)
       try {
