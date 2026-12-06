@@ -95,18 +95,6 @@ export function gatewayKeyEnv(upstreamId: string): string {
   return `AIO_GATEWAY_KEY_${upstreamId.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`
 }
 
-/** Anthropic-compatible providers append `/messages`, so their base needs `/v1`. */
-export function anthropicBaseURL(value: string): string {
-  try {
-    const url = new URL(value)
-    const path = url.pathname.replace(/\/+$/, '')
-    url.pathname = /\/v\d+(?:beta\d*)?$/.test(path) ? path : `${path}/v1`
-    return url.toString().replace(/\/$/, '')
-  } catch {
-    return value
-  }
-}
-
 function upstream(value: unknown, index: number): LlmGatewayUpstream {
   if (!record(value)) throw new TypeError(`upstreams[${index}] must be an object`)
   const id = text(value.id, `upstreams[${index}].id`, 128)
@@ -120,10 +108,9 @@ function upstream(value: unknown, index: number): LlmGatewayUpstream {
   const apiKey = optionalText(value.apiKey, `upstreams[${index}].apiKey`, 16_384)
   const apiKeyEnv = optionalIdentifier(value.apiKeyEnv, `upstreams[${index}].apiKeyEnv`, 128)
   if (apiKey !== undefined && apiKey.length < 8) throw new TypeError(`upstreams[${index}].apiKey looks too short`)
-  const baseURL = urlText(value.baseURL, `upstreams[${index}].baseURL`)
   return {
     id,
-    baseURL: driver === 'anthropic-compatible' ? anthropicBaseURL(baseURL) : baseURL,
+    baseURL: urlText(value.baseURL, `upstreams[${index}].baseURL`),
     ...(driver ? { driver } : {}),
     ...(optionalText(value.label, `upstreams[${index}].label`, 128) ? { label: value.label as string } : {}),
     ...(apiKey !== undefined ? { apiKey } : {}),
@@ -240,10 +227,10 @@ function migrateUpstream(value: unknown): unknown {
   if (driver === 'openai-compatible' && path === '/anthropic') {
     return { ...value, baseURL: 'https://api.deepseek.com/v1' }
   }
-  const baseURL = driver === 'anthropic-compatible' && (path === '' || path === '/v1')
-    ? 'https://api.deepseek.com/anthropic'
-    : value.baseURL
-  return driver === 'anthropic-compatible' ? { ...value, baseURL: anthropicBaseURL(baseURL) } : value
+  if (driver === 'anthropic-compatible' && (path === '' || path === '/v1')) {
+    return { ...value, baseURL: 'https://api.deepseek.com/anthropic' }
+  }
+  return value
 }
 
 export function migrateGatewayConfig(value: unknown): unknown {
