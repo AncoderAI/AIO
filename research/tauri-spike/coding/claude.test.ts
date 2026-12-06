@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -117,6 +118,39 @@ it('gives ordinary Claude full file access and loads user settings for login', a
     else process.env.CLAUDE_CONFIG_DIR = previous
     await unlink(settings)
     await rmdir(configDir)
+  }
+})
+
+it('merges the gateway environment into bot settings without user hooks', async () => {
+  const configDir = await mkdtemp(join(tmpdir(), 'aio-claude-bot-settings-'))
+  const settings = join(configDir, 'settings.json')
+  await writeFile(settings, JSON.stringify({
+    env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:62657', ANTHROPIC_AUTH_TOKEN: 'gateway-token' },
+    hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo user-hook' }] }] },
+  }))
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = configDir
+  let merged: Record<string, any> | undefined
+  try {
+    fakeClaude(() => {
+      const args = start.mock.calls[0][1] as string[]
+      const settingsPath = args[args.indexOf('--settings') + 1]
+      merged = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, any>
+      return [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'ok' }]
+    })
+    await runClaude({
+      executable: process.execPath, cwd: tmpdir(), prompt: 'test', role: 'bot',
+      signal: new AbortController().signal, onDelta: () => undefined,
+      environment: { AIO_BOT_CAPABILITY: 'fixture' },
+    })
+    expect(merged?.env).toMatchObject({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:62657', ANTHROPIC_AUTH_TOKEN: 'gateway-token' })
+    expect(merged?.hooks).toEqual({})
+    const args = start.mock.calls[0][1] as string[]
+    expect(args[args.indexOf('--settings') + 1]).not.toBe(settings)
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+    await rm(configDir, { recursive: true, force: true })
   }
 })
 

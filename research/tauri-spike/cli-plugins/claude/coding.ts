@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
@@ -62,7 +62,38 @@ function validateTurn(turn: CodingTurn): void {
   }
 }
 
-async function commandArgs(turn: CodingTurn): Promise<string[]> {
+function claudeSettingsPath(): string | undefined {
+  const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+  return isAbsolute(configDir) ? join(configDir, 'settings.json') : undefined
+}
+
+/**
+ * Bots must not run the user's hooks, but they still need the user's gateway
+ * environment. Merge the two into a private settings file for this child.
+ */
+async function botSettingsFile(): Promise<string | undefined> {
+  const settingsPath = claudeSettingsPath()
+  let settings: Record<string, unknown> = {}
+  if (settingsPath) {
+    try {
+      const parsed = JSON.parse(await readFile(settingsPath, 'utf8')) as unknown
+      if (isRecord(parsed)) settings = parsed
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+  if (!isRecord(settings.env) && Object.keys(settings).length === 0) return undefined
+  const path = join(tmpdir(), `aio-claude-bot-${randomUUID()}.json`)
+  await writeFile(path, JSON.stringify({ ...settings, hooks: {} }), { encoding: 'utf8', mode: 0o600 })
+  return path
+}
+
+interface ClaudeCommand {
+  args: string[]
+  settingsFile?: string
+}
+
+async function commandArgs(turn: CodingTurn): Promise<ClaudeCommand> {
   const { nativeId, model } = turn
   const bot = turn.role === 'bot'
   const tools = bot ? 'Read,Glob,Grep,Edit,Write,Bash,Agent,Skill' : 'Read,Glob,Grep,Edit,Write,Bash'
@@ -73,13 +104,16 @@ async function commandArgs(turn: CodingTurn): Promise<string[]> {
     '--tools', tools, '--allowedTools', tools,
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   ]
-  if (bot) args.push('--forward-subagent-text', '--settings', '{"hooks":{}}')
-  else args.push('--safe-mode', '--disable-slash-commands')
-  if (model) args.push('--model', model)
-  if (!bot) {
-    const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
-    if (isAbsolute(configDir)) {
-      const settings = join(configDir, 'settings.json')
+  let settingsFile: string | undefined
+  if (bot) {
+    args.push('--forward-subagent-text')
+    settingsFile = await botSettingsFile()
+    if (settingsFile) args.push('--settings', settingsFile)
+    else args.push('--settings', '{"hooks":{}}')
+  } else {
+    args.push('--safe-mode', '--disable-slash-commands')
+    const settings = claudeSettingsPath()
+    if (settings) {
       try {
         if ((await stat(settings)).isFile()) args.push('--settings', settings)
       } catch (error) {
@@ -87,8 +121,9 @@ async function commandArgs(turn: CodingTurn): Promise<string[]> {
       }
     }
   }
+  if (model) args.push('--model', model)
   if (nativeId) args.push('--resume', nativeId)
-  return args
+  return { args, ...(settingsFile ? { settingsFile } : {}) }
 }
 
 function boundedError(value: string): string {
@@ -214,6 +249,7 @@ class ClaudeConnection {
     readonly cwd: string,
     readonly model: string | undefined,
     private readonly child: ChildProcessWithoutNullStreams,
+    private readonly settingsFile?: string,
   ) {
     child.stdout.on('data', (chunk: Buffer) => this.read(chunk))
     child.stderr.on('data', (chunk: Buffer) => {
@@ -223,16 +259,20 @@ class ClaudeConnection {
     child.once('error', (error) => this.fail(error))
     child.once('close', (code, signal) => {
       this.closed = true
+      if (this.settingsFile) void unlink(this.settingsFile).catch(() => undefined)
       this.fail(new Error('Claude Code exited (' + String(code ?? signal ?? 'unknown') + '): '
         + (boundedError(this.stderrTail.toString('utf8')) || 'no diagnostic output')))
     })
   }
 
   static async start(turn: CodingTurn, onLaunch?: CodingCliLaunchObserver): Promise<ClaudeConnection> {
-    const args = await commandArgs(turn)
-    if (turn.signal.aborted) throw abortError()
+    const command = await commandArgs(turn)
+    if (turn.signal.aborted) {
+      if (command.settingsFile) await unlink(command.settingsFile).catch(() => undefined)
+      throw abortError()
+    }
     turn.onProgress?.('connecting')
-    const child = spawn(turn.executable, args, {
+    const child = spawn(turn.executable, command.args, {
       cwd: turn.cwd, env: safeChildEnvironment(turn.environment), shell: false, stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, detached: process.platform !== 'win32',
     })
@@ -241,8 +281,11 @@ class ClaudeConnection {
       const onError = (error: Error): void => { child.removeListener('spawn', onSpawn); reject(error) }
       child.once('spawn', onSpawn)
       child.once('error', onError)
+    }).catch(async (error) => {
+      if (command.settingsFile) await unlink(command.settingsFile).catch(() => undefined)
+      throw error
     })
-    const connection = new ClaudeConnection(turn.executable, turn.cwd, turn.model, child)
+    const connection = new ClaudeConnection(turn.executable, turn.cwd, turn.model, child, command.settingsFile)
     try {
       await onLaunch?.({ agent: 'claude', cwd: turn.cwd })
       return connection
