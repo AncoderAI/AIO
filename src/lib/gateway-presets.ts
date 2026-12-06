@@ -286,3 +286,56 @@ export function uniqueProviderId(base: string, upstreams: readonly LlmGatewayUps
 export function presetById(id: string): GatewayProviderPreset | undefined {
   return GATEWAY_PROVIDER_PRESETS.find((preset) => preset.id === id)
 }
+export interface QuickProviderInput {
+  url: string
+  model: string
+  apiKey: string
+  upstreams: readonly LlmGatewayUpstream[]
+  routes: Record<string, unknown>
+}
+
+export interface QuickProviderResult {
+  upstream: LlmGatewayUpstream
+  route: string
+}
+
+/**
+ * A one-step provider setup: URL, model id and key. Known vendors are stored as
+ * their Anthropic-compatible endpoint so the runtime can derive the OpenAI
+ * mirror for OMP.
+ */
+export function quickProvider({ url, model, apiKey, upstreams, routes }: QuickProviderInput): QuickProviderResult {
+  const parsed = new URL(url.trim())
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new TypeError('API URL must be http or https')
+  parsed.hash = ''
+  parsed.search = ''
+  parsed.pathname = parsed.pathname.replace(/\/+$/, '').replace(/\/(v1\/messages|messages|chat\/completions)$/, '')
+  const host = parsed.hostname.toLowerCase()
+  const path = parsed.pathname
+  let baseURL = parsed.toString().replace(/\/+$/, '')
+  let driver: GatewayDriver = /anthropic/i.test(path) ? 'anthropic-compatible' : 'openai-compatible'
+  if (host.endsWith('.aliyuncs.com') && path.startsWith('/compatible-mode')) {
+    baseURL = `${parsed.origin}/apps/anthropic`
+    driver = 'anthropic-compatible'
+  } else if (host === 'api.deepseek.com' && (path === '' || path === '/v1' || path === '/anthropic')) {
+    baseURL = 'https://api.deepseek.com/anthropic'
+    driver = 'anthropic-compatible'
+  }
+  const id = uniqueProviderId(host, upstreams)
+  const name = model.trim()
+  if (!name) throw new TypeError('Model id is required')
+  let route = name
+  let index = 2
+  while (routes[route]) route = `${name}-${index++}`
+  return {
+    upstream: {
+      id,
+      baseURL,
+      driver,
+      label: host,
+      ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+      models: [name],
+    },
+    route,
+  }
+}

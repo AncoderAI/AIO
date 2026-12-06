@@ -889,3 +889,40 @@ ol.gateway-group__members li {
   margin-left: 8px;
   vertical-align: baseline;
 }
+
+.gateway-quick {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+.gateway-quick h4 {
+  margin: 0;
+  font-size: 12px;
+}
+.gateway-quick p {
+  margin: 2px 0 0;
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+.gateway-quick__fields {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 1fr auto;
+  gap: 6px;
+}
+.gateway-quick__fields input {
+  height: 28px;
+  min-width: 0;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--surface);
+}
+@media (max-width: 760px) {
+  .gateway-quick__fields {
+    grid-template-columns: 1fr;
+  }
+}

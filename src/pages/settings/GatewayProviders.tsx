@@ -7,12 +7,14 @@ import {
   type GatewayDriver,
   presetById,
   presetToUpstream,
+  quickProvider,
   uniqueProviderId,
 } from '@/lib/gateway-presets'
 import type { MessageKey, Translate } from '@/lib/i18n'
-import type { LlmGatewayConfig, LlmGatewayProbeRequest, LlmGatewayProbeResult, LlmGatewayStatus, LlmGatewayUpstream } from '@/types/api'
+import type { LlmGatewayConfig, LlmGatewayProbeRequest, LlmGatewayProbeResult, LlmGatewayStatus, LlmGatewayUpstream, PrimeWorkApi } from '@/types/api'
 
 interface GatewayProvidersProps {
+  gateway: NonNullable<PrimeWorkApi['gateway']>
   config: LlmGatewayConfig
   status: LlmGatewayStatus | null
   busy: boolean
@@ -67,14 +69,60 @@ function credentialLabel(upstream: LlmGatewayUpstream, ready: boolean | undefine
   return { tone: 'is-muted', label: t('gateway.providers.keyNone') }
 }
 
-export function GatewayProviders({ config, status, busy, t, onChange, probe }: GatewayProvidersProps) {
+export function GatewayProviders({ gateway, config, status, busy, t, onChange, probe }: GatewayProvidersProps) {
   const [editing, setEditing] = useState<{ mode: 'new' | 'edit'; draft: ProviderDraft } | null>(null)
   const [formError, setFormError] = useState('')
   const [probing, setProbing] = useState(false)
   const [probeNotice, setProbeNotice] = useState('')
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
+  const [quick, setQuick] = useState({ url: '', model: '', apiKey: '' })
+  const [quickBusy, setQuickBusy] = useState(false)
+  const [quickNotice, setQuickNotice] = useState('')
 
   const providerIds = useMemo(() => new Set(config.upstreams.map((upstream) => upstream.id)), [config.upstreams])
+
+  const addQuick = async () => {
+    setFormError('')
+    setQuickNotice('')
+    if (!quick.url.trim() || !quick.model.trim()) {
+      setFormError(t('gateway.quick.required'))
+      return
+    }
+    setQuickBusy(true)
+    try {
+      const { upstream, route } = quickProvider({
+        url: quick.url,
+        model: quick.model,
+        apiKey: quick.apiKey,
+        upstreams: config.upstreams,
+        routes: config.routes,
+      })
+      const model = upstream.models?.[0]
+      if (!model) throw new Error(t('gateway.quick.required'))
+      await onChange({
+        ...config,
+        upstreams: [...config.upstreams, upstream],
+        routes: { ...config.routes, [route]: [{ provider: upstream.id, model }] },
+      })
+      let status = await gateway.status()
+      if (status.phase !== 'running') status = await gateway.start()
+      const results = await Promise.allSettled([
+        gateway.applyAgent('omp', route),
+        gateway.applyAgent('claude', route),
+      ])
+      const failed = results.find((result) => result.status === 'rejected')
+      setQuick({ url: '', model: '', apiKey: '' })
+      if (failed?.status === 'rejected') {
+        setQuickNotice(t('gateway.quick.addedPartial', { route, error: errorMessage(failed.reason) }))
+      } else {
+        setQuickNotice(t('gateway.quick.added', { route }))
+      }
+    } catch (failure) {
+      setFormError(errorMessage(failure))
+    } finally {
+      setQuickBusy(false)
+    }
+  }
 
   const openNew = () => {
     setFormError('')
@@ -198,6 +246,42 @@ export function GatewayProviders({ config, status, busy, t, onChange, probe }: G
         <button type="button" className="button button--primary" disabled={busy || Boolean(editing)} onClick={openNew}>
           <Plus size={12} /> {t('gateway.providers.add')}
         </button>
+      </div>
+
+      <div className="gateway-quick">
+        <div>
+          <h4>{t('gateway.quick.title')}</h4>
+          <p>{t('gateway.quick.hint')}</p>
+        </div>
+        <div className="gateway-quick__fields">
+          <input
+            value={quick.url}
+            spellCheck={false}
+            placeholder={t('gateway.quick.url')}
+            aria-label={t('gateway.quick.url')}
+            onChange={(event) => setQuick({ ...quick, url: event.target.value })}
+          />
+          <input
+            value={quick.model}
+            spellCheck={false}
+            placeholder={t('gateway.quick.model')}
+            aria-label={t('gateway.quick.model')}
+            onChange={(event) => setQuick({ ...quick, model: event.target.value })}
+          />
+          <input
+            type="password"
+            value={quick.apiKey}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder={t('gateway.quick.key')}
+            aria-label={t('gateway.quick.key')}
+            onChange={(event) => setQuick({ ...quick, apiKey: event.target.value })}
+          />
+          <button type="button" className="button button--primary" disabled={busy || quickBusy || Boolean(editing)} onClick={() => void addQuick()}>
+            <Plus size={12} /> {quickBusy ? t('gateway.quick.adding') : t('gateway.quick.submit')}
+          </button>
+        </div>
+        {quickNotice ? <p className="settings-notice" role="status">{quickNotice}</p> : null}
       </div>
 
       {editing ? (

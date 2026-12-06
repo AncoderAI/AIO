@@ -135,6 +135,17 @@ describe('LLM gateway service', () => {
     expect(runtime.config.upstreams[1].apiKeyEnv).toBe('Q_KEY')
   })
 
+  it('adds the OpenAI mirror for Aliyun Anthropic providers', () => {
+    const runtime = runtimeGatewayConfig({
+      upstreams: [{ id: 'aliyun', baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic', driver: 'anthropic-compatible', models: ['m'] }],
+      routes: { aliyun: [{ provider: 'aliyun', model: 'm' }] },
+    })
+    expect(runtime.config.upstreams[0]).toMatchObject({
+      baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic',
+      openaiBaseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+    })
+  })
+
   it('starts and stops the SDK gateway process and reports its address', async () => {
     const { directory, service } = await tempService()
     const dump = join(directory, 'env.json')

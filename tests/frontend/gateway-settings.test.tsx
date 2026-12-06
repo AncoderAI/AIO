@@ -172,7 +172,7 @@ describe('gateway settings', () => {
     await act(async () => setControlValue(preset!, ''))
     await click(button('Add model id'))
     await click(button('Add model id'))
-    const models = [...container.querySelectorAll<HTMLInputElement>('input[aria-label="Model id"]')]
+    const models = [...container.querySelectorAll<HTMLInputElement>('.gateway-provider-editor input[aria-label="Model id"]')]
     expect(models).toHaveLength(2)
     await act(async () => {
       setControlValue(models[0], 'custom-model-a')
@@ -183,6 +183,26 @@ describe('gateway settings', () => {
       form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     })
     expect(saveCalls.at(-1)?.upstreams.at(-1)?.models).toEqual(['custom-model-a', 'custom-model-b'])
+  })
+
+  it('adds a quick provider from URL, model and key and connects both agents', async () => {
+    await render()
+    await click(tab('Providers'))
+    await act(async () => {
+      setControlValue(inputByPlaceholder('API URL'), 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1')
+      setControlValue(inputByPlaceholder('Model id'), 'deepseek-v4.1-flash-1017')
+      setControlValue(inputByPlaceholder('API key'), 'sk-test-key')
+    })
+    await click(button('Add and connect'))
+    const saved = saveCalls.at(-1)
+    expect(saved?.upstreams.at(-1)).toMatchObject({
+      baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic',
+      driver: 'anthropic-compatible',
+      apiKey: 'sk-test-key',
+      models: ['deepseek-v4.1-flash-1017'],
+    })
+    expect(saved?.routes['deepseek-v4.1-flash-1017']).toHaveLength(1)
+    expect(appliedAgents).toEqual(expect.arrayContaining(['omp', 'claude']))
   })
 
   it('creates a routing group with its first member', async () => {

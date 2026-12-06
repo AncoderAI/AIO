@@ -119,7 +119,12 @@ export function GatewaySettings({ bridge }: GatewaySettingsProps) {
       const saved = await gateway.saveConfig(next)
       setConfig(saved)
       setDraft(JSON.stringify(saved, null, 2))
-      setStatus(await gateway.status())
+      let nextStatus = await gateway.status()
+      if (nextStatus.phase === 'running' && nextStatus.restartRequired) {
+        await gateway.stop()
+        nextStatus = await gateway.start()
+      }
+      setStatus(nextStatus)
       setNotice(t('gateway.settings.saved'))
     } catch (failure) {
       setError(errorMessage(failure))
@@ -363,6 +368,7 @@ export function GatewaySettings({ bridge }: GatewaySettingsProps) {
 
       {tab === 'providers' && config ? (
         <GatewayProviders
+          gateway={gateway}
           config={config}
           status={status}
           busy={busy}

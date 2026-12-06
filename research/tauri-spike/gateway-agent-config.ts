@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { dump, load } from 'js-yaml'
 
 import { withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
+import { openAiCompatibleBaseURL } from './gateway-service'
 import type { GatewayAgentId, GatewayAgentWiringState, GatewayAgentWiringStatus, LlmGatewayConfig, LlmGatewayStatus, LlmGatewayToken } from '../../src/types/api'
 
 const CLAUDE_ENV_KEYS = [
@@ -123,12 +124,15 @@ export class GatewayAgentConfig {
     const routes = Object.keys(withGatewayAutoGroups(connection.config).routes)
     if (!routes.includes(route)) throw new Error('The selected gateway route is no longer configured')
     const candidates = withGatewayAutoGroups(connection.config).routes[route] ?? []
-    const drivers = candidates.flatMap((candidate) => {
-      const upstream = connection.config.upstreams.find((entry) => entry.id === candidate.provider)
-      return upstream ? [upstream.driver ?? 'openai-compatible'] : []
-    })
     const required = agent === 'claude' ? 'anthropic-compatible' : 'openai-compatible'
-    if (drivers.length && !drivers.includes(required)) {
+    const supported = candidates.flatMap((candidate) => {
+      const upstream = connection.config.upstreams.find((entry) => entry.id === candidate.provider)
+      if (!upstream) return []
+      if ((upstream.driver ?? 'openai-compatible') === required) return [true]
+      if (required === 'openai-compatible' && upstream.driver === 'anthropic-compatible' && openAiCompatibleBaseURL(upstream.baseURL)) return [true]
+      return [false]
+    })
+    if (supported.length && !supported.some(Boolean)) {
       throw new Error(`Route ${route} has no ${required} provider for ${agent === 'claude' ? 'Claude Code' : 'OMP'}`)
     }
     const stash = await this.#readStash()
