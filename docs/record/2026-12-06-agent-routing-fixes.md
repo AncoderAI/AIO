@@ -70,7 +70,14 @@
 - 启动失败只写诊断日志，不阻塞 workbench；界面显示失败状态。
 - 启动成功后自动刷新已接入的 OMP/Claude Code 配置。
 
-### 8. 设置面板
+### 8. Claude Code Bot 的网关环境
+
+- AIO 的 Claude Code Bot 原本用 `--settings '{"hooks":{}}'`，会覆盖 `~/.claude/settings.json` 中的网关 `env`。
+- 现在 Bot 启动时把全局 `env` 合并到私有临时 settings 文件，同时保持 `hooks: {}`。
+- 临时文件权限 0600，子进程关闭后删除。
+- 这样 AIO Bot 使用 `--model <路由>` 时也会走网关，而不是直连 Anthropic。
+
+### 9. 设置面板
 
 - 新增 **Agent 接入** 页签。
 - 可选择 OMP/Claude Code 的路由、接入、更新、断开。

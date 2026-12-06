@@ -44,3 +44,5 @@
 26. 且需要允许用户手工输入多组model id
 27. 密钥环境变量，是必须填的吗？
 28. 每次打开AIO时，默认需要启动网关
+29. 改为https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1，还是失败！
+30. 哪里配置出了问题？
