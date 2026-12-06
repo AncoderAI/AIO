@@ -2,7 +2,7 @@
 
 - 日期：2026-12-06
 - 版本：v2（三轮评审后）
-- 状态：Phase 1 待确认；底层类型与服务代码已草拟，尚未完整验证
+- 状态：Phase 1 已实现；类型检查、聚焦测试与界面截图验证通过
 - 目标仓库：`D:/Github/Ancoder/AIO`
 - 参考仓库：`E:/github/多合一/magpie`
 - 文档位置：`research/tauri-spike/aio-magpie-llm-gateway-plan.md`
@@ -247,9 +247,9 @@ interface LlmGatewayStatus {
 
 当前状态：
 
-- A/B 已草拟：类型扩展、Key 编译、运行时配置、`probeModels`、`clearTrace`。
-- A/B 尚未通过完整类型检查。
-- C-H 尚未开始。
+- A/B 已完成：类型扩展、Key 编译、运行时配置、旧配置迁移、`probeModels`、`clearTrace`。
+- C-G 已完成：预设目录、服务商编辑器、路由组编辑器、观测/设置面板、中英文文案与样式。
+- H 已完成聚焦测试：14 个后端/前端用例通过；完整 `npm run check` 仍受仓库既有 lint 诊断影响。
 
 ## 8. 验证计划
 
@@ -296,15 +296,15 @@ npx vitest run tests/backend/llm-gateway-service.test.ts tests/frontend/gateway-
 ### 8.4 打包验证
 
 - 按 `research/tauri-spike/windows-packaging.md` 打包。
-- 确认安装包能找到 AIO-SDK；若不能，网关需显示明确错误与配置入口。
-- 产物发布到 `D:/Github/Ancoder/AIO/release`。
+- 试用包已发布：`AIO_2.0.13_x64-gateway-trial-setup.exe`、`AIO_2.0.13_x64-gateway-trial-portable.exe`、`SHA256SUMS-gateway-trial.txt`。
+- 安装包已包含 `probe-sidecar/sdk/aio.mjs`；`7z t`、前端资源哈希检查、随包 Node + SDK 网关冒烟均通过。
 
 ## 9. 风险与待确认
 
 1. AIO-SDK 随包问题
-   - 当前查找顺序：`AIO_SDK_CLI`、`AIO_SDK_ROOT`、资源目录 `sdk/aio.mjs`、兄弟目录 `AIO-SDK`。
-   - 若不随包，装机后网关无法启动。
-   - 建议把 SDK 产物 stage 到安装包。
+   - 已实现 `stage-gateway-sdk.mjs`：从 `AIO_SDK_CLI`、`AIO_SDK_ROOT` 或兄弟目录 `AIO-SDK` 复制 `apps/aio/dist/aio.mjs` 到 `sidecar/sdk/aio.mjs`。
+   - `prepare-workbench.mjs` 会调用该脚本；`tauri.conf.json` 将该目录打包到 `probe-sidecar/sdk/`。
+   - 打包机缺少 SDK 时只告警，装包后网关显示 SDK 未找到。
 2. Key 存储
    - 当前方案为配置文件；POSIX 权限 0600，Windows 依赖用户目录 ACL。
    - 若要求系统凭据库，需要新增 Windows Credential Manager / macOS Keychain 抽象。
@@ -360,3 +360,4 @@ npx vitest run tests/backend/llm-gateway-service.test.ts tests/frontend/gateway-
 - 验收标准增加“运行时配置不含明文 Key”和“变更后正确提示重启”。
 - 增加 `prepare-workbench.mjs` 重建步骤，避免只改 TypeScript 而未更新随包 sidecar。
 - 明确错误分类、Key 优先级、组名唯一性与模型自由输入。
+- 实现 SDK CLI 随包：复制 `aio.mjs` 到 `sidecar/sdk/` 并加入 Tauri resources。

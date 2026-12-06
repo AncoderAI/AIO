@@ -38,6 +38,7 @@ const domainNames: Record<DesktopDomain, string> = {
   longRun: 'long-run',
   skillRuns: 'skill-runs',
   providers: 'providers',
+  gateway: 'gateway',
   terminal: 'terminal',
   git: 'git',
   plugins: 'plugins',
@@ -59,6 +60,7 @@ const eventMethods = new Map<string, string>([
   ['browser.onChanged', 'browser:changed'],
   ['browser.onPointer', 'browser:pointer'],
   ['browser.onActivity', 'browser:activity'],
+  ['gateway.onChanged', 'gateway:changed'],
 ])
 
 function methodName(value: string): string {

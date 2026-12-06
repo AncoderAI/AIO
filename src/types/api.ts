@@ -954,6 +954,96 @@ export interface HeadlessSession extends HeadlessSessionSummary {
   olderCursor?: string
 }
 
+export interface LlmGatewayUpstream {
+  id: string
+  baseURL: string
+  driver?: string
+  label?: string
+  /** Stored in the app config (0600) and passed to the SDK through a per-provider environment variable. */
+  apiKey?: string
+  /** Environment variable the SDK process reads the API key from when no apiKey is stored. */
+  apiKeyEnv?: string
+  models?: string[]
+}
+
+export interface LlmGatewayCandidate {
+  provider: string
+  model: string
+}
+
+export type LlmGatewayStrategy = 'order' | 'rotate'
+
+export interface LlmGatewayConfig {
+  tokenEnv?: string
+  port?: number
+  strategy?: LlmGatewayStrategy
+  upstreams: LlmGatewayUpstream[]
+  routes: Record<string, LlmGatewayCandidate[]>
+}
+
+export interface LlmGatewayProbeRequest {
+  baseURL: string
+  driver?: string
+  apiKey?: string
+  apiKeyEnv?: string
+}
+
+export interface LlmGatewayProbeResult {
+  models: string[]
+  /** True when the provider answered but listed no models. */
+  empty?: boolean
+}
+
+export type LlmGatewayPhase = 'stopped' | 'starting' | 'running' | 'failed'
+
+export interface LlmGatewayStatus {
+  phase: LlmGatewayPhase
+  url?: string
+  port?: number
+  pid?: number
+  startedAt?: number
+  error?: string
+  configPath: string
+  tracePath: string
+  tokenEnv: string
+  tokenReady: boolean
+  tokenSource: 'environment' | 'generated' | 'none'
+  restartRequired: boolean
+  /** Whether each upstream has a key stored or its apiKeyEnv is present in the SDK process environment. */
+  credentials: Record<string, boolean>
+  /** Path of the generated SDK config written by AIO. */
+  runtimeConfigPath: string
+  /** Whether the AIO SDK gateway CLI was found. */
+  sdkAvailable: boolean
+  sdkPath?: string
+}
+
+export interface LlmGatewayTraceEntry {
+  seq: number
+  routeId: number
+  at: string
+  model: string
+  dialect: string
+  provider: string
+  candidateModel: string
+  attempt: number
+  outcome: string
+  error?: string
+  kind?: string
+}
+
+export interface LlmGatewayTraceEntries {
+  entries: LlmGatewayTraceEntry[]
+  cursor: number
+  truncated?: boolean
+}
+
+export interface LlmGatewayToken {
+  tokenEnv: string
+  source: 'environment' | 'generated' | 'none'
+  value?: string
+}
+
 export interface PrimeWorkApi {
   grokBuild?: {
     status(): Promise<GrokBuildStatus>
@@ -1054,6 +1144,18 @@ export interface PrimeWorkApi {
     report(runId: string): Promise<SkillRunReport>
     install(runId: string, name?: string): Promise<SkillRecord>
     onChanged(callback: (snapshot: SkillRunSnapshot) => void): () => void
+  }
+  gateway?: {
+    status(): Promise<LlmGatewayStatus>
+    config(): Promise<LlmGatewayConfig>
+    saveConfig(config: LlmGatewayConfig): Promise<LlmGatewayConfig>
+    start(): Promise<LlmGatewayStatus>
+    stop(): Promise<LlmGatewayStatus>
+    token(): Promise<LlmGatewayToken>
+    trace(afterSeq?: number): Promise<LlmGatewayTraceEntries>
+    clearTrace(): Promise<boolean>
+    probeModels(request: LlmGatewayProbeRequest): Promise<LlmGatewayProbeResult>
+    onChanged(callback: (status: LlmGatewayStatus) => void): () => void
   }
   providers: {
     catalog(force?: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>

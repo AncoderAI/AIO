@@ -18,6 +18,7 @@
     "active": true,
     "resources": {
       "../sidecar/*.cjs": "probe-sidecar/",
+      "../sidecar/sdk/aio.mjs": "probe-sidecar/sdk/aio.mjs",
       "../sidecar/grok-build-runtime/": "probe-sidecar/grok-build-runtime/"
     }
   }

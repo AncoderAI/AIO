@@ -6,7 +6,7 @@ import { lstat, mkdir, readdir, realpath, stat, unlink, writeFile } from 'node:f
 import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
-import type { AgentWorktreeCreateOptions, AppSettings, GrokBuildStatus, HeadlessJob, HeadlessStartOptions, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import type { AgentWorktreeCreateOptions, AppSettings, GrokBuildStatus, HeadlessJob, HeadlessStartOptions, LlmGatewayProbeRequest, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { configureCodingCliResourceLimits, codingCliResourceLimits } from './cli-plugins/resource-limits'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
@@ -52,6 +52,7 @@ import { SessionWorktreeAutomation } from './session-worktree-automation'
 import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 import { systemProxyEnvironment } from './system-proxy'
+import { LlmGatewayService } from './gateway-service'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
@@ -72,6 +73,7 @@ interface ServiceContext {
   codingPlugins: CodingCliPluginRegistry
   ompHeadless: OmpHeadlessExecution
   grokBuild: ReturnType<typeof grokBuildControl>
+  gateway: LlmGatewayService
   headless: HeadlessService
   agentWorktrees: AgentWorktreeManager
   worktreeAutomation: SessionWorktreeAutomation
@@ -801,6 +803,15 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'sessions:read':
       context.startSessionChanges()
       return context.sessions.read(first)
+    case 'gateway:status': return context.gateway.status()
+    case 'gateway:config': return context.gateway.config()
+    case 'gateway:save-config': return context.gateway.saveConfig(first)
+    case 'gateway:start': return context.gateway.start()
+    case 'gateway:stop': return context.gateway.stop()
+    case 'gateway:token': return context.gateway.token()
+    case 'gateway:trace': return context.gateway.trace(typeof first === 'number' ? first : 0)
+    case 'gateway:clear-trace': return context.gateway.clearTrace()
+    case 'gateway:probe-models': return context.gateway.probeModels(first as LlmGatewayProbeRequest)
     case 'providers:catalog':
       if (context.smoke) return { primeVersion: 'unknown', refreshedAt: new Date().toISOString(), models: [], providers: [], warning: 'OMP discovery is disabled in UI smoke mode.' }
       await context.codingPlugins.requireReady('omp')
@@ -953,6 +964,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   })
   const projectSearch = new ProjectSearchService((rootValue) => authorizedCwd(context, rootValue))
   const desktopIdes = new DesktopIdeService((rootValue) => authorizedCwd(context, rootValue))
+  const gateway = new LlmGatewayService(appDataPath, resourceRoot)
+  gateway.onChanged((status) => emit({ event: 'gateway:changed', payload: status }))
   const smokeRunner = async ({ prompt, nativeId, signal, onDelta }: {
     prompt: string
     nativeId?: string
@@ -1193,7 +1206,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 30_000)
   worktreeRetryTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, coding, codingCliHistory, launchLedger, codingPlugins, ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, coding, codingCliHistory, launchLedger, codingPlugins, ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
@@ -1434,7 +1447,7 @@ After context compaction or a restart, use task-list --json to find your existin
   const backgroundReads = new Set([
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
-    'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
+    'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'gateway:trace', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
     'headless:list-sessions', 'headless:read-session',
   ])
   // Panel reads must not queue behind checkout or agent startup.
@@ -1492,7 +1505,7 @@ After context compaction or a restart, use task-list --json to find your existin
   context.terminalWorktreeDelivery.stop()
   await context.botControl?.stop()
   activeBotControl = undefined
-  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.initialDiscovery, ...backgroundReplies])
+  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.gateway.dispose(), context.initialDiscovery, ...backgroundReplies])
   await context.grokBuild.provider.close()
   await recovery
   await context.headlessRecovery.flush()

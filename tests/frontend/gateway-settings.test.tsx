@@ -1,0 +1,170 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { GatewaySettings } from '../../src/pages/settings/GatewaySettings'
+import type { LlmGatewayConfig, LlmGatewayStatus, LlmGatewayTraceEntry, PrimeWorkApi } from '../../src/types/api'
+
+const config: LlmGatewayConfig = {
+  tokenEnv: 'AIO_GATEWAY_TOKEN',
+  port: 0,
+  strategy: 'order',
+  upstreams: [{ id: 'deepseek', label: 'DeepSeek', baseURL: 'https://api.deepseek.com/v1', driver: 'openai-compatible', apiKeyEnv: 'DEEPSEEK_KEY', models: ['deepseek-chat'] }],
+  routes: { fast: [{ provider: 'deepseek', model: 'deepseek-chat' }] },
+}
+const status: LlmGatewayStatus = {
+  phase: 'running',
+  url: 'http://127.0.0.1:3425',
+  port: 3425,
+  configPath: 'C:/data/llm-gateway.json',
+  runtimeConfigPath: 'C:/data/llm-gateway.runtime.json',
+  tracePath: 'C:/data/llm-gateway-trace.jsonl',
+  tokenEnv: 'AIO_GATEWAY_TOKEN',
+  tokenReady: true,
+  tokenSource: 'environment',
+  restartRequired: false,
+  credentials: { deepseek: true },
+  sdkAvailable: true,
+  sdkPath: 'C:/sdk/aio.mjs',
+}
+const traceEntries: LlmGatewayTraceEntry[] = [
+  { seq: 1, routeId: 1, at: '2026-12-05T00:00:00.000Z', model: 'fast', dialect: 'openai-chat', provider: 'deepseek', candidateModel: 'deepseek-chat', attempt: 0, outcome: 'next', error: '429' },
+  { seq: 2, routeId: 1, at: '2026-12-05T00:00:01.000Z', model: 'fast', dialect: 'openai-chat', provider: 'deepseek', candidateModel: 'deepseek-chat', attempt: 1, outcome: 'success' },
+]
+
+let root: Root
+let container: HTMLDivElement
+let saveCalls: LlmGatewayConfig[]
+let clearCalls: number
+
+beforeEach(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  saveCalls = []
+  clearCalls = 0
+})
+
+afterEach(() => {
+  act(() => root.unmount())
+  container.remove()
+  vi.restoreAllMocks()
+})
+
+function bridge(initialTrace = traceEntries): PrimeWorkApi {
+  return {
+    gateway: {
+      status: async () => status,
+      config: async () => config,
+      saveConfig: async (next: LlmGatewayConfig) => { saveCalls.push(next); return next },
+      start: async () => status,
+      stop: async () => ({ ...status, phase: 'stopped' }),
+      token: async () => ({ tokenEnv: 'AIO_GATEWAY_TOKEN', source: 'environment', value: 'token-value' }),
+      trace: async () => ({ entries: initialTrace, cursor: 2 }),
+      clearTrace: async () => { clearCalls += 1; return true },
+      probeModels: async () => ({ models: ['model-a', 'model-b'] }),
+      onChanged: () => () => undefined,
+    },
+  } as unknown as PrimeWorkApi
+}
+
+async function render(initialTrace = traceEntries) {
+  await act(async () => {
+    root.render(<GatewaySettings bridge={bridge(initialTrace)} />)
+  })
+}
+
+function tab(label: string): HTMLButtonElement {
+  const found = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((button) => button.textContent?.includes(label))
+  if (!found) throw new Error(`Missing tab ${label}`)
+  return found
+}
+
+function button(label: string): HTMLButtonElement {
+  const found = [...container.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent?.trim() === label)
+  if (!found) throw new Error(`Missing button ${label}`)
+  return found
+}
+
+async function click(element: HTMLElement) {
+  await act(async () => {
+    element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  })
+}
+
+function setControlValue(element: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string) {
+  const prototype = element instanceof HTMLSelectElement
+    ? HTMLSelectElement.prototype
+    : element instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype
+  const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set
+  if (!setter) throw new Error('No value setter')
+  setter.call(element, value)
+  element.dispatchEvent(new Event('input', { bubbles: true }))
+  element.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
+function inputByPlaceholder(placeholder: string): HTMLInputElement {
+  const found = [...container.querySelectorAll<HTMLInputElement>('input')].find((input) => input.placeholder === placeholder)
+  if (!found) throw new Error(`Missing input ${placeholder}`)
+  return found
+}
+
+describe('gateway settings', () => {
+  it('shows the running address and configured provider', async () => {
+    await render()
+    expect(container.textContent).toContain('http://127.0.0.1:3425')
+    await click(tab('Providers'))
+    expect(container.textContent).toContain('DeepSeek')
+    expect(container.textContent).toContain('Key ready')
+  })
+
+  it('shows routing groups with their ordered members', async () => {
+    await render()
+    await click(tab('Routing groups'))
+    const name = container.querySelector<HTMLInputElement>('input[aria-label="Rename group"]')
+    expect(name?.value).toBe('fast')
+    expect(container.textContent).toContain('deepseek/deepseek-chat')
+  })
+
+  it('adds a provider from a preset', async () => {
+    await render()
+    await click(tab('Providers'))
+    await click(button('Add provider'))
+    const preset = container.querySelector<HTMLSelectElement>('.gateway-provider-editor select')
+    expect(preset).not.toBeNull()
+    await act(async () => setControlValue(preset!, 'openai'))
+    const form = container.querySelector<HTMLFormElement>('.gateway-provider-editor')
+    expect(form).not.toBeNull()
+    await act(async () => {
+      form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(saveCalls.at(-1)?.upstreams.map((upstream) => upstream.id)).toContain('openai')
+  })
+
+  it('creates a routing group with its first member', async () => {
+    await render()
+    await click(tab('Routing groups'))
+    await act(async () => setControlValue(inputByPlaceholder('New group name'), 'backup'))
+    await click(button('Create group'))
+    expect(saveCalls.at(-1)?.routes.backup).toEqual([{ provider: 'deepseek', model: 'deepseek-chat' }])
+  })
+
+  it('switches the global routing mode', async () => {
+    await render()
+    await click(tab('Routing groups'))
+    await click(button('Round robin'))
+    expect(saveCalls.at(-1)?.strategy).toBe('rotate')
+  })
+
+  it('summarizes and clears the routing trace', async () => {
+    await render()
+    expect(container.textContent).toContain('fast')
+    expect(container.textContent).toContain('success')
+    await click(button('Clear trace'))
+    expect(clearCalls).toBe(1)
+    expect(container.textContent).not.toContain('success')
+  })
+})
