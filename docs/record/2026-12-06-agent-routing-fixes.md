@@ -93,7 +93,16 @@
 - Agent 接入时校验路由是否包含对应方言的 provider；不匹配会直接提示，而不是运行时 502。
 - 同一个 Aliyun 账号可配置两个 provider 和两个路由：OMP 用 OpenAI 路由，Claude 用 Anthropic 路由。
 
-### 11. 设置面板
+### 11. 三字段快速添加
+
+- 服务商页新增快速添加，只要求：API URL、模型 ID、API Key。
+- AIO 自动生成 provider id、名称、模型列表和路由。
+- 已知厂商自动补齐另一协议端点：例如 Aliyun 的 Anthropic 地址会自动派生 OpenAI 地址。
+- 一个 provider/route 同时服务 OMP（OpenAI Chat）和 Claude Code（Anthropic Messages）。
+- 保存后自动重启网关，并自动接入 OMP 与 Claude Code。
+- 删除“必须建两个 provider/route”的要求。
+
+### 12. 设置面板
 
 - 新增 **Agent 接入** 页签。
 - 可选择 OMP/Claude Code 的路由、接入、更新、断开。

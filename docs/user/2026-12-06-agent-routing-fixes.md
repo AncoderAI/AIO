@@ -48,3 +48,6 @@
 30. 哪里配置出了问题？
 31. 云厂商给的API是：https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic。你的格式建议是错的！
 32. 为何OMP不行了
+33. 这不就是实现在OPENAI与Anthropic格式之间转换的吗？
+34. 这对用户要求太高了，配置太复杂了！
+35. 用户只需要输入他所购买的：URL，model id，key，这三个，其他应AIO自动完成！
