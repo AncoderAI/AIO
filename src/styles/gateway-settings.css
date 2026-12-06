@@ -405,7 +405,7 @@
 }
 .gateway-field input,
 .gateway-field select,
-.gateway-models-input,
+.gateway-model-row input,
 .gateway-group-create input,
 .gateway-group-create select,
 .gateway-member-add input,
@@ -424,7 +424,7 @@
 }
 .gateway-field input:focus,
 .gateway-field select:focus,
-.gateway-models-input:focus,
+.gateway-model-row input:focus,
 .gateway-group-create input:focus,
 .gateway-group-create select:focus,
 .gateway-member-add input:focus,
@@ -451,11 +451,20 @@
   color: var(--text-tertiary);
   font-size: 10px;
 }
-.gateway-models-input {
-  height: 96px;
-  padding: 7px;
-  line-height: 1.5;
-  resize: vertical;
+.gateway-model-list {
+  display: grid;
+  gap: 6px;
+}
+.gateway-model-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.gateway-model-row input {
+  flex: 1;
+}
+.gateway-model-add {
+  justify-self: start;
 }
 .gateway-form-actions {
   display: flex;

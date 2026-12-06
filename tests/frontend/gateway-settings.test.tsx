@@ -163,6 +163,28 @@ describe('gateway settings', () => {
     expect(saveCalls.at(-1)?.upstreams.map((upstream) => upstream.id)).toContain('openai')
   })
 
+  it('accepts multiple manually entered model ids for a custom provider', async () => {
+    await render()
+    await click(tab('Providers'))
+    await click(button('Add provider'))
+    const preset = container.querySelector<HTMLSelectElement>('.gateway-provider-editor select')
+    expect(preset).not.toBeNull()
+    await act(async () => setControlValue(preset!, ''))
+    await click(button('Add model id'))
+    await click(button('Add model id'))
+    const models = [...container.querySelectorAll<HTMLInputElement>('input[aria-label="Model id"]')]
+    expect(models).toHaveLength(2)
+    await act(async () => {
+      setControlValue(models[0], 'custom-model-a')
+      setControlValue(models[1], 'custom-model-b')
+    })
+    const form = container.querySelector<HTMLFormElement>('.gateway-provider-editor')
+    await act(async () => {
+      form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(saveCalls.at(-1)?.upstreams.at(-1)?.models).toEqual(['custom-model-a', 'custom-model-b'])
+  })
+
   it('creates a routing group with its first member', async () => {
     await render()
     await click(tab('Routing groups'))

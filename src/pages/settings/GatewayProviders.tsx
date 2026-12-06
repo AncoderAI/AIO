@@ -29,7 +29,7 @@ interface ProviderDraft {
   driver: GatewayDriver
   apiKey: string
   apiKeyEnv: string
-  models: string
+  models: string[]
 }
 
 function draftFromUpstream(upstream: LlmGatewayUpstream): ProviderDraft {
@@ -41,7 +41,7 @@ function draftFromUpstream(upstream: LlmGatewayUpstream): ProviderDraft {
     driver: upstream.driver === 'anthropic-compatible' ? 'anthropic-compatible' : 'openai-compatible',
     apiKey: upstream.apiKey ?? '',
     apiKeyEnv: upstream.apiKeyEnv ?? '',
-    models: (upstream.models ?? []).join('\n'),
+    models: [...(upstream.models ?? [])],
   }
 }
 
@@ -57,12 +57,8 @@ function draftFromPreset(presetId: string, upstreams: readonly LlmGatewayUpstrea
     driver: upstream.driver === 'anthropic-compatible' ? 'anthropic-compatible' : 'openai-compatible',
     apiKey: '',
     apiKeyEnv: upstream.apiKeyEnv ?? '',
-    models: (upstream.models ?? []).join('\n'),
+    models: [...(upstream.models ?? [])],
   }
-}
-
-function parseModels(value: string): string[] {
-  return [...new Set(value.split(/[\n,]/).map((model) => model.trim()).filter(Boolean))]
 }
 
 function credentialLabel(upstream: LlmGatewayUpstream, ready: boolean | undefined, t: Translate): { tone: string; label: string } {
@@ -95,7 +91,7 @@ export function GatewayProviders({ config, status, busy, t, onChange, probe }: G
   const choosePreset = (presetId: string) => {
     if (!editing) return
     if (!presetId) {
-      setEditing({ ...editing, draft: { ...editing.draft, presetId: '' } })
+      setEditing({ ...editing, draft: { ...editing.draft, presetId: '', models: [] } })
       return
     }
     setFormError('')
@@ -128,6 +124,7 @@ export function GatewayProviders({ config, status, busy, t, onChange, probe }: G
       setFormError(t('gateway.providers.keyEnvInvalid'))
       return
     }
+    const models = [...new Set(draft.models.map((model) => model.trim()).filter(Boolean))]
     const upstream: LlmGatewayUpstream = {
       id: draft.id,
       baseURL: draft.baseURL.trim(),
@@ -135,7 +132,7 @@ export function GatewayProviders({ config, status, busy, t, onChange, probe }: G
       ...(draft.label.trim() ? { label: draft.label.trim() } : {}),
       ...(draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
       ...(draft.apiKeyEnv.trim() ? { apiKeyEnv: draft.apiKeyEnv.trim() } : {}),
-      ...(parseModels(draft.models).length ? { models: parseModels(draft.models) } : {}),
+      ...(models.length ? { models } : {}),
     }
     const upstreams = mode === 'new'
       ? [...config.upstreams, upstream]
@@ -177,7 +174,7 @@ export function GatewayProviders({ config, status, busy, t, onChange, probe }: G
         ...(editing.draft.apiKeyEnv.trim() ? { apiKeyEnv: editing.draft.apiKeyEnv.trim() } : {}),
       })
       if (result.models.length) {
-        updateDraft({ models: result.models.join('\n') })
+        updateDraft({ models: result.models })
         setProbeNotice(t('gateway.providers.probeFound', { count: result.models.length }))
       } else {
         setProbeNotice(t('gateway.providers.probeEmpty'))
@@ -258,13 +255,34 @@ export function GatewayProviders({ config, status, busy, t, onChange, probe }: G
               <RefreshCw size={12} className={probing ? 'is-spinning' : undefined} /> {probing ? t('gateway.providers.probing') : t('gateway.providers.probe')}
             </button>
           </div>
-          <textarea
-            className="gateway-models-input"
-            value={editing.draft.models}
-            spellCheck={false}
-            placeholder={t('gateway.providers.modelsPlaceholder')}
-            onChange={(event) => updateDraft({ models: event.target.value })}
-          />
+          <div className="gateway-model-list">
+            {editing.draft.models.map((model, index) => (
+              <div className="gateway-model-row" key={index}>
+                <input
+                  value={model}
+                  spellCheck={false}
+                  placeholder={t('gateway.providers.modelPlaceholder')}
+                  aria-label={t('gateway.providers.modelPlaceholder')}
+                  onChange={(event) => {
+                    const models = [...editing.draft.models]
+                    models[index] = event.target.value
+                    updateDraft({ models })
+                  }}
+                />
+                <button
+                  type="button"
+                  className="button button--icon"
+                  aria-label={t('gateway.providers.removeModel')}
+                  onClick={() => updateDraft({ models: editing.draft.models.filter((_model, current) => current !== index) })}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ))}
+            <button type="button" className="button gateway-model-add" onClick={() => updateDraft({ models: [...editing.draft.models, ''] })}>
+              <Plus size={12} /> {t('gateway.providers.addModel')}
+            </button>
+          </div>
           <p className="gateway-hint">{t('gateway.providers.modelsHint')}</p>
           {probeNotice ? <p className="settings-notice" role="status">{probeNotice}</p> : null}
           {formError ? <p className="settings-error" role="alert">{formError}</p> : null}
