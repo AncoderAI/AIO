@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { gatewayAutoGroups, withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
-import { LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, stripWindowsExtendedPath, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
+import { LlmGatewayService, anthropicBaseURL, migrateGatewayConfig, runtimeGatewayConfig, stripWindowsExtendedPath, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
 
 const directories: string[] = []
 const servers: Server[] = []
@@ -75,12 +75,23 @@ describe('LLM gateway service', () => {
       upstreams: [{ id: 'deepseek', baseURL: 'https://api.deepseek.com/v1', driver: 'anthropic-compatible' }],
       routes: {},
     })
-    expect(validateGatewayConfig(anthropic).upstreams[0].baseURL).toBe('https://api.deepseek.com/anthropic')
+    expect(validateGatewayConfig(anthropic).upstreams[0].baseURL).toBe('https://api.deepseek.com/anthropic/v1')
     const openai = migrateGatewayConfig({
       upstreams: [{ id: 'deepseek', baseURL: 'https://api.deepseek.com/anthropic', driver: 'openai-compatible' }],
       routes: {},
     })
     expect(validateGatewayConfig(openai).upstreams[0].baseURL).toBe('https://api.deepseek.com/v1')
+  })
+
+  it('adds /v1 to Anthropic-compatible base URLs', () => {
+    expect(anthropicBaseURL('https://api.anthropic.com')).toBe('https://api.anthropic.com/v1')
+    expect(anthropicBaseURL('https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic')).toBe('https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1')
+    expect(anthropicBaseURL('https://api.anthropic.com/v1')).toBe('https://api.anthropic.com/v1')
+    const config = validateGatewayConfig({
+      upstreams: [{ id: 'a', baseURL: 'https://example.test/anthropic', driver: 'anthropic-compatible' }],
+      routes: {},
+    })
+    expect(config.upstreams[0].baseURL).toBe('https://example.test/anthropic/v1')
   })
 
   it('drops route candidates whose provider was removed', () => {

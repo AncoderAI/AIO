@@ -32,7 +32,7 @@ export const GATEWAY_PROVIDER_PRESETS: GatewayProviderPreset[] = [
     id: 'deepseek-anthropic',
     label: 'DeepSeek (Anthropic)',
     driver: 'anthropic-compatible',
-    baseURL: 'https://api.deepseek.com/anthropic',
+    baseURL: 'https://api.deepseek.com/anthropic/v1',
     keyEnv: 'DEEPSEEK_API_KEY',
     models: ['deepseek-v4-pro', 'deepseek-flash', 'deepseek-v4-flash'],
   },
@@ -116,6 +116,14 @@ export const GATEWAY_PROVIDER_PRESETS: GatewayProviderPreset[] = [
     baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     keyEnv: 'DASHSCOPE_API_KEY',
     models: ['qwen3.6-plus', 'qwen3-coder-flash', 'qwen3.5-plus'],
+  },
+  {
+    id: 'alibaba-token-plan',
+    label: 'Alibaba Token Plan',
+    driver: 'anthropic-compatible',
+    baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1',
+    keyEnv: 'ALIYUN_API_KEY',
+    models: ['deepseek-v4.1-flash-1017'],
   },
   {
     id: 'siliconflow',
