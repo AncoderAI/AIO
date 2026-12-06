@@ -1,10 +1,10 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { gatewayAutoGroups, withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
-import { LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
+import { LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, stripWindowsExtendedPath, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
 
 const directories: string[] = []
 const servers: Server[] = []
@@ -32,6 +32,12 @@ afterEach(async () => {
 })
 
 describe('LLM gateway service', () => {
+  it('normalizes extended-length Windows paths before spawning Node', () => {
+    expect(stripWindowsExtendedPath('\\\\?\\C:\\AIO\\probe-sidecar')).toBe('C:\\AIO\\probe-sidecar')
+    expect(stripWindowsExtendedPath('\\\\?\\UNC\\server\\share\\aio')).toBe('\\\\server\\share\\aio')
+    expect(stripWindowsExtendedPath('/opt/aio')).toBe('/opt/aio')
+  })
+
   it('rejects malformed config before it reaches the SDK', () => {
     expect(() => validateGatewayConfig({ upstreams: [], routes: {} })).not.toThrow()
     expect(() => validateGatewayConfig({ upstreams: [{ id: 'p', baseURL: 'file:///tmp/x' }], routes: {} })).toThrow(/http/)
@@ -212,6 +218,37 @@ describe('LLM gateway service', () => {
       else process.env.AIO_SDK_CLI = previousCli
       if (previousToken === undefined) delete process.env.AIO_GATEWAY_TOKEN
       else process.env.AIO_GATEWAY_TOKEN = previousToken
+    }
+  })
+
+  it.runIf(process.platform === 'win32')('starts with an extended-length resource root', async () => {
+    const { directory } = await tempService()
+    const sdk = join(directory, 'sdk')
+    await mkdir(sdk, { recursive: true })
+    await writeFile(join(sdk, 'aio.mjs'), [
+      "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3426, url: 'http://127.0.0.1:3426' }) + '\\n')",
+      'setInterval(() => undefined, 1000)',
+    ].join('\n'))
+    const service = new LlmGatewayService(directory, `\\\\?\\${directory}`)
+    const previousCli = process.env.AIO_SDK_CLI
+    const previousRoot = process.env.AIO_SDK_ROOT
+    delete process.env.AIO_SDK_CLI
+    delete process.env.AIO_SDK_ROOT
+    try {
+      expect(service.status().sdkPath).toBe(join(directory, 'sdk', 'aio.mjs'))
+      await service.saveConfig({
+        port: 0,
+        upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+        routes: { demo: [{ provider: 'p', model: 'm' }] },
+      })
+      const running = await service.start()
+      expect(running.phase).toBe('running')
+      await service.stop()
+    } finally {
+      if (previousCli === undefined) delete process.env.AIO_SDK_CLI
+      else process.env.AIO_SDK_CLI = previousCli
+      if (previousRoot === undefined) delete process.env.AIO_SDK_ROOT
+      else process.env.AIO_SDK_ROOT = previousRoot
     }
   })
 

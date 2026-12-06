@@ -34,6 +34,18 @@ const DRIVERS: Readonly<Record<string, true>> = { 'openai-compatible': true, 'an
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const PROVIDER_ID = /^[a-z0-9][a-z0-9._-]*$/
 
+/**
+ * Tauri hands the sidecar its resource root as an extended-length Windows path
+ * (`\\?\C:\...`). Node 24 cannot execute an entry script given that prefix:
+ * it resolves the drive root and fails with EISDIR on `C:`. Normalize before
+ * building paths that are handed to child Node processes.
+ */
+export function stripWindowsExtendedPath(value: string): string {
+  if (value.startsWith('\\\\?\\UNC\\')) return `\\\\${value.slice(8)}`
+  if (value.startsWith('\\\\?\\')) return value.slice(4)
+  return value
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -277,11 +289,13 @@ export class LlmGatewayService {
   #listeners = new Set<(status: LlmGatewayStatus) => void>()
 
   constructor(appDataPath: string, resourceRoot: string) {
-    if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Gateway paths must be absolute')
-    this.#resourceRoot = resourceRoot
-    this.configPath = resolve(appDataPath, 'llm-gateway.json')
-    this.runtimeConfigPath = resolve(appDataPath, 'llm-gateway.runtime.json')
-    this.tracePath = resolve(appDataPath, 'llm-gateway-trace.jsonl')
+    const appData = stripWindowsExtendedPath(appDataPath)
+    const resources = stripWindowsExtendedPath(resourceRoot)
+    if (!isAbsolute(appData) || !isAbsolute(resources)) throw new TypeError('Gateway paths must be absolute')
+    this.#resourceRoot = resources
+    this.configPath = resolve(appData, 'llm-gateway.json')
+    this.runtimeConfigPath = resolve(appData, 'llm-gateway.runtime.json')
+    this.tracePath = resolve(appData, 'llm-gateway-trace.jsonl')
     const sdk = this.#sdkCli()
     this.#status = {
       phase: 'stopped',
@@ -593,9 +607,9 @@ export class LlmGatewayService {
 
   #sdkCli(): string | undefined {
     const candidates = [
-      process.env.AIO_SDK_CLI?.trim(),
-      process.env.AIO_SDK_ROOT ? join(process.env.AIO_SDK_ROOT.trim(), 'apps', 'aio', 'src', 'cli.js') : undefined,
-      process.env.AIO_SDK_ROOT ? join(process.env.AIO_SDK_ROOT.trim(), 'dist', 'aio.mjs') : undefined,
+      process.env.AIO_SDK_CLI ? stripWindowsExtendedPath(process.env.AIO_SDK_CLI.trim()) : undefined,
+      process.env.AIO_SDK_ROOT ? join(stripWindowsExtendedPath(process.env.AIO_SDK_ROOT.trim()), 'apps', 'aio', 'src', 'cli.js') : undefined,
+      process.env.AIO_SDK_ROOT ? join(stripWindowsExtendedPath(process.env.AIO_SDK_ROOT.trim()), 'dist', 'aio.mjs') : undefined,
       join(this.#resourceRoot, 'sdk', 'aio.mjs'),
       resolve(this.#resourceRoot, '..', 'sdk', 'aio.mjs'),
       resolve(this.#resourceRoot, '..', '..', '..', '..', 'AIO-SDK', 'apps', 'aio', 'src', 'cli.js'),
