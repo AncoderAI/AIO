@@ -7,7 +7,7 @@ import type { LlmGatewayConfig, LlmGatewayStatus, LlmGatewayTraceEntry, PrimeWor
 
 const config: LlmGatewayConfig = {
   tokenEnv: 'AIO_GATEWAY_TOKEN',
-  port: 0,
+  port: 3425,
   strategy: 'order',
   upstreams: [{ id: 'deepseek', label: 'DeepSeek', baseURL: 'https://api.deepseek.com/v1', driver: 'openai-compatible', apiKeyEnv: 'DEEPSEEK_KEY', models: ['deepseek-chat'] }],
   routes: { fast: [{ provider: 'deepseek', model: 'deepseek-chat' }] },
@@ -36,6 +36,8 @@ let root: Root
 let container: HTMLDivElement
 let saveCalls: LlmGatewayConfig[]
 let clearCalls: number
+let appliedAgents: string[]
+let restoredAgents: string[]
 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -44,6 +46,8 @@ beforeEach(() => {
   root = createRoot(container)
   saveCalls = []
   clearCalls = 0
+  appliedAgents = []
+  restoredAgents = []
 })
 
 afterEach(() => {
@@ -64,6 +68,12 @@ function bridge(initialTrace = traceEntries, initialConfig = config): PrimeWorkA
       trace: async () => ({ entries: initialTrace, cursor: 2 }),
       clearTrace: async () => { clearCalls += 1; return true },
       probeModels: async () => ({ models: ['model-a', 'model-b'] }),
+      agents: async () => ({
+        omp: { agent: 'omp', applied: appliedAgents.includes('omp'), ...(appliedAgents.includes('omp') ? { model: 'fast' } : {}), configPath: 'C:/home/.omp/agent' },
+        claude: { agent: 'claude', applied: restoredAgents.length > 0 && false, configPath: 'C:/home/.claude/settings.json' },
+      }),
+      applyAgent: async (agent: string, model: string) => { appliedAgents.push(agent); return { omp: { agent: 'omp', applied: agent === 'omp', model, configPath: 'C:/home/.omp/agent' }, claude: { agent: 'claude', applied: agent === 'claude', model, configPath: 'C:/home/.claude/settings.json' } } },
+      restoreAgent: async (agent: string) => { restoredAgents.push(agent); return { omp: { agent: 'omp', applied: appliedAgents.includes('omp') && agent !== 'omp', configPath: 'C:/home/.omp/agent' }, claude: { agent: 'claude', applied: false, configPath: 'C:/home/.claude/settings.json' } } },
       onChanged: () => () => undefined,
     },
   } as unknown as PrimeWorkApi
@@ -191,6 +201,16 @@ describe('gateway settings', () => {
     await click(tab('Routing groups'))
     await click(button('Round robin'))
     expect(saveCalls.at(-1)?.strategy).toBe('rotate')
+  })
+
+  it('connects and disconnects an agent through the gateway', async () => {
+    await render()
+    await click(tab('Agents'))
+    expect(container.textContent).toContain('Claude Code')
+    await click(button('Connect'))
+    expect(appliedAgents).toContain('omp')
+    await click(button('Disconnect'))
+    expect(restoredAgents).toContain('omp')
   })
 
   it('summarizes and clears the routing trace', async () => {

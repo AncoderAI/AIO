@@ -53,6 +53,7 @@ import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 import { systemProxyEnvironment } from './system-proxy'
 import { LlmGatewayService } from './gateway-service'
+import { GatewayAgentConfig } from './gateway-agent-config'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
@@ -74,6 +75,7 @@ interface ServiceContext {
   ompHeadless: OmpHeadlessExecution
   grokBuild: ReturnType<typeof grokBuildControl>
   gateway: LlmGatewayService
+  gatewayAgents: GatewayAgentConfig
   headless: HeadlessService
   agentWorktrees: AgentWorktreeManager
   worktreeAutomation: SessionWorktreeAutomation
@@ -812,6 +814,15 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'gateway:trace': return context.gateway.trace(typeof first === 'number' ? first : 0)
     case 'gateway:clear-trace': return context.gateway.clearTrace()
     case 'gateway:probe-models': return context.gateway.probeModels(first as LlmGatewayProbeRequest)
+    case 'gateway:agents': return context.gatewayAgents.state()
+    case 'gateway:apply-agent': {
+      const agent = first === 'omp' || first === 'claude' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
+      return context.gatewayAgents.apply(agent, requireString(second, 'gateway route', { min: 1, max: 256, trim: true }))
+    }
+    case 'gateway:restore-agent': {
+      const agent = first === 'omp' || first === 'claude' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
+      return context.gatewayAgents.restore(agent)
+    }
     case 'providers:catalog':
       if (context.smoke) return { primeVersion: 'unknown', refreshedAt: new Date().toISOString(), models: [], providers: [], warning: 'OMP discovery is disabled in UI smoke mode.' }
       await context.codingPlugins.requireReady('omp')
@@ -966,6 +977,12 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const desktopIdes = new DesktopIdeService((rootValue) => authorizedCwd(context, rootValue))
   const gateway = new LlmGatewayService(appDataPath, resourceRoot)
   gateway.onChanged((status) => emit({ event: 'gateway:changed', payload: status }))
+  const gatewayAgents = new GatewayAgentConfig({
+    appDataPath,
+    home: homedir(),
+    env: process.env,
+    connection: async () => ({ status: gateway.status(), config: await gateway.config(), token: await gateway.token() }),
+  })
   const smokeRunner = async ({ prompt, nativeId, signal, onDelta }: {
     prompt: string
     nativeId?: string
@@ -1206,7 +1223,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 30_000)
   worktreeRetryTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, coding, codingCliHistory, launchLedger, codingPlugins, ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true

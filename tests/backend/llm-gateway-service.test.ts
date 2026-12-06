@@ -186,6 +186,35 @@ describe('LLM gateway service', () => {
     }
   })
 
+  it('keeps the generated caller token across restarts for agent configs', async () => {
+    const { directory, service } = await tempService()
+    const fake = join(directory, 'fake-token-aio.mjs')
+    await writeFile(fake, "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3425, url: 'http://127.0.0.1:3425' }) + '\\n'); setInterval(() => undefined, 1000)")
+    const previousCli = process.env.AIO_SDK_CLI
+    const previousToken = process.env.AIO_GATEWAY_TOKEN
+    process.env.AIO_SDK_CLI = fake
+    delete process.env.AIO_GATEWAY_TOKEN
+    try {
+      await service.saveConfig({
+        tokenEnv: 'AIO_GATEWAY_TOKEN',
+        port: 0,
+        upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+        routes: { demo: [{ provider: 'p', model: 'm' }] },
+      })
+      await service.start()
+      const config = await service.config()
+      expect(config.token).toMatch(/^[A-Za-z0-9_-]{16,}$/)
+      expect((await service.token()).value).toBe(config.token)
+      await service.stop()
+      expect((await service.token()).value).toBe(config.token)
+    } finally {
+      if (previousCli === undefined) delete process.env.AIO_SDK_CLI
+      else process.env.AIO_SDK_CLI = previousCli
+      if (previousToken === undefined) delete process.env.AIO_GATEWAY_TOKEN
+      else process.env.AIO_GATEWAY_TOKEN = previousToken
+    }
+  })
+
   it('reports a gateway that exits before it is ready', async () => {
     const { directory, service } = await tempService()
     const fake = join(directory, 'fake-aio-fail.mjs')

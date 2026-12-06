@@ -993,6 +993,8 @@ export interface LlmGatewayAutoGroups {
 
 export interface LlmGatewayConfig {
   tokenEnv?: string
+  /** Stable caller token saved locally so agent configs keep working across restarts. */
+  token?: string
   port?: number
   strategy?: LlmGatewayStrategy
   /** Naming of automatically created groups in the model catalog. */
@@ -1177,6 +1179,9 @@ export interface PrimeWorkApi {
     trace(afterSeq?: number): Promise<LlmGatewayTraceEntries>
     clearTrace(): Promise<boolean>
     probeModels(request: LlmGatewayProbeRequest): Promise<LlmGatewayProbeResult>
+    agents(): Promise<GatewayAgentWiringState>
+    applyAgent(agent: GatewayAgentId, model: string): Promise<GatewayAgentWiringState>
+    restoreAgent(agent: GatewayAgentId): Promise<GatewayAgentWiringState>
     onChanged(callback: (status: LlmGatewayStatus) => void): () => void
   }
   providers: {
@@ -1235,3 +1240,20 @@ export interface PrimeWorkApi {
 }
 
 declare global { interface Window { prime: PrimeWorkApi } }
+
+export type GatewayAgentId = 'omp' | 'claude'
+
+export interface GatewayAgentWiringStatus {
+  agent: GatewayAgentId
+  /** True while AIO owns the agent's config for the gateway. */
+  applied: boolean
+  /** Model/route written as the agent's default. */
+  model?: string
+  /** Config file AIO writes and restores. */
+  configPath: string
+}
+
+export interface GatewayAgentWiringState {
+  omp: GatewayAgentWiringStatus
+  claude: GatewayAgentWiringStatus
+}

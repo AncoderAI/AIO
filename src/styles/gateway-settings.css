@@ -825,3 +825,58 @@ ol.gateway-group__members li {
   gap: 4px;
   color: var(--text-secondary);
 }
+
+/* Agent wiring */
+.gateway-agents {
+  display: grid;
+  gap: 8px;
+}
+.gateway-agent {
+  display: grid;
+  gap: 9px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+}
+.gateway-agent > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.gateway-agent > header strong {
+  font-size: 12px;
+  font-weight: 560;
+}
+.gateway-agent > header code {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font:
+    9.5px "SFMono-Regular",
+    Menlo,
+    monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gateway-agent__icon {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-raised);
+}
+.gateway-agent__body {
+  display: grid;
+  gap: 8px;
+}
+.gateway-agent__body .gateway-form-actions {
+  justify-content: flex-start;
+}
+.gateway-inline-action {
+  margin-left: 8px;
+  vertical-align: baseline;
+}

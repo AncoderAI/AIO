@@ -161,6 +161,8 @@ export function validateGatewayConfig(value: unknown): LlmGatewayConfig {
     if (!name.trim() || name.length > 256) throw new TypeError('Route names must be non-empty')
     routes[name] = routeCandidates(candidates, name, ids)
   }
+  const token = optionalText(value.token, 'token', 4096)
+  if (token !== undefined && !/^[A-Za-z0-9_-]{16,}$/.test(token)) throw new TypeError('token must be at least 16 URL-safe characters')
   const port = value.port
   if (port !== undefined && (typeof port !== 'number' || !Number.isSafeInteger(port) || port < 0 || port > 65535)) {
     throw new TypeError('Gateway port must be an integer from 0 to 65535')
@@ -171,6 +173,7 @@ export function validateGatewayConfig(value: unknown): LlmGatewayConfig {
   if (groupNames !== undefined && !GROUP_NAME_MODES[groupNames as LlmGatewayGroupNameMode]) throw new TypeError('groupNames must be off, own or on')
   return {
     ...(optionalIdentifier(value.tokenEnv, 'tokenEnv', 128) ? { tokenEnv: value.tokenEnv as string } : {}),
+    ...(token !== undefined ? { token } : {}),
     ...(typeof port === 'number' ? { port } : {}),
     ...(strategy !== undefined ? { strategy: strategy as LlmGatewayStrategy } : {}),
     ...(groupNames !== undefined ? { groupNames: groupNames as LlmGatewayGroupNameMode } : {}),
@@ -340,9 +343,11 @@ export class LlmGatewayService {
     }
     await this.#writeRuntimeConfig(runtime)
     const tokenEnv = config.tokenEnv ?? DEFAULT_TOKEN_ENV
-    let token = process.env[tokenEnv]
+    let token = process.env[tokenEnv] ?? config.token
     if (!token) {
       token = randomBytes(24).toString('base64url')
+      this.#config = { ...config, token }
+      await this.#writeConfig(this.#config)
       this.#generatedToken = token
     }
     this.#tokenEnv = tokenEnv
@@ -430,6 +435,7 @@ export class LlmGatewayService {
     const environment = process.env[tokenEnv]
     if (environment) return { tokenEnv, source: 'environment', value: environment }
     if (this.#generatedToken) return { tokenEnv, source: 'generated', value: this.#generatedToken }
+    if (this.#config?.token) return { tokenEnv, source: 'generated', value: this.#config.token }
     return { tokenEnv, source: 'none' }
   }
 

@@ -1,0 +1,272 @@
+import { randomBytes } from 'node:crypto'
+import { rename, readFile, unlink, writeFile, mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join } from 'node:path'
+import { dump, load } from 'js-yaml'
+
+import { withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
+import type { GatewayAgentId, GatewayAgentWiringState, GatewayAgentWiringStatus, LlmGatewayConfig, LlmGatewayStatus, LlmGatewayToken } from '../../src/types/api'
+
+const CLAUDE_ENV_KEYS = [
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'ANTHROPIC_DEFAULT_FABLE_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+  'CLAUDE_CODE_SUBAGENT_MODEL',
+] as const
+const OMP_ROLES = ['default', 'task', 'smol', 'slow', 'plan', 'vision', 'advisor', 'commit', 'tiny', 'memory'] as const
+const OMP_EVERY = 'magpie/**'
+
+interface ClaudeStash {
+  path: string
+  model: string | null
+  applied?: string
+  env: Record<string, string | null>
+}
+
+interface OmpStash {
+  configPath: string
+  modelsPath: string
+  config: string | null
+  models: string | null
+  model: string
+  applied?: string
+}
+
+interface AgentStash {
+  claude?: ClaudeStash
+  omp?: OmpStash
+}
+
+export interface GatewayAgentConnection {
+  status: LlmGatewayStatus
+  config: LlmGatewayConfig
+  token: LlmGatewayToken
+}
+
+export interface GatewayAgentConfigOptions {
+  appDataPath: string
+  home?: string
+  env?: NodeJS.ProcessEnv
+  connection(): Promise<GatewayAgentConnection>
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function stringRecord(value: unknown): Record<string, unknown> {
+  return record(value) ? value : {}
+}
+
+async function existingText(path: string): Promise<string | null> {
+  try { return await readFile(path, 'utf8') } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function atomicWrite(path: string, contents: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  const temporary = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    await writeFile(temporary, contents, { encoding: 'utf8', mode: 0o600 })
+    await rename(temporary, path)
+  } finally {
+    await unlink(temporary).catch(() => undefined)
+  }
+}
+
+function yamlObject(text: string | null): Record<string, unknown> {
+  if (!text?.trim()) return {}
+  const parsed = load(text)
+  return record(parsed) ? parsed : {}
+}
+
+function yamlText(value: Record<string, unknown>): string {
+  return dump(value, { lineWidth: 120, noRefs: true })
+}
+
+/**
+ * Writes the gateway into OMP's and Claude Code's own configuration, keeping
+ * enough of the previous values to put the user's setup back on disconnect.
+ */
+export class GatewayAgentConfig {
+  readonly #home: string
+  readonly #env: NodeJS.ProcessEnv
+  readonly #connection: GatewayAgentConfigOptions['connection']
+  readonly #stashPath: string
+
+  constructor(options: GatewayAgentConfigOptions) {
+    this.#home = options.home ?? homedir()
+    this.#env = options.env ?? process.env
+    this.#connection = options.connection
+    this.#stashPath = join(options.appDataPath, 'gateway-agent-wiring.json')
+  }
+
+  async state(): Promise<GatewayAgentWiringState> {
+    const stash = await this.#readStash()
+    return { omp: this.#status('omp', stash.omp), claude: this.#status('claude', stash.claude) }
+  }
+
+  async apply(agent: GatewayAgentId, model: string): Promise<GatewayAgentWiringState> {
+    const route = model.trim()
+    if (!route || route.length > 256 || /[\r\n]/.test(route)) throw new TypeError('A gateway route is required')
+    const connection = await this.#connection()
+    if (connection.status.phase !== 'running' || !connection.status.url) throw new Error('Start the gateway before routing agents through it')
+    if (!connection.config.port) throw new Error('Set a fixed gateway port before routing agents through it')
+    if (connection.status.port !== connection.config.port) throw new Error('Restart the gateway on its fixed port before routing agents through it')
+    const token = connection.token.value
+    if (!token) throw new Error('The gateway has no caller token')
+    const routes = Object.keys(withGatewayAutoGroups(connection.config).routes)
+    if (!routes.includes(route)) throw new Error('The selected gateway route is no longer configured')
+    const stash = await this.#readStash()
+    if (agent === 'claude') stash.claude = await this.#writeClaude(stash.claude, route, connection.status.url, token)
+    else stash.omp = await this.#writeOmp(stash.omp, route, connection.status.url, token, routes)
+    await this.#writeStash(stash)
+    return this.state()
+  }
+
+  async restore(agent: GatewayAgentId): Promise<GatewayAgentWiringState> {
+    const stash = await this.#readStash()
+    if (agent === 'claude' && stash.claude) {
+      await this.#restoreClaude(stash.claude)
+      delete stash.claude
+    }
+    if (agent === 'omp' && stash.omp) {
+      await this.#restoreOmp(stash.omp)
+      delete stash.omp
+    }
+    await this.#writeStash(stash)
+    return this.state()
+  }
+
+  #status(agent: GatewayAgentId, entry: ClaudeStash | OmpStash | undefined): GatewayAgentWiringStatus {
+    return {
+      agent,
+      applied: entry !== undefined,
+      ...(entry && (entry.applied ?? entry.model) ? { model: entry.applied ?? entry.model ?? undefined } : {}),
+      configPath: agent === 'claude' ? this.#claudePath() : this.#ompDir(),
+    }
+  }
+
+  #claudePath(): string {
+    const configured = this.#env.CLAUDE_CONFIG_DIR?.trim()
+    const directory = configured && isAbsolute(configured) ? configured : join(this.#home, '.claude')
+    return join(directory, 'settings.json')
+  }
+
+  #ompDir(): string {
+    const root = this.#env.PI_CONFIG_DIR?.trim() || '.omp'
+    const profile = (this.#env.OMP_PROFILE || this.#env.PI_PROFILE || '').trim()
+    if (profile && profile !== 'default') return join(this.#home, root, 'profiles', profile, 'agent')
+    const custom = this.#env.PI_CODING_AGENT_DIR?.trim()
+    if (custom && isAbsolute(custom)) return custom
+    return join(this.#home, root, 'agent')
+  }
+
+  async #writeClaude(previous: ClaudeStash | undefined, model: string, baseURL: string, token: string): Promise<ClaudeStash> {
+    const path = this.#claudePath()
+    const text = await existingText(path)
+    let settings: Record<string, unknown> = {}
+    if (text?.trim()) {
+      const parsed = JSON.parse(text) as unknown
+      if (!record(parsed)) throw new Error('Claude Code settings.json is not an object')
+      settings = parsed
+    }
+    const env = stringRecord(settings.env)
+    const stash: ClaudeStash = previous ?? { path, model: typeof settings.model === 'string' ? settings.model : null, env: {} }
+    if (!previous) {
+      for (const key of CLAUDE_ENV_KEYS) stash.env[key] = typeof env[key] === 'string' ? env[key] as string : null
+    }
+    stash.applied = model
+    settings.model = model
+    delete env.ANTHROPIC_MODEL
+    env.ANTHROPIC_BASE_URL = baseURL
+    env.ANTHROPIC_AUTH_TOKEN = token
+    for (const key of ['ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_FABLE_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL']) {
+      env[key] = model
+    }
+    settings.env = env
+    await atomicWrite(path, `${JSON.stringify(settings, null, 2)}\n`)
+    return stash
+  }
+
+  async #restoreClaude(stash: ClaudeStash): Promise<void> {
+    const text = await existingText(stash.path)
+    if (!text?.trim()) return
+    const parsed = JSON.parse(text) as unknown
+    if (!record(parsed)) return
+    const settings = parsed
+    const env = stringRecord(settings.env)
+    if (stash.model === null) delete settings.model
+    else settings.model = stash.model
+    for (const [key, value] of Object.entries(stash.env)) {
+      if (value === null) delete env[key]
+      else env[key] = value
+    }
+    settings.env = env
+    await atomicWrite(stash.path, `${JSON.stringify(settings, null, 2)}\n`)
+  }
+
+  async #writeOmp(previous: OmpStash | undefined, model: string, baseURL: string, token: string, routes: string[]): Promise<OmpStash> {
+    const directory = this.#ompDir()
+    const configPath = join(directory, 'config.yml')
+    const modelsPath = join(directory, 'models.yml')
+    const configRaw = await existingText(configPath)
+    const modelsRaw = await existingText(modelsPath)
+    const stash: OmpStash = previous ?? {
+      configPath,
+      modelsPath,
+      config: configRaw,
+      models: modelsRaw,
+      model,
+    }
+    stash.applied = model
+    const config = yamlObject(configRaw)
+    const roles = stringRecord(config.modelRoles)
+    for (const role of OMP_ROLES) roles[role] = `magpie/${model}`
+    config.modelRoles = roles
+    if (Array.isArray(config.enabledModels) && config.enabledModels.length && !config.enabledModels.includes(OMP_EVERY)) {
+      config.enabledModels = [...config.enabledModels, OMP_EVERY]
+    }
+    const models = yamlObject(modelsRaw)
+    const providers = stringRecord(models.providers)
+    providers.magpie = {
+      baseUrl: `${baseURL.replace(/\/$/, '')}/v1`,
+      api: 'openai-completions',
+      apiKey: token,
+      models: routes.map((id) => ({ id, name: id })),
+    }
+    models.providers = providers
+    await atomicWrite(configPath, yamlText(config))
+    await atomicWrite(modelsPath, yamlText(models))
+    return stash
+  }
+
+  async #restoreOmp(stash: OmpStash): Promise<void> {
+    if (stash.config === null) await unlink(stash.configPath).catch(() => undefined)
+    else await atomicWrite(stash.configPath, stash.config)
+    if (stash.models === null) await unlink(stash.modelsPath).catch(() => undefined)
+    else await atomicWrite(stash.modelsPath, stash.models)
+  }
+
+  async #readStash(): Promise<AgentStash> {
+    const text = await existingText(this.#stashPath)
+    if (!text?.trim()) return {}
+    const parsed = JSON.parse(text) as unknown
+    return record(parsed) ? parsed as AgentStash : {}
+  }
+
+  async #writeStash(stash: AgentStash): Promise<void> {
+    if (!stash.claude && !stash.omp) {
+      await unlink(this.#stashPath).catch(() => undefined)
+      return
+    }
+    await atomicWrite(this.#stashPath, `${JSON.stringify(stash, null, 2)}\n`)
+  }
+}

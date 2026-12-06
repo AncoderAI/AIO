@@ -100,7 +100,12 @@ Magpie 用户可见路由策略：
    - 服务商模型列表为空时，仍允许直接输入任意模型 ID。
 7. 接入引导
    - 一键复制 OpenAI、Responses、Anthropic 环境变量与网关地址。
-8. 前置校验
+8. Agent 接入
+   - Claude Code：改写 `CLAUDE_CONFIG_DIR/settings.json`（否则 `~/.claude/settings.json`）的 `env.ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`model` 和 tier 变量。
+   - OMP：改写 `~/.omp/agent/models.yml` 的 `providers.magpie` 与 `config.yml` 的 `modelRoles`/`enabledModels`。
+   - 保存原值到 `gateway-agent-wiring.json`，断开时恢复；要求网关固定端口并已启动。
+   - 网关 token 持久化，保证重启后 Agent 配置仍然有效。
+9. 前置校验
    - 服务商 ID、URL 协议与凭据、Key 环境变量名、路由成员引用、空组、策略、端口。
    - 旧配置迁移：引用缺失服务商的候选被移除；空组给出明确提示，不静默写入运行时配置。
 
@@ -257,7 +262,9 @@ interface LlmGatewayStatus {
 - A/B 已完成：类型扩展、Key 编译、运行时配置、旧配置迁移、`probeModels`、`clearTrace`。
 - C-G 已完成：预设目录、服务商编辑器、路由组模板与设置、观测/设置面板、中英文文案与样式。
 - SDK 路由层新增 `groupDefaults`：限流排后、首事件超时、全员忙重试；70 个 SDK 网关/路由测试通过。
-- H 已完成聚焦测试：17 个后端/前端用例通过；完整 `npm run check` 仍受仓库既有 lint 诊断影响。
+- 新增 Agent 接入：Claude Code settings.json 与 OMP config/models YAML 改写、备份/恢复、Agents 页签。
+- 网关生成 token 现在写入配置，固定端口是 Agent 接入的前置条件。
+- H 已完成聚焦测试：22 个后端/前端用例通过；完整 `npm run check` 仍受仓库既有 lint 诊断影响。
 
 ## 8. 验证计划
 

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { type MessageKey, useI18n } from '@/lib/i18n'
 import type { LlmGatewayConfig, LlmGatewayStatus, LlmGatewayToken, LlmGatewayTraceEntry, PrimeWorkApi } from '@/types/api'
+import { GatewayAgents } from './GatewayAgents'
 import { GatewayConfigPanel } from './GatewayConfigPanel'
 import { GatewayGroups } from './GatewayGroups'
 import { GatewayProviders } from './GatewayProviders'
@@ -12,7 +13,7 @@ interface GatewaySettingsProps {
   bridge: PrimeWorkApi | null
 }
 
-type GatewayTab = 'routing' | 'groups' | 'providers' | 'settings'
+type GatewayTab = 'routing' | 'groups' | 'providers' | 'agents' | 'settings'
 
 function outcomeTone(outcome: string): string {
   if (outcome === 'success') return 'is-success'
@@ -280,7 +281,7 @@ export function GatewaySettings({ bridge }: GatewaySettingsProps) {
       ) : null}
 
       <div className="gateway-tabs" role="tablist" aria-label={t('gateway.tabsAria')}>
-        {(['routing', 'groups', 'providers', 'settings'] as const).map((value) => (
+        {(['routing', 'groups', 'providers', 'agents', 'settings'] as const).map((value) => (
           <button key={value} type="button" role="tab" aria-selected={tab === value} className={tab === value ? 'is-active' : ''} onClick={() => setTab(value)}>
             {t(`gateway.tab.${value}`)}
             {value === 'groups' ? <span>{groups.length}</span> : null}
@@ -368,6 +369,10 @@ export function GatewaySettings({ bridge }: GatewaySettingsProps) {
           onChange={applyConfig}
           probe={(request) => gateway.probeModels(request)}
         />
+      ) : null}
+
+      {tab === 'agents' && config ? (
+        <GatewayAgents gateway={gateway} config={config} status={status} busy={busy} t={t} onChange={applyConfig} />
       ) : null}
 
       {tab === 'settings' && config ? (
