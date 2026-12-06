@@ -54,6 +54,7 @@ import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 import { systemProxyEnvironment } from './system-proxy'
 import { LlmGatewayService } from './gateway-service'
 import { GatewayAgentConfig } from './gateway-agent-config'
+import { autoStartGateway } from './gateway-autostart'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
@@ -1276,6 +1277,12 @@ async function main(): Promise<void> {
     throw new Error('Usage: workbench-service <absolute appDataPath> <absolute resourceRoot> [--smoke]')
   }
   const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
+  void autoStartGateway({
+    smoke: context.smoke,
+    gateway: context.gateway,
+    agents: context.gatewayAgents,
+    onError: (message) => diagnostic('[workbench-service] gateway auto-start: ' + message),
+  })
   const onLaunch: CodingCliLaunchObserver = async (launch) => { await context.launchLedger.record(launch) }
   const codexRunnerOptions = () => ({
     onLaunch,
