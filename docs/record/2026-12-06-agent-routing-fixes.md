@@ -1,0 +1,111 @@
+# Agent 接入与网关修复记录
+
+日期：2026-12-06
+
+## 目标
+
+把 Magpie 风格的 LLM 网关、路由配置接入 AIO，并让 OMP、Claude Code 通过该网关请求模型。
+
+## 修改要点
+
+### 1. Agent 配置改写
+
+- 新增 `research/tauri-spike/gateway-agent-config.ts`。
+- Claude Code：改写 `CLAUDE_CONFIG_DIR/settings.json`（默认 `~/.claude/settings.json`）。
+  - `ANTHROPIC_BASE_URL`
+  - `ANTHROPIC_AUTH_TOKEN`
+  - `model`、Opus/Sonnet/Haiku/Fable、子代理模型变量
+- OMP：改写 `~/.omp/agent/models.yml` 与 `config.yml`。
+  - 新增 `providers.magpie`
+  - `modelRoles` 指向 `magpie/<路由>`
+  - `enabledModels` 加入 `magpie/**`
+- 原值保存到 `gateway-agent-wiring.json`，断开时恢复。
+- 网关 token 持久化，避免重启后 Agent 配置失效。
+
+### 2. 默认端口与动态端口
+
+- 默认端口改为 `0`，由系统自动选择空闲端口。
+- Agent 接入直接使用当前实际监听地址，不要求固定端口。
+- 网关重启更换端口后，自动刷新已接入的 OMP/Claude Code 配置。
+- 手动指定固定端口但被占用时，自动改用下一个空闲端口。
+- 状态栏显示端口回退提示。
+
+### 3. 修复 Windows 扩展路径启动失败
+
+- Tauri 传给 sidecar 的资源路径带 `\\?\` 前缀。
+- Node 24 不能直接执行该前缀下的入口脚本，会报：
+  `EISDIR: illegal operation on a directory, lstat 'C:'`
+- 启动网关前统一去掉 `\\?\` / `\\?\UNC\`，并规范化 app data 与资源根路径。
+
+### 4. DeepSeek Anthropic 端点修正
+
+- DeepSeek 的 Anthropic 兼容端点是：
+  `https://api.deepseek.com/anthropic`
+- 配置迁移按驱动自动修正：
+  - `anthropic-compatible`：`/`、`/v1` → `/anthropic`
+  - `openai-compatible`：`/anthropic` → `/v1`
+- 新增 `DeepSeek (Anthropic)` 预设。
+
+### 5. 上游错误正文
+
+- 网关 HTTP 错误现在附带上游 JSON 的 `error.message`。
+- 例如余额不足显示为：
+  `HTTP 402: Insufficient Balance`
+- 不再只显示 HTTP 状态或让 Claude Code 误报“模型不存在”。
+
+### 6. 设置面板
+
+- 新增 **Agent 接入** 页签。
+- 可选择 OMP/Claude Code 的路由、接入、更新、断开。
+- 端口 0 时显示自动端口说明。
+- 网关运行中才允许接入。
+- Agent 配置写入后需要重启对应的 Agent 会话。
+
+## 主要文件
+
+- `research/tauri-spike/gateway-service.ts`
+- `research/tauri-spike/gateway-agent-config.ts`
+- `research/tauri-spike/workbench-service.ts`
+- `src/pages/settings/GatewayAgents.tsx`
+- `src/pages/settings/GatewaySettings.tsx`
+- `src/lib/gateway-presets.ts`
+- `src/types/api.ts`
+- `src/lib/i18n.tsx`
+- `tests/backend/gateway-agent-config.test.ts`
+- `tests/backend/llm-gateway-service.test.ts`
+- `tests/frontend/gateway-settings.test.tsx`
+- AIO-SDK `plugins/gateway/src/http.js`
+
+## 验证
+
+- `npm run typecheck`：通过。
+- 网关 / Agent 配置 / 设置页测试：28 个用例通过。
+- AIO-SDK 网关 HTTP 测试：11 个用例通过。
+- 扩展路径资源根启动网关：通过。
+- 固定端口占用自动切换：通过。
+- 端口 0 接入与重启自动刷新：通过。
+- DeepSeek 修正后的 Anthropic 路由：实测返回 402 余额不足，错误正文正确。
+- Windows Trial 安装包 / 便携版 7z 完整性：通过。
+- 前端资源校验：27 个资源通过。
+- SHA-256：通过。
+
+## 发布
+
+- 最终 Trial：`agent-routing-fix4`
+  - `release/AIO_2.0.13_x64-agent-routing-fix4-trial-setup.exe`
+  - `release/AIO_2.0.13_x64-agent-routing-fix4-trial-portable.exe`
+  - `release/SHA256SUMS-agent-routing-fix4-trial.txt`
+- AIO 提交：
+  - `2707461b feat: route OMP and Claude Code through the gateway`
+  - `3e7890d5 fix: start the gateway from Tauri's extended path`
+  - `2a313409 feat: route agents through an automatic gateway port`
+  - `fd3c8339 fix: migrate DeepSeek to the Anthropic endpoint`
+- AIO-SDK 提交：
+  - `786d4a41 fix: include upstream error details in gateway responses`
+
+## 已知限制
+
+- 只有点击 **Agent 接入** 并重启对应会话后，OMP/Claude Code 才会走网关。
+- 网关停止不会影响仍直连其他供应商的 Agent 会话。
+- AIO 中显式选择模型会通过 `--model` 覆盖 OMP 的 `modelRoles`，此时不会走网关默认路由。
+- 当前 DeepSeek key 余额不足；需要充值或改用其他供应商。
