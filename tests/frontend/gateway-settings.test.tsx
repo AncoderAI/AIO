@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GatewaySettings } from '../../src/pages/settings/GatewaySettings'
-import type { LlmGatewayConfig, LlmGatewayStatus, LlmGatewayTraceEntry, PrimeWorkApi } from '../../src/types/api'
+import type { CodingCliPluginStatus, LlmGatewayConfig, LlmGatewayStatus, LlmGatewayTraceEntry, PrimeWorkApi } from '../../src/types/api'
 
 const config: LlmGatewayConfig = {
   tokenEnv: 'AIO_GATEWAY_TOKEN',
@@ -134,6 +134,7 @@ function inputByPlaceholder(placeholder: string): HTMLInputElement {
 describe('gateway settings', () => {
   it('shows the running address and configured provider', async () => {
     await render()
+    expect(container.querySelector('[role="tablist"] button')?.textContent).toContain('Providers')
     expect(container.textContent).toContain('http://127.0.0.1:3425')
     await click(tab('Providers'))
     expect(container.textContent).toContain('DeepSeek')
@@ -253,6 +254,18 @@ describe('gateway settings', () => {
     expect(appliedAgents).toContain('omp')
     await click(button('Disconnect'))
     expect(restoredAgents).toContain('omp')
+  })
+
+  it('only offers agents whose plugin is installed', async () => {
+    const plugins: CodingCliPluginStatus[] = [
+      { id: 'omp', name: 'OMP', version: '1.0.0', installed: true, enabled: true, compatible: true, available: true, ready: true },
+      { id: 'claude', name: 'Claude Code', version: '1.0.0', installed: false, enabled: false, compatible: true, available: false, ready: false },
+    ]
+    await act(async () => {
+      root.render(<GatewaySettings bridge={bridge()} plugins={plugins} />)
+    })
+    await click(tab('Agents'))
+    expect([...container.querySelectorAll('.gateway-agent strong')].map((node) => node.textContent)).toEqual(['OMP'])
   })
 
   it('summarizes and clears the routing trace', async () => {

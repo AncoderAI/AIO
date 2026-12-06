@@ -2,7 +2,7 @@ import { Play, RefreshCw, Square, Trash2, Waypoints } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { type MessageKey, useI18n } from '@/lib/i18n'
-import type { LlmGatewayConfig, LlmGatewayStatus, LlmGatewayToken, LlmGatewayTraceEntry, PrimeWorkApi } from '@/types/api'
+import type { CodingCliPluginStatus, LlmGatewayConfig, LlmGatewayStatus, LlmGatewayToken, LlmGatewayTraceEntry, PrimeWorkApi } from '@/types/api'
 import { GatewayAgents } from './GatewayAgents'
 import { GatewayConfigPanel } from './GatewayConfigPanel'
 import { GatewayGroups } from './GatewayGroups'
@@ -11,6 +11,7 @@ import '@/styles/gateway-settings.css'
 
 interface GatewaySettingsProps {
   bridge: PrimeWorkApi | null
+  plugins?: readonly CodingCliPluginStatus[]
 }
 
 type GatewayTab = 'routing' | 'groups' | 'providers' | 'agents' | 'settings'
@@ -27,7 +28,7 @@ function timeLabel(value: string): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleTimeString()
 }
 
-export function GatewaySettings({ bridge }: GatewaySettingsProps) {
+export function GatewaySettings({ bridge, plugins = [] }: GatewaySettingsProps) {
   const { t } = useI18n()
   const gateway = bridge?.gateway
   const [tab, setTab] = useState<GatewayTab>('routing')
@@ -287,7 +288,7 @@ export function GatewaySettings({ bridge }: GatewaySettingsProps) {
       ) : null}
 
       <div className="gateway-tabs" role="tablist" aria-label={t('gateway.tabsAria')}>
-        {(['routing', 'groups', 'providers', 'agents', 'settings'] as const).map((value) => (
+        {(['providers', 'routing', 'groups', 'agents', 'settings'] as const).map((value) => (
           <button key={value} type="button" role="tab" aria-selected={tab === value} className={tab === value ? 'is-active' : ''} onClick={() => setTab(value)}>
             {t(`gateway.tab.${value}`)}
             {value === 'groups' ? <span>{groups.length}</span> : null}
@@ -379,7 +380,7 @@ export function GatewaySettings({ bridge }: GatewaySettingsProps) {
       ) : null}
 
       {tab === 'agents' && config ? (
-        <GatewayAgents gateway={gateway} config={config} status={status} busy={busy} t={t} />
+        <GatewayAgents gateway={gateway} config={config} status={status} busy={busy} t={t} plugins={plugins} />
       ) : null}
 
       {tab === 'settings' && config ? (

@@ -4,7 +4,7 @@ import { errorMessage } from '@/lib/errors'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { detectRendererPlatform } from '@/lib/platform-shortcuts'
 import { BrowserGlobe, Modal } from '@/components/ui'
-import type { AppMeta, AppSettings, DiagnosticsExportResult, DiagnosticsSummary, PrimeModelCatalog, PrimeWorkApi } from '@/types/api'
+import type { AppMeta, AppSettings, CodingCliPluginStatus, DiagnosticsExportResult, DiagnosticsSummary, PrimeModelCatalog, PrimeWorkApi } from '@/types/api'
 import { AboutSettings } from './settings/AboutSettings'
 import { AgentSettings } from './settings/AgentSettings'
 import { AppearanceSettings } from './settings/AppearanceSettings'
@@ -30,6 +30,7 @@ const sections: Array<{ id: SettingsSection; label: MessageKey; icon: ComponentT
 ]
 
 interface SettingsPageProps {
+  cliPlugins?: readonly CodingCliPluginStatus[]
   cliSettings?: ReactNode
   showOmpSettings?: boolean
   settings: AppSettings
@@ -53,7 +54,7 @@ interface SettingsPageProps {
   initialSectionRequestId?: number
 }
 
-export function SettingsPage({ cliSettings, showOmpSettings = true, settings, meta, bridge = null, providerCatalog, onUpdate, onResetBrowser, onOpenDocs, onRefreshProviders, onRefreshHarnesses, onSetProviderEnabled, onSetAllProvidersEnabled, onSetAllProvidersDisabled, onSetModelEnabled, onDiagnosticsSummary, onExportDiagnostics, onRevealDiagnostics, initialSection = 'general', initialSectionRequestId = 0 }: SettingsPageProps) {
+export function SettingsPage({ cliSettings, cliPlugins = [], showOmpSettings = true, settings, meta, bridge = null, providerCatalog, onUpdate, onResetBrowser, onOpenDocs, onRefreshProviders, onRefreshHarnesses, onSetProviderEnabled, onSetAllProvidersEnabled, onSetAllProvidersDisabled, onSetModelEnabled, onDiagnosticsSummary, onExportDiagnostics, onRevealDiagnostics, initialSection = 'general', initialSectionRequestId = 0 }: SettingsPageProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection)
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetting, setResetting] = useState(false)
@@ -86,7 +87,7 @@ export function SettingsPage({ cliSettings, showOmpSettings = true, settings, me
         {hasGrokBuild ? <GrokBuildProviderSettings /> : null}
         {showOmpSettings ? <ProvidersSettings harness={settings.activeHarness} catalog={providerCatalog} onRefresh={onRefreshProviders} onSetEnabled={onSetProviderEnabled} onSetAllEnabled={onSetAllProvidersEnabled} onSetAllDisabled={onSetAllProvidersDisabled} onSetModelEnabled={onSetModelEnabled} onOpenDocs={onOpenDocs} /> : hasGrokBuild ? null : cliSettings}
       </>
-      case 'gateway': return <GatewaySettings bridge={bridge} />
+      case 'gateway': return <GatewaySettings bridge={bridge} plugins={cliPlugins} />
       case 'browser': return <BrowserSettings settings={settings} onUpdate={onUpdate} onRequestReset={() => { setResetError(''); setConfirmReset(true) }} />
       case 'terminal': return <TerminalSettings settings={settings} onUpdate={onUpdate} platform={platform} />
       case 'privacy': return <PrivacySettings settings={settings} onUpdate={onUpdate} />

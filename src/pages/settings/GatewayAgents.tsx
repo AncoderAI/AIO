@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { gatewayAutoGroups } from '@/lib/gateway-auto-groups'
 import type { Translate } from '@/lib/i18n'
-import type { GatewayAgentId, GatewayAgentWiringState, LlmGatewayConfig, LlmGatewayStatus, PrimeWorkApi } from '@/types/api'
+import type { CodingCliPluginStatus, GatewayAgentId, GatewayAgentWiringState, LlmGatewayConfig, LlmGatewayStatus, PrimeWorkApi } from '@/types/api'
 
 interface GatewayAgentsProps {
   gateway: NonNullable<PrimeWorkApi['gateway']>
@@ -11,6 +11,7 @@ interface GatewayAgentsProps {
   status: LlmGatewayStatus | null
   busy: boolean
   t: Translate
+  plugins: readonly CodingCliPluginStatus[]
 }
 
 const AGENTS: Array<{ id: GatewayAgentId; icon: typeof Bot }> = [
@@ -18,7 +19,7 @@ const AGENTS: Array<{ id: GatewayAgentId; icon: typeof Bot }> = [
   { id: 'claude', icon: Bot },
 ]
 
-export function GatewayAgents({ gateway, config, status, busy, t }: GatewayAgentsProps) {
+export function GatewayAgents({ gateway, config, status, busy, t, plugins }: GatewayAgentsProps) {
   const [wiring, setWiring] = useState<GatewayAgentWiringState | null>(null)
   const [models, setModels] = useState<Record<GatewayAgentId, string>>({ omp: '', claude: '' })
   const [working, setWorking] = useState<GatewayAgentId | null>(null)
@@ -30,6 +31,13 @@ export function GatewayAgents({ gateway, config, status, busy, t }: GatewayAgent
     for (const group of gatewayAutoGroups(config)) names.add(group.name)
     return [...names].sort((left, right) => left.localeCompare(right))
   }, [config])
+
+  const agents = useMemo(
+    () => plugins.length
+      ? AGENTS.filter(({ id }) => plugins.some((plugin) => plugin.id === id && plugin.installed) || wiring?.[id]?.applied)
+      : AGENTS,
+    [plugins, wiring],
+  )
 
   const load = useCallback(async () => {
     try {
@@ -79,7 +87,8 @@ export function GatewayAgents({ gateway, config, status, busy, t }: GatewayAgent
       {error ? <p className="settings-error" role="alert">{error}</p> : null}
       {notice ? <p className="settings-notice" role="status">{notice}</p> : null}
 
-      {AGENTS.map(({ id, icon: Icon }) => {
+      {!agents.length ? <p className="gateway-hint">{t('gateway.agents.noneInstalled')}</p> : null}
+      {agents.map(({ id, icon: Icon }) => {
         const entry = wiring?.[id]
         const busyAgent = busy || working === id
         return (
