@@ -118,6 +118,14 @@ export const GATEWAY_PROVIDER_PRESETS: GatewayProviderPreset[] = [
     models: ['qwen3.6-plus', 'qwen3-coder-flash', 'qwen3.5-plus'],
   },
   {
+    id: 'alibaba-token-plan-openai',
+    label: 'Alibaba Token Plan (OpenAI)',
+    driver: 'openai-compatible',
+    baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+    keyEnv: 'ALIYUN_API_KEY',
+    models: ['deepseek-v4.1-flash-1017'],
+  },
+  {
     id: 'alibaba-token-plan',
     label: 'Alibaba Token Plan',
     driver: 'anthropic-compatible',

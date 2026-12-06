@@ -136,6 +136,26 @@ describe('gateway agent configuration', () => {
     expect(settings.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:55948')
   })
 
+  it('rejects a route with no provider for the agent dialect', async () => {
+    const { home, appData } = await tempSetup()
+    const config: LlmGatewayConfig = {
+      ...connection().config,
+      upstreams: [
+        { id: 'deepseek', baseURL: 'https://api.deepseek.com/v1', driver: 'openai-compatible', models: ['m'] },
+        { id: 'aliyun', baseURL: 'https://example.test/apps/anthropic', driver: 'anthropic-compatible', models: ['m'] },
+      ],
+      routes: {
+        openai: [{ provider: 'deepseek', model: 'm' }],
+        anthropic: [{ provider: 'aliyun', model: 'm' }],
+      },
+    }
+    const gateway = service(home, appData, { ...connection(), config })
+    await expect(gateway.apply('omp', 'anthropic')).rejects.toThrow(/openai-compatible provider for OMP/)
+    await expect(gateway.apply('claude', 'openai')).rejects.toThrow(/anthropic-compatible provider for Claude Code/)
+    await expect(gateway.apply('omp', 'openai')).resolves.toBeTruthy()
+    await expect(gateway.apply('claude', 'anthropic')).resolves.toBeTruthy()
+  })
+
   it('updates applied agents when an automatic port changes', async () => {
     const { home, appData } = await tempSetup()
     const auto = connection({ port: 0 })

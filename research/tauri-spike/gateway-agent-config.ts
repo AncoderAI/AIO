@@ -122,6 +122,15 @@ export class GatewayAgentConfig {
     if (!token) throw new Error('The gateway has no caller token')
     const routes = Object.keys(withGatewayAutoGroups(connection.config).routes)
     if (!routes.includes(route)) throw new Error('The selected gateway route is no longer configured')
+    const candidates = withGatewayAutoGroups(connection.config).routes[route] ?? []
+    const drivers = candidates.flatMap((candidate) => {
+      const upstream = connection.config.upstreams.find((entry) => entry.id === candidate.provider)
+      return upstream ? [upstream.driver ?? 'openai-compatible'] : []
+    })
+    const required = agent === 'claude' ? 'anthropic-compatible' : 'openai-compatible'
+    if (drivers.length && !drivers.includes(required)) {
+      throw new Error(`Route ${route} has no ${required} provider for ${agent === 'claude' ? 'Claude Code' : 'OMP'}`)
+    }
     const stash = await this.#readStash()
     if (agent === 'claude') stash.claude = await this.#writeClaude(stash.claude, route, connection.status.url, token)
     else stash.omp = await this.#writeOmp(stash.omp, route, connection.status.url, token, routes)
