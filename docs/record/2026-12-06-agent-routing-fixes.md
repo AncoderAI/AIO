@@ -85,7 +85,15 @@
 - 临时文件权限 0600，子进程关闭后删除。
 - 这样 AIO Bot 使用 `--model <路由>` 时也会走网关，而不是直连 Anthropic。
 
-### 10. 设置面板
+### 10. OMP 与 Anthropic 路由的方言限制
+
+- OMP 使用 OpenAI Chat 方言，Claude Code 使用 Anthropic Messages 方言。
+- 一个上游 provider 只能服务其驱动对应的方言；把 OMP 指向 Anthropic 上游会返回 502。
+- 新增 `Alibaba Token Plan (OpenAI)` 预设，Base URL 为 `.../compatible-mode/v1`。
+- Agent 接入时校验路由是否包含对应方言的 provider；不匹配会直接提示，而不是运行时 502。
+- 同一个 Aliyun 账号可配置两个 provider 和两个路由：OMP 用 OpenAI 路由，Claude 用 Anthropic 路由。
+
+### 11. 设置面板
 
 - 新增 **Agent 接入** 页签。
 - 可选择 OMP/Claude Code 的路由、接入、更新、断开。
