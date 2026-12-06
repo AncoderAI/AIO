@@ -808,7 +808,11 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'gateway:status': return context.gateway.status()
     case 'gateway:config': return context.gateway.config()
     case 'gateway:save-config': return context.gateway.saveConfig(first)
-    case 'gateway:start': return context.gateway.start()
+    case 'gateway:start': {
+      const status = await context.gateway.start()
+      if (status.phase === 'running') await context.gatewayAgents.refresh().catch((error) => diagnostic('[workbench-service] gateway agent refresh: ' + errorMessage(error)))
+      return status
+    }
     case 'gateway:stop': return context.gateway.stop()
     case 'gateway:token': return context.gateway.token()
     case 'gateway:trace': return context.gateway.trace(typeof first === 'number' ? first : 0)

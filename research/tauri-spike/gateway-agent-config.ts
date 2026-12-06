@@ -118,8 +118,6 @@ export class GatewayAgentConfig {
     if (!route || route.length > 256 || /[\r\n]/.test(route)) throw new TypeError('A gateway route is required')
     const connection = await this.#connection()
     if (connection.status.phase !== 'running' || !connection.status.url) throw new Error('Start the gateway before routing agents through it')
-    if (!connection.config.port) throw new Error('Set a fixed gateway port before routing agents through it')
-    if (connection.status.port !== connection.config.port) throw new Error('Restart the gateway on its fixed port before routing agents through it')
     const token = connection.token.value
     if (!token) throw new Error('The gateway has no caller token')
     const routes = Object.keys(withGatewayAutoGroups(connection.config).routes)
@@ -127,6 +125,27 @@ export class GatewayAgentConfig {
     const stash = await this.#readStash()
     if (agent === 'claude') stash.claude = await this.#writeClaude(stash.claude, route, connection.status.url, token)
     else stash.omp = await this.#writeOmp(stash.omp, route, connection.status.url, token, routes)
+    await this.#writeStash(stash)
+    return this.state()
+  }
+
+  /** Rewrites already-connected agents after an ephemeral (port 0) gateway restart. */
+  async refresh(): Promise<GatewayAgentWiringState> {
+    const stash = await this.#readStash()
+    const claudeModel = stash.claude?.applied
+    const ompModel = stash.omp?.applied
+    if (!claudeModel && !ompModel) return this.state()
+    const connection = await this.#connection()
+    if (connection.status.phase !== 'running' || !connection.status.url) return this.state()
+    const token = connection.token.value
+    if (!token) return this.state()
+    const routes = Object.keys(withGatewayAutoGroups(connection.config).routes)
+    if (claudeModel && routes.includes(claudeModel)) {
+      stash.claude = await this.#writeClaude(stash.claude, claudeModel, connection.status.url, token)
+    }
+    if (ompModel && routes.includes(ompModel)) {
+      stash.omp = await this.#writeOmp(stash.omp, ompModel, connection.status.url, token, routes)
+    }
     await this.#writeStash(stash)
     return this.state()
   }

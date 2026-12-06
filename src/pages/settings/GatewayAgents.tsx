@@ -11,7 +11,6 @@ interface GatewayAgentsProps {
   status: LlmGatewayStatus | null
   busy: boolean
   t: Translate
-  onChange(next: LlmGatewayConfig): Promise<void>
 }
 
 const AGENTS: Array<{ id: GatewayAgentId; icon: typeof Bot }> = [
@@ -19,7 +18,7 @@ const AGENTS: Array<{ id: GatewayAgentId; icon: typeof Bot }> = [
   { id: 'claude', icon: Bot },
 ]
 
-export function GatewayAgents({ gateway, config, status, busy, t, onChange }: GatewayAgentsProps) {
+export function GatewayAgents({ gateway, config, status, busy, t }: GatewayAgentsProps) {
   const [wiring, setWiring] = useState<GatewayAgentWiringState | null>(null)
   const [models, setModels] = useState<Record<GatewayAgentId, string>>({ omp: '', claude: '' })
   const [working, setWorking] = useState<GatewayAgentId | null>(null)
@@ -60,16 +59,12 @@ export function GatewayAgents({ gateway, config, status, busy, t, onChange }: Ga
     }
   }
 
-  const ready = status?.phase === 'running' && Boolean(config.port) && status.port === config.port && routes.length > 0
+  const ready = status?.phase === 'running' && Boolean(status.url) && routes.length > 0
   const blocked = status?.phase !== 'running'
     ? t('gateway.agents.startFirst')
-    : !config.port
-      ? t('gateway.agents.fixedPort')
-      : status.port !== config.port
-        ? t('gateway.agents.restartPort')
-        : !routes.length
-        ? t('gateway.agents.noRoutes')
-        : ''
+    : !routes.length
+      ? t('gateway.agents.noRoutes')
+      : ''
 
   return (
     <div className="gateway-agents">
@@ -79,16 +74,8 @@ export function GatewayAgents({ gateway, config, status, busy, t, onChange }: Ga
           <p>{t('gateway.agents.description')}</p>
         </div>
       </div>
-      {blocked ? (
-        <p className="gateway-warning">
-          {blocked}
-          {!config.port ? (
-            <button type="button" className="button button--compact gateway-inline-action" disabled={busy} onClick={() => void onChange({ ...config, port: 3425 })}>
-              {t('gateway.agents.usePort')}
-            </button>
-          ) : null}
-        </p>
-      ) : null}
+      {blocked ? <p className="gateway-warning">{blocked}</p> : null}
+      {!config.port ? <p className="gateway-hint">{t('gateway.agents.autoPort')}</p> : null}
       {error ? <p className="settings-error" role="alert">{error}</p> : null}
       {notice ? <p className="settings-notice" role="status">{notice}</p> : null}
 

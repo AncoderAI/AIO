@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { createServer } from 'node:net'
 import type { Readable } from 'node:stream'
 
 import type {
@@ -72,6 +73,21 @@ function urlText(value: unknown, name: string): string {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new TypeError(`${name} must be an http or https URL`)
   if (parsed.username || parsed.password) throw new TypeError(`${name} must not contain credentials`)
   return raw
+}
+
+function portAvailable(port: number): Promise<boolean> {
+  return new Promise((resolvePort) => {
+    const server = createServer()
+    server.once('error', () => resolvePort(false))
+    server.listen(port, '127.0.0.1', () => server.close(() => resolvePort(true)))
+  })
+}
+
+async function findFreePort(start: number): Promise<number> {
+  for (let port = start; port <= 65535; port += 1) {
+    if (await portAvailable(port)) return port
+  }
+  throw new Error('No free local port is available for the gateway')
 }
 
 /** The environment variable AIO uses for a key stored in the app config. */
@@ -347,10 +363,19 @@ export class LlmGatewayService {
 
   async start(): Promise<LlmGatewayStatus> {
     if (this.#status.phase === 'running' || this.#status.phase === 'starting') return this.status()
-    const config = await this.#loadConfig()
+    let config = await this.#loadConfig()
     if (!config.upstreams.length) throw new Error('Add at least one provider before starting the gateway')
+    if (!Object.keys(withGatewayAutoGroups(config).routes).length) throw new Error('Add at least one routing group before starting the gateway')
+    const preferredPort = config.port ?? 0
+    let portFallbackFrom: number | undefined
+    if (preferredPort > 0 && !(await portAvailable(preferredPort))) {
+      const fallback = await findFreePort(preferredPort + 1)
+      config = { ...config, port: fallback }
+      portFallbackFrom = preferredPort
+      this.#config = config
+      await this.#writeConfig(config)
+    }
     const { config: runtime, env: keyEnv } = runtimeGatewayConfig(config)
-    if (!Object.keys(runtime.routes).length) throw new Error('Add at least one routing group before starting the gateway')
     const cli = this.#sdkCli()
     if (!cli) {
       throw new Error('AIO SDK CLI was not found. Set AIO_SDK_CLI to aio.mjs or apps/aio/src/cli.js, or AIO_SDK_ROOT to the AIO SDK checkout.')
@@ -375,6 +400,7 @@ export class LlmGatewayService {
       tokenReady: true,
       tokenSource: process.env[tokenEnv] ? 'environment' : 'generated',
       restartRequired: false,
+      portFallbackFrom,
     })
     const child = spawn(process.execPath, [cli, 'gateway', '--config', this.runtimeConfigPath, '--routing-trace', this.tracePath, '--watch-config'], {
       cwd: this.#resourceRoot,
@@ -440,7 +466,7 @@ export class LlmGatewayService {
       })
     }
     this.#generatedToken = undefined
-    this.#setStatus({ ...this.#status, phase: 'stopped', url: undefined, port: undefined, pid: undefined, startedAt: undefined, error: undefined, restartRequired: false })
+    this.#setStatus({ ...this.#status, phase: 'stopped', url: undefined, port: undefined, pid: undefined, startedAt: undefined, error: undefined, restartRequired: false, portFallbackFrom: undefined })
     return this.status()
   }
 

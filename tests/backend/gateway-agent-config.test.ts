@@ -119,14 +119,35 @@ describe('gateway agent configuration', () => {
     expect(await readFile(modelsPath, 'utf8')).toBe(originalModels)
   })
 
-  it('refuses to write without a running gateway on a fixed port', async () => {
+  it('refuses to write without a running gateway but accepts an automatic port', async () => {
     const { home, appData } = await tempSetup()
     const stopped = service(home, appData, {
       ...connection(),
       status: { ...connection().status, phase: 'stopped', url: undefined },
     })
     await expect(stopped.apply('claude', 'fast')).rejects.toThrow(/Start the gateway/)
-    const randomPort = service(home, appData, connection({ port: 0 }))
-    await expect(randomPort.apply('claude', 'fast')).rejects.toThrow(/fixed gateway port/)
+
+    const auto = connection({ port: 0 })
+    auto.status = { ...auto.status, port: 55948, url: 'http://127.0.0.1:55948' }
+    const gateway = service(home, appData, auto)
+    const state = await gateway.apply('claude', 'fast')
+    expect(state.claude).toMatchObject({ applied: true, model: 'fast' })
+    const settings = JSON.parse(await readFile(join(home, '.claude', 'settings.json'), 'utf8'))
+    expect(settings.env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:55948')
+  })
+
+  it('updates applied agents when an automatic port changes', async () => {
+    const { home, appData } = await tempSetup()
+    const auto = connection({ port: 0 })
+    auto.status = { ...auto.status, port: 55948, url: 'http://127.0.0.1:55948' }
+    const gateway = service(home, appData, auto)
+    await gateway.apply('claude', 'fast')
+    const settingsPath = join(home, '.claude', 'settings.json')
+    expect(JSON.parse(await readFile(settingsPath, 'utf8')).env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:55948')
+
+    auto.status = { ...auto.status, port: 56001, url: 'http://127.0.0.1:56001' }
+    const refreshed = await gateway.refresh()
+    expect(refreshed.claude).toMatchObject({ applied: true, model: 'fast' })
+    expect(JSON.parse(await readFile(settingsPath, 'utf8')).env.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:56001')
   })
 })

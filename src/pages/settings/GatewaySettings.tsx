@@ -259,6 +259,7 @@ export function GatewaySettings({ bridge }: GatewaySettingsProps) {
       <div className="gateway-statusbar">
         <span className={`gateway-phase gateway-phase--${status?.phase ?? 'stopped'}`}>{status ? t(`gateway.status.${status.phase}` as MessageKey) : t('gateway.loading')}</span>
         {status?.url ? <code className="gateway-address">{status.url}</code> : <span className="gateway-hint">{t('gateway.stoppedHint')}</span>}
+        {status?.portFallbackFrom ? <span className="gateway-warning">{t('gateway.portFallback', { from: status.portFallbackFrom, to: status.port ?? '' })}</span> : null}
         {status?.restartRequired ? <span className="gateway-warning">{t('gateway.settings.restartRequired')}</span> : null}
         {status ? <span className="gateway-hint">{t('gateway.tokenEnv', { name: status.tokenEnv })}</span> : null}
         {status ? (
@@ -372,7 +373,7 @@ export function GatewaySettings({ bridge }: GatewaySettingsProps) {
       ) : null}
 
       {tab === 'agents' && config ? (
-        <GatewayAgents gateway={gateway} config={config} status={status} busy={busy} t={t} onChange={applyConfig} />
+        <GatewayAgents gateway={gateway} config={config} status={status} busy={busy} t={t} />
       ) : null}
 
       {tab === 'settings' && config ? (

@@ -1040,6 +1040,8 @@ export interface LlmGatewayStatus {
   /** Whether the AIO SDK gateway CLI was found. */
   sdkAvailable: boolean
   sdkPath?: string
+  /** Configured port that was busy on the last start; the gateway moved to `port`. */
+  portFallbackFrom?: number
 }
 
 export interface LlmGatewayTraceEntry {

@@ -252,6 +252,41 @@ describe('LLM gateway service', () => {
     }
   })
 
+  it('moves to a free port when the configured port is busy', async () => {
+    const { directory, service } = await tempService()
+    const server = createServer()
+    servers.push(server)
+    const busy = await listen(server)
+    const fake = join(directory, 'fake-port.mjs')
+    await writeFile(fake, [
+      "import { readFileSync } from 'node:fs'",
+      "const index = process.argv.indexOf('--config')",
+      "const config = JSON.parse(readFileSync(process.argv[index + 1], 'utf8'))",
+      'const port = config.port',
+      "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port, url: `http://127.0.0.1:${port}` }) + '\\n')",
+      'setInterval(() => undefined, 1000)',
+    ].join('\n'))
+    const previous = process.env.AIO_SDK_CLI
+    process.env.AIO_SDK_CLI = fake
+    try {
+      await service.saveConfig({
+        port: busy,
+        upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+        routes: { demo: [{ provider: 'p', model: 'm' }] },
+      })
+      const running = await service.start()
+      expect(running.phase).toBe('running')
+      expect(running.port).toBeGreaterThan(0)
+      expect(running.port).not.toBe(busy)
+      expect(running.portFallbackFrom).toBe(busy)
+      expect((await service.config()).port).toBe(running.port)
+      await service.stop()
+    } finally {
+      if (previous === undefined) delete process.env.AIO_SDK_CLI
+      else process.env.AIO_SDK_CLI = previous
+    }
+  })
+
   it('reports a gateway that exits before it is ready', async () => {
     const { directory, service } = await tempService()
     const fake = join(directory, 'fake-aio-fail.mjs')
