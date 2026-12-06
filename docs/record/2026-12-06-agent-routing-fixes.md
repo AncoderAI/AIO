@@ -39,9 +39,10 @@
 
 ### 4. DeepSeek Anthropic 端点修正
 
-- DeepSeek 的 Anthropic 兼容端点是：
-  `https://api.deepseek.com/anthropic/v1`
-- 所有 Anthropic 兼容地址保存/加载时自动补齐 `/v1`；网关追加 `/messages`。
+- Anthropic 兼容上游直接接受云厂商给的 Claude Base URL，例如：
+  `https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic`
+- 网关自动构造 `/v1/messages`；已带 `/v1` 的地址也不会重复添加。
+- DeepSeek 的 Anthropic Base URL 使用 `https://api.deepseek.com/anthropic`。
 - 配置迁移按驱动自动修正：
   - `anthropic-compatible`：`/`、`/v1` → `/anthropic`
   - `openai-compatible`：`/anthropic` → `/v1`

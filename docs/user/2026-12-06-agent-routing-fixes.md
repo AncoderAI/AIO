@@ -46,3 +46,4 @@
 28. 每次打开AIO时，默认需要启动网关
 29. 改为https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1，还是失败！
 30. 哪里配置出了问题？
+31. 云厂商给的API是：https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic。你的格式建议是错的！
