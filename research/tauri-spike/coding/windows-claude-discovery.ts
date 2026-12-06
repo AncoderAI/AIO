@@ -78,13 +78,26 @@ async function executableFile(input: string): Promise<{ path: string; fingerprin
   } catch { /* The candidate may have been moved or removed. */ }
 }
 
-async function claudeVersion(path: string, timeout: number): Promise<string | undefined> {
+function versionIn(stdout: string, stderr: string): string | undefined {
+  return /^[ \t]*(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)[ \t]+\(Claude Code\)[ \t]*\r?$/im.exec(`${stdout}\n${stderr}`)?.[1]
+}
+
+async function claudeVersion(path: string, timeout: number): Promise<{ version?: string; timedOut: boolean }> {
   try {
     const { stdout, stderr } = await execute(path, ['--version'], {
       env: safeChildEnvironment(), windowsHide: true, timeout, maxBuffer: 64 * 1024,
     })
-    return /^[ \t]*(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)[ \t]+\(Claude Code\)[ \t]*\r?$/im.exec(`${stdout}\n${stderr}`)?.[1]
-  } catch { return undefined }
+    return { version: versionIn(stdout, stderr), timedOut: false }
+  } catch (error) {
+    const failure = error as { stdout?: unknown; stderr?: unknown; killed?: unknown; code?: unknown } | null
+    return {
+      version: versionIn(
+        typeof failure?.stdout === 'string' ? failure.stdout : '',
+        typeof failure?.stderr === 'string' ? failure.stderr : '',
+      ),
+      timedOut: failure?.killed === true || failure?.code === 'ETIMEDOUT',
+    }
+  }
 }
 
 async function isFile(path: string): Promise<boolean> {
@@ -175,12 +188,17 @@ export class WindowsClaudeDiscovery {
         failed = true
         return
       }
-      const version = await claudeVersion(executable.path, timeout)
-      if (!version) {
+      const probe = await claudeVersion(executable.path, timeout)
+      if (probe.timedOut) {
+        // A cold 290 MB binary can exceed the probe timeout while antivirus
+        // scans it. The version is diagnostic; it must not hide a real CLI.
+        return { result: { path: executable.path, ...(probe.version ? { version: probe.version } : {}), source }, input, fingerprint: executable.fingerprint, expiresAt: 0 }
+      }
+      if (!probe.version) {
         failed = true
         return
       }
-      return { result: { path: executable.path, version, source }, input, fingerprint: executable.fingerprint, expiresAt: 0 }
+      return { result: { path: executable.path, version: probe.version, source }, input, fingerprint: executable.fingerprint, expiresAt: 0 }
     }
     if (explicitPath !== undefined) {
       return await check({ path: explicitPath, source: 'configured' }) ?? result(failed ? 'cannot-run' : 'invalid-path')

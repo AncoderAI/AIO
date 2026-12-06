@@ -105,4 +105,13 @@ describe('Windows Claude Code discovery', () => {
     mocks.files.delete(native)
     expect(await discovery.detect({ refresh: true })).toEqual({ issue: 'not-found' })
   })
+
+  it('keeps a discovered executable when the version probe times out', async () => {
+    executable(native)
+    mocks.execute.mockImplementation(async (_file: string, args: string[]) => {
+      if (args[0] === '-NoProfile') return { stdout: '', stderr: '' }
+      throw Object.assign(new Error('probe timed out'), { killed: true, code: 'ETIMEDOUT' })
+    })
+    expect(await new WindowsClaudeDiscovery().detect()).toMatchObject({ path: native, source: 'native' })
+  })
 })
