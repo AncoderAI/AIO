@@ -70,6 +70,19 @@ describe('LLM gateway service', () => {
     expect(gatewayAutoGroups({ ...config, autoGroups: { enabled: false } })).toEqual([])
   })
 
+  it('repairs DeepSeek base URLs for the selected driver', () => {
+    const anthropic = migrateGatewayConfig({
+      upstreams: [{ id: 'deepseek', baseURL: 'https://api.deepseek.com/v1', driver: 'anthropic-compatible' }],
+      routes: {},
+    })
+    expect(validateGatewayConfig(anthropic).upstreams[0].baseURL).toBe('https://api.deepseek.com/anthropic')
+    const openai = migrateGatewayConfig({
+      upstreams: [{ id: 'deepseek', baseURL: 'https://api.deepseek.com/anthropic', driver: 'openai-compatible' }],
+      routes: {},
+    })
+    expect(validateGatewayConfig(openai).upstreams[0].baseURL).toBe('https://api.deepseek.com/v1')
+  })
+
   it('drops route candidates whose provider was removed', () => {
     const migrated = migrateGatewayConfig({
       upstreams: [{ id: 'kept', baseURL: 'http://127.0.0.1:1' }],

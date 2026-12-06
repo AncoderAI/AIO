@@ -29,6 +29,14 @@ export const GATEWAY_PROVIDER_PRESETS: GatewayProviderPreset[] = [
     models: ['deepseek-v4-pro', 'deepseek-flash', 'deepseek-v4-flash'],
   },
   {
+    id: 'deepseek-anthropic',
+    label: 'DeepSeek (Anthropic)',
+    driver: 'anthropic-compatible',
+    baseURL: 'https://api.deepseek.com/anthropic',
+    keyEnv: 'DEEPSEEK_API_KEY',
+    models: ['deepseek-v4-pro', 'deepseek-flash', 'deepseek-v4-flash'],
+  },
+  {
     id: 'openai',
     label: 'OpenAI',
     driver: 'openai-compatible',

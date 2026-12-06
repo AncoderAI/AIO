@@ -216,9 +216,27 @@ export function validateGatewayConfig(value: unknown): LlmGatewayConfig {
  * Drops route candidates whose provider is no longer configured. Older builds
  * allowed such references; a removed provider must not make the panel unopenable.
  */
+function migrateUpstream(value: unknown): unknown {
+  if (!record(value) || typeof value.baseURL !== 'string') return value
+  const driver = value.driver
+  if (driver !== 'openai-compatible' && driver !== 'anthropic-compatible') return value
+  let url: URL
+  try { url = new URL(value.baseURL) } catch { return value }
+  if (url.hostname.toLowerCase() !== 'api.deepseek.com') return value
+  const path = url.pathname.replace(/\/+$/, '')
+  if (driver === 'anthropic-compatible' && (path === '' || path === '/v1')) {
+    return { ...value, baseURL: 'https://api.deepseek.com/anthropic' }
+  }
+  if (driver === 'openai-compatible' && path === '/anthropic') {
+    return { ...value, baseURL: 'https://api.deepseek.com/v1' }
+  }
+  return value
+}
+
 export function migrateGatewayConfig(value: unknown): unknown {
   if (!record(value) || !Array.isArray(value.upstreams) || !record(value.routes)) return value
-  const ids = new Set(value.upstreams.flatMap((upstream) => record(upstream) && typeof upstream.id === 'string' ? [upstream.id] : []))
+  const upstreams = value.upstreams.map(migrateUpstream)
+  const ids = new Set(upstreams.flatMap((upstream) => record(upstream) && typeof upstream.id === 'string' ? [upstream.id] : []))
   const routes = Object.fromEntries(Object.entries(value.routes).flatMap(([name, candidates]) => {
     const kept = Array.isArray(candidates)
       ? candidates.filter((candidate) => record(candidate)
@@ -227,7 +245,7 @@ export function migrateGatewayConfig(value: unknown): unknown {
       : []
     return kept.length ? [[name, kept]] : []
   }))
-  return { ...value, routes }
+  return { ...value, upstreams, routes }
 }
 
 function traceEntry(value: unknown): LlmGatewayTraceEntry | undefined {
