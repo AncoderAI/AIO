@@ -40,7 +40,8 @@
 ### 4. DeepSeek Anthropic 端点修正
 
 - DeepSeek 的 Anthropic 兼容端点是：
-  `https://api.deepseek.com/anthropic`
+  `https://api.deepseek.com/anthropic/v1`
+- 所有 Anthropic 兼容地址保存/加载时自动补齐 `/v1`；网关追加 `/messages`。
 - 配置迁移按驱动自动修正：
   - `anthropic-compatible`：`/`、`/v1` → `/anthropic`
   - `openai-compatible`：`/anthropic` → `/v1`
