@@ -1,5 +1,5 @@
 import { copyFile, mkdir } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -16,7 +16,10 @@ export async function stageGatewaySdk() {
     process.env.AIO_SDK_CLI,
     process.env.AIO_SDK_ROOT ? join(process.env.AIO_SDK_ROOT, 'apps', 'aio', 'dist', 'aio.mjs') : undefined,
     resolve(here, '..', '..', '..', 'AIO-SDK', 'apps', 'aio', 'dist', 'aio.mjs'),
-  ].find((candidate) => candidate && existsSync(candidate))
+  ].find((candidate) => {
+    if (!candidate) return false
+    try { return statSync(candidate).isFile() } catch { return false }
+  })
   if (!source) {
     console.warn('AIO SDK gateway CLI not found; the packaged gateway will need AIO_SDK_CLI or AIO_SDK_ROOT.')
     return undefined

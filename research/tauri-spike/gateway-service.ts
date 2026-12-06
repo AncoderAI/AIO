@@ -1,6 +1,6 @@
 import { type ChildProcessByStdio, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { Readable } from 'node:stream'
@@ -587,15 +587,19 @@ export class LlmGatewayService {
 
   #sdkCli(): string | undefined {
     const candidates = [
-      process.env.AIO_SDK_CLI,
-      process.env.AIO_SDK_ROOT ? join(process.env.AIO_SDK_ROOT, 'apps', 'aio', 'src', 'cli.js') : undefined,
-      process.env.AIO_SDK_ROOT ? join(process.env.AIO_SDK_ROOT, 'dist', 'aio.mjs') : undefined,
+      process.env.AIO_SDK_CLI?.trim(),
+      process.env.AIO_SDK_ROOT ? join(process.env.AIO_SDK_ROOT.trim(), 'apps', 'aio', 'src', 'cli.js') : undefined,
+      process.env.AIO_SDK_ROOT ? join(process.env.AIO_SDK_ROOT.trim(), 'dist', 'aio.mjs') : undefined,
       join(this.#resourceRoot, 'sdk', 'aio.mjs'),
       resolve(this.#resourceRoot, '..', 'sdk', 'aio.mjs'),
       resolve(this.#resourceRoot, '..', '..', '..', '..', 'AIO-SDK', 'apps', 'aio', 'src', 'cli.js'),
       resolve(this.#resourceRoot, '..', '..', '..', '..', 'AIO-SDK', 'apps', 'aio', 'dist', 'aio.mjs'),
     ].filter((value): value is string => Boolean(value))
-    return candidates.find((candidate) => existsSync(candidate))
+    // Only files are executable here: a drive or folder path picked from the
+    // environment made Node fail with EISDIR before the gateway could start.
+    return candidates.find((candidate) => {
+      try { return statSync(candidate).isFile() } catch { return false }
+    })
   }
 
   #readAddress(child: ChildProcessByStdio<null, Readable, Readable>): Promise<{ host: string; port: number; url: string }> {

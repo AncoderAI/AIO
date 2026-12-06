@@ -163,6 +163,29 @@ describe('LLM gateway service', () => {
     }
   })
 
+  it('ignores a directory or drive path given as the SDK CLI', async () => {
+    const { directory, service } = await tempService()
+    const previousCli = process.env.AIO_SDK_CLI
+    const previousRoot = process.env.AIO_SDK_ROOT
+    process.env.AIO_SDK_CLI = directory
+    process.env.AIO_SDK_ROOT = directory
+    try {
+      await service.saveConfig({
+        tokenEnv: 'AIO_GATEWAY_TEST_TOKEN',
+        port: 0,
+        upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+        routes: { demo: [{ provider: 'p', model: 'm' }] },
+      })
+      expect(service.status().sdkAvailable).toBe(false)
+      await expect(service.start()).rejects.toThrow(/CLI was not found/)
+    } finally {
+      if (previousCli === undefined) delete process.env.AIO_SDK_CLI
+      else process.env.AIO_SDK_CLI = previousCli
+      if (previousRoot === undefined) delete process.env.AIO_SDK_ROOT
+      else process.env.AIO_SDK_ROOT = previousRoot
+    }
+  })
+
   it('reports a gateway that exits before it is ready', async () => {
     const { directory, service } = await tempService()
     const fake = join(directory, 'fake-aio-fail.mjs')
