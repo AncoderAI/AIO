@@ -19,6 +19,7 @@ import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
 import { DesktopIdeService } from '../../electron/main/desktop-ides'
 import { SessionService } from '../../electron/main/sessions'
+import { PluginService } from '../../electron/main/plugins'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
@@ -59,6 +60,7 @@ import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
+  plugins: PluginService
   store: JsonStateStore
   discovery: HarnessDiscoveryService
   initialDiscovery: Promise<void>
@@ -918,7 +920,14 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'long-run:get':
     case 'skill-runs:get': return null
     case 'browser:state': return { tabs: [], selectedTabId: null }
-    case 'plugins:list': return { skills: [], warnings: [{ scope: 'user', path: '', message: 'Plugin discovery is pending in the Tauri workbench.' }] }
+    case 'plugins:list': return context.plugins.list(first)
+    case 'plugins:refresh': return context.plugins.refresh()
+    case 'plugins:install': return context.plugins.install(first)
+    case 'plugins:install-extension': return context.plugins.installExtension(first)
+    case 'plugins:connect-mcp': return context.plugins.connectMcp(first)
+    case 'plugins:set-mcp-enabled': return context.plugins.setMcpEnabled(first)
+    case 'plugins:mutate-capability': return context.plugins.mutateCapability(first)
+    case 'plugins:read-skill-document': return context.plugins.readSkillDocument(first)
     case 'git:status': return context.smoke ? { isRepo: true, files: [] } : context.git.status(first)
     case 'git:diff': return context.git.diff(first, second, third)
     case 'git:history': return context.smoke ? { commits: [], branches: [], truncated: false } : context.git.history(first, second)
@@ -1228,7 +1237,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 30_000)
   worktreeRetryTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, plugins: new PluginService(
+    () => discovery.executable('omp') ?? null,
+    (path) => authorizedCwd(context, path),
+  ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
@@ -1473,7 +1485,7 @@ After context compaction or a restart, use task-list --json to find your existin
   let queue = Promise.resolve()
   const backgroundReplies = new Set<Promise<void>>()
   const backgroundReads = new Set([
-    'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
+    'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read', 'plugins:list', 'plugins:refresh', 'plugins:read-skill-document',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'gateway:trace', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
     'headless:list-sessions', 'headless:read-session',
