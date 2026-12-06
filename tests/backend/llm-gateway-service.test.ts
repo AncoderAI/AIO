@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { gatewayAutoGroups, withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
 import { LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
 
 const directories: string[] = []
@@ -39,6 +40,28 @@ describe('LLM gateway service', () => {
     expect(() => validateGatewayConfig({ strategy: 'smart', upstreams: [], routes: {} })).toThrow(/order or rotate/)
     expect(() => validateGatewayConfig({ upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1', driver: 'gemini' }], routes: {} })).toThrow(/openai-compatible/)
     expect(() => validateGatewayConfig({ upstreams: [], routes: { group: [{ provider: 'missing', model: 'm' }] } })).toThrow(/configured provider/)
+    expect(() => validateGatewayConfig({ groupNames: 'bogus', upstreams: [], routes: {} })).toThrow(/groupNames/)
+    expect(() => validateGatewayConfig({ defaults: { firstToken: -1 }, upstreams: [], routes: {} })).toThrow(/firstToken/)
+    expect(() => validateGatewayConfig({ autoGroups: { exclude: [1] }, upstreams: [], routes: {} })).toThrow(/exclude/)
+  })
+
+  it('builds automatic groups for models two providers serve', () => {
+    const config = validateGatewayConfig({
+      autoGroups: { enabled: true, exclude: ['third'] },
+      groupNames: 'own',
+      upstreams: [
+        { id: 'one', baseURL: 'http://127.0.0.1:1', models: ['shared', 'one-only'] },
+        { id: 'two', baseURL: 'http://127.0.0.1:2', models: ['shared'] },
+        { id: 'third', baseURL: 'http://127.0.0.1:3', models: ['shared'] },
+      ],
+      routes: {},
+    })
+    expect(gatewayAutoGroups(config)).toEqual([
+      { model: 'shared', name: 'shared', providers: ['one', 'two'], candidates: [{ provider: 'one', model: 'shared' }, { provider: 'two', model: 'shared' }] },
+    ])
+    expect(withGatewayAutoGroups(config).routes.shared).toHaveLength(2)
+    expect(gatewayAutoGroups({ ...config, groupNames: 'on' })[0].name).toBe('shared · routing group')
+    expect(gatewayAutoGroups({ ...config, autoGroups: { enabled: false } })).toEqual([])
   })
 
   it('drops route candidates whose provider was removed', () => {
@@ -85,7 +108,8 @@ describe('LLM gateway service', () => {
       ],
       routes: { demo: [{ provider: 'p', model: 'm' }] },
     })
-    const runtime = runtimeGatewayConfig(config)
+    const runtime = runtimeGatewayConfig({ ...config, defaults: { sink: true, firstToken: 30, patience: 120 } })
+    expect(runtime.config.groupDefaults).toEqual({ sink: true, firstToken: 30, patience: 120 })
     expect(runtime.env).toEqual({ AIO_GATEWAY_KEY_P: 'stored-secret-key' })
     expect(runtime.config.upstreams[0]).not.toHaveProperty('apiKey')
     expect(runtime.config.upstreams[0].apiKeyEnv).toBe('AIO_GATEWAY_KEY_P')

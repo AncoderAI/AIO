@@ -6,7 +6,10 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { Readable } from 'node:stream'
 
 import type {
+  LlmGatewayAutoGroups,
   LlmGatewayConfig,
+  LlmGatewayDefaults,
+  LlmGatewayGroupNameMode,
   LlmGatewayProbeRequest,
   LlmGatewayProbeResult,
   LlmGatewayStatus,
@@ -16,6 +19,7 @@ import type {
   LlmGatewayTraceEntry,
   LlmGatewayUpstream,
 } from '../../src/types/api'
+import { withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
 
 const CONFIG_LIMIT = 1024 * 1024
 const TRACE_LIMIT = 4 * 1024 * 1024
@@ -25,6 +29,7 @@ const START_TIMEOUT_MS = 15_000
 const PROBE_TIMEOUT_MS = 20_000
 const DEFAULT_TOKEN_ENV = 'AIO_GATEWAY_TOKEN'
 const STRATEGIES: Readonly<Record<LlmGatewayStrategy, true>> = { order: true, rotate: true }
+const GROUP_NAME_MODES: Readonly<Record<LlmGatewayGroupNameMode, true>> = { off: true, own: true, on: true }
 const DRIVERS: Readonly<Record<string, true>> = { 'openai-compatible': true, 'anthropic-compatible': true }
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const PROVIDER_ID = /^[a-z0-9][a-z0-9._-]*$/
@@ -99,6 +104,41 @@ function routeCandidates(value: unknown, name: string, providerIds: ReadonlySet<
   })
 }
 
+function gatewayDefaults(value: unknown): LlmGatewayDefaults | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!record(value)) throw new TypeError('defaults must be an object')
+  const sink = value.sink
+  if (sink !== undefined && typeof sink !== 'boolean') throw new TypeError('defaults.sink must be true or false')
+  const firstToken = value.firstToken
+  if (firstToken !== undefined && (typeof firstToken !== 'number' || !Number.isSafeInteger(firstToken) || firstToken < 0 || firstToken > 3600)) {
+    throw new TypeError('defaults.firstToken must be a number of seconds from 0 to 3600')
+  }
+  const patience = value.patience
+  if (patience !== undefined && (typeof patience !== 'number' || !Number.isSafeInteger(patience) || patience < -1 || patience > 3600)) {
+    throw new TypeError('defaults.patience must be -1 or a number of seconds from 0 to 3600')
+  }
+  return {
+    ...(typeof sink === 'boolean' ? { sink } : {}),
+    ...(typeof firstToken === 'number' ? { firstToken } : {}),
+    ...(typeof patience === 'number' ? { patience } : {}),
+  }
+}
+
+function gatewayAutoGroups(value: unknown): LlmGatewayAutoGroups | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!record(value)) throw new TypeError('autoGroups must be an object')
+  const enabled = value.enabled
+  if (enabled !== undefined && typeof enabled !== 'boolean') throw new TypeError('autoGroups.enabled must be true or false')
+  const exclude = value.exclude
+  if (exclude !== undefined && (!Array.isArray(exclude) || exclude.some((id) => typeof id !== 'string' || !id.trim()))) {
+    throw new TypeError('autoGroups.exclude must be a list of provider ids')
+  }
+  return {
+    ...(typeof enabled === 'boolean' ? { enabled } : {}),
+    ...(Array.isArray(exclude) ? { exclude: [...new Set(exclude as string[])] } : {}),
+  }
+}
+
 export function validateGatewayConfig(value: unknown): LlmGatewayConfig {
   if (!record(value)) throw new TypeError('Gateway config must be an object')
   if (!Array.isArray(value.upstreams)) throw new TypeError('Gateway config requires upstreams')
@@ -127,10 +167,15 @@ export function validateGatewayConfig(value: unknown): LlmGatewayConfig {
   }
   const strategy = optionalText(value.strategy, 'strategy', 64)
   if (strategy !== undefined && !STRATEGIES[strategy as LlmGatewayStrategy]) throw new TypeError('strategy must be order or rotate')
+  const groupNames = optionalText(value.groupNames, 'groupNames', 16)
+  if (groupNames !== undefined && !GROUP_NAME_MODES[groupNames as LlmGatewayGroupNameMode]) throw new TypeError('groupNames must be off, own or on')
   return {
     ...(optionalIdentifier(value.tokenEnv, 'tokenEnv', 128) ? { tokenEnv: value.tokenEnv as string } : {}),
     ...(typeof port === 'number' ? { port } : {}),
     ...(strategy !== undefined ? { strategy: strategy as LlmGatewayStrategy } : {}),
+    ...(groupNames !== undefined ? { groupNames: groupNames as LlmGatewayGroupNameMode } : {}),
+    ...(gatewayAutoGroups(value.autoGroups) ? { autoGroups: value.autoGroups as LlmGatewayAutoGroups } : {}),
+    ...(gatewayDefaults(value.defaults) ? { defaults: value.defaults as LlmGatewayDefaults } : {}),
     upstreams,
     routes,
   }
@@ -173,7 +218,7 @@ function traceEntry(value: unknown): LlmGatewayTraceEntry | undefined {
 }
 
 /** Config sent to the SDK: stored keys become environment variable references. */
-export function runtimeGatewayConfig(config: LlmGatewayConfig): { config: LlmGatewayConfig; env: Record<string, string> } {
+export function runtimeGatewayConfig(config: LlmGatewayConfig): { config: LlmGatewayConfig & { groupDefaults?: LlmGatewayDefaults }; env: Record<string, string> } {
   const env: Record<string, string> = {}
   const upstreams = config.upstreams.map((upstream) => {
     const { apiKey, ...rest } = upstream
@@ -184,7 +229,8 @@ export function runtimeGatewayConfig(config: LlmGatewayConfig): { config: LlmGat
     }
     return rest
   })
-  return { config: { ...config, upstreams }, env }
+  const served = withGatewayAutoGroups({ ...config, upstreams })
+  return { config: { ...served, ...(config.defaults ? { groupDefaults: config.defaults } : {}) }, env }
 }
 
 function keyFingerprint(config: LlmGatewayConfig | undefined): string {
@@ -286,12 +332,12 @@ export class LlmGatewayService {
     if (this.#status.phase === 'running' || this.#status.phase === 'starting') return this.status()
     const config = await this.#loadConfig()
     if (!config.upstreams.length) throw new Error('Add at least one provider before starting the gateway')
-    if (!Object.keys(config.routes).length) throw new Error('Add at least one routing group before starting the gateway')
+    const { config: runtime, env: keyEnv } = runtimeGatewayConfig(config)
+    if (!Object.keys(runtime.routes).length) throw new Error('Add at least one routing group before starting the gateway')
     const cli = this.#sdkCli()
     if (!cli) {
       throw new Error('AIO SDK CLI was not found. Set AIO_SDK_CLI to aio.mjs or apps/aio/src/cli.js, or AIO_SDK_ROOT to the AIO SDK checkout.')
     }
-    const { config: runtime, env: keyEnv } = runtimeGatewayConfig(config)
     await this.#writeRuntimeConfig(runtime)
     const tokenEnv = config.tokenEnv ?? DEFAULT_TOKEN_ENV
     let token = process.env[tokenEnv]
@@ -527,7 +573,7 @@ export class LlmGatewayService {
       this.#config = validateGatewayConfig(migrateGatewayConfig(JSON.parse(await readFile(this.configPath, 'utf8'))))
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
-      this.#config = { tokenEnv: DEFAULT_TOKEN_ENV, port: 0, strategy: 'order', upstreams: [], routes: {} }
+      this.#config = { tokenEnv: DEFAULT_TOKEN_ENV, port: 0, strategy: 'order', groupNames: 'off', autoGroups: { enabled: true, exclude: [] }, defaults: { sink: false, firstToken: 0, patience: 60 }, upstreams: [], routes: {} }
     }
     const tokenEnv = this.#config.tokenEnv ?? DEFAULT_TOKEN_ENV
     this.#status = {

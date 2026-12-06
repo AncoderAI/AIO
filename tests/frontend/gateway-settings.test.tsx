@@ -52,11 +52,11 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function bridge(initialTrace = traceEntries): PrimeWorkApi {
+function bridge(initialTrace = traceEntries, initialConfig = config): PrimeWorkApi {
   return {
     gateway: {
       status: async () => status,
-      config: async () => config,
+      config: async () => initialConfig,
       saveConfig: async (next: LlmGatewayConfig) => { saveCalls.push(next); return next },
       start: async () => status,
       stop: async () => ({ ...status, phase: 'stopped' }),
@@ -69,10 +69,19 @@ function bridge(initialTrace = traceEntries): PrimeWorkApi {
   } as unknown as PrimeWorkApi
 }
 
-async function render(initialTrace = traceEntries) {
+async function render(initialTrace = traceEntries, initialConfig = config) {
   await act(async () => {
-    root.render(<GatewaySettings bridge={bridge(initialTrace)} />)
+    root.render(<GatewaySettings bridge={bridge(initialTrace, initialConfig)} />)
   })
+}
+
+const twoProviders: LlmGatewayConfig = {
+  ...config,
+  upstreams: [
+    ...config.upstreams,
+    { id: 'openai', label: 'OpenAI', baseURL: 'https://api.openai.com/v1', driver: 'openai-compatible', apiKeyEnv: 'OPENAI_API_KEY', models: ['deepseek-chat', 'gpt-4.1'] },
+  ],
+  routes: {},
 }
 
 function tab(label: string): HTMLButtonElement {
@@ -150,6 +159,31 @@ describe('gateway settings', () => {
     await act(async () => setControlValue(inputByPlaceholder('New group name'), 'backup'))
     await click(button('Create group'))
     expect(saveCalls.at(-1)?.routes.backup).toEqual([{ provider: 'deepseek', model: 'deepseek-chat' }])
+  })
+
+  it('adds a template group and shows automatic groups', async () => {
+    await render(traceEntries, twoProviders)
+    await click(tab('Routing groups'))
+    expect(container.textContent).toContain('auto-deepseek-chat')
+    const card = [...container.querySelectorAll<HTMLElement>('.gateway-template')].find((item) => item.textContent?.includes('Never stuck'))
+    expect(card).toBeDefined()
+    const add = [...card!.querySelectorAll<HTMLButtonElement>('button')].find((item) => item.textContent?.trim() === 'Add')
+    await click(add!)
+    expect(saveCalls.at(-1)?.routes.steady).toEqual([
+      { provider: 'deepseek', model: 'deepseek-chat' },
+      { provider: 'openai', model: 'deepseek-chat' },
+    ])
+  })
+
+  it('persists routing settings', async () => {
+    await render(traceEntries, twoProviders)
+    await click(tab('Routing groups'))
+    await click(button('Goes to the back'))
+    expect(saveCalls.at(-1)?.defaults?.sink).toBe(true)
+    const autoSwitch = container.querySelector<HTMLButtonElement>('button[role="switch"]')
+    expect(autoSwitch).not.toBeNull()
+    await click(autoSwitch!)
+    expect(saveCalls.at(-1)?.autoGroups?.enabled).toBe(false)
   })
 
   it('switches the global routing mode', async () => {

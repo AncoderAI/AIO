@@ -973,10 +973,32 @@ export interface LlmGatewayCandidate {
 
 export type LlmGatewayStrategy = 'order' | 'rotate'
 
+export type LlmGatewayGroupNameMode = 'off' | 'own' | 'on'
+
+export interface LlmGatewayDefaults {
+  /** Rate-limited members go to the back of the order instead of keeping their place. */
+  sink?: boolean
+  /** Seconds to wait for the first streamed event before trying the next member; 0 waits. */
+  firstToken?: number
+  /** Seconds to keep retrying after every member failed before returning the last error; -1 is off. */
+  patience?: number
+}
+
+export interface LlmGatewayAutoGroups {
+  /** Group models that two or more providers serve under the same id. */
+  enabled?: boolean
+  /** Provider ids left out of automatic groups. */
+  exclude?: string[]
+}
+
 export interface LlmGatewayConfig {
   tokenEnv?: string
   port?: number
   strategy?: LlmGatewayStrategy
+  /** Naming of automatically created groups in the model catalog. */
+  groupNames?: LlmGatewayGroupNameMode
+  autoGroups?: LlmGatewayAutoGroups
+  defaults?: LlmGatewayDefaults
   upstreams: LlmGatewayUpstream[]
   routes: Record<string, LlmGatewayCandidate[]>
 }

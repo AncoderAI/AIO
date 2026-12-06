@@ -94,7 +94,16 @@ export function GatewaySettings({ bridge }: GatewaySettingsProps) {
     try {
       await action()
     } catch (failure) {
-      setError(errorMessage(failure))
+      const message = errorMessage(failure)
+      if (/add at least one routing group/i.test(message)) {
+        setTab('groups')
+        setError(t('gateway.error.noGroups'))
+      } else if (/add at least one provider/i.test(message)) {
+        setTab('providers')
+        setError(t('gateway.error.noProviders'))
+      } else {
+        setError(message)
+      }
     } finally {
       setBusy(false)
     }
