@@ -1,11 +1,11 @@
-.file-preview-tabs { min-width: 0; flex: 0 0 auto; border-bottom: 1px solid var(--border); background: var(--canvas); }
+.file-preview-tabs { min-width: 0; flex: 0 0 auto; border-bottom: var(--border-width) solid var(--border); background: var(--canvas); }
 .file-preview-tabs__list { min-width: 0; display: flex; overflow-x: auto; scrollbar-width: thin; }
-.file-preview-tab { min-width: 0; max-width: 220px; height: 35px; display: flex; align-items: center; flex: 0 0 auto; border-right: 1px solid var(--border); color: var(--text-secondary); background: var(--surface-subtle); }
+.file-preview-tab { min-width: 0; max-width: 220px; height: 35px; display: flex; align-items: center; flex: 0 0 auto; border-right: var(--border-width) solid var(--border); color: var(--text-secondary); background: var(--surface-subtle); }
 .file-preview-tab.is-active { color: var(--text); background: var(--canvas); }
 .file-preview-tab__select { min-width: 72px; max-width: 180px; height: 100%; overflow: hidden; padding: 0 5px 0 10px; color: inherit; background: transparent; font: var(--vscode-ui-size, 13px)/1.35 var(--vscode-ui-font, system-ui, sans-serif); text-overflow: ellipsis; white-space: nowrap; }
 .file-preview-tab__close { width: 27px; height: 27px; display: grid; place-items: center; flex: 0 0 27px; margin-right: 3px; border-radius: 5px; color: var(--text-tertiary); background: transparent; }
 .file-preview-tab__close:hover, .file-preview-tab__close:focus-visible { color: var(--text); background: var(--surface-hover); outline: none; }
-.file-preview-tabs__menu { position: fixed; z-index: 180; width: 180px; padding: 4px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface-raised); box-shadow: var(--shadow-popover); }
+.file-preview-tabs__menu { position: fixed; z-index: 180; width: 180px; padding: 4px; border: var(--border-width) solid var(--border); border-radius: 8px; color: var(--text); background: var(--surface-raised); box-shadow: var(--shadow-popover); }
 .file-preview-tabs__menu > button { width: 100%; min-height: 30px; padding: 0 8px; border-radius: 5px; color: var(--text-secondary); background: transparent; text-align: left; font-size: 11px; }
 .file-preview-tabs__menu > button:hover:not(:disabled), .file-preview-tabs__menu > button:focus-visible:not(:disabled) { color: var(--text); background: var(--surface-hover); outline: none; }
 .file-preview-tabs__menu > button:disabled { opacity: .45; }

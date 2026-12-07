@@ -5,7 +5,7 @@
 .project-category__main > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 560; }
 .project-category__more { flex: 0 0 auto; opacity: 0; color: var(--text-tertiary); }
 .project-category__row:hover .project-category__more, .project-category__row:focus-within .project-category__more { opacity: 1; }
-.project-category__menu { position: absolute; z-index: 125; top: 30px; right: 2px; width: 164px; padding: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
+.project-category__menu { position: absolute; z-index: 125; top: 30px; right: 2px; width: 164px; padding: 4px; border: var(--border-width) solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
 .project-category__menu button { width: 100%; min-height: 29px; display: flex; align-items: center; gap: 7px; padding: 0 7px; border-radius: 5px; color: var(--text-secondary); background: transparent; text-align: left; }
 .project-category__menu button:hover, .project-category__menu button:focus-visible { color: var(--text); background: var(--surface-hover); }
 .project-category__menu button:last-child:hover, .project-category__menu button:last-child:focus-visible { color: var(--danger); background: var(--danger-soft); }

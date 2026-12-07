@@ -17,8 +17,8 @@
 .headless-message-actions__more summary { display: grid; place-items: center; width: 24px; height: 24px; cursor: pointer; list-style: none; border-radius: 5px; }
 .headless-message-actions__more summary::-webkit-details-marker { display: none; }
 .headless-message-actions__more summary:hover, .headless-message-actions__more[open] summary { background: var(--surface-hover); }
-.headless-message-actions__more > button { position: absolute; bottom: calc(100% + 4px); left: 0; z-index: 1; padding: 6px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-raised); color: var(--text); white-space: nowrap; cursor: pointer; }
-.headless-message-edit { display: grid; gap: 6px; max-width: 680px; margin: 6px 0 0; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-subtle); }
+.headless-message-actions__more > button { position: absolute; bottom: calc(100% + 4px); left: 0; z-index: 1; padding: 6px 9px; border: var(--border-width) solid var(--border); border-radius: 6px; background: var(--surface-raised); color: var(--text); white-space: nowrap; cursor: pointer; }
+.headless-message-edit { display: grid; gap: 6px; max-width: 680px; margin: 6px 0 0; padding: 8px; border: var(--border-width) solid var(--border); border-radius: 8px; background: var(--surface-subtle); }
 .headless-message-edit textarea { width: 100%; min-width: 0; padding: 6px; color: var(--text); background: var(--canvas); }
 .headless-message-edit footer { display: flex; justify-content: flex-end; gap: 6px; }
 .headless-bot-workspace__empty { max-width: 460px; margin: 18vh auto 0; color: var(--text-tertiary); text-align: center; font-size: 12px; }
@@ -33,7 +33,7 @@
 .headless-bot-workspace__error { color: var(--danger); }
 .headless-image-strip { display: flex; flex: 0 0 auto; gap: 6px; padding: 2px 6px; overflow-x: auto; }
 .headless-bot-workspace__composer:has(.headless-image-strip) { height: 174px; }
-.headless-image-preview { position: relative; display: inline-flex; align-items: center; flex: 0 0 auto; max-width: 125px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-subtle); }
+.headless-image-preview { position: relative; display: inline-flex; align-items: center; flex: 0 0 auto; max-width: 125px; padding: 2px; border: var(--border-width) solid var(--border); border-radius: 6px; background: var(--surface-subtle); }
 .headless-image-preview > img { display: block; width: 48px; height: 48px; object-fit: cover; border-radius: 4px; }
 .headless-image-preview > span { padding: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; }
 .headless-image-preview > button { position: absolute; top: 1px; right: 1px; width: 18px; height: 18px; background: var(--canvas); }

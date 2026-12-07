@@ -22,7 +22,7 @@
   z-index: 200;
   min-width: 150px;
   padding: 4px;
-  border: 1px solid var(--border);
+  border: var(--border-width) solid var(--border);
   border-radius: 8px;
   background: var(--surface-raised);
   box-shadow: var(--shadow-popover);
