@@ -9,6 +9,7 @@ interface GatewayModelSelectorProps {
   agent?: string
   value?: string
   runningValue?: string
+  pendingValue?: string
   routes: readonly GatewayModelRoute[]
   disabled?: boolean
   busy?: boolean
@@ -17,7 +18,7 @@ interface GatewayModelSelectorProps {
 
 const SUPPORTED_AGENTS = new Set<GatewayAgentId>(['omp', 'claude'])
 
-export function GatewayModelSelector({ kind, agent, value, runningValue, routes, disabled, busy, onChange }: GatewayModelSelectorProps) {
+export function GatewayModelSelector({ kind, agent, value, runningValue, pendingValue, routes, disabled, busy, onChange }: GatewayModelSelectorProps) {
   const { locale } = useI18n()
   const copy = locale === 'zh-CN'
     ? { agentLabel: '选择 Agent 使用的 LLM', botLabel: '选择 Bot 使用的 LLM', search: '搜索模型…', empty: '没有匹配的模型' }
@@ -30,6 +31,7 @@ export function GatewayModelSelector({ kind, agent, value, runningValue, routes,
   const valueLabel = runningValue && runningValue !== value
     ? `${runningValue}（运行中） · ${configuredLabel}（新任务）`
     : configuredLabel
+  const pendingLabel = pendingValue && (locale === 'zh-CN' ? `等待切换到 ${pendingValue}` : `Switching to ${pendingValue}`)
   const options = routes.map((route) => ({
     value: route.id,
     label: route.id,
@@ -44,7 +46,7 @@ export function GatewayModelSelector({ kind, agent, value, runningValue, routes,
       label={kind === 'agent' ? copy.agentLabel : copy.botLabel}
       icon={<BrainCircuit size={13} />}
       value={value ?? ''}
-      valueLabel={valueLabel}
+      valueLabel={pendingLabel || valueLabel}
       groups={[{ key: 'gateway-models', options }]}
       searchPlaceholder={copy.search}
       emptySearchLabel={copy.empty}

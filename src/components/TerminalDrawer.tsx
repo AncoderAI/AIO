@@ -74,6 +74,7 @@ interface TerminalTab {
 }
 
 interface TerminalViewHandle {
+  switchGatewayModel(route: string): Promise<void>
   focus(): void
   routeKey(event: KeyboardEvent): boolean
   clear(): void
@@ -114,6 +115,7 @@ export interface TerminalDrawerHandle {
   readSelectionContext(): TerminalPromptContext | undefined
   submitToAgent(agent: TerminalAgent, text: string): Promise<void>
   getActiveWorkspaceAgent(agent: TerminalAgent, role?: 'bot'): TerminalTaskTarget | Promise<TerminalTaskTarget> | undefined
+  getActiveModelSwitchTarget(agent: TerminalAgent): { tabId: string; switchModel(route: string): Promise<void> } | undefined
   activateWorkspaceAgent(agent?: TerminalAgent, cwd?: string, role?: 'bot'): Pick<TerminalViewHandle, 'submit'> | undefined
   submitToBot(agent: TerminalAgent, text: string): Promise<void>
   closeBot(): void
@@ -224,6 +226,12 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   }, [])
 
   useImperativeHandle(ref, () => ({
+    switchGatewayModel: async (route) => {
+      const id = terminalIdRef.current
+      const terminal = window.prime?.terminal
+      if (!id || !runningRef.current || !terminal?.switchModel) throw new Error(t('terminal.agentNotReady'))
+      await terminal.switchModel(id, route)
+    },
     focus: () => terminalRef.current?.focus(),
     routeKey: (event) => {
       const terminal = terminalRef.current
@@ -687,6 +695,16 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
       const tab = tabsRef.current.find((candidate) => candidate.id === id)
       if (tab?.agent !== agent || tab.launch.role !== role) return undefined
       return tab.connected ? viewRefs.current.get(id) : tab.launch.connectedTarget ?? viewRefs.current.get(id)
+    },
+    getActiveModelSwitchTarget: (agent) => {
+      const tabId = activeTabIdRef.current
+      const tab = tabsRef.current.find((candidate) => candidate.id === tabId)
+      const view = viewRefs.current.get(tabId)
+      if (agent !== 'omp' || tab?.agent !== agent || tab.launch.role === 'bot' || !tab.connected || !view) return undefined
+      return { tabId, switchModel: async (route) => {
+        await view.switchGatewayModel(route)
+        setTabs((current) => current.map((entry) => entry.id === tabId ? { ...entry, gatewayRoute: route } : entry))
+      } }
     },
     activateWorkspaceAgent: (agent, cwd, role) => {
       const candidates = tabsRef.current.filter((tab) => tab.connected

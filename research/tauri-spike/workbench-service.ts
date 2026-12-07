@@ -47,6 +47,7 @@ import { detectPi, runPi } from './cli-plugins/pi/adapter'
 import { GrokBuildProvider } from './cli-plugins/grok-build/client'
 import type { CodingCliExecutableHost } from './cli-plugins/adapter'
 import { OmpHeadlessExecution } from './cli-plugins/omp/headless'
+import { OmpTerminalModelSwitch } from './omp-terminal-model-switch'
 import { runOmpQueueTask } from './cli-plugins/omp/queue-runner'
 import { AgentWorktreeManager, isAgentWorktreeInput } from './agent-worktrees'
 import { SessionWorktreeAutomation } from './session-worktree-automation'
@@ -120,6 +121,7 @@ console.error = diagnostic
 function emit(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n') }
 let activeBotControl: BotControlService | undefined
 let activeTerminalDelivery: TerminalWorktreeDelivery | undefined
+const terminalModelSwitches = new Map<string, OmpTerminalModelSwitch>()
 const terminalOwner: TerminalOwner = {
   id: 1,
   isDestroyed: () => false,
@@ -127,6 +129,9 @@ const terminalOwner: TerminalOwner = {
     emit({ event, payload })
     if (event === 'terminal:exit') {
       const exit = payload as import('../../src/types/api').TerminalExitEvent
+      const modelSwitch = terminalModelSwitches.get(exit.terminalId)
+      terminalModelSwitches.delete(exit.terminalId)
+      void modelSwitch?.close()
       activeBotControl?.onTerminalExit(exit)
       void activeTerminalDelivery?.detach(exit.terminalId).catch((error) => diagnostic(errorMessage(error)))
     }
@@ -201,6 +206,7 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 }
 
 declare const AIO_BOT_SKILL_TEXT: string
+declare const AIO_OMP_MODEL_SWITCH_EXTENSION: string
 const BOT_SYSTEM_PROMPT = 'You are the AIO Bot for this workspace. Follow the bundled skill below.\n' + AIO_BOT_SKILL_TEXT
 const BOT_WORKER_SYSTEM_PROMPT = 'You are a worker terminal owned by an AIO Bot. Complete the bounded task sent to this terminal. Report meaningful progress, blockers, and completion by running the controller named by AIO_BOT_NODE and AIO_BOT_CLI with the report command. For multiline reports, redirect a UTF-8 file into report <status> --stdin so the shell does not parse the report text. Never print or disclose AIO_BOT_CAPABILITY.'
 
@@ -295,10 +301,19 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
     if (!context.smoke || context.liveCli) launch.args.push(...adapter.systemPromptArgs(BOT_SYSTEM_PROMPT))
   }
   let receipt: { terminalId: string; shell: string }
+  const modelSwitch = request.agent === 'omp' && request.purpose === 'user' && (!context.smoke || context.liveCli)
+    && typeof AIO_OMP_MODEL_SWITCH_EXTENSION === 'string'
+    ? await OmpTerminalModelSwitch.create(AIO_OMP_MODEL_SWITCH_EXTENSION) : undefined
+  if (modelSwitch) {
+    launch.args.push('--extension', modelSwitch.extension)
+    launch.env = { ...launch.env, AIO_OMP_MODEL_SWITCH_DIR: modelSwitch.directory }
+  }
   try {
     receipt = await service.create(terminalOwner, { ...request.terminalOptions, cwd }, launch)
+    if (modelSwitch) terminalModelSwitches.set(receipt.terminalId, modelSwitch)
     if (bot) context.botControl?.attach(bot.id, receipt.terminalId)
   } catch (error) {
+    await modelSwitch?.close()
     if (bot) context.botControl?.discard(bot.id)
     throw error
   }
@@ -903,10 +918,21 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       await writeFile(path, Buffer.from(image.data, 'base64'))
       return path
     }
+    case 'terminal:switch-model': {
+      const id = requireId(first, 'terminal id')
+      const route = requireString(second, 'gateway route', { min: 1, max: 256, trim: true })
+      const modelSwitch = terminalModelSwitches.get(id)
+      if (!modelSwitch) throw new Error('Resume this terminal session to apply the selected model')
+      const wiring = (await context.gatewayAgents.state()).omp
+      if (!wiring.applied || wiring.model !== route) throw new Error('The gateway model selection has changed')
+      await modelSwitch.switchTo(route)
+      return
+    }
     case 'terminal:submit-task': {
       const service = await terminalService(context)
       const terminalId = requireId(first, 'terminal id')
       const prompt = requireString(second, 'terminal prompt', { min: 1, max: 1024 * 1024 })
+      await terminalModelSwitches.get(terminalId)?.waitForSelection()
       const deliveryPrompt = await context.terminalWorktreeDelivery.prepare(terminalId, prompt)
       try { return await service.submitTask(terminalOwner, terminalId, deliveryPrompt) }
       catch (error) {
@@ -1493,11 +1519,11 @@ After context compaction or a restart, use task-list --json to find your existin
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let queue = Promise.resolve()
   const backgroundReplies = new Set<Promise<void>>()
-  const backgroundReads = new Set([
+  const backgroundRequests = new Set([
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read', 'plugins:list', 'plugins:refresh', 'plugins:read-skill-document',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'gateway:trace', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
-    'headless:list-sessions', 'headless:read-session',
+    'headless:list-sessions', 'headless:read-session', 'terminal:switch-model',
   ])
   // Panel reads must not queue behind checkout or agent startup.
   const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory',
@@ -1510,14 +1536,17 @@ After context compaction or a restart, use task-list --json to find your existin
         (result) => emit({ id: request.id, result }),
         (error) => emit({ id: request.id, error: errorMessage(error) }),
       )
-      const startBackgroundRead = () => {
+      const startBackgroundRequest = () => {
         const pending = reply()
         backgroundReplies.add(pending)
         void pending.then(() => backgroundReplies.delete(pending), () => backgroundReplies.delete(pending))
       }
-      if (panelReads.has(request.channel)) startBackgroundRead()
-      else queue = queue.then(backgroundReads.has(request.channel) ? startBackgroundRead : reply)
-        .catch((error) => diagnostic('[workbench-service] ' + errorMessage(error)))
+      if (panelReads.has(request.channel)) startBackgroundRequest()
+      else queue = queue.then(() => {
+        const pendingTerminalSelection = request.channel === 'terminal:submit-task' && typeof request.args[0] === 'string'
+          && terminalModelSwitches.get(request.args[0])?.switching
+        return backgroundRequests.has(request.channel) || pendingTerminalSelection ? startBackgroundRequest() : reply()
+      }).catch((error) => diagnostic('[workbench-service] ' + errorMessage(error)))
     } catch (error) {
       diagnostic('[workbench-service] ' + errorMessage(error))
     }

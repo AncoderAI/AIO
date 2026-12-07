@@ -590,6 +590,9 @@ export default function App() {
   }, [activeSessionStatus, locallyOwnedActiveSession, refreshGit])
   const agentBrowser = useAgentBrowserTabs({ bridge, reportError })
   const terminalDrawerRef = useRef<TerminalDrawerHandle>(null)
+  const gatewaySelections = useRef(new Map<GatewayAgentId, Promise<string>>())
+  const [pendingTerminalModels, setPendingTerminalModels] = useState<Record<string, string>>({})
+  const terminalModelRequests = useRef(new Map<string, Promise<void>>())
   const terminalOwnsKeyboard = useRef(false)
   useEffect(() => {
     if (!terminalVisible) terminalOwnsKeyboard.current = false
@@ -1034,6 +1037,17 @@ export default function App() {
     if (selectedActiveTab && !existing) throw new Error(t('terminal.agentNotReady'))
     const terminal = await (existing ?? selectedTerminalDraft?.launch
       ?? ensureWorkspaceAgent(targetAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
+    const tabId = existing ? activeTerminalGroup?.activeTabId : undefined
+    let pending = tabId ? terminalModelRequests.current.get(tabId) : undefined
+    while (tabId && pending) {
+      try { await pending } catch (error) {
+        const latest = terminalModelRequests.current.get(tabId)
+        if (!latest || latest === pending) throw error
+      }
+      const latest = terminalModelRequests.current.get(tabId)
+      if (latest === pending) break
+      pending = latest
+    }
     if (workspace.workspaceRef.current.generation !== generation) throw new Error(t('terminal.agentNotReady'))
     setTerminalSelectionDraft((current) => current === selectedTerminalDraft ? undefined : current)
     await terminal.submit(prompt)
@@ -1308,15 +1322,51 @@ export default function App() {
     const id = gatewayAgentId(agent)
     return id ? gatewayModels.wiring?.[id].model : undefined
   }
+  const resolveGatewayRoute = async (agent: HeadlessProvider, fallback?: string) => {
+    const id = gatewayAgentId(agent)
+    if (!id) return fallback
+    let selected = fallback
+    let pending = gatewaySelections.current.get(id)
+    while (pending) {
+      selected = await pending
+      const next = gatewaySelections.current.get(id)
+      if (next === pending) break
+      pending = next
+    }
+    return selected
+  }
   const availableGatewayRoutes = (agent?: string) => {
     const id = gatewayAgentId(agent)
     return id ? gatewayModels.routesByAgent[id] : []
   }
-  const applyGatewayRoute = (agent: string | undefined, route: string, onApplied?: (route: string) => void) => {
+  const applyGatewayRoute = (agent: string | undefined, route: string, switchCurrentTerminal = false) => {
     const id = gatewayAgentId(agent)
     if (!id) return
-    void gatewayModels.applyModel(id, route).then(() => onApplied?.(route)).catch(reportError)
+    const target = switchCurrentTerminal ? terminalDrawerRef.current?.getActiveModelSwitchTarget(id) : undefined
+    const selection = gatewayModels.applyModel(id, route).then(() => route)
+    gatewaySelections.current.set(id, selection)
+    if (!target) {
+      void selection.catch(reportError).finally(() => {
+        if (gatewaySelections.current.get(id) === selection) gatewaySelections.current.delete(id)
+      })
+      return
+    }
+    const { tabId } = target
+    setPendingTerminalModels((current) => ({ ...current, [tabId]: route }))
+    const switching = selection.then(() => {
+      if (terminalModelRequests.current.get(tabId) === switching) return target.switchModel(route)
+    })
+    terminalModelRequests.current.set(tabId, switching)
+    void switching.catch((error) => {
+      if (terminalModelRequests.current.get(tabId) === switching) reportError(error)
+    }).finally(() => {
+      if (gatewaySelections.current.get(id) === selection) gatewaySelections.current.delete(id)
+      if (terminalModelRequests.current.get(tabId) !== switching) return
+      terminalModelRequests.current.delete(tabId)
+      setPendingTerminalModels(({ [tabId]: _, ...current }) => current)
+    })
   }
+  const pendingTerminalModel = activeTerminalGroup?.activeTabId ? pendingTerminalModels[activeTerminalGroup.activeTabId] : undefined
   const terminalBotPicker = <BotSelector compactMenu={dualWorkspaceEnabled} value={dualWorkspaceEnabled ? workspaceTerminalBot : botChoice} disabled={!activeProject} frequencyKey={dualWorkspaceEnabled ? 'terminal-bot' : undefined} onChange={selectTerminalBot} />
   const terminalAgentModelPicker = <GatewayModelSelector
     kind="agent"
@@ -1328,9 +1378,10 @@ export default function App() {
         ? activeTerminalGroup?.activeCompanionGatewayRoute
         : activeTerminalGroup?.activeAgentGatewayRoute}
     routes={availableGatewayRoutes(workspaceTerminalAgent)}
+    pendingValue={!selectedTerminalDraft && workspaceTerminalRole !== 'bot' ? pendingTerminalModel : undefined}
     busy={gatewayModels.applying === gatewayAgentId(workspaceTerminalAgent)}
     disabled={!activeProject}
-    onChange={(route) => applyGatewayRoute(workspaceTerminalAgent, route)}
+    onChange={(route) => applyGatewayRoute(workspaceTerminalAgent, route, !selectedTerminalDraft && workspaceTerminalRole !== 'bot')}
   />
   const terminalBotModelPicker = <GatewayModelSelector
     kind="bot"
@@ -1342,15 +1393,16 @@ export default function App() {
     disabled={!activeProject || workspaceTerminalBot === 'none'}
     onChange={(route) => applyGatewayRoute(workspaceTerminalBot === 'none' ? undefined : workspaceTerminalBot, route)}
   />
-  const headlessModelPicker = (agent: HeadlessProvider | undefined, role: 'ordinary' | 'bot', disabled: boolean, route?: string, onRouteChange?: (route: string) => void) => <GatewayModelSelector
+  const headlessModelPicker = (agent: HeadlessProvider | undefined, role: 'ordinary' | 'bot', disabled: boolean, route?: string, companion?: boolean) => <GatewayModelSelector
     kind={role === 'bot' ? 'bot' : 'agent'}
     agent={agent}
     value={configuredGatewayRoute(agent)}
     runningValue={route}
+    pendingValue={role === 'ordinary' && companion && agent === terminalAgent && workspaceTerminalRole !== 'bot' ? pendingTerminalModel : undefined}
     routes={availableGatewayRoutes(agent)}
     busy={gatewayModels.applying === gatewayAgentId(agent)}
     disabled={disabled}
-    onChange={(nextRoute) => applyGatewayRoute(agent, nextRoute, onRouteChange)}
+    onChange={(nextRoute) => applyGatewayRoute(agent, nextRoute, role === 'ordinary' && Boolean(companion) && !selectedTerminalDraft)}
   />
   const terminalDock = (
     <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
@@ -1564,6 +1616,7 @@ export default function App() {
                   cliPlugins={registry ? cliPlugins : undefined}
                   defaultProvider={defaultWorkspaceCli}
                   getModelRoute={configuredGatewayRoute}
+                  resolveModelRoute={resolveGatewayRoute}
                   renderModelPicker={headlessModelPicker}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
@@ -1573,6 +1626,8 @@ export default function App() {
                       projectId={activeProject?.id}
                       cwd={activeCwd}
                       choice={defaultWorkspaceCli ?? 'none'}
+                      model={configuredGatewayRoute(defaultWorkspaceCli)}
+                      resolveModelRoute={resolveGatewayRoute}
                       showEmpty={false}
                       botPicker={controls}
                       available={!registry || ompReady}

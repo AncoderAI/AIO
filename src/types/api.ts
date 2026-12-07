@@ -1231,6 +1231,7 @@ export interface PrimeWorkApi {
     bindSession(terminalId: string, sessionPath: string): Promise<boolean>
     input(terminalId: string, data: string, isTask?: boolean): void | Promise<void>
     submitTask?(terminalId: string, text: string): Promise<void>
+    switchModel?(terminalId: string, route: string): Promise<void>
     resize(terminalId: string, cols: number, rows: number): void
     setActiveContext(terminalId: string, context: TerminalActiveContext): void
     clearActiveContext(terminalId: string): void

@@ -129,6 +129,8 @@ function terminalBridgeMethod(property: string): ((...args: never[]) => unknown)
       }
     case 'submitTask':
       return (...args: unknown[]) => request<void>('terminal:submit-task', args)
+    case 'switchModel':
+      return (...args: unknown[]) => request<void>('terminal:switch-model', args)
     case 'input':
       return (...args: unknown[]) => {
         // Separate Tauri invokes are asynchronous. Preserve the order of keystrokes and paste events.

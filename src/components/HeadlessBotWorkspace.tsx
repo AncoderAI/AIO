@@ -20,7 +20,7 @@ import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/ri
 import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
-import type { HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
+import type { HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
 import type { CodingActivity } from '@/types/coding'
 import { AssistantReply } from './CodingActivityList'
 import { HeadlessMessageActions } from './HeadlessMessageActions'
@@ -75,6 +75,7 @@ interface HeadlessBotScope {
   resume?: string
   botConversationId?: string
   job?: HeadlessJob
+  modelRoute?: string
   processing?: boolean
   waitingForWorktree?: boolean
   error?: string
@@ -131,6 +132,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   sourceBranch?: string
   choice: BotChoice | 'grok-build' | 'pi'
   model?: string
+  resolveModelRoute?(provider: HeadlessProvider, fallback?: string): Promise<string | undefined>
   role?: 'bot' | 'ordinary'
   botPicker?: ReactNode
   available?: boolean
@@ -140,7 +142,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   initialSession?: HeadlessSession
   botConversationId?: string
   onResumeChange?(resume: string): void
-  onRunningChange?(running: boolean): void
+  onRunningChange?(running: boolean, route?: string): void
   onDraftContentChange?(hasContent: boolean): void
   onMessageAccepted?(): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
@@ -155,6 +157,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   sourceBranch,
   choice,
   model,
+  resolveModelRoute,
   role = 'ordinary',
   botPicker,
   available = true,
@@ -443,6 +446,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       ...(fromDraft ? { draft: '', images: undefined, queuePaused: false } : { queued: current.queued?.slice(1) }),
       pendingDelivery: delivery,
       job: undefined,
+      modelRoute: undefined,
       processing: true,
       error: undefined,
       messages: [...current.messages, { role: 'user', text: prompt, images: message.images, timestamp: message.submittedAt ?? startedAt }, { role: 'assistant', text: '' }],
@@ -451,13 +455,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       const run = window.prime?.headless?.run
       if (!run) throw new Error(role === 'bot' ? t('headlessBot.unavailable', { bot: providerName }) : ordinaryCopy.unavailable)
       const images = message.images?.length ? await Promise.all(message.images.map(({ file }) => readPromptImage(file))) : []
+      const route = resolveModelRoute ? await resolveModelRoute(choice, model) : model
+      patch(key, (current) => ({ ...current, modelRoute: route }))
       const options: HeadlessStartOptions = {
         ...(images.length ? { images } : {}),
         pluginId: choice,
         projectId,
         cwd,
         prompt,
-        ...(model ? { model: choice === 'omp' ? `magpie/${model}` : model } : {}),
+        ...(route ? { model: choice === 'omp' ? `magpie/${route}` : route } : {}),
         resume: scope?.resume,
         ...(role === 'bot' ? { role: 'bot' } : {}),
         ...(conversationId ? { botConversationId: conversationId } : {}),
@@ -610,7 +616,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }
 
   useImperativeHandle(forwardedRef, () => ({ cancel }), [cancel])
-  useEffect(() => { runningChangeRef.current?.(busy) }, [busy])
+  useEffect(() => { runningChangeRef.current?.(busy, scope?.modelRoute) }, [busy, scope?.modelRoute])
   const reportResume = useStableCallback((resume: string) => onResumeChange?.(resume))
   const resume = scope?.resume
   useEffect(() => { if (resume) reportResume(resume) }, [resume, reportResume])

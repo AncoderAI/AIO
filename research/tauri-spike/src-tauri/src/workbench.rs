@@ -238,7 +238,11 @@ pub async fn desktop_request(
             let (id, response) = transport.send(routed_channel, args)?;
             (id, response, transport.pending.clone())
         };
-        let result = match response.recv_timeout(Duration::from_secs(90)) {
+        let timeout = match routed_channel {
+            "terminal:switch-model" | "terminal:submit-task" => Duration::from_secs(920),
+            _ => Duration::from_secs(90),
+        };
+        let result = match response.recv_timeout(timeout) {
             Ok(reply) => reply,
             Err(err) => {
                 pending.lock().expect("pending replies lock").remove(&id);

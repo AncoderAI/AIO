@@ -113,4 +113,31 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     await act(async () => finish({ id: 'job-1', pluginId: 'claude', status: 'completed', text: 'done' }))
     await vi.waitFor(() => expect(activeModel('ordinary').textContent).toBe('after-switch'))
   })
+
+  it('dispatches a new OMP turn with the confirmed route if the gateway write is pending', async () => {
+    let confirm!: (route: string) => void
+    const selection = new Promise<string>((resolve) => { confirm = resolve })
+    const run = vi.fn(async (_options: HeadlessStartOptions) => ({
+      id: 'job-1',
+      result: Promise.resolve({ id: 'job-1', pluginId: 'omp', status: 'completed', text: 'done' }),
+      cancel: async () => true,
+    }))
+    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      ref={ref} projectId="project" cwd="C:\\repo" nonGitProject defaultProvider="omp"
+      getModelRoute={() => 'route-a'}
+      resolveModelRoute={() => selection}
+      legacy={(_visible, controls) => controls}
+    /></I18nProvider>))
+    act(() => ref.current?.openTab('omp'))
+    const input = activePage().querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'send after switching')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.form!.requestSubmit()
+    })
+    expect(run).not.toHaveBeenCalled()
+    await act(async () => confirm('route-b'))
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ model: 'magpie/route-b' }), expect.any(Function))
+  })
 })

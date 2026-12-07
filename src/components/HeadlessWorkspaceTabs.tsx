@@ -71,11 +71,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   legacyTitle?: string
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
   getModelRoute?(provider: HeadlessProvider): string | undefined
-  renderModelPicker?(provider: HeadlessProvider | undefined, role: 'ordinary' | 'bot', disabled: boolean, route?: string, onRouteChange?: (route: string) => void): ReactNode
+  resolveModelRoute?(provider: HeadlessProvider, fallback?: string): Promise<string | undefined>
+  renderModelPicker?(provider: HeadlessProvider | undefined, role: 'ordinary' | 'bot', disabled: boolean, route?: string, companion?: boolean): ReactNode
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, getModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -219,12 +220,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     setScopes((current) => ({ ...current, [currentScope]: { ...(current[currentScope] ?? { tabs: [] }), activeId: id } }))
   }
 
-  const setRunning = (scope: string, id: string, running: boolean) => {
+  const setRunning = (scope: string, id: string, running: boolean, route?: string) => {
     setScopes((current) => {
       const existing = current[scope]
       if (!existing) return current
       return { ...current, [scope]: { ...existing, tabs: existing.tabs.map((tab) => tab.id === id
-        ? { ...tab, running, runningModelRoute: running ? getModelRoute?.(tab.provider) : undefined }
+        ? { ...tab, running, runningModelRoute: running ? route : undefined }
         : tab) } }
     })
   }
@@ -287,7 +288,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         value={provider ?? ''} valueLabel={provider ? PROVIDER_NAMES[provider] : '—'}
         disabled={!currentScope} groups={[{ key: 'runtime', options: cliFrequency.rankOptions(menuOptions(false)) }]}
         onChange={(value) => { cliFrequency.countSelection(value); openTab(value as HeadlessProvider) }} /></div>
-      {renderModelPicker?.(provider, 'ordinary', !currentScope, tab && !tab.role && tab.running ? tab.runningModelRoute : undefined)}
+      {renderModelPicker?.(provider, 'ordinary', !currentScope, tab && !tab.role && tab.running ? tab.runningModelRoute : undefined, Boolean(tab?.role))}
       <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
         value={bot ?? 'none'} valueLabel={t(`bot.option.${bot ?? 'none'}`)}
         disabled={!currentScope} groups={[{ key: 'bot', options: botFrequency.rankOptions([...menuOptions(true), { value: 'none', label: t('bot.option.none') }]) }]}
@@ -345,6 +346,7 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           sourceBranch={tab.sourceBranch}
           choice={tab.provider}
           model={getModelRoute?.(tab.provider)}
+          resolveModelRoute={resolveModelRoute}
           role={tab.role ?? 'ordinary'}
           botPicker={creationMenus(tab)}
           initialSession={tab.initialSession}
@@ -357,7 +359,7 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           available={!optionDisabled(tab.provider)}
           messageEnterAction={messageEnterAction}
           visible={scope === currentScope && visibleScope.activeId === tab.id}
-          onRunningChange={(running) => setRunning(scope, tab.id, running)}
+          onRunningChange={(running, route) => setRunning(scope, tab.id, running, route)}
           onOpenFileLink={onOpenFileLink}
         />
       </div>)}
