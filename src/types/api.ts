@@ -922,6 +922,23 @@ export interface BotDispatchTask {
   agent: HeadlessProvider
   model?: string
   prompt: string
+  reason?: string
+  replaces?: string
+}
+
+export interface BotDispatchAssignment {
+  task: string
+  agent: HeadlessProvider
+  model?: string
+}
+
+export interface BotDispatchSummary {
+  id: string
+  assignments: Array<BotDispatchAssignment & {
+    reason?: string
+    previous?: BotDispatchAssignment
+    phase?: 'development' | 'review'
+  }>
 }
 
 export interface HeadlessStartOptions {
@@ -966,6 +983,7 @@ export interface HeadlessJob {
   role?: 'bot'
   botConversationId?: string
   handledInputIds?: string[]
+  dispatchSummaries?: BotDispatchSummary[]
   error?: string
 }
 

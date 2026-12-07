@@ -3,6 +3,10 @@
 .headless-bot-workspace__messages { min-height: 0; flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 22px clamp(14px, 3vw, 34px); }
 .headless-bot-message { max-width: 880px; margin: 0 auto 18px; }
 .headless-bot-message > strong { display: block; margin-bottom: 6px; color: var(--text-tertiary); font-size: 9.5px; letter-spacing: .04em; text-transform: uppercase; }
+.headless-bot-dispatch { margin: 0 0 8px; padding: 7px 10px; border-radius: 7px; background: var(--surface-hover); font-size: 12px; overflow-wrap: anywhere; }
+.headless-bot-dispatch ul { margin: 4px 0 0; padding-inline-start: 16px; }
+.headless-bot-dispatch li span + span { margin-inline-start: 6px; }
+.headless-bot-dispatch small { display: block; color: var(--text-secondary); }
 .headless-bot-message.is-user > p { width: fit-content; max-width: min(92%, 680px); margin: 0; padding: 8px 11px; border-radius: 8px; background: var(--surface-hover); white-space: pre-wrap; }
 .headless-bot-message.is-assistant > .prose { color: var(--text); font-family: "OpenAI Sans", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; font-size: 15px; line-height: 1.65; }
 .headless-bot-message.is-assistant > .prose strong { font-weight: 600; }

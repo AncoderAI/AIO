@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { CodingActivityDelta, CodingDelta, CodingSession, CodingSessionProvider } from '../../src/types/coding'
-import type { HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, HeadlessProvider } from '../../src/types/api'
+import type { BotDispatchSummary, HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, HeadlessProvider } from '../../src/types/api'
 import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 import { isRecord, requireId, requireString } from '../../electron/main/validation'
@@ -42,7 +42,7 @@ export interface HeadlessServiceDependencies {
   startOmp(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
   steerOmp?(runtimeId: string, prompt: string, images?: readonly PromptImage[]): Promise<boolean>
-  prepareBot?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  prepareBot?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void, dispatchSummary: (summary: BotDispatchSummary) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
   offerBotInput?(botId: string, inputId: string, text: string): boolean
   resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string): Promise<string | undefined>
   resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string): Promise<string | undefined>
@@ -164,6 +164,10 @@ export class HeadlessService {
       ? await this.dependencies.prepareBot?.(cwd, options.projectId, botConversationId!, (id) => {
         if (job.status !== 'running') return
         job.handledInputIds = [...(job.handledInputIds ?? []), id]
+        this.publish(job)
+      }, (summary) => {
+        if (job.status !== 'running') return
+        job.dispatchSummaries = [...(job.dispatchSummaries ?? []), summary]
         this.publish(job)
       }) ?? (() => { throw new Error('Headless Bot control is unavailable') })()
       : undefined

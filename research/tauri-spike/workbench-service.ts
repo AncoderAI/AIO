@@ -1268,8 +1268,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     resolveBotConversationId: (pluginId, conversationId, cwd) => botConversations.findConversation(pluginId, conversationId, cwd),
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),
     offerBotInput: (id, inputId, text) => context.botControl?.offerInput(id, inputId, text) ?? false,
-    prepareBot: async (cwd, projectId, conversationId, inputHandled) => {
-      const bot = await context.botControl?.prepare(cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled)
+    prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary) => {
+      const bot = await context.botControl?.prepare(cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, dispatchSummary)
       if (!bot) throw new Error('Bot control service is unavailable')
       return {
         id: bot.id,

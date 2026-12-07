@@ -29,18 +29,19 @@ async function fixture() {
     namedTasks: { start, list: async (id) => stored.get(id) ?? [], get: vi.fn(), wait: vi.fn(), continue: vi.fn(), close: vi.fn() },
   })
   controls.push(control)
-  const owner = await control.prepare(process.cwd(), 'fixture-project', 'fixture-owner')
+  const summarize = vi.fn()
+  const owner = await control.prepare(process.cwd(), 'fixture-project', 'fixture-owner', undefined, summarize)
   const request = (path: string, body?: unknown, token = owner.env.AIO_BOT_CAPABILITY) =>
     fetch(owner.env.AIO_BOT_API_URL + path, {
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }),
     })
-  return { control, owner, request, start, listModels }
+  return { control, owner, request, start, listModels, summarize, stored }
 }
 
 describe('automatic Bot dispatch', () => {
   it('exposes scoped, lazy catalog discovery and starts a validated batch directly', async () => {
-    const { request, start, listModels } = await fixture()
+    const { request, start, listModels, summarize } = await fixture()
     expect((await request('/v1/agents', undefined, 'bogus-token')).status).toBe(401)
     expect(await (await request('/v1/agents')).json()).toEqual({ agents })
     expect(listModels).not.toHaveBeenCalled()
@@ -50,7 +51,7 @@ describe('automatic Bot dispatch', () => {
     expect(listModels).toHaveBeenCalledExactlyOnceWith('codex', process.cwd(), 'fixture-project')
 
     const reply = await request('/v1/task-plans', { tasks: [
-      { task: 'analyze', agent: 'codex', model: 'analysis', prompt: 'Analyze first' },
+      { task: 'analyze', agent: 'codex', model: 'analysis', prompt: 'Analyze first', reason: 'Review the design first' },
       { task: 'check', agent: 'pi', prompt: 'Run an independent check' },
     ] })
     expect(reply.status).toBe(202)
@@ -59,13 +60,38 @@ describe('automatic Bot dispatch', () => {
       { task: 'check', agent: 'pi', model: 'magpie/reliable' },
     ] })
     expect(start).toHaveBeenCalledTimes(2)
+    expect(summarize).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      assignments: [
+        expect.objectContaining({ task: 'analyze', agent: 'codex', model: 'analysis', reason: 'Review the design first' }),
+        expect.objectContaining({ task: 'check', agent: 'pi', model: 'magpie/reliable' }),
+      ],
+    }))
+    expect(summarize.mock.invocationCallOrder[0]).toBeLessThan(start.mock.invocationCallOrder[0])
     expect(await (await request('/v1/terminals', { agent: 'pi' })).json()).toMatchObject({
       error: expect.stringContaining('headless only'),
     })
   })
 
+  it('shows an assignment change using the saved Agent and model of the previous task', async () => {
+    const { request, start, summarize, stored } = await fixture()
+    const first = await request('/v1/tasks', { task: 'check', agent: 'pi', prompt: 'original' })
+    expect(first.status).toBe(202)
+    const replacement = { task: 'check-retry', agent: 'codex', model: 'analysis', prompt: 'follow up', replaces: 'check', reason: 'Use a different model for review' }
+    expect((await request('/v1/task-plans', { tasks: [replacement] })).status).toBe(409)
+    expect(summarize).toHaveBeenCalledOnce()
+    const original = stored.get('fixture-owner')?.[0]
+    if (!original) throw new Error('The original task was not persisted')
+    original.status = 'failed'
+    expect((await request('/v1/task-plans', { tasks: [replacement] })).status).toBe(202)
+    expect(start).toHaveBeenCalledTimes(2)
+    expect(summarize).toHaveBeenLastCalledWith(expect.objectContaining({
+      assignments: [{ task: 'check-retry', agent: 'codex', model: 'analysis', reason: replacement.reason,
+        previous: { task: 'check', agent: 'pi', model: 'magpie/reliable' } }],
+    }))
+  })
+
   it('validates the whole batch before starting any row and shares validation with task-start', async () => {
-    const { request, start } = await fixture()
+    const { request, start, summarize } = await fixture()
     const valid = { task: 'valid', agent: 'pi', prompt: 'check' }
     for (const invalid of [
       { task: 'invalid', agent: 'claude', prompt: 'disabled Agent' },
@@ -76,6 +102,7 @@ describe('automatic Bot dispatch', () => {
     }
     expect((await request('/v1/tasks', { ...valid, model: 'missing-model' })).status).toBe(400)
     expect(start).not.toHaveBeenCalled()
+    expect(summarize).not.toHaveBeenCalled()
     const responses = await Promise.all([request('/v1/tasks', valid), request('/v1/tasks', valid)])
     expect(responses.map(({ status }) => status).sort()).toEqual([202, 409])
     expect(start).toHaveBeenCalledOnce()

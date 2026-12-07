@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { resolve } from 'node:path'
 
-import type { BotDispatchAgent, BotDispatchModel, BotDispatchTask, HeadlessProvider, TerminalAgent, TerminalExitEvent } from '../../src/types/api'
+import type { BotDispatchAgent, BotDispatchModel, BotDispatchSummary, BotDispatchTask, HeadlessProvider, TerminalAgent, TerminalExitEvent } from '../../src/types/api'
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
 import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
@@ -24,6 +24,7 @@ interface BotSession {
   closed: AbortController
   eventReaderActive: boolean
   inputs?: { offered: Map<string, string>; decided: Map<string, string>; onHandled(id: string): void }
+  onDispatchSummary?(summary: BotDispatchSummary): void
 }
 
 interface BotAuthorization {
@@ -125,12 +126,18 @@ function hasControlCharacter(value: string): boolean {
 
 function dispatchTask(value: unknown): BotDispatchTask {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Invalid named task')
-  const { task, agent, prompt, model } = value as Record<string, unknown>
+  const { task, agent, prompt, model, reason, replaces } = value as Record<string, unknown>
   if (typeof task !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(task)) throw new TypeError('Invalid named task')
   if (!isTerminalAgent(agent) && agent !== 'grok-build') throw new TypeError('Invalid named task agent')
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')
   if (model !== undefined && (typeof model !== 'string' || !model.trim() || model.length > 256 || hasControlCharacter(model))) throw new TypeError('Invalid model')
-  return { task, agent, prompt, ...(typeof model === 'string' ? { model } : {}) }
+  if (reason !== undefined && (typeof reason !== 'string' || !reason.trim() || reason.length > 240 || hasControlCharacter(reason))) {
+    throw new TypeError('Invalid dispatch reason')
+  }
+  if (replaces !== undefined && (typeof replaces !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(replaces))) {
+    throw new TypeError('Invalid previous dispatch task')
+  }
+  return { task, agent, prompt, model, reason: reason?.trim(), replaces }
 }
 
 export class BotControlService {
@@ -157,7 +164,7 @@ export class BotControlService {
     finally { this.startPromise = undefined }
   }
 
-  async prepare(cwd: string, projectId?: string, ownerId?: string, inputHandled?: (id: string) => void): Promise<{ id: string; env: Record<string, string> }> {
+  async prepare(cwd: string, projectId?: string, ownerId?: string, inputHandled?: (id: string) => void, onDispatchSummary?: (summary: BotDispatchSummary) => void): Promise<{ id: string; env: Record<string, string> }> {
     if (this.stopping) throw new Error('Bot control service is stopping')
     await this.start()
     const baseUrl = this.baseUrl
@@ -167,6 +174,7 @@ export class BotControlService {
       id, ownerId: ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
       ...(inputHandled ? { inputs: { offered: new Map(), decided: new Map(), onHandled: inputHandled } } : {}),
+      onDispatchSummary,
     }
     this.sessions.set(session.id, session)
     this.tokens.set(session.token, { session })
@@ -302,6 +310,7 @@ export class BotControlService {
     const session: BotSession = {
       id: randomUUID(), ownerId, token, cwd: parent.cwd, projectId: parent.projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
+      onDispatchSummary: parent.onDispatchSummary,
     }
     const authorization: BotAuthorization = { session, delegatedNamedTasks: true }
     this.tokens.set(token, authorization)
@@ -359,6 +368,9 @@ export class BotControlService {
       await queue.report(task.id, task.attemptId, 'failed', `Headless queue runner is unavailable for ${task.agent}`)
       return
     }
+    session.onDispatchSummary?.({
+      id: task.attemptId, assignments: [{ task: task.id, agent: task.agent, phase: task.phase }],
+    })
     const outcomes = task.phase === 'review' ? 'approved, changes_requested, or failed' : 'completed or failed'
     const prompt = [
       'Perform this task in the assigned worktree. Keep any file changes within that worktree.',
@@ -474,7 +486,8 @@ export class BotControlService {
       // A queue owns its workers independently of the submitting Claude turn.
       let queueSession: Promise<BotSession> | undefined
       const dispatch = async (task: BotQueueDispatch) => {
-        queueSession ??= this.prepare(session.cwd, session.projectId).then(({ id }) => this.sessions.get(id)!)
+        queueSession ??= this.prepare(session.cwd, session.projectId, undefined, undefined, session.onDispatchSummary)
+          .then(({ id }) => this.sessions.get(id)!)
         await this.dispatchQueueWorker(await queueSession, queue, task)
       }
       try {
@@ -502,11 +515,15 @@ export class BotControlService {
     const admission = previous.then(async () => {
       session.closed.signal.throwIfAborted()
       const [agents, existing] = await Promise.all([catalog.listAgents(), namedTasks.list(session.ownerId)])
-      const known = new Set(existing.map(({ task }) => task))
+      const known = new Map(existing.map((row) => [row.task, row]))
       const ready = new Map(agents.filter(({ ready }) => ready).map((agent) => [agent.id, agent]))
-      for (const { task, agent } of tasks) {
+      for (const { task, agent, replaces } of tasks) {
         if (known.has(task)) throw new NamedBotTaskConflict(`Task ${task} already exists in this conversation`)
         if (!ready.has(agent)) throw new TypeError(`Agent ${agent} is unavailable`)
+        if (replaces && !known.has(replaces)) throw new TypeError(`Previous task ${replaces} was not found in this conversation`)
+        if (replaces && known.get(replaces)?.status === 'running') {
+          throw new NamedBotTaskConflict(`Previous task ${replaces} is still running`)
+        }
       }
       const agentIds = [...new Set(tasks.filter(({ model }) => model).map(({ agent }) => agent))]
       const catalogs = new Map(await Promise.all(agentIds.map(async (agent) =>
@@ -518,13 +535,21 @@ export class BotControlService {
       }
       session.closed.signal.throwIfAborted()
       const id = randomUUID()
+      const resolved = tasks.map((choice) => ({ ...choice, model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel }))
+      session.onDispatchSummary?.({
+        id,
+        assignments: resolved.map(({ task, agent, model, reason, replaces }) => {
+          const prior = replaces ? known.get(replaces) : undefined
+          return { task, agent, model, reason, ...(prior ? { previous: { task: prior.task, agent: prior.agent, model: prior.model } } : {}) }
+        }),
+      })
       const started: NamedBotTaskSummary[] = []
-      for (const choice of tasks) {
+      for (const { task, agent, model, prompt } of resolved) {
         if (session.closed.signal.aborted) return { id, status: 'failed', tasks: started, error: 'Bot session closed during dispatch' }
-        const delegated = this.delegatedNamedTaskEnvironment(session, choice.task)
+        const delegated = this.delegatedNamedTaskEnvironment(session, task)
         try {
           started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
-            ...choice, model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel, environment: {},
+            task, agent, model, prompt, environment: {},
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
           }))
         } catch (error) {

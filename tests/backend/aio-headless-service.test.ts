@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CodingSession } from '../../src/types/coding'
-import type { HeadlessJob, RuntimeInfo } from '../../src/types/api'
+import type { BotDispatchSummary, HeadlessJob, RuntimeInfo } from '../../src/types/api'
 import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
 
@@ -10,6 +10,30 @@ const runningSession = (id = 'coding-session'): CodingSession => ({
 })
 
 describe('headless coding CLI service', () => {
+  it('publishes a live dispatch summary and retains it through Bot completion', async () => {
+    const publish = vi.fn()
+    let summarize: ((summary: BotDispatchSummary) => void) | undefined
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(),
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish,
+      prepareBot: async (_cwd, _project, _conversation, _input, dispatchSummary) => {
+        summarize = dispatchSummary
+        return { id: 'bot-id', environment: {}, systemPrompt: 'Bot' }
+      },
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task', role: 'bot' })
+    const summary = { id: 'plan-a', assignments: [{ task: 'review', agent: 'codex', model: 'check' }] } satisfies BotDispatchSummary
+    summarize?.(summary)
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: job.id, status: 'running', text: '', dispatchSummaries: [summary],
+    }))
+    service.onCodingSession({ ...runningSession(), status: 'idle', revision: 2 })
+    summarize?.({ ...summary, id: 'late-plan' })
+    expect(service.get(job.id)).toMatchObject({ status: 'idle', dispatchSummaries: [summary] })
+  })
+
   it('takes the execution transport from each independent plugin adapter', () => {
     expect(codingCliAdapter('omp').headless).toEqual({ transport: 'omp-rpc' })
     expect(codingCliAdapter('claude').headless).toMatchObject({ transport: 'coding-service', provider: 'claude' })

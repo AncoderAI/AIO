@@ -20,7 +20,7 @@ import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/ri
 import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
-import type { HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
+import type { BotDispatchSummary, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
 import type { CodingActivity } from '@/types/coding'
 import { AssistantReply } from './CodingActivityList'
 import { HeadlessMessageActions } from './HeadlessMessageActions'
@@ -31,6 +31,7 @@ interface HeadlessBotMessage {
   text: string
   images?: DraftImage[]
   activities?: CodingActivity[]
+  dispatchSummaries?: BotDispatchSummary[]
   timestamp?: number
   durationMs?: number
   textStartOffset?: number
@@ -120,6 +121,7 @@ function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): Head
   }
   const value: HeadlessBotMessage = {
     role: 'assistant', text: job.text.slice(skip),
+    dispatchSummaries: job.dispatchSummaries ?? last?.dispatchSummaries,
     continuedFrom,
     textStartOffset: Math.max(0, startOffset - (continuedFrom?.textEnd ?? 0)) || undefined,
     activities: (continuedFrom && activities
@@ -720,6 +722,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   if (!visible) return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} data-role={role} hidden />
   const selectCopy = role === 'bot' ? t('headlessBot.select') : ordinaryCopy.select
   const formatTime = (time: number) => new Date(time).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
+  const dispatchCopy = locale === 'zh-CN'
+    ? { plan: '派发方案', update: '派发调整', model: '默认模型', development: '实施', review: '审查' }
+    : { plan: 'Dispatch plan', update: 'Dispatch change', model: 'Default model', development: 'Implementation', review: 'Review' }
   const today = new Date().toDateString()
   let previousUserDate: string | undefined
   let previousUserTime: number | undefined
@@ -775,6 +780,19 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           <span>{formatTime(time - message.durationMs)} – {formatTime(time)}</span>
         </details> : null}
         {message.role === 'assistant' ? <>
+          {message.dispatchSummaries?.map((summary) => <section className="headless-bot-dispatch" key={summary.id}
+            aria-label={summary.assignments.some(({ previous }) => previous) ? dispatchCopy.update : dispatchCopy.plan}>
+            <strong>{summary.assignments.some(({ previous }) => previous) ? dispatchCopy.update : dispatchCopy.plan}</strong>
+            <ul>{summary.assignments.map(({ task, agent, model, reason, previous, phase }) =>
+              <li key={task}>
+                <span>{task}{phase ? ` · ${dispatchCopy[phase]}` : ''}</span>
+                {previous ? <span>
+                  {previous.task} · {PROVIDER_NAMES[previous.agent]} · {previous.model ?? dispatchCopy.model}{' → '}
+                </span> : null}
+                <span>{PROVIDER_NAMES[agent]} · {model ?? dispatchCopy.model}</span>
+                {reason ? <small>{reason}</small> : null}
+              </li>)}</ul>
+          </section>)}
           {message.textStartOffset ? <small className="headless-bot-workspace__hint" role="status">
             {locale === 'zh-CN'
               ? `较早的 ${message.textStartOffset.toLocaleString(locale)} 个字符已从实时视图移除，任务仍在继续运行。`

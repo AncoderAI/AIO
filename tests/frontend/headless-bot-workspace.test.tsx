@@ -142,6 +142,28 @@ describe('HeadlessBotWorkspace', () => {
     expect(steer).not.toHaveBeenCalled()
   })
 
+  it('shows selected and changed dispatch assignments before the Bot has a text response', async () => {
+    await render()
+    await typeAndSend('Analyze and implement')
+    const job = { id: 'job-claude-0', pluginId: 'claude', status: 'running', text: '' } as const
+    const active = pending.get(job.id)!
+    const original = { id: 'plan-a', assignments: [{ task: 'analysis', agent: 'codex', model: 'strong', reason: 'Analyze the risks first' }] } as const
+    const initial = { ...original, assignments: [...original.assignments] }
+    await act(async () => active.update?.({ ...job, dispatchSummaries: [initial] }))
+    expect(container.querySelector('[aria-label="Dispatch plan"]')?.textContent).toContain('Codex · strong')
+    expect(container.textContent).toContain('Analyze the risks first')
+    await act(async () => active.update?.({ ...job, dispatchSummaries: [initial, {
+      id: 'plan-b', assignments: [{ task: 'retry', agent: 'pi', model: 'magpie/value', reason: 'Use a compatible fallback',
+        previous: { task: 'analysis', agent: 'codex', model: 'strong' } }],
+    }] }))
+    const change = container.querySelector('[aria-label="Dispatch change"]')
+    expect(change?.textContent).toContain('Codex · strong →')
+    expect(change?.textContent).toContain('PI · magpie/value')
+    expect(change?.textContent).toContain('Use a compatible fallback')
+    await act(async () => active.result.resolve({ ...job, status: 'idle', text: 'Finished' }))
+    expect(container.querySelectorAll('.headless-bot-dispatch')).toHaveLength(2)
+  })
+
   it('loads an earlier bounded history page through the desktop bridge', async () => {
     const readSession = vi.fn(async () => ({
       id: 'coding:session-1', projectId: 'project-a', cwd: '/repo', pluginId: 'claude' as const,
