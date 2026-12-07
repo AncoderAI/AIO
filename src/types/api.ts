@@ -510,8 +510,8 @@ export interface GitCommitDetails { hash: string; subject: string; body: string;
 export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
-export type TerminalAgent = 'omp' | 'claude' | 'codex'
-export type CodingCliPluginId = TerminalAgent | 'pi'
+export type TerminalAgent = 'omp' | 'claude' | 'codex' | 'pi'
+export type CodingCliPluginId = TerminalAgent
 export type HeadlessProvider = CodingCliPluginId | 'grok-build'
 
 export interface GrokBuildStatus {
@@ -1129,7 +1129,7 @@ export interface PrimeWorkApi {
     start(options: HeadlessStartOptions): Promise<HeadlessJob>
     get(id: string): Promise<HeadlessJob>
     cancel(id: string): Promise<boolean>
-    steer?(id: string, text: string): Promise<boolean>
+    steer?(id: string, text: string, images?: readonly PromptImage[]): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
@@ -1285,7 +1285,7 @@ export interface PrimeWorkApi {
 
 declare global { interface Window { prime: PrimeWorkApi } }
 
-export type GatewayAgentId = 'omp' | 'claude'
+export type GatewayAgentId = 'omp' | 'claude' | 'pi'
 
 export interface GatewayAgentWiringStatus {
   agent: GatewayAgentId
@@ -1300,4 +1300,5 @@ export interface GatewayAgentWiringStatus {
 export interface GatewayAgentWiringState {
   omp: GatewayAgentWiringStatus
   claude: GatewayAgentWiringStatus
+  pi?: GatewayAgentWiringStatus
 }

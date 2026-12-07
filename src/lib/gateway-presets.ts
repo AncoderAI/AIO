@@ -291,6 +291,7 @@ export interface QuickProviderInput {
   model: string
   apiKey: string
   label?: string
+  driver?: GatewayDriver
   upstreams: readonly LlmGatewayUpstream[]
   routes: Record<string, unknown>
 }
@@ -301,24 +302,24 @@ export interface QuickProviderResult {
 }
 
 /**
- * A one-step provider setup: URL, model id and key. Known vendors are stored as
- * their Anthropic-compatible endpoint so the runtime can derive the OpenAI
- * mirror for OMP.
+ * Infer the endpoint and protocol for known vendors in automatic mode.
+ * An explicit driver uses the supplied base URL and selected protocol.
  */
-export function quickProvider({ url, model, apiKey, label, upstreams, routes }: QuickProviderInput): QuickProviderResult {
+export function quickProvider({ url, model, apiKey, label, driver: selectedDriver, upstreams, routes }: QuickProviderInput): QuickProviderResult {
   const parsed = new URL(url.trim())
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new TypeError('API URL must be http or https')
   parsed.hash = ''
   parsed.search = ''
-  parsed.pathname = parsed.pathname.replace(/\/+$/, '').replace(/\/(v1\/messages|messages|chat\/completions)$/, '')
+  const inputPath = parsed.pathname.replace(/\/+$/, '')
+  parsed.pathname = inputPath.replace(/\/(v1\/messages|messages|chat\/completions)$/, '')
   const host = parsed.hostname.toLowerCase()
   const path = parsed.pathname
   let baseURL = parsed.toString().replace(/\/+$/, '')
-  let driver: GatewayDriver = /anthropic/i.test(path) ? 'anthropic-compatible' : 'openai-compatible'
-  if (host.endsWith('.aliyuncs.com') && path.startsWith('/compatible-mode')) {
+  let driver: GatewayDriver = selectedDriver ?? (/anthropic|\/messages$/i.test(inputPath) ? 'anthropic-compatible' : 'openai-compatible')
+  if (!selectedDriver && host.endsWith('.aliyuncs.com') && path.startsWith('/compatible-mode')) {
     baseURL = `${parsed.origin}/apps/anthropic`
     driver = 'anthropic-compatible'
-  } else if (host === 'api.deepseek.com' && (path === '' || path === '/v1' || path === '/anthropic')) {
+  } else if (!selectedDriver && host === 'api.deepseek.com' && (path === '' || path === '/v1' || path === '/anthropic')) {
     baseURL = 'https://api.deepseek.com/anthropic'
     driver = 'anthropic-compatible'
   }

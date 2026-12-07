@@ -31,7 +31,7 @@ function parseTerminalRestore(value: unknown): SavedTerminalRestore | undefined 
   if (!isRecord(value) || typeof value.id !== 'string' || !TERMINAL_RESTORE_UUID.test(value.id)
     || typeof value.projectId !== 'string' || !value.projectId || value.projectId.length > 256
     || typeof value.cwd !== 'string' || value.cwd.length > 4096 || !isAbsolute(value.cwd)
-    || (value.agent !== 'omp' && value.agent !== 'claude' && value.agent !== 'codex')) return undefined
+    || (value.agent !== 'omp' && value.agent !== 'claude' && value.agent !== 'codex' && value.agent !== 'pi')) return undefined
   const sessionId = typeof value.sessionId === 'string' && TERMINAL_RESTORE_UUID.test(value.sessionId) ? value.sessionId : undefined
   return {
     id: value.id, projectId: value.projectId, cwd: value.cwd, agent: value.agent,

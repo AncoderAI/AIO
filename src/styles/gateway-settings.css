@@ -912,7 +912,7 @@ ol.gateway-group__members li {
   grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
-.gateway-quick__fields input {
+.gateway-quick__fields :is(input, select) {
   height: 28px;
   min-width: 0;
   padding: 0 7px;

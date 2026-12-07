@@ -138,7 +138,7 @@ function SessionStatusMark({ status, attention }: { status: SessionRecord['statu
 }
 
 const HARNESS_MARKS: Record<HarnessId, (props: { size?: number }) => ReactElement> = { omp: OmpMark }
-const TERMINAL_AGENT_NAMES: Record<TerminalRestoreEntry['agent'], string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
+const TERMINAL_AGENT_NAMES: Record<TerminalRestoreEntry['agent'], string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex', pi: 'PI' }
 
 function terminalAgentName(plugins: ReadonlyMap<CodingCliPluginStatus['id'], CodingCliPluginStatus>, agent: TerminalAgent): string {
   return plugins.get(agent)?.name ?? TERMINAL_AGENT_NAMES[agent]

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { rename, readFile, unlink, writeFile, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { dump, load } from 'js-yaml'
 
@@ -41,6 +42,7 @@ interface OmpStash {
 interface AgentStash {
   claude?: ClaudeStash
   omp?: OmpStash
+  pi?: OmpStash
 }
 
 export interface GatewayAgentConnection {
@@ -76,7 +78,13 @@ async function atomicWrite(path: string, contents: string): Promise<void> {
   const temporary = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
   try {
     await writeFile(temporary, contents, { encoding: 'utf8', mode: 0o600 })
-    await rename(temporary, path)
+    for (let attempt = 0; ; attempt += 1) {
+      try { await rename(temporary, path); break }
+      catch (error) {
+        if (process.platform !== 'win32' || attempt >= 8 || !['EPERM', 'EBUSY', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+        await delay(125)
+      }
+    }
   } finally {
     await unlink(temporary).catch(() => undefined)
   }
@@ -112,7 +120,7 @@ export class GatewayAgentConfig {
 
   async state(): Promise<GatewayAgentWiringState> {
     const stash = await this.#readStash()
-    return { omp: this.#status('omp', stash.omp), claude: this.#status('claude', stash.claude) }
+    return { omp: this.#status('omp', stash.omp), claude: this.#status('claude', stash.claude), pi: this.#status('pi', stash.pi) }
   }
 
   apply(agent: GatewayAgentId, model: string): Promise<GatewayAgentWiringState> {
@@ -126,15 +134,18 @@ export class GatewayAgentConfig {
     if (connection.status.phase !== 'running' || !connection.status.url) throw new Error('Start the gateway before routing agents through it')
     const token = connection.token.value
     if (!token) throw new Error('The gateway has no caller token')
-    const routes = Object.keys(withGatewayAutoGroups(connection.config).routes)
+    const routed = withGatewayAutoGroups(connection.config).routes
+    const routes = Object.keys(routed)
     if (!routes.includes(route)) throw new Error('The selected gateway route is no longer configured')
-    const candidates = withGatewayAutoGroups(connection.config).routes[route] ?? []
+    const candidates = routed[route] ?? []
     if (candidates.length && !gatewayRouteCandidatesForAgent(connection.config, candidates, agent).length) {
       const required = agent === 'claude' ? 'anthropic-compatible' : 'openai-compatible'
-      throw new Error(`Route ${route} has no ${required} provider for ${agent === 'claude' ? 'Claude Code' : 'OMP'}`)
+      throw new Error(`Route ${route} has no ${required} provider for ${agent === 'claude' ? 'Claude Code' : agent.toUpperCase()}`)
     }
     const stash = await this.#readStash()
     if (agent === 'claude') stash.claude = await this.#writeClaude(stash.claude, route, connection.status.url, token)
+    else if (agent === 'pi') stash.pi = await this.#writePi(stash.pi, route, connection.status.url, token, routes.filter((id) =>
+      gatewayRouteCandidatesForAgent(connection.config, routed[id], 'pi').length > 0))
     else stash.omp = await this.#writeOmp(stash.omp, route, connection.status.url, token, routes)
     await this.#writeStash(stash)
     return this.state()
@@ -149,7 +160,8 @@ export class GatewayAgentConfig {
     const stash = await this.#readStash()
     const claudeModel = stash.claude?.applied
     const ompModel = stash.omp?.applied
-    if (!claudeModel && !ompModel) return this.state()
+    const piModel = stash.pi?.applied
+    if (!claudeModel && !ompModel && !piModel) return this.state()
     const connection = await this.#connection()
     if (connection.status.phase !== 'running' || !connection.status.url) return this.state()
     const token = connection.token.value
@@ -160,6 +172,11 @@ export class GatewayAgentConfig {
     }
     if (ompModel && routes.includes(ompModel)) {
       stash.omp = await this.#writeOmp(stash.omp, ompModel, connection.status.url, token, routes)
+    }
+    if (piModel && routes.includes(piModel)) {
+      const routed = withGatewayAutoGroups(connection.config).routes
+      stash.pi = await this.#writePi(stash.pi, piModel, connection.status.url, token, routes.filter((id) =>
+        gatewayRouteCandidatesForAgent(connection.config, routed[id], 'pi').length > 0))
     }
     await this.#writeStash(stash)
     return this.state()
@@ -179,6 +196,10 @@ export class GatewayAgentConfig {
       await this.#restoreOmp(stash.omp)
       delete stash.omp
     }
+    if (agent === 'pi' && stash.pi) {
+      await this.#restorePi(stash.pi)
+      delete stash.pi
+    }
     await this.#writeStash(stash)
     return this.state()
   }
@@ -194,8 +215,57 @@ export class GatewayAgentConfig {
       agent,
       applied: entry !== undefined,
       ...(entry && (entry.applied ?? entry.model) ? { model: entry.applied ?? entry.model ?? undefined } : {}),
-      configPath: agent === 'claude' ? this.#claudePath() : this.#ompDir(),
+      configPath: agent === 'claude' ? this.#claudePath() : agent === 'pi' ? this.#piDir() : this.#ompDir(),
     }
+  }
+
+  #piDir(): string {
+    const configured = this.#env.PI_CODING_AGENT_DIR?.trim()
+    return configured && isAbsolute(configured) ? configured : join(this.#home, '.pi', 'agent')
+  }
+
+  async #writePi(previous: OmpStash | undefined, model: string, baseURL: string, token: string, routes: string[]): Promise<OmpStash> {
+    const configPath = previous?.configPath ?? join(this.#piDir(), 'settings.json')
+    const modelsPath = previous?.modelsPath ?? join(this.#piDir(), 'models.json')
+    const [config, models] = await Promise.all([existingText(configPath), existingText(modelsPath)])
+    const settings = stringRecord(config ? JSON.parse(config) : {})
+    const modelConfig = stringRecord(models ? JSON.parse(models) : {})
+    const providers = stringRecord(modelConfig.providers)
+    providers.magpie = {
+      baseUrl: `${baseURL.replace(/\/$/, '')}/v1`,
+      api: 'openai-completions',
+      apiKey: token,
+      models: routes.map((id) => ({ id, name: id })),
+    }
+    modelConfig.providers = providers
+    settings.defaultProvider = 'magpie'
+    settings.defaultModel = model
+    const nextModels = JSON.stringify(modelConfig, null, 2) + '\n'
+    const nextSettings = JSON.stringify(settings, null, 2) + '\n'
+    if (nextModels !== models) await atomicWrite(modelsPath, nextModels)
+    if (nextSettings !== config) await atomicWrite(configPath, nextSettings)
+    return { ...(previous ?? { configPath, modelsPath, config, models, model }), applied: model }
+  }
+
+  async #restorePi(stash: OmpStash): Promise<void> {
+    const [config, models] = await Promise.all([existingText(stash.configPath), existingText(stash.modelsPath)])
+    const settings = stringRecord(config ? JSON.parse(config) : {})
+    const previous = stringRecord(stash.config ? JSON.parse(stash.config) : {})
+    for (const key of ['defaultProvider', 'defaultModel']) {
+      if (Object.hasOwn(previous, key)) settings[key] = previous[key]
+      else delete settings[key]
+    }
+    const modelConfig = stringRecord(models ? JSON.parse(models) : {})
+    const providers = stringRecord(modelConfig.providers)
+    const previousProviders = stringRecord(stash.models ? stringRecord(JSON.parse(stash.models)).providers : undefined)
+    if (Object.hasOwn(previousProviders, 'magpie')) providers.magpie = previousProviders.magpie
+    else delete providers.magpie
+    if (Object.keys(providers).length) modelConfig.providers = providers
+    else delete modelConfig.providers
+    if (stash.config !== null || Object.keys(settings).length) await atomicWrite(stash.configPath, JSON.stringify(settings, null, 2) + '\n')
+    else await unlink(stash.configPath).catch((error) => { if (error.code !== 'ENOENT') throw error })
+    if (stash.models !== null || Object.keys(modelConfig).length) await atomicWrite(stash.modelsPath, JSON.stringify(modelConfig, null, 2) + '\n')
+    else await unlink(stash.modelsPath).catch((error) => { if (error.code !== 'ENOENT') throw error })
   }
 
   #claudePath(): string {
@@ -307,7 +377,7 @@ export class GatewayAgentConfig {
   }
 
   async #writeStash(stash: AgentStash): Promise<void> {
-    if (!stash.claude && !stash.omp) {
+    if (!stash.claude && !stash.omp && !stash.pi) {
       await unlink(this.#stashPath).catch(() => undefined)
       return
     }

@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, relative, resolve } from 'node:path'
 import { isRecord } from '../../../../electron/main/validation'
 import type { CodingReceipt, CodingTurn } from '../../coding/types'
+import { bracketedSubmission, type CodingCliAdapter } from '../adapter'
 
 const MAX_RECORD = 32 * 1024 * 1024
 const HANDSHAKE_TIMEOUT = 15_000
@@ -43,6 +44,22 @@ export async function detectPi(): Promise<string | undefined> {
     const entry = await packageEntry(join(directory, 'node_modules', PACKAGE))
     if (entry) return entry
   }
+}
+
+export const piAdapter: CodingCliAdapter = {
+  id: 'pi', label: 'PI', headless: { transport: 'pi-rpc' },
+  executable: { configurable: false, preferCached: true },
+  sessionDirectoryRequired: true, supportsInitialPrompt: false,
+  interaction: { bracketedPasteExpected: true, readyTexts: ['─'], busyTexts: [], formatSubmission: bracketedSubmission },
+  createSessionIdentity: () => ({}),
+  restoreSelectionRequired: () => false,
+  detectExecutable: detectPi,
+  launch: ({ sessionDirectory, restoring, model }) => ({ args: [
+    ...(model ? ['--model', model] : []),
+    ...(sessionDirectory ? ['--session-dir', sessionDirectory, ...(restoring ? ['--continue'] : [])] : []),
+  ] }),
+  systemPromptArgs: (prompt) => ['--append-system-prompt', prompt],
+  workerArgs: () => [],
 }
 
 export async function runPi(turn: CodingTurn): Promise<CodingReceipt> {

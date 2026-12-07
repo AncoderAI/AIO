@@ -34,7 +34,7 @@ import {
   planAutoSwitch,
 } from '../../src/lib/gateway-auto-switch'
 import { DEFAULT_GATEWAY_PORT } from '../../src/lib/gateway-defaults'
-import { openAiCompatibleBaseURL } from '../../src/lib/gateway-agent-routes'
+import { gatewayRouteCandidatesForAgent, openAiCompatibleBaseURL } from '../../src/lib/gateway-agent-routes'
 
 const CONFIG_LIMIT = 1024 * 1024
 const TRACE_LIMIT = 4 * 1024 * 1024
@@ -49,6 +49,7 @@ const GROUP_NAME_MODES: Readonly<Record<LlmGatewayGroupNameMode, true>> = { off:
 const DRIVERS: Readonly<Record<string, true>> = { 'openai-compatible': true, 'anthropic-compatible': true }
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const PROVIDER_ID = /^[a-z0-9][a-z0-9._-]*$/
+export const CLAUDE_TERMINAL_ROUTE = 'aio-claude-terminal'
 
 /**
  * Tauri hands the sidecar its resource root as an extended-length Windows path
@@ -222,6 +223,7 @@ export function validateGatewayConfig(value: unknown): LlmGatewayConfig {
   const routes: Record<string, Array<{ provider: string; model: string }>> = {}
   for (const [name, candidates] of Object.entries(value.routes)) {
     if (!name.trim() || name.length > 256) throw new TypeError('Route names must be non-empty')
+    if (name === CLAUDE_TERMINAL_ROUTE) throw new TypeError(`Route name ${name} is reserved for Claude Code terminals`)
     routes[name] = routeCandidates(candidates, name, ids)
   }
   const token = optionalText(value.token, 'token', 4096)
@@ -308,7 +310,7 @@ function traceEntry(value: unknown): LlmGatewayTraceEntry | undefined {
 }
 
 /** Config sent to the SDK: stored keys become environment variable references. */
-export function runtimeGatewayConfig(config: LlmGatewayConfig): { config: LlmGatewayConfig & { groupDefaults?: LlmGatewayDefaults }; env: Record<string, string> } {
+export function runtimeGatewayConfig(config: LlmGatewayConfig, claudeRoute?: string): { config: LlmGatewayConfig & { groupDefaults?: LlmGatewayDefaults }; env: Record<string, string> } {
   const env: Record<string, string> = {}
   const upstreams = config.upstreams.map((upstream) => {
     const { apiKey, ...rest } = upstream
@@ -323,7 +325,10 @@ export function runtimeGatewayConfig(config: LlmGatewayConfig): { config: LlmGat
   })
   const base = { ...config }
   delete base.autoSwitch
-  const served = withGatewayAutoGroups({ ...base, upstreams })
+  const served = withGatewayAutoGroups({ ...base, tokenEnv: base.tokenEnv ?? DEFAULT_TOKEN_ENV, upstreams })
+  const candidates = claudeRoute && served.routes[claudeRoute]
+  const claudeCandidates = candidates ? gatewayRouteCandidatesForAgent(config, candidates, 'claude') : []
+  if (claudeCandidates.length) served.routes = { ...served.routes, [CLAUDE_TERMINAL_ROUTE]: claudeCandidates }
   return { config: { ...served, ...(config.defaults ? { groupDefaults: config.defaults } : {}) }, env }
 }
 
@@ -374,7 +379,7 @@ export class LlmGatewayService {
   #autoLastChanged: string[] = []
   #autoError?: string
 
-  constructor(appDataPath: string, resourceRoot: string) {
+  constructor(appDataPath: string, resourceRoot: string, private readonly claudeRoute?: () => Promise<string | undefined>) {
     const appData = stripWindowsExtendedPath(appDataPath)
     const resources = stripWindowsExtendedPath(resourceRoot)
     if (!isAbsolute(appData) || !isAbsolute(resources)) throw new TypeError('Gateway paths must be absolute')
@@ -421,8 +426,7 @@ export class LlmGatewayService {
     const config = validateGatewayConfig(value)
     const previous = this.#config
     await this.#writeConfig(config)
-    const { config: runtime } = runtimeGatewayConfig(config)
-    await this.#writeRuntimeConfig(runtime)
+    await this.#writeRuntimeConfig(config)
     this.#config = config
     this.#syncAutoSwitch()
     const tokenEnv = config.tokenEnv ?? DEFAULT_TOKEN_ENV
@@ -448,12 +452,12 @@ export class LlmGatewayService {
       this.#config = config
       await this.#writeConfig(config)
     }
-    const { config: runtime, env: keyEnv } = runtimeGatewayConfig(config)
+    const { env: keyEnv } = runtimeGatewayConfig(config)
     const cli = this.#sdkCli()
     if (!cli) {
       throw new Error('AIO SDK CLI was not found. Set AIO_SDK_CLI to aio.mjs or apps/aio/src/cli.js, or AIO_SDK_ROOT to the AIO SDK checkout.')
     }
-    await this.#writeRuntimeConfig(runtime)
+    await this.#writeRuntimeConfig(config)
     const tokenEnv = config.tokenEnv ?? DEFAULT_TOKEN_ENV
     let token = process.env[tokenEnv] ?? config.token
     if (!token) {
@@ -683,14 +687,17 @@ export class LlmGatewayService {
     this.#autoBusy = true
     try {
       const { entries } = await this.trace(0)
+      const claudeRoute = await this.claudeRoute?.()
       // A save or restart during the read wins; its config or loop owns the next run.
       if (this.#config !== config || this.#status.phase !== 'running') return
-      const plan = planAutoSwitch(config, entries, { now: Date.now(), tick: this.#autoTick++ })
+      const routeEntries = claudeRoute ? entries.map((entry) =>
+        entry.model === CLAUDE_TERMINAL_ROUTE ? { ...entry, model: claudeRoute } : entry) : entries
+      const plan = planAutoSwitch(config, routeEntries, { now: Date.now(), tick: this.#autoTick++ })
       this.#autoLastRunAt = Date.now()
       this.#autoLastChanged = plan.changed
       if (plan.changed.length) {
         await this.#writeConfig(plan.config)
-        await this.#writeRuntimeConfig(runtimeGatewayConfig(plan.config).config)
+        await this.#writeRuntimeConfig(plan.config)
         this.#config = plan.config
         this.#autoLastChangeAt = this.#autoLastRunAt
       }
@@ -737,11 +744,16 @@ export class LlmGatewayService {
     }
   }
 
+  async refreshClaudeRoute(): Promise<void> {
+    await this.#writeRuntimeConfig(await this.#loadConfig())
+  }
+
   async #writeRuntimeConfig(config: LlmGatewayConfig): Promise<void> {
+    const { config: runtime } = runtimeGatewayConfig(config, await this.claudeRoute?.())
     await mkdir(dirname(this.runtimeConfigPath), { recursive: true })
     const temporary = `${this.runtimeConfigPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
     try {
-      await writeFile(temporary, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+      await writeFile(temporary, `${JSON.stringify(runtime, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
       await rename(temporary, this.runtimeConfigPath)
     } finally {
       await unlink(temporary).catch(() => undefined)

@@ -121,7 +121,7 @@ export function useGatewayAgentModels(bridge: PrimeWorkApi | null): GatewayAgent
   }, [config])
 
   const routesByAgent = useMemo<Record<GatewayAgentId, GatewayModelRoute[]>>(() => {
-    if (!config) return { omp: [], claude: [] }
+    if (!config) return { omp: [], claude: [], pi: [] }
     const configuredRoutes = withGatewayAutoGroups(config).routes
     const forAgent = (agent: GatewayAgentId) => Object.entries(configuredRoutes).flatMap(([id, candidates]) => {
       const compatible = gatewayRouteCandidatesForAgent(config, candidates, agent)
@@ -133,7 +133,7 @@ export function useGatewayAgentModels(bridge: PrimeWorkApi | null): GatewayAgent
         ...providerDetails(config, preferred?.provider),
       }]
     }).sort((left, right) => left.id.localeCompare(right.id))
-    return { omp: forAgent('omp'), claude: forAgent('claude') }
+    return { omp: forAgent('omp'), claude: forAgent('claude'), pi: forAgent('pi') }
   }, [config])
 
   return { status, config, wiring, routes, routesByAgent, loading, applying, error, refresh, applyModel }

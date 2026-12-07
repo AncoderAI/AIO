@@ -4,11 +4,13 @@ import type { CodingCliAdapter, CodingServiceHeadless } from './adapter'
 import { claudeAdapter } from './claude/adapter'
 import { codexAdapter } from './codex/adapter'
 import { ompAdapter } from './omp/adapter'
+import { piAdapter } from './pi/adapter'
 
 const ADAPTERS = new Map<TerminalAgent, CodingCliAdapter>([
   ['omp', ompAdapter],
   ['claude', claudeAdapter],
   ['codex', codexAdapter],
+  ['pi', piAdapter],
 ])
 
 export const CODING_CLI_IDS = [...ADAPTERS.keys()] as readonly TerminalAgent[]

@@ -121,7 +121,7 @@ export interface TerminalDrawerHandle {
   closeBot(): void
 }
 
-const AGENT_LABELS: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex' }
+const AGENT_LABELS: Record<TerminalAgent, string> = { omp: 'OMP', claude: 'Claude Code', codex: 'Codex', pi: 'PI' }
 
 const terminalTheme = (): ITheme => {
   const computed = getComputedStyle(document.documentElement)
@@ -700,7 +700,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
       const tabId = activeTabIdRef.current
       const tab = tabsRef.current.find((candidate) => candidate.id === tabId)
       const view = viewRefs.current.get(tabId)
-      if (agent !== 'omp' || tab?.agent !== agent || tab.launch.role === 'bot' || !tab.connected || !view) return undefined
+      if ((agent !== 'omp' && agent !== 'pi') || tab?.agent !== agent || tab.launch.role === 'bot' || !tab.connected || !view) return undefined
       return { tabId, switchModel: async (route) => {
         await view.switchGatewayModel(route)
         setTabs((current) => current.map((entry) => entry.id === tabId ? { ...entry, gatewayRoute: route } : entry))

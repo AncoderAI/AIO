@@ -4,6 +4,15 @@ import { DatabaseSync } from 'node:sqlite'
 import type { TerminalAgent } from '../../../src/types/api'
 
 const MAX_PATH_LENGTH = 4_096
+const LAUNCH_GROUP_COLUMNS = `
+  id INTEGER PRIMARY KEY,
+  workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  agent TEXT NOT NULL CHECK (agent IN ('omp', 'claude', 'codex', 'pi')),
+  launch_count INTEGER NOT NULL DEFAULT 0 CHECK (launch_count >= 0),
+  first_started_at INTEGER,
+  last_started_at INTEGER,
+  UNIQUE (workspace_id, agent)
+`
 
 export interface CodingCliLaunchInput {
   agent: TerminalAgent
@@ -48,7 +57,7 @@ function canonicalCwd(value: unknown): string {
 }
 
 function validateAgent(value: unknown): TerminalAgent {
-  if (value === 'omp' || value === 'claude' || value === 'codex') return value
+  if (value === 'omp' || value === 'claude' || value === 'codex' || value === 'pi') return value
   throw new TypeError('Invalid coding CLI agent')
 }
 
@@ -165,13 +174,7 @@ export class CodingCliLaunchLedger {
         size_updated_at INTEGER
       );
       CREATE TABLE IF NOT EXISTS launch_groups (
-        id INTEGER PRIMARY KEY,
-        workspace_id INTEGER NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-        agent TEXT NOT NULL CHECK (agent IN ('omp', 'claude', 'codex')),
-        launch_count INTEGER NOT NULL DEFAULT 0 CHECK (launch_count >= 0),
-        first_started_at INTEGER,
-        last_started_at INTEGER,
-        UNIQUE (workspace_id, agent)
+        ${LAUNCH_GROUP_COLUMNS}
       );
       CREATE TABLE IF NOT EXISTS launches (
         id INTEGER PRIMARY KEY,
@@ -179,6 +182,25 @@ export class CodingCliLaunchLedger {
         started_at INTEGER NOT NULL
       );
     `)
+    const schema = database.prepare("SELECT sql FROM sqlite_schema WHERE name = 'launch_groups'").get()
+    if (typeof schema?.sql === 'string' && !schema.sql.includes("'pi'")) {
+      // Keep group IDs so existing launches continue to reference their original groups.
+      try {
+        database.exec(`
+          PRAGMA foreign_keys = OFF;
+          BEGIN IMMEDIATE;
+          CREATE TABLE launch_groups_next (${LAUNCH_GROUP_COLUMNS});
+          INSERT INTO launch_groups_next SELECT * FROM launch_groups;
+          DROP TABLE launch_groups;
+          ALTER TABLE launch_groups_next RENAME TO launch_groups;
+          COMMIT;
+          PRAGMA foreign_keys = ON;
+        `)
+      } catch (error) {
+        database.close()
+        throw error
+      }
+    }
     this.database = database
     return database
   }

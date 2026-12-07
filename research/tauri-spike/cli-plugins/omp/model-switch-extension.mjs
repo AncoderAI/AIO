@@ -22,10 +22,16 @@ export default function (api) {
       if (request.id === lastHandled) return
       let error
       try {
-        const model = context.models.list().find(({ provider, id }) => provider === 'magpie' && id === request.route)
-        if (!model || !await api.setModel(model)) throw new Error('This route is unavailable in the running OMP session')
-        const applied = context.models.current?.() ?? context.getModel?.() ?? context.model
-        if (applied?.provider !== 'magpie' || applied.id !== request.route) throw new Error('OMP did not confirm the model selection')
+        let model = context.models?.list?.().find(({ provider, id }) => provider === 'magpie' && id === request.route)
+          ?? context.modelRegistry?.find?.('magpie', request.route)
+        if (!model && context.modelRegistry?.refresh) {
+          await context.modelRegistry.refresh()
+          if (busy.size || !context.isIdle() || Date.now() >= request.expiresAt) return
+          model = context.modelRegistry.find('magpie', request.route)
+        }
+        if (!model || !await api.setModel(model)) throw new Error('This route is unavailable in the running session')
+        const applied = context.models?.current?.() ?? context.getModel?.() ?? context.model
+        if (applied?.provider !== 'magpie' || applied.id !== request.route) throw new Error('The terminal did not confirm the model selection')
       } catch (failure) {
         error = failure instanceof Error ? failure.message : String(failure)
       }

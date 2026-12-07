@@ -75,7 +75,7 @@ export function GatewayProviders({ gateway, config, status, busy, t, onChange, p
   const [probing, setProbing] = useState(false)
   const [probeNotice, setProbeNotice] = useState('')
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
-  const [quick, setQuick] = useState({ url: '', model: '', apiKey: '', label: '' })
+  const [quick, setQuick] = useState({ url: '', model: '', apiKey: '', label: '', driver: '' as GatewayDriver | '' })
   const [quickBusy, setQuickBusy] = useState(false)
   const [quickNotice, setQuickNotice] = useState('')
 
@@ -95,6 +95,7 @@ export function GatewayProviders({ gateway, config, status, busy, t, onChange, p
         model: quick.model,
         apiKey: quick.apiKey,
         label: quick.label,
+        driver: quick.driver || undefined,
         upstreams: config.upstreams,
         routes: config.routes,
       })
@@ -112,7 +113,7 @@ export function GatewayProviders({ gateway, config, status, busy, t, onChange, p
         gateway.applyAgent('claude', route),
       ])
       const failed = results.find((result) => result.status === 'rejected')
-      setQuick({ url: '', model: '', apiKey: '', label: '' })
+      setQuick({ url: '', model: '', apiKey: '', label: '', driver: '' })
       if (failed?.status === 'rejected') {
         setQuickNotice(t('gateway.quick.addedPartial', { route, error: errorMessage(failed.reason) }))
       } else {
@@ -285,6 +286,14 @@ export function GatewayProviders({ gateway, config, status, busy, t, onChange, p
             aria-label={t('gateway.providers.label')}
             onChange={(event) => setQuick({ ...quick, label: event.target.value })}
           />
+          <select
+            value={quick.driver}
+            aria-label={t('gateway.quick.format')}
+            onChange={(event) => setQuick({ ...quick, driver: event.target.value as GatewayDriver | '' })}
+          >
+            <option value="">{t('gateway.quick.formatAuto')}</option>
+            {GATEWAY_DRIVERS.map((driver) => <option key={driver.id} value={driver.id}>{t(`gateway.providers.driver.${driver.id}` as MessageKey)}</option>)}
+          </select>
           <button type="button" className="button button--primary" disabled={busy || quickBusy || Boolean(editing)} onClick={() => void addQuick()}>
             <Plus size={12} /> {quickBusy ? t('gateway.quick.adding') : t('gateway.quick.submit')}
           </button>

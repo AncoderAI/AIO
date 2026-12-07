@@ -18,11 +18,12 @@ interface GatewayAgentsProps {
 const AGENTS: Array<{ id: GatewayAgentId; icon: typeof Bot }> = [
   { id: 'omp', icon: Terminal },
   { id: 'claude', icon: Bot },
+  { id: 'pi', icon: Terminal },
 ]
 
 export function GatewayAgents({ gateway, config, status, busy, t, plugins }: GatewayAgentsProps) {
   const [wiring, setWiring] = useState<GatewayAgentWiringState | null>(null)
-  const [models, setModels] = useState<Record<GatewayAgentId, string>>({ omp: '', claude: '' })
+  const [models, setModels] = useState<Record<GatewayAgentId, string>>({ omp: '', claude: '', pi: '' })
   const [working, setWorking] = useState<GatewayAgentId | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -39,7 +40,7 @@ export function GatewayAgents({ gateway, config, status, busy, t, plugins }: Gat
       .filter(([, candidates]) => !candidates.length || gatewayRouteCandidatesForAgent(config, candidates, agent).length > 0)
       .map(([name]) => name)
       .sort((left, right) => left.localeCompare(right))
-    return { omp: forAgent('omp'), claude: forAgent('claude') }
+    return { omp: forAgent('omp'), claude: forAgent('claude'), pi: forAgent('pi') }
   }, [config])
 
   const agents = useMemo(
@@ -56,6 +57,7 @@ export function GatewayAgents({ gateway, config, status, busy, t, plugins }: Gat
       setModels({
         omp: next.omp.model && routesByAgent.omp.includes(next.omp.model) ? next.omp.model : routesByAgent.omp[0] || '',
         claude: next.claude.model && routesByAgent.claude.includes(next.claude.model) ? next.claude.model : routesByAgent.claude[0] || '',
+        pi: next.pi?.model && routesByAgent.pi.includes(next.pi.model) ? next.pi.model : routesByAgent.pi[0] || '',
       })
     } catch (failure) {
       setError(errorMessage(failure))
@@ -68,6 +70,7 @@ export function GatewayAgents({ gateway, config, status, busy, t, plugins }: Gat
     setModels({
       omp: next.omp.model && routesByAgent.omp.includes(next.omp.model) ? next.omp.model : routesByAgent.omp[0] || '',
       claude: next.claude.model && routesByAgent.claude.includes(next.claude.model) ? next.claude.model : routesByAgent.claude[0] || '',
+      pi: next.pi?.model && routesByAgent.pi.includes(next.pi.model) ? next.pi.model : routesByAgent.pi[0] || '',
     })
   }), [gateway, routesByAgent])
 

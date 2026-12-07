@@ -34,6 +34,8 @@ interface HeadlessBotMessage {
   timestamp?: number
   durationMs?: number
   textStartOffset?: number
+  continuedFrom?: { textEnd: number; activityIds: ReadonlySet<string> }
+  splitJobId?: string
 }
 
 interface DraftImage {
@@ -103,10 +105,27 @@ function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): Head
       ? { id: tool.id, kind: 'command', command: tool.name, output: '', status, textOffset: tool.textOffset }
       : { ...tool, kind: 'tool', status }
   })
+  const continuedFrom = last?.continuedFrom
+  const startOffset = job.textStartOffset ?? 0
+  const skip = Math.max(0, (continuedFrom?.textEnd ?? 0) - startOffset)
+  const byId = continuedFrom && activities ? new Map(activities.map((activity) => [activity.id, activity])) : undefined
+  if (byId) {
+    for (const [index, message] of next.entries()) {
+      if (message.splitJobId !== job.id) continue
+      next[index] = { ...message, activities: message.activities?.map((activity) => {
+        const updated = byId.get(activity.id)
+        return updated ? { ...updated, textOffset: activity.textOffset } : activity
+      }) }
+    }
+  }
   const value: HeadlessBotMessage = {
-    role: 'assistant', text: job.text,
-    textStartOffset: job.textStartOffset,
-    activities: activities ?? (last?.role === 'assistant' ? last.activities : undefined),
+    role: 'assistant', text: job.text.slice(skip),
+    continuedFrom,
+    textStartOffset: Math.max(0, startOffset - (continuedFrom?.textEnd ?? 0)) || undefined,
+    activities: (continuedFrom && activities
+      ? activities.filter((activity) => !continuedFrom.activityIds.has(activity.id))
+        .map((activity) => ({ ...activity, textOffset: Math.max(0, (activity.textOffset ?? skip) - skip) }))
+      : activities) ?? (last?.role === 'assistant' ? last.activities : undefined),
     timestamp: job.completedAt,
     durationMs: job.startedAt !== undefined && job.completedAt !== undefined ? Math.max(0, job.completedAt - job.startedAt) : undefined,
   }
@@ -465,7 +484,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         projectId,
         cwd,
         prompt,
-        ...(route ? { model: choice === 'omp' ? `magpie/${route}` : route } : {}),
+        ...(route ? { model: choice === 'omp' || choice === 'pi' ? `magpie/${route}` : route } : {}),
         ...(choice === 'codex' && codexReasoningEffort ? { codexReasoningEffort } : {}),
         resume: scope?.resume,
         ...(role === 'bot' ? { role: 'bot' } : {}),
@@ -575,6 +594,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   })
 
   const supportsSupplement = choice === 'omp' || choice === 'codex' || choice === 'claude'
+  const canSupplement = (message: QueuedMessage) => supportsSupplement && !message.awaitingWorkspace
+    && (choice === 'omp' || !message.images?.length)
   const sendNow = async (message: QueuedMessage) => {
     if (!key || !canDispatch || scope?.supplementing !== undefined) return
     const promote = (current: HeadlessBotScope): HeadlessBotScope => {
@@ -587,34 +608,49 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         supplementError: undefined,
       }
     }
-    const task = busy && supportsSupplement && !message.awaitingWorkspace && !message.images?.length ? tasks.current.get(key) : undefined
+    const task = busy && canSupplement(message) ? tasks.current.get(key) : undefined
     const headless = window.prime?.headless
     if (!task || !headless?.steer) {
       patch(key, promote)
       return
     }
-    savePendingNow((scope?.queued ?? []).map((candidate) => candidate.id === message.id
-      ? { ...candidate, deliveryUncertain: true } : candidate))
-    patch(key, (current) => ({
-      ...current,
-      queued: current.queued?.map((candidate) => candidate.id === message.id
-        ? { ...candidate, deliveryUncertain: true } : candidate),
-      supplementing: message.id,
-      supplementError: undefined,
-    }))
+    patch(key, (current) => ({ ...current, supplementing: message.id, supplementError: undefined }))
+    let attempted = false
     try {
-      const accepted = await headless.steer(task.id, message.text)
+      const images = message.images?.length ? await Promise.all(message.images.map(({ file }) => readPromptImage(file))) : undefined
+      const args = images ? [task.id, message.text, images] as const : [task.id, message.text] as const
+      if (images && new TextEncoder().encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, channel: 'headless:steer', args })).byteLength >= 2 * 1024 * 1024) {
+        throw new Error(t('composer.attachment.tooLarge'))
+      }
+      savePendingNow((scope?.queued ?? []).map((candidate) => candidate.id === message.id
+        ? { ...candidate, deliveryUncertain: true } : candidate))
+      patch(key, (current) => ({ ...current, queued: current.queued?.map((candidate) => candidate.id === message.id
+        ? { ...candidate, deliveryUncertain: true } : candidate) }))
+      attempted = true
+      const accepted = images ? await headless.steer(task.id, message.text, images) : await headless.steer(task.id, message.text)
       patch(key, (current) => {
         const settled = { ...current, supplementing: undefined }
         if (!accepted) return { ...promote(settled), queuePaused: current.queuePaused }
         if (message.persistenceId) confirmedDeliveries.current.add(message.persistenceId)
         const messages = [...current.messages]
-        const beforeReply = messages.at(-1)?.role === 'assistant' ? messages.length - 1 : messages.length
-        messages.splice(beforeReply, 0, { role: 'user', text: message.text })
+        const reply = messages.at(-1)
+        const continueReply = current.processing && reply?.role === 'assistant'
+        if (continueReply) {
+          if (reply.text || reply.activities?.length) messages[messages.length - 1] = { ...reply, splitJobId: task.id }
+          else messages.pop()
+        }
+        messages.push({ role: 'user', text: message.text, images: message.images })
+        if (continueReply) messages.push({
+          role: 'assistant', text: '',
+          continuedFrom: {
+            textEnd: Math.max(reply.continuedFrom?.textEnd ?? 0, (current.job?.textStartOffset ?? 0) + (current.job?.text.length ?? 0)),
+            activityIds: new Set([...(reply.continuedFrom?.activityIds ?? []), ...(reply.activities?.map(({ id }) => id) ?? [])]),
+          },
+        })
         return { ...settled, messages, queued: current.queued?.filter(({ id }) => id !== message.id) }
       })
     } catch (error) {
-      patch(key, (current) => ({ ...current, supplementing: undefined, queuePaused: true, supplementError: errorMessage(error) }))
+      patch(key, (current) => ({ ...current, supplementing: undefined, queuePaused: attempted || current.queuePaused, supplementError: errorMessage(error) }))
     }
   }
 
@@ -777,8 +813,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           </span>
           <button type="button" className="button button--compact" disabled={!canDispatch || scope?.supplementing !== undefined}
             aria-label={t('composer.queue.sendNowAria', { text: message.text })}
-            title={busy ? t(supportsSupplement && !message.images?.length ? 'headlessBot.supplementHint' : 'headlessBot.sendNextHint') : t('headlessBot.sendNow')}
-            onClick={() => void sendNow(message)}>{t('headlessBot.sendNow')}</button>
+            title={busy ? t(canSupplement(message) ? 'headlessBot.supplementHint' : 'headlessBot.sendNextHint') : t('headlessBot.sendNow')}
+            onClick={() => void sendNow(message)}>{t(busy && !canSupplement(message) ? 'headlessBot.sendNext' : 'headlessBot.sendNow')}</button>
           {message.awaitingWorkspace || message.images?.length ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
             if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== message.id) }))
           }}><X size={12} /></IconButton> : null}

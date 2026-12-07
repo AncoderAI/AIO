@@ -135,7 +135,7 @@ const TerminalLoadingPanel = () => {
 interface ProjectTerminalGroup {
   initialLaunch: TerminalLaunch
   launches: TerminalLaunchRequest[]
-  activeAgent?: CodingChoice
+  activeAgent?: TerminalAgent
   activeRole?: 'bot'
   activeIsolated?: boolean
   activeTabId?: string
@@ -160,6 +160,7 @@ const BOT_AGENT_LABELS: Record<Exclude<BotChoice, 'none'>, string> = {
   omp: 'OMP Bot',
   claude: 'Claude Code Bot',
   codex: 'Codex Bot',
+  pi: 'PI Bot',
 }
 
 export default function App() {
@@ -193,8 +194,8 @@ export default function App() {
   }, [])
   const closePage = useCallback(() => setPageHistory((history) => history.slice(0, -1)), [])
   const [codingChoice, setCodingChoice] = useState<CodingChoice>('omp')
-  const [terminalChoice, setTerminalChoice] = useState<CodingChoice>('omp')
-  const [terminalSelectionDraft, setTerminalSelectionDraft] = useState<{ projectKey: string; agent: CodingChoice; role?: 'bot'; launch?: Promise<TerminalTaskTarget> }>()
+  const [terminalChoice, setTerminalChoice] = useState<TerminalAgent>('omp')
+  const [terminalSelectionDraft, setTerminalSelectionDraft] = useState<{ projectKey: string; agent: TerminalAgent; role?: 'bot'; launch?: Promise<TerminalTaskTarget> }>()
   const [dualWorkspaceLayout, setDualWorkspaceLayout] = useDualWorkspaceLayout()
   const terminalPaneCollapsed = dualWorkspaceLayout === 'terminal-collapsed'
   const headlessPaneCollapsed = dualWorkspaceLayout === 'bot-collapsed'
@@ -875,7 +876,7 @@ export default function App() {
     const session = sessions.find((candidate) => candidate.filePath === filePath)
     if (session) void selectSession(session)
   }, [selectSession, sessions])
-  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', launchContext?: TerminalLaunchContext): Promise<TerminalLaunch | undefined> => {
+  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: TerminalAgent, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', launchContext?: TerminalLaunchContext): Promise<TerminalLaunch | undefined> => {
     const current = workspace.workspaceRef.current
     const ownerProject = launchContext?.ownerProject ?? current.project ?? activeProject
     const cwd = restore?.cwd ?? launchContext?.cwd ?? current.cwd ?? activeCwd
@@ -899,7 +900,7 @@ export default function App() {
       role,
     }
   }, [activeCwd, activeProject, activeTerminalSessionPath, codingSelectorAvailable, grantProject, reportError, settingsState.settings.terminalShell, workspace.workspaceGeneration, workspace.workspaceRef])
-  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', connection?: Pick<TerminalLaunch, 'onConnect' | 'connectedTarget'>, launchContext?: TerminalLaunchContext, companion?: Pick<TerminalLaunch, 'companionAgent' | 'companionGatewayRoute'>) => {
+  const openTerminal = useCallback(async (agent?: TerminalAgent, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', connection?: Pick<TerminalLaunch, 'onConnect' | 'connectedTarget'>, launchContext?: TerminalLaunchContext, companion?: Pick<TerminalLaunch, 'companionAgent' | 'companionGatewayRoute'>) => {
     if (agent && registry && !cliPlugins.some((plugin) => plugin.id === agent && plugin.ready)) {
       setView('plugins')
       return
@@ -952,7 +953,7 @@ export default function App() {
       setProjectBots((current) => ({ ...current, [key]: 'none' }))
     }
   }, [botChoice, openTerminal, terminalProjectKey])
-  const createIsolatedTerminalContext = useCallback(async (agent: CodingChoice, role?: 'bot'): Promise<TerminalLaunchContext> => {
+  const createIsolatedTerminalContext = useCallback(async (agent: TerminalAgent, role?: 'bot'): Promise<TerminalLaunchContext> => {
     const selectedProject = workspace.workspaceRef.current.project ?? activeProject
     const createAgentWorktree = bridge?.projects.createAgentWorktree
     if (!selectedProject || !createAgentWorktree) throw new Error('Session worktree creation is unavailable')
@@ -967,7 +968,7 @@ export default function App() {
       throw error
     }
   }, [activeProject, bridge, grantProject, nonGitProject, workspace.workspaceRef])
-  const ensureWorkspaceAgent = (agent: CodingChoice, fresh = false, role?: 'bot') => {
+  const ensureWorkspaceAgent = (agent: TerminalAgent, fresh = false, role?: 'bot') => {
     if (!terminalProjectKey || !activeCwd) return Promise.reject(new Error(t('terminal.noProject')))
     const projectKey = terminalProjectKey
     const launchKey = `${projectKey}\0${activeCwd}\0${agent}\0${role ?? ''}\0${terminalUseWorktree}`
@@ -998,11 +999,11 @@ export default function App() {
     pending.set(pendingKey, ready)
     return ready
   }
-  const selectWorkspaceTerminal = (agent: CodingChoice, role?: 'bot') => {
+  const selectWorkspaceTerminal = (agent: TerminalAgent, role?: 'bot') => {
     if (!terminalProjectKey) return
     setTerminalSelectionDraft({ projectKey: terminalProjectKey, agent, role })
   }
-  const selectTerminalChoice = (agent: CodingChoice) => {
+  const selectTerminalChoice = (agent: TerminalAgent) => {
     expandTerminalPane()
     if (!terminalProjectKey) return
     const launch = ensureWorkspaceAgent(agent)
@@ -1038,6 +1039,7 @@ export default function App() {
     const terminal = await (existing ?? selectedTerminalDraft?.launch
       ?? ensureWorkspaceAgent(targetAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
     const tabId = existing ? activeTerminalGroup?.activeTabId : undefined
+    if (targetAgent === 'claude') await resolveGatewayRoute('claude')
     let pending = tabId ? terminalModelRequests.current.get(tabId) : undefined
     while (tabId && pending) {
       try { await pending } catch (error) {
@@ -1317,10 +1319,10 @@ export default function App() {
     setFilesDockWidth(value)
     try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {}
   }
-  const gatewayAgentId = (agent?: string): GatewayAgentId | undefined => agent === 'omp' || agent === 'claude' ? agent : undefined
+  const gatewayAgentId = (agent?: string): GatewayAgentId | undefined => agent === 'omp' || agent === 'claude' || agent === 'pi' ? agent : undefined
   const configuredGatewayRoute = (agent?: string) => {
     const id = gatewayAgentId(agent)
-    return id ? gatewayModels.wiring?.[id].model : undefined
+    return id ? gatewayModels.wiring?.[id]?.model : undefined
   }
   const resolveGatewayRoute = async (agent: HeadlessProvider, fallback?: string) => {
     const id = gatewayAgentId(agent)
@@ -1372,7 +1374,7 @@ export default function App() {
     kind="agent"
     agent={workspaceTerminalAgent}
     value={configuredGatewayRoute(workspaceTerminalAgent)}
-    runningValue={selectedTerminalDraft && selectedTerminalDraft.role !== 'bot'
+    runningValue={workspaceTerminalAgent === 'claude' || (selectedTerminalDraft && selectedTerminalDraft.role !== 'bot')
       ? undefined
       : workspaceTerminalRole === 'bot'
         ? activeTerminalGroup?.activeCompanionGatewayRoute
@@ -1387,7 +1389,8 @@ export default function App() {
     kind="bot"
     agent={workspaceTerminalBot === 'none' ? undefined : workspaceTerminalBot}
     value={workspaceTerminalBot === 'none' ? undefined : configuredGatewayRoute(workspaceTerminalBot)}
-    runningValue={workspaceTerminalBot !== 'none' && !selectedTerminalDraft ? activeTerminalGroup?.activeBotGatewayRoute : undefined}
+    runningValue={workspaceTerminalBot !== 'none' && workspaceTerminalBot !== 'claude' && !selectedTerminalDraft
+      ? activeTerminalGroup?.activeBotGatewayRoute : undefined}
     routes={availableGatewayRoutes(workspaceTerminalBot)}
     busy={workspaceTerminalBot !== 'none' && gatewayModels.applying === gatewayAgentId(workspaceTerminalBot)}
     disabled={!activeProject || workspaceTerminalBot === 'none'}
@@ -1397,7 +1400,7 @@ export default function App() {
     kind={role === 'bot' ? 'bot' : 'agent'}
     agent={agent}
     value={configuredGatewayRoute(agent)}
-    runningValue={route}
+    runningValue={agent === 'claude' && companion ? undefined : route}
     pendingValue={role === 'ordinary' && companion && agent === terminalAgent && workspaceTerminalRole !== 'bot' ? pendingTerminalModel : undefined}
     routes={availableGatewayRoutes(agent)}
     busy={gatewayModels.applying === gatewayAgentId(agent)}
@@ -1449,7 +1452,7 @@ export default function App() {
             })
             if (dualWorkspaceEnabled && agent && role !== 'bot') {
               setTerminalChoice(agent)
-            } else if (agent && role !== 'bot') setCodingChoice(agent)
+            } else if (agent && agent !== 'pi' && role !== 'bot') setCodingChoice(agent)
           }}
           onBotChange={(agent) => {
             const pending = pendingProjectBotsRef.current.get(key)
@@ -1477,7 +1480,7 @@ export default function App() {
     && settingsState.settings.showFileChangesPopup && !changesCardDismissed
     ? <ChangesCard git={git} onOpenChanges={openChanges} onClose={() => setChangesCardDismissed(true)} />
     : null
-  const defaultWorkspaceCli = (['omp', 'claude', 'codex'] as const)
+  const defaultWorkspaceCli = (['omp', 'claude', 'codex', 'pi'] as const)
     .find((id) => !registry || cliPlugins.some((plugin) => plugin.id === id && plugin.ready))
   const ordinaryConversation = (controls?: ReactNode) => (
     <main className={`conversation-pane ${!dualWorkspaceEnabled && terminalOpen && compactTerminalWorkspace ? 'conversation-pane--terminal-compact' : ''}`}>

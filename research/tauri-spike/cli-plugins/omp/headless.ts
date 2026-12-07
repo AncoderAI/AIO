@@ -89,11 +89,11 @@ export class OmpHeadlessExecution {
     return true
   }
 
-  async steer(runtimeId: string, prompt: string): Promise<boolean> {
+  async steer(runtimeId: string, prompt: string, images?: readonly PromptImage[]): Promise<boolean> {
     if (this.options.smoke) return false
     const runtime = this.options.agents.list().find((entry) => entry.runtimeId === runtimeId)
     if (!runtime?.isStreaming || runtime.isCompacting) return false
-    const receipt = await this.options.agents.command(runtimeId, { type: 'steer', message: prompt })
+    const receipt = await this.options.agents.command(runtimeId, { type: 'steer', message: prompt, ...(images?.length ? { images: [...images] } : {}) })
     return receipt.success !== false
   }
 

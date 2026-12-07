@@ -1,23 +1,22 @@
 import { Send, SquareTerminal } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from 'react'
-import type { CodingCliPluginStatus } from '@/types/api'
+import type { CodingCliPluginStatus, TerminalAgent } from '@/types/api'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { isComposerImage, readPromptImage } from '@/hooks/useComposerImages'
-import type { CodingChoice } from './CodingCliPanel'
 import { MenuSelect } from './ui'
 import './TerminalWorkspaceInput.css'
 
 export interface TerminalWorkspaceInputProps {
   cwd?: string
-  agent: CodingChoice
+  agent: TerminalAgent
   selectionPending?: boolean
   worktreeAvailable?: boolean
   useWorktree?: boolean
   onUseWorktreeChange?(enabled: boolean): void
   cliPlugins?: readonly CodingCliPluginStatus[]
-  onSelect(agent: CodingChoice): void
+  onSelect(agent: TerminalAgent): void
   agentModelPicker?: ReactNode
   botPicker: ReactNode
   botModelPicker?: ReactNode
@@ -26,11 +25,12 @@ export interface TerminalWorkspaceInputProps {
   messageEnterAction?: 'send' | 'newline'
 }
 
-const choices: CodingChoice[] = ['omp', 'claude', 'codex']
-const agentLabelKeys: Record<CodingChoice, MessageKey> = {
+const choices: TerminalAgent[] = ['omp', 'claude', 'codex', 'pi']
+const agentLabelKeys: Record<TerminalAgent, MessageKey> = {
   omp: 'dualWorkspace.agent.omp',
   claude: 'dualWorkspace.agent.claude',
   codex: 'dualWorkspace.agent.codex',
+  pi: 'dualWorkspace.agent.pi',
 }
 
 export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeAvailable, useWorktree = false, onUseWorktreeChange, cliPlugins, onSelect, agentModelPicker, botPicker, botModelPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
@@ -44,7 +44,7 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
   const draftRef = useRef<HTMLTextAreaElement>(null)
   const pendingCaret = useRef<number | undefined>(undefined)
   const plugin = cliPlugins?.find(({ id }) => id === agent)
-  const options = useMemo(() => choices.map((choice) => {
+  const options = useMemo(() => choices.filter((choice) => choice !== 'pi' || cliPlugins?.some(({ id, installed }) => id === 'pi' && installed)).map((choice) => {
     const candidate = cliPlugins?.find(({ id }) => id === choice)
     const unavailable = cliPlugins !== undefined && !candidate?.ready
     return {
@@ -144,7 +144,7 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
         valueLabel={plugin?.name ?? t(agentLabelKeys[agent])}
         groups={[{ key: 'terminal-agents', options: rankOptions(options) }]}
         disabled={!cwd}
-        onChange={(value) => { countSelection(value); onSelect(value as CodingChoice) }}
+        onChange={(value) => { countSelection(value); onSelect(value as TerminalAgent) }}
       />
       {agentModelPicker}
       {botPicker}

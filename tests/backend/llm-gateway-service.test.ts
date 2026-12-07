@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { gatewayAutoGroups, withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
 import { DEFAULT_GATEWAY_PORT } from '../../src/lib/gateway-defaults'
-import { LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, stripWindowsExtendedPath, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
+import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, stripWindowsExtendedPath, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
 
 const directories: string[] = []
 const servers: Server[] = []
@@ -33,6 +33,51 @@ afterEach(async () => {
 })
 
 describe('LLM gateway service', () => {
+  it.runIf(Boolean(process.env.AIO_LIVE_GATEWAY_TEST))('hot reloads the Claude terminal alias without changing the request model', async () => {
+    const requests: string[] = []
+    const upstream = createServer(async (request, response) => {
+      let data = ''
+      for await (const chunk of request) data += chunk
+      const body = JSON.parse(data)
+      requests.push(body.model)
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+        id: 'msg_fixture', type: 'message', role: 'assistant', model: body.model,
+        content: [{ type: 'text', text: 'done' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 },
+      }))
+    })
+    servers.push(upstream)
+    const port = await listen(upstream)
+    const { directory } = await tempService()
+    let selected = 'first'
+    const service = new LlmGatewayService(directory, directory, async () => selected)
+    const token = 'loopback-gateway-test-token'
+    try {
+      await service.saveConfig({
+        token,
+        upstreams: [{ id: 'fixture', driver: 'anthropic-compatible', baseURL: `http://127.0.0.1:${port}`, apiKey: 'fixture-upstream-key' }],
+        routes: { first: [{ provider: 'fixture', model: 'model-a' }], second: [{ provider: 'fixture', model: 'model-b' }] },
+      })
+      const { url } = await service.start()
+      const request = async () => {
+        const response = await fetch(`${url}/v1/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01' },
+          body: JSON.stringify({ model: CLAUDE_TERMINAL_ROUTE, max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] }),
+        })
+        expect(response.status).toBe(200)
+        await response.json()
+        return requests.at(-1)
+      }
+      expect(await request()).toBe('model-a')
+      selected = 'second'
+      await service.refreshClaudeRoute()
+      await expect.poll(request).toBe('model-b')
+      expect((await service.config()).routes).not.toHaveProperty(CLAUDE_TERMINAL_ROUTE)
+    } finally {
+      await service.dispose()
+    }
+  })
+
   it('normalizes extended-length Windows paths before spawning Node', () => {
     expect(stripWindowsExtendedPath('\\\\?\\C:\\AIO\\probe-sidecar')).toBe('C:\\AIO\\probe-sidecar')
     expect(stripWindowsExtendedPath('\\\\?\\UNC\\server\\share\\aio')).toBe('\\\\server\\share\\aio')

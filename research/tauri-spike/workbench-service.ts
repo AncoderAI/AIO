@@ -54,7 +54,7 @@ import { SessionWorktreeAutomation } from './session-worktree-automation'
 import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 import { systemProxyEnvironment } from './system-proxy'
-import { LlmGatewayService } from './gateway-service'
+import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService } from './gateway-service'
 import { GatewayAgentConfig } from './gateway-agent-config'
 import { autoStartGateway } from './gateway-autostart'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
@@ -231,10 +231,11 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   const sessionDirectory = entry ? resolve(context.terminalRestoreRoot, entry.id) : undefined
   if (sessionDirectory && adapter.sessionDirectoryRequired) await mkdir(sessionDirectory, { recursive: true })
   const launch = adapter.launch({ session: entry, sessionDirectory, restoring, fresh, model })
+  const usesNode = agent === 'pi' && /\.[cm]?js$/i.test(executable)
   // Codex is the only CLI that ignores the WinINET proxy browsers use. Claude
   // Code and OMP talk to their own relays, which reset when sent abroad.
   const proxy = agent === 'codex' ? systemProxyEnvironment() : undefined
-  return { executable, args: launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit, retryArgs: launch.retryArgs, ...(proxy ? { env: { ...proxy } } : {}) }
+  return { executable: usesNode ? process.execPath : executable, args: usesNode ? [executable, ...launch.args] : launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit, retryArgs: launch.retryArgs, ...(proxy ? { env: { ...proxy } } : {}) }
 }
 
 type AgentTerminalPurpose = 'user' | 'bot' | 'worker'
@@ -278,11 +279,13 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
     ...adapter.createSessionIdentity(),
   } : undefined)
   const requiresSelection = previous?.pendingTask && adapter.restoreSelectionRequired(previous)
-  const gatewayAgent = request.agent === 'omp' || request.agent === 'claude' ? request.agent : undefined
+  const gatewayAgent = request.agent === 'codex' ? undefined : request.agent
   const useGatewayDefault = gatewayAgent && request.purpose !== 'worker' && !request.model
     && (!context.smoke || context.liveCli) && context.gateway.status().phase === 'running'
-  const gatewayRoute = useGatewayDefault ? (await context.gatewayAgents.state())[gatewayAgent].model : undefined
-  const model = gatewayRoute && gatewayAgent === 'omp' ? `magpie/${gatewayRoute}` : gatewayRoute ?? request.model
+  const gatewayRoute = useGatewayDefault ? (await context.gatewayAgents.state())[gatewayAgent]?.model : undefined
+  const model = gatewayRoute
+    ? gatewayAgent === 'claude' ? CLAUDE_TERMINAL_ROUTE : `magpie/${gatewayRoute}`
+    : request.model
   const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), model)
   if (request.purpose === 'worker') {
     const proxy = request.agent === 'codex' ? systemProxyEnvironment() : undefined
@@ -301,9 +304,9 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
     if (!context.smoke || context.liveCli) launch.args.push(...adapter.systemPromptArgs(BOT_SYSTEM_PROMPT))
   }
   let receipt: { terminalId: string; shell: string }
-  const modelSwitch = request.agent === 'omp' && request.purpose === 'user' && (!context.smoke || context.liveCli)
+  const modelSwitch = (request.agent === 'omp' || request.agent === 'pi') && request.purpose === 'user' && (!context.smoke || context.liveCli)
     && typeof AIO_OMP_MODEL_SWITCH_EXTENSION === 'string'
-    ? await OmpTerminalModelSwitch.create(AIO_OMP_MODEL_SWITCH_EXTENSION) : undefined
+    ? await OmpTerminalModelSwitch.create(AIO_OMP_MODEL_SWITCH_EXTENSION, request.agent) : undefined
   if (modelSwitch) {
     launch.args.push('--extension', modelSwitch.extension)
     launch.env = { ...launch.env, AIO_OMP_MODEL_SWITCH_DIR: modelSwitch.directory }
@@ -611,7 +614,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (!isRecord(first)) throw new TypeError('Headless options must be an object')
       const projectId = requireId(first.projectId, 'project id')
       context.agentWorktrees.markUsed(projectId)
-      if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build' && first.pluginId !== 'pi') throw new TypeError('Invalid headless plugin')
+      if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build') throw new TypeError('Invalid headless plugin')
       const options: HeadlessStartOptions = {
         pluginId: first.pluginId,
         projectId,
@@ -648,7 +651,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (cancelled && projectId) await context.headlessRecovery.clearProject(projectId)
       return cancelled
     }
-    case 'headless:steer': return context.headless.steer(first, second)
+    case 'headless:steer': return context.headless.steer(first, second, third)
     case 'headless:list-sessions': {
       const scope = await projectHistoryScope(context, first)
       const [coding, omp] = await Promise.all([
@@ -854,14 +857,16 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'gateway:probe-models': return context.gateway.probeModels(first as LlmGatewayProbeRequest)
     case 'gateway:agents': return context.gatewayAgents.state()
     case 'gateway:apply-agent': {
-      const agent = first === 'omp' || first === 'claude' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
+      const agent = first === 'omp' || first === 'claude' || first === 'pi' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
       const state = await context.gatewayAgents.apply(agent, requireString(second, 'gateway route', { min: 1, max: 256, trim: true }))
+      if (agent === 'claude') await context.gateway.refreshClaudeRoute()
       emit({ event: 'gateway:agents-changed', payload: state })
       return state
     }
     case 'gateway:restore-agent': {
-      const agent = first === 'omp' || first === 'claude' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
+      const agent = first === 'omp' || first === 'claude' || first === 'pi' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
       const state = await context.gatewayAgents.restore(agent)
+      if (agent === 'claude') await context.gateway.refreshClaudeRoute()
       emit({ event: 'gateway:agents-changed', payload: state })
       return state
     }
@@ -934,8 +939,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const route = requireString(second, 'gateway route', { min: 1, max: 256, trim: true })
       const modelSwitch = terminalModelSwitches.get(id)
       if (!modelSwitch) throw new Error('Resume this terminal session to apply the selected model')
-      const wiring = (await context.gatewayAgents.state()).omp
-      if (!wiring.applied || wiring.model !== route) throw new Error('The gateway model selection has changed')
+      const wiring = (await context.gatewayAgents.state())[modelSwitch.agent]
+      if (!wiring?.applied || wiring.model !== route) throw new Error('The gateway model selection has changed')
       await modelSwitch.switchTo(route)
       return
     }
@@ -1035,7 +1040,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   })
   const projectSearch = new ProjectSearchService((rootValue) => authorizedCwd(context, rootValue))
   const desktopIdes = new DesktopIdeService((rootValue) => authorizedCwd(context, rootValue))
-  const gateway = new LlmGatewayService(appDataPath, resourceRoot)
+  const gateway = new LlmGatewayService(appDataPath, resourceRoot, async (): Promise<string | undefined> =>
+    (await gatewayAgents.state()).claude.model)
   gateway.onChanged((status) => emit({ event: 'gateway:changed', payload: status }))
   const gatewayAgents = new GatewayAgentConfig({
     appDataPath,
@@ -1227,7 +1233,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     steerCoding: (id, prompt) => coding.steer(id, prompt),
     startOmp: (cwd, prompt, images, model, resume, environment, onReady) => ompHeadless.start(cwd, prompt, images, model, resume, environment, onReady),
     cancelOmp: (runtimeId) => ompHeadless.cancel(runtimeId),
-    steerOmp: (runtimeId, prompt) => ompHeadless.steer(runtimeId, prompt),
+    steerOmp: (runtimeId, prompt, images) => ompHeadless.steer(runtimeId, prompt, images),
     resolveBotConversation: (pluginId, resume, cwd) => botConversations.find(pluginId, resume, cwd),
     resolveBotConversationId: (pluginId, conversationId, cwd) => botConversations.findConversation(pluginId, conversationId, cwd),
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),

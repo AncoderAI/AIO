@@ -52,8 +52,9 @@ describe('OMP plugin headless execution', () => {
     const { execution, agents } = fixture()
     await expect(execution.steer('missing-runtime', 'supplement')).resolves.toBe(false)
     expect(agents.command).not.toHaveBeenCalled()
-    await expect(execution.steer(runtime.runtimeId, 'supplement')).resolves.toBe(true)
-    expect(agents.command).toHaveBeenCalledExactlyOnceWith(runtime.runtimeId, { type: 'steer', message: 'supplement' })
+    const images = [{ type: 'image' as const, mimeType: 'image/png' as const, data: 'iVBORw==' }]
+    await expect(execution.steer(runtime.runtimeId, 'supplement', images)).resolves.toBe(true)
+    expect(agents.command).toHaveBeenCalledExactlyOnceWith(runtime.runtimeId, { type: 'steer', message: 'supplement', images })
     expect(agents.stop).not.toHaveBeenCalled()
   })
 

@@ -13,12 +13,12 @@ export class OmpTerminalModelSwitch {
 
   get switching(): boolean { return this.#switching }
 
-  private constructor(readonly directory: string) {
+  private constructor(readonly directory: string, readonly agent: 'omp' | 'pi') {
     this.extension = join(directory, 'model-switch.mjs')
   }
 
-  static async create(source: string): Promise<OmpTerminalModelSwitch> {
-    const channel = new OmpTerminalModelSwitch(await mkdtemp(join(tmpdir(), 'aio-omp-model-')))
+  static async create(source: string, agent: 'omp' | 'pi' = 'omp'): Promise<OmpTerminalModelSwitch> {
+    const channel = new OmpTerminalModelSwitch(await mkdtemp(join(tmpdir(), 'aio-' + agent + '-model-')), agent)
     try {
       await writeFile(channel.extension, source)
       return channel
@@ -66,7 +66,7 @@ export class OmpTerminalModelSwitch {
     let ready = false
     while (!this.#closed && this.#latest?.id === id && Date.now() < expiresAt) {
       ready ||= await readFile(join(this.directory, 'ready')).then(() => true, () => false)
-      if (!ready && Date.now() >= readyDeadline) throw new Error('OMP did not load the model switch extension')
+      if (!ready && Date.now() >= readyDeadline) throw new Error(this.agent.toUpperCase() + ' did not load the model switch extension')
       const result = await readFile(join(this.directory, 'receipt.json'), 'utf8')
         .then((text) => JSON.parse(text) as { id: string; error?: string }).catch(() => undefined)
       if (result?.id === id) {
@@ -76,7 +76,7 @@ export class OmpTerminalModelSwitch {
       await delay(100)
     }
     throw new Error(this.#closed ? 'Terminal is closed'
-      : this.#latest?.id !== id ? 'Model selection was superseded' : 'OMP did not confirm the model switch in time')
+      : this.#latest?.id !== id ? 'Model selection was superseded' : this.agent.toUpperCase() + ' did not confirm the model switch in time')
   }
 
   async close(): Promise<void> {

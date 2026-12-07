@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { access, mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -64,6 +65,29 @@ describe('CodingCliLaunchLedger', () => {
     expect(second.launchId).not.toBe(first.launchId)
     expect((await ledger.listPaths())[0]?.launchCount).toBe(2)
     await ledger.close()
+  })
+
+  it('adds PI to an existing launch database without losing old launches', async () => {
+    const { ledger, file } = await createLedger()
+    const cwd = join(tmpdir(), 'project')
+    await ledger.record({ agent: 'omp', cwd })
+    await ledger.close()
+    const oldDatabase = new DatabaseSync(file, { defensive: false })
+    try {
+      oldDatabase.exec('PRAGMA writable_schema = ON')
+      oldDatabase.prepare("UPDATE sqlite_schema SET sql = replace(sql, ?, '') WHERE name = 'launch_groups'").run(", 'pi'")
+    } finally { oldDatabase.close() }
+    const upgraded = new CodingCliLaunchLedger(file)
+    await upgraded.record({ agent: 'pi', cwd })
+    expect(await upgraded.listPaths()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ agent: 'omp', launchCount: 1 }),
+      expect.objectContaining({ agent: 'pi', launchCount: 1 }),
+    ]))
+    await upgraded.close()
+    const database = new DatabaseSync(file)
+    expect(database.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    expect(database.prepare('SELECT id FROM launches').all()).toHaveLength(2)
+    database.close()
   })
 
   it('shares one workspace-size snapshot across agents in the same cwd', async () => {

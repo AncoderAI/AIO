@@ -41,7 +41,7 @@ export interface HeadlessServiceDependencies {
   steerCoding?(id: string, prompt: string): Promise<boolean>
   startOmp(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
-  steerOmp?(runtimeId: string, prompt: string): Promise<boolean>
+  steerOmp?(runtimeId: string, prompt: string, images?: readonly PromptImage[]): Promise<boolean>
   prepareBot?(cwd: string, projectId: string, conversationId: string): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
   resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string): Promise<string | undefined>
   resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string): Promise<string | undefined>
@@ -249,13 +249,15 @@ export class HeadlessService {
     return false
   }
 
-  async steer(value: unknown, text: unknown): Promise<boolean> {
+  async steer(value: unknown, text: unknown, imageInput?: unknown): Promise<boolean> {
     const id = requireId(value, 'headless job id')
     const prompt = requireString(text, 'supplemental prompt', { min: 1, max: 1024 * 1024, trim: true })
     const job = this.jobs.get(id)
     const active = this.active.get(id)
     if (job?.status !== 'running' || !active) return false
-    if (active.ompRuntimeId && this.dependencies.steerOmp) return this.dependencies.steerOmp(active.ompRuntimeId, prompt)
+    const images = validatePromptImages(imageInput)
+    if (active.ompRuntimeId && this.dependencies.steerOmp) return this.dependencies.steerOmp(active.ompRuntimeId, prompt, images)
+    if (images?.length) return false
     if (active.codingSessionId && this.dependencies.steerCoding) {
       return this.dependencies.steerCoding(active.codingSessionId, prompt)
     }

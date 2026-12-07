@@ -16,7 +16,7 @@ interface GatewayModelSelectorProps {
   onChange(route: string): void
 }
 
-const SUPPORTED_AGENTS = new Set<GatewayAgentId>(['omp', 'claude'])
+const SUPPORTED_AGENTS = new Set<GatewayAgentId>(['omp', 'claude', 'pi'])
 
 export function GatewayModelSelector({ kind, agent, value, runningValue, pendingValue, routes, disabled, busy, onChange }: GatewayModelSelectorProps) {
   const { locale } = useI18n()

@@ -229,6 +229,24 @@ describe('gateway settings', () => {
     expect(appliedAgents).toEqual(expect.arrayContaining(['omp', 'claude']))
   })
 
+  it.each([
+    ['OpenAI', 'openai-compatible', 'https://api.deepseek.com/v1/chat/completions', 'https://api.deepseek.com/v1'],
+    ['Anthropic', 'anthropic-compatible', 'https://provider.example/v1/messages', 'https://provider.example'],
+  ])('uses the manually selected %s format for quick add', async (_name, driver, url, baseURL) => {
+    await render()
+    await click(tab('Providers'))
+    const format = container.querySelector<HTMLSelectElement>('.gateway-quick select[aria-label="API format"]')!
+    expect(format.value).toBe('')
+    await act(async () => {
+      setControlValue(inputByPlaceholder('API URL'), url)
+      setControlValue(inputByPlaceholder('Model id'), 'quick-model')
+      setControlValue(format, driver)
+    })
+    await click(button('Add and connect'))
+    expect(saveCalls.at(-1)?.upstreams.at(-1)).toMatchObject({ driver, baseURL, models: ['quick-model'] })
+    expect(format.value).toBe('')
+  })
+
   it('creates a routing group with its first member', async () => {
     await render()
     await click(tab('Routing groups'))

@@ -299,6 +299,21 @@ describe('HeadlessBotWorkspace', () => {
     }), expect.any(Function)))
   })
 
+  it('sends a queued picture to a running OMP turn without starting another turn', async () => {
+    choice = 'omp'
+    steer.mockResolvedValueOnce(true)
+    await render()
+    await typeAndSend('first turn')
+    await pasteImage()
+    await typeAndSend('look at this image')
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: look at this image"]')!.click())
+    expect(steer).toHaveBeenCalledExactlyOnceWith('job-omp-0', 'look at this image', [
+      { type: 'image', mimeType: 'image/png', data: 'iVBORw==' },
+    ])
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('[aria-label="Send queued message immediately: look at this image"]')).toBeNull()
+  })
+
   it('starts a headless Bot turn, streams only its scope and resumes it', async () => {
     await render()
     await typeAndSend('inspect this')
@@ -593,6 +608,30 @@ describe('HeadlessBotWorkspace', () => {
     expect(steer).toHaveBeenCalledExactlyOnceWith('job-claude-0', 'new detail')
     expect(run).toHaveBeenCalledTimes(1)
     expect(container.querySelector('.headless-bot-workspace__queue')).toBeNull()
+  })
+
+  it('keeps OMP output and accepted supplements in conversational order through completion', async () => {
+    choice = 'omp'
+    steer.mockResolvedValue(true)
+    await render()
+    await typeAndSend('original task')
+    const running = pending.get('job-omp-0')!
+    const job = { id: 'job-omp-0', pluginId: 'omp', status: 'running' } as const
+    const update = (text: string) => act(async () => running.update?.({ ...job, text }))
+    const send = async (text: string) => {
+      await typeAndSend(text)
+      await act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="Send queued message immediately: ${text}"]`)!.click())
+    }
+    await update('First output.')
+    await send('first follow-up')
+    await update('First output. Second output.')
+    await send('second follow-up')
+    await act(async () => running.result.resolve({ ...job, status: 'completed', text: 'First output. Second output. Final output.' }))
+
+    expect([...container.querySelectorAll('.headless-bot-message p')].map(({ textContent }) => textContent)).toEqual([
+      'original task', 'First output.', 'first follow-up', 'Second output.', 'second follow-up', 'Final output.',
+    ])
+    expect(run).toHaveBeenCalledTimes(1)
   })
 
   it('queues an unaccepted supplement once and sends it after the active native turn completes', async () => {
