@@ -5,6 +5,7 @@ export interface CodingTurn {
   cwd: string
   prompt: string
   model?: string
+  codexReasoningEffort?: string
   images?: import('../../../src/types/api').PromptImage[]
   nativeId?: string
   /** Role assigned by the desktop host after authorizing the project. */

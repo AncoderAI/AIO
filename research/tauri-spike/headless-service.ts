@@ -35,6 +35,7 @@ export interface HeadlessServiceDependencies {
     onAdmitted: (session: CodingSession) => void,
     environment?: NodeJS.ProcessEnv,
     executable?: string,
+    codexReasoningEffort?: string,
   ): Promise<CodingSession>
   cancelCoding(id: string): boolean
   steerCoding?(id: string, prompt: string): Promise<boolean>
@@ -80,6 +81,12 @@ function pluginId(value: unknown): HeadlessProvider {
   return value
 }
 
+export function parseCodexReasoningEffort(provider: HeadlessProvider, effort: unknown): string | undefined {
+  if (effort === undefined) return undefined
+  if (provider !== 'codex' || typeof effort !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) throw new TypeError('Invalid Codex reasoning effort')
+  return effort
+}
+
 function startOptions(value: unknown): HeadlessStartOptions {
   if (!isRecord(value)) throw new TypeError('Headless options must be an object')
   const id = pluginId(value.pluginId)
@@ -94,6 +101,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
     prompt: requireString(value.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
     images,
     model: value.model === undefined ? undefined : requireString(value.model, 'model', { min: 1, max: 256, trim: true }),
+    codexReasoningEffort: parseCodexReasoningEffort(id, value.codexReasoningEffort),
     resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
     role: value.role === undefined ? undefined : value.role === 'bot' ? 'bot' : (() => { throw new TypeError('Invalid headless role') })(),
     botConversationId: value.botConversationId === undefined ? undefined : requireId(value.botConversationId, 'Bot conversation id'),
@@ -211,7 +219,8 @@ export class HeadlessService {
           this.codingJobs.set(session.id, job.id)
           this.onCodingSession(session)
         }
-        const session = await this.dependencies.startCoding(options.pluginId, cwd, prompt, options.images, options.model, options.resume, attach, bot?.environment, executable)
+        const effort: [string?] = options.codexReasoningEffort ? [options.codexReasoningEffort] : []
+        const session = await this.dependencies.startCoding(options.pluginId, cwd, prompt, options.images, options.model, options.resume, attach, bot?.environment, executable, ...effort)
         if (!admitted) attach(session)
         await botBinding
       }

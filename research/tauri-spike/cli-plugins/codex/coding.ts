@@ -9,6 +9,7 @@ import { MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS } from '../../../../sr
 import { summarizeCodingTask } from '../../../../src/lib/coding-task-summary'
 import { systemProxyEnvironment } from '../../system-proxy'
 import type { CodingActivityStatus, CodingActivityUpdate } from '../../../../src/types/coding'
+import type { CodexHeadlessModel } from '../../../../src/types/api'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from '../../coding/types'
 
 type CodexErrorCode = 'aborted' | 'invalid-input' | 'process-exit' | 'protocol' | 'startup' | 'turn-failed'
@@ -44,6 +45,17 @@ const STARTUP_TIMEOUT_MS = 30_000
 const REQUEST_TIMEOUT_MS = 30_000
 const HOT_RUNTIME_IDLE_MS = 10 * 60_000
 const MAX_HOT_RUNTIMES = 6
+
+export async function listCodexHeadlessModels(executable: string, cwd: string): Promise<CodexHeadlessModel[]> {
+  await Promise.all([requireFile(executable), requireDirectory(cwd)])
+  const client = await spawnClient(executable, cwd, MAX_STDERR_BYTES)
+  try {
+    await client.initialize({ signal: new AbortController().signal })
+    return await client.listModels()
+  } finally {
+    await client.dispose()
+  }
+}
 
 export async function runCodex(turn: CodingTurn): Promise<CodingReceipt> {
   validateTurn(turn)
@@ -260,7 +272,7 @@ class CodexRpcClient {
     return !this.disposed && !this.terminalError && this.child.exitCode === null && this.child.signalCode === null
   }
 
-  async initialize(turn: CodingTurn): Promise<void> {
+  async initialize(turn: Pick<CodingTurn, 'signal' | 'onProgress'>): Promise<void> {
     if (this.initialized) return
     turn.onProgress?.('connecting')
     this.phase = 'initialize'
@@ -270,6 +282,47 @@ class CodexRpcClient {
       }, STARTUP_TIMEOUT_MS)
     this.notify('initialized', {})
     this.initialized = true
+  }
+
+  async listModels(): Promise<CodexHeadlessModel[]> {
+    const models = new Map<string, CodexHeadlessModel>()
+    const cursors = new Set<string>()
+    let cursor: string | undefined
+    do {
+      const result = await this.request('model/list', { limit: 100, includeHidden: false, cursor }, 10_000) as {
+        data?: Array<{
+          model?: unknown; displayName?: unknown; description?: unknown; isDefault?: unknown; hidden?: unknown
+          defaultReasoningEffort?: unknown
+          supportedReasoningEfforts?: { reasoningEffort?: unknown; description?: unknown }[]
+        }>
+        nextCursor?: unknown
+      }
+      if (!Array.isArray(result?.data)) throw new CodexAdapterError('protocol', 'Codex returned an invalid model catalog')
+      for (const entry of result.data) {
+        if (!entry || entry.hidden === true || typeof entry.model !== 'string' || !entry.model.trim()) continue
+        const supported = Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts.flatMap((option) => {
+          const effort = option?.reasoningEffort
+          return typeof effort === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(effort)
+            ? [{ reasoningEffort: effort, ...(typeof option.description === 'string' ? { description: option.description } : {}) }]
+            : []
+        }) : []
+        const defaultEffort = supported.find((option) => option.reasoningEffort === entry.defaultReasoningEffort)?.reasoningEffort
+        models.set(entry.model, {
+          model: entry.model,
+          displayName: typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName : entry.model,
+          description: typeof entry.description === 'string' ? entry.description : undefined,
+          isDefault: entry.isDefault === true,
+          ...(supported.length ? { supportedReasoningEfforts: supported } : {}),
+          ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
+        })
+      }
+      cursor = typeof result.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined
+      if (cursor) {
+        if (cursors.has(cursor) || cursors.size >= 4) throw new CodexAdapterError('protocol', 'Codex model catalog pagination did not finish')
+        cursors.add(cursor)
+      }
+    } while (cursor)
+    return [...models.values()]
   }
 
   async openThread(turn: CodingTurn): Promise<string> {
@@ -304,7 +357,7 @@ class CodexRpcClient {
     return threadId
   }
 
-  private async startupRequest(turn: CodingTurn, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+  private async startupRequest(turn: Pick<CodingTurn, 'signal'>, method: string, params: unknown, timeoutMs: number): Promise<unknown> {
     const onAbort = () => this.fail(new CodexAdapterError('aborted', 'Codex ' + this.phase + ' cancelled: ' + abortMessage(turn.signal)))
     turn.signal.addEventListener('abort', onAbort, { once: true })
     try {
@@ -337,6 +390,8 @@ class CodexRpcClient {
     try {
       const result = await this.request('turn/start', {
       threadId: nativeId,
+      model: turn.model,
+      effort: turn.codexReasoningEffort,
       cwd: turn.cwd,
       approvalPolicy: 'never',
       sandboxPolicy: { type: 'dangerFullAccess' },

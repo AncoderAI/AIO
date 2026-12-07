@@ -140,4 +140,55 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     await act(async () => confirm('route-b'))
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ model: 'magpie/route-b' }), expect.any(Function))
   })
+
+  it('submits the selected Codex model and reasoning effort on the active tab only', async () => {
+    const cwd = 'C:\\repo'
+    const listCodexModels = vi.fn(async () => [
+      { model: 'codex-a', displayName: 'Codex A', isDefault: true, defaultReasoningEffort: 'low',
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+      { model: 'codex-b', displayName: 'Codex B', isDefault: false, defaultReasoningEffort: 'medium',
+        supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+    ])
+    const run = vi.fn(async (_options: HeadlessStartOptions) => ({
+      id: 'codex-job',
+      result: Promise.resolve({ id: 'codex-job', pluginId: 'codex', status: 'completed', text: 'done' }),
+      cancel: async () => true,
+    }))
+    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { listCodexModels, run } } })
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      ref={ref} projectId="project" cwd={cwd} nonGitProject defaultProvider="omp"
+      legacy={(_visible, controls) => controls}
+    /></I18nProvider>))
+    const picker = () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-codex-model-picker"] button')!
+    const effortPicker = () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-codex-effort-picker"] button')!
+    act(() => ref.current?.openTab('codex'))
+    await act(async () => picker().click())
+    expect(listCodexModels).toHaveBeenCalledWith(cwd)
+    const option = [...activePage().querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((entry) => entry.textContent?.includes('Codex B'))!
+    act(() => option.click())
+    expect(picker().textContent).toContain('Codex B')
+    expect(effortPicker().textContent).toContain('Medium')
+    act(() => effortPicker().click())
+    const efforts = [...activePage().querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+    expect(efforts.map((entry) => entry.textContent)).toEqual(['Medium', 'High'])
+    act(() => efforts[1].click())
+
+    const input = activePage().querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'run in Codex B')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.form!.requestSubmit()
+    })
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ pluginId: 'codex', model: 'codex-b', codexReasoningEffort: 'high' }), expect.any(Function))
+    act(() => ref.current?.openTab('codex'))
+    expect(picker().textContent).toContain('Use Codex default')
+    expect(effortPicker().disabled).toBe(true)
+    act(() => container.querySelector<HTMLButtonElement>('[role="tab"][aria-label="Codex 1"]')!.click())
+    expect(picker().textContent).toContain('Codex B')
+    expect(effortPicker().textContent).toContain('High')
+    await act(async () => picker().click())
+    const firstModel = [...activePage().querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((entry) => entry.textContent?.includes('Codex A'))!
+    act(() => firstModel.click())
+    expect(effortPicker().textContent).toContain('Low')
+  })
 })

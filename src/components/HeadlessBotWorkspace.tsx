@@ -132,6 +132,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   sourceBranch?: string
   choice: BotChoice | 'grok-build' | 'pi'
   model?: string
+  codexReasoningEffort?: string
   resolveModelRoute?(provider: HeadlessProvider, fallback?: string): Promise<string | undefined>
   role?: 'bot' | 'ordinary'
   botPicker?: ReactNode
@@ -157,6 +158,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   sourceBranch,
   choice,
   model,
+  codexReasoningEffort,
   resolveModelRoute,
   role = 'ordinary',
   botPicker,
@@ -464,6 +466,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         cwd,
         prompt,
         ...(route ? { model: choice === 'omp' ? `magpie/${route}` : route } : {}),
+        ...(choice === 'codex' && codexReasoningEffort ? { codexReasoningEffort } : {}),
         resume: scope?.resume,
         ...(role === 'bot' ? { role: 'bot' } : {}),
         ...(conversationId ? { botConversationId: conversationId } : {}),

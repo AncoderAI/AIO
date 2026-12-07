@@ -886,14 +886,23 @@ export interface CodingCliPluginStatus {
   executableSource?: 'configured' | 'environment' | 'path' | 'windows-path' | 'native' | 'winget' | 'npm'
 }
 
+export interface CodexHeadlessModel {
+  model: string
+  displayName: string
+  description?: string
+  isDefault: boolean
+  defaultReasoningEffort?: string
+  supportedReasoningEfforts?: { reasoningEffort: string; description?: string }[]
+}
+
 export interface HeadlessStartOptions {
   pluginId: HeadlessProvider
   projectId: string
   cwd: string
   prompt: string
   images?: PromptImage[]
-  /** Kept for the headless service contract; the workbench no longer selects a model. */
   model?: string
+  codexReasoningEffort?: string
   resume?: string
   role?: 'bot'
   /** Stable owner for child tasks delegated by a Bot across headless turns. */
@@ -1116,6 +1125,7 @@ export interface PrimeWorkApi {
   }
   headless?: {
     run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void): Promise<HeadlessTask>
+    listCodexModels?(cwd: string): Promise<CodexHeadlessModel[]>
     start(options: HeadlessStartOptions): Promise<HeadlessJob>
     get(id: string): Promise<HeadlessJob>
     cancel(id: string): Promise<boolean>

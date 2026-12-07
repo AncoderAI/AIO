@@ -1,4 +1,4 @@
-import { Bot, SquareTerminal, X } from 'lucide-react'
+import { Bot, BrainCircuit, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
 import { forwardRef, useCallback, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
@@ -7,7 +7,7 @@ import { useI18n } from '@/lib/i18n'
 import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
-import type { CodingCliPluginStatus, HeadlessProvider, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
+import type { CodexHeadlessModel, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
 interface HeadlessWorkspaceTab {
@@ -24,6 +24,8 @@ interface HeadlessWorkspaceTab {
   ordinal: number
   running: boolean
   runningModelRoute?: string
+  codexModel?: string
+  codexReasoningEffort?: string
   initialSession?: HeadlessSession
   resume?: string
   branch?: string
@@ -34,6 +36,8 @@ interface HeadlessWorkspaceTab {
 interface TabScope {
   tabs: HeadlessWorkspaceTab[]
   activeId: string
+  codexModel?: string
+  codexReasoningEffort?: string
 }
 
 interface TabPreparation {
@@ -55,6 +59,10 @@ export interface HeadlessWorkspaceTabsHandle {
 
 const LEGACY_ID = 'conversation'
 const PROVIDER_NAMES: Record<HeadlessProvider, string> = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' }
+const EFFORT_LABELS: Record<string, [string, string]> = {
+  none: ['关闭', 'None'], minimal: ['极低', 'Minimal'], low: ['低', 'Low'], medium: ['中', 'Medium'],
+  high: ['高', 'High'], xhigh: ['超高', 'Extra high'], max: ['最高', 'Max'], ultra: ['极限', 'Ultra'],
+}
 
 function scopeKey(projectId?: string, cwd?: string): string | undefined {
   return projectId && cwd ? `${projectId}\0${cwd}` : undefined
@@ -67,7 +75,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   nonGitProject?: boolean
   defaultProvider?: TerminalAgent
   cliPlugins?: CodingCliPluginStatus[]
-  legacy(visible: boolean, controls: ReactNode): ReactNode
+  legacy(visible: boolean, controls: ReactNode, codexModel?: string, codexReasoningEffort?: string): ReactNode
   legacyTitle?: string
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
   getModelRoute?(provider: HeadlessProvider): string | undefined
@@ -83,6 +91,20 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const cliFrequency = useChoiceFrequency('headless-cli')
   const botFrequency = useChoiceFrequency('headless-bot')
   const [scopes, setScopes] = useState<Record<string, TabScope>>({})
+  const [codexCatalogs, setCodexCatalogs] = useState<Record<string, { models: CodexHeadlessModel[]; loading?: boolean; error?: boolean }>>({})
+  const codexCatalogRequests = useRef(new Set<string>())
+  const readCodexModels = (projectRoot: string) => {
+    const list = window.prime?.headless?.listCodexModels
+    if (!list || codexCatalogRequests.current.has(projectRoot)) return
+    codexCatalogRequests.current.add(projectRoot)
+    setCodexCatalogs((current) => ({ ...current, [projectRoot]: { models: current[projectRoot]?.models ?? [], loading: true } }))
+    void list(projectRoot).then((models) => {
+      setCodexCatalogs((current) => ({ ...current, [projectRoot]: { models } }))
+    }).catch((error) => {
+      setCodexCatalogs((current) => ({ ...current, [projectRoot]: { models: current[projectRoot]?.models ?? [], error: true } }))
+      onError?.(error)
+    }).finally(() => { codexCatalogRequests.current.delete(projectRoot) })
+  }
   const sequence = useRef(0)
   const preparations = useRef(new Map<string, TabPreparation>())
   const workspaceRefs = useRef(new Map<string, HeadlessBotWorkspaceHandle>())
@@ -172,7 +194,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         ordinal,
         running: false,
       }
-      return { ...current, [key]: { tabs: [...scope.tabs, tab], activeId: tab.id } }
+      return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
     if (preparing) {
       const entry = { scope: key, root: cwd, provider, role, generation: 0, idle: false, submitted: false }
@@ -209,7 +231,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         initialSession: session,
         resume: session.resume,
       }
-      return { ...current, [key]: { tabs: [...scope.tabs, tab], activeId: tab.id } }
+      return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
   }, [getModelRoute])
 
@@ -283,12 +305,72 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const creationMenus = (tab?: HeadlessWorkspaceTab) => {
     const provider = tab?.role === 'bot' ? tab.companionProvider ?? defaultProvider : tab?.provider ?? defaultProvider
     const bot = tab?.role === 'bot' ? tab.provider : undefined
+    const codexPicker = (role: 'ordinary' | 'bot') => {
+      const projectRoot = tab?.sourceCwd ?? cwd
+      const key = tab ? scopeKey(tab.ownerProjectId, tab.sourceCwd) : currentScope
+      const catalog = projectRoot ? codexCatalogs[projectRoot] : undefined
+      const models = catalog?.models ?? []
+      const value = (tab ? tab.codexModel : visibleScope.codexModel) ?? ''
+      const effort = tab ? tab.codexReasoningEffort : visibleScope.codexReasoningEffort
+      const selectedModel = models.find((entry) => entry.model === value)
+      const effortOptions = selectedModel?.supportedReasoningEfforts ?? []
+      const name = (model: string) => models.find((entry) => entry.model === model)?.displayName ?? model
+      const chinese = locale === 'zh-CN'
+      const effortLabel = (item: string) => EFFORT_LABELS[item]?.[chinese ? 0 : 1] ?? item
+      const selectedEffort = effort ?? selectedModel?.defaultReasoningEffort
+      const saveModel = (codexModel: string, codexReasoningEffort?: string) => {
+        if (!key) return
+        if (tab) updateTab(key, tab.id, { codexModel, codexReasoningEffort })
+        else setScopes((current) => ({
+          ...current,
+          [key]: { ...(current[key] ?? { tabs: [], activeId: LEGACY_ID }), codexModel, codexReasoningEffort },
+        }))
+      }
+      const defaultLabel = chinese ? '沿用 Codex 默认模型' : 'Use Codex default'
+      const catalogStatus = catalog?.loading ? (chinese ? '正在加载模型…' : 'Loading models…')
+        : catalog?.error ? (chinese ? '加载失败，重新打开可重试' : 'Loading failed. Reopen to retry')
+          : (chinese ? '没有可用模型' : 'No models available')
+      const options = models.map((model) => ({
+        value: model.model,
+        label: model.displayName,
+        hint: model.isDefault ? (chinese ? 'Codex 推荐默认模型' : 'Codex recommended default') : model.description ?? model.model,
+      }))
+      const running = tab?.running ? tab.runningModelRoute : undefined
+      const selectedLabel = value ? name(value) : defaultLabel
+      return <><div data-testid="headless-codex-model-picker"><MenuSelect compact
+        label={role === 'bot' ? (chinese ? 'Codex Bot 模型' : 'Codex Bot model') : (chinese ? 'Codex 模型' : 'Codex model')}
+        icon={<BrainCircuit size={13} />} value={value}
+        valueLabel={tab?.running && (running ?? '') !== value ? (chinese ? `下一轮：${selectedLabel}` : `Next turn: ${selectedLabel}`) : selectedLabel}
+        disabled={!key || !projectRoot || !window.prime?.headless?.listCodexModels}
+        groups={[{ key: 'models', options: options.length ? options : [{ value: '', label: catalogStatus, disabled: true }] }]}
+        searchPlaceholder={chinese ? '搜索 Codex 模型…' : 'Search Codex models…'}
+        emptySearchLabel={chinese ? '没有匹配模型' : 'No matching models'}
+        onOpen={() => { if (projectRoot) readCodexModels(projectRoot) }}
+        onChange={(model) => {
+          const next = models.find((entry) => entry.model === model)
+          const nextEffort = next?.supportedReasoningEfforts?.some((item) => item.reasoningEffort === effort)
+            ? effort : next?.defaultReasoningEffort
+          saveModel(model, nextEffort)
+        }}
+      /></div>
+        <div data-testid="headless-codex-effort-picker"><MenuSelect compact
+          label={chinese ? 'Codex 思考强度' : 'Codex reasoning effort'}
+          icon={<SlidersHorizontal size={13} />}
+          value={selectedEffort ?? ''}
+          valueLabel={selectedEffort ? effortLabel(selectedEffort) : (chinese ? '思考强度' : 'Reasoning')}
+          disabled={!key || !effortOptions.length}
+          groups={[{ key: 'effort', options: effortOptions.map((item) => ({
+            value: item.reasoningEffort, label: effortLabel(item.reasoningEffort), hint: item.description,
+          })) }]}
+          onChange={(nextEffort) => saveModel(value, nextEffort)}
+        /></div></>
+    }
     return <div className="headless-workspace-tabs__menus">
       <div data-testid="headless-new-runtime"><MenuSelect compact label={copy.ordinary} icon={<SquareTerminal size={13} />}
         value={provider ?? ''} valueLabel={provider ? PROVIDER_NAMES[provider] : '—'}
         disabled={!currentScope} groups={[{ key: 'runtime', options: cliFrequency.rankOptions(menuOptions(false)) }]}
         onChange={(value) => { cliFrequency.countSelection(value); openTab(value as HeadlessProvider) }} /></div>
-      {renderModelPicker?.(provider, 'ordinary', !currentScope, tab && !tab.role && tab.running ? tab.runningModelRoute : undefined, Boolean(tab?.role))}
+      {provider === 'codex' && !tab?.role ? codexPicker('ordinary') : renderModelPicker?.(provider, 'ordinary', !currentScope, tab && !tab.role && tab.running ? tab.runningModelRoute : undefined, Boolean(tab?.role))}
       <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
         value={bot ?? 'none'} valueLabel={t(`bot.option.${bot ?? 'none'}`)}
         disabled={!currentScope} groups={[{ key: 'bot', options: botFrequency.rankOptions([...menuOptions(true), { value: 'none', label: t('bot.option.none') }]) }]}
@@ -300,7 +382,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             select([...visibleScope.tabs].reverse().find((candidate) => candidate.provider === bot && !candidate.role)?.id ?? LEGACY_ID)
           }
         }} /></div>
-      {renderModelPicker?.(bot, 'bot', !currentScope || !bot, tab?.role === 'bot' && tab.running ? tab.runningModelRoute : undefined)}
+      {bot === 'codex' ? codexPicker('bot') : renderModelPicker?.(bot, 'bot', !currentScope || !bot, tab?.role === 'bot' && tab.running ? tab.runningModelRoute : undefined)}
     </div>
   }
 
@@ -319,7 +401,7 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
       </div>
     </header> : null}
     <div className="headless-workspace-tabs__pages">
-      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={visibleScope.activeId !== LEGACY_ID}>{legacy(visibleScope.activeId === LEGACY_ID, creationMenus())}</div>
+      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={visibleScope.activeId !== LEGACY_ID}>{legacy(visibleScope.activeId === LEGACY_ID, creationMenus(), visibleScope.codexModel, visibleScope.codexReasoningEffort)}</div>
       {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} hidden={scope !== currentScope || visibleScope.activeId !== tab.id} key={`${scope}:${tab.id}`}>
         {tab.preparationError && <button className="button button--compact" type="button" onClick={() => {
           const entry = preparations.current.get(tab.id)
@@ -345,7 +427,8 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           sourceCwd={tab.sourceCwd}
           sourceBranch={tab.sourceBranch}
           choice={tab.provider}
-          model={getModelRoute?.(tab.provider)}
+          model={tab.provider === 'codex' ? tab.codexModel : getModelRoute?.(tab.provider)}
+          codexReasoningEffort={tab.codexReasoningEffort}
           resolveModelRoute={resolveModelRoute}
           role={tab.role ?? 'ordinary'}
           botPicker={creationMenus(tab)}

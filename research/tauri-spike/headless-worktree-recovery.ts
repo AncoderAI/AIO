@@ -15,6 +15,7 @@ export interface PendingHeadlessWorktreeTurn {
   botConversationId?: string
   prompt: string
   model?: string
+  codexReasoningEffort?: string
   images?: PromptImage[]
   resume?: string
   createdAt: string
@@ -51,6 +52,7 @@ function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
     botConversationId: typeof value.botConversationId === 'string' ? value.botConversationId : undefined,
     prompt: value.prompt,
     model: typeof value.model === 'string' ? value.model : undefined,
+    codexReasoningEffort: value.pluginId === 'codex' && typeof value.codexReasoningEffort === 'string' ? value.codexReasoningEffort : undefined,
     images,
     resume: typeof value.resume === 'string' ? value.resume : undefined,
     createdAt: value.createdAt,
@@ -112,6 +114,7 @@ export class HeadlessWorktreeRecovery {
       botConversationId: options.botConversationId,
       prompt: options.prompt,
       model: options.model,
+      codexReasoningEffort: options.codexReasoningEffort,
       images: options.images,
       resume: options.resume,
       createdAt: now,

@@ -16,6 +16,23 @@ describe('headless coding CLI service', () => {
     expect(codingCliAdapter('codex').headless).toMatchObject({ transport: 'coding-service', provider: 'codex' })
   })
 
+  it('passes the selected reasoning effort to Codex and rejects it for other providers', async () => {
+    const startCoding = vi.fn(async (): Promise<CodingSession> => ({ ...runningSession(), provider: 'codex' }))
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/codex',
+      startCoding,
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    const request = { projectId: 'project-1', cwd: '/project', prompt: 'task', model: 'codex-b', codexReasoningEffort: 'high' }
+    await expect(service.start({ ...request, pluginId: 'codex' })).resolves.toMatchObject({ pluginId: 'codex' })
+    expect(startCoding).toHaveBeenCalledWith('codex', '/project', 'task', undefined, 'codex-b', undefined, expect.any(Function), undefined, '/bin/codex', 'high')
+    await expect(service.start({ ...request, pluginId: 'claude' })).rejects.toThrow('Invalid Codex reasoning effort')
+  })
+
   it('enforces a configurable active-task limit without consuming history capacity', async () => {
     const service = new HeadlessService({
       maxActiveJobs: 1,

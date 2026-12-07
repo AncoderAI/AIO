@@ -1620,13 +1620,14 @@ export default function App() {
                   renderModelPicker={headlessModelPicker}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
-                  legacy={(visible, controls) => <>
+                  legacy={(visible, controls, codexModel, codexReasoningEffort) => <>
                     {workspace.activeSessionId ? ordinaryConversation(controls) : null}
                     <HeadlessBotWorkspace
                       projectId={activeProject?.id}
                       cwd={activeCwd}
                       choice={defaultWorkspaceCli ?? 'none'}
-                      model={configuredGatewayRoute(defaultWorkspaceCli)}
+                      model={defaultWorkspaceCli === 'codex' ? codexModel : configuredGatewayRoute(defaultWorkspaceCli)}
+                      codexReasoningEffort={codexReasoningEffort}
                       resolveModelRoute={resolveGatewayRoute}
                       showEmpty={false}
                       botPicker={controls}

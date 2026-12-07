@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { applyCodingActivityUpdate } from '../../../src/lib/coding-activities'
 import type { CodingActivity } from '../../../src/types/coding'
-import { CodexAdapterError, createCodexRunner, runCodex } from './codex'
+import { CodexAdapterError, createCodexRunner, listCodexHeadlessModels, runCodex } from './codex'
 import { CodingCliService } from './service'
 
 const fakeServer = [
@@ -25,6 +25,10 @@ const fakeServer = [
   "    if (frame.params.capabilities.experimentalApi !== true) process.exit(9)",
   "    send({ id: frame.id, result: { userAgent: 'fake' } })",
   "  } else if (frame.method === 'initialized') {",
+  "  } else if (frame.method === 'model/list') {",
+  "    appendFileSync('events.log', 'model/list:' + (frame.params.cursor ?? 'first') + '\\n')",
+  "    if (frame.params.cursor) send({ id: frame.id, result: { data: [{ model: 'route-b', displayName: 'Route B', defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high', description: 'More reasoning' }] }], nextCursor: null } })",
+  "    else send({ id: frame.id, result: { data: [{ model: 'route-a', displayName: 'Route A', isDefault: true }, { model: 'hidden', hidden: true }], nextCursor: 'second' } })",
   "  } else if (frame.method === 'thread/start') {",
   "    appendFileSync('events.log', 'thread/start\n')",
   "    if (frame.params.model) appendFileSync('events.log', 'model:' + frame.params.model + '\n')",
@@ -36,6 +40,7 @@ const fakeServer = [
   "    send({ id: frame.id, result: { thread: { id: frame.params.threadId } } })",
   "  } else if (frame.method === 'turn/start') {",
   "    appendFileSync('events.log', 'turn/start\n')",
+  "    if (frame.params.model) appendFileSync('turn-models.log', frame.params.threadId + ':' + frame.params.model + ':' + (frame.params.effort ?? 'default') + '\\n')",
   "    prompt = frame.params.input[0].text",
   "    if (prompt === 'image-input' && (frame.params.input[1]?.type !== 'image' || frame.params.input[1]?.url !== 'data:image/png;base64,iVBORw0KGgo=')) process.exit(18)",
   "    threadId = frame.params.threadId",
@@ -105,6 +110,7 @@ afterEach(async () => {
   for (const cwd of fixtureDirectories.splice(0)) {
     await rm(join(cwd, 'app-server'), { force: true })
     await rm(join(cwd, 'events.log'), { force: true })
+    await rm(join(cwd, 'turn-models.log'), { force: true })
     await rm(join(cwd, 'coding-sessions.json'), { force: true })
     await rmdir(cwd)
   }
@@ -277,21 +283,34 @@ describe('Codex app-server adapter', () => {
     const launches: unknown[] = []
     const runner = createCodexRunner({ idleMs: 60_000, onLaunch: (launch) => { launches.push(launch) } })
     const first = await runner.run({
-      executable, cwd, prompt: 'normal',
+      executable, cwd, prompt: 'normal', model: 'route-a', codexReasoningEffort: 'low',
       signal: new AbortController().signal, onDelta: () => undefined,
     })
     const deltas: string[] = []
     const second = await runner.run({
-      executable, cwd, prompt: 'completed-only', nativeId: first.nativeId,
+      executable, cwd, prompt: 'completed-only', nativeId: first.nativeId, model: 'route-b', codexReasoningEffort: 'high',
       signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta),
     })
     expect(second).toEqual({ nativeId: first.nativeId, text: 'only final', finalText: 'only final' })
     expect(deltas).toEqual(['only final'])
     expect((await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')).toEqual([
-      'initialize', 'thread/start', 'turn/start', 'turn/start',
+      'initialize', 'thread/start', 'model:route-a', 'turn/start', 'turn/start',
     ])
     expect(launches).toEqual([{ agent: 'codex', cwd }])
+    expect((await readFile(join(cwd, 'turn-models.log'), 'utf8')).trim().split('\n')).toEqual([
+      `${first.nativeId}:route-a:low`, `${first.nativeId}:route-b:high`,
+    ])
     await runner.close()
+  })
+
+  it('lists visible Codex models over all catalog pages without opening a thread', async () => {
+    const { cwd, executable } = await fixture()
+    await expect(listCodexHeadlessModels(executable, cwd)).resolves.toMatchObject([
+      { model: 'route-a', displayName: 'Route A', isDefault: true },
+      { model: 'route-b', displayName: 'Route B', isDefault: false, defaultReasoningEffort: 'high',
+        supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high', description: 'More reasoning' }] },
+    ])
+    expect(await readFile(join(cwd, 'events.log'), 'utf8')).toBe('initialize\nmodel/list:first\nmodel/list:second\n')
   })
 
   it('delivers every visible assistant message while excluding reasoning internals', async () => {

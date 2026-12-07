@@ -31,7 +31,7 @@ import { CodingCliLaunchLedger } from './coding/launch-ledger'
 import type { CodingCliLaunchObserver } from './coding/types'
 import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
-import { HeadlessService } from './headless-service'
+import { HeadlessService, parseCodexReasoningEffort } from './headless-service'
 import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
@@ -597,6 +597,16 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'coding-plugins:set-executable':
       return context.codingPlugins.setExecutable(first, second)
+    case 'headless:list-codex-models': {
+      const cwd = await authorizedCwd(context, requireString(first, 'cwd', { min: 1, max: 4096 }))
+      if (context.smoke && !context.liveCli) return [{
+        model: 'codex-smoke-model', displayName: 'Codex smoke model', isDefault: true,
+        defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }],
+      }]
+      const executable = await context.codingPlugins.requireReady('codex')
+      const { listCodexHeadlessModels } = await import('./cli-plugins/codex/coding')
+      return listCodexHeadlessModels(executable, cwd)
+    }
     case 'headless:start': {
       if (!isRecord(first)) throw new TypeError('Headless options must be an object')
       const projectId = requireId(first.projectId, 'project id')
@@ -609,6 +619,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         prompt: requireString(first.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
         images: validatePromptImages(first.images),
         ...(first.model !== undefined ? { model: requireString(first.model, 'model', { min: 1, max: 256, trim: true }) } : {}),
+        codexReasoningEffort: parseCodexReasoningEffort(first.pluginId, first.codexReasoningEffort),
         resume: first.resume === undefined ? undefined : requireString(first.resume, 'resume token', { min: 1, max: 4096 }),
         role: first.role === undefined ? undefined : first.role === 'bot' ? 'bot' as const : (() => { throw new TypeError('Invalid headless role') })(),
         botConversationId: first.botConversationId === undefined ? undefined : requireId(first.botConversationId, 'Bot conversation id'),
@@ -1199,12 +1210,12 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     maxActiveJobs: () => store.getSettings().headlessMaxActiveJobs,
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => id === 'grok-build' ? grokBuild.requireReady() : codingPlugins.requireReady(id),
-    startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable) => {
+    startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable, codexReasoningEffort) => {
       return coding.send(
         { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
         onAdmitted,
         executable,
-        { environment, role: environment ? 'bot' : undefined,
+        { environment, role: environment ? 'bot' : undefined, codexReasoningEffort,
           ...(pluginId === 'pi' ? { run: runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
             await grokBuild.requireReady()
             return grokBuild.provider.run(turn)
@@ -1492,7 +1503,8 @@ After context compaction or a restart, use task-list --json to find your existin
         } else {
           const options = {
             pluginId: pending.pluginId, projectId: pending.projectId, cwd: pending.cwd,
-            prompt: pending.prompt, model: pending.model, images: pending.images, resume: pending.resume, role: pending.role,
+            prompt: pending.prompt, model: pending.model, codexReasoningEffort: pending.codexReasoningEffort,
+            images: pending.images, resume: pending.resume, role: pending.role,
             botConversationId: pending.botConversationId,
           }
           context.recoveringHeadlessProjects.add(pending.projectId)
@@ -1523,7 +1535,7 @@ After context compaction or a restart, use task-list --json to find your existin
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read', 'plugins:list', 'plugins:refresh', 'plugins:read-skill-document',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'gateway:trace', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
-    'headless:list-sessions', 'headless:read-session', 'terminal:switch-model',
+    'headless:list-sessions', 'headless:read-session', 'headless:list-codex-models', 'terminal:switch-model',
   ])
   // Panel reads must not queue behind checkout or agent startup.
   const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory',
