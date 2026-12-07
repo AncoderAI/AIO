@@ -3,10 +3,14 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { Readable } from 'node:stream'
 import { expect, it } from 'vitest'
 import { GatewayAgentConfig } from '../../research/tauri-spike/gateway-agent-config'
 import { OmpTerminalModelSwitch } from '../../research/tauri-spike/omp-terminal-model-switch'
 import { detectPi, piAdapter, runPi } from '../../research/tauri-spike/cli-plugins/pi/adapter'
+import { createBotClient, runBotCli } from '../../research/tauri-spike/bot-cli'
+import { BotControlService } from '../../research/tauri-spike/bot-control'
+import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/named-bot-tasks'
 import { TerminalService, type TerminalOwner } from '../../electron/main/terminal'
 import type { LlmGatewayConfig, LlmGatewayStatus } from '../../src/types/api'
 
@@ -92,6 +96,51 @@ it.runIf(process.env.AIO_RUN_PI_GATEWAY === '1')('uses PI gateway models in RPC 
     })
     expect(nextTurn.nativeId).toBe(firstTurn.nativeId)
     expect([...new Set(requested)]).toEqual(['pi-route-b'])
+
+    const resumeIds: string[] = []
+    const runNamedPi: NamedBotTaskRunner = async (turn) => {
+      const result = await runPi({
+        executable, cwd: turn.cwd, prompt: turn.prompt, model: turn.model,
+        nativeId: turn.resume, environment: { ...turn.environment, ...env }, signal: turn.signal, onDelta: () => undefined,
+      })
+      resumeIds.push(result.nativeId)
+      return { text: result.text, resume: result.nativeId }
+    }
+    const unused: NamedBotTaskRunner = async () => { throw new Error('Unexpected runner') }
+    const makeBot = async () => {
+      const tasks = new NamedBotTaskService(join(root, 'tasks.json'), {
+        omp: unused, codex: unused, claude: unused, 'grok-build': unused, pi: runNamedPi,
+      })
+      const control = new BotControlService({
+        create: async () => { throw new Error('Unexpected interactive terminal') },
+        submit: async () => { throw new Error('Unexpected interactive input') },
+        kill: async () => false,
+      }, {
+        directory: root, createWorkspace: async () => { throw new Error('Unexpected worktree') }, namedTasks: tasks,
+        catalog: {
+          listAgents: async () => [{ id: 'pi', label: 'PI', ready: true }],
+          listModels: async () => [{ id: 'magpie/pi-route-a', label: 'Route A' }],
+        },
+      })
+      const { env: botEnv } = await control.prepare(root, undefined, 'pi-fixture')
+      return { control, bot: createBotClient(botEnv), env: botEnv }
+    }
+    requested.length = 0
+    const firstBot = await makeBot()
+    try {
+      const plan = { tasks: [{ task: 'inspect', agent: 'pi', prompt: 'verify PI named first', model: 'magpie/pi-route-a' }] }
+      const receipt = await runBotCli(['task-plan', '--stdin', '--json'], firstBot.env, Readable.from([JSON.stringify(plan)]))
+      expect(JSON.parse(receipt)).toMatchObject({ status: 'started', tasks: [{ task: 'inspect', model: 'magpie/pi-route-a' }] })
+      const result = await runBotCli(['task-wait', 'inspect', '--json'], firstBot.env)
+      expect(JSON.parse(result)).toMatchObject({ status: 'idle', lastResult: 'fixture reply', generation: 1 })
+    } finally { await firstBot.control.stop() }
+    const restoredBot = await makeBot()
+    try {
+      await expect(restoredBot.bot.continueTask('inspect', 'verify PI named second'))
+        .resolves.toMatchObject({ status: 'idle', lastResult: 'fixture reply', generation: 2, model: 'magpie/pi-route-a' })
+    } finally { await restoredBot.control.stop() }
+    expect(resumeIds).toEqual([expect.any(String), resumeIds[0]])
+    expect([...new Set(requested)]).toEqual(['pi-route-a'])
   } catch (error) {
     throw new Error(String(error) + '\n' + output)
   } finally {
@@ -102,4 +151,4 @@ it.runIf(process.env.AIO_RUN_PI_GATEWAY === '1')('uses PI gateway models in RPC 
     await gateway.restore('pi').catch(() => undefined)
     await rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }).catch(() => undefined)
   }
-}, 45_000)
+}, 60_000)

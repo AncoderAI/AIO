@@ -7,7 +7,8 @@ import { useI18n } from '@/lib/i18n'
 import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
-import type { CodexHeadlessModel, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
+import { useModelCatalog } from '@/hooks/useModelCatalog'
+import type { CodingCliPluginStatus, HeadlessProvider, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
 interface HeadlessWorkspaceTab {
@@ -26,6 +27,7 @@ interface HeadlessWorkspaceTab {
   runningModelRoute?: string
   codexModel?: string
   codexReasoningEffort?: string
+  grokBuildModel?: string
   initialSession?: HeadlessSession
   resume?: string
   branch?: string
@@ -91,20 +93,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const cliFrequency = useChoiceFrequency('headless-cli')
   const botFrequency = useChoiceFrequency('headless-bot')
   const [scopes, setScopes] = useState<Record<string, TabScope>>({})
-  const [codexCatalogs, setCodexCatalogs] = useState<Record<string, { models: CodexHeadlessModel[]; loading?: boolean; error?: boolean }>>({})
-  const codexCatalogRequests = useRef(new Set<string>())
-  const readCodexModels = (projectRoot: string) => {
-    const list = window.prime?.headless?.listCodexModels
-    if (!list || codexCatalogRequests.current.has(projectRoot)) return
-    codexCatalogRequests.current.add(projectRoot)
-    setCodexCatalogs((current) => ({ ...current, [projectRoot]: { models: current[projectRoot]?.models ?? [], loading: true } }))
-    void list(projectRoot).then((models) => {
-      setCodexCatalogs((current) => ({ ...current, [projectRoot]: { models } }))
-    }).catch((error) => {
-      setCodexCatalogs((current) => ({ ...current, [projectRoot]: { models: current[projectRoot]?.models ?? [], error: true } }))
-      onError?.(error)
-    }).finally(() => { codexCatalogRequests.current.delete(projectRoot) })
-  }
+  const grokCatalog = useModelCatalog('aio.grok-build.models.v1', grokBuildReady ? grokBuild.email ?? '' : undefined,
+    () => window.prime?.grokBuild?.listModels?.() ?? Promise.resolve([]))
+  const codexCatalog = useModelCatalog('aio.codex.models.v1', cwd,
+    (projectRoot) => window.prime?.headless?.listCodexModels?.(projectRoot) ?? Promise.resolve([]))
   const sequence = useRef(0)
   const preparations = useRef(new Map<string, TabPreparation>())
   const workspaceRefs = useRef(new Map<string, HeadlessBotWorkspaceHandle>())
@@ -305,10 +297,32 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const creationMenus = (tab?: HeadlessWorkspaceTab) => {
     const provider = tab?.role === 'bot' ? tab.companionProvider ?? defaultProvider : tab?.provider ?? defaultProvider
     const bot = tab?.role === 'bot' ? tab.provider : undefined
+    const grokPicker = (tab: HeadlessWorkspaceTab) => {
+      const key = scopeKey(tab.ownerProjectId, tab.sourceCwd)
+      const value = tab.grokBuildModel ?? ''
+      const chinese = locale === 'zh-CN'
+      const defaultLabel = chinese ? 'AIO 默认模型' : 'AIO default model'
+      const selected = value ? grokCatalog.models.find(({ id }) => id === value)?.displayName ?? value : defaultLabel
+      const status = grokCatalog.loading ? (chinese ? '正在加载模型…' : 'Loading models…')
+        : grokCatalog.error ? (chinese ? '加载失败，重新打开可重试' : 'Loading failed. Reopen to retry')
+          : (chinese ? '没有可用模型' : 'No models available')
+      const options = grokCatalog.models.map(({ id, displayName, description }) => ({ value: id, label: displayName || id, hint: description ?? id }))
+      return <div data-testid="headless-grok-build-model-picker"><MenuSelect compact
+        label={tab.role === 'bot' ? (chinese ? 'Grok Build Bot 模型' : 'Grok Build Bot model') : (chinese ? 'Grok Build 模型' : 'Grok Build model')}
+        icon={<BrainCircuit size={13} />} value={value}
+        valueLabel={tab.running && (tab.runningModelRoute ?? '') !== value ? (chinese ? `下一轮：${selected}` : `Next turn: ${selected}`) : selected}
+        disabled={!key || !grokBuildReady || !window.prime?.grokBuild?.listModels}
+        groups={[{ key: 'models', options: [{ value: '', label: defaultLabel }, ...(options.length ? options : [{ value: 'status', label: status, disabled: true }])] }]}
+        searchPlaceholder={chinese ? '搜索 Grok Build 模型…' : 'Search Grok Build models…'}
+        emptySearchLabel={chinese ? '没有匹配模型' : 'No matching models'}
+        onOpen={grokCatalog.refreshIfStale}
+        onChange={(model) => { if (key) updateTab(key, tab.id, { grokBuildModel: model || undefined }) }}
+      /></div>
+    }
     const codexPicker = (role: 'ordinary' | 'bot') => {
       const projectRoot = tab?.sourceCwd ?? cwd
       const key = tab ? scopeKey(tab.ownerProjectId, tab.sourceCwd) : currentScope
-      const catalog = projectRoot ? codexCatalogs[projectRoot] : undefined
+      const catalog = codexCatalog
       const models = catalog?.models ?? []
       const value = (tab ? tab.codexModel : visibleScope.codexModel) ?? ''
       const effort = tab ? tab.codexReasoningEffort : visibleScope.codexReasoningEffort
@@ -345,7 +359,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         groups={[{ key: 'models', options: options.length ? options : [{ value: '', label: catalogStatus, disabled: true }] }]}
         searchPlaceholder={chinese ? '搜索 Codex 模型…' : 'Search Codex models…'}
         emptySearchLabel={chinese ? '没有匹配模型' : 'No matching models'}
-        onOpen={() => { if (projectRoot) readCodexModels(projectRoot) }}
+        onOpen={catalog.refreshIfStale}
         onChange={(model) => {
           const next = models.find((entry) => entry.model === model)
           const nextEffort = next?.supportedReasoningEfforts?.some((item) => item.reasoningEffort === effort)
@@ -370,7 +384,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         value={provider ?? ''} valueLabel={provider ? PROVIDER_NAMES[provider] : '—'}
         disabled={!currentScope} groups={[{ key: 'runtime', options: cliFrequency.rankOptions(menuOptions(false)) }]}
         onChange={(value) => { cliFrequency.countSelection(value); openTab(value as HeadlessProvider) }} /></div>
-      {provider === 'codex' && !tab?.role ? codexPicker('ordinary') : renderModelPicker?.(provider, 'ordinary', !currentScope, tab && !tab.role && tab.running ? tab.runningModelRoute : undefined, Boolean(tab?.role))}
+      {tab?.provider === 'grok-build' && !tab.role ? grokPicker(tab)
+        : provider === 'codex' && !tab?.role ? codexPicker('ordinary') : renderModelPicker?.(provider, 'ordinary', !currentScope, tab && !tab.role && tab.running ? tab.runningModelRoute : undefined, Boolean(tab?.role))}
       <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
         value={bot ?? 'none'} valueLabel={t(`bot.option.${bot ?? 'none'}`)}
         disabled={!currentScope} groups={[{ key: 'bot', options: botFrequency.rankOptions([...menuOptions(true), { value: 'none', label: t('bot.option.none') }]) }]}
@@ -382,7 +397,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             select([...visibleScope.tabs].reverse().find((candidate) => candidate.provider === bot && !candidate.role)?.id ?? LEGACY_ID)
           }
         }} /></div>
-      {bot === 'codex' ? codexPicker('bot') : renderModelPicker?.(bot, 'bot', !currentScope || !bot, tab?.role === 'bot' && tab.running ? tab.runningModelRoute : undefined)}
+      {bot === 'grok-build' && tab ? grokPicker(tab)
+        : bot === 'codex' ? codexPicker('bot') : renderModelPicker?.(bot, 'bot', !currentScope || !bot, tab?.role === 'bot' && tab.running ? tab.runningModelRoute : undefined)}
     </div>
   }
 
@@ -427,7 +443,8 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           sourceCwd={tab.sourceCwd}
           sourceBranch={tab.sourceBranch}
           choice={tab.provider}
-          model={tab.provider === 'codex' ? tab.codexModel : getModelRoute?.(tab.provider)}
+          model={tab.provider === 'grok-build' ? tab.grokBuildModel
+            : tab.provider === 'codex' ? tab.codexModel : getModelRoute?.(tab.provider)}
           codexReasoningEffort={tab.codexReasoningEffort}
           resolveModelRoute={resolveModelRoute}
           role={tab.role ?? 'ordinary'}

@@ -26,9 +26,14 @@ describe('Grok Build in AIO', () => {
     })
     const openExternal = vi.fn(async () => true)
     const createAgentWorktree = vi.fn()
+    const listModels = vi.fn(async () => [{ id: 'model-a', displayName: 'Fixture A' }, { id: 'model-b', displayName: 'Fixture B' }])
+    const run = vi.fn(async () => ({
+      id: 'job', cancel: async () => true,
+      result: Promise.resolve({ id: 'job', pluginId: 'grok-build', status: 'completed', text: 'done' }),
+    }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { grokBuild: { status, login }, app: { openExternal }, projects: { createAgentWorktree } },
+      value: { grokBuild: { status, login, listModels }, headless: { run }, app: { openExternal }, projects: { createAgentWorktree } },
     })
     const container = document.body.appendChild(document.createElement('div'))
     const root = createRoot(container)
@@ -68,7 +73,55 @@ describe('Grok Build in AIO', () => {
       await act(async () => { menuItem()!.click() })
       expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain('Grok Build')
       expect(createAgentWorktree).not.toHaveBeenCalled()
+      expect(listModels).not.toHaveBeenCalled()
+
+      const activePage = '[data-headless-tab]:not([hidden])'
+      const picker = `${activePage} [data-testid="headless-grok-build-model-picker"] button`
+      await click(picker)
+      expect(listModels).toHaveBeenCalledOnce()
+      const chooseModel = async (name: string) => {
+        const item = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+          .find((button) => button.textContent?.includes(name))
+        expect(item).toBeDefined()
+        await act(async () => item!.click())
+      }
+      await chooseModel('Fixture A')
+      const input = container.querySelector<HTMLTextAreaElement>(`${activePage} [data-testid="headless-bot-input"]`)!
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'model selection test')
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await act(async () => input.form!.requestSubmit())
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ pluginId: 'grok-build', model: 'model-a' }), expect.any(Function))
+      await click('[role="tab"][aria-label^="Grok Build Bot"]')
+      expect(container.querySelector(picker)?.textContent).toContain('AIO default model')
+      await click(picker)
+      await chooseModel('Fixture B')
+      expect(container.querySelector(picker)?.textContent).toContain('Fixture B')
+      await click('[role="tab"][aria-label^="Grok Build 1"]')
+      expect(container.querySelector(picker)?.textContent).toContain('Fixture A')
+      expect(listModels).toHaveBeenCalledOnce()
+
+      // Simulate reopening the workspace with a stale cache and a pending SDK refresh.
+      const cachedAt = Date.now()
+      vi.spyOn(Date, 'now').mockReturnValue(cachedAt + 6 * 60_000)
+      let completeRefresh!: (models: { id: string; displayName: string }[]) => void
+      listModels.mockImplementationOnce(() => new Promise((resolve) => { completeRefresh = resolve }))
+      await act(async () => root.render(<I18nProvider preference="en">
+        <HeadlessWorkspaceTabs key="reopened" projectId="project" cwd="C:\repo" legacy={(_visible, controls) => controls} />
+      </I18nProvider>))
+      expect(listModels).toHaveBeenCalledOnce()
+      await click('[data-testid="headless-new-runtime"] button')
+      await act(async () => { menuItem()!.click() })
+      const openedAt = performance.now()
+      await click(picker)
+      expect(listModels).toHaveBeenCalledTimes(2)
+      expect(container.querySelector('[role="menu"]')?.textContent).toContain('Fixture A')
+      expect(performance.now() - openedAt).toBeLessThan(400)
+      await act(async () => completeRefresh([{ id: 'new-model', displayName: 'Updated model' }]))
+      expect(container.querySelector('[role="menu"]')?.textContent).toContain('Updated model')
     } finally {
+      vi.restoreAllMocks()
       await act(async () => root.unmount())
       container.remove()
     }

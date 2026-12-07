@@ -205,6 +205,12 @@ async function installBridge(page, fixture) {
         }
         case 'headless:get': return state.jobs[args[0]]
         case 'headless:steer': return state.jobs[args[0]]?.status === 'running' && args[1] === 'More context for the active Bot'
+        case 'headless:offer-bot-input': {
+          const job = state.jobs[args[0]]
+          if (!job || job.status !== 'running') return false
+          if (args[2] === 'More context for the active Bot') job.handledInputIds = [args[1]]
+          return true
+        }
         case 'headless:list-sessions': return (window.__AIO_SAVED_HISTORY__ ?? []).filter(({ projectId }) => projectId === args[0])
         case 'headless:read-session': return (window.__AIO_SAVED_HISTORY__ ?? []).find(({ projectId, id }) => projectId === args[0] && id === args[1]) ?? null
         case 'headless:cancel': {
@@ -1349,13 +1355,17 @@ async function verifyDualWorkspaces(browser, catalog) {
     await send(contextual)
     await rightInput.fill('More context for the active Bot')
     await rightInput.press('Enter')
-    await queuedMessages.getByRole('button', { name: 'Send queued message immediately: More context for the active Bot' }).click()
     await right.locator('.headless-bot-workspace__messages:visible').getByText('More context for the active Bot', { exact: true }).waitFor()
+    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+      channel === 'headless:offer-bot-input' && args[2] === 'More context for the active Bot'))
     assert.equal(await queuedMessages.count(), 0)
     assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
       channel === 'headless:cancel' || (channel === 'headless:start' && args[0]?.prompt === 'More context for the active Bot'))), false)
     await emit(contextual, 'completed', 'Original turn completed with supplemental context')
     await right.getByText('Original turn completed with supplemental context', { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.some(({ channel, args }) =>
+      channel === 'headless:steer' && args[1] === 'More context for the active Bot'
+      || channel === 'headless:start' && args[0]?.prompt === 'More context for the active Bot')), false)
 
     const cmp = 'Fixture streaming claude bot'
     await selectTab(names.get(cmp))

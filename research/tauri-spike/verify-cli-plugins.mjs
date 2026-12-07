@@ -597,40 +597,55 @@ async function preservesDormantRestoreEntriesAcrossPluginLifecycle() {
   await reopened.close()
 }
 
-async function controlsWorkerFromPackagedBotTerminal() {
+async function rejectsWorkerTerminalFromPackagedBot() {
   const client = new WireService({ dataPath: join(profile, 'bot-control') })
   const [project] = await client.request('projects:list-initial', 'omp', true)
   await assert.rejects(
-    client.request('terminal:create', { cwd: project.primaryFolder, projectId: project.id, agent: 'codex', model: 'renderer-spoof' }),
-    /model is internal/i,
+    client.request('terminal:create', { cwd: project.primaryFolder, projectId: project.id, agent: 'codex', initialPrompt: 'renderer-spoof' }),
+    /initial terminal prompt is internal/i,
   )
   const bot = await client.request('terminal:create', { cwd: project.primaryFolder, projectId: project.id, agent: 'claude', role: 'bot' })
   const output = (id) => client.events.filter(e => e.event === 'terminal:data' && e.payload.terminalId === id).map(e => e.payload.data).join('')
   await waitForEvent(client, () => output(bot.terminalId).includes('AIO-TERMINAL-CLAUDE'), 'Missing Bot PTY')
   const run = (command) => client.request('terminal:input', bot.terminalId, command + '\r')
   const cli = '"%AIO_BOT_NODE%" "%AIO_BOT_CLI%"'
-  const receiptPath = join(project.primaryFolder, 'worker.json')
-  await run('echo NATIVE-FIRST-TASK|' + cli + ' create codex --stdin --json > "' + receiptPath + '" && echo CREATE-%OS%-OK')
-  await waitForEvent(client, () => output(bot.terminalId).includes('CREATE-Windows_NT-OK'), 'Bundled Bot CLI failed to create a worker')
-  const { terminalId } = JSON.parse(await readFile(receiptPath, 'utf8'))
-  assert.equal(typeof terminalId, 'string')
-  await waitForEvent(client, () => output(terminalId).includes('AIO-TERMINAL-CODEX'), 'Missing worker PTY')
-  await waitForEvent(client, () => output(terminalId).includes('NATIVE-FIRST-TASK'), 'Codex did not receive its native initial prompt')
-  await run(cli + ' send ' + terminalId + ' "echo WORKER-%COMPUTERNAME%-OK"')
-  await waitForEvent(client, () => output(terminalId).includes('WORKER-' + process.env.COMPUTERNAME + '-OK'), 'Worker did not receive Bot prompt')
-  const reportPath = join(project.primaryFolder, 'report.ready')
-  const reportResultPath = join(project.primaryFolder, 'report.json')
-  await client.request('terminal:input', terminalId, cli + ' report done "smoke check passed" --json > "' + reportResultPath + '" && echo ready > "' + reportPath + '"\r')
-  await waitForFile(reportPath, 'Worker failed to report task completion')
-  const reportResult = JSON.parse(await readFile(reportResultPath, 'utf8'))
+  const receiptPath = join(project.primaryFolder, 'worker-error.txt')
+  const checkedPath = join(project.primaryFolder, 'worker-check.ready')
+  await run(cli + ' create codex > "' + receiptPath + '" 2>&1 || echo ready > "' + checkedPath + '"')
+  await waitForFile(checkedPath, 'Bundled Bot CLI allowed terminal delegation')
+  assert.match(await readFile(receiptPath, 'utf8'), /Bot delegation is headless only/i)
+  const agentsPath = join(project.primaryFolder, 'dispatch-agents.json')
+  const agentsReady = join(project.primaryFolder, 'dispatch-agents.ready')
+  await run(cli + ' agent-list --json > "' + agentsPath + '" && echo ready > "' + agentsReady + '"')
+  await waitForFile(agentsReady, 'Bundled Bot CLI did not return its dispatch catalog')
+  const { agents } = JSON.parse(await readFile(agentsPath, 'utf8'))
+  assert.deepEqual(new Set(agents.map(({ id }) => id)), new Set(['omp', 'claude', 'codex', 'pi', 'grok-build']))
+  const modelsPath = join(project.primaryFolder, 'dispatch-models.json')
+  const modelsReady = join(project.primaryFolder, 'dispatch-models.ready')
+  await run(cli + ' agent-models codex --json > "' + modelsPath + '" && echo ready > "' + modelsReady + '"')
+  await waitForFile(modelsReady, 'Bundled Bot CLI did not return Codex models')
+  assert.equal(JSON.parse(await readFile(modelsPath, 'utf8')).models[0].id, 'codex-smoke-model')
+  const badPlan = join(project.primaryFolder, 'invalid-dispatch.json')
+  const rejectedPlan = join(project.primaryFolder, 'invalid-dispatch.out')
+  const rejectedReady = join(project.primaryFolder, 'invalid-dispatch.ready')
+  await writeFile(badPlan, JSON.stringify({ tasks: [
+    { task: 'first', agent: 'codex', model: 'codex-smoke-model', prompt: 'Fixture' },
+    { task: 'second', agent: 'codex', model: 'model-not-in-catalog', prompt: 'Fixture' },
+  ] }))
+  await run(cli + ' task-plan --stdin --json < "' + badPlan + '" > "' + rejectedPlan + '" 2>&1 || echo ready > "' + rejectedReady + '"')
+  await waitForFile(rejectedReady, 'Bundled Bot accepted an invalid plan')
+  assert.match(await readFile(rejectedPlan, 'utf8'), /Model model-not-in-catalog is unavailable/i)
+  const tasksPath = join(project.primaryFolder, 'dispatch-tasks.json')
+  const tasksReady = join(project.primaryFolder, 'dispatch-tasks.ready')
+  await run(cli + ' task-list --json > "' + tasksPath + '" && echo ready > "' + tasksReady + '"')
+  await waitForFile(tasksReady, 'Bundled Bot CLI did not list named tasks')
+  assert.deepEqual(JSON.parse(await readFile(tasksPath, 'utf8')).tasks, [])
   const eventsPath = join(project.primaryFolder, 'events.json')
   const eventsReadyPath = join(project.primaryFolder, 'events.ready')
   await run(cli + ' events --json > "' + eventsPath + '" && echo ready > "' + eventsReadyPath + '"')
   await waitForFile(eventsReadyPath, 'Bot failed to read events')
   const { events } = JSON.parse(await readFile(eventsPath, 'utf8'))
-  assert(events.some(e => e.terminalId === terminalId && e.event?.status === 'done' && e.event.summary === 'smoke check passed'), JSON.stringify({ reportResult, events }))
-  await run(cli + ' close ' + terminalId)
-  await waitForEvent(client, e => e.event === 'terminal:exit' && e.payload.terminalId === terminalId, 'Worker failed to close')
+  assert(!events.some(e => e.type === 'terminal_created'), 'A denied fallback created a terminal')
   await client.request('terminal:kill', bot.terminalId)
   await client.close()
 }
@@ -803,8 +818,8 @@ try {
     await preservesPeerPluginsAcrossEveryPluginLifecycle()
     process.stdout.write('AIO coding CLI plugin isolation matrix passed\n')
   } else if (botOnly) {
-    await controlsWorkerFromPackagedBotTerminal()
-    process.stdout.write('AIO packaged Bot CLI created, instructed and closed a worker PTY\n')
+    await rejectsWorkerTerminalFromPackagedBot()
+    process.stdout.write('AIO packaged Bot CLI lists agents and models and rejects invalid plans and terminal delegation\n')
   } else if (projectsOnly) {
     process.stdout.write('AIO sidecar imported and persisted 21 projects; recent list remains capped at 20\n')
   } else {

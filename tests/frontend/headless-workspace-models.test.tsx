@@ -23,6 +23,8 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     act(() => root.unmount())
     container.remove()
     Reflect.deleteProperty(window, 'prime')
+    window.localStorage.clear()
+    vi.restoreAllMocks()
   })
 
   const activePage = () => container.querySelector<HTMLElement>('[data-headless-tab]:not([hidden])')!
@@ -162,6 +164,7 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     const picker = () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-codex-model-picker"] button')!
     const effortPicker = () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-codex-effort-picker"] button')!
     act(() => ref.current?.openTab('codex'))
+    expect(listCodexModels).not.toHaveBeenCalled()
     await act(async () => picker().click())
     expect(listCodexModels).toHaveBeenCalledWith(cwd)
     const option = [...activePage().querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((entry) => entry.textContent?.includes('Codex B'))!
@@ -190,5 +193,19 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     const firstModel = [...activePage().querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((entry) => entry.textContent?.includes('Codex A'))!
     act(() => firstModel.click())
     expect(effortPicker().textContent).toContain('Low')
+    expect(listCodexModels).toHaveBeenCalledOnce()
+
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000)
+    let finishRefresh!: (models: Awaited<ReturnType<typeof listCodexModels>>) => void
+    listCodexModels.mockImplementationOnce(() => new Promise((resolve) => { finishRefresh = resolve }))
+    const openedAt = performance.now()
+    await act(async () => picker().click())
+    expect(activePage().querySelector('[role="menu"]')?.textContent).toContain('Codex B')
+    expect(performance.now() - openedAt).toBeLessThan(400)
+    expect(listCodexModels).toHaveBeenCalledTimes(2)
+    await act(async () => finishRefresh([{ model: 'codex-c', displayName: 'Codex C', isDefault: true,
+      defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }]))
+    expect(activePage().querySelector('[role="menu"]')?.textContent).toContain('Codex C')
+    expect(activePage().querySelector('[role="menu"]')?.textContent).not.toContain('Codex B')
   })
 })

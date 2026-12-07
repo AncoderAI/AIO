@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
 
-import type { TerminalAgent } from '../../src/types/api'
+import type { HeadlessProvider } from '../../src/types/api'
 import { isRecord } from '../../electron/main/validation'
+import { isTerminalAgent } from './cli-plugins/adapters'
 import { assertNamedBotWorkspace, type NamedBotWorkspaceIdentity } from './named-bot-workspace'
 
-export type NamedBotTaskAgent = Extract<TerminalAgent, 'omp' | 'claude' | 'codex'> | 'grok-build'
+export type NamedBotTaskAgent = HeadlessProvider
 export type NamedBotTaskStatus = 'running' | 'idle' | 'failed'
 export class NamedBotTaskConflict extends Error {}
 
@@ -77,7 +78,7 @@ function parseTask(value: unknown): StoredNamedBotTask | undefined {
   if (!isRecord(value)
     || typeof value.ownerId !== 'string' || !value.ownerId
     || typeof value.task !== 'string' || !TASK_PATTERN.test(value.task)
-    || (value.agent !== 'omp' && value.agent !== 'claude' && value.agent !== 'codex' && value.agent !== 'grok-build')
+    || (!isTerminalAgent(value.agent) && value.agent !== 'grok-build')
     || typeof value.cwd !== 'string' || !isAbsolute(value.cwd)
     || (value.projectId !== undefined && typeof value.projectId !== 'string')
     || (value.model !== undefined && typeof value.model !== 'string')

@@ -6,7 +6,7 @@ import { lstat, mkdir, readdir, realpath, stat, unlink, writeFile } from 'node:f
 import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
-import type { AgentWorktreeCreateOptions, AppSettings, GrokBuildStatus, HeadlessJob, HeadlessStartOptions, LlmGatewayProbeRequest, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import type { AgentWorktreeCreateOptions, AppSettings, BotDispatchAgent, BotDispatchModel, GrokBuildStatus, HeadlessJob, HeadlessProvider, HeadlessStartOptions, LlmGatewayProbeRequest, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { configureCodingCliResourceLimits, codingCliResourceLimits } from './cli-plugins/resource-limits'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
@@ -58,6 +58,7 @@ import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService } from './gateway-service'
 import { GatewayAgentConfig } from './gateway-agent-config'
 import { autoStartGateway } from './gateway-autostart'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
+import { gatewayDispatchModels } from '../../src/lib/gateway-agent-routes'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -208,7 +209,6 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 declare const AIO_BOT_SKILL_TEXT: string
 declare const AIO_OMP_MODEL_SWITCH_EXTENSION: string
 const BOT_SYSTEM_PROMPT = 'You are the AIO Bot for this workspace. Follow the bundled skill below.\n' + AIO_BOT_SKILL_TEXT
-const BOT_WORKER_SYSTEM_PROMPT = 'You are a worker terminal owned by an AIO Bot. Complete the bounded task sent to this terminal. Report meaningful progress, blockers, and completion by running the controller named by AIO_BOT_NODE and AIO_BOT_CLI with the report command. For multiline reports, redirect a UTF-8 file into report <status> --stdin so the shell does not parse the report text. Never print or disclose AIO_BOT_CAPABILITY.'
 
 async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown, entry?: SavedTerminalRestore, restoring = false, model?: string): Promise<TerminalProgram> {
   if (!isTerminalAgent(agent)) throw new TypeError('Invalid terminal agent')
@@ -238,7 +238,7 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   return { executable: usesNode ? process.execPath : executable, args: usesNode ? [executable, ...launch.args] : launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit, retryArgs: launch.retryArgs, ...(proxy ? { env: { ...proxy } } : {}) }
 }
 
-type AgentTerminalPurpose = 'user' | 'bot' | 'worker'
+type AgentTerminalPurpose = 'user' | 'bot'
 
 interface AgentTerminalCreate {
   agent: TerminalAgent
@@ -249,9 +249,7 @@ interface AgentTerminalCreate {
   fresh?: boolean
   restoreId?: string
   purpose: AgentTerminalPurpose
-  environment?: Record<string, string>
   model?: string
-  initialPrompt?: string
   terminalOptions?: Record<string, unknown>
 }
 
@@ -280,23 +278,13 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
   } : undefined)
   const requiresSelection = previous?.pendingTask && adapter.restoreSelectionRequired(previous)
   const gatewayAgent = request.agent === 'codex' ? undefined : request.agent
-  const useGatewayDefault = gatewayAgent && request.purpose !== 'worker' && !request.model
+  const useGatewayDefault = gatewayAgent && !request.model
     && (!context.smoke || context.liveCli) && context.gateway.status().phase === 'running'
   const gatewayRoute = useGatewayDefault ? (await context.gatewayAgents.state())[gatewayAgent]?.model : undefined
   const model = gatewayRoute
     ? gatewayAgent === 'claude' ? CLAUDE_TERMINAL_ROUTE : `magpie/${gatewayRoute}`
     : request.model
   const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), model)
-  if (request.purpose === 'worker') {
-    const proxy = request.agent === 'codex' ? systemProxyEnvironment() : undefined
-    if (request.agent === 'codex') launch.diagnoseCodexStartup = true
-    launch.env = { ...(proxy ?? {}), ...request.environment }
-    launch.args.push(...adapter.workerArgs({
-      model: request.model,
-      systemPrompt: !context.smoke || context.liveCli ? BOT_WORKER_SYSTEM_PROMPT : undefined,
-      initialPrompt: request.initialPrompt,
-    }))
-  }
   const bot = request.purpose === 'bot' ? await context.botControl?.prepare(cwd, request.projectId) : undefined
   if (bot) {
     launch.label = `${request.agent}_Bot`
@@ -542,6 +530,10 @@ function grokBuildControl(provider: GrokBuildProvider, enabled: boolean, disable
   }
   return {
     provider, status,
+    listModels() {
+      if (changing || !enabled || login) throw new Error('Grok Build is disabled or its sign-in is changing')
+      return provider.listModels()
+    },
     async login(): Promise<GrokBuildStatus> {
       if (!enabled || changing) throw new Error('Grok Build is disabled or its settings are changing')
       if (!login) {
@@ -571,10 +563,53 @@ function grokBuildControl(provider: GrokBuildProvider, enabled: boolean, disable
   }
 }
 
+async function codexModels(context: ServiceContext, cwd: string) {
+  if (context.smoke && !context.liveCli) return [{
+    model: 'codex-smoke-model', displayName: 'Codex smoke model', isDefault: true,
+    defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }],
+  }]
+  const executable = await context.codingPlugins.requireReady('codex')
+  const { listCodexHeadlessModels } = await import('./cli-plugins/codex/coding')
+  return listCodexHeadlessModels(executable, cwd)
+}
+
+async function dispatchAgents(context: ServiceContext): Promise<BotDispatchAgent[]> {
+  const [plugins, wiring, grok] = await Promise.all([
+    context.codingPlugins.list(), context.gatewayAgents.state(), context.grokBuild.status(),
+  ])
+  const agents: BotDispatchAgent[] = plugins.map(({ id, name, ready, installed, enabled, compatible }) => {
+    const route = id === 'codex' || context.gateway.status().phase !== 'running' || !wiring[id]?.applied
+      ? undefined : wiring[id]?.model
+    const defaultModel = route && id !== 'claude' ? `magpie/${route}` : route
+    return {
+      id, label: name, ready, ...(defaultModel ? { defaultModel } : {}),
+      ...(!ready ? { reason: !installed ? 'Plugin is not installed' : !enabled ? 'Plugin is disabled'
+        : !compatible ? 'Plugin is incompatible' : 'Agent executable is unavailable' } : {}),
+    }
+  })
+  const grokReady = grok.enabled !== false && grok.status === 'logged-in'
+  agents.push({ id: 'grok-build', label: 'Grok Build', ready: grokReady, defaultModel: 'grok-4.7',
+    ...(!grokReady ? { reason: grok.enabled === false ? 'Provider is disabled' : 'Sign in to Grok Build' } : {}) })
+  return agents
+}
+
+async function dispatchModels(context: ServiceContext, agent: HeadlessProvider, path: string, projectId?: string): Promise<BotDispatchModel[]> {
+  const cwd = await authorizedCwd(context, path, projectId)
+  if (agent === 'codex') return (await codexModels(context, cwd)).map(({ model, displayName, description, isDefault }) =>
+    ({ id: model, label: displayName, description, isDefault }))
+  if (agent === 'grok-build') return (await context.grokBuild.listModels()).map(({ id, displayName, description }) =>
+    ({ id, label: displayName || id, description }))
+  await context.codingPlugins.requireReady(agent)
+  const status = context.gateway.status()
+  if (status.phase !== 'running') return []
+  return gatewayDispatchModels(await context.gateway.config(), agent, status.credentials)
+}
+
 async function dispatch(context: ServiceContext, request: WireRequest): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
     case 'grok-build:status': return context.grokBuild.status()
+    case 'grok-build:list-models': return context.grokBuild.listModels()
     case 'grok-build:login': return context.grokBuild.login()
     case 'grok-build:cancel-login': return context.grokBuild.cancelLogin()
     case 'grok-build:logout': return context.grokBuild.logout()
@@ -602,13 +637,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return context.codingPlugins.setExecutable(first, second)
     case 'headless:list-codex-models': {
       const cwd = await authorizedCwd(context, requireString(first, 'cwd', { min: 1, max: 4096 }))
-      if (context.smoke && !context.liveCli) return [{
-        model: 'codex-smoke-model', displayName: 'Codex smoke model', isDefault: true,
-        defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }],
-      }]
-      const executable = await context.codingPlugins.requireReady('codex')
-      const { listCodexHeadlessModels } = await import('./cli-plugins/codex/coding')
-      return listCodexHeadlessModels(executable, cwd)
+      return codexModels(context, cwd)
     }
     case 'headless:start': {
       if (!isRecord(first)) throw new TypeError('Headless options must be an object')
@@ -652,6 +681,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return cancelled
     }
     case 'headless:steer': return context.headless.steer(first, second, third)
+    case 'headless:offer-bot-input': return context.headless.offerBotInput(first, second, third)
     case 'headless:list-sessions': {
       const scope = await projectHistoryScope(context, first)
       const [coding, omp] = await Promise.all([
@@ -1237,8 +1267,9 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     resolveBotConversation: (pluginId, resume, cwd) => botConversations.find(pluginId, resume, cwd),
     resolveBotConversationId: (pluginId, conversationId, cwd) => botConversations.findConversation(pluginId, conversationId, cwd),
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),
-    prepareBot: async (cwd, projectId, conversationId) => {
-      const bot = await context.botControl?.prepare(cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId))
+    offerBotInput: (id, inputId, text) => context.botControl?.offerInput(id, inputId, text) ?? false,
+    prepareBot: async (cwd, projectId, conversationId, inputHandled) => {
+      const bot = await context.botControl?.prepare(cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled)
       if (!bot) throw new Error('Bot control service is unavailable')
       return {
         id: bot.id,
@@ -1361,11 +1392,11 @@ async function main(): Promise<void> {
   })
   const nestedTaskPrompt = (prompt: string): string => `${prompt}
 
-You may delegate bounded implementation or verification work through your temporary AIO Bot capability. Start an OMP, Claude Code, Codex, or Grok Build child task by piping its full UTF-8 prompt to:
-& $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-start <task-name> <omp|claude|codex|grok-build> --stdin --json
+You may delegate bounded implementation or verification work through your temporary AIO Bot capability. Start an OMP, Claude Code, Codex, Grok Build, or PI child task by piping its full UTF-8 prompt to:
+& $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-start <task-name> <omp|claude|codex|grok-build|pi> --stdin --json
 In Bash, invoke "$AIO_BOT_NODE" "$AIO_BOT_CLI" with the same arguments.
 After context compaction or a restart, use task-list --json to find your existing children. Continue the intended child with task-continue <task-name> --stdin --json. Check its returned status before using its result. Your credential is scoped to your children and expires when this turn ends.`
-  const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build'): NamedBotTaskRunner => async (turn) => {
+  const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build' | 'pi'): NamedBotTaskRunner => async (turn) => {
     const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
     const environment = { ...turn.environment }
     const prompt = nestedTaskPrompt(turn.prompt)
@@ -1380,6 +1411,13 @@ After context compaction or a restart, use task-list --json to find your existin
       return { text: result.text, resume: result.nativeId }
     }
     const executable = await context.codingPlugins.requireReady(agent)
+    if (agent === 'pi') {
+      const result = await runPi({
+        executable, cwd: workspace, prompt, model: turn.model, nativeId: turn.resume,
+        role: 'bot', signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta: () => undefined,
+      })
+      return { text: result.text, resume: result.nativeId }
+    }
     const runner = agent === 'codex'
       ? (await import('./cli-plugins/codex/coding')).createCodexRunner(codexRunnerOptions())
       : (await import('./cli-plugins/claude/coding')).createClaudeRunner(claudeRunnerOptions())
@@ -1418,25 +1456,19 @@ After context compaction or a restart, use task-list --json to find your existin
     claude: namedTaskRunner('claude'),
     codex: namedTaskRunner('codex'),
     'grok-build': namedTaskRunner('grok-build'),
+    pi: namedTaskRunner('pi'),
   }, (cwd, projectId) => resolveNamedBotWorkspaceIdentity(cwd, projectId, {
     authorize: (path, grant) => authorizedCwd(context, path, grant),
     findManaged: (grant) => context.agentWorktrees.findByProjectId(grant),
   }))
   context.namedTasks = namedTasks
-  context.botControl = new BotControlService({
-    create: async (options) => {
-      const receipt = await createAgentTerminal(context, {
-        ...options, purpose: 'worker',
-        environment: { ...options.environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
-      })
-      emit({ event: 'bot:terminal-created', payload: { ...receipt, agent: options.agent, cwd: options.cwd, projectId: options.projectId } })
-      return receipt
-    },
-    submit: async (terminalId, data) => (await terminalService(context)).submitTask(terminalOwner, terminalId, data),
-    kill: (terminalId) => terminalService(context).then((service) => service.kill(terminalOwner, terminalId)),
-  }, {
+  context.botControl = new BotControlService(undefined, {
     directory: resolve(appDataPath, 'bot-task-queues-v1'),
     namedTasks,
+    catalog: {
+      listAgents: () => dispatchAgents(context),
+      listModels: (agent, cwd, projectId) => dispatchModels(context, agent, cwd, projectId),
+    },
     createWorkspace: (cwd) => context.agentWorktrees.create(cwd, { kind: 'terminal', agent: 'omp' }),
     runCodex: async ({ cwd, projectId, prompt, model, environment, signal }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
@@ -1541,7 +1573,7 @@ After context compaction or a restart, use task-list --json to find your existin
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read', 'plugins:list', 'plugins:refresh', 'plugins:read-skill-document',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'gateway:trace', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
-    'headless:list-sessions', 'headless:read-session', 'headless:list-codex-models', 'terminal:switch-model',
+    'headless:list-sessions', 'headless:read-session', 'headless:list-codex-models', 'grok-build:list-models', 'terminal:switch-model',
   ])
   // Panel reads must not queue behind checkout or agent startup.
   const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory',

@@ -21,7 +21,7 @@ function deferred<T>() {
 describe('HeadlessBotWorkspace', () => {
   let container: HTMLDivElement
   let root: Root
-  let choice: BotChoice | 'pi'
+  let choice: BotChoice | 'pi' | 'grok-build'
   let run: ReturnType<typeof vi.fn>
   let steer: ReturnType<typeof vi.fn>
   const pending = new Map<string, { update?: (job: HeadlessJob) => void; result: ReturnType<typeof deferred<HeadlessJob>>; cancel: ReturnType<typeof vi.fn> }>()
@@ -102,24 +102,24 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull()
   })
 
-  it('restores the OMP draft after the worktree wait limit', async () => {
+  it('keeps the submitted OMP input after the worktree wait limit', async () => {
     vi.useFakeTimers()
     choice = 'omp'
     run.mockRejectedValue(HEADLESS_WORKTREE_BUSY_MESSAGE)
     await render()
     await typeAndSend('retry later')
     await act(async () => vi.advanceTimersByTimeAsync(120_000))
-    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('retry later')
+    expect(container.querySelector('.headless-bot-message.is-user')?.textContent).toContain('retry later')
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('still busy')
   })
 
-  it('drains PI follow-ups in order with the same resume token and no overlap', async () => {
-    choice = 'pi'
+  it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)('handles independent %s inputs in order without steering', async (provider) => {
+    choice = provider
     const admitted = deferred<void>()
     const start = run.getMockImplementation() as (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => Promise<HeadlessTask>
     run.mockImplementationOnce(async (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => {
       const task = await start(options, update)
-      update?.({ id: task.id, pluginId: 'pi', status: 'running', text: '', botConversationId: 'server-conversation' })
+      update?.({ id: task.id, pluginId: provider, status: 'running', text: '', botConversationId: 'server-conversation' })
       await admitted.promise
       return task
     })
@@ -127,16 +127,17 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('first PI message')
     await typeAndSend('second PI message')
     await typeAndSend('third PI message')
-    expect([...container.querySelectorAll('.composer-queue__text')].map((element) => element.textContent))
-      .toEqual(['second PI message', 'third PI message'])
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map((element) => element.textContent))
+      .toEqual(['first PI message', 'second PI message', 'third PI message'])
+    expect(container.querySelector('.composer-queue')).toBeNull()
     expect(run).toHaveBeenCalledTimes(1)
     await act(async () => admitted.resolve())
     for (const [index, next] of ['second PI message', 'third PI message'].entries()) {
-      await act(async () => pending.get(`job-pi-${index}`)!.result.resolve({
-        id: `job-pi-${index}`, pluginId: 'pi', role: 'bot', status: 'idle', text: 'reply', resume: 'pi-resume',
+      await act(async () => pending.get(`job-${provider}-${index}`)!.result.resolve({
+        id: `job-${provider}-${index}`, pluginId: provider, role: 'bot', status: 'idle', text: 'reply', resume: 'pi-resume',
       }))
       expect(run).toHaveBeenCalledTimes(index + 2)
-      expect(run.mock.calls[index + 1][0]).toMatchObject({ pluginId: 'pi', role: 'bot', prompt: next, resume: 'pi-resume' })
+      expect(run.mock.calls[index + 1][0]).toMatchObject({ pluginId: provider, role: 'bot', prompt: next, resume: 'pi-resume' })
     }
     expect(steer).not.toHaveBeenCalled()
   })
@@ -288,7 +289,6 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('first turn')
     await pasteImage()
     await typeAndSend('check attached image')
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: check attached image"]')!.click())
     expect(steer).not.toHaveBeenCalled()
     expect(run).toHaveBeenCalledTimes(1)
     const first = pending.get('job-claude-0')!
@@ -297,21 +297,6 @@ describe('HeadlessBotWorkspace', () => {
       prompt: 'check attached image',
       images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }],
     }), expect.any(Function)))
-  })
-
-  it('sends a queued picture to a running OMP turn without starting another turn', async () => {
-    choice = 'omp'
-    steer.mockResolvedValueOnce(true)
-    await render()
-    await typeAndSend('first turn')
-    await pasteImage()
-    await typeAndSend('look at this image')
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: look at this image"]')!.click())
-    expect(steer).toHaveBeenCalledExactlyOnceWith('job-omp-0', 'look at this image', [
-      { type: 'image', mimeType: 'image/png', data: 'iVBORw==' },
-    ])
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(container.querySelector('[aria-label="Send queued message immediately: look at this image"]')).toBeNull()
   })
 
   it('starts a headless Bot turn, streams only its scope and resumes it', async () => {
@@ -399,7 +384,8 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('second')
     await typeAndSend('third')
     expect(run).toHaveBeenCalledTimes(1)
-    expect(container.textContent).toContain('Queued messages · 2')
+    expect(container.querySelector('.composer-queue')).toBeNull()
+    expect(container.querySelectorAll('.headless-bot-message.is-user')).toHaveLength(3)
     expect(container.querySelectorAll('footer button')).toHaveLength(1)
     expect(container.querySelector('footer button')?.getAttribute('aria-label')).toBe('Stop')
     const complete = async (index: number) => {
@@ -417,26 +403,36 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('footer button')?.getAttribute('aria-label')).toBe('Send')
   })
 
-  it('restores an unsent Bot follow-up as paused queued input after the workspace reopens', async () => {
+  it('automatically restores a confirmed unsent follow-up after reopening', async () => {
     await render()
     await typeAndSend('active turn')
     await typeAndSend('persist this follow-up')
     expect(run).toHaveBeenCalledTimes(1)
-    expect([...Object.keys(window.localStorage)].some((key) => key.includes('conversation-1'))).toBe(true)
-
     act(() => root.unmount())
     root = createRoot(container)
     await render()
-    expect(container.textContent).toContain('persist this follow-up')
-    expect(run).toHaveBeenCalledTimes(1)
-
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: persist this follow-up"]',
-    )!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
-    expect(run.mock.calls[1][0]).toMatchObject({
-      prompt: 'persist this follow-up', projectId: 'project-a', botConversationId: 'conversation-1',
-    })
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'persist this follow-up', botConversationId: 'conversation-1' })
+  })
+
+  it('only adopts inputs the Bot handled in a successful turn', async () => {
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('add a requirement')
+    await typeAndSend('independent task')
+    const [jobId, inputId] = offerBotInput.mock.calls[0] as unknown as [string, string, string]
+    expect(offerBotInput).toHaveBeenCalledTimes(2)
+    expect(steer).not.toHaveBeenCalled()
+    await act(async () => pending.get(jobId)!.result.resolve({
+      id: jobId, pluginId: 'claude', status: 'idle', text: 'original task and requirement addressed',
+      resume: 'same-session', handledInputIds: [inputId],
+    }))
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'independent task', resume: 'same-session' })
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'add a requirement', 'independent task'])
   })
 
   it('marks an unconfirmed Bot dispatch for verification and does not replay it on reopen', async () => {
@@ -448,12 +444,10 @@ describe('HeadlessBotWorkspace', () => {
     act(() => root.unmount())
     root = createRoot(container)
     await render()
-    expect(container.textContent).toContain('Delivery is unconfirmed. Verify before sending again.')
+    expect(container.textContent).toContain('Delivery needs confirmation')
     expect(run).toHaveBeenCalledTimes(1)
 
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: dispatch with unknown outcome"]',
-    )!.click())
+    await act(async () => [...container.querySelectorAll('button')].find((button) => button.textContent === 'Retry sending')!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
   })
 
@@ -478,11 +472,9 @@ describe('HeadlessBotWorkspace', () => {
       '[aria-label="Recover pending Bot input: recover after AIO restart"]',
     )!.click())
     expect(run).toHaveBeenCalledTimes(1)
-    expect(container.textContent).toContain('Delivery is unconfirmed. Verify before sending again.')
+    expect(container.textContent).toContain('Delivery needs confirmation')
 
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: recover after AIO restart"]',
-    )!.click())
+    await act(async () => [...container.querySelectorAll('button')].find((button) => button.textContent === 'Retry sending')!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
     expect(run.mock.calls[1][0]).toMatchObject({ botConversationId: 'temporary-tab-2' })
   })
@@ -509,153 +501,19 @@ describe('HeadlessBotWorkspace', () => {
     await render('project-a', '/repo', 'official-conversation')
     expect(container.textContent).toContain('queued before server identity')
     expect(container.textContent).not.toContain('Pending input from this project and agent')
-    expect(run).toHaveBeenCalledTimes(1)
+    expect(run).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps an unconfirmed steer message paused until the user verifies and resends it', async () => {
-    const steering = deferred<boolean>()
-    steer.mockImplementationOnce(() => steering.promise)
-    await render()
-    await typeAndSend('active turn')
-    await typeAndSend('steer with unknown outcome')
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: steer with unknown outcome"]',
-    )!.click())
-    expect(steer).toHaveBeenCalledOnce()
-
-    act(() => root.unmount())
-    root = createRoot(container)
-    await render()
-    expect(container.textContent).toContain('Delivery is unconfirmed. Verify before sending again.')
-    expect(run).toHaveBeenCalledTimes(1)
-
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: steer with unknown outcome"]',
-    )!.click())
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
-  })
-
-  it('keeps a queued follow-up available but pauses it when the user stops', async () => {
+  it('processes the next input when only the active turn is stopped', async () => {
     await render()
     await typeAndSend('first')
     await typeAndSend('queued')
     const task = pending.get('job-claude-0')!
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="headless-bot-cancel"]')!.click())
     await act(async () => task.result.resolve({ id: 'job-claude-0', pluginId: 'claude', status: 'cancelled', text: '' }))
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(container.textContent).toContain('Queued messages · 1')
-    await act(async () => container.querySelector<HTMLButtonElement>('footer button')!.click())
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(container.textContent).toContain('queued')
     expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'queued' })
-  })
-
-  it('promotes the selected queued message without stopping or overlapping the current turn', async () => {
-    await render()
-    await typeAndSend('first')
-    await typeAndSend('original next')
-    await typeAndSend('promote me')
-    const first = pending.get('job-claude-0')!
-    const queue = container.querySelector('.headless-bot-workspace__queue')!
-    const action = queue.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: promote me"]')!
-    await act(async () => action.click())
-    expect(first.cancel).not.toHaveBeenCalled()
-    expect(run).toHaveBeenCalledTimes(1)
-    expect([...queue.querySelectorAll('.composer-queue__text')].map((row) => row.textContent))
-      .toEqual(['promote me', 'original next'])
-    await act(async () => first.result.resolve({
-      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'first reply', resume: 'same-session',
-    }))
-    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'promote me', resume: 'same-session' })
-    await act(async () => pending.get('job-claude-1')!.result.resolve({
-      id: 'job-claude-1', pluginId: 'claude', status: 'completed', text: 'second reply', resume: 'same-session',
-    }))
-    expect(run.mock.calls[2][0]).toMatchObject({ prompt: 'original next', resume: 'same-session' })
-  })
-
-  it('adds accepted supplemental context to a running Codex turn without sending a second turn', async () => {
-    choice = 'codex'
-    steer.mockResolvedValueOnce(true)
-    await render()
-    await typeAndSend('original task')
-    await typeAndSend('supplemental question')
-    const running = pending.get('job-codex-0')!
-    const sendNow = container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: supplemental question"]')!
-    await act(async () => sendNow.click())
-    expect(steer).toHaveBeenCalledExactlyOnceWith('job-codex-0', 'supplemental question')
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(running.cancel).not.toHaveBeenCalled()
-    expect(container.querySelector('.headless-bot-workspace__queue')).toBeNull()
-    await act(async () => running.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'reply with context', resume: 'existing-session',
-    }))
-    expect(container.querySelector('.headless-bot-workspace__messages')?.textContent).toContain('supplemental question')
-    expect(container.querySelector('.headless-bot-workspace__messages')?.textContent).toContain('reply with context')
-    expect(run).toHaveBeenCalledTimes(1)
-
-    await typeAndSend('after completion')
-    expect(run).toHaveBeenCalledTimes(2)
-    expect(run.mock.calls[1][0]).toMatchObject({
-      prompt: 'after completion', resume: 'existing-session', botConversationId: 'conversation-1',
-    })
-  })
-
-  it('sends supplemental context to Claude while its current turn is running', async () => {
-    steer.mockResolvedValueOnce(true)
-    await render()
-    await typeAndSend('original task')
-    await typeAndSend('new detail')
-    const sendNow = container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: new detail"]')!
-    await act(async () => sendNow.click())
-    expect(steer).toHaveBeenCalledExactlyOnceWith('job-claude-0', 'new detail')
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(container.querySelector('.headless-bot-workspace__queue')).toBeNull()
-  })
-
-  it('keeps OMP output and accepted supplements in conversational order through completion', async () => {
-    choice = 'omp'
-    steer.mockResolvedValue(true)
-    await render()
-    await typeAndSend('original task')
-    const running = pending.get('job-omp-0')!
-    const job = { id: 'job-omp-0', pluginId: 'omp', status: 'running' } as const
-    const update = (text: string) => act(async () => running.update?.({ ...job, text }))
-    const send = async (text: string) => {
-      await typeAndSend(text)
-      await act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="Send queued message immediately: ${text}"]`)!.click())
-    }
-    await update('First output.')
-    await send('first follow-up')
-    await update('First output. Second output.')
-    await send('second follow-up')
-    await act(async () => running.result.resolve({ ...job, status: 'completed', text: 'First output. Second output. Final output.' }))
-
-    expect([...container.querySelectorAll('.headless-bot-message p')].map(({ textContent }) => textContent)).toEqual([
-      'original task', 'First output.', 'first follow-up', 'Second output.', 'second follow-up', 'Final output.',
-    ])
-    expect(run).toHaveBeenCalledTimes(1)
-  })
-
-  it('queues an unaccepted supplement once and sends it after the active native turn completes', async () => {
-    choice = 'codex'
-    steer.mockResolvedValueOnce(false)
-    await render()
-    await typeAndSend('original task')
-    await typeAndSend('follow-up detail')
-    const sendNow = container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: follow-up detail"]')!
-    await act(async () => sendNow.click())
-    expect(steer).toHaveBeenCalledExactlyOnceWith('job-codex-0', 'follow-up detail')
-    expect(run).toHaveBeenCalledTimes(1)
-
-    await act(async () => pending.get('job-codex-0')!.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', role: 'bot', status: 'completed', text: 'first reply', resume: 'native-codex-session',
-    }))
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
-    expect(run.mock.calls[1][0]).toMatchObject({
-      prompt: 'follow-up detail', resume: 'native-codex-session', botConversationId: 'conversation-1',
-    })
-    await act(async () => pending.get('job-codex-1')!.result.resolve({
-      id: 'job-codex-1', pluginId: 'codex', role: 'bot', status: 'completed', text: 'second reply', resume: 'native-codex-session',
-    }))
-    expect(run).toHaveBeenCalledTimes(2)
   })
 
   it('keeps late stream events inside the provider scope that started them', async () => {
@@ -670,7 +528,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('claude-only update')
   })
 
-  it('keeps one pending start per scope and restores a draft if admission fails', async () => {
+  it('retains the submitted input if admission fails', async () => {
     let rejectStart!: (error: Error) => void
     run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
     await render()
@@ -680,8 +538,10 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => input.form!.requestSubmit())
     expect(run).toHaveBeenCalledTimes(1)
     await act(async () => rejectStart(new Error('admission rejected')))
-    expect(input.value).toBe('keep this draft')
+    expect(input.value).toBe('')
     expect(input.disabled).toBe(false)
+    expect(container.textContent).toContain('keep this draft')
+    expect(container.textContent).toContain('Delivery needs confirmation')
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('admission rejected')
   })
 

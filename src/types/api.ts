@@ -514,6 +514,12 @@ export type TerminalAgent = 'omp' | 'claude' | 'codex' | 'pi'
 export type CodingCliPluginId = TerminalAgent
 export type HeadlessProvider = CodingCliPluginId | 'grok-build'
 
+export interface GrokBuildModel {
+  id: string
+  displayName: string
+  description?: string
+}
+
 export interface GrokBuildStatus {
   status: 'logged-out' | 'waiting' | 'logged-in' | 'expired' | 'failed'
   email?: string
@@ -895,6 +901,29 @@ export interface CodexHeadlessModel {
   supportedReasoningEfforts?: { reasoningEffort: string; description?: string }[]
 }
 
+export interface BotDispatchAgent {
+  id: HeadlessProvider
+  label: string
+  ready: boolean
+  reason?: string
+  defaultModel?: string
+}
+
+export interface BotDispatchModel {
+  id: string
+  label: string
+  description?: string
+  isDefault?: boolean
+  route?: { candidates: number; strategy: 'order' | 'rotate' }
+}
+
+export interface BotDispatchTask {
+  task: string
+  agent: HeadlessProvider
+  model?: string
+  prompt: string
+}
+
 export interface HeadlessStartOptions {
   pluginId: HeadlessProvider
   projectId: string
@@ -936,6 +965,7 @@ export interface HeadlessJob {
   resume?: string
   role?: 'bot'
   botConversationId?: string
+  handledInputIds?: string[]
   error?: string
 }
 
@@ -1112,6 +1142,7 @@ export interface LlmGatewayToken {
 export interface PrimeWorkApi {
   grokBuild?: {
     status(): Promise<GrokBuildStatus>
+    listModels?(): Promise<GrokBuildModel[]>
     login(): Promise<GrokBuildStatus>
     cancelLogin(): Promise<GrokBuildStatus>
     logout(): Promise<GrokBuildStatus>
@@ -1130,6 +1161,7 @@ export interface PrimeWorkApi {
     get(id: string): Promise<HeadlessJob>
     cancel(id: string): Promise<boolean>
     steer?(id: string, text: string, images?: readonly PromptImage[]): Promise<boolean>
+    offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>

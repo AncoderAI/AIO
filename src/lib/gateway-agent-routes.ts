@@ -1,4 +1,5 @@
-import type { GatewayAgentId, LlmGatewayCandidate, LlmGatewayConfig, LlmGatewayUpstream } from '@/types/api'
+import type { BotDispatchModel, GatewayAgentId, LlmGatewayCandidate, LlmGatewayConfig, LlmGatewayUpstream } from '@/types/api'
+import { withGatewayAutoGroups } from './gateway-auto-groups'
 
 /** Known Anthropic endpoints that also expose an OpenAI-compatible mirror. */
 export function openAiCompatibleBaseURL(baseURL: string): string | undefined {
@@ -38,4 +39,22 @@ export function gatewayRouteCandidatesForAgent(
   return resolved
     .filter(({ upstream }) => gatewayUpstreamSupportsAgent(upstream, agent))
     .map(({ candidate }) => candidate)
+}
+
+export function gatewayDispatchModels(config: LlmGatewayConfig, agent: GatewayAgentId, credentials: Readonly<Record<string, boolean>> = {}): BotDispatchModel[] {
+  const routed = withGatewayAutoGroups(config)
+  return Object.entries(routed.routes).flatMap(([id, route]) => {
+    const candidates = gatewayRouteCandidatesForAgent(routed, route, agent)
+      .filter(({ provider }) => credentials[provider] !== false)
+    if (!candidates.length) return []
+    return [{
+      id: agent === 'claude' ? id : `magpie/${id}`,
+      label: id,
+      description: candidates.map((candidate) => {
+        const upstream = routed.upstreams.find(({ id: provider }) => provider === candidate.provider)
+        return `${upstream?.label ?? candidate.provider}/${candidate.model}`
+      }).join(' → '),
+      route: { candidates: candidates.length, strategy: routed.strategy ?? 'order' },
+    }]
+  })
 }

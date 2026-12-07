@@ -196,7 +196,7 @@ async function runBotArm(
     }
   }
   const tasks = new NamedBotTaskService(join(arm.agentDirectory, 'named-tasks.json'), {
-    omp: runner, claude: runner, codex: runner, 'grok-build': runner,
+    omp: runner, claude: runner, codex: runner, pi: runner, 'grok-build': runner,
   })
   const control = new BotControlService({ create: async () => { throw new Error('unused') }, submit: () => undefined, kill: async () => true }, {
     directory: join(arm.agentDirectory, 'queues'), createWorkspace: async () => ({ cwd: arm.workspace, projectId: 'bot-project' }), namedTasks: tasks,

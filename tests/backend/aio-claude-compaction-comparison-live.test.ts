@@ -215,7 +215,7 @@ async function runNamedBot(
       await claude.close()
     }
   }
-  const service = new NamedBotTaskService(statePath, { omp: runner, claude: runner, codex: runner, 'grok-build': runner })
+  const service = new NamedBotTaskService(statePath, { omp: runner, claude: runner, codex: runner, pi: runner, 'grok-build': runner })
   try {
     onPhase(PHASES[0])
     await service.start('comparison-owner', cwd, 'comparison-project', {

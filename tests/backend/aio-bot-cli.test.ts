@@ -35,41 +35,12 @@ async function withJsonSequence<T>(responses: Record<string, unknown>[], run: (b
 }
 
 describe('AIO Bot CLI', () => {
-  it('sends the initial Claude analysis as part of the create request', async () => {
-    const fetchMock = vi.fn(async (_url: URL, _init: RequestInit) => Response.json({ terminalId: 'claude-1' }))
+  it('surfaces a headless-only error for the legacy script terminal method', async () => {
+    const error = 'Bot delegation is headless only. Use task-start or task-continue'
+    const fetchMock = vi.fn(async () => Response.json({ error }, { status: 400 }))
     vi.stubGlobal('fetch', fetchMock)
     const bot = createBotClient({ AIO_BOT_API_URL: 'http://127.0.0.1:12345', AIO_BOT_CAPABILITY: 'fixture' })
-    const initialPrompt = '检查 PTC\n逐项列出证据'
-    await bot.create('claude', { initialPrompt })
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(JSON.parse(String(fetchMock.mock.calls[0]![1].body))).toEqual({ agent: 'claude', initialPrompt })
-  })
-
-  it('exposes a script client for direct agent calls and optional durable dispatch', async () => {
-    const fetchMock = vi.fn<(url: URL, init: RequestInit) => Promise<Response>>()
-      .mockResolvedValueOnce(Response.json({ terminalId: 'sdk-1' }))
-      .mockResolvedValueOnce(Response.json({ ok: true }))
-      .mockResolvedValueOnce(Response.json({ status: 'running' }))
-    vi.stubGlobal('fetch', fetchMock)
-    const eventPaths: string[] = []
-    await withEventServer((request, response) => {
-      eventPaths.push(request.url ?? '')
-      response.end(JSON.stringify({ status: 'completed', counts: { completed: 1 } }))
-    }, async (baseUrl) => {
-      const bot = createBotClient({ AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' })
-      const worker = await bot.create('grok-build')
-      await bot.send(worker.terminalId, 'Summarize the checks')
-      await bot.queueStart('mixed', { tasks: [{ id: 'one', agent: 'claude', reviewer: 'grok-build', prompt: 'Add checks' }] })
-      expect(await bot.queueWait('mixed', 0)).toEqual({ status: 'completed', counts: { completed: 1 } })
-    })
-    expect(fetchMock.mock.calls.map(([url]) => url.pathname)).toEqual([
-      '/v1/terminals', '/v1/terminals/sdk-1/input', '/v1/queues/mixed',
-    ])
-    expect(eventPaths).toEqual(['/v1/queues/mixed?waitUntil=terminal'])
-    expect(JSON.parse(String(fetchMock.mock.calls[2]![1].body))).toMatchObject({
-      tasks: [{ agent: 'claude', reviewer: 'grok-build' }],
-    })
-    expect(() => createBotClient({ AIO_BOT_API_URL: 'https://example.test', AIO_BOT_CAPABILITY: 'fixture' })).toThrow('Invalid AIO Bot control address')
+    await expect(bot.create('grok-build')).rejects.toThrow(error)
   })
 
   it('exposes persistent named child tasks through the script client', async () => {
@@ -121,8 +92,56 @@ describe('AIO Bot CLI', () => {
     expect(() => parseBotCliArgs(['task-start', 'settings-fix', 'codex', 'Fix it', '--timeout-ms', '86400001'])).toThrow(/timeout-ms/)
   })
 
+  it('lists dispatch candidates and reads one Agent model catalog on demand', async () => {
+    const agents = { agents: [{ id: 'pi', ready: true, defaultModel: 'route-a' }] }
+    const models = { models: [{ id: 'route-a', label: 'Route A' }] }
+    await withJsonSequence([agents, models], async (baseUrl, calls) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
+      expect(JSON.parse(await runBotCli(['agent-list', '--json'], env))).toEqual(agents)
+      expect(JSON.parse(await runBotCli(['agent-models', 'pi', '--json'], env))).toEqual(models)
+      expect(calls).toEqual([{ url: '/v1/agents', method: 'GET' }, { url: '/v1/agents/pi/models', method: 'GET' }])
+    })
+    expect(() => parseBotCliArgs(['agent-models', 'shell'])).toThrow(/supported agent/)
+  })
+
+  it('submits a named dispatch plan once and returns the started task', async () => {
+    const task = { task: 'inspect', agent: 'pi', prompt: 'Inspect the project' }
+    const started = { id: 'plan-1', status: 'started', tasks: [{ task: 'inspect', agent: 'pi', generation: 1, status: 'running' }] }
+    await withJsonSequence([started], async (baseUrl, calls) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
+      expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--json'], env, Readable.from([JSON.stringify({ tasks: [task] })]))))
+        .toEqual(started)
+      expect(calls).toEqual([
+        { url: '/v1/task-plans', method: 'POST', body: { tasks: [task] } },
+      ])
+    })
+  })
+
+  it('returns already started task receipts on partial failure without retrying', async () => {
+    const tasks = [{ task: 'inspect', agent: 'pi', prompt: 'Inspect' }, { task: 'review', agent: 'codex', prompt: 'Review' }]
+    const failed = { id: 'plan-2', status: 'failed', error: 'Review could not start', tasks: [
+      { task: 'inspect', agent: 'pi', generation: 1, status: 'running' },
+    ] }
+    await withJsonSequence([failed], async (baseUrl, calls) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
+      expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--json'], env, Readable.from([JSON.stringify({ tasks })]))))
+        .toEqual(failed)
+      expect(calls).toEqual([{ url: '/v1/task-plans', method: 'POST', body: { tasks } }])
+    })
+  })
+
+  it('waits for the current generation before a dependent dispatch', async () => {
+    const receipt = { task: 'analysis', generation: 2, status: 'running' }
+    const outcome = { ...receipt, status: 'idle', lastResult: 'analysis complete' }
+    await withJsonSequence([receipt, outcome], async (baseUrl, calls) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
+      expect(JSON.parse(await runBotCli(['task-wait', 'analysis', '--timeout-ms', '5000', '--json'], env))).toEqual(outcome)
+      expect(calls.map(({ url }) => url)).toEqual(['/v1/tasks/analysis', '/v1/tasks/analysis?generation=2&waitMs=5000'])
+    })
+  })
+
   it('routes named child task CLI requests to the persistent task API', async () => {
-    const start = parseBotCliArgs(['task-start', 'settings-fix', 'grok-build', '--stdin'])
+    const start = parseBotCliArgs(['task-start', 'settings-fix', 'pi', '--stdin'])
     if ('help' in start) throw new Error('Unexpected help')
     delete start.args.stdin
     start.args.prompt = 'Inspect state.\nImplement the fix.'
@@ -137,7 +156,7 @@ describe('AIO Bot CLI', () => {
       await requestBotControl(baseUrl, 'secret', start)
       await requestBotControl(baseUrl, 'secret', continuation)
       expect(calls[0]).toMatchObject({ url: '/v1/tasks', body: {
-        task: 'settings-fix', agent: 'grok-build', prompt: 'Inspect state.\nImplement the fix.',
+        task: 'settings-fix', agent: 'pi', prompt: 'Inspect state.\nImplement the fix.',
       } })
       expect(calls[1]?.url).toBe('/v1/tasks/settings-fix?generation=1&waitMs=0')
       expect(calls[2]).toMatchObject({ url: '/v1/tasks/settings-fix/input', body: { prompt: 'Add tests' } })
@@ -202,15 +221,9 @@ describe('AIO Bot CLI', () => {
     })
   })
 
-  it('allows a shell to stream a multiline prompt without passing shell delimiters', () => {
-    expect(parseBotCliArgs(['send', 'worker', '--stdin', '--json'])).toEqual({
-      command: 'send', args: { terminalId: 'worker', stdin: true }, json: true,
-    })
-    expect(parseBotCliArgs(['create', 'codex', '--stdin', '--model', 'gpt-5.6-codex', '--json'])).toEqual({
-      command: 'create', args: { agent: 'codex', model: 'gpt-5.6-codex', stdin: true }, json: true,
-    })
-    expect(parseBotCliArgs(['create', 'claude', '--stdin', '--model', 'sonnet', '--json'])).toEqual({
-      command: 'create', args: { agent: 'claude', model: 'sonnet', stdin: true }, json: true,
+  it('accepts multiline stdin for a named headless task', () => {
+    expect(parseBotCliArgs(['task-start', 'inspect', 'pi', '--stdin', '--json'])).toEqual({
+      command: 'task-start', args: { task: 'inspect', agent: 'pi', stdin: true, timeoutMs: 0 }, json: true,
     })
   })
 
@@ -236,52 +249,29 @@ describe('AIO Bot CLI', () => {
     )).rejects.toThrow(/JSON encoding/)
     expect(fetchMock).toHaveBeenCalledOnce()
   })
-  it('parses terminal lifecycle commands into bounded structured arguments', () => {
+  it('keeps listing and event commands available while refusing terminal dispatch', () => {
+    const error = 'Bot delegation is headless only. Use task-start or task-continue'
     expect(parseBotCliArgs(['list', '--json'])).toEqual({ command: 'list', args: {}, json: true })
-    expect(parseBotCliArgs(['create', 'claude', '--model', 'claude-opus-4-5'])).toEqual({ command: 'create', args: { agent: 'claude', model: 'claude-opus-4-5' }, json: false })
-    expect(parseBotCliArgs(['create', 'codex'])).toEqual({ command: 'create', args: { agent: 'codex' }, json: false })
-    expect(parseBotCliArgs(['send', 'terminal-1', 'fix', 'the', 'test'])).toEqual({ command: 'send', args: { terminalId: 'terminal-1', prompt: 'fix the test' }, json: false })
-    expect(parseBotCliArgs(['close', 'terminal-1'])).toEqual({ command: 'close', args: { terminalId: 'terminal-1' }, json: false })
+    for (const agent of ['omp', 'claude', 'codex', 'grok-build', 'pi']) {
+      expect(() => parseBotCliArgs(['create', agent, '--fallback-task', 'failed-task'])).toThrow(error)
+    }
+    expect(() => parseBotCliArgs(['send', 'terminal-1', 'repair tests'])).toThrow(error)
+    expect(() => parseBotCliArgs(['close', 'terminal-1'])).toThrow(error)
     expect(parseBotCliArgs(['events', '--wait', '25000'])).toEqual({ command: 'events', args: { wait: 25000 }, json: false })
     expect(parseBotCliArgs(['events', '--wait', 'next'])).toEqual({ command: 'events', args: { wait: 'next' }, json: false })
-    expect(parseBotCliArgs(['report', 'done', 'tests', 'pass'])).toEqual({ command: 'report', args: { status: 'done', summary: 'tests pass' }, json: false })
-  })
-
-  it('rejects malformed or unsupported commands before contacting the host', () => {
-    expect(() => parseBotCliArgs(['create', 'shell'])).toThrow(/omp, claude, codex, or grok-build/)
-    expect(() => parseBotCliArgs(['create', 'codex', '--model'])).toThrow(/valid model id/)
-    expect(() => parseBotCliArgs(['create', 'codex', '--model', "bad\nmodel"])).toThrow(/valid model id/)
-    expect(() => parseBotCliArgs(['create', 'omp', '--stdin'])).toThrow(/Claude Code and Codex/)
-    expect(() => parseBotCliArgs(['send', 'terminal-1'])).toThrow(/prompt/)
-    expect(() => parseBotCliArgs(['close', 'one', 'two'])).toThrow(/one terminal id/)
     expect(() => parseBotCliArgs(['events', '--wait', '25001'])).toThrow(/25000/)
   })
 
-  it('sends an authenticated request to the loopback control API', async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ terminalId: 'worker-1' }), { status: 201, headers: { 'content-type': 'application/json' } }))
+  it('sends an authenticated request to acknowledge an input handled by the Bot', async () => {
+    const receipt = { ok: true }
+    const fetchMock = vi.fn(async (_url: URL, _init: RequestInit) => Response.json(receipt))
     vi.stubGlobal('fetch', fetchMock)
-    const parsed = parseBotCliArgs(['create', 'codex', '--model', 'gpt-5.6-codex'])
+    const parsed = parseBotCliArgs(['input-handled', 'repair'])
     if ('help' in parsed) throw new Error('Unexpected help')
-    const result = await requestBotControl('http://127.0.0.1:12345', 'secret', parsed)
-    expect(result).toEqual({ terminalId: 'worker-1' })
-    expect(fetchMock).toHaveBeenCalledOnce()
-    const [url, init] = (fetchMock.mock.calls as unknown as [URL, RequestInit][])[0]
-    expect(String(url)).toBe('http://127.0.0.1:12345/v1/terminals')
-    expect(init).toMatchObject({ method: 'POST', headers: { authorization: 'Bearer secret', 'content-type': 'application/json' }, body: JSON.stringify({ agent: 'codex', model: 'gpt-5.6-codex' }) })
-
-    const native = parseBotCliArgs(['create', 'codex', '--stdin'])
-    if ('help' in native) throw new Error('Unexpected help')
-    delete native.args.stdin
-    native.args.initialPrompt = 'Inspect the tests.\nFix the failure.'
-    await requestBotControl('http://127.0.0.1:12345', 'secret', native)
-    const [, nativeInit] = (fetchMock.mock.calls as unknown as [URL, RequestInit][])[1]
-    expect(nativeInit).toMatchObject({ method: 'POST', body: JSON.stringify({ agent: 'codex', initialPrompt: 'Inspect the tests.\nFix the failure.' }) })
-
-    const send = parseBotCliArgs(['send', 'worker-1', 'fix', 'the', 'tests'])
-    if ('help' in send) throw new Error('Unexpected help')
-    await requestBotControl('http://127.0.0.1:12345', 'secret', send)
-    const [sendUrl, sendInit] = (fetchMock.mock.calls as unknown as [URL, RequestInit][])[2]
-    expect(String(sendUrl)).toBe('http://127.0.0.1:12345/v1/terminals/worker-1/input')
-    expect(sendInit).toMatchObject({ method: 'POST', body: JSON.stringify({ data: 'fix the tests' }) })
+    expect(await requestBotControl('http://127.0.0.1:12345', 'secret', parsed)).toEqual(receipt)
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toBe('http://127.0.0.1:12345/v1/inputs/handled')
+    expect(init).toMatchObject({ method: 'POST', headers: { authorization: 'Bearer secret', 'content-type': 'application/json' } })
+    expect(JSON.parse(String(init.body))).toEqual({ id: 'repair' })
   })
 })

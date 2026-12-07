@@ -42,7 +42,8 @@ export interface HeadlessServiceDependencies {
   startOmp(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
   steerOmp?(runtimeId: string, prompt: string, images?: readonly PromptImage[]): Promise<boolean>
-  prepareBot?(cwd: string, projectId: string, conversationId: string): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  prepareBot?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  offerBotInput?(botId: string, inputId: string, text: string): boolean
   resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string): Promise<string | undefined>
   resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string): Promise<string | undefined>
   bindBotConversation?(pluginId: HeadlessProvider, resume: string, projectId: string, cwd: string, conversationId: string): Promise<void>
@@ -160,7 +161,11 @@ export class HeadlessService {
       : undefined
     const botConversationId = options.role === 'bot' ? indexedConversationId ?? randomUUID() : undefined
     const bot = options.role === 'bot'
-      ? await this.dependencies.prepareBot?.(cwd, options.projectId, botConversationId!) ?? (() => { throw new Error('Headless Bot control is unavailable') })()
+      ? await this.dependencies.prepareBot?.(cwd, options.projectId, botConversationId!, (id) => {
+        if (job.status !== 'running') return
+        job.handledInputIds = [...(job.handledInputIds ?? []), id]
+        this.publish(job)
+      }) ?? (() => { throw new Error('Headless Bot control is unavailable') })()
       : undefined
     const prompt = bot ? `${bot.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
     const job: HeadlessJob = {
@@ -237,6 +242,17 @@ export class HeadlessService {
     const job = this.jobs.get(id)
     if (!job) throw new Error('Headless job was not found')
     return snapshot(job)
+  }
+
+  offerBotInput(jobValue: unknown, inputValue: unknown, textValue: unknown): boolean {
+    const id = requireId(jobValue, 'headless job id')
+    const inputId = requireId(inputValue, 'Bot input id')
+    const text = requireString(textValue, 'Bot input', { min: 1, max: 4096, trim: true })
+    const job = this.jobs.get(id)
+    const botId = this.active.get(id)?.botId
+    return job?.status === 'running' && job.role === 'bot' && botId
+      ? (this.dependencies.offerBotInput?.(botId, inputId, text) ?? false)
+      : false
   }
 
   async cancel(value: unknown): Promise<boolean> {

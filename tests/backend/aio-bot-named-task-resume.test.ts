@@ -82,7 +82,7 @@ function taskRunners(memory: Map<string, NativeMemory>): Record<NamedBotTaskAgen
     state.turn += 1
     return { resume, text: `Recalled ${state.secret} on turn ${state.turn}` }
   }
-  return { omp: run, claude: run, codex: run, 'grok-build': run }
+  return { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
 }
 
 async function waitForHttpTask(environment: Record<string, string>, taskName: string, generation: number) {
@@ -134,7 +134,7 @@ function matrixRunners(memory: Map<string, MatrixNativeMemory>, scopedCalls: str
     }
     return { resume, text: `Verified private state at turn ${generation}` }
   }
-  return { omp: run, claude: run, codex: run, 'grok-build': run }
+  return { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
 }
 
 describe('named Bot task continuation', () => {
@@ -147,7 +147,7 @@ describe('named Bot task continuation', () => {
       turn.onResume('native-wait-session')
       return result
     }
-    const tasks = namedTasks(join(directory, 'tasks.json'), { omp: run, claude: run, codex: run, 'grok-build': run })
+    const tasks = namedTasks(join(directory, 'tasks.json'), { omp: run, claude: run, codex: run, pi: run, 'grok-build': run })
     const admitted = await tasks.start('owner', directory, 'project', {
       task: 'event-wait', agent: 'claude', prompt: 'work', environment: {},
     })
@@ -412,7 +412,7 @@ describe('named Bot task continuation', () => {
       if (input.replace) return { resume: `replacement-${randomUUID()}`, text: 'Provider replaced the native session' }
       return { resume: turn.resume, text: `Verified ${input.label} turn ${state.turn}` }
     }
-    const runners = { omp: run, claude: run, codex: run, 'grok-build': run }
+    const runners = { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
     const records = [
       { owner: 'main-a', task: 'shared', label: 'a-shared', secret: randomUUID() },
       { owner: 'main-b', task: 'shared', label: 'b-shared', secret: randomUUID() },
@@ -519,7 +519,7 @@ describe('named Bot task continuation', () => {
       await entered
       return { resume, text: 'continued' }
     }
-    const tasks = namedTasks(statePath, { omp: run, claude: run, codex: run, 'grok-build': run })
+    const tasks = namedTasks(statePath, { omp: run, claude: run, codex: run, pi: run, 'grok-build': run })
     await tasks.start('owner', directory, 'project', {
       task: 'shared', agent: 'codex', prompt: 'first', environment: {},
     })
@@ -554,7 +554,7 @@ describe('named Bot task continuation', () => {
     await writeFile(blockedDirectory, 'temporary obstruction')
     const run = vi.fn(async (turn: NamedBotTaskRun) => ({ resume: turn.resume ?? 'native', text: 'done' }))
     const tasks = namedTasks(join(blockedDirectory, 'state.json'), {
-      omp: run, claude: run, codex: run, 'grok-build': run,
+      omp: run, claude: run, codex: run, pi: run, 'grok-build': run,
     })
     const rejectedSettled = vi.fn()
 
@@ -593,7 +593,7 @@ describe('named Bot task continuation', () => {
     const run: NamedBotTaskRunner = (turn) => new Promise((_resolve, reject) => {
       turn.signal.addEventListener('abort', () => reject(new Error('Shutdown before native checkpoint')), { once: true })
     })
-    const tasks = namedTasks(statePath, { omp: run, claude: run, codex: run, 'grok-build': run })
+    const tasks = namedTasks(statePath, { omp: run, claude: run, codex: run, pi: run, 'grok-build': run })
     const internals = tasks as unknown as { persist(): Promise<void> }
     const originalPersist = internals.persist.bind(tasks)
     let firstPersist = true
@@ -659,7 +659,7 @@ describe('named Bot task continuation', () => {
       return { resume, text: `depth ${spec.depth} completed` }
     }
     const firstTasks = namedTasks(statePath, {
-      omp: nestedRun, claude: nestedRun, codex: nestedRun, 'grok-build': nestedRun,
+      omp: nestedRun, claude: nestedRun, codex: nestedRun, pi: nestedRun, 'grok-build': nestedRun,
     })
     const firstControl = control(firstTasks)
     const bot = await firstControl.prepare(directory, 'project', 'nested-shutdown-owner')
@@ -678,7 +678,7 @@ describe('named Bot task continuation', () => {
 
     allowCompletion = true
     const restartedTasks = namedTasks(statePath, {
-      omp: nestedRun, claude: nestedRun, codex: nestedRun, 'grok-build': nestedRun,
+      omp: nestedRun, claude: nestedRun, codex: nestedRun, pi: nestedRun, 'grok-build': nestedRun,
     })
     const restartedControl = control(restartedTasks)
     const resumedBot = await restartedControl.prepare(directory, 'project', 'nested-shutdown-owner')
@@ -707,7 +707,7 @@ describe('named Bot task continuation', () => {
       turn.onResume('native-close')
       turn.signal.addEventListener('abort', () => reject(new Error('Turn aborted during shutdown')), { once: true })
     })
-    const tasks = new NamedBotTaskService(statePath, { omp: run, claude: run, codex: run, 'grok-build': run })
+    const tasks = new NamedBotTaskService(statePath, { omp: run, claude: run, codex: run, pi: run, 'grok-build': run })
     expect(await tasks.start('owner', directory, 'project', {
       task: 'closing', agent: 'omp', prompt: 'wait', environment: {},
     })).toMatchObject({ status: 'running' })

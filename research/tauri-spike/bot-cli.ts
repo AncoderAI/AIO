@@ -1,10 +1,11 @@
 import { open } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { Readable } from 'node:stream'
-import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
+import { isTerminalAgent } from './cli-plugins/adapters'
 import type { BotQueueAgent } from './bot-task-queue'
+import type { NamedBotTaskAgent } from './named-bot-tasks'
 
-type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | 'task-list' | 'task-start' | 'task-continue' | 'queue-start' | 'queue-status' | 'queue-wait' | 'queue-resume' | 'queue-pause'
+type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | 'input-list' | 'input-handled' | 'input-next-turn' | 'agent-list' | 'agent-models' | 'task-plan' | 'task-list' | 'task-wait' | 'task-start' | 'task-continue' | 'queue-start' | 'queue-status' | 'queue-wait' | 'queue-resume' | 'queue-pause'
 
 const MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024
 const MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1000
@@ -19,17 +20,21 @@ interface ParsedCommand {
   json: boolean
 }
 
-const HELP = `AIO Bot terminal controller
+const HELP = `AIO Bot headless task controller
 
 Usage:
   aio-bot list [--json]
-  aio-bot create <omp|claude|codex|grok-build> [--model <model-id>] [--stdin] [--json]
-  aio-bot send <terminal-id> <prompt>|--stdin [--json]
-  aio-bot close <terminal-id> [--json]
   aio-bot events [--wait <milliseconds|next>] [--json]
   aio-bot report <status> <summary>|--stdin [--json]
+  aio-bot input-list [--json]
+  aio-bot input-handled <input-id> [--json]
+  aio-bot input-next-turn <input-id> [--json]
+  aio-bot agent-list [--json]
+  aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
+  aio-bot task-plan --stdin [--json]
   aio-bot task-list [--json]
-  aio-bot task-start <task> <omp|claude|codex|grok-build> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
+  aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
+  aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
   aio-bot task-continue <task> <prompt>|--stdin [--timeout-ms <milliseconds>] [--json]
   aio-bot queue-start <batch-id> <manifest.json> [--json]
   aio-bot queue-status <batch-id> [--task-id <task-id>] [--json]
@@ -37,7 +42,7 @@ Usage:
   aio-bot queue-resume <batch-id> [--json]
   aio-bot queue-pause <batch-id> [--json]
 
-Commands operate only on terminals owned by the current AIO Bot session.`
+Commands operate within the current AIO Bot session.`
 
 function fail(message: string): never {
   throw new Error(message)
@@ -90,6 +95,37 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
     if (values.length) fail('task-list does not accept positional arguments')
     return { command, args: {}, json }
   }
+  if (command === 'task-wait') {
+    const [task, flag, value] = values
+    if (!task || !TASK_NAME.test(task)) fail('task-wait requires a valid task name')
+    if (values.length !== 1 && (values.length !== 3 || flag !== '--timeout-ms' || !/^\d+$/.test(value))) {
+      fail('task-wait accepts only --timeout-ms <milliseconds>')
+    }
+    const timeoutMs = namedTaskWaitTimeout(Number(value ?? 0))
+    return { command, args: { task, timeoutMs }, json }
+  }
+  if (command === 'agent-list') {
+    if (values.length) fail('agent-list accepts no arguments')
+    return { command, args: {}, json }
+  }
+  if (command === 'agent-models') {
+    const [agent] = values
+    if (values.length !== 1 || (!isTerminalAgent(agent) && agent !== 'grok-build')) fail('agent-models requires a supported agent')
+    return { command, args: { agent }, json }
+  }
+  if (command === 'task-plan') {
+    if (values.length !== 1 || values[0] !== '--stdin') fail('task-plan requires a JSON plan on --stdin')
+    return { command, args: { stdin: true }, json }
+  }
+  if (command === 'input-list') {
+    if (values.length) fail('input-list accepts no arguments')
+    return { command, args: {}, json }
+  }
+  if (command === 'input-handled' || command === 'input-next-turn') {
+    const [id] = values
+    if (values.length !== 1 || !id || !TASK_NAME.test(id)) fail(`${command} requires a valid input id`)
+    return { command, args: { id }, json }
+  }
   if (command === 'task-start') {
     const stdinIndex = values.indexOf('--stdin')
     const stdin = stdinIndex >= 0
@@ -112,7 +148,7 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
     const task = values.shift()
     const agent = values.shift()
     if (!task || !TASK_NAME.test(task)) fail('task-start requires a valid task name')
-    if (!isTerminalAgent(agent) && agent !== 'grok-build') fail('task-start requires omp, claude, codex, or grok-build')
+    if (!isTerminalAgent(agent) && agent !== 'grok-build') fail('task-start requires omp, claude, codex, grok-build, or pi')
     const prompt = values.join(' ')
     if (stdin ? values.length : !prompt) fail('task-start requires a prompt or --stdin')
     return { command, args: { task, agent, ...(stdin ? { stdin: true } : { prompt }), ...(model ? { model } : {}), timeoutMs }, json }
@@ -133,36 +169,8 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
     if (!prompt) fail('task-continue requires a prompt or --stdin')
     return { command, args: { task, prompt, timeoutMs }, json }
   }
-  if (command === 'create') {
-    const stdinIndex = values.indexOf('--stdin')
-    const stdin = stdinIndex >= 0
-    if (stdin) values.splice(stdinIndex, 1)
-    const modelIndex = values.indexOf('--model')
-    let model: string | undefined
-    if (modelIndex >= 0) {
-      model = values[modelIndex + 1]
-      if (!model || model.length > 256 || hasControlCharacter(model)) fail('create --model requires a valid model id')
-      values.splice(modelIndex, 2)
-    }
-    const agent = values.shift()
-    if (!isTerminalAgent(agent) && agent !== 'grok-build') fail('create requires omp, claude, codex, or grok-build')
-    if (stdin && (agent === 'grok-build' || !codingCliAdapter(agent).supportsInitialPrompt)) fail('create --stdin is supported only for Claude Code and Codex')
-    if (values.length) fail('create accepts one agent name')
-    return { command, args: { agent, ...(model ? { model } : {}), ...(stdin ? { stdin: true } : {}) }, json }
-  }
-  if (command === 'send') {
-    const terminalId = values.shift()
-    if (terminalId && values.length === 1 && values[0] === '--stdin') {
-      return { command, args: { terminalId, stdin: true }, json }
-    }
-    const prompt = values.join(' ')
-    if (!terminalId || !prompt) fail('send requires a terminal id and prompt')
-    return { command, args: { terminalId, prompt }, json }
-  }
-  if (command === 'close') {
-    const terminalId = values.shift()
-    if (!terminalId || values.length) fail('close requires one terminal id')
-    return { command, args: { terminalId }, json }
+  if (command === 'create' || command === 'send' || command === 'close') {
+    fail('Bot delegation is headless only. Use task-start or task-continue')
   }
   if (command === 'events') {
     const waitIndex = values.indexOf('--wait')
@@ -201,7 +209,32 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
   if (parsed.command === 'close') { path += `/${terminalId}`; method = 'DELETE' }
   if (parsed.command === 'events') path = parsed.args.wait === 'next' ? '/v1/events?wait=next' : `/v1/events?waitMs=${parsed.args.wait}`
   if (parsed.command === 'report') { path = '/v1/events'; method = 'POST'; body = { status: parsed.args.status, summary: parsed.args.summary } }
+  if (parsed.command === 'input-list') path = '/v1/inputs'
+  if (parsed.command === 'input-handled' || parsed.command === 'input-next-turn') {
+    path = parsed.command === 'input-handled' ? '/v1/inputs/handled' : '/v1/inputs/next-turn'
+    method = 'POST'
+    body = { id: parsed.args.id }
+  }
   if (parsed.command === 'task-list') path = '/v1/tasks'
+  if (parsed.command === 'task-wait') {
+    const task = String(parsed.args.task)
+    const summary = await request(baseUrl, token, `/v1/tasks/${encodeURIComponent(task)}`, 'GET', undefined, timeoutMs)
+    if (summary.task !== task) fail('AIO Bot control returned a different named task')
+    if (summary.status === 'idle' || summary.status === 'failed') return summary
+    return waitForNamedTask(baseUrl, token, task, summary, namedTaskWaitTimeout(parsed.args.timeoutMs))
+  }
+  if (parsed.command === 'agent-list') path = '/v1/agents'
+  if (parsed.command === 'agent-models') {
+    return request(baseUrl, token, `/v1/agents/${encodeURIComponent(String(parsed.args.agent))}/models`, 'GET', undefined, Math.max(timeoutMs, 30_000))
+  }
+  if (parsed.command === 'task-plan') {
+    const result = await request(baseUrl, token, '/v1/task-plans', 'POST', { tasks: parsed.args.tasks }, Math.max(timeoutMs, 30_000))
+    if (typeof result.id !== 'string' || !TASK_NAME.test(result.id)
+      || (result.status !== 'started' && result.status !== 'failed')) {
+      fail('AIO Bot control returned an invalid dispatch result')
+    }
+    return result
+  }
   if (parsed.command === 'task-start') {
     path = '/v1/tasks'; method = 'POST'
     const { timeoutMs: _timeoutMs, ...input } = parsed.args
@@ -218,8 +251,9 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
   }
   if (parsed.command === 'task-start' || parsed.command === 'task-continue') {
     const namedTaskTimeoutMs = namedTaskWaitTimeout(parsed.args.timeoutMs)
-    const admitted = await request(baseUrl, token, path, method, body, timeoutMs)
-    return waitForNamedTask(baseUrl, token, String(parsed.args.task), admitted, namedTaskTimeoutMs)
+    const admitted = await request(baseUrl, token, path, method, body, parsed.command === 'task-start' ? Math.max(timeoutMs, 30_000) : timeoutMs)
+    const task = String(parsed.args.task)
+    return waitForNamedTask(baseUrl, token, task, admitted, namedTaskTimeoutMs)
   }
   if (parsed.command === 'events' && parsed.args.wait === 'next') return requestBotEvent(baseUrl, token, path, 0)
   const requestTimeout = parsed.command === 'events' && parsed.args.wait === 'next'
@@ -260,7 +294,7 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
     return '/v1/tasks/' + encodeURIComponent(name)
   }
   return {
-    async create(agent: BotQueueAgent, options: { model?: string; initialPrompt?: string } = {}) {
+    async create(agent: BotQueueAgent, options: { model?: string; initialPrompt?: string; fallbackTask?: string } = {}) {
       const receipt = await call('/v1/terminals', 'POST', { agent, ...options })
       if (typeof receipt.terminalId !== 'string') fail('AIO Bot control returned an invalid worker receipt')
       return { terminalId: receipt.terminalId }
@@ -276,11 +310,11 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
       return result.events as BotEvent[]
     },
     report: (status: string, summary: string) => call('/v1/events', 'POST', { status, summary }),
-    async startTask(options: { task: string; agent: BotQueueAgent; prompt: string; model?: string; timeoutMs?: number }) {
+    async startTask(options: { task: string; agent: NamedBotTaskAgent; prompt: string; model?: string; timeoutMs?: number }) {
       taskPath(options.task)
       const { timeoutMs = 0, ...input } = options
       namedTaskWaitTimeout(timeoutMs)
-      const admitted = await call('/v1/tasks', 'POST', input)
+      const admitted = await call('/v1/tasks', 'POST', input, 30_000)
       return waitForNamedTask(baseUrl, token, options.task, admitted, timeoutMs)
     },
     async continueTask(taskOrOptions: string | { task: string; prompt: string; timeoutMs?: number }, prompt?: string) {
@@ -418,7 +452,7 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
   }
   const baseUrl = env.AIO_BOT_API_URL
   const token = env.AIO_BOT_CAPABILITY
-  if (!baseUrl || !token) fail('This command must run inside an AIO Bot terminal')
+  if (!baseUrl || !token) fail('This command must run inside an AIO Bot session')
   if (parsed.args.stdin) {
     if ((stdin as Readable & { isTTY?: boolean }).isTTY) fail(`Pipe UTF-8 text to ${parsed.command} --stdin`)
     stdin.setEncoding('utf8')
@@ -431,8 +465,14 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
     }
     if (!value.trim()) fail(`No ${parsed.command === 'report' ? 'report summary' : 'task text'} on stdin`)
     delete parsed.args.stdin
-    if (parsed.command === 'create') parsed.args.initialPrompt = value
-    else if (parsed.command === 'send' || parsed.command === 'task-start' || parsed.command === 'task-continue') parsed.args.prompt = value
+    if (parsed.command === 'task-plan') {
+      let plan: unknown
+      try { plan = JSON.parse(value) } catch { fail('task-plan stdin must contain a JSON object with a tasks array') }
+      if (!plan || typeof plan !== 'object' || !('tasks' in plan) || !Array.isArray(plan.tasks)) {
+        fail('task-plan stdin must contain a JSON object with a tasks array')
+      }
+      parsed.args.tasks = plan.tasks
+    } else if (parsed.command === 'task-start' || parsed.command === 'task-continue') parsed.args.prompt = value
     else {
       if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_REPORT_BODY_BYTES) {
         fail('Report summary exceeds the request limit after JSON encoding')

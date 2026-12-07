@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { AgentOptions, Run, SDKAgent } from '@cursor/sdk'
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { GrokBuildModel } from '../../../../src/types/api'
 import type { CodingReceipt } from '../../coding/types'
 import { GrokBuildCredentialStore, type GrokBuildCredentials } from './credential-store'
 import { isGrokBuildLoginUrl, sdkExecutionFailure, type GrokBuildStatus, type WireTurn, type WorkerRequest } from './protocol'
@@ -120,11 +121,12 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
   }
   const { Agent } = await loadSdk()
   signal.throwIfAborted()
+  const model = { id: turn.model ?? 'grok-4.7' }
   // AIO has authorized the session directory. The provider uses the SDK's
   // full-access mode with built-in tools and without ambient MCP servers.
   const options: AgentOptions = {
     apiKey: credential.apiKey,
-    model: { id: turn.model ?? 'grok-4.7' },
+    model,
     local: { cwd, sandboxOptions: { enabled: false }, settingSources: [] },
     mcpServers: {},
   }
@@ -144,7 +146,7 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     send(id, 'native', agent.agentId)
     signal.throwIfAborted()
     stage = 'submitting the request'
-    const run = await agent.send(turn.images?.length ? { text: turn.prompt, images: turn.images } : turn.prompt)
+    const run = await agent.send(turn.images?.length ? { text: turn.prompt, images: turn.images } : turn.prompt, { model })
     const pending = runs.get(id)
     if (pending) pending.run = run
     if (signal.aborted) await run.cancel()
@@ -184,6 +186,21 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
   }
 }
 
+async function listModels(): Promise<GrokBuildModel[]> {
+  const credential = await credentials.load()
+  if (signingOut || !credential || credentialStatus(credential).status !== 'logged-in') {
+    throw new Error('Sign in to Grok Build in Providers first.')
+  }
+  const { Cursor } = await loadSdk()
+  try {
+    const catalog = await Cursor.models.list({ apiKey: credential.apiKey })
+    return catalog.filter(({ id }) => id.trim() === id && id.length > 0 && id.length <= 256)
+      .map(({ id, displayName, description }) => ({ id, displayName, description }))
+  } catch (error) {
+    throw new Error(sdkExecutionFailure('loading the model catalog', error))
+  }
+}
+
 async function stopRuns(): Promise<void> {
   const current = [...runs.values()]
   await Promise.allSettled(current.map(async ({ controller, done, run }) => {
@@ -198,6 +215,7 @@ async function handle(request: WorkerRequest): Promise<unknown> {
     case 'status':
       if (process.platform !== 'win32') return { status: 'failed', error: 'Grok Build login requires Windows in this release.' }
       return login ? { status: 'waiting', url: loginUrl } : credentialStatus(await credentials.load())
+    case 'listModels': return listModels()
     case 'login': return startLogin(request.id)
     case 'cancelLogin':
       login?.controller.abort()
