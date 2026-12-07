@@ -12,7 +12,7 @@ import { IconButton } from './ui'
 import { AgentWorktreeList } from './AgentWorktreeList'
 
 const viewTitles: Record<Exclude<WorkspaceView, 'session'>, MessageKey> = {
-  projects: 'nav.projects', activity: 'nav.activity', plugins: 'nav.capabilities', skills: 'nav.skills', settings: 'nav.settings',
+  projects: 'nav.projects', activity: 'nav.activity', plugins: 'nav.capabilities', skills: 'nav.skills', settings: 'nav.settings', gateway: 'gateway.title',
 }
 
 interface TitleToolbarProps {

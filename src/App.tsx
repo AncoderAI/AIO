@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
-import { GitBranch, PanelLeft } from 'lucide-react'
+import { GitBranch, Network, PanelLeft, Settings } from 'lucide-react'
 import { Sidebar } from '@/components/Sidebar'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
@@ -65,6 +65,7 @@ const CodingCliPluginsSettings = lazy(() => import('@/components/CodingCliPlugin
 const PluginsPage = lazy(() => import('@/pages/PluginsPage').then((module) => ({ default: module.PluginsPage })))
 const SkillsPage = lazy(() => import('@/pages/SkillsPage').then((module) => ({ default: module.SkillsPage })))
 const OnboardingWizard = lazy(() => import('@/components/onboarding/OnboardingWizard').then((module) => ({ default: module.OnboardingWizard })))
+const GatewaySettings = lazy(() => import('@/pages/settings/GatewaySettings').then((module) => ({ default: module.GatewaySettings })))
 const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((module) => ({ default: module.SettingsPage })))
 
 const hasBridge = () => typeof window !== 'undefined' && typeof window.prime !== 'undefined'
@@ -105,12 +106,14 @@ const HARNESS_PROVIDER_DOCS: Record<HarnessId, string> = {
   omp: 'https://github.com/can1357/oh-my-pi/blob/main/docs/providers.md',
 }
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string
+const UTILITY_VIEWS = new Set<WorkspaceView>(['gateway', 'settings'])
 const LOADING_VIEW_LABEL_KEYS: Partial<Record<WorkspaceView, MessageKey>> = {
   projects: 'nav.projects',
   activity: 'nav.activity',
   plugins: 'nav.capabilities',
   skills: 'nav.skills',
   settings: 'nav.settings',
+  gateway: 'gateway.title',
 }
 const LoadingPanel = ({ label }: { label: string }) => {
   const { t } = useI18n()
@@ -166,13 +169,19 @@ export default function App() {
   const [projectLibrary, setProjectLibrary] = useState<ProjectRecord[]>([])
   const [pageHistory, setPageHistory] = useState<Exclude<WorkspaceView, 'session'>[]>([])
   const view: WorkspaceView = pageHistory.at(-1) ?? 'session'
+  const sidebarHiddenForPage = UTILITY_VIEWS.has(view)
   const [gitGraphOpen, setGitGraphOpen] = useState(false)
   const [gitGraphMounted, setGitGraphMounted] = useState(false)
   const gitGraphVisible = gitGraphOpen && view === 'session'
   const setView = useCallback((nextView: WorkspaceView) => {
     setPageHistory((history) => {
       if (nextView === 'session') return history.length ? [] : history
-      return history.at(-1) === nextView ? history : [...history, nextView]
+      const currentView = history.at(-1) ?? 'session'
+      if (currentView === nextView) return history
+      if (UTILITY_VIEWS.has(currentView) && UTILITY_VIEWS.has(nextView)) {
+        return [...history.slice(0, -1), nextView]
+      }
+      return [...history, nextView]
     })
   }, [])
   const closePage = useCallback(() => setPageHistory((history) => history.slice(0, -1)), [])
@@ -455,6 +464,7 @@ export default function App() {
     }, 120)
   }, [cancelSidebarHide, hideAutomaticSidebar])
   const revealAutomaticSidebar = () => {
+    if (sidebarHiddenForPage) return
     cancelSidebarHide()
     setSidebarVisibility((current) => current === 'hidden' ? 'automatic' : current)
   }
@@ -463,7 +473,8 @@ export default function App() {
   const inspectorManualRef = useRef(false)
   const inspectorHideTimerRef = useRef<number | undefined>(undefined)
   const sidebarPinned = autoHidePanels && view !== 'session'
-  const sidebarVisible = autoHidePanels ? sidebarPinned || sidebarVisibility !== 'hidden' : settingsState.sidebarOpen && !layout.sidebarSuppressed
+  const sidebarLocked = sidebarPinned || sidebarHiddenForPage
+  const sidebarVisible = !sidebarHiddenForPage && (autoHidePanels ? sidebarPinned || sidebarVisibility !== 'hidden' : settingsState.sidebarOpen && !layout.sidebarSuppressed)
   const inspectorVisible = view === 'session' && !gitGraphVisible && (autoHidePanels ? inspectorRevealed : settingsState.inspectorOpen && !layout.inspectorSuppressed)
   const handlePanelBlur = (event: ReactFocusEvent, panel: 'sidebar' | 'inspector') => {
     if (!autoHidePanels) return
@@ -638,10 +649,10 @@ export default function App() {
     clearSessionAttention, reportError, t,
   })
   const toggleSidebar = useCallback(() => {
-    if (sidebarPinned) return
+    if (sidebarLocked) return
     if (!autoHidePanels) { persistToggleSidebar(); return }
     setSidebarPinnedPreference(sidebarVisibility !== 'manual')
-  }, [autoHidePanels, persistToggleSidebar, setSidebarPinnedPreference, sidebarPinned, sidebarVisibility])
+  }, [autoHidePanels, persistToggleSidebar, setSidebarPinnedPreference, sidebarLocked, sidebarVisibility])
   const closeSidebar = useCallback(() => {
     if (sidebarPinned) return
     if (!autoHidePanels) {
@@ -1253,7 +1264,8 @@ export default function App() {
     : view === 'plugins' && !ompReady ? <div className="page scroll-area"><div className="page-container">{cliSettings}</div></div>
     : view === 'plugins' ? <PluginsPage cliSettings={cliSettings} harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} activeProjectPath={activeProject?.primaryFolder} askUserEnabled={settingsState.settings.askUserEnabled} onSetAskUserEnabled={(enabled) => settingsState.updateSettings({ askUserEnabled: enabled })} browserEnabled={settingsState.settings.browserEnabled} onSetBrowserEnabled={(enabled) => settingsState.updateSettings({ browserEnabled: enabled })} onOpenExternal={openExternal} onRefresh={pluginSkills.refresh} onInstall={installSkill} onInstallExtension={installExtension} onConnectMcp={connectMcp} onSetMcpEnabled={setMcpEnabled} onMutateCapability={mutateCapability} />
     : view === 'skills' ? <SkillsPage harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} onRefresh={pluginSkills.refresh} onReveal={revealInFileManager} onReadDocument={(path) => bridge ? bridge.plugins.readSkillDocument(path, activeHarness) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} skillRun={liveSkillRun ?? undefined} onStartSkillRun={async (options: SkillRunStartOptions) => { if (!bridge) throw new Error(t('app.error.skillsDesktopOnly')); setLiveSkillRun(await bridge.skillRuns.start(options)) }} onStopSkillRun={async () => { if (!bridge) return; await bridge.skillRuns.stop() }} onContinueSkillRun={async (runId) => { if (!bridge) return; setLiveSkillRun(await bridge.skillRuns.continue(runId, 30 * 60_000)) }} onInstallSkillRun={async (runId, name) => { if (!bridge) return; await bridge.skillRuns.install(runId, name); await pluginSkills.refresh(); setToast('Skill installed to your personal library.') }} onReportSkillRun={(runId) => bridge ? bridge.skillRuns.report(runId) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} />
-    : view === 'settings' ? <SettingsPage cliSettings={cliSettings} cliPlugins={cliPlugins} showOmpSettings={!registry || cliPlugins.some((plugin) => plugin.id === 'omp' && plugin.installed && plugin.enabled)} initialSection={settingsSectionRequest.section} initialSectionRequestId={settingsSectionRequest.id} settings={settingsState.settings} meta={meta} bridge={bridge} providerCatalog={provider.catalog} onUpdate={settingsState.updateSettings} onRefreshHarnesses={refreshDetectedHarnesses} onRefreshProviders={() => provider.refresh(true)} onSetProviderEnabled={provider.setEnabled} onSetAllProvidersEnabled={provider.setAllEnabled} onSetAllProvidersDisabled={provider.setAllDisabled} onSetModelEnabled={provider.setModelEnabled} onResetBrowser={async () => {
+    : view === 'gateway' ? <div className="settings-content__inner"><GatewaySettings bridge={bridge} plugins={cliPlugins} /></div>
+    : view === 'settings' ? <SettingsPage cliSettings={cliSettings} showOmpSettings={!registry || cliPlugins.some((plugin) => plugin.id === 'omp' && plugin.installed && plugin.enabled)} initialSection={settingsSectionRequest.section} initialSectionRequestId={settingsSectionRequest.id} settings={settingsState.settings} meta={meta} providerCatalog={provider.catalog} onUpdate={settingsState.updateSettings} onRefreshHarnesses={refreshDetectedHarnesses} onRefreshProviders={() => provider.refresh(true)} onSetProviderEnabled={provider.setEnabled} onSetAllProvidersEnabled={provider.setAllEnabled} onSetAllProvidersDisabled={provider.setAllDisabled} onSetModelEnabled={provider.setModelEnabled} onResetBrowser={async () => {
         if (!bridge) throw new Error(t('app.error.browserDataDesktopOnly'))
         if (!await bridge.settings.resetBrowserData()) { const error = new Error(t('app.error.browserDataClearFailed')); reportError(error); throw error }
         setBrowserGeneration((value) => value + 1)
@@ -1382,7 +1394,7 @@ export default function App() {
       }
     }}>
     <div className="sidebar-rail" onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
-      <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
+      <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarLocked} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
       <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => {
         if (!filesOpen) {
           setGitGraphOpen(false)
@@ -1412,6 +1424,8 @@ export default function App() {
         modelsByProvider={provider.modelsByProvider}
         providers={provider.catalog?.providers ?? EMPTY_PROVIDERS}
       /> : null}
+      <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={view === 'gateway' ? 'is-active' : ''} aria-current={view === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
+      <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={view === 'settings' ? 'is-active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}

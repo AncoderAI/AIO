@@ -19,7 +19,6 @@ import {
   PanelLeftClose,
   MoreHorizontal,
   Search,
-  Settings,
   SquarePen,
   Terminal as TerminalIcon,
   Trash2,
@@ -254,7 +253,6 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const newSessionShortcut = shortcutLabel(platform, ['Primary', 'N'])
   const sidebarShortcut = shortcutLabel(platform, ['Primary', 'B'])
   const commandsShortcut = shortcutLabel(platform, ['Primary', 'K'])
-  const settingsShortcut = shortcutLabel(platform, ['Primary', ','])
   const updateCopy = updateControlCopy(updateState, t)
   const updateConfirm = updateConfirmCopy(updateState, t)
   const updateBusy = updateState.phase === 'checking' || updateState.phase === 'downloading'
@@ -549,9 +547,8 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           <button type="button" title={t('nav.plugins')} className={activeView === 'plugins' ? 'is-active' : ''} onClick={() => onNavigate('plugins')}><PackageOpen size={15} /><span>{t('nav.plugins')}</span></button>
         </nav>
         <button type="button" title={t('sidebar.commands')} onClick={onOpenPalette}><Search size={15} /><span>{t('sidebar.commands')}</span><kbd>{commandsShortcut}</kbd></button>
-        <button type="button" title={t('nav.skills')} className={activeView === 'skills' ? 'is-active' : ''} onClick={() => onNavigate('skills')}><WandSparkles size={15} /><span>{t('nav.skills')}</span></button>
         <div className="sidebar__footer-row">
-          <button type="button" title={t('nav.settings')} className={activeView === 'settings' ? 'is-active' : ''} onClick={() => onNavigate('settings')}><Settings size={15} /><span>{t('nav.settings')}</span><kbd>{settingsShortcut}</kbd></button>
+          <button type="button" title={t('nav.skills')} className={activeView === 'skills' ? 'is-active' : ''} onClick={() => onNavigate('skills')}><WandSparkles size={15} /><span>{t('nav.skills')}</span></button>
           {updateVisible ? (
             <>
               <span className="sr-only" role="status" aria-live="polite">{updateAnnouncement(updateState, t)}</span>

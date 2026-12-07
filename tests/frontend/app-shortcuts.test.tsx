@@ -50,6 +50,21 @@ describe('app keyboard shortcuts lifecycle', () => {
     let root = createRoot(container)
     const key = 'aio.sidebar-pinned.v1'
     const trigger = () => container.querySelector<HTMLButtonElement>('[data-testid="sidebar-hover-trigger"]')!
+    const verifySidebarOnUtilityPages = async () => {
+      const before = trigger().getAttribute('aria-expanded')
+      const preference = window.localStorage.getItem(key)
+      for (const id of ['workbench-gateway-button', 'workbench-settings-button']) {
+        const button = container.querySelector<HTMLButtonElement>(`#${id}`)
+        await act(async () => button?.click())
+        expect(button?.getAttribute('aria-current')).toBe('page')
+        expect(trigger().getAttribute('aria-expanded')).toBe('false')
+        expect(container.querySelector('.auto-hide-panel--sidebar')?.hasAttribute('data-collapsed')).toBe(true)
+        expect(window.localStorage.getItem(key)).toBe(preference)
+        const close = container.querySelector<HTMLButtonElement>('.title-toolbar button[aria-label="关闭页面"]')
+        await act(async () => close?.click())
+        expect(trigger().getAttribute('aria-expanded')).toBe(before)
+      }
+    }
     const reopen = async () => {
       await act(async () => root.unmount())
       root = createRoot(container)
@@ -59,12 +74,14 @@ describe('app keyboard shortcuts lifecycle', () => {
     try {
       await act(async () => root.render(<App />))
       expect(trigger().getAttribute('aria-expanded')).toBe('false')
+      await verifySidebarOnUtilityPages()
       await act(async () => trigger().dispatchEvent(new PointerEvent('pointerover', { bubbles: true })))
       expect(trigger().getAttribute('aria-expanded')).toBe('true')
       expect(window.localStorage.getItem(key)).toBeNull()
       await act(async () => trigger().click())
       await reopen()
       expect(trigger().getAttribute('aria-expanded')).toBe('true')
+      await verifySidebarOnUtilityPages()
       await act(async () => trigger().click())
       expect(trigger().getAttribute('aria-expanded')).toBe('false')
       await reopen()
@@ -149,7 +166,7 @@ describe('app keyboard shortcuts lifecycle', () => {
     }
   })
 
-  it('keeps the Tauri sidebar visible on pages and restores automatic hiding on return', async () => {
+  it('restores the Tauri sidebar when closing Settings opened by shortcut over Plugins', async () => {
     const tauriWindow = window as typeof window & { __TAURI__?: unknown }
     tauriWindow.__TAURI__ = {
       core: { invoke: async () => ({ claude: { available: false }, codex: { available: false } }) },
@@ -168,13 +185,16 @@ describe('app keyboard shortcuts lifecycle', () => {
       expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
       await click('.sidebar__title-actions button')
       expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
-      await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true })) })
-      expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
+      await click('[data-testid="sidebar-hover-trigger"]')
       await click('.sidebar__footer button[title="插件"]')
+      await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true })) })
+      expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
       const close = '.title-toolbar button[aria-label="关闭页面"]'
       await click(close)
       expect(sidebar.hasAttribute('data-collapsed')).toBe(false)
+      expect(container.querySelector('.sidebar__footer button[title="插件"].is-active')).not.toBeNull()
       await click(close)
+      await click('.sidebar__title-actions button')
       expect(sidebar.hasAttribute('data-collapsed')).toBe(true)
     } finally {
       await act(async () => root.unmount())
@@ -272,8 +292,10 @@ describe('app keyboard shortcuts lifecycle', () => {
       await click(toggle)
       expect(container.querySelector('#workbench-git-pane:not([hidden])')).toBeNull()
       expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
-      for (const title of ['项目', '动态', '插件', '技能', '设置']) {
-        await click(`.sidebar__footer button[title="${title}"]`)
+      const settings = '.sidebar-rail > #workbench-settings-button:last-child'
+      expect(container.querySelector('.sidebar__footer button[title="设置"]')).toBeNull()
+      for (const selector of [...['项目', '动态', '插件', '技能'].map((title) => `.sidebar__footer button[title="${title}"]`), settings]) {
+        await click(selector)
         expect(container.querySelector('.workbench-page')).not.toBeNull()
         expect(container.querySelector('.terminal-drawer:not([hidden])')).toBeNull()
         expect(container.querySelector('.terminal-drawer[hidden] .terminal-surface')).toBe(surface)
@@ -282,9 +304,25 @@ describe('app keyboard shortcuts lifecycle', () => {
         expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
       }
       await click('.sidebar__footer button[title="插件"]')
-      await click('.sidebar__footer button[title="设置"]')
-      await click('.sidebar__footer button[title="设置"]')
+      await click(settings)
+      await vi.waitFor(() => expect(container.querySelector('.settings-nav')).not.toBeNull())
+      expect(container.querySelector('.settings-nav')?.textContent).not.toContain('LLM 网关')
+      const gateway = '.sidebar-rail > #workbench-gateway-button:nth-last-child(2)'
+      await click(gateway)
+      await vi.waitFor(() => expect(container.querySelector('.workbench-page h1')?.textContent).toBe('LLM 网关'))
+      expect(container.querySelector(gateway)?.getAttribute('aria-current')).toBe('page')
+      expect(container.querySelector('.settings-nav')).toBeNull()
       await click(closePage)
+      expect(container.querySelector(gateway)?.hasAttribute('aria-current')).toBe(false)
+      expect(container.querySelector(settings)?.hasAttribute('aria-current')).toBe(false)
+      expect(container.querySelector('.sidebar__footer button[title="插件"].is-active')).not.toBeNull()
+      await click(gateway)
+      await vi.waitFor(() => expect(container.querySelector('.workbench-page h1')?.textContent).toBe('LLM 网关'))
+      await click(settings)
+      await vi.waitFor(() => expect(container.querySelector('.settings-nav')).not.toBeNull())
+      expect(container.querySelector(settings)?.getAttribute('aria-current')).toBe('page')
+      await click(closePage)
+      expect(container.querySelector(gateway)?.hasAttribute('aria-current')).toBe(false)
       expect(container.querySelector('.sidebar__footer button[title="插件"].is-active')).not.toBeNull()
       expect(container.querySelector('.terminal-drawer[hidden] .terminal-surface')).toBe(surface)
       await click(toggle)

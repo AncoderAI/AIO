@@ -1,16 +1,15 @@
-import { Bot, Boxes, ChevronRight, Info, LockKeyhole, Network, Settings2, Sun, Terminal } from 'lucide-react'
+import { Bot, Boxes, ChevronRight, Info, LockKeyhole, Settings2, Sun, Terminal } from 'lucide-react'
 import { useEffect, useState, type ComponentType, type ReactNode } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { detectRendererPlatform } from '@/lib/platform-shortcuts'
 import { BrowserGlobe, Modal } from '@/components/ui'
-import type { AppMeta, AppSettings, CodingCliPluginStatus, DiagnosticsExportResult, DiagnosticsSummary, PrimeModelCatalog, PrimeWorkApi } from '@/types/api'
+import type { AppMeta, AppSettings, DiagnosticsExportResult, DiagnosticsSummary, PrimeModelCatalog } from '@/types/api'
 import { AboutSettings } from './settings/AboutSettings'
 import { AgentSettings } from './settings/AgentSettings'
 import { AppearanceSettings } from './settings/AppearanceSettings'
 import { BrowserSettings } from './settings/BrowserSettings'
 import type { SettingsSection, SettingsUpdate } from './settings/contracts'
-import { GatewaySettings } from './settings/GatewaySettings'
 import { GeneralSettings } from './settings/GeneralSettings'
 import { GrokBuildProviderSettings } from './settings/GrokBuildProviderSettings'
 import { PrivacySettings } from './settings/PrivacySettings'
@@ -22,7 +21,6 @@ const sections: Array<{ id: SettingsSection; label: MessageKey; icon: ComponentT
   { id: 'appearance', label: 'settings.appearance', icon: Sun },
   { id: 'agent', label: 'settings.harness', icon: Bot },
   { id: 'providers', label: 'settings.providers', icon: Boxes },
-  { id: 'gateway', label: 'settings.gateway', icon: Network },
   { id: 'browser', label: 'settings.browser', icon: BrowserGlobe },
   { id: 'terminal', label: 'settings.terminal', icon: Terminal },
   { id: 'privacy', label: 'settings.privacy', icon: LockKeyhole },
@@ -30,12 +28,10 @@ const sections: Array<{ id: SettingsSection; label: MessageKey; icon: ComponentT
 ]
 
 interface SettingsPageProps {
-  cliPlugins?: readonly CodingCliPluginStatus[]
   cliSettings?: ReactNode
   showOmpSettings?: boolean
   settings: AppSettings
   meta?: AppMeta | null
-  bridge?: PrimeWorkApi | null
   providerCatalog: PrimeModelCatalog | null
   onUpdate: SettingsUpdate
   onResetBrowser(): Promise<void> | void
@@ -54,7 +50,7 @@ interface SettingsPageProps {
   initialSectionRequestId?: number
 }
 
-export function SettingsPage({ cliSettings, cliPlugins = [], showOmpSettings = true, settings, meta, bridge = null, providerCatalog, onUpdate, onResetBrowser, onOpenDocs, onRefreshProviders, onRefreshHarnesses, onSetProviderEnabled, onSetAllProvidersEnabled, onSetAllProvidersDisabled, onSetModelEnabled, onDiagnosticsSummary, onExportDiagnostics, onRevealDiagnostics, initialSection = 'general', initialSectionRequestId = 0 }: SettingsPageProps) {
+export function SettingsPage({ cliSettings, showOmpSettings = true, settings, meta, providerCatalog, onUpdate, onResetBrowser, onOpenDocs, onRefreshProviders, onRefreshHarnesses, onSetProviderEnabled, onSetAllProvidersEnabled, onSetAllProvidersDisabled, onSetModelEnabled, onDiagnosticsSummary, onExportDiagnostics, onRevealDiagnostics, initialSection = 'general', initialSectionRequestId = 0 }: SettingsPageProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection)
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetting, setResetting] = useState(false)
@@ -87,7 +83,6 @@ export function SettingsPage({ cliSettings, cliPlugins = [], showOmpSettings = t
         {hasGrokBuild ? <GrokBuildProviderSettings /> : null}
         {showOmpSettings ? <ProvidersSettings harness={settings.activeHarness} catalog={providerCatalog} onRefresh={onRefreshProviders} onSetEnabled={onSetProviderEnabled} onSetAllEnabled={onSetAllProvidersEnabled} onSetAllDisabled={onSetAllProvidersDisabled} onSetModelEnabled={onSetModelEnabled} onOpenDocs={onOpenDocs} /> : hasGrokBuild ? null : cliSettings}
       </>
-      case 'gateway': return <GatewaySettings bridge={bridge} plugins={cliPlugins} />
       case 'browser': return <BrowserSettings settings={settings} onUpdate={onUpdate} onRequestReset={() => { setResetError(''); setConfirmReset(true) }} />
       case 'terminal': return <TerminalSettings settings={settings} onUpdate={onUpdate} platform={platform} />
       case 'privacy': return <PrivacySettings settings={settings} onUpdate={onUpdate} />

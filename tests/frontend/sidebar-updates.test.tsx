@@ -112,13 +112,12 @@ describe('sidebar update control', () => {
     expect(status?.textContent).toBe('Downloading AIO update 0.2.0')
   })
 
-  it('stays hidden next to Settings until there is a concrete update to act on', async () => {
+  it('stays hidden until there is a concrete update to act on', async () => {
     const onUpdateAction = vi.fn()
     for (const state of [{ phase: 'idle' }, { phase: 'checking' }, { phase: 'not-available' }, { phase: 'unsupported' }, { phase: 'error', message: 'network went away' }] as const) {
       await renderSidebar(state, onUpdateAction)
       const row = container.querySelector('.sidebar__footer-row')
-      const settings = row?.querySelector('button[title="Settings"]')
-      expect(settings, `settings should render for phase ${state.phase}`).not.toBeNull()
+      expect(row?.querySelector('button[title="Skills"]')).not.toBeNull()
       expect(row?.querySelector('.sidebar-update'), `update control should be hidden for phase ${state.phase}`).toBeNull()
     }
     expect(onUpdateAction).not.toHaveBeenCalled()

@@ -8,7 +8,7 @@ import type { CodingActivity, CodingMessage } from './coding'
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
-export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings'
+export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway'
 export type InspectorTab = 'summary' | 'changes' | 'browser' | 'files'
 export type SessionStatus = 'idle' | 'running' | 'waiting' | 'complete' | 'failed' | 'unknown'
 
