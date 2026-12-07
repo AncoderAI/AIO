@@ -909,7 +909,7 @@ ol.gateway-group__members li {
 }
 .gateway-quick__fields {
   display: grid;
-  grid-template-columns: 1.4fr 1fr 1fr auto;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
 .gateway-quick__fields input {
@@ -921,8 +921,6 @@ ol.gateway-group__members li {
   color: var(--text);
   background: var(--surface);
 }
-@media (max-width: 760px) {
-  .gateway-quick__fields {
-    grid-template-columns: 1fr;
-  }
+.gateway-quick__fields > .button {
+  justify-self: end;
 }

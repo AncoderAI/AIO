@@ -2,6 +2,7 @@ import { ArrowDown, ArrowUp, Info, Layers, Plus, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { gatewayAutoGroups } from '@/lib/gateway-auto-groups'
+import { gatewayProviderName } from '@/lib/gateway-provider-name'
 import type { MessageKey, Translate } from '@/lib/i18n'
 import type { LlmGatewayCandidate, LlmGatewayConfig, LlmGatewayDefaults, LlmGatewayGroupNameMode, LlmGatewayStrategy, LlmGatewayUpstream } from '@/types/api'
 
@@ -76,7 +77,7 @@ function templateViews(config: LlmGatewayConfig, t: Translate): TemplateView[] {
       ? {
         name: uniqueGroupName('steady', config.routes),
         candidates: steadyCandidates,
-        members: steadyCandidates.map((row) => `${row.provider}/${row.model}`),
+        members: steadyCandidates.map((row) => `${gatewayProviderName(config.upstreams, row.provider)}/${row.model}`),
       }
       : { reason: t('gateway.templates.reason.providers') }),
     view('plan', 'gateway.templates.plan.title', 'gateway.templates.plan.description', {
@@ -89,7 +90,7 @@ function templateViews(config: LlmGatewayConfig, t: Translate): TemplateView[] {
       ? {
         name: uniqueGroupName(shared[0], config.routes),
         candidates: evenCandidates,
-        members: evenCandidates.map((row) => `${row.provider}/${row.model}`),
+        members: evenCandidates.map((row) => `${gatewayProviderName(config.upstreams, row.provider)}/${row.model}`),
       }
       : { reason: t('gateway.templates.reason.sameModel') }),
   ]
@@ -198,7 +199,7 @@ function GroupCard({ name, candidates, config, providers, busy, focusName, t, on
         {candidates.map((candidate, index) => (
           <li key={`${candidate.provider}/${candidate.model}/${index}`}>
             <span className="gateway-chip__index">{index + 1}</span>
-            <span className="gateway-group__member-name">{candidate.provider}/{candidate.model}</span>
+            <span className="gateway-group__member-name" title={candidate.provider}>{gatewayProviderName(providers, candidate.provider)}/{candidate.model}</span>
             <button type="button" className="button button--icon" aria-label={t('gateway.groups.moveUp')} disabled={busy || index === 0} onClick={() => move(index, -1)}>
               <ArrowUp size={11} />
             </button>

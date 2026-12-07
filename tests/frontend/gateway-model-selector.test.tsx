@@ -8,7 +8,7 @@ import { GatewayModelSelector } from '../../src/components/GatewayModelSelector'
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 const routes = [
-  { id: 'balanced', preferredProvider: 'primary', preferredModel: 'model-a' },
+  { id: 'balanced', preferredProvider: 'primary', preferredProviderLabel: 'Aliyun Bailian', preferredModel: 'model-a' },
   { id: 'backup', preferredProvider: 'secondary', preferredModel: 'model-b' },
 ]
 
@@ -32,11 +32,11 @@ describe('GatewayModelSelector', () => {
       <GatewayModelSelector kind="agent" agent="omp" value="balanced" routes={routes} onChange={onChange} />,
     ))
 
-    expect(container.querySelector('[data-testid="agent-model-selector"]')?.textContent).toContain('balanced · model-a')
+    expect(container.querySelector('[data-testid="agent-model-selector"]')?.textContent).toContain('Aliyun Bailian · balanced · model-a')
     await act(async () => container.querySelector<HTMLButtonElement>('.menu-select__trigger')!.click())
     const options = [...container.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
     expect(options.map((option) => option.textContent)).toEqual([
-      expect.stringContaining('primary · model-a'),
+      expect.stringContaining('Aliyun Bailian · model-a'),
       expect.stringContaining('secondary · model-b'),
     ])
     await act(async () => options[1].click())

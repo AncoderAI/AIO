@@ -26,7 +26,7 @@ export function GatewayModelSelector({ kind, agent, value, runningValue, pending
   const supported = agent !== undefined && SUPPORTED_AGENTS.has(agent as GatewayAgentId)
   const selected = routes.find((route) => route.id === value)
   const configuredLabel = selected
-    ? selected.preferredModel ? `${selected.id} · ${selected.preferredModel}` : selected.id
+    ? [...new Set([selected.preferredProviderLabel, selected.id, selected.preferredModel].filter(Boolean))].join(' · ')
     : value || 'LLM'
   const valueLabel = runningValue && runningValue !== value
     ? `${runningValue}（运行中） · ${configuredLabel}（新任务）`
@@ -36,7 +36,7 @@ export function GatewayModelSelector({ kind, agent, value, runningValue, pending
     value: route.id,
     label: route.id,
     hint: route.preferredModel
-      ? `${route.preferredProvider ? `${route.preferredProvider} · ` : ''}${route.preferredModel}`
+      ? [route.preferredProviderLabel ?? route.preferredProvider, route.preferredModel].filter(Boolean).join(' · ')
       : undefined,
   }))
 

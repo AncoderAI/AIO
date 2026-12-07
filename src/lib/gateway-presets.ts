@@ -290,6 +290,7 @@ export interface QuickProviderInput {
   url: string
   model: string
   apiKey: string
+  label?: string
   upstreams: readonly LlmGatewayUpstream[]
   routes: Record<string, unknown>
 }
@@ -304,7 +305,7 @@ export interface QuickProviderResult {
  * their Anthropic-compatible endpoint so the runtime can derive the OpenAI
  * mirror for OMP.
  */
-export function quickProvider({ url, model, apiKey, upstreams, routes }: QuickProviderInput): QuickProviderResult {
+export function quickProvider({ url, model, apiKey, label, upstreams, routes }: QuickProviderInput): QuickProviderResult {
   const parsed = new URL(url.trim())
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new TypeError('API URL must be http or https')
   parsed.hash = ''
@@ -332,7 +333,7 @@ export function quickProvider({ url, model, apiKey, upstreams, routes }: QuickPr
       id,
       baseURL,
       driver,
-      label: host,
+      label: label?.trim() || host,
       ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       models: [name],
     },

@@ -146,7 +146,25 @@ describe('gateway settings', () => {
     await click(tab('Routing groups'))
     const name = container.querySelector<HTMLInputElement>('input[aria-label="Rename group"]')
     expect(name?.value).toBe('fast')
-    expect(container.textContent).toContain('deepseek/deepseek-chat')
+    expect(container.textContent).toContain('DeepSeek/deepseek-chat')
+  })
+
+  it('updates the displayed provider name without changing saved route references', async () => {
+    await render()
+    await click(tab('Providers'))
+    await click(container.querySelector<HTMLButtonElement>('button[aria-label="Edit provider"]')!)
+    const editor = container.querySelector<HTMLFormElement>('.gateway-provider-editor')!
+    const [id, label] = editor.querySelectorAll<HTMLInputElement>('input')
+    expect(id.readOnly).toBe(true)
+    expect(label.readOnly).toBe(false)
+    await act(async () => {
+      setControlValue(label, 'Company models')
+      editor.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(saveCalls.at(-1)?.upstreams[0]).toMatchObject({ id: 'deepseek', label: 'Company models' })
+    expect(saveCalls.at(-1)?.routes).toEqual(config.routes)
+    await click(tab('Routing groups'))
+    expect(container.textContent).toContain('Company models/deepseek-chat')
   })
 
   it('adds a provider from a preset', async () => {
@@ -186,23 +204,28 @@ describe('gateway settings', () => {
     expect(saveCalls.at(-1)?.upstreams.at(-1)?.models).toEqual(['custom-model-a', 'custom-model-b'])
   })
 
-  it('adds a quick provider from URL, model and key and connects both agents', async () => {
+  it('adds a quick provider with a display name and connects both agents', async () => {
     await render()
     await click(tab('Providers'))
     await act(async () => {
       setControlValue(inputByPlaceholder('API URL'), 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1')
       setControlValue(inputByPlaceholder('Model id'), 'deepseek-v4.1-flash-1017')
       setControlValue(inputByPlaceholder('API key'), 'sk-test-key')
+      setControlValue(inputByPlaceholder('Display name'), '  Aliyun Bailian  ')
     })
     await click(button('Add and connect'))
     const saved = saveCalls.at(-1)
     expect(saved?.upstreams.at(-1)).toMatchObject({
       baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic',
       driver: 'anthropic-compatible',
+      label: 'Aliyun Bailian',
       apiKey: 'sk-test-key',
       models: ['deepseek-v4.1-flash-1017'],
     })
     expect(saved?.routes['deepseek-v4.1-flash-1017']).toHaveLength(1)
+    expect(saved?.routes['deepseek-v4.1-flash-1017'][0].provider).toBe(saved?.upstreams.at(-1)?.id)
+    await click(tab('Routing groups'))
+    expect(container.textContent).toContain('Aliyun Bailian/deepseek-v4.1-flash-1017')
     expect(appliedAgents).toEqual(expect.arrayContaining(['omp', 'claude']))
   })
 

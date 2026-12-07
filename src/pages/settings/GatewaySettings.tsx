@@ -6,6 +6,7 @@ import type { CodingCliPluginStatus, LlmGatewayConfig, LlmGatewayStatus, LlmGate
 import { GatewayAgents } from './GatewayAgents'
 import { GatewayConfigPanel } from './GatewayConfigPanel'
 import { GatewayGroups } from './GatewayGroups'
+import { gatewayProviderName } from '@/lib/gateway-provider-name'
 import { GatewayProviders } from './GatewayProviders'
 import '@/styles/gateway-settings.css'
 
@@ -335,7 +336,7 @@ export function GatewaySettings({ bridge, plugins = [] }: GatewaySettingsProps) 
                     <ol>
                       {rows.map((row) => (
                         <li key={row.seq} className={outcomeTone(row.outcome)}>
-                          <span className="gateway-attempt__candidate">{row.provider}/{row.candidateModel}</span>
+                          <span className="gateway-attempt__candidate" title={row.provider}>{gatewayProviderName(config?.upstreams ?? [], row.provider)}/{row.candidateModel}</span>
                           <span className="gateway-attempt__meta">{row.attempt >= 0 ? `#${row.attempt + 1}` : '—'} · {row.outcome}</span>
                           {row.error ? <span className="gateway-attempt__error" title={row.error}>{row.error}</span> : null}
                         </li>
@@ -356,8 +357,8 @@ export function GatewaySettings({ bridge, plugins = [] }: GatewaySettingsProps) 
                       <strong>{name}</strong>
                       <div>
                         {candidates.map((candidate) => (
-                          <span className="gateway-chip" key={`${candidate.provider}/${candidate.model}`}>
-                            {candidate.provider}/{candidate.model}
+                          <span className="gateway-chip" key={`${candidate.provider}/${candidate.model}`} title={candidate.provider}>
+                            {gatewayProviderName(config?.upstreams ?? [], candidate.provider)}/{candidate.model}
                           </span>
                         ))}
                       </div>

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { withGatewayAutoGroups } from '@/lib/gateway-auto-groups'
 import { gatewayRouteCandidatesForAgent } from '@/lib/gateway-agent-routes'
+import { gatewayProviderName } from '@/lib/gateway-provider-name'
 import type { GatewayAgentId, GatewayAgentWiringState, LlmGatewayConfig, LlmGatewayStatus, PrimeWorkApi } from '@/types/api'
 
 export interface GatewayModelRoute {
@@ -9,6 +10,13 @@ export interface GatewayModelRoute {
   /** The candidate currently preferred by the gateway, including after auto-switch. */
   preferredModel?: string
   preferredProvider?: string
+  preferredProviderLabel?: string
+}
+
+function providerDetails(config: LlmGatewayConfig, provider?: string) {
+  if (!provider) return {}
+  const label = gatewayProviderName(config.upstreams, provider)
+  return { preferredProvider: provider, ...(label !== provider ? { preferredProviderLabel: label } : {}) }
 }
 
 export interface GatewayAgentModelsState {
@@ -107,7 +115,7 @@ export function useGatewayAgentModels(bridge: PrimeWorkApi | null): GatewayAgent
       .map(([id, candidates]) => ({
         id,
         ...(candidates[0]?.model ? { preferredModel: candidates[0].model } : {}),
-        ...(candidates[0]?.provider ? { preferredProvider: candidates[0].provider } : {}),
+        ...providerDetails(config, candidates[0]?.provider),
       }))
       .sort((left, right) => left.id.localeCompare(right.id))
   }, [config])
@@ -122,7 +130,7 @@ export function useGatewayAgentModels(bridge: PrimeWorkApi | null): GatewayAgent
       return [{
         id,
         ...(preferred?.model ? { preferredModel: preferred.model } : {}),
-        ...(preferred?.provider ? { preferredProvider: preferred.provider } : {}),
+        ...providerDetails(config, preferred?.provider),
       }]
     }).sort((left, right) => left.id.localeCompare(right.id))
     return { omp: forAgent('omp'), claude: forAgent('claude') }

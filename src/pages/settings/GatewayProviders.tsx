@@ -75,7 +75,7 @@ export function GatewayProviders({ gateway, config, status, busy, t, onChange, p
   const [probing, setProbing] = useState(false)
   const [probeNotice, setProbeNotice] = useState('')
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
-  const [quick, setQuick] = useState({ url: '', model: '', apiKey: '' })
+  const [quick, setQuick] = useState({ url: '', model: '', apiKey: '', label: '' })
   const [quickBusy, setQuickBusy] = useState(false)
   const [quickNotice, setQuickNotice] = useState('')
 
@@ -94,6 +94,7 @@ export function GatewayProviders({ gateway, config, status, busy, t, onChange, p
         url: quick.url,
         model: quick.model,
         apiKey: quick.apiKey,
+        label: quick.label,
         upstreams: config.upstreams,
         routes: config.routes,
       })
@@ -111,7 +112,7 @@ export function GatewayProviders({ gateway, config, status, busy, t, onChange, p
         gateway.applyAgent('claude', route),
       ])
       const failed = results.find((result) => result.status === 'rejected')
-      setQuick({ url: '', model: '', apiKey: '' })
+      setQuick({ url: '', model: '', apiKey: '', label: '' })
       if (failed?.status === 'rejected') {
         setQuickNotice(t('gateway.quick.addedPartial', { route, error: errorMessage(failed.reason) }))
       } else {
@@ -277,6 +278,13 @@ export function GatewayProviders({ gateway, config, status, busy, t, onChange, p
             aria-label={t('gateway.quick.key')}
             onChange={(event) => setQuick({ ...quick, apiKey: event.target.value })}
           />
+          <input
+            value={quick.label}
+            maxLength={128}
+            placeholder={t('gateway.providers.label')}
+            aria-label={t('gateway.providers.label')}
+            onChange={(event) => setQuick({ ...quick, label: event.target.value })}
+          />
           <button type="button" className="button button--primary" disabled={busy || quickBusy || Boolean(editing)} onClick={() => void addQuick()}>
             <Plus size={12} /> {quickBusy ? t('gateway.quick.adding') : t('gateway.quick.submit')}
           </button>
@@ -310,7 +318,7 @@ export function GatewayProviders({ gateway, config, status, busy, t, onChange, p
             </label>
             <label className="gateway-field">
               <span>{t('gateway.providers.label')}</span>
-              <input value={editing.draft.label} onChange={(event) => updateDraft({ label: event.target.value })} />
+              <input value={editing.draft.label} maxLength={128} onChange={(event) => updateDraft({ label: event.target.value })} />
             </label>
             <label className="gateway-field gateway-field--wide">
               <span>{t('gateway.providers.baseURL')}</span>

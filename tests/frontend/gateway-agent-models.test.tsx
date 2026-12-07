@@ -101,8 +101,8 @@ describe('useGatewayAgentModels', () => {
 
     expect(latest?.wiring).toEqual(wiring())
     expect(latest?.routes).toEqual([
-      { id: 'auto-shared', preferredModel: 'shared', preferredProvider: 'primary' },
-      { id: 'balanced', preferredModel: 'alpha', preferredProvider: 'primary' },
+      { id: 'auto-shared', preferredModel: 'shared', preferredProvider: 'primary', preferredProviderLabel: 'Primary' },
+      { id: 'balanced', preferredModel: 'alpha', preferredProvider: 'primary', preferredProviderLabel: 'Primary' },
     ])
   })
 
@@ -125,12 +125,12 @@ describe('useGatewayAgentModels', () => {
     await vi.waitFor(() => expect(latest?.loading).toBe(false))
 
     expect(latest?.routesByAgent.omp).toEqual([
-      { id: 'mixed', preferredModel: 'chat', preferredProvider: 'openai' },
-      { id: 'openai-only', preferredModel: 'chat', preferredProvider: 'openai' },
+      { id: 'mixed', preferredModel: 'chat', preferredProvider: 'openai', preferredProviderLabel: 'OpenAI' },
+      { id: 'openai-only', preferredModel: 'chat', preferredProvider: 'openai', preferredProviderLabel: 'OpenAI' },
     ])
     expect(latest?.routesByAgent.claude).toEqual([
-      { id: 'anthropic-only', preferredModel: 'sonnet', preferredProvider: 'anthropic' },
-      { id: 'mixed', preferredModel: 'sonnet', preferredProvider: 'anthropic' },
+      { id: 'anthropic-only', preferredModel: 'sonnet', preferredProvider: 'anthropic', preferredProviderLabel: 'Anthropic' },
+      { id: 'mixed', preferredModel: 'sonnet', preferredProvider: 'anthropic', preferredProviderLabel: 'Anthropic' },
     ])
   })
 
@@ -140,6 +140,7 @@ describe('useGatewayAgentModels', () => {
 
     currentConfig = {
       ...currentConfig,
+      upstreams: currentConfig.upstreams.map((provider) => provider.id === 'backup' ? { ...provider, label: 'Company backup' } : provider),
       routes: {
         balanced: [
           { provider: 'backup', model: 'beta' },
@@ -149,7 +150,7 @@ describe('useGatewayAgentModels', () => {
     }
     await act(async () => statusChanged?.({ ...status, autoSwitch: { enabled: true, strategy: 'health', changed: ['balanced'] } }))
     await vi.waitFor(() => expect(latest?.routes.find(({ id }) => id === 'balanced')).toEqual({
-      id: 'balanced', preferredModel: 'beta', preferredProvider: 'backup',
+      id: 'balanced', preferredModel: 'beta', preferredProvider: 'backup', preferredProviderLabel: 'Company backup',
     }))
   })
 
