@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "ancoder-tauri-spike"
-version = "2.0.14"
+version = "2.0.15"
 dependencies = [
  "portable-pty",
  "serde",

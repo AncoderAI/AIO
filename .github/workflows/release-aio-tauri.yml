@@ -5,6 +5,7 @@ on:
     tags:
       - 'v2.*.*'
       - '!v2.0.14' # Published manually with Windows assets only.
+      - '!v2.0.15' # Published manually with Windows assets only.
 
 permissions:
   contents: read
