@@ -239,6 +239,18 @@ describe('gateway settings', () => {
     expect(saveCalls.at(-1)?.autoGroups?.enabled).toBe(false)
   })
 
+  it('saves automatic switching settings', async () => {
+    await render(traceEntries, { ...config, autoSwitch: { enabled: true, strategy: 'health', intervalSeconds: 30, windowMinutes: 15 } })
+    await click(tab('Settings'))
+    const checkbox = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((input) => input.closest('label')?.textContent?.includes('Enable auto switch'))
+    expect(checkbox?.checked).toBe(true)
+    const strategy = container.querySelector<HTMLSelectElement>('.gateway-config select')
+    expect(strategy).not.toBeNull()
+    await act(async () => setControlValue(strategy!, 'rotate'))
+    await click(button('Apply settings'))
+    expect(saveCalls.at(-1)?.autoSwitch).toEqual({ enabled: true, strategy: 'rotate', intervalSeconds: 30, windowMinutes: 15 })
+  })
+
   it('switches the global routing mode', async () => {
     await render()
     await click(tab('Routing groups'))

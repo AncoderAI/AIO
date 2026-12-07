@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { gatewayAutoGroups, withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
+import { DEFAULT_GATEWAY_PORT } from '../../src/lib/gateway-defaults'
 import { LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, stripWindowsExtendedPath, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
 
 const directories: string[] = []
@@ -49,6 +50,15 @@ describe('LLM gateway service', () => {
     expect(() => validateGatewayConfig({ groupNames: 'bogus', upstreams: [], routes: {} })).toThrow(/groupNames/)
     expect(() => validateGatewayConfig({ defaults: { firstToken: -1 }, upstreams: [], routes: {} })).toThrow(/firstToken/)
     expect(() => validateGatewayConfig({ autoGroups: { exclude: [1] }, upstreams: [], routes: {} })).toThrow(/exclude/)
+  })
+
+  it('uses the fixed default port instead of a random one', async () => {
+    const { service } = await tempService()
+    expect((await service.config()).port).toBe(DEFAULT_GATEWAY_PORT)
+    expect(validateGatewayConfig({ port: 0, upstreams: [], routes: {} }).port).toBe(DEFAULT_GATEWAY_PORT)
+    expect(validateGatewayConfig({ port: 4319, upstreams: [], routes: {} }).port).toBe(4319)
+    expect(() => validateGatewayConfig({ port: -1, upstreams: [], routes: {} })).toThrow(/port/)
+    expect(migrateGatewayConfig({ port: 0, upstreams: [], routes: {} })).toMatchObject({ port: DEFAULT_GATEWAY_PORT })
   })
 
   it('builds automatic groups for models two providers serve', () => {
@@ -144,6 +154,67 @@ describe('LLM gateway service', () => {
       baseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic',
       openaiBaseURL: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
     })
+  })
+  it('validates auto switch settings and strips them from the runtime config', () => {
+    const config = validateGatewayConfig({
+      autoSwitch: { enabled: true, strategy: 'health' },
+      upstreams: [],
+      routes: {},
+    })
+    expect(config.autoSwitch).toEqual({ enabled: true, strategy: 'health', intervalSeconds: 60, windowMinutes: 30 })
+    expect(runtimeGatewayConfig(config).config).not.toHaveProperty('autoSwitch')
+    expect(() => validateGatewayConfig({ autoSwitch: { enabled: true, strategy: 'smart' }, upstreams: [], routes: {} })).toThrow(/autoSwitch.strategy/)
+    expect(() => validateGatewayConfig({ autoSwitch: { enabled: true, intervalSeconds: 1 }, upstreams: [], routes: {} })).toThrow(/intervalSeconds/)
+    expect(() => validateGatewayConfig({ autoSwitch: { enabled: true, windowMinutes: 0 }, upstreams: [], routes: {} })).toThrow(/windowMinutes/)
+  })
+
+  it('reorders a route from the trace when auto switch is enabled', async () => {
+    const { directory, service } = await tempService()
+    const fake = join(directory, 'fake-aio.mjs')
+    await writeFile(fake, [
+      "console.log(JSON.stringify({ host: '127.0.0.1', port: 3425, url: 'http://127.0.0.1:3425' }))",
+      'setInterval(() => undefined, 1000)',
+    ].join('\n'))
+    const previous = process.env.AIO_SDK_CLI
+    process.env.AIO_SDK_CLI = fake
+    try {
+      await service.saveConfig({
+        tokenEnv: 'AIO_GATEWAY_TEST_TOKEN',
+        port: 0,
+        autoSwitch: { enabled: true, strategy: 'health', intervalSeconds: 15, windowMinutes: 30 },
+        upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1', apiKey: 'stored-secret-key' }],
+        routes: {
+          demo: [
+            { provider: 'p', model: 'first' },
+            { provider: 'p', model: 'second' },
+          ],
+        },
+      })
+      const at = new Date().toISOString()
+      await writeFile(service.tracePath, `${[
+        JSON.stringify({ seq: 1, routeId: 1, at, model: 'demo', dialect: 'openai-chat', provider: 'p', candidateModel: 'first', attempt: 0, outcome: 'next' }),
+        JSON.stringify({ seq: 2, routeId: 1, at, model: 'demo', dialect: 'openai-chat', provider: 'p', candidateModel: 'second', attempt: 0, outcome: 'success' }),
+      ].join('\n')}\n`)
+      const switched = new Promise<void>((resolve) => {
+        const off = service.onChanged((next) => {
+          if (next.autoSwitch?.changed?.includes('demo')) {
+            off()
+            resolve()
+          }
+        })
+      })
+      await service.start()
+      await switched
+      const routes = (await service.config()).routes.demo
+      expect(routes.map((candidate) => candidate.model)).toEqual(['second', 'first'])
+      expect(service.status().autoSwitch).toMatchObject({ enabled: true, strategy: 'health' })
+      const runtime = JSON.parse(await readFile(service.runtimeConfigPath, 'utf8'))
+      expect(runtime).not.toHaveProperty('autoSwitch')
+      await service.stop()
+    } finally {
+      if (previous === undefined) delete process.env.AIO_SDK_CLI
+      else process.env.AIO_SDK_CLI = previous
+    }
   })
 
   it('starts and stops the SDK gateway process and reports its address', async () => {

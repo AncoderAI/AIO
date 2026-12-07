@@ -142,7 +142,7 @@ export class GatewayAgentConfig {
     return this.state()
   }
 
-  /** Rewrites already-connected agents after an ephemeral (port 0) gateway restart. */
+  /** Rewrites already-connected agents after the gateway address changes. */
   async refresh(): Promise<GatewayAgentWiringState> {
     const stash = await this.#readStash()
     const claudeModel = stash.claude?.applied

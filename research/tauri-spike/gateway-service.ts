@@ -7,6 +7,9 @@ import { createServer } from 'node:net'
 import type { Readable } from 'node:stream'
 
 import type {
+  LlmGatewayAutoSwitch,
+  LlmGatewayAutoSwitchStatus,
+  LlmGatewayAutoSwitchStrategy,
   LlmGatewayAutoGroups,
   LlmGatewayConfig,
   LlmGatewayDefaults,
@@ -21,6 +24,16 @@ import type {
   LlmGatewayUpstream,
 } from '../../src/types/api'
 import { withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
+import {
+  AUTO_SWITCH_DEFAULT_INTERVAL_SECONDS,
+  AUTO_SWITCH_DEFAULT_WINDOW_MINUTES,
+  AUTO_SWITCH_MAX_INTERVAL_SECONDS,
+  AUTO_SWITCH_MAX_WINDOW_MINUTES,
+  AUTO_SWITCH_MIN_INTERVAL_SECONDS,
+  AUTO_SWITCH_MIN_WINDOW_MINUTES,
+  planAutoSwitch,
+} from '../../src/lib/gateway-auto-switch'
+import { DEFAULT_GATEWAY_PORT } from '../../src/lib/gateway-defaults'
 
 const CONFIG_LIMIT = 1024 * 1024
 const TRACE_LIMIT = 4 * 1024 * 1024
@@ -30,6 +43,7 @@ const START_TIMEOUT_MS = 15_000
 const PROBE_TIMEOUT_MS = 20_000
 const DEFAULT_TOKEN_ENV = 'AIO_GATEWAY_TOKEN'
 const STRATEGIES: Readonly<Record<LlmGatewayStrategy, true>> = { order: true, rotate: true }
+const AUTO_SWITCH_STRATEGIES: Readonly<Record<LlmGatewayAutoSwitchStrategy, true>> = { health: true, balanced: true, rotate: true }
 const GROUP_NAME_MODES: Readonly<Record<LlmGatewayGroupNameMode, true>> = { off: true, own: true, on: true }
 const DRIVERS: Readonly<Record<string, true>> = { 'openai-compatible': true, 'anthropic-compatible': true }
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -166,6 +180,26 @@ function gatewayAutoGroups(value: unknown): LlmGatewayAutoGroups | undefined {
     ...(Array.isArray(exclude) ? { exclude: [...new Set(exclude as string[])] } : {}),
   }
 }
+function gatewayAutoSwitch(value: unknown): LlmGatewayAutoSwitch | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!record(value)) throw new TypeError('autoSwitch must be an object')
+  if (typeof value.enabled !== 'boolean') throw new TypeError('autoSwitch.enabled must be true or false')
+  const strategy = value.strategy ?? 'balanced'
+  if (typeof strategy !== 'string' || !AUTO_SWITCH_STRATEGIES[strategy as LlmGatewayAutoSwitchStrategy]) {
+    throw new TypeError('autoSwitch.strategy must be health, balanced or rotate')
+  }
+  const intervalSeconds = value.intervalSeconds ?? AUTO_SWITCH_DEFAULT_INTERVAL_SECONDS
+  if (typeof intervalSeconds !== 'number' || !Number.isSafeInteger(intervalSeconds)
+    || intervalSeconds < AUTO_SWITCH_MIN_INTERVAL_SECONDS || intervalSeconds > AUTO_SWITCH_MAX_INTERVAL_SECONDS) {
+    throw new TypeError(`autoSwitch.intervalSeconds must be an integer from ${AUTO_SWITCH_MIN_INTERVAL_SECONDS} to ${AUTO_SWITCH_MAX_INTERVAL_SECONDS}`)
+  }
+  const windowMinutes = value.windowMinutes ?? AUTO_SWITCH_DEFAULT_WINDOW_MINUTES
+  if (typeof windowMinutes !== 'number' || !Number.isSafeInteger(windowMinutes)
+    || windowMinutes < AUTO_SWITCH_MIN_WINDOW_MINUTES || windowMinutes > AUTO_SWITCH_MAX_WINDOW_MINUTES) {
+    throw new TypeError(`autoSwitch.windowMinutes must be an integer from ${AUTO_SWITCH_MIN_WINDOW_MINUTES} to ${AUTO_SWITCH_MAX_WINDOW_MINUTES}`)
+  }
+  return { enabled: value.enabled, strategy: strategy as LlmGatewayAutoSwitchStrategy, intervalSeconds, windowMinutes }
+}
 
 export function validateGatewayConfig(value: unknown): LlmGatewayConfig {
   if (!record(value)) throw new TypeError('Gateway config must be an object')
@@ -193,20 +227,25 @@ export function validateGatewayConfig(value: unknown): LlmGatewayConfig {
   if (token !== undefined && !/^[A-Za-z0-9_-]{16,}$/.test(token)) throw new TypeError('token must be at least 16 URL-safe characters')
   const port = value.port
   if (port !== undefined && (typeof port !== 'number' || !Number.isSafeInteger(port) || port < 0 || port > 65535)) {
-    throw new TypeError('Gateway port must be an integer from 0 to 65535')
+    throw new TypeError('Gateway port must be an integer from 1 to 65535')
   }
+  // Older configs stored 0 to mean "pick a free port"; the gateway keeps a
+  // stable listen port instead.
+  const listenPort = port === undefined || port === 0 ? DEFAULT_GATEWAY_PORT : port
   const strategy = optionalText(value.strategy, 'strategy', 64)
   if (strategy !== undefined && !STRATEGIES[strategy as LlmGatewayStrategy]) throw new TypeError('strategy must be order or rotate')
   const groupNames = optionalText(value.groupNames, 'groupNames', 16)
   if (groupNames !== undefined && !GROUP_NAME_MODES[groupNames as LlmGatewayGroupNameMode]) throw new TypeError('groupNames must be off, own or on')
+  const autoSwitch = gatewayAutoSwitch(value.autoSwitch)
   return {
     ...(optionalIdentifier(value.tokenEnv, 'tokenEnv', 128) ? { tokenEnv: value.tokenEnv as string } : {}),
     ...(token !== undefined ? { token } : {}),
-    ...(typeof port === 'number' ? { port } : {}),
+    port: listenPort,
     ...(strategy !== undefined ? { strategy: strategy as LlmGatewayStrategy } : {}),
     ...(groupNames !== undefined ? { groupNames: groupNames as LlmGatewayGroupNameMode } : {}),
     ...(gatewayAutoGroups(value.autoGroups) ? { autoGroups: value.autoGroups as LlmGatewayAutoGroups } : {}),
     ...(gatewayDefaults(value.defaults) ? { defaults: value.defaults as LlmGatewayDefaults } : {}),
+    ...(autoSwitch ? { autoSwitch } : {}),
     upstreams,
     routes,
   }
@@ -245,7 +284,8 @@ export function migrateGatewayConfig(value: unknown): unknown {
       : []
     return kept.length ? [[name, kept]] : []
   }))
-  return { ...value, upstreams, routes }
+  const port = value.port === 0 || value.port === undefined ? DEFAULT_GATEWAY_PORT : value.port
+  return { ...value, upstreams, routes, port }
 }
 
 function traceEntry(value: unknown): LlmGatewayTraceEntry | undefined {
@@ -297,7 +337,9 @@ export function runtimeGatewayConfig(config: LlmGatewayConfig): { config: LlmGat
     }
     return row
   })
-  const served = withGatewayAutoGroups({ ...config, upstreams })
+  const base = { ...config }
+  delete base.autoSwitch
+  const served = withGatewayAutoGroups({ ...base, upstreams })
   return { config: { ...served, ...(config.defaults ? { groupDefaults: config.defaults } : {}) }, env }
 }
 
@@ -340,6 +382,13 @@ export class LlmGatewayService {
   #configuredPort = 0
   #stderr = ''
   #listeners = new Set<(status: LlmGatewayStatus) => void>()
+  #autoTimer?: ReturnType<typeof setInterval>
+  #autoBusy = false
+  #autoTick = 0
+  #autoLastRunAt?: number
+  #autoLastChangeAt?: number
+  #autoLastChanged: string[] = []
+  #autoError?: string
 
   constructor(appDataPath: string, resourceRoot: string) {
     const appData = stripWindowsExtendedPath(appDataPath)
@@ -367,6 +416,7 @@ export class LlmGatewayService {
 
   status(): LlmGatewayStatus {
     const sdk = this.#sdkCli()
+    const autoSwitch = this.#autoSwitchStatus()
     return {
       ...this.#status,
       configPath: this.configPath,
@@ -375,6 +425,7 @@ export class LlmGatewayService {
       credentials: this.#credentials(this.#config),
       sdkAvailable: sdk !== undefined,
       ...(sdk ? { sdkPath: sdk } : { sdkPath: undefined }),
+      ...(autoSwitch ? { autoSwitch } : {}),
     }
   }
 
@@ -389,8 +440,9 @@ export class LlmGatewayService {
     const { config: runtime } = runtimeGatewayConfig(config)
     await this.#writeRuntimeConfig(runtime)
     this.#config = config
+    this.#syncAutoSwitch()
     const tokenEnv = config.tokenEnv ?? DEFAULT_TOKEN_ENV
-    const nextPort = config.port ?? 0
+    const nextPort = config.port ?? DEFAULT_GATEWAY_PORT
     const keysChanged = keyFingerprint(previous) !== keyFingerprint(config)
     const restricted = this.#status.phase === 'running'
       && (tokenEnv !== this.#tokenEnv || nextPort !== this.#configuredPort || keysChanged)
@@ -403,7 +455,7 @@ export class LlmGatewayService {
     let config = await this.#loadConfig()
     if (!config.upstreams.length) throw new Error('Add at least one provider before starting the gateway')
     if (!Object.keys(withGatewayAutoGroups(config).routes).length) throw new Error('Add at least one routing group before starting the gateway')
-    const preferredPort = config.port ?? 0
+    const preferredPort = config.port ?? DEFAULT_GATEWAY_PORT
     let portFallbackFrom: number | undefined
     if (preferredPort > 0 && !(await portAvailable(preferredPort))) {
       const fallback = await findFreePort(preferredPort + 1)
@@ -427,7 +479,7 @@ export class LlmGatewayService {
       this.#generatedToken = token
     }
     this.#tokenEnv = tokenEnv
-    this.#configuredPort = config.port ?? 0
+    this.#configuredPort = config.port ?? DEFAULT_GATEWAY_PORT
     this.#stderr = ''
     this.#setStatus({
       ...this.#status,
@@ -453,6 +505,7 @@ export class LlmGatewayService {
     child.once('exit', (code, signal) => {
       if (this.#child !== child) return
       this.#child = undefined
+      this.#stopAutoSwitch()
       const failed = this.#status.phase === 'starting'
       this.#setStatus({
         ...this.#status,
@@ -485,11 +538,13 @@ export class LlmGatewayService {
       startedAt: Date.now(),
       error: undefined,
     })
+    this.#syncAutoSwitch()
     return this.status()
   }
 
   async stop(): Promise<LlmGatewayStatus> {
     const child = this.#child
+    this.#stopAutoSwitch()
     if (child) {
       this.#child = undefined
       child.kill()
@@ -606,6 +661,67 @@ export class LlmGatewayService {
     this.#listeners.clear()
   }
 
+  #autoSwitchStatus(): LlmGatewayAutoSwitchStatus | undefined {
+    const settings = this.#config?.autoSwitch
+    if (!settings) return undefined
+    return {
+      enabled: settings.enabled,
+      strategy: settings.strategy,
+      ...(this.#autoLastRunAt ? { lastRunAt: this.#autoLastRunAt } : {}),
+      ...(this.#autoLastChangeAt ? { lastChangeAt: this.#autoLastChangeAt } : {}),
+      ...(this.#autoLastChanged.length ? { changed: [...this.#autoLastChanged] } : {}),
+      ...(this.#autoError ? { error: this.#autoError } : {}),
+    }
+  }
+
+  #stopAutoSwitch(): void {
+    if (this.#autoTimer) clearInterval(this.#autoTimer)
+    this.#autoTimer = undefined
+  }
+
+  #syncAutoSwitch(): void {
+    this.#stopAutoSwitch()
+    const settings = this.#config?.autoSwitch
+    if (!settings?.enabled || this.#status.phase !== 'running') return
+    const seconds = Math.min(
+      AUTO_SWITCH_MAX_INTERVAL_SECONDS,
+      Math.max(AUTO_SWITCH_MIN_INTERVAL_SECONDS, settings.intervalSeconds ?? AUTO_SWITCH_DEFAULT_INTERVAL_SECONDS),
+    )
+    this.#autoTimer = setInterval(() => { void this.#runAutoSwitch() }, seconds * 1_000)
+    this.#autoTimer.unref?.()
+    void this.#runAutoSwitch()
+  }
+
+  async #runAutoSwitch(): Promise<void> {
+    if (this.#autoBusy || this.#status.phase !== 'running') return
+    const config = this.#config
+    if (!config?.autoSwitch?.enabled) return
+    this.#autoBusy = true
+    try {
+      const { entries } = await this.trace(0)
+      // A save or restart during the read wins; its config or loop owns the next run.
+      if (this.#config !== config || this.#status.phase !== 'running') return
+      const plan = planAutoSwitch(config, entries, { now: Date.now(), tick: this.#autoTick++ })
+      this.#autoLastRunAt = Date.now()
+      this.#autoLastChanged = plan.changed
+      if (plan.changed.length) {
+        await this.#writeConfig(plan.config)
+        await this.#writeRuntimeConfig(runtimeGatewayConfig(plan.config).config)
+        this.#config = plan.config
+        this.#autoLastChangeAt = this.#autoLastRunAt
+      }
+      this.#autoError = undefined
+    } catch (error) {
+      this.#autoLastRunAt = Date.now()
+      this.#autoError = error instanceof Error ? error.message : String(error)
+    } finally {
+      this.#autoBusy = false
+      if (this.#status.phase === 'running') {
+        this.#setStatus({ ...this.#status, autoSwitch: this.#autoSwitchStatus() })
+      }
+    }
+  }
+
   #setStatus(next: LlmGatewayStatus, notify = true): void {
     this.#status = next
     if (!notify) return
@@ -656,7 +772,7 @@ export class LlmGatewayService {
       this.#config = validateGatewayConfig(migrateGatewayConfig(JSON.parse(await readFile(this.configPath, 'utf8'))))
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
-      this.#config = { tokenEnv: DEFAULT_TOKEN_ENV, port: 0, strategy: 'order', groupNames: 'off', autoGroups: { enabled: true, exclude: [] }, defaults: { sink: false, firstToken: 0, patience: 60 }, upstreams: [], routes: {} }
+      this.#config = { tokenEnv: DEFAULT_TOKEN_ENV, port: DEFAULT_GATEWAY_PORT, strategy: 'order', groupNames: 'off', autoGroups: { enabled: true, exclude: [] }, defaults: { sink: false, firstToken: 0, patience: 60 }, upstreams: [], routes: {} }
     }
     const tokenEnv = this.#config.tokenEnv ?? DEFAULT_TOKEN_ENV
     this.#status = {

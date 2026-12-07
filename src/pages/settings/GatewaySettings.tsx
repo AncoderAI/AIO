@@ -81,6 +81,15 @@ export function GatewaySettings({ bridge, plugins = [] }: GatewaySettingsProps) 
     })
   }, [gateway])
 
+  const autoChangeAt = status?.autoSwitch?.lastChangeAt
+  useEffect(() => {
+    if (!gateway || !autoChangeAt) return
+    void gateway.config().then((next) => {
+      setConfig(next)
+      setDraft(JSON.stringify(next, null, 2))
+    }).catch((failure) => setError(errorMessage(failure)))
+  }, [gateway, autoChangeAt])
+
   useEffect(() => {
     if (!gateway || status?.phase !== 'running') return
     const timer = window.setInterval(() => {

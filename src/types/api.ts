@@ -973,6 +973,22 @@ export interface LlmGatewayCandidate {
 
 export type LlmGatewayStrategy = 'order' | 'rotate'
 
+export type LlmGatewayAutoSwitchStrategy = 'health' | 'balanced' | 'rotate'
+
+/**
+ * AIO reorders a route's candidates from the gateway trace before the SDK
+ * picks one, so the active LLM follows recent health without agent restarts.
+ * Stored beside the routes; never sent to the SDK.
+ */
+export interface LlmGatewayAutoSwitch {
+  enabled: boolean
+  strategy: LlmGatewayAutoSwitchStrategy
+  /** Recompute interval in seconds. */
+  intervalSeconds?: number
+  /** How far back trace outcomes count. */
+  windowMinutes?: number
+}
+
 export type LlmGatewayGroupNameMode = 'off' | 'own' | 'on'
 
 export interface LlmGatewayDefaults {
@@ -995,11 +1011,13 @@ export interface LlmGatewayConfig {
   tokenEnv?: string
   /** Stable caller token saved locally so agent configs keep working across restarts. */
   token?: string
+  /** Stable listen port; omitted or legacy 0 resolves to the fixed default. */
   port?: number
   strategy?: LlmGatewayStrategy
   /** Naming of automatically created groups in the model catalog. */
   groupNames?: LlmGatewayGroupNameMode
   autoGroups?: LlmGatewayAutoGroups
+  autoSwitch?: LlmGatewayAutoSwitch
   defaults?: LlmGatewayDefaults
   upstreams: LlmGatewayUpstream[]
   routes: Record<string, LlmGatewayCandidate[]>
@@ -1042,6 +1060,18 @@ export interface LlmGatewayStatus {
   sdkPath?: string
   /** Configured port that was busy on the last start; the gateway moved to `port`. */
   portFallbackFrom?: number
+  /** Runtime state of the auto-switch loop while the gateway runs. */
+  autoSwitch?: LlmGatewayAutoSwitchStatus
+}
+
+export interface LlmGatewayAutoSwitchStatus {
+  enabled: boolean
+  strategy: LlmGatewayAutoSwitchStrategy
+  lastRunAt?: number
+  lastChangeAt?: number
+  /** Route names whose candidate order changed on the last run. */
+  changed?: string[]
+  error?: string
 }
 
 export interface LlmGatewayTraceEntry {

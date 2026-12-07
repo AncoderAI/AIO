@@ -83,7 +83,6 @@ export function GatewayAgents({ gateway, config, status, busy, t, plugins }: Gat
         </div>
       </div>
       {blocked ? <p className="gateway-warning">{blocked}</p> : null}
-      {!config.port ? <p className="gateway-hint">{t('gateway.agents.autoPort')}</p> : null}
       {error ? <p className="settings-error" role="alert">{error}</p> : null}
       {notice ? <p className="settings-notice" role="status">{notice}</p> : null}
 

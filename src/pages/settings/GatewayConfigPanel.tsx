@@ -1,8 +1,9 @@
 import { Check, Copy, Eye, EyeOff, KeyRound, RefreshCw } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
+import { DEFAULT_GATEWAY_PORT } from '@/lib/gateway-defaults'
 import type { Translate } from '@/lib/i18n'
-import type { LlmGatewayConfig, LlmGatewayStatus, LlmGatewayToken } from '@/types/api'
+import type { LlmGatewayAutoSwitchStrategy, LlmGatewayConfig, LlmGatewayStatus, LlmGatewayToken } from '@/types/api'
 
 interface GatewayConfigPanelProps {
   config: LlmGatewayConfig
@@ -25,18 +26,26 @@ export function GatewayConfigPanel({
   config, status, draft, busy, t, token, showToken, copied,
   onDraftChange, onSaveDraft, onReload, onChange, onToggleToken, onCopyToken,
 }: GatewayConfigPanelProps) {
-  const [port, setPort] = useState(String(config.port ?? 0))
+  const [port, setPort] = useState(String(config.port ?? DEFAULT_GATEWAY_PORT))
   const [tokenEnv, setTokenEnv] = useState(config.tokenEnv ?? 'AIO_GATEWAY_TOKEN')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [copiedSnippet, setCopiedSnippet] = useState('')
+  const [autoEnabled, setAutoEnabled] = useState(config.autoSwitch?.enabled ?? false)
+  const [autoStrategy, setAutoStrategy] = useState<LlmGatewayAutoSwitchStrategy>(config.autoSwitch?.strategy ?? 'balanced')
+  const [autoInterval, setAutoInterval] = useState(String(config.autoSwitch?.intervalSeconds ?? 60))
+  const [autoWindow, setAutoWindow] = useState(String(config.autoSwitch?.windowMinutes ?? 30))
 
   useEffect(() => {
-    setPort(String(config.port ?? 0))
+    setPort(String(config.port ?? DEFAULT_GATEWAY_PORT))
     setTokenEnv(config.tokenEnv ?? 'AIO_GATEWAY_TOKEN')
-  }, [config.port, config.tokenEnv])
+    setAutoEnabled(config.autoSwitch?.enabled ?? false)
+    setAutoStrategy(config.autoSwitch?.strategy ?? 'balanced')
+    setAutoInterval(String(config.autoSwitch?.intervalSeconds ?? 60))
+    setAutoWindow(String(config.autoSwitch?.windowMinutes ?? 30))
+  }, [config.port, config.tokenEnv, config.autoSwitch?.enabled, config.autoSwitch?.strategy, config.autoSwitch?.intervalSeconds, config.autoSwitch?.windowMinutes])
 
-  const baseURL = status?.url ?? `http://127.0.0.1:${port === '0' ? 3425 : port || 3425}`
+  const baseURL = status?.url ?? `http://127.0.0.1:${port || DEFAULT_GATEWAY_PORT}`
   const snippets = {
     openai: `OPENAI_BASE_URL=${baseURL}/v1\nOPENAI_API_KEY=<gateway-token>`,
     anthropic: `ANTHROPIC_BASE_URL=${baseURL}\nANTHROPIC_API_KEY=<gateway-token>`,
@@ -54,7 +63,7 @@ export function GatewayConfigPanel({
 
   const applySettings = async () => {
     const nextPort = Number(port)
-    if (!Number.isSafeInteger(nextPort) || nextPort < 0 || nextPort > 65535) {
+    if (!Number.isSafeInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
       setError(t('gateway.settings.portInvalid'))
       return
     }
@@ -62,10 +71,22 @@ export function GatewayConfigPanel({
       setError(t('gateway.settings.tokenEnvInvalid'))
       return
     }
+    const intervalSeconds = Number(autoInterval)
+    const windowMinutes = Number(autoWindow)
+    if (!Number.isSafeInteger(intervalSeconds) || intervalSeconds < 15 || intervalSeconds > 3600
+      || !Number.isSafeInteger(windowMinutes) || windowMinutes < 5 || windowMinutes > 1440) {
+      setError(t('gateway.autoSwitch.range'))
+      return
+    }
     setError('')
     setNotice('')
     try {
-      await onChange({ ...config, port: nextPort, tokenEnv: tokenEnv.trim() })
+      await onChange({
+        ...config,
+        port: nextPort,
+        tokenEnv: tokenEnv.trim(),
+        autoSwitch: { enabled: autoEnabled, strategy: autoStrategy, intervalSeconds, windowMinutes },
+      })
       setNotice(t('gateway.settings.applied'))
     } catch (failure) {
       setError(errorMessage(failure))
@@ -74,6 +95,35 @@ export function GatewayConfigPanel({
 
   return (
     <div className="gateway-config">
+      <div className="gateway-config__meta">
+        <label>
+          <span>{t('gateway.autoSwitch.enabled')}</span>
+          <input type="checkbox" checked={autoEnabled} disabled={busy} onChange={(event) => setAutoEnabled(event.target.checked)} />
+        </label>
+        <label>
+          <span>{t('gateway.autoSwitch.strategy')}</span>
+          <select value={autoStrategy} disabled={!autoEnabled || busy} onChange={(event) => setAutoStrategy(event.target.value as LlmGatewayAutoSwitchStrategy)}>
+            <option value="health">{t('gateway.autoSwitch.health')}</option>
+            <option value="balanced">{t('gateway.autoSwitch.balanced')}</option>
+            <option value="rotate">{t('gateway.autoSwitch.rotate')}</option>
+          </select>
+        </label>
+        <label>
+          <span>{t('gateway.autoSwitch.interval')}</span>
+          <input value={autoInterval} inputMode="numeric" disabled={!autoEnabled || busy} onChange={(event) => setAutoInterval(event.target.value)} />
+        </label>
+        <label>
+          <span>{t('gateway.autoSwitch.window')}</span>
+          <input value={autoWindow} inputMode="numeric" disabled={!autoEnabled || busy} onChange={(event) => setAutoWindow(event.target.value)} />
+        </label>
+      </div>
+      <p className="gateway-hint">{t('gateway.autoSwitch.hint')}</p>
+      {status?.autoSwitch?.lastChangeAt ? (
+        <p className="gateway-hint">{t('gateway.autoSwitch.lastRun', { time: new Date(status.autoSwitch.lastChangeAt).toLocaleTimeString() })}</p>
+      ) : null}
+      {status?.autoSwitch?.error ? (
+        <p className="gateway-warning">{t('gateway.autoSwitch.error', { error: status.autoSwitch.error })}</p>
+      ) : null}
       <div className="gateway-config__meta">
         <label>
           <span>{t('gateway.settings.port')}</span>

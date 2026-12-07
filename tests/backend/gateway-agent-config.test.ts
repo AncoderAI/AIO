@@ -119,7 +119,7 @@ describe('gateway agent configuration', () => {
     expect(await readFile(modelsPath, 'utf8')).toBe(originalModels)
   })
 
-  it('refuses to write without a running gateway but accepts an automatic port', async () => {
+  it('refuses to write without a running gateway but follows the running address', async () => {
     const { home, appData } = await tempSetup()
     const stopped = service(home, appData, {
       ...connection(),
@@ -127,7 +127,7 @@ describe('gateway agent configuration', () => {
     })
     await expect(stopped.apply('claude', 'fast')).rejects.toThrow(/Start the gateway/)
 
-    const auto = connection({ port: 0 })
+    const auto = connection()
     auto.status = { ...auto.status, port: 55948, url: 'http://127.0.0.1:55948' }
     const gateway = service(home, appData, auto)
     const state = await gateway.apply('claude', 'fast')
@@ -159,9 +159,9 @@ describe('gateway agent configuration', () => {
     await expect(gateway.apply('omp', 'tokenplan')).resolves.toBeTruthy()
   })
 
-  it('updates applied agents when an automatic port changes', async () => {
+  it('updates applied agents when the gateway address changes', async () => {
     const { home, appData } = await tempSetup()
-    const auto = connection({ port: 0 })
+    const auto = connection()
     auto.status = { ...auto.status, port: 55948, url: 'http://127.0.0.1:55948' }
     const gateway = service(home, appData, auto)
     await gateway.apply('claude', 'fast')
