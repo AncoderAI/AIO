@@ -64,6 +64,8 @@ jobs:
           if (-not $entry.Success) { throw "Missing Windows x64 Node checksum for v$version." }
           & $node research/tauri-spike/stage-node.mjs $node $entry.Groups[1].Value
           if ($LASTEXITCODE -ne 0) { throw 'Could not stage the Windows Node runtime.' }
+      - uses: ./.github/actions/build-release-gateway-sdk
+        with: { read-token: "${{ secrets.AIO_SDK_READ_TOKEN }}" }
       - name: Build and validate Windows packages
         run: powershell -NoProfile -File .\research\tauri-spike\package-windows.ps1
       - name: Verify Windows assets
@@ -121,6 +123,8 @@ jobs:
           node_binary="$RUNNER_TEMP/node-v${node_version}-darwin-${{ matrix.node_arch }}/bin/node"
           binary_hash="$(shasum -a 256 "$node_binary" | awk '{print $1}')"
           node research/tauri-spike/stage-node.mjs "$node_binary" "$binary_hash"
+      - uses: ./.github/actions/build-release-gateway-sdk
+        with: { read-token: "${{ secrets.AIO_SDK_READ_TOKEN }}" }
       - name: Prepare and build macOS application
         env:
           APPLE_SIGNING_IDENTITY: "-"
