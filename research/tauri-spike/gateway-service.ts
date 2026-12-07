@@ -34,6 +34,7 @@ import {
   planAutoSwitch,
 } from '../../src/lib/gateway-auto-switch'
 import { DEFAULT_GATEWAY_PORT } from '../../src/lib/gateway-defaults'
+import { openAiCompatibleBaseURL } from '../../src/lib/gateway-agent-routes'
 
 const CONFIG_LIMIT = 1024 * 1024
 const TRACE_LIMIT = 4 * 1024 * 1024
@@ -307,23 +308,6 @@ function traceEntry(value: unknown): LlmGatewayTraceEntry | undefined {
 }
 
 /** Config sent to the SDK: stored keys become environment variable references. */
-/** Known vendors that expose the same models through an OpenAI-compatible endpoint. */
-export function openAiCompatibleBaseURL(baseURL: string): string | undefined {
-  try {
-    const url = new URL(baseURL)
-    const path = url.pathname.replace(/\/+$/, '')
-    if (url.hostname.toLowerCase() === 'api.deepseek.com' && (path === '/anthropic' || path === '/anthropic/v1')) {
-      return 'https://api.deepseek.com/v1'
-    }
-    if (url.hostname.toLowerCase().endsWith('.aliyuncs.com') && (path === '/apps/anthropic' || path === '/apps/anthropic/v1')) {
-      return `${url.origin}/compatible-mode/v1`
-    }
-    return undefined
-  } catch {
-    return undefined
-  }
-}
-
 export function runtimeGatewayConfig(config: LlmGatewayConfig): { config: LlmGatewayConfig & { groupDefaults?: LlmGatewayDefaults }; env: Record<string, string> } {
   const env: Record<string, string> = {}
   const upstreams = config.upstreams.map((upstream) => {
@@ -446,7 +430,7 @@ export class LlmGatewayService {
     const keysChanged = keyFingerprint(previous) !== keyFingerprint(config)
     const restricted = this.#status.phase === 'running'
       && (tokenEnv !== this.#tokenEnv || nextPort !== this.#configuredPort || keysChanged)
-    this.#setStatus({ ...this.#status, tokenEnv, restartRequired: this.#status.restartRequired || restricted }, false)
+    this.#setStatus({ ...this.#status, tokenEnv, restartRequired: this.#status.restartRequired || restricted })
     return structuredClone(config)
   }
 

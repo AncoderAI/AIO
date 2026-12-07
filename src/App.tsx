@@ -14,6 +14,7 @@ import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '@/compo
 import { HeadlessBotWorkspace } from '@/components/HeadlessBotWorkspace'
 import './styles/dual-workspace-integration.css'
 import { BotSelector, type BotChoice } from '@/components/BotSelector'
+import { GatewayModelSelector } from '@/components/GatewayModelSelector'
 import { LongRunSummary } from '@/components/LongRunSummary'
 import { LongRunPanel } from '@/components/LongRunPanel'
 import { NightTaskList } from '@/components/NightTaskList'
@@ -40,6 +41,7 @@ import { useBootstrap } from '@/hooks/useBootstrap'
 import { useBrowserAnnotations } from '@/hooks/useBrowserAnnotations'
 import { useDualWorkspaceLayout } from '@/hooks/useDualWorkspaceLayout'
 import { useExtensionUi } from '@/hooks/useExtensionUi'
+import { useGatewayAgentModels } from '@/hooks/useGatewayAgentModels'
 import { INSPECTOR_DEFAULT, INSPECTOR_MIN, TERMINAL_DEFAULT, TERMINAL_MIN, usePanelLayout } from '@/hooks/usePanelLayout'
 import { usePluginSkills } from '@/hooks/usePluginSkills'
 import { useProviderCatalog } from '@/hooks/useProviderCatalog'
@@ -48,7 +50,7 @@ import { useStableCallback } from '@/hooks/useStableCallback'
 import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
-import { HARNESS_IDS, type AgentWorktreeRecord, type CodingCliPluginAction, type CodingCliPluginStatus, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HeadlessSessionSummary, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import { HARNESS_IDS, type AgentWorktreeRecord, type CodingCliPluginAction, type CodingCliPluginStatus, type GatewayAgentId, type HeadlessProvider, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HeadlessSessionSummary, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -137,6 +139,10 @@ interface ProjectTerminalGroup {
   activeRole?: 'bot'
   activeIsolated?: boolean
   activeTabId?: string
+  activeAgentGatewayRoute?: string
+  activeBotGatewayRoute?: string
+  activeCompanionAgent?: TerminalAgent
+  activeCompanionGatewayRoute?: string
 }
 
 interface TerminalLaunchContext {
@@ -158,6 +164,7 @@ const BOT_AGENT_LABELS: Record<Exclude<BotChoice, 'none'>, string> = {
 
 export default function App() {
   const bridge = hasBridge() ? window.prime : null
+  const gatewayModels = useGatewayAgentModels(bridge)
   const initialProject = bridge ? undefined : SAMPLE_PROJECTS[0]
   const initialSession = bridge ? undefined : SAMPLE_SESSIONS[0]
   const [projects, setProjects] = useState<ProjectRecord[]>(() => bridge ? [] : SAMPLE_PROJECTS)
@@ -591,9 +598,13 @@ export default function App() {
   const terminalSelection = terminalOpen && projectTerminalSelection?.key === terminalProjectKey ? projectTerminalSelection?.value : undefined
   const terminalAgent = activeTerminalGroup?.activeAgent
   const selectedTerminalDraft = terminalSelectionDraft?.projectKey === terminalProjectKey ? terminalSelectionDraft : undefined
-  const workspaceTerminalAgent = selectedTerminalDraft?.agent ?? terminalAgent ?? terminalChoice
   const workspaceTerminalRole = selectedTerminalDraft ? selectedTerminalDraft.role : activeTerminalGroup?.activeRole
-  const workspaceTerminalBot = workspaceTerminalRole === 'bot' ? workspaceTerminalAgent : 'none'
+  const workspaceTerminalAgent = workspaceTerminalRole === 'bot'
+    ? selectedTerminalDraft ? terminalChoice : activeTerminalGroup?.activeCompanionAgent ?? terminalChoice
+    : selectedTerminalDraft?.agent ?? terminalAgent ?? terminalChoice
+  const workspaceTerminalBot = workspaceTerminalRole === 'bot'
+    ? selectedTerminalDraft?.agent ?? terminalAgent ?? 'none'
+    : 'none'
   const [terminalWorktreeGeneration, setTerminalWorktreeGeneration] = useState<number>()
   const [selectedTerminalTab, setSelectedTerminalTab] = useState<{ projectKey: string; tabId: string }>()
   const terminalUseWorktree = !nonGitProject && terminalWorktreeGeneration === workspace.workspaceGeneration
@@ -885,7 +896,7 @@ export default function App() {
       role,
     }
   }, [activeCwd, activeProject, activeTerminalSessionPath, codingSelectorAvailable, grantProject, reportError, settingsState.settings.terminalShell, workspace.workspaceGeneration, workspace.workspaceRef])
-  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', connection?: Pick<TerminalLaunch, 'onConnect' | 'connectedTarget'>, launchContext?: TerminalLaunchContext) => {
+  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', connection?: Pick<TerminalLaunch, 'onConnect' | 'connectedTarget'>, launchContext?: TerminalLaunchContext, companion?: Pick<TerminalLaunch, 'companionAgent' | 'companionGatewayRoute'>) => {
     if (agent && registry && !cliPlugins.some((plugin) => plugin.id === agent && plugin.ready)) {
       setView('plugins')
       return
@@ -903,7 +914,8 @@ export default function App() {
     try {
       const launch = await resolveTerminalLaunch(key, agent, fresh, restore, role, launchContext)
       if (!launch) return
-      const request = { id: crypto.randomUUID(), launch: connection ? { ...launch, ...connection } : launch }
+      const contextualLaunch = companion ? { ...launch, ...companion } : launch
+      const request = { id: crypto.randomUUID(), launch: connection ? { ...contextualLaunch, ...connection } : contextualLaunch }
       setProjectTerminals((current) => {
         const group = current[key]
         if (group && !agent && !fresh) return current
@@ -969,7 +981,12 @@ export default function App() {
         if (result instanceof Error) reject(result)
         else resolve(result)
       }
-      void openTerminal(agent, true, undefined, role, { onConnect, connectedTarget: ready }, launchContext).then((opened) => {
+      const companion = role === 'bot' ? {
+        companionAgent: workspaceTerminalAgent,
+        companionGatewayRoute: activeTerminalGroup?.activeAgentGatewayRoute
+          ?? ((workspaceTerminalAgent === 'omp' || workspaceTerminalAgent === 'claude') ? gatewayModels.wiring?.[workspaceTerminalAgent].model : undefined),
+      } : undefined
+      void openTerminal(agent, true, undefined, role, { onConnect, connectedTarget: ready }, launchContext, companion).then((opened) => {
         if (!opened) reject(new Error(t('terminal.agentNotReady')))
       }, reject)
     })).finally(() => {
@@ -1011,11 +1028,12 @@ export default function App() {
     const generation = workspace.workspaceRef.current.generation
     const selectedActiveTab = !selectedTerminalDraft && Boolean(terminalAgent)
       && selectedTerminalTab?.projectKey === terminalProjectKey && selectedTerminalTab?.tabId === activeTerminalGroup?.activeTabId
+    const targetAgent = workspaceTerminalRole === 'bot' && workspaceTerminalBot !== 'none' ? workspaceTerminalBot : workspaceTerminalAgent
     const existing = !selectedTerminalDraft && (selectedActiveTab || Boolean(activeTerminalGroup?.activeIsolated) === terminalUseWorktree)
-      ? terminalDrawerRef.current?.getActiveWorkspaceAgent(workspaceTerminalAgent, workspaceTerminalRole) : undefined
+      ? terminalDrawerRef.current?.getActiveWorkspaceAgent(targetAgent, workspaceTerminalRole) : undefined
     if (selectedActiveTab && !existing) throw new Error(t('terminal.agentNotReady'))
     const terminal = await (existing ?? selectedTerminalDraft?.launch
-      ?? ensureWorkspaceAgent(workspaceTerminalAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
+      ?? ensureWorkspaceAgent(targetAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
     if (workspace.workspaceRef.current.generation !== generation) throw new Error(t('terminal.agentNotReady'))
     setTerminalSelectionDraft((current) => current === selectedTerminalDraft ? undefined : current)
     await terminal.submit(prompt)
@@ -1285,7 +1303,55 @@ export default function App() {
     setFilesDockWidth(value)
     try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {}
   }
+  const gatewayAgentId = (agent?: string): GatewayAgentId | undefined => agent === 'omp' || agent === 'claude' ? agent : undefined
+  const configuredGatewayRoute = (agent?: string) => {
+    const id = gatewayAgentId(agent)
+    return id ? gatewayModels.wiring?.[id].model : undefined
+  }
+  const availableGatewayRoutes = (agent?: string) => {
+    const id = gatewayAgentId(agent)
+    return id ? gatewayModels.routesByAgent[id] : []
+  }
+  const applyGatewayRoute = (agent: string | undefined, route: string, onApplied?: (route: string) => void) => {
+    const id = gatewayAgentId(agent)
+    if (!id) return
+    void gatewayModels.applyModel(id, route).then(() => onApplied?.(route)).catch(reportError)
+  }
   const terminalBotPicker = <BotSelector compactMenu={dualWorkspaceEnabled} value={dualWorkspaceEnabled ? workspaceTerminalBot : botChoice} disabled={!activeProject} frequencyKey={dualWorkspaceEnabled ? 'terminal-bot' : undefined} onChange={selectTerminalBot} />
+  const terminalAgentModelPicker = <GatewayModelSelector
+    kind="agent"
+    agent={workspaceTerminalAgent}
+    value={configuredGatewayRoute(workspaceTerminalAgent)}
+    runningValue={selectedTerminalDraft && selectedTerminalDraft.role !== 'bot'
+      ? undefined
+      : workspaceTerminalRole === 'bot'
+        ? activeTerminalGroup?.activeCompanionGatewayRoute
+        : activeTerminalGroup?.activeAgentGatewayRoute}
+    routes={availableGatewayRoutes(workspaceTerminalAgent)}
+    busy={gatewayModels.applying === gatewayAgentId(workspaceTerminalAgent)}
+    disabled={!activeProject}
+    onChange={(route) => applyGatewayRoute(workspaceTerminalAgent, route)}
+  />
+  const terminalBotModelPicker = <GatewayModelSelector
+    kind="bot"
+    agent={workspaceTerminalBot === 'none' ? undefined : workspaceTerminalBot}
+    value={workspaceTerminalBot === 'none' ? undefined : configuredGatewayRoute(workspaceTerminalBot)}
+    runningValue={workspaceTerminalBot !== 'none' && !selectedTerminalDraft ? activeTerminalGroup?.activeBotGatewayRoute : undefined}
+    routes={availableGatewayRoutes(workspaceTerminalBot)}
+    busy={workspaceTerminalBot !== 'none' && gatewayModels.applying === gatewayAgentId(workspaceTerminalBot)}
+    disabled={!activeProject || workspaceTerminalBot === 'none'}
+    onChange={(route) => applyGatewayRoute(workspaceTerminalBot === 'none' ? undefined : workspaceTerminalBot, route)}
+  />
+  const headlessModelPicker = (agent: HeadlessProvider | undefined, role: 'ordinary' | 'bot', disabled: boolean, route?: string, onRouteChange?: (route: string) => void) => <GatewayModelSelector
+    kind={role === 'bot' ? 'bot' : 'agent'}
+    agent={agent}
+    value={configuredGatewayRoute(agent)}
+    runningValue={route}
+    routes={availableGatewayRoutes(agent)}
+    busy={gatewayModels.applying === gatewayAgentId(agent)}
+    disabled={disabled}
+    onChange={(nextRoute) => applyGatewayRoute(agent, nextRoute, onRouteChange)}
+  />
   const terminalDock = (
     <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
       {Object.entries(projectTerminals).map(([key, group]) => {
@@ -1309,15 +1375,27 @@ export default function App() {
             setSelectedTerminalTab({ projectKey: key, tabId })
             setTerminalSelectionDraft((current) => current?.projectKey === key ? undefined : current)
           } : undefined}
-          onActiveAgentChange={(agent, role, isolated, tabId) => {
+          onActiveAgentChange={(agent, role, isolated, tabId, gatewayRoute, companionAgent, companionGatewayRoute) => {
             if (!visible) return
             setProjectTerminals((current) => {
               const terminalGroup = current[key]
+              const routeMatches = role === 'bot'
+                ? terminalGroup?.activeBotGatewayRoute === gatewayRoute
+                : terminalGroup?.activeAgentGatewayRoute === gatewayRoute
               if (!terminalGroup || (terminalGroup.activeAgent === agent && terminalGroup.activeRole === role
-                && terminalGroup.activeIsolated === isolated && terminalGroup.activeTabId === tabId)) return current
-              return { ...current, [key]: { ...terminalGroup, activeAgent: agent, activeRole: role, activeIsolated: isolated, activeTabId: tabId } }
+                && terminalGroup.activeIsolated === isolated && terminalGroup.activeTabId === tabId && routeMatches)) return current
+              return { ...current, [key]: {
+                ...terminalGroup,
+                activeAgent: agent,
+                activeRole: role,
+                activeIsolated: isolated,
+                activeTabId: tabId,
+                activeCompanionAgent: role === 'bot' ? companionAgent : undefined,
+                activeCompanionGatewayRoute: role === 'bot' ? companionGatewayRoute : undefined,
+                ...(role === 'bot' ? { activeBotGatewayRoute: gatewayRoute } : { activeAgentGatewayRoute: gatewayRoute }),
+              } }
             })
-            if (dualWorkspaceEnabled && agent) {
+            if (dualWorkspaceEnabled && agent && role !== 'bot') {
               setTerminalChoice(agent)
             } else if (agent && role !== 'bot') setCodingChoice(agent)
           }}
@@ -1469,7 +1547,9 @@ export default function App() {
                   }}
                   cliPlugins={registry ? cliPlugins : undefined}
                   onSelect={selectTerminalChoice}
+                  agentModelPicker={terminalAgentModelPicker}
                   botPicker={terminalBotPicker}
+                  botModelPicker={terminalBotModelPicker}
                   targetLabel={workspaceTerminalBot !== 'none' ? BOT_AGENT_LABELS[workspaceTerminalBot] : undefined}
                   onSend={submitTerminalWorkspaceInput}
                 /></>}
@@ -1483,6 +1563,8 @@ export default function App() {
                   branch={git.branch ?? activeProject?.gitBranch}
                   cliPlugins={registry ? cliPlugins : undefined}
                   defaultProvider={defaultWorkspaceCli}
+                  getModelRoute={configuredGatewayRoute}
+                  renderModelPicker={headlessModelPicker}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacy={(visible, controls) => <>

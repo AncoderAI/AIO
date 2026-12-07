@@ -50,6 +50,18 @@ afterEach(async () => {
 })
 
 describe('gateway agent configuration', () => {
+  it('keeps both Agent routes when selections are submitted concurrently', async () => {
+    const { home, appData } = await tempSetup()
+    const gateway = service(home, appData)
+
+    await Promise.all([gateway.apply('omp', 'fast'), gateway.apply('claude', 'quality')])
+
+    await expect(gateway.state()).resolves.toMatchObject({
+      omp: { applied: true, model: 'fast' },
+      claude: { applied: true, model: 'quality' },
+    })
+  })
+
   it('writes Claude Code settings and restores the previous values', async () => {
     const { home, appData } = await tempSetup()
     const settingsPath = join(home, '.claude', 'settings.json')

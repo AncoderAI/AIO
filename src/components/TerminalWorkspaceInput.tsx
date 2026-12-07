@@ -18,7 +18,9 @@ export interface TerminalWorkspaceInputProps {
   onUseWorktreeChange?(enabled: boolean): void
   cliPlugins?: readonly CodingCliPluginStatus[]
   onSelect(agent: CodingChoice): void
+  agentModelPicker?: ReactNode
   botPicker: ReactNode
+  botModelPicker?: ReactNode
   targetLabel?: string
   onSend(prompt: string): Promise<void>
   messageEnterAction?: 'send' | 'newline'
@@ -31,7 +33,7 @@ const agentLabelKeys: Record<CodingChoice, MessageKey> = {
   codex: 'dualWorkspace.agent.codex',
 }
 
-export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeAvailable, useWorktree = false, onUseWorktreeChange, cliPlugins, onSelect, botPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
+export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeAvailable, useWorktree = false, onUseWorktreeChange, cliPlugins, onSelect, agentModelPicker, botPicker, botModelPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
   const { t } = useI18n()
   const { countSelection, rankOptions } = useChoiceFrequency('terminal-cli')
   const [draft, setDraft] = useState('')
@@ -144,7 +146,9 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
         disabled={!cwd}
         onChange={(value) => { countSelection(value); onSelect(value as CodingChoice) }}
       />
+      {agentModelPicker}
       {botPicker}
+      {botModelPicker}
       {worktreeAvailable ? <label className="terminal-workspace-input__edit"><input type="checkbox" checked={useWorktree} disabled={!cwd || sending} onChange={(event) => onUseWorktreeChange?.(event.currentTarget.checked)} />{t('dualWorkspace.terminal.editMode')}</label> : null}
       <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || sending || attaching || selectionPending}><Send size={14} /></button>
     </div>

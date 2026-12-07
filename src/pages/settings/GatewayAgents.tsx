@@ -2,6 +2,7 @@ import { Bot, Check, PlugZap, RotateCcw, Terminal } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { gatewayAutoGroups } from '@/lib/gateway-auto-groups'
+import { gatewayRouteCandidatesForAgent } from '@/lib/gateway-agent-routes'
 import type { Translate } from '@/lib/i18n'
 import type { CodingCliPluginStatus, GatewayAgentId, GatewayAgentWiringState, LlmGatewayConfig, LlmGatewayStatus, PrimeWorkApi } from '@/types/api'
 
@@ -31,6 +32,15 @@ export function GatewayAgents({ gateway, config, status, busy, t, plugins }: Gat
     for (const group of gatewayAutoGroups(config)) names.add(group.name)
     return [...names].sort((left, right) => left.localeCompare(right))
   }, [config])
+  const routesByAgent = useMemo<Record<GatewayAgentId, string[]>>(() => {
+    const configured = new Map(Object.entries(config.routes))
+    for (const group of gatewayAutoGroups(config)) configured.set(group.name, group.candidates)
+    const forAgent = (agent: GatewayAgentId) => [...configured.entries()]
+      .filter(([, candidates]) => !candidates.length || gatewayRouteCandidatesForAgent(config, candidates, agent).length > 0)
+      .map(([name]) => name)
+      .sort((left, right) => left.localeCompare(right))
+    return { omp: forAgent('omp'), claude: forAgent('claude') }
+  }, [config])
 
   const agents = useMemo(
     () => plugins.length
@@ -43,16 +53,23 @@ export function GatewayAgents({ gateway, config, status, busy, t, plugins }: Gat
     try {
       const next = await gateway.agents()
       setWiring(next)
-      setModels((current) => ({
-        omp: current.omp || next.omp.model || routes[0] || '',
-        claude: current.claude || next.claude.model || routes[0] || '',
-      }))
+      setModels({
+        omp: next.omp.model && routesByAgent.omp.includes(next.omp.model) ? next.omp.model : routesByAgent.omp[0] || '',
+        claude: next.claude.model && routesByAgent.claude.includes(next.claude.model) ? next.claude.model : routesByAgent.claude[0] || '',
+      })
     } catch (failure) {
       setError(errorMessage(failure))
     }
-  }, [gateway, routes])
+  }, [gateway, routesByAgent])
 
   useEffect(() => { void load() }, [load])
+  useEffect(() => gateway.onAgentsChanged?.((next) => {
+    setWiring(next)
+    setModels({
+      omp: next.omp.model && routesByAgent.omp.includes(next.omp.model) ? next.omp.model : routesByAgent.omp[0] || '',
+      claude: next.claude.model && routesByAgent.claude.includes(next.claude.model) ? next.claude.model : routesByAgent.claude[0] || '',
+    })
+  }), [gateway, routesByAgent])
 
   const run = async (agent: GatewayAgentId, action: () => Promise<GatewayAgentWiringState>) => {
     setWorking(agent)
@@ -107,10 +124,10 @@ export function GatewayAgents({ gateway, config, status, busy, t, plugins }: Gat
                 <span>{t('gateway.agents.model')}</span>
                 <select
                   value={models[id]}
-                  disabled={busyAgent || !routes.length}
+                  disabled={busyAgent || !routesByAgent[id].length}
                   onChange={(event) => setModels((current) => ({ ...current, [id]: event.target.value }))}
                 >
-                  {routes.map((route) => <option key={route} value={route}>{route}</option>)}
+                  {routesByAgent[id].map((route) => <option key={route} value={route}>{route}</option>)}
                 </select>
               </label>
               <div className="gateway-form-actions">

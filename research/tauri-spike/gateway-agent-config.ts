@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { dump, load } from 'js-yaml'
 
 import { withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
-import { openAiCompatibleBaseURL } from './gateway-service'
+import { gatewayRouteCandidatesForAgent } from '../../src/lib/gateway-agent-routes'
 import type { GatewayAgentId, GatewayAgentWiringState, GatewayAgentWiringStatus, LlmGatewayConfig, LlmGatewayStatus, LlmGatewayToken } from '../../src/types/api'
 
 const CLAUDE_ENV_KEYS = [
@@ -101,6 +101,7 @@ export class GatewayAgentConfig {
   readonly #env: NodeJS.ProcessEnv
   readonly #connection: GatewayAgentConfigOptions['connection']
   readonly #stashPath: string
+  #pendingWrite = Promise.resolve()
 
   constructor(options: GatewayAgentConfigOptions) {
     this.#home = options.home ?? homedir()
@@ -114,7 +115,11 @@ export class GatewayAgentConfig {
     return { omp: this.#status('omp', stash.omp), claude: this.#status('claude', stash.claude) }
   }
 
-  async apply(agent: GatewayAgentId, model: string): Promise<GatewayAgentWiringState> {
+  apply(agent: GatewayAgentId, model: string): Promise<GatewayAgentWiringState> {
+    return this.#serializeWrite(() => this.#apply(agent, model))
+  }
+
+  async #apply(agent: GatewayAgentId, model: string): Promise<GatewayAgentWiringState> {
     const route = model.trim()
     if (!route || route.length > 256 || /[\r\n]/.test(route)) throw new TypeError('A gateway route is required')
     const connection = await this.#connection()
@@ -124,15 +129,8 @@ export class GatewayAgentConfig {
     const routes = Object.keys(withGatewayAutoGroups(connection.config).routes)
     if (!routes.includes(route)) throw new Error('The selected gateway route is no longer configured')
     const candidates = withGatewayAutoGroups(connection.config).routes[route] ?? []
-    const required = agent === 'claude' ? 'anthropic-compatible' : 'openai-compatible'
-    const supported = candidates.flatMap((candidate) => {
-      const upstream = connection.config.upstreams.find((entry) => entry.id === candidate.provider)
-      if (!upstream) return []
-      if ((upstream.driver ?? 'openai-compatible') === required) return [true]
-      if (required === 'openai-compatible' && upstream.driver === 'anthropic-compatible' && openAiCompatibleBaseURL(upstream.baseURL)) return [true]
-      return [false]
-    })
-    if (supported.length && !supported.some(Boolean)) {
+    if (candidates.length && !gatewayRouteCandidatesForAgent(connection.config, candidates, agent).length) {
+      const required = agent === 'claude' ? 'anthropic-compatible' : 'openai-compatible'
       throw new Error(`Route ${route} has no ${required} provider for ${agent === 'claude' ? 'Claude Code' : 'OMP'}`)
     }
     const stash = await this.#readStash()
@@ -143,7 +141,11 @@ export class GatewayAgentConfig {
   }
 
   /** Rewrites already-connected agents after the gateway address changes. */
-  async refresh(): Promise<GatewayAgentWiringState> {
+  refresh(): Promise<GatewayAgentWiringState> {
+    return this.#serializeWrite(() => this.#refresh())
+  }
+
+  async #refresh(): Promise<GatewayAgentWiringState> {
     const stash = await this.#readStash()
     const claudeModel = stash.claude?.applied
     const ompModel = stash.omp?.applied
@@ -163,7 +165,11 @@ export class GatewayAgentConfig {
     return this.state()
   }
 
-  async restore(agent: GatewayAgentId): Promise<GatewayAgentWiringState> {
+  restore(agent: GatewayAgentId): Promise<GatewayAgentWiringState> {
+    return this.#serializeWrite(() => this.#restore(agent))
+  }
+
+  async #restore(agent: GatewayAgentId): Promise<GatewayAgentWiringState> {
     const stash = await this.#readStash()
     if (agent === 'claude' && stash.claude) {
       await this.#restoreClaude(stash.claude)
@@ -175,6 +181,12 @@ export class GatewayAgentConfig {
     }
     await this.#writeStash(stash)
     return this.state()
+  }
+
+  #serializeWrite(action: () => Promise<GatewayAgentWiringState>): Promise<GatewayAgentWiringState> {
+    const result = this.#pendingWrite.then(action)
+    this.#pendingWrite = result.then(() => undefined, () => undefined)
+    return result
   }
 
   #status(agent: GatewayAgentId, entry: ClaudeStash | OmpStash | undefined): GatewayAgentWiringStatus {

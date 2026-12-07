@@ -248,7 +248,7 @@ interface AgentTerminalCreate {
   terminalOptions?: Record<string, unknown>
 }
 
-async function createAgentTerminal(context: ServiceContext, request: AgentTerminalCreate): Promise<{ terminalId: string; shell: string }> {
+async function createAgentTerminal(context: ServiceContext, request: AgentTerminalCreate): Promise<{ terminalId: string; shell: string; gatewayRoute?: string }> {
   const service = await terminalService(context)
   const adapter = codingCliAdapter(request.agent)
   const previous = request.restoreId === undefined ? undefined : context.store.getTerminalRestores().find(
@@ -272,7 +272,12 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
     ...adapter.createSessionIdentity(),
   } : undefined)
   const requiresSelection = previous?.pendingTask && adapter.restoreSelectionRequired(previous)
-  const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), request.model)
+  const gatewayAgent = request.agent === 'omp' || request.agent === 'claude' ? request.agent : undefined
+  const useGatewayDefault = gatewayAgent && request.purpose !== 'worker' && !request.model
+    && (!context.smoke || context.liveCli) && context.gateway.status().phase === 'running'
+  const gatewayRoute = useGatewayDefault ? (await context.gatewayAgents.state())[gatewayAgent].model : undefined
+  const model = gatewayRoute && gatewayAgent === 'omp' ? `magpie/${gatewayRoute}` : gatewayRoute ?? request.model
+  const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), model)
   if (request.purpose === 'worker') {
     const proxy = request.agent === 'codex' ? systemProxyEnvironment() : undefined
     if (request.agent === 'codex') launch.diagnoseCodexStartup = true
@@ -315,7 +320,7 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
       }).catch((error) => diagnostic(`[workbench-service] terminal task recovery: ${errorMessage(error)}`))
     }
   }
-  return receipt
+  return gatewayRoute ? { ...receipt, gatewayRoute } : receipt
 }
 
 function requireRequest(value: unknown): WireRequest {
@@ -824,11 +829,15 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'gateway:agents': return context.gatewayAgents.state()
     case 'gateway:apply-agent': {
       const agent = first === 'omp' || first === 'claude' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
-      return context.gatewayAgents.apply(agent, requireString(second, 'gateway route', { min: 1, max: 256, trim: true }))
+      const state = await context.gatewayAgents.apply(agent, requireString(second, 'gateway route', { min: 1, max: 256, trim: true }))
+      emit({ event: 'gateway:agents-changed', payload: state })
+      return state
     }
     case 'gateway:restore-agent': {
       const agent = first === 'omp' || first === 'claude' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
-      return context.gatewayAgents.restore(agent)
+      const state = await context.gatewayAgents.restore(agent)
+      emit({ event: 'gateway:agents-changed', payload: state })
+      return state
     }
     case 'providers:catalog':
       if (context.smoke) return { primeVersion: 'unknown', refreshedAt: new Date().toISOString(), models: [], providers: [], warning: 'OMP discovery is disabled in UI smoke mode.' }

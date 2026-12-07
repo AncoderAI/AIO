@@ -130,6 +130,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   sourceCwd?: string
   sourceBranch?: string
   choice: BotChoice | 'grok-build' | 'pi'
+  model?: string
   role?: 'bot' | 'ordinary'
   botPicker?: ReactNode
   available?: boolean
@@ -153,6 +154,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   sourceCwd,
   sourceBranch,
   choice,
+  model,
   role = 'ordinary',
   botPicker,
   available = true,
@@ -455,6 +457,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         projectId,
         cwd,
         prompt,
+        ...(model ? { model: choice === 'omp' ? `magpie/${model}` : model } : {}),
         resume: scope?.resume,
         ...(role === 'bot' ? { role: 'bot' } : {}),
         ...(conversationId ? { botConversationId: conversationId } : {}),

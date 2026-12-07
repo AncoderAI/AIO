@@ -27,6 +27,8 @@ export interface TerminalLaunch {
   projectId?: string
   restoreId?: string
   role?: 'bot'
+  companionAgent?: TerminalAgent
+  companionGatewayRoute?: string
   adoptedTerminalId?: string
   adoptedShell?: string
   onConnect?(result: TerminalTaskTarget | Error): void
@@ -47,7 +49,7 @@ interface TerminalDrawerProps {
   showPaneActions?: boolean
   launches?: TerminalLaunchRequest[]
   onLaunchesConsumed(ids: string[]): void
-  onActiveAgentChange?(agent?: TerminalAgent, role?: 'bot', isolated?: boolean, tabId?: string): void
+  onActiveAgentChange?(agent?: TerminalAgent, role?: 'bot', isolated?: boolean, tabId?: string, gatewayRoute?: string, companionAgent?: TerminalAgent, companionGatewayRoute?: string): void
   onTabInteract?(tabId: string): void
   onBotChange?(agent?: TerminalAgent): void
   onBotTerminated?(agent: TerminalAgent): void
@@ -67,6 +69,7 @@ interface TerminalTab {
   shellName: string
   connected: boolean
   agent?: TerminalAgent
+  gatewayRoute?: string
   launch: TerminalLaunch
 }
 
@@ -98,7 +101,7 @@ interface TerminalViewProps {
   preserveInputFocus?: boolean
   onInteract?(): void
   onRestoreSettled?(id: string, started: boolean): void
-  onStateChange(state: Pick<TerminalTab, 'shellName' | 'connected'>): void
+  onStateChange(state: Pick<TerminalTab, 'shellName' | 'connected'> & { gatewayRoute?: string }): void
   onSelectionChange(text: string, truncated: boolean): void
   onTerminated?(): void
   onError?(message: string): void
@@ -462,13 +465,13 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
         if (event.terminalId === terminalIdRef.current) announceExit(event.exitCode)
         else if (!terminalIdRef.current) bufferedExits.set(event.terminalId, event.exitCode)
       })
-      const acceptTerminal = async ({ terminalId, shell: actualShell }: { terminalId: string; shell: string }) => {
+      const acceptTerminal = async ({ terminalId, shell: actualShell, gatewayRoute }: { terminalId: string; shell: string; gatewayRoute?: string }) => {
         if (cancelled) { void window.prime.terminal.kill(terminalId); return }
         if (restoreId) onRestoreSettledRef.current?.(restoreId, true)
         terminalIdRef.current = terminalId
         runningRef.current = true
         processName = actualShell.split(/[\\/]/).at(-1) ?? actualShell
-        onStateChangeRef.current({ shellName: processName, connected: true })
+        onStateChangeRef.current({ shellName: processName, connected: true, gatewayRoute })
         const replay = adoptedTerminalId && window.prime.terminal.adopt
           ? await window.prime.terminal.adopt(terminalId)
           : undefined
@@ -708,8 +711,16 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
   }), [cwd, selectionAvailable, t, visible])
 
   useLayoutEffect(() => {
-    if (visible) onActiveAgentChangeRef.current?.(activeAgent, activeTab?.launch.role, Boolean(activeTab?.launch.branch), activeTab?.id)
-  }, [activeAgent, activeTab?.launch.role, activeTab?.launch.branch, activeTab?.id, visible])
+    if (visible) onActiveAgentChangeRef.current?.(
+      activeAgent,
+      activeTab?.launch.role,
+      Boolean(activeTab?.launch.branch),
+      activeTab?.id,
+      activeTab?.gatewayRoute,
+      activeTab?.launch.companionAgent,
+      activeTab?.launch.companionGatewayRoute,
+    )
+  }, [activeAgent, activeTab?.gatewayRoute, activeTab?.launch.role, activeTab?.launch.branch, activeTab?.launch.companionAgent, activeTab?.launch.companionGatewayRoute, activeTab?.id, visible])
 
   useEffect(() => {
     onBotChangeRef.current?.(tabs.find((tab) => tab.launch.role === 'bot')?.agent)
@@ -760,7 +771,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
 
   const closeTerminal = (tabId: string) => closeTab(tabId)
 
-  const updateTab = (tabId: string, state: Pick<TerminalTab, 'shellName' | 'connected'>) => {
+  const updateTab = (tabId: string, state: Pick<TerminalTab, 'shellName' | 'connected'> & { gatewayRoute?: string }) => {
     setTabs((current) => current.map((tab) => tab.id === tabId ? { ...tab, ...state } : tab))
   }
 

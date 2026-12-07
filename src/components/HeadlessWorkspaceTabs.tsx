@@ -18,10 +18,12 @@ interface HeadlessWorkspaceTab {
   sourceCwd: string
   sourceBranch?: string
   provider: HeadlessProvider
+  companionProvider?: HeadlessProvider
   role?: 'bot'
   botConversationId?: string
   ordinal: number
   running: boolean
+  runningModelRoute?: string
   initialSession?: HeadlessSession
   resume?: string
   branch?: string
@@ -68,10 +70,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   legacy(visible: boolean, controls: ReactNode): ReactNode
   legacyTitle?: string
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
+  getModelRoute?(provider: HeadlessProvider): string | undefined
+  renderModelPicker?(provider: HeadlessProvider | undefined, role: 'ordinary' | 'bot', disabled: boolean, route?: string, onRouteChange?: (route: string) => void): ReactNode
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, getModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -150,6 +154,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const preparing = !nonGitProject && provider !== 'grok-build'
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
+      const activeTab = scope.tabs.find((candidate) => candidate.id === scope.activeId)
       const ordinal = Math.max(0, ...scope.tabs.filter((tab) => tab.provider === provider && tab.role === role).map((tab) => tab.ordinal)) + 1
       const tab: HeadlessWorkspaceTab = {
         id,
@@ -160,6 +165,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         sourceBranch: branch,
         preparing,
         provider,
+        ...(role === 'bot' ? { companionProvider: activeTab && !activeTab.role ? activeTab.provider : defaultProvider } : {}),
         role,
         ...(role === 'bot' ? { botConversationId: crypto.randomUUID() } : {}),
         ordinal,
@@ -172,7 +178,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       preparations.current.set(id, entry)
       void prepareTab(id, entry)
     }
-  }, [branch, cwd, grokBuildReady, nonGitProject, prepareTab, projectId])
+  }, [branch, cwd, getModelRoute, grokBuildReady, nonGitProject, prepareTab, projectId])
 
   const showConversation = useCallback((targetProjectId = projectId, targetCwd = cwd) => {
     const targetScope = scopeKey(targetProjectId, targetCwd)
@@ -204,7 +210,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       }
       return { ...current, [key]: { tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
-  }, [])
+  }, [getModelRoute])
 
   useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession }), [openTab, showConversation, restoreSession])
 
@@ -217,7 +223,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     setScopes((current) => {
       const existing = current[scope]
       if (!existing) return current
-      return { ...current, [scope]: { ...existing, tabs: existing.tabs.map((tab) => tab.id === id ? { ...tab, running } : tab) } }
+      return { ...current, [scope]: { ...existing, tabs: existing.tabs.map((tab) => tab.id === id
+        ? { ...tab, running, runningModelRoute: running ? getModelRoute?.(tab.provider) : undefined }
+        : tab) } }
     })
   }
 
@@ -272,13 +280,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     }))
   }
   const creationMenus = (tab?: HeadlessWorkspaceTab) => {
-    const provider = tab?.provider ?? defaultProvider
+    const provider = tab?.role === 'bot' ? tab.companionProvider ?? defaultProvider : tab?.provider ?? defaultProvider
     const bot = tab?.role === 'bot' ? tab.provider : undefined
     return <div className="headless-workspace-tabs__menus">
       <div data-testid="headless-new-runtime"><MenuSelect compact label={copy.ordinary} icon={<SquareTerminal size={13} />}
         value={provider ?? ''} valueLabel={provider ? PROVIDER_NAMES[provider] : '—'}
         disabled={!currentScope} groups={[{ key: 'runtime', options: cliFrequency.rankOptions(menuOptions(false)) }]}
         onChange={(value) => { cliFrequency.countSelection(value); openTab(value as HeadlessProvider) }} /></div>
+      {renderModelPicker?.(provider, 'ordinary', !currentScope, tab && !tab.role && tab.running ? tab.runningModelRoute : undefined)}
       <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
         value={bot ?? 'none'} valueLabel={t(`bot.option.${bot ?? 'none'}`)}
         disabled={!currentScope} groups={[{ key: 'bot', options: botFrequency.rankOptions([...menuOptions(true), { value: 'none', label: t('bot.option.none') }]) }]}
@@ -290,6 +299,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             select([...visibleScope.tabs].reverse().find((candidate) => candidate.provider === bot && !candidate.role)?.id ?? LEGACY_ID)
           }
         }} /></div>
+      {renderModelPicker?.(bot, 'bot', !currentScope || !bot, tab?.role === 'bot' && tab.running ? tab.runningModelRoute : undefined)}
     </div>
   }
 
@@ -334,6 +344,7 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           sourceCwd={tab.sourceCwd}
           sourceBranch={tab.sourceBranch}
           choice={tab.provider}
+          model={getModelRoute?.(tab.provider)}
           role={tab.role ?? 'ordinary'}
           botPicker={creationMenus(tab)}
           initialSession={tab.initialSession}

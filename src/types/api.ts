@@ -1215,6 +1215,7 @@ export interface PrimeWorkApi {
     applyAgent(agent: GatewayAgentId, model: string): Promise<GatewayAgentWiringState>
     restoreAgent(agent: GatewayAgentId): Promise<GatewayAgentWiringState>
     onChanged(callback: (status: LlmGatewayStatus) => void): () => void
+    onAgentsChanged?(callback: (state: GatewayAgentWiringState) => void): () => void
   }
   providers: {
     catalog(force?: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
@@ -1226,7 +1227,7 @@ export interface PrimeWorkApi {
     listRestorable?(projectIds: string[]): Promise<Record<string, TerminalRestoreEntry[]>>
     /** Writes a pasted image to a temporary file and returns its absolute path. */
     attachImage?(image: PromptImage): Promise<string>
-    create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>
+    create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string; gatewayRoute?: string }>
     bindSession(terminalId: string, sessionPath: string): Promise<boolean>
     input(terminalId: string, data: string, isTask?: boolean): void | Promise<void>
     submitTask?(terminalId: string, text: string): Promise<void>

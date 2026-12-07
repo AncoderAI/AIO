@@ -93,6 +93,7 @@
 .menu-select__trigger[aria-expanded="true"] .menu-select__chevron { transform: rotate(180deg); }
 .menu-select__menu { position: absolute; z-index: 70; left: 0; bottom: calc(100% + 7px); width: max-content; min-width: 190px; max-width: 280px; max-height: 320px; padding: 5px; overflow-y: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
 .menu-select__menu--end { left: auto; right: 0; }
+.menu-select__search { position: sticky; top: 0; width: 100%; min-width: 0; padding: 6px 8px; margin-bottom: 4px; border: 1px solid var(--border); border-radius: 7px; color: var(--text); background: var(--surface-raised); font-size: 12px; }
 .menu-select__group + .menu-select__group { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border-subtle); }
 .menu-select__heading { padding: 5px 8px 4px; color: var(--text-tertiary); font-size: 10px; font-weight: 650; letter-spacing: .03em; text-transform: uppercase; }
 .menu-select__option { width: 100%; min-height: 32px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 8px; color: var(--text-secondary); background: transparent; text-align: left; font-size: 12px; }
