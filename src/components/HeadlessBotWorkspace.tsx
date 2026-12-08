@@ -838,7 +838,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     catch (error) { patch(key, (current) => ({ ...current, error: errorMessage(error) })); return false }
   })
 
-  const sendNow = async (message: QueuedMessage) => {
+  const retryUncertain = (message: QueuedMessage) => {
     if (!key || !canDispatch) return
     patch(key, (current) => {
       const queued = current.queued ?? []
@@ -1060,10 +1060,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
                 : ''}
             </small> : null}
           </span>
-          <button type="button" className="button button--compact" disabled={!canDispatch}
-            aria-label={t('composer.queue.sendNowAria', { text: message.text })}
-            title={busy ? t('headlessBot.sendNextHint') : t('headlessBot.sendNow')}
-            onClick={() => void sendNow(message)}>{t(busy ? 'headlessBot.sendNext' : 'headlessBot.sendNow')}</button>
+          {message.deliveryUncertain ? <button type="button" className="button button--compact" disabled={!canDispatch}
+            aria-label={locale === 'zh-CN' ? `重试发送：${message.text}` : `Retry sending: ${message.text}`}
+            onClick={() => retryUncertain(message)}>{locale === 'zh-CN' ? '重试发送' : 'Retry sending'}</button> : null}
           <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
             if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== message.id) }))
           }}><X size={12} /></IconButton>

@@ -594,9 +594,8 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
     expect(run).not.toHaveBeenCalled()
     expect(container.textContent).toContain('continue without context')
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: continue without context"]',
-    )!.click())
+    expect(container.querySelector('[aria-label^="Send queued message immediately"]')).toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__queue-paused button')!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'continue without context' }),
       expect.any(Function),
@@ -611,6 +610,7 @@ describe('HeadlessBotWorkspace', () => {
     ], { cwd: '/repo' })
     await render()
     expect(container.textContent).toContain('drop this queued input')
+    expect(container.querySelector('[aria-label^="Send queued message immediately"]')).toBeNull()
     await act(async () => container.querySelector<HTMLButtonElement>(
       '[aria-label="Delete queued message: drop this queued input"]',
     )!.click())
@@ -631,8 +631,9 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('interrupted ordinary task')
     expect(container.textContent).toContain('ordinary follow-up')
     expect(container.textContent).toContain('Delivery is unconfirmed')
+    expect(container.querySelector('[aria-label^="Send queued message immediately"]')).toBeNull()
     await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: interrupted ordinary task"]',
+      '[aria-label="Retry sending: interrupted ordinary task"]',
     )!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'interrupted ordinary task' }),
@@ -670,9 +671,7 @@ describe('HeadlessBotWorkspace', () => {
     )!.click())
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
     expect(run).not.toHaveBeenCalled()
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: work from another worktree"]',
-    )!.click())
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__queue-paused button')!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'work from another worktree', resume: 'old-resume' }),
       expect.any(Function),
