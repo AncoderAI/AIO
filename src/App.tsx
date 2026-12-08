@@ -1220,8 +1220,10 @@ export default function App() {
       if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
       const worktree = worktrees.find((entry) => entry.cwd === restored.cwd)
       const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
-      if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
-      headlessTabsRef.current?.restoreSession(isolatedSession, workspace.workspaceRef.current.cwd ?? project.primaryFolder, project.id)
+      const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
+      const sourceCwd = inCurrentProject ? workspace.workspaceRef.current.cwd ?? project.primaryFolder : project.primaryFolder
+      if (!inCurrentProject) void selectProject(project)
+      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id)
       expandHeadlessPane()
       setGitGraphOpen(false)
       setView('session')

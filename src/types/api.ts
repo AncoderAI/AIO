@@ -964,6 +964,19 @@ export interface HeadlessToolProgress {
   pattern?: string
 }
 
+export interface BotRecoveryResult {
+  id: string
+  task: string
+  agent: HeadlessProvider
+  model?: string
+  generation: number
+  status: 'completed' | 'interrupted' | 'failed'
+  result?: string
+  error?: string
+  canContinue: boolean
+  updatedAt: string
+}
+
 export interface HeadlessJob {
   id: string
   pluginId: HeadlessProvider
@@ -1181,6 +1194,8 @@ export interface PrimeWorkApi {
     steer?(id: string, text: string, images?: readonly PromptImage[]): Promise<boolean>
     offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
+    listBotResults?(projectId: string, cwd: string, conversationId: string): Promise<BotRecoveryResult[]>
+    onBotResultsChanged?(listener: () => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
   }

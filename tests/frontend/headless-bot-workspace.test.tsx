@@ -7,7 +7,7 @@ import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
 import { botPendingInputStorageKey } from '../../src/lib/bot-pending-input'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { HeadlessJob, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
+import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
 import type { BotChoice } from '../../src/components/BotSelector'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -70,6 +70,32 @@ describe('HeadlessBotWorkspace', () => {
     })
     await act(async () => input.form!.requestSubmit())
   }
+
+  it('restores each child generation once and ignores old-conversation reads after switching tabs', async () => {
+    const row = { id: 'child-1', task: 'inspect', generation: 1, agent: 'pi', model: 'magpie/value',
+      status: 'completed', result: 'Stored findings', canContinue: true, updatedAt: '2026-12-08T00:00:00Z' } satisfies BotRecoveryResult
+    const second = { ...row, id: 'child-2', generation: 2, status: 'interrupted', result: undefined } satisfies BotRecoveryResult
+    const delayed = deferred<BotRecoveryResult[]>()
+    const listBotResults = vi.fn(async (_project: string, _cwd: string, conversation: string): Promise<BotRecoveryResult[]> =>
+      conversation === 'conversation-1' ? [row, second] : [])
+    let notify: (() => void) | undefined
+    const unsubscribe = vi.fn()
+    Object.assign(window.prime!.headless!, { listBotResults, onBotResultsChanged: (listener: () => void) => { notify = listener; return unsubscribe } })
+    await render()
+    expect(listBotResults).toHaveBeenCalledWith('project-a', '/repo', 'conversation-1')
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+    expect(container.textContent).toContain('Stored findings')
+    expect(container.textContent).toContain('Interrupted')
+    await act(async () => notify?.())
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+    listBotResults.mockImplementationOnce(() => delayed.promise)
+    act(() => notify?.())
+    await render('other-project', '/other', 'other-conversation')
+    await act(async () => delayed.resolve([row]))
+    expect(container.querySelector('.headless-bot-result')).toBeNull()
+    expect(unsubscribe).toHaveBeenCalled()
+    expect(run).not.toHaveBeenCalled()
+  })
 
   it('sends an OMP follow-up once the backend worktree is free, without duplicating the transcript', async () => {
     vi.useFakeTimers()

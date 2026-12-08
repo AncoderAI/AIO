@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline'
 
@@ -10,9 +11,10 @@ const local = (path) => fileURLToPath(new URL(path, import.meta.url))
 const defaultSidecar = local('sidecar/')
 const projectsOnly = process.argv.includes('--projects-only')
 const botOnly = process.argv.includes('--bot-only')
+const recoveryOnly = process.argv.includes('--bot-recovery-only')
 const isolationOnly = process.argv.includes('--isolation-only')
 const worktreesOnly = process.argv.includes('--session-worktrees')
-const modeArguments = new Set(['--projects-only', '--bot-only', '--isolation-only', '--session-worktrees'])
+const modeArguments = new Set(['--projects-only', '--bot-only', '--bot-recovery-only', '--isolation-only', '--session-worktrees'])
 const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).filter((argument) => !modeArguments.has(argument))
 const node = nodeArgument ?? (process.platform === 'win32' ? join(defaultSidecar, 'node.exe') : process.execPath)
 const service = serviceArgument ?? join(defaultSidecar, 'workbench-service.cjs')
@@ -597,6 +599,60 @@ async function preservesDormantRestoreEntriesAcrossPluginLifecycle() {
   await reopened.close()
 }
 
+async function restoresNamedBotResultsAcrossRestart() {
+  const dataPath = join(profile, 'bot-recovery')
+  const initial = new WireService({ dataPath })
+  const [project] = await initial.request('projects:list-initial', 'omp', true)
+  const cwd = await realpath(project.primaryFolder)
+  await initial.close()
+
+  const owner = 'recovery-smoke'
+  const peer = 'other-bot'
+  const ownerId = (conversation) => createHash('sha256')
+    .update(project.id).update('\0').update(resolve(cwd)).update('\0').update(conversation).digest('hex')
+  const instant = '2026-01-10T10:00:00.000Z'
+  const tasks = [
+    ['pi', 'chip-link', owner],
+    ['codex', 'private-can', owner],
+    ['claude', 'public-can', owner],
+    ['grok-build', 'self-test', owner],
+    ['omp', 'private-task', peer],
+  ].map(([agent, task, conversation]) => ({
+    agent, task, cwd, projectId: project.id, ownerId: ownerId(conversation),
+    generation: 1, createdAt: instant, updatedAt: instant,
+    ...(agent === 'grok-build' ? { status: 'running' } : { status: 'idle', lastResult: task + ' result' }),
+  }))
+  await writeFile(join(dataPath, 'named-bot-tasks-v1.json'), JSON.stringify({ version: 1, tasks }))
+
+  let previous
+  for (let launch = 0; launch < 3; launch += 1) {
+    const reopened = new WireService({ dataPath })
+    const results = async (conversation) => {
+      const page = await reopened.request('headless:list-bot-results', project.id, cwd, conversation)
+      assert.equal(page.next, undefined)
+      return page.rows
+    }
+    const visible = await results(owner)
+    assert.equal(visible.length, 4)
+    assert.equal(new Set(visible.map((entry) => entry.id)).size, 4)
+    for (const task of tasks.filter((entry) => entry.ownerId === ownerId(owner))) {
+      const found = visible.find((entry) => entry.task === task.task)
+      assert.equal(found?.agent, task.agent)
+      assert.equal(found.generation, 1)
+      assert.equal(found.status, task.status === 'running' ? 'interrupted' : 'completed')
+      assert.equal(found.result, task.lastResult)
+      assert.equal(found.canContinue, false)
+    }
+    assert.deepEqual(await results(owner), visible)
+    assert.deepEqual((await results(peer)).map((entry) => entry.task), ['private-task'])
+    assert.deepEqual(await results('unused-bot'), [])
+    await assert.rejects(reopened.request('headless:list-bot-results', project.id, dirname(cwd), owner), /does not belong/)
+    if (previous) assert.deepEqual(visible, previous)
+    previous = visible
+    await reopened.close()
+  }
+}
+
 async function rejectsWorkerTerminalFromPackagedBot() {
   const client = new WireService({ dataPath: join(profile, 'bot-control') })
   const [project] = await client.request('projects:list-initial', 'omp', true)
@@ -810,16 +866,20 @@ async function verifiesAgentWorktreesOverThePackagedBridge() {
 }
 
 try {
-  if (!botOnly && !isolationOnly && !worktreesOnly) await keepsImportedProjectsBeyondTheRecentLimit()
+  if (!botOnly && !recoveryOnly && !isolationOnly && !worktreesOnly) await keepsImportedProjectsBeyondTheRecentLimit()
   if (worktreesOnly) {
     await verifiesAgentWorktreesOverThePackagedBridge()
     process.stdout.write('AIO packaged workbench created eight isolated worktrees and restored their list\n')
   } else if (isolationOnly) {
     await preservesPeerPluginsAcrossEveryPluginLifecycle()
     process.stdout.write('AIO coding CLI plugin isolation matrix passed\n')
+  } else if (recoveryOnly) {
+    await restoresNamedBotResultsAcrossRestart()
+    process.stdout.write('AIO Bot retained scoped task results across consecutive service restarts\n')
   } else if (botOnly) {
+    await restoresNamedBotResultsAcrossRestart()
     await rejectsWorkerTerminalFromPackagedBot()
-    process.stdout.write('AIO packaged Bot CLI lists agents and models and rejects invalid plans and terminal delegation\n')
+    process.stdout.write('AIO packaged Bot recovered scoped task results across restarts and verified dispatch controls\n')
   } else if (projectsOnly) {
     process.stdout.write('AIO sidecar imported and persisted 21 projects; recent list remains capped at 20\n')
   } else {

@@ -189,7 +189,7 @@ describe('AIO Bot CLI', () => {
     expect(paths).toEqual(['/v1/queues/batch-1?waitUntil=terminal&timeoutMs=60000'])
   })
 
-  it('waits indefinitely without a client timer when requested', async () => {
+  it('waits for the server to wake the command when no deadline is specified', async () => {
     const parsed = parseBotCliArgs(['queue-wait', 'batch-1', '--timeout-ms', '0'])
     if ('help' in parsed) throw new Error('Unexpected help')
     await withEventServer((_request, response) => {

@@ -309,9 +309,10 @@ describe('BotControlService', () => {
     const service = fixture()
     const bot = await service.prepare('D:\\workspace')
     const waiting = createBotClient(bot.env).events('next')
+    const outcome = expect(waiting).rejects.toThrow('Bot session closed')
     await new Promise((resolve) => setTimeout(resolve, 10))
     await service.close(bot.id)
-    await expect(waiting).resolves.toEqual([])
+    await outcome
   })
 
   it('releases an unbounded event reader when its client disconnects', async () => {
@@ -343,7 +344,9 @@ describe('BotControlService', () => {
     expect(await competing.json()).toEqual({ error: 'Another Bot event reader is already active' })
 
     await service.close(bot.id)
-    expect(await (await waiting).json()).toEqual({ events: [] })
+    const closed = await waiting
+    expect(closed.status).toBe(401)
+    expect(await closed.json()).toEqual({ error: 'Bot session closed' })
   })
 
   it('releases the active event reader when its client disconnects', async () => {

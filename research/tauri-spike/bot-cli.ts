@@ -217,11 +217,7 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
   }
   if (parsed.command === 'task-list') path = '/v1/tasks'
   if (parsed.command === 'task-wait') {
-    const task = String(parsed.args.task)
-    const summary = await request(baseUrl, token, `/v1/tasks/${encodeURIComponent(task)}`, 'GET', undefined, timeoutMs)
-    if (summary.task !== task) fail('AIO Bot control returned a different named task')
-    if (summary.status === 'idle' || summary.status === 'failed') return summary
-    return waitForNamedTask(baseUrl, token, task, summary, namedTaskWaitTimeout(parsed.args.timeoutMs))
+    return waitForCurrentTask(baseUrl, token, String(parsed.args.task), namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs)
   }
   if (parsed.command === 'agent-list') path = '/v1/agents'
   if (parsed.command === 'agent-models') {
@@ -307,7 +303,8 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
         ? await requestBotEvent(baseUrl, token, '/v1/events?wait=next', 0)
         : await call('/v1/events?waitMs=' + wait, 'GET', undefined, wait + 2_000)
       if (!Array.isArray(result.events)) fail('AIO Bot control returned an invalid event response')
-      return result.events as BotEvent[]
+      const events = result.events as BotEvent[]
+      return result.inputPending === true ? [...events, { type: 'input_pending' }] : events
     },
     report: (status: string, summary: string) => call('/v1/events', 'POST', { status, summary }),
     async startTask(options: { task: string; agent: NamedBotTaskAgent; prompt: string; model?: string; timeoutMs?: number }) {
@@ -326,6 +323,13 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
       return waitForNamedTask(baseUrl, token, task, admitted, timeoutMs)
     },
     listTasks: () => call('/v1/tasks'),
+    waitTask(task: string, timeoutMs = 0) {
+      taskPath(task)
+      return waitForCurrentTask(baseUrl, token, task, namedTaskWaitTimeout(timeoutMs))
+    },
+    inputList: () => call('/v1/inputs'),
+    inputHandled: (id: string) => call('/v1/inputs/handled', 'POST', { id }),
+    inputNextTurn: (id: string) => call('/v1/inputs/next-turn', 'POST', { id }),
     queueStart: (batchId: string, manifest: BotQueueManifest) => call(queuePath(batchId), 'POST', { ...manifest }),
     queueStatus: (batchId: string, taskId?: string) =>
       call(queuePath(batchId) + (taskId ? '?taskId=' + encodeURIComponent(taskId) : '')),
@@ -364,7 +368,7 @@ async function waitForQueue(baseUrl: string, token: string, path: string, timeou
   const summary = await requestBotEvent(baseUrl, token, `${path}${query}`, timeoutMs === 0 ? 0 : timeoutMs + 2_000)
   if (summary.status === 'completed' || summary.status === 'failed' || summary.status === 'blocked') return summary
   if (summary.status !== 'running' && summary.status !== 'queued') fail('AIO Bot control returned an invalid queue status')
-  return { ...summary, timedOut: true }
+  return summary.inputPending === true ? summary : { ...summary, timedOut: true }
 }
 
 export function requestBotEvent(baseUrl: string, token: string, path: string, timeoutMs: number): Promise<Record<string, unknown>> {
@@ -397,6 +401,13 @@ export function requestBotEvent(baseUrl: string, token: string, path: string, ti
   })
 }
 
+async function waitForCurrentTask(baseUrl: string, token: string, task: string, timeoutMs: number, requestTimeoutMs = 10_000) {
+  const summary = await request(baseUrl, token, `/v1/tasks/${encodeURIComponent(task)}`, 'GET', undefined, requestTimeoutMs)
+  if (summary.task !== task) fail('AIO Bot control returned a different named task')
+  if (summary.status === 'idle' || summary.status === 'failed') return summary
+  return waitForNamedTask(baseUrl, token, task, summary, timeoutMs)
+}
+
 async function waitForNamedTask(baseUrl: string, token: string, task: string, admitted: Record<string, unknown>, timeoutMs = 0): Promise<Record<string, unknown>> {
   const generation = admitted.generation
   if (admitted.task !== task || !Number.isInteger(generation) || Number(generation) < 1 || admitted.status !== 'running') {
@@ -405,10 +416,10 @@ async function waitForNamedTask(baseUrl: string, token: string, task: string, ad
   const path = `/v1/tasks/${encodeURIComponent(task)}`
   namedTaskWaitTimeout(timeoutMs)
   const summary = await requestBotEvent(
-    baseUrl, token, `${path}?generation=${generation}&waitMs=${timeoutMs}`,
-    timeoutMs === 0 ? 0 : timeoutMs + 2_000,
+    baseUrl, token, `${path}?generation=${generation}&waitMs=${timeoutMs}`, timeoutMs === 0 ? 0 : timeoutMs + 2_000,
   )
   if (summary.task !== task || summary.generation !== generation) fail('Named Bot task changed while waiting for this turn')
+  if (summary.status === 'running' && summary.inputPending === true) return summary
   if (summary.status === 'running' && timeoutMs > 0) return { ...summary, timedOut: true }
   if (summary.status !== 'idle' && summary.status !== 'failed') fail('AIO Bot control returned an invalid named task status')
   return summary

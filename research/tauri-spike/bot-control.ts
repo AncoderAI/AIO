@@ -23,7 +23,7 @@ interface BotSession {
   waiters: Set<() => void>
   closed: AbortController
   eventReaderActive: boolean
-  inputs?: { offered: Map<string, string>; decided: Map<string, string>; onHandled(id: string): void }
+  inputs?: { offered: Map<string, string>; decided: Map<string, string>; waiters: Set<() => void>; onHandled(id: string): void }
   onDispatchSummary?(summary: BotDispatchSummary): void
 }
 
@@ -89,6 +89,29 @@ async function waitInScope<T>(session: BotSession, response: ServerResponse, wai
     return result
   } finally {
     response.off('close', disconnected)
+  }
+}
+
+async function waitAtInputCheckpoint<T>(
+  session: BotSession, response: ServerResponse, wait: (signal: AbortSignal) => Promise<T>, snapshot: () => Promise<T>,
+): Promise<{ value: T; inputPending?: true }> {
+  const inbox = session.inputs
+  if (!inbox) return { value: await waitInScope(session, response, wait) }
+  if (inbox.offered.size) {
+    return { value: await waitInScope(session, response, snapshot), inputPending: true }
+  }
+  const input = new AbortController()
+  const reason = new Error('A Bot input is ready to read')
+  const wake = () => input.abort(reason)
+  inbox.waiters.add(wake)
+  try {
+    const value = await waitInScope(session, response, (signal) => wait(AbortSignal.any([signal, input.signal])))
+    return { value, ...(input.signal.aborted || inbox.offered.size ? { inputPending: true } : {}) }
+  } catch (error) {
+    if (error !== reason) throw error
+    return { value: await waitInScope(session, response, snapshot), inputPending: true }
+  } finally {
+    inbox.waiters.delete(wake)
   }
 }
 
@@ -173,7 +196,7 @@ export class BotControlService {
     const session: BotSession = {
       id, ownerId: ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
-      ...(inputHandled ? { inputs: { offered: new Map(), decided: new Map(), onHandled: inputHandled } } : {}),
+      ...(inputHandled ? { inputs: { offered: new Map(), decided: new Map(), waiters: new Set(), onHandled: inputHandled } } : {}),
       onDispatchSummary,
     }
     this.sessions.set(session.id, session)
@@ -193,6 +216,8 @@ export class BotControlService {
     if (inputs.offered.has(id) || inputs.decided.has(id)) return true
     if (inputs.offered.size + inputs.decided.size >= 32) return false
     inputs.offered.set(id, text)
+    for (const wake of inputs.waiters) wake()
+    for (const wake of session.waiters) wake()
     return true
   }
 
@@ -301,7 +326,18 @@ export class BotControlService {
     return { AIO_BOT_API_URL: this.baseUrl!, AIO_BOT_CAPABILITY: token }
   }
 
-  private delegatedNamedTaskEnvironment(parent: BotSession, task: string): {
+  restoreNamedTaskEnvironment(parent: { ownerId: string; cwd: string; projectId?: string; task: string }): {
+    environment: Record<string, string>
+    release(): void
+  } {
+    if (this.stopping || !this.baseUrl) throw new Error('Bot control service is not running')
+    return this.delegatedNamedTaskEnvironment(parent, parent.task)
+  }
+
+  private delegatedNamedTaskEnvironment(
+    parent: Pick<BotSession, 'ownerId' | 'cwd' | 'projectId' | 'onDispatchSummary'>,
+    task: string,
+  ): {
     environment: Record<string, string>
     release(): void
   } {
@@ -622,14 +658,28 @@ export class BotControlService {
           const generationText = url.searchParams.get('generation')
           const waitText = url.searchParams.get('waitMs')
           let task: NamedBotTaskSummary | undefined
+          let inputPending: true | undefined
           if (generationText !== null || waitText !== null) {
             if (!generationText || !/^\d+$/.test(generationText) || waitText === null || !/^\d+$/.test(waitText)) {
               throw new TypeError('Named Bot task wait requires generation and waitMs')
             }
-            task = await waitInScope(session, response, (signal) =>
-              namedTasks.wait(session.ownerId, taskRoute[1], Number(generationText), Number(waitText), signal))
+            const requested = Number(waitText)
+            if (!Number.isSafeInteger(requested) || requested > 86_400_000) throw new TypeError('Invalid named task wait')
+            const taskName = taskRoute[1]
+            const generation = Number(generationText)
+            const checkpoint = await waitAtInputCheckpoint(session, response,
+              (signal) => namedTasks.wait(session.ownerId, taskName, generation, requested, signal),
+              async () => {
+                const current = await namedTasks.get(session.ownerId, taskName)
+                if (current && current.generation !== generation) throw new NamedBotTaskConflict('Named Bot task changed while waiting for this turn')
+                return current
+              })
+            task = checkpoint.value
+            inputPending = checkpoint.inputPending
           } else task = await namedTasks.get(session.ownerId, taskRoute[1])
-          return json(response, task ? 200 : 404, task ?? { error: 'Named Bot task was not found' })
+          return json(response, task ? 200 : 404, task
+            ? { ...task, ...(inputPending ? { inputPending } : {}) }
+            : { error: 'Named Bot task was not found' })
         }
         if (request.method === 'POST' && !taskRoute[1]) {
           const input = dispatchTask(await body(request))
@@ -677,9 +727,11 @@ export class BotControlService {
           throw new TypeError('Invalid queue wait timeout')
         }
         const waitMs = Math.min(Math.max(Number(url.searchParams.get('waitMs') ?? 0) || 0, 0), 25_000)
-        const result = terminalWait
-          ? await waitInScope(session, response, (signal) => queue.waitForTerminal(timeoutMs, signal))
-          : waitMs ? await queue.wait(waitMs) : queue.summary()
+        const checkpoint = terminalWait
+          ? await waitAtInputCheckpoint(session, response, (signal) => queue.waitForTerminal(timeoutMs, signal),
+            async () => queue.summary())
+          : { value: waitMs ? await queue.wait(waitMs) : queue.summary(), inputPending: undefined }
+        const result = checkpoint.value
         const { tasks, ...summary } = result
         const taskId = url.searchParams.get('taskId')
         if (taskId !== null) {
@@ -689,6 +741,7 @@ export class BotControlService {
         const exceptions = tasks.filter(({ status }) => status === 'failed' || status === 'blocked')
         return json(response, 200, {
           batchId: queueRoute[1], ...summary, total: tasks.length,
+          ...(checkpoint.inputPending ? { inputPending: true } : {}),
           exceptions: exceptions.slice(0, 10).map((task) => ({ ...task, summary: task.summary?.slice(0, 500) })),
           omittedExceptions: Math.max(0, exceptions.length - 10),
         })
@@ -706,7 +759,7 @@ export class BotControlService {
         const waitForNext = waitMode === 'next'
         const waitMs = Math.min(Math.max(Number(url.searchParams.get('waitMs') ?? 0) || 0, 0), 25_000)
         try {
-          if (!session.events.length && (waitForNext || waitMs)) await new Promise<void>((resolve) => {
+          if (!session.events.length && !session.inputs?.offered.size && (waitForNext || waitMs)) await new Promise<void>((resolve) => {
             let timer: ReturnType<typeof setTimeout> | undefined
             const done = () => {
               if (timer) clearTimeout(timer)
@@ -719,7 +772,9 @@ export class BotControlService {
             session.waiters.add(done)
           })
           if (response.destroyed) return
-          return json(response, 200, { events: session.events.splice(0) })
+          session.closed.signal.throwIfAborted()
+          return json(response, 200, { events: session.events.splice(0),
+            ...(session.inputs?.offered.size ? { inputPending: true } : {}) })
         } finally {
           session.eventReaderActive = false
         }

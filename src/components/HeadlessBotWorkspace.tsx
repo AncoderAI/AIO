@@ -20,7 +20,7 @@ import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/ri
 import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
-import type { BotDispatchSummary, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
+import type { BotDispatchSummary, BotRecoveryResult, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
 import type { CodingActivity } from '@/types/coding'
 import { AssistantReply } from './CodingActivityList'
 import { HeadlessMessageActions } from './HeadlessMessageActions'
@@ -141,6 +141,71 @@ export interface HeadlessBotWorkspaceHandle {
 }
 
 const PROVIDER_NAMES = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' } as const
+
+function BotResultCard({ row, chinese }: { row: BotRecoveryResult; chinese: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  const text = row.result || row.error || ''
+  const preview = text.length > 140 ? `${text.slice(0, 140)}…` : text
+  const status = row.status === 'completed' ? (chinese ? '已完成' : 'Completed')
+    : row.status === 'interrupted' ? (chinese ? '中断待核对' : 'Interrupted') : (chinese ? '失败' : 'Failed')
+  return <details className="headless-bot-result" onToggle={(event) => setExpanded(event.currentTarget.open)}>
+    <summary>
+      {row.task} · {PROVIDER_NAMES[row.agent]} · {chinese ? `第 ${row.generation} 轮` : `Turn ${row.generation}`} · {status}
+      {!expanded && preview ? <small>{preview}</small> : null}
+    </summary>
+    {expanded ? <>
+      {row.model ? <small>{row.model}</small> : null}
+      {row.error ? <p>{row.error}</p> : null}
+      {row.result ? <p>{row.result}</p> : null}
+      {row.status !== 'completed' ? <small>{row.canContinue
+        ? (chinese ? '可沿用原会话继续' : 'Can continue in the original session')
+        : (chinese ? '无法沿用原会话继续' : 'Cannot continue in the original session')}</small> : null}
+    </> : null}
+  </details>
+}
+
+function BotTaskResults({ projectId, cwd, conversationId, empty }: {
+  projectId: string; cwd: string; conversationId: string; empty: ReactNode
+}) {
+  const { locale } = useI18n()
+  const chinese = locale === 'zh-CN'
+  const [rows, setRows] = useState<BotRecoveryResult[]>([])
+  const [failure, setFailure] = useState('')
+  const retry = useRef<() => void>(undefined)
+  useEffect(() => {
+    const api = window.prime?.headless
+    if (!api?.listBotResults) return
+    let active = true
+    let loading = false
+    let refreshAgain = false
+    const refresh = async () => {
+      if (loading) { refreshAgain = true; return }
+      loading = true
+      do {
+        refreshAgain = false
+        try {
+          const results = await api.listBotResults!(projectId, cwd, conversationId)
+          if (active) { setRows(results); setFailure('') }
+        } catch (error) {
+          if (active) setFailure(errorMessage(error))
+        }
+      } while (active && refreshAgain)
+      loading = false
+    }
+    retry.current = () => void refresh()
+    const unsubscribe = api.onBotResultsChanged?.(retry.current)
+    void refresh()
+    return () => { active = false; retry.current = undefined; unsubscribe?.() }
+  }, [projectId, cwd, conversationId])
+  return <>
+    {failure ? <div role="alert" className="headless-bot-workspace__error">
+      {failure} <button type="button" onClick={() => retry.current?.()}>{chinese ? '重新读取' : 'Retry'}</button>
+    </div> : null}
+    {rows.length ? <section className="headless-bot-results" aria-label={chinese ? '子任务结果' : 'Child task results'}>
+      {rows.map((row) => <BotResultCard key={row.id} row={row} chinese={chinese} />)}
+    </section> : !failure ? empty : null}
+  </>
+}
 
 export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId?: string
@@ -843,7 +908,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         </form> : null}
       </article>
       })}
-      {showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot') ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
+      {role === 'bot' && projectId && cwd && conversationId && choice !== 'none'
+        ? <BotTaskResults key={JSON.stringify([projectId, cwd, choice, conversationId])} projectId={projectId} cwd={cwd}
+          conversationId={conversationId} empty={showEmpty && !displayedMessages.length
+            ? <p className="headless-bot-workspace__empty">{t('headlessBot.empty', { bot: providerName })}</p> : null} />
+        : showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot')
+          ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
     </div>
     {role === 'bot' && recoveryCandidates.length && !busy && !scope?.messages.length && !scope?.queued?.length && !scope?.draft.trim()
       ? <section className="headless-bot-workspace__queue composer-queue" aria-label={locale === 'zh-CN' ? '可取回的 Bot 输入' : 'Recoverable Bot input'}>

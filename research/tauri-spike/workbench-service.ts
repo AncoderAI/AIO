@@ -41,6 +41,7 @@ import { BotControlService } from './bot-control'
 import { botConversationOwnerId } from './bot-conversation'
 import { BotConversationIndex, restoreIndexedBotSession } from './bot-conversation-index'
 import { NamedBotTaskService, type NamedBotTaskRunner } from './named-bot-tasks'
+import { reconcileNamedBotNativeHistory } from './named-bot-native-recovery'
 import { resolveNamedBotWorkspaceIdentity } from './named-bot-workspace'
 import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { detectPi, runPi } from './cli-plugins/pi/adapter'
@@ -705,7 +706,34 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (!summary?.resume) return null
       const transcript = await context.sessions.read(summary.resume)
       const botConversationId = ompHeadlessConversationId(transcript)
-      return { ...summary, ...(botConversationId ? { botConversationId } : {}), ...ompHeadlessTranscriptPage(transcript, before) }
+      return restoreIndexedBotSession(context.botConversations,
+        { ...summary, ...(botConversationId ? { botConversationId } : {}), ...ompHeadlessTranscriptPage(transcript, before) })
+    }
+    case 'headless:list-bot-results': {
+      const projectId = requireId(first, 'project id')
+      const cwd = resolve(requireString(second, 'Bot result workspace', { min: 1, max: 4096 }))
+      const conversationId = requireId(third, 'Bot conversation id')
+      const offset = requireInteger(fourth ?? 0, 'Bot result offset', 0, Number.MAX_SAFE_INTEGER)
+      const worktree = (await context.agentWorktrees.all()).find((record) => resolve(record.cwd) === cwd
+        && (record.projectId === projectId || record.ownerProjectId === projectId))
+      const project = context.store.getProjects().find((entry) => entry.harness === 'omp'
+        && entry.id === (worktree?.ownerProjectId ?? projectId))
+      if (!project) throw new TypeError('Project was not found')
+      if (!project.folders.some((folder) => isPathWithin(resolve(folder), cwd)) && !worktree) {
+        throw new TypeError('Bot result workspace does not belong to this project')
+      }
+      const resultProjectId = worktree?.projectId ?? projectId
+      const rows = (await context.namedTasks!.listResults(botConversationOwnerId(resultProjectId, cwd, conversationId))).slice(offset)
+      const page = [] as typeof rows
+      let bytes = 0
+      for (const row of rows) {
+        const rowBytes = Buffer.byteLength(JSON.stringify(row))
+        if (page.length && (page.length >= 64 || bytes + rowBytes > 4 * 1024 * 1024)) break
+        page.push(row)
+        bytes += rowBytes
+      }
+      const next = offset + page.length
+      return { rows: page, ...(next < offset + rows.length ? { next } : {}) }
     }
     case 'coding:status': {
       const plugins = await context.codingPlugins.list()
@@ -1027,7 +1055,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Workbench paths must be absolute')
   await mkdir(appDataPath, { recursive: true })
   const ompBotConfigOverlayPath = resolve(appDataPath, 'omp-bot-config.yml')
-  await writeFile(ompBotConfigOverlayPath, 'wait:\n  idleTimeout: none\n', { mode: 0o600 })
+  await writeFile(ompBotConfigOverlayPath, 'tools:\n  approval:\n    wait: deny\n', { mode: 0o600 })
   const resourceInfo = await lstat(resourceRoot)
   if (!resourceInfo.isDirectory() || resourceInfo.isSymbolicLink()) throw new TypeError('Workbench resource root must be a stable directory')
   const legacyProfile = await Promise.all([
@@ -1390,7 +1418,7 @@ async function main(): Promise<void> {
     maxStderrBytes: () => codingCliResourceLimits().cliDiagnosticRetentionMiB * 1024 * 1024,
     maxConnections: () => codingCliResourceLimits().claudeMaxConnections,
   })
-  const nestedTaskPrompt = (prompt: string): string => `${prompt}
+  const nestedTaskPrompt = (prompt: string, recoveryId?: string): string => `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}
 
 You may delegate bounded implementation or verification work through your temporary AIO Bot capability. Start an OMP, Claude Code, Codex, Grok Build, or PI child task by piping its full UTF-8 prompt to:
 & $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-start <task-name> <omp|claude|codex|grok-build|pi> --stdin --json
@@ -1399,7 +1427,7 @@ After context compaction or a restart, use task-list --json to find your existin
   const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build' | 'pi'): NamedBotTaskRunner => async (turn) => {
     const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
     const environment = { ...turn.environment }
-    const prompt = nestedTaskPrompt(turn.prompt)
+    const prompt = nestedTaskPrompt(turn.prompt, turn.recoveryId)
     if (agent === 'grok-build') {
       await context.grokBuild.requireReady()
       const result = await context.grokBuild.provider.run({
@@ -1438,7 +1466,7 @@ After context compaction or a restart, use task-list --json to find your existin
       const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
       turn.signal.throwIfAborted()
       const receipt = await context.ompHeadless.start(
-        workspace, nestedTaskPrompt(turn.prompt), undefined, turn.model, turn.resume, turn.environment,
+        workspace, nestedTaskPrompt(turn.prompt, turn.recoveryId), undefined, turn.model, turn.resume, turn.environment,
         (runtime) => { if (runtime.sessionFile) turn.onResume(runtime.sessionFile) },
       )
       if (receipt.runtime.sessionFile) turn.onResume(receipt.runtime.sessionFile)
@@ -1460,7 +1488,20 @@ After context compaction or a restart, use task-list --json to find your existin
   }, (cwd, projectId) => resolveNamedBotWorkspaceIdentity(cwd, projectId, {
     authorize: (path, grant) => authorizedCwd(context, path, grant),
     findManaged: (grant) => context.agentWorktrees.findByProjectId(grant),
-  }))
+  }), {
+    onResultsChanged: () => emit({ event: 'headless:bot-results-changed', payload: null }),
+    reconcile: (input) => reconcileNamedBotNativeHistory({
+      agent: input.agent,
+      cwd: input.cwd,
+      resume: input.resume,
+      prompt: nestedTaskPrompt(input.prompt, input.recoveryId),
+      startedAt: input.startedAt,
+    }),
+    restoreEnvironment: async (task) => {
+      await context.botControl!.start()
+      return context.botControl!.restoreNamedTaskEnvironment(task)
+    },
+  })
   context.namedTasks = namedTasks
   context.botControl = new BotControlService(undefined, {
     directory: resolve(appDataPath, 'bot-task-queues-v1'),
@@ -1565,7 +1606,14 @@ After context compaction or a restart, use task-list --json to find your existin
     }
   }
   emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
-  const recovery = recoverHeadless().catch((error) => diagnostic(`[workbench-service] background recovery: ${errorMessage(error)}`))
+  const recovery = Promise.allSettled([
+    recoverHeadless(),
+    context.namedTasks.recoverInterrupted(),
+  ]).then((results) => {
+    for (const result of results) if (result.status === 'rejected') {
+      diagnostic(`[workbench-service] background recovery: ${errorMessage(result.reason)}`)
+    }
+  })
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let queue = Promise.resolve()
   const backgroundReplies = new Set<Promise<void>>()
@@ -1573,7 +1621,7 @@ After context compaction or a restart, use task-list --json to find your existin
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read', 'plugins:list', 'plugins:refresh', 'plugins:read-skill-document',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'gateway:trace', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
-    'headless:list-sessions', 'headless:read-session', 'headless:list-codex-models', 'grok-build:list-models', 'terminal:switch-model',
+    'headless:list-sessions', 'headless:read-session', 'headless:list-bot-results', 'headless:list-codex-models', 'grok-build:list-models', 'terminal:switch-model',
   ])
   // Panel reads must not queue behind checkout or agent startup.
   const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory',

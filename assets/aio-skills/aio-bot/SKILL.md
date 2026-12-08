@@ -64,6 +64,8 @@ turn whose final result is unknown.
 
 Run `input-list --json` with the same AIO Bot command before dispatching work, after lengthy operations, and before the final reply. Decide for each input based on the user's intent. If it clarifies or extends the current request, incorporate it and call `input-handled <id> --json` only once the work addresses it. If it requests an independent deliverable or its relationship is unclear, call `input-next-turn <id> --json` and finish the current request. AIO automatically starts another turn for anything not handled. Never replace an unfinished request with a later input.
 
+Use AIO's named-task waits for child work. With no explicit deadline, the command waits for a result or incoming user input without invoking the model on a timer. If the receipt has `inputPending: true`, check `input-list` before waiting again. When asked for progress, report completed results and name the remaining work without waiting for all children. Use AIO Bot commands rather than the runtime's native wait to wait for delegated tasks.
+
 ## Dispatch policy
 
 The primary Bot decomposes the work, dispatches execution through named tasks, checks the results against the user's objective, and integrates the deliverable. Honor explicitly requested Agents, models, and constraints. If an explicit choice is unavailable, report the reason and suitable available alternatives.

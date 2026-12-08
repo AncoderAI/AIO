@@ -1,8 +1,85 @@
 import { expect, it, vi } from 'vitest'
-import { runBotCli } from '../../research/tauri-spike/bot-cli'
+import { createBotClient, runBotCli } from '../../research/tauri-spike/bot-cli'
 import { BotControlService } from '../../research/tauri-spike/bot-control'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
+import type { NamedBotTaskSummary } from '../../research/tauri-spike/named-bot-tasks'
 import type { CodingSession } from '../../src/types/coding'
+
+it.each([0, 60_000])('returns from a named task wait with deadline %i when the Bot receives a follow-up', async (deadline) => {
+  const task = { task: 'child', agent: 'pi', cwd: process.cwd(), status: 'running', generation: 1,
+    createdAt: '2026-12-07T00:00:00Z', updatedAt: '2026-12-07T00:00:00Z' } satisfies NamedBotTaskSummary
+  let current: NamedBotTaskSummary = task
+  let finish!: (result: NamedBotTaskSummary) => void
+  let waitingSignal: AbortSignal | undefined
+  const wait = vi.fn(async (_owner: string, _task: string, _generation: number, _duration: number, signal?: AbortSignal): Promise<NamedBotTaskSummary> =>
+    new Promise((resolve, reject) => {
+      finish = resolve
+      waitingSignal = signal
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+  const control = new BotControlService(undefined, {
+    directory: '', createWorkspace: vi.fn(),
+    namedTasks: { get: async () => current, wait, list: vi.fn(), start: vi.fn(), continue: vi.fn(), close: vi.fn() },
+  })
+  try {
+    const { id, env } = await control.prepare(process.cwd(), undefined, 'bot-wait', vi.fn())
+    const result = runBotCli(['task-wait', 'child', '--timeout-ms', String(deadline), '--json'], env)
+    await vi.waitFor(() => expect(wait).toHaveBeenCalledWith('bot-wait', 'child', 1, deadline, expect.any(AbortSignal)))
+    expect(control.offerInput(id, 'progress', 'What is the progress?')).toBe(true)
+    const receipt = JSON.parse(await result)
+    expect(receipt).toMatchObject({ status: 'running', inputPending: true })
+    expect(receipt).not.toHaveProperty('timedOut')
+    expect(JSON.parse(await runBotCli(['input-list', '--json'], env))).toEqual({
+      inputs: [{ id: 'progress', text: 'What is the progress?' }],
+    })
+    expect(JSON.parse(await runBotCli(['task-wait', 'child', '--json'], env))).toMatchObject({
+      status: 'running', inputPending: true,
+    })
+    expect(wait).toHaveBeenCalledOnce()
+    const client = createBotClient(env)
+    expect(await client.events('next')).toEqual([{ type: 'input_pending' }])
+    await client.inputHandled('progress')
+    const resumedWait = client.waitTask('child', deadline)
+    const outcome = resumedWait.then((reply) => ({ reply }), (error: unknown) => ({ error: String(error) }))
+    await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(2))
+    if (deadline === 0) {
+      current = { ...task, status: 'idle', lastResult: 'Complete' }
+      finish(current)
+      expect(control.offerInput(id, 'second', 'Check the result')).toBe(true)
+      expect(await resumedWait).toMatchObject({ status: 'idle', lastResult: 'Complete', inputPending: true })
+    } else {
+      await control.close(id)
+      expect(await outcome).toMatchObject({ error: expect.stringContaining('Bot session closed') })
+      expect(waitingSignal?.aborted).toBe(true)
+    }
+  } finally { await control.stop() }
+})
+
+it('rejects an input checkpoint when the Bot closes during the snapshot', async () => {
+  let release!: (result: NamedBotTaskSummary | undefined) => void
+  const snapshot = new Promise<NamedBotTaskSummary | undefined>((resolve) => { release = resolve })
+  const get = vi.fn(async () => snapshot)
+  const wait = vi.fn()
+  const control = new BotControlService(undefined, {
+    directory: '', createWorkspace: vi.fn(),
+    namedTasks: { get, wait, list: vi.fn(), start: vi.fn(), continue: vi.fn(), close: vi.fn() },
+  })
+  try {
+    const { id, env } = await control.prepare(process.cwd(), undefined, 'snapshot-close', vi.fn())
+    expect(control.offerInput(id, 'progress', 'Status?')).toBe(true)
+    const response = fetch(`${env.AIO_BOT_API_URL}/v1/tasks/child?generation=1&waitMs=0`, {
+      headers: { authorization: `Bearer ${env.AIO_BOT_CAPABILITY}` },
+    })
+    await vi.waitFor(() => expect(get).toHaveBeenCalledWith('snapshot-close', 'child'))
+    expect(wait).not.toHaveBeenCalled()
+    await control.close(id)
+    release(undefined)
+    expect((await response).status).toBe(401)
+  } finally {
+    release(undefined)
+    await control.stop()
+  }
+})
 
 it('lets only the running Bot decide which submitted inputs it has handled', async () => {
   const control = new BotControlService({ create: vi.fn(), submit: vi.fn(), kill: vi.fn() })
