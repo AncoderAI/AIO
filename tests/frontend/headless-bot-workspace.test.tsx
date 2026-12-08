@@ -4,7 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
-import { botPendingInputStorageKey } from '../../src/lib/bot-pending-input'
+import { buildPendingInputStorageKey, savePendingInputs } from '../../src/lib/headless-pending-input'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
 import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
@@ -22,13 +22,16 @@ describe('HeadlessBotWorkspace', () => {
   let container: HTMLDivElement
   let root: Root
   let choice: BotChoice | 'pi' | 'grok-build'
+  let role: 'bot' | 'ordinary'
   let run: ReturnType<typeof vi.fn>
+  let getJob: ReturnType<typeof vi.fn>
   let steer: ReturnType<typeof vi.fn>
   const pending = new Map<string, { update?: (job: HeadlessJob) => void; result: ReturnType<typeof deferred<HeadlessJob>>; cancel: ReturnType<typeof vi.fn> }>()
 
   beforeEach(() => {
     window.localStorage.clear()
     choice = 'claude'
+    role = 'bot'
     container = document.body.appendChild(document.createElement('div'))
     root = createRoot(container)
     run = vi.fn(async (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void): Promise<HeadlessTask> => {
@@ -36,11 +39,12 @@ describe('HeadlessBotWorkspace', () => {
       const result = deferred<HeadlessJob>()
       const cancel = vi.fn(async () => true)
       pending.set(id, { update, result, cancel })
-      update?.({ id, pluginId: options.pluginId, role: 'bot', status: 'running', text: '' })
+      update?.({ id, pluginId: options.pluginId, ...(options.role ? { role: options.role } : {}), status: 'running', text: '' })
       return { id, result: result.promise, cancel }
     })
     steer = vi.fn(async () => false)
-    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run, steer } } })
+    getJob = vi.fn(async (id: string): Promise<HeadlessJob> => ({ id, pluginId: 'claude', status: 'idle', text: '' }))
+    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run, get: getJob, steer } } })
   })
 
   afterEach(() => {
@@ -56,8 +60,8 @@ describe('HeadlessBotWorkspace', () => {
   const render = async (projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1') => {
     await act(async () => root.render(
       <I18nProvider preference="en">
-        {/* biome-ignore lint/a11y/useValidAriaRole: role is a HeadlessBotWorkspace prop, not an ARIA role */}
-        <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role="bot" botConversationId={conversationId} botPicker={<span>Picker</span>} />
+        <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
+          botConversationId={role === 'bot' ? conversationId : undefined} botPicker={<span>Picker</span>} />
       </I18nProvider>,
     ))
   }
@@ -166,6 +170,90 @@ describe('HeadlessBotWorkspace', () => {
       expect(run.mock.calls[index + 1][0]).toMatchObject({ pluginId: provider, role: 'bot', prompt: next, resume: 'pi-resume' })
     }
     expect(steer).not.toHaveBeenCalled()
+  })
+
+  it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)(
+    'lets an ordinary %s turn decide which follow-up belongs to the current turn', async (provider) => {
+      role = 'ordinary'
+      choice = provider
+      const offerBotInput = vi.fn(async () => true)
+      Object.assign(window.prime!.headless!, { offerBotInput })
+      await render()
+      await typeAndSend('original task')
+      await typeAndSend('fits this turn')
+      await typeAndSend('independent task')
+      expect(offerBotInput).toHaveBeenCalledTimes(2)
+      const [jobId, inputId] = offerBotInput.mock.calls[0] as unknown as [string, string, string]
+      await act(async () => pending.get(jobId)!.result.resolve({
+        id: jobId, pluginId: provider, status: 'completed', text: 'done', resume: 'resume-ordinary',
+        handledInputIds: [inputId],
+      }))
+      expect(run).toHaveBeenCalledTimes(2)
+      expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'independent task', resume: 'resume-ordinary' })
+      expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+        .toEqual(['original task', 'fits this turn', 'independent task'])
+    })
+
+  it('does not let an unconfirmed input block later queued inputs', async () => {
+    let rejectStart!: (error: Error) => void
+    run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
+    await render()
+    await typeAndSend('unknown delivery')
+    await act(async () => rejectStart(new Error('admission rejected')))
+    expect(container.textContent).toContain('Delivery needs confirmation')
+    await typeAndSend('later input')
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'later input' })
+    expect(container.textContent).toContain('unknown delivery')
+  })
+
+  it('ignores a stale paused flag when restoring a Bot queue', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'stale-paused', text: 'send despite stale pause', status: 'pending' },
+    ], { cwd: '/repo', resume: 'resume-bot', paused: true })
+    await render()
+    // Bot queues have no visible pause/resume controls, so honouring a stored
+    // pause would strand this input without any way to release it.
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'send despite stale pause', resume: 'resume-bot' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('retries offering a queued input after the Bot attaches to the running turn', async () => {
+    vi.useFakeTimers()
+    const offerBotInput = vi.fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    await render()
+    await typeAndSend('original turn')
+    await typeAndSend('during turn')
+    expect(offerBotInput).toHaveBeenCalledTimes(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    expect(offerBotInput).toHaveBeenCalledTimes(2)
+    expect(offerBotInput.mock.calls[1][2]).toBe('during turn')
+  })
+
+  it('resumes an ordinary queue paused by a failed turn', async () => {
+    role = 'ordinary'
+    await render()
+    await typeAndSend('first task')
+    await typeAndSend('queued follow-up')
+    const first = pending.get('job-claude-0')!
+    await act(async () => first.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'failed', text: '', error: 'provider failed',
+    }))
+    // A failed turn pauses the queue. The paused state must be visible and
+    // recoverable, otherwise the remaining input looks permanently stuck.
+    expect(container.textContent).toContain('The queue is paused')
+    const resume = Array.from(container.querySelectorAll('button'))
+      .find((button) => button.textContent === 'Resume queue')
+    expect(resume).toBeDefined()
+    await act(async () => resume!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'queued follow-up' })
   })
 
   it('shows selected and changed dispatch assignments before the Bot has a text response', async () => {
@@ -451,16 +539,159 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('footer button')?.getAttribute('aria-label')).toBe('Send')
   })
 
-  it('automatically restores a confirmed unsent follow-up after reopening', async () => {
+  it('waits for a turn left running after reopening, then sends the queued follow-up', async () => {
+    vi.useFakeTimers()
     await render()
     await typeAndSend('active turn')
     await typeAndSend('persist this follow-up')
     expect(run).toHaveBeenCalledTimes(1)
     act(() => root.unmount())
     root = createRoot(container)
+    const running: HeadlessJob = {
+      id: 'job-claude-0', pluginId: 'claude', role: 'bot', status: 'running', text: '',
+    }
+    getJob.mockResolvedValue(running)
     await render()
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    // The follow-up was only queued, so it must not be marked uncertain. It
+    // also must not race the restored turn, which is still running.
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('persist this follow-up')
+    expect(container.textContent).toContain('The previous turn is still running')
+    getJob.mockResolvedValue({ ...running, status: 'idle', text: 'finished' })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(run).toHaveBeenCalledTimes(2)
     expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'persist this follow-up', botConversationId: 'conversation-1' })
+    // The admitted turn was not persisted as a queued input, so reopening does
+    // not replay or duplicate it.
+    expect(container.textContent).not.toContain('active turn')
+  })
+
+  it('restores an ordinary queued follow-up with its saved session context', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'restored-ordinary', text: 'continue ordinary work', status: 'pending', submittedAt: Date.now() },
+    ], { cwd: '/repo', resume: 'restored-ordinary-resume' })
+    await render()
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: 'continue ordinary work', projectId: 'project-a', cwd: '/repo', resume: 'restored-ordinary-resume',
+      }),
+      expect.any(Function),
+    ))
+    expect(container.textContent).toContain('continue ordinary work')
+  })
+
+  it('pauses a restored ordinary queue that has no saved session context', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'contextless-ordinary', text: 'continue without context', status: 'pending' },
+    ], { cwd: '/repo' })
+    await render()
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    expect(run).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('continue without context')
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Send queued message immediately: continue without context"]',
+    )!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'continue without context' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('deletes a restored plain-text queue entry', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'deletable-ordinary', text: 'drop this queued input', status: 'pending' },
+    ], { cwd: '/repo' })
+    await render()
+    expect(container.textContent).toContain('drop this queued input')
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Delete queued message: drop this queued input"]',
+    )!.click())
+    expect(container.textContent).not.toContain('drop this queued input')
+    expect(window.localStorage.getItem(key)).toBeNull()
+  })
+
+  it('waits for confirmation before continuing an ordinary queue interrupted by a restart', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'interrupted-ordinary', text: 'interrupted ordinary task', status: 'uncertain' },
+      { id: 'queued-ordinary', text: 'ordinary follow-up', status: 'pending' },
+    ])
+    await render()
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    expect(run).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('interrupted ordinary task')
+    expect(container.textContent).toContain('ordinary follow-up')
+    expect(container.textContent).toContain('Delivery is unconfirmed')
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Send queued message immediately: interrupted ordinary task"]',
+    )!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'interrupted ordinary task' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('recovers an ordinary queue left by a previous tab with its session context', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'previous-tab', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'orphan-ordinary', text: 'orphan ordinary work', status: 'pending' },
+    ], { cwd: '/repo', branch: 'main', runCwd: '/repo', resume: 'orphan-resume' })
+    await render()
+    expect(container.textContent).toContain('Pending input from this project and agent')
+    expect(container.textContent).toContain('/repo')
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Recover pending input: orphan ordinary work"]',
+    )!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'orphan ordinary work', resume: 'orphan-resume' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('does not run a recovered queue from a different worktree without confirmation', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'previous-tab', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'other-worktree', text: 'work from another worktree', status: 'pending' },
+    ], { cwd: '/repo', branch: 'feature', runCwd: '/repo/.worktrees/old-tab', resume: 'old-resume' })
+    await render()
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Recover pending input: work from another worktree"]',
+    )!.click())
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    expect(run).not.toHaveBeenCalled()
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Send queued message immediately: work from another worktree"]',
+    )!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'work from another worktree', resume: 'old-resume' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('dismisses a recoverable queue without running it', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'previous-tab', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'dismissed-ordinary', text: 'never run this', status: 'pending' },
+    ], { cwd: '/repo' })
+    await render()
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Dismiss pending input: never run this"]',
+    )!.click())
+    expect(container.textContent).not.toContain('Pending input from this project and agent')
+    expect(window.localStorage.getItem(key)).toBeNull()
+    expect(run).not.toHaveBeenCalled()
   })
 
   it('only adopts inputs the Bot handled in a successful turn', async () => {
@@ -531,8 +762,8 @@ describe('HeadlessBotWorkspace', () => {
     await render('project-a', '/repo', 'temporary-tab')
     await typeAndSend('active turn')
     await typeAndSend('queued before server identity')
-    const temporaryKey = botPendingInputStorageKey('project-a', 'temporary-tab', 'claude')
-    const officialKey = botPendingInputStorageKey('project-a', 'official-conversation', 'claude')
+    const temporaryKey = buildPendingInputStorageKey('bot', 'project-a', 'temporary-tab', 'claude')
+    const officialKey = buildPendingInputStorageKey('bot', 'project-a', 'official-conversation', 'claude')
     expect(window.localStorage.getItem(temporaryKey)).not.toBeNull()
 
     await act(async () => pending.get('job-claude-0')!.update?.({
@@ -549,7 +780,11 @@ describe('HeadlessBotWorkspace', () => {
     await render('project-a', '/repo', 'official-conversation')
     expect(container.textContent).toContain('queued before server identity')
     expect(container.textContent).not.toContain('Pending input from this project and agent')
-    expect(run).toHaveBeenCalledTimes(2)
+    // The host reports the saved job as finished, so the queued input proceeds
+    // in the official conversation without waiting for manual confirmation.
+    expect(container.textContent).not.toContain('Delivery needs confirmation')
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'queued before server identity', botConversationId: 'official-conversation' })
   })
 
   it('processes the next input when only the active turn is stopped', async () => {

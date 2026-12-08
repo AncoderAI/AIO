@@ -34,6 +34,7 @@
 .headless-bot-workspace__composer footer { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 8px; }
 .headless-bot-workspace__composer footer > div { min-width: 0; display: flex; align-items: center; gap: 8px; }
 .headless-bot-workspace__queue.composer-queue { flex: 0 0 auto; min-width: 0; margin: 8px 10px 0; }
+.headless-bot-workspace__queue-paused { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 10px 0; padding: 6px 8px; border: var(--border-width) solid var(--border); border-radius: 8px; color: var(--text-secondary); background: var(--surface-raised); font-size: 10.5px; }
 .headless-bot-workspace__queue ol { padding: 0; margin: 0; list-style: none; }
 .headless-bot-workspace__queue button { flex: 0 0 auto; }
 .headless-bot-workspace__stop { color: var(--danger); }

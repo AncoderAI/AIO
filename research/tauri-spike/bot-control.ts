@@ -31,6 +31,8 @@ interface BotAuthorization {
   session: BotSession
   workerId?: string
   delegatedNamedTasks?: true
+  /** Ordinary headless turns may only read and decide their follow-up inputs. */
+  inputsOnly?: true
 }
 
 export interface BotTerminalCreate {
@@ -187,12 +189,20 @@ export class BotControlService {
     finally { this.startPromise = undefined }
   }
 
-  async prepare(cwd: string, projectId?: string, ownerId?: string, inputHandled?: (id: string) => void, onDispatchSummary?: (summary: BotDispatchSummary) => void): Promise<{ id: string; env: Record<string, string> }> {
+  async prepare(
+    cwd: string,
+    projectId?: string,
+    ownerId?: string,
+    inputHandled?: (id: string) => void,
+    onDispatchSummary?: (summary: BotDispatchSummary) => void,
+    options?: { inputsOnly?: boolean },
+  ): Promise<{ id: string; env: Record<string, string> }> {
     if (this.stopping) throw new Error('Bot control service is stopping')
     await this.start()
     const baseUrl = this.baseUrl
     if (!baseUrl) throw new Error('Bot control service is not running')
     const id = randomUUID()
+    const inputsOnly = options?.inputsOnly === true
     const session: BotSession = {
       id, ownerId: ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
@@ -200,11 +210,13 @@ export class BotControlService {
       onDispatchSummary,
     }
     this.sessions.set(session.id, session)
-    this.tokens.set(session.token, { session })
+    this.tokens.set(session.token, inputsOnly ? { session, inputsOnly: true } : { session })
     return { id: session.id, env: {
       AIO_BOT_API_URL: baseUrl,
       AIO_BOT_SESSION_ID: session.id,
-      AIO_BOT_CONVERSATION_ID: session.ownerId,
+      // A follow-up inbox has no conversation or delegation scope. Do not hand
+      // its process tree the Bot conversation id or the full control surface.
+      ...(inputsOnly ? {} : { AIO_BOT_CONVERSATION_ID: session.ownerId }),
       AIO_BOT_CAPABILITY: session.token,
     } }
   }
@@ -611,6 +623,11 @@ export class BotControlService {
       const url = new URL(request.url ?? '/', this.baseUrl)
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
+      }
+      if (authorization.inputsOnly) {
+        const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
+          || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
+        if (!allowed) return json(response, 403, { error: 'This token can only manage follow-up inputs' })
       }
       const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)
       const planRoute = url.pathname === '/v1/task-plans'

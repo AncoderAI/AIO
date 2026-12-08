@@ -4,17 +4,19 @@ import type { BotChoice } from './BotSelector'
 import { IconButton } from './ui'
 import { CLAUDE_TURN_TIMEOUT_MESSAGE, HEADLESS_WORKTREE_BUSY_MESSAGE, errorMessage } from '@/lib/errors'
 import {
-  botPendingInputStorageKey,
-  findBotPendingInputCandidates,
-  getBotPendingInputActivityVersion,
-  loadBotPendingInputs,
-  registerActiveBotPendingInput,
-  removeBotPendingInput,
-  saveBotPendingInputs,
-  subscribeBotPendingInputActivity,
-  type BotPendingInput,
-  type BotPendingInputCandidate,
-} from '@/lib/bot-pending-input'
+  buildPendingInputStorageKey,
+  findPendingInputCandidates,
+  getPendingInputActivityVersion,
+  loadPendingInputs,
+  loadPendingInputState,
+  registerActivePendingInput,
+  removePendingInput,
+  removePendingInputQueue,
+  savePendingInputs,
+  subscribePendingInputActivity,
+  type PendingInput,
+  type PendingInputCandidate,
+} from '@/lib/headless-pending-input'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n } from '@/lib/i18n'
@@ -84,8 +86,8 @@ interface HeadlessBotScope {
   error?: string
   queued?: QueuedMessage[]
   queuePaused?: boolean
-  supplementing?: number
-  supplementError?: string
+  /** A turn persisted as running that the restored queue must not race. */
+  restoredJobId?: string
   pendingDelivery?: QueuedMessage
   olderCursor?: string
   loadingOlder?: boolean
@@ -267,14 +269,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const key = tabId ?? scopeKey(projectId, cwd, choice, role)
   const [editing, setEditing] = useState<{ key: string; index: number; text: string }>()
   const [actionError, setActionError] = useState<{ key: string; message: string }>()
-  const [recoveryCandidates, setRecoveryCandidates] = useState<BotPendingInputCandidate[]>([])
+  const [recoveryCandidates, setRecoveryCandidates] = useState<PendingInputCandidate[]>([])
   const [scopes, setScopes] = useState<ScopeMap>(() => key && initialSession
     ? { [key]: { draft: '', messages: initialSession.messages, resume: initialSession.resume, botConversationId: initialSession.botConversationId, olderCursor: initialSession.olderCursor } }
     : {})
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
   const inFlight = useRef(new Set<string>())
-  const inputOffers = useRef<{ jobId: string; ids: Set<string> } | undefined>(undefined)
+  const inputOffers = useRef<{ jobId: string; ids: Set<string>; attempts: Map<string, number> } | undefined>(undefined)
+  const [offerRetryTick, setOfferRetryTick] = useState(0)
   const mounted = useRef(false)
   useEffect(() => {
     mounted.current = true
@@ -289,14 +292,24 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const composing = useRef(false)
   const runningChangeRef = useRef(onRunningChange)
   const pendingInputActivityVersion = useSyncExternalStore(
-    subscribeBotPendingInputActivity,
-    getBotPendingInputActivityVersion,
-    getBotPendingInputActivityVersion,
+    subscribePendingInputActivity,
+    getPendingInputActivityVersion,
+    getPendingInputActivityVersion,
   )
   runningChangeRef.current = onRunningChange
   const scope = key ? scopes[key] ?? { draft: '', messages: [] } : undefined
   const running = scope?.job?.status === 'running'
   const busy = Boolean(scope?.processing)
+  // Persist enough execution state that a restored queue keeps its session and
+  // does not race a turn that was still running when the renderer stopped.
+  const persistedResume = scope?.resume
+  // Keep the restored gate on disk until the host confirms the old turn ended,
+  // so a second reload cannot dispatch queued inputs into a still-running turn.
+  const persistedJobId = running ? scope?.job?.id : scope?.restoredJobId
+  // Bot turns are driven by the conversation, not a user-managed pause. Never
+  // persist a pause for them: a restored Bot queue has no send controls, so a
+  // sticky paused flag would silently strand every queued input.
+  const persistedQueuePaused = role === 'bot' ? undefined : scope?.queuePaused
   const providerName = choice === 'none' ? '' : role === 'bot' ? t(`bot.option.${choice}`) : PROVIDER_NAMES[choice]
   if (role === 'bot' && !scope?.botConversationId && !botConversationId && !generatedBotConversationId.current) {
     generatedBotConversationId.current = crypto.randomUUID()
@@ -305,8 +318,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     ? scope?.botConversationId ?? botConversationId ?? generatedBotConversationId.current
     : undefined
   const draftProjectId = ownerProjectId ?? projectId
-  const pendingInputStorageKey = role === 'bot' && draftProjectId && conversationId && choice !== 'none'
-    ? botPendingInputStorageKey(draftProjectId, conversationId, choice)
+  // Bot turns persist against their conversation. An ordinary tab persists per
+  // tab; the non-tab workspace uses its working directory, which survives a
+  // restart and can be hydrated directly.
+  const pendingInputIdentity = role === 'bot'
+    ? conversationId
+    : tabId ?? (cwd ? `workspace:${cwd}` : undefined)
+  const pendingInputStorageKey = draftProjectId && pendingInputIdentity && choice !== 'none'
+    ? buildPendingInputStorageKey(role, draftProjectId, pendingInputIdentity, choice)
     : undefined
   const ordinaryCopy = locale === 'zh-CN' ? {
     aria: '无头编程工作区', select: '选择编程智能体。', empty: `向 ${providerName} 发送任务。`, noProject: '请先打开项目。',
@@ -326,9 +345,58 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     setScopes((current) => ({ ...current, [target]: change(current[target] ?? { draft: '', messages: [] }) }))
   }
 
-  useEffect(() => pendingInputStorageKey ? registerActiveBotPendingInput(pendingInputStorageKey) : undefined, [pendingInputStorageKey])
+  const releaseRestoredJob = (target: string, jobId: string, handled?: readonly string[]) => {
+    if (handled?.length) {
+      for (const inputId of handled) confirmedDeliveries.current.add(inputId)
+    }
+    patch(target, (current) => {
+      if (current.restoredJobId !== jobId) return current
+      return {
+        ...current,
+        restoredJobId: undefined,
+        // The old turn may have adopted queued inputs in-turn before the UI
+        // stopped. Those are delivered; drop them instead of sending again.
+        queued: handled?.length
+          ? current.queued?.filter(({ persistenceId }) => !persistenceId || !handled.includes(persistenceId))
+          : current.queued,
+      }
+    })
+  }
+
+  // A queue restored next to a job that was still running must wait for that
+  // turn, but only until the host confirms its real state. Marking every
+  // queued input "uncertain" (the old behaviour) stranded inputs that had
+  // never been sent at all, because automatic dispatch skips them forever.
+  const reconcileRestoredJob = useStableCallback(async (target: string, jobId: string) => {
+    const get = window.prime?.headless?.get
+    if (!get) {
+      releaseRestoredJob(target, jobId)
+      return
+    }
+    for (;;) {
+      let job: HeadlessJob | undefined
+      try { job = await get(jobId) } catch { job = undefined }
+      if (!mounted.current) return
+      if (job?.status !== 'running') {
+        releaseRestoredJob(target, jobId, job?.handledInputIds)
+        return
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 5_000))
+      if (!mounted.current) return
+    }
+  })
+
+  useEffect(() => pendingInputStorageKey ? registerActivePendingInput(pendingInputStorageKey) : undefined, [pendingInputStorageKey])
+
+  const pendingSaveErrorMessage = role === 'bot'
+    ? (locale === 'zh-CN' ? '无法保存待处理的 Bot 输入，关闭 AIO 后可能无法恢复。' : 'Pending Bot input could not be saved for restart recovery.')
+    : (locale === 'zh-CN' ? '无法保存待处理的输入，关闭 AIO 后可能无法恢复。' : 'Pending input could not be saved for restart recovery.')
 
   useEffect(() => {
+    if (role !== 'bot') {
+      activePendingStorage.current = undefined
+      return
+    }
     const previous = activePendingStorage.current
     const current = pendingInputStorageKey && draftProjectId && choice !== 'none'
       ? { key: pendingInputStorageKey, projectId: draftProjectId, provider: choice }
@@ -336,12 +404,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     activePendingStorage.current = current
     if (!previous || !current || previous.key === current.key
       || previous.projectId !== current.projectId || previous.provider !== current.provider) return
-    const priorEntries = loadBotPendingInputs(window.localStorage, previous.key, choice)
+    const priorEntries = loadPendingInputs(window.localStorage, previous.key, choice)
     if (!priorEntries.length) return
-    const currentEntries = loadBotPendingInputs(window.localStorage, current.key, choice)
+    const currentEntries = loadPendingInputs(window.localStorage, current.key, choice)
     const currentIds = new Set(currentEntries.map(({ id }) => id))
     const merged = [...currentEntries, ...priorEntries.filter(({ id }) => !currentIds.has(id))]
-    if (saveBotPendingInputs(window.localStorage, current.key, choice, merged, { cwd: sourceCwd, branch: sourceBranch })) {
+    if (savePendingInputs(window.localStorage, current.key, choice, merged, {
+      cwd: sourceCwd, branch: sourceBranch, runCwd: cwd,
+      resume: persistedResume, jobId: persistedJobId, paused: persistedQueuePaused,
+    })) {
       window.localStorage.removeItem(previous.key)
       hydratedStorageKeys.current.delete(previous.key)
       return
@@ -350,39 +421,54 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       key,
       message: locale === 'zh-CN' ? '无法迁移待处理的 Bot 输入，旧记录已保留。' : 'Pending Bot input could not be migrated. The previous record was kept.',
     })
-  }, [choice, draftProjectId, key, locale, pendingInputStorageKey, sourceBranch, sourceCwd])
+  }, [choice, cwd, draftProjectId, key, locale, pendingInputStorageKey, persistedJobId, persistedQueuePaused, persistedResume, role, sourceBranch, sourceCwd])
 
   useEffect(() => {
     if (!key || !pendingInputStorageKey || choice === 'none' || hydratedStorageKeys.current.has(pendingInputStorageKey)) return
     hydratedStorageKeys.current.add(pendingInputStorageKey)
     skipStorageSave.current.add(pendingInputStorageKey)
-    const restored = loadBotPendingInputs(window.localStorage, pendingInputStorageKey, choice)
-    if (!restored.length) return
+    const restored = loadPendingInputState(window.localStorage, pendingInputStorageKey, choice)
+    if (!restored.entries.length) return
     patch(key, (current) => {
       const existing = new Set(current.queued?.map(({ persistenceId }) => persistenceId).filter(Boolean))
       if (current.pendingDelivery?.persistenceId) existing.add(current.pendingDelivery.persistenceId)
-      const queued = restored.filter(({ id }) => !existing.has(id) && !confirmedDeliveries.current.has(id)).map((entry): QueuedMessage => ({
+      const queued = restored.entries.filter(({ id }) => !existing.has(id) && !confirmedDeliveries.current.has(id)).map((entry): QueuedMessage => ({
         id: ++queueSequence.current,
         persistenceId: entry.id,
         text: entry.text,
         submittedAt: entry.submittedAt,
         attachmentNames: entry.attachmentNames,
+        // Only entries saved as uncertain were actually in flight when the
+        // renderer stopped. Inputs merely queued behind that turn must stay
+        // dispatchable; the restored job gate below keeps them from racing it.
         deliveryUncertain: entry.status === 'uncertain' || Boolean(entry.attachmentNames?.length),
       }))
-      return queued.length ? { ...current, queued: [...(current.queued ?? []), ...queued] } : current
+      if (!queued.length) return current
+      const resume = current.resume ?? restored.resume
+      // Without a saved resume token an ordinary turn would start from scratch.
+      // Wait for the user before running inputs that lost their context.
+      const interrupted = role === 'ordinary' && (Boolean(restored.paused) || !resume)
+      return {
+        ...current,
+        ...(resume && !current.resume ? { resume } : {}),
+        queued: [...(current.queued ?? []), ...queued],
+        ...(restored.jobId ? { restoredJobId: restored.jobId } : {}),
+        ...(interrupted || (role !== 'bot' && restored.paused) ? { queuePaused: true } : {}),
+      }
     })
-  }, [choice, key, pendingInputStorageKey])
+    if (restored.jobId) void reconcileRestoredJob(key, restored.jobId)
+  }, [choice, key, pendingInputStorageKey, reconcileRestoredJob, role])
 
   useEffect(() => {
-    if (role !== 'bot' || !draftProjectId || choice === 'none' || !conversationId) {
+    if (!draftProjectId || choice === 'none' || !pendingInputIdentity) {
       setRecoveryCandidates([])
       return
     }
-    setRecoveryCandidates(findBotPendingInputCandidates(window.localStorage, draftProjectId, choice, conversationId))
-  }, [choice, conversationId, draftProjectId, pendingInputActivityVersion, role])
+    setRecoveryCandidates(findPendingInputCandidates(window.localStorage, role, draftProjectId, choice, pendingInputIdentity))
+  }, [choice, draftProjectId, pendingInputActivityVersion, pendingInputIdentity, role])
 
-  const recoverPendingInput = (candidate: BotPendingInputCandidate) => {
-    if (!key || scope?.messages.length || scope?.queued?.length || scope?.draft.trim() || busy) return
+  const recoverPendingInput = (candidate: PendingInputCandidate) => {
+    if (!key || (role === 'bot' && scope?.messages.length) || scope?.queued?.length || scope?.draft.trim() || busy) return
     const queued = candidate.entries.map((entry): QueuedMessage => ({
       id: ++queueSequence.current,
       persistenceId: entry.id,
@@ -391,13 +477,45 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       attachmentNames: entry.attachmentNames,
       deliveryUncertain: entry.status === 'uncertain' || Boolean(entry.attachmentNames?.length),
     }))
-    patch(key, (current) => ({ ...current, queued, queuePaused: false }))
-    window.localStorage.removeItem(candidate.key)
+    const resume = candidate.resume ?? scope?.resume
+    const directoryChanged = role === 'ordinary' && Boolean(candidate.runCwd && cwd && candidate.runCwd !== cwd)
+    const interrupted = role === 'ordinary' && (Boolean(candidate.paused) || !resume || directoryChanged)
+    const queuePaused = role === 'bot' ? false : Boolean(candidate.paused) || interrupted
+    // Move the record to the destination before deleting the source. A crash
+    // between the two writes must not lose the recovered input.
+    if (!pendingInputStorageKey) {
+      setActionError({ key, message: pendingSaveErrorMessage })
+      return
+    }
+    if (!savePendingInputs(window.localStorage, pendingInputStorageKey, choice, candidate.entries, {
+      cwd: sourceCwd,
+      branch: sourceBranch,
+      runCwd: candidate.runCwd ?? cwd,
+      resume,
+      jobId: candidate.jobId,
+      paused: queuePaused,
+    })) {
+      setActionError({ key, message: pendingSaveErrorMessage })
+      return
+    }
+    patch(key, (current) => ({
+      ...current,
+      ...(resume && !current.resume ? { resume } : {}),
+      queued,
+      ...(candidate.jobId ? { restoredJobId: candidate.jobId } : {}),
+      queuePaused,
+    }))
+    if (candidate.jobId) void reconcileRestoredJob(key, candidate.jobId)
+    removePendingInputQueue(window.localStorage, candidate.key)
     setRecoveryCandidates((current) => current.filter(({ key: candidateKey }) => candidateKey !== candidate.key))
   }
 
-  const persistentInputs = useMemo<BotPendingInput[]>(() => {
-    if (role !== 'bot') return []
+  const dismissRecoveryCandidate = (candidate: PendingInputCandidate) => {
+    removePendingInputQueue(window.localStorage, candidate.key)
+    setRecoveryCandidates((current) => current.filter(({ key: candidateKey }) => candidateKey !== candidate.key))
+  }
+
+  const persistentInputs = useMemo<PendingInput[]>(() => {
     const messages = [...(scope?.pendingDelivery ? [scope.pendingDelivery] : []), ...(scope?.queued ?? [])]
     return messages.filter(({ persistenceId }) => !persistenceId || !confirmedDeliveries.current.has(persistenceId)).map((message) => ({
       id: message.persistenceId ?? `legacy-${message.id}`,
@@ -406,11 +524,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       status: message.deliveryUncertain || message === scope?.pendingDelivery ? 'uncertain' : 'pending',
       attachmentNames: message.images?.map(({ name }) => name) ?? message.attachmentNames,
     }))
-  }, [role, scope?.pendingDelivery, scope?.queued])
+  }, [scope?.pendingDelivery, scope?.queued])
 
-  const savePendingNow = (messages: QueuedMessage[]) => {
+  const savePendingNow = (messages: QueuedMessage[], paused = persistedQueuePaused) => {
     if (!pendingInputStorageKey || choice === 'none') return
-    const saved = saveBotPendingInputs(window.localStorage, pendingInputStorageKey, choice, messages
+    const saved = savePendingInputs(window.localStorage, pendingInputStorageKey, choice, messages
       .filter(({ persistenceId }) => !persistenceId || !confirmedDeliveries.current.has(persistenceId))
       .map((message) => ({
       id: message.persistenceId ?? `legacy-${message.id}`,
@@ -418,23 +536,31 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       submittedAt: message.submittedAt,
       status: message.deliveryUncertain ? 'uncertain' : 'pending',
       attachmentNames: message.images?.map(({ name }) => name) ?? message.attachmentNames,
-      })), { cwd: sourceCwd, branch: sourceBranch })
-    if (!saved && key) setActionError({
-      key,
-      message: locale === 'zh-CN' ? '无法保存待处理的 Bot 输入，关闭 AIO 后可能无法恢复。' : 'Pending Bot input could not be saved for restart recovery.',
+      })), {
+      cwd: sourceCwd,
+      branch: sourceBranch,
+      runCwd: cwd,
+      resume: persistedResume,
+      jobId: persistedJobId,
+      paused,
     })
+    if (!saved && key) setActionError({ key, message: pendingSaveErrorMessage })
   }
 
   useEffect(() => {
     if (!pendingInputStorageKey || choice === 'none' || !hydratedStorageKeys.current.has(pendingInputStorageKey)) return
     if (skipStorageSave.current.delete(pendingInputStorageKey)) return
-    if (!saveBotPendingInputs(window.localStorage, pendingInputStorageKey, choice, persistentInputs, { cwd: sourceCwd, branch: sourceBranch }) && key) {
-      setActionError({
-        key,
-        message: locale === 'zh-CN' ? '无法保存待处理的 Bot 输入，关闭 AIO 后可能无法恢复。' : 'Pending Bot input could not be saved for restart recovery.',
-      })
+    if (!savePendingInputs(window.localStorage, pendingInputStorageKey, choice, persistentInputs, {
+      cwd: sourceCwd,
+      branch: sourceBranch,
+      runCwd: cwd,
+      resume: persistedResume,
+      jobId: persistedJobId,
+      paused: persistedQueuePaused,
+    }) && key) {
+      setActionError({ key, message: pendingSaveErrorMessage })
     }
-  }, [choice, key, locale, pendingInputStorageKey, persistentInputs, sourceBranch, sourceCwd])
+  }, [choice, cwd, key, pendingInputStorageKey, pendingSaveErrorMessage, persistedJobId, persistedQueuePaused, persistedResume, persistentInputs, sourceBranch, sourceCwd])
 
   const pasteImages = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!key || !canSend) return
@@ -506,7 +632,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       if (!text) return { ...current, queuePaused: false }
       const queued = current.queued ?? []
       const message = { id, persistenceId: crypto.randomUUID(), text, images, awaitingWorkspace: preparing, submittedAt }
-      savePendingNow([...(current.pendingDelivery ? [current.pendingDelivery] : []), ...queued, message])
+      savePendingNow([...(current.pendingDelivery ? [current.pendingDelivery] : []), ...queued, message], false)
       return {
         ...current,
         draft: '',
@@ -529,10 +655,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     let admitted = false
     let withdrewWhileWaiting = false
     const startedAt = Date.now()
-    savePendingNow([delivery, ...(scope?.queued ?? []).filter(({ id }) => id !== message.id)])
+    savePendingNow([delivery, ...(scope?.queued ?? []).filter(({ id }) => id !== message.id)], false)
     patch(key, (current) => ({
       ...current,
-      ...(fromDraft ? { draft: '', images: undefined, queuePaused: false } : { queued: current.queued?.slice(1) }),
+      ...(fromDraft ? { draft: '', images: undefined, queuePaused: false } : {}),
+      queued: current.queued?.filter(({ id }) => id !== message.id),
       pendingDelivery: delivery,
       job: undefined,
       modelRoute: undefined,
@@ -592,7 +719,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       tasks.current.set(key, task)
       if (draftProjectId && delivery.persistenceId) {
         confirmedDeliveries.current.add(delivery.persistenceId)
-        removeBotPendingInput(window.localStorage, draftProjectId, choice, delivery.persistenceId)
+        removePendingInput(window.localStorage, role, draftProjectId, choice, delivery.persistenceId)
       }
       patch(key, (current) => ({ ...current, pendingDelivery: undefined, waitingForWorktree: false }))
       const pendingCancel = pendingCancels.current.get(key)
@@ -601,10 +728,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
       const final = await task.result
       const succeeded = final.status === 'completed' || final.status === 'idle'
-      const handled = new Set(role === 'bot' && succeeded ? final.handledInputIds : undefined)
+      const handled = new Set(succeeded ? final.handledInputIds : undefined)
       for (const inputId of handled) {
         confirmedDeliveries.current.add(inputId)
-        if (draftProjectId) removeBotPendingInput(window.localStorage, draftProjectId, choice, inputId)
+        if (draftProjectId) removePendingInput(window.localStorage, role, draftProjectId, choice, inputId)
       }
       patch(key, (current) => {
         const adopted = (current.queued ?? []).filter(({ persistenceId }) => persistenceId && handled.has(persistenceId))
@@ -614,7 +741,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         })))
         return {
           ...current, job: final, processing: false, pendingDelivery: undefined,
-          queuePaused: current.queuePaused || (role !== 'bot' && !succeeded),
+          queuePaused: role !== 'bot' && !succeeded,
           resume: final.resume ?? current.resume,
           botConversationId: final.botConversationId ?? current.botConversationId,
           error: final.status === 'failed' ? final.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed) : undefined,
@@ -638,7 +765,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         processing: false,
         waitingForWorktree: false,
         pendingDelivery: undefined,
-        queuePaused: current.queuePaused || role !== 'bot' || (!admitted && !withdrewWhileWaiting),
+        queuePaused: role !== 'bot',
       }))
     } finally {
       tasks.current.delete(key)
@@ -646,24 +773,46 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
   })
 
-  const nextMessage = scope?.queued?.[0]
-  const runningBotJobId = role === 'bot' && busy && !scope?.pendingDelivery && running ? scope?.job?.id : undefined
+  const nextMessage = (scope?.queued ?? []).find((message) => !message.deliveryUncertain)
+  const runningInputJobId = busy && !scope?.pendingDelivery && running ? scope?.job?.id : undefined
   useEffect(() => {
     const headless = window.prime?.headless
-    if (!runningBotJobId || !headless?.offerBotInput) return
-    if (inputOffers.current?.jobId !== runningBotJobId) inputOffers.current = { jobId: runningBotJobId, ids: new Set() }
-    const { ids } = inputOffers.current
+    if (!runningInputJobId || !headless?.offerBotInput) return
+    if (inputOffers.current?.jobId !== runningInputJobId) {
+      inputOffers.current = { jobId: runningInputJobId, ids: new Set(), attempts: new Map() }
+    }
+    const offers = inputOffers.current
+    const retry = (inputId: string) => {
+      offers.ids.delete(inputId)
+      const attempts = (offers.attempts.get(inputId) ?? 0) + 1
+      offers.attempts.set(inputId, attempts)
+      // The Bot attaches to a job shortly after it is published. Retry for a
+      // bounded time instead of treating the first refusal as final, which
+      // used to leave the message visible in the transcript but never sent.
+      if (attempts >= 30 || inputOffers.current?.jobId !== runningInputJobId) return
+      window.setTimeout(() => {
+        if (mounted.current && inputOffers.current?.jobId === runningInputJobId) {
+          setOfferRetryTick((tick) => tick + 1)
+        }
+      }, 1_000)
+    }
     for (const message of scope?.queued ?? []) {
       const id = message.persistenceId
-      if (!id || ids.has(id) || message.deliveryUncertain || message.images?.length || message.text.length > 4096) continue
-      ids.add(id)
-      void headless.offerBotInput(runningBotJobId, id, message.text).catch(() => false)
+      if (!id || offers.ids.has(id) || message.deliveryUncertain || message.images?.length || message.text.length > 4096) continue
+      offers.ids.add(id)
+      void headless.offerBotInput(runningInputJobId, id, message.text)
+        .then((offered) => { if (!offered) retry(id) }, () => retry(id))
     }
-  }, [runningBotJobId, scope?.queued])
+  }, [offerRetryTick, runningInputJobId, scope?.queued])
   useEffect(() => {
-    if (canDispatch && !busy && !scope?.queuePaused && scope?.supplementing === undefined && nextMessage
-      && (role !== 'bot' || !nextMessage.deliveryUncertain)) void startTurn(nextMessage)
-  }, [canDispatch, busy, key, nextMessage, role, scope?.queuePaused, scope?.supplementing, startTurn])
+    // A turn restored from disk may still be running in the host. Wait for the
+    // reconciliation to release it before dispatching queued inputs.
+    if (canDispatch && !busy && !scope?.queuePaused && !scope?.restoredJobId && nextMessage) {
+      void startTurn(nextMessage).catch((error) => {
+        if (key) setActionError({ key, message: errorMessage(error) })
+      })
+    }
+  }, [canDispatch, busy, key, nextMessage, queuedCount, scope?.queuePaused, scope?.restoredJobId, startTurn])
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
@@ -675,7 +824,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const cancel = useStableCallback(async (pausePending = true): Promise<boolean> => {
     if (!key) return false
     const task = tasks.current.get(key)
-    if (pausePending && (task || inFlight.current.has(key))) patch(key, (current) => ({ ...current, queuePaused: true }))
+    if (pausePending && role !== 'bot' && (task || inFlight.current.has(key))) patch(key, (current) => ({ ...current, queuePaused: true }))
     if (!task && inFlight.current.has(key)) {
       const existing = pendingCancels.current.get(key)
       if (existing) return existing.promise
@@ -689,65 +838,17 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     catch (error) { patch(key, (current) => ({ ...current, error: errorMessage(error) })); return false }
   })
 
-  const supportsSupplement = choice === 'omp' || choice === 'codex' || choice === 'claude'
-  const canSupplement = (message: QueuedMessage) => supportsSupplement && !message.awaitingWorkspace
-    && (choice === 'omp' || !message.images?.length)
   const sendNow = async (message: QueuedMessage) => {
-    if (role === 'bot' || !key || !canDispatch || scope?.supplementing !== undefined) return
-    const promote = (current: HeadlessBotScope): HeadlessBotScope => {
+    if (!key || !canDispatch) return
+    patch(key, (current) => {
       const queued = current.queued ?? []
       if (!queued.some(({ id }) => id === message.id)) return current
       return {
         ...current,
         queued: [{ ...message, deliveryUncertain: false }, ...queued.filter(({ id }) => id !== message.id)],
         queuePaused: false,
-        supplementError: undefined,
       }
-    }
-    const task = busy && canSupplement(message) ? tasks.current.get(key) : undefined
-    const headless = window.prime?.headless
-    if (!task || !headless?.steer) {
-      patch(key, promote)
-      return
-    }
-    patch(key, (current) => ({ ...current, supplementing: message.id, supplementError: undefined }))
-    let attempted = false
-    try {
-      const images = message.images?.length ? await Promise.all(message.images.map(({ file }) => readPromptImage(file))) : undefined
-      const args = images ? [task.id, message.text, images] as const : [task.id, message.text] as const
-      if (images && new TextEncoder().encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, channel: 'headless:steer', args })).byteLength >= 2 * 1024 * 1024) {
-        throw new Error(t('composer.attachment.tooLarge'))
-      }
-      savePendingNow((scope?.queued ?? []).map((candidate) => candidate.id === message.id
-        ? { ...candidate, deliveryUncertain: true } : candidate))
-      patch(key, (current) => ({ ...current, queued: current.queued?.map((candidate) => candidate.id === message.id
-        ? { ...candidate, deliveryUncertain: true } : candidate) }))
-      attempted = true
-      const accepted = images ? await headless.steer(task.id, message.text, images) : await headless.steer(task.id, message.text)
-      patch(key, (current) => {
-        const settled = { ...current, supplementing: undefined }
-        if (!accepted) return { ...promote(settled), queuePaused: current.queuePaused }
-        if (message.persistenceId) confirmedDeliveries.current.add(message.persistenceId)
-        const messages = [...current.messages]
-        const reply = messages.at(-1)
-        const continueReply = current.processing && reply?.role === 'assistant'
-        if (continueReply) {
-          if (reply.text || reply.activities?.length) messages[messages.length - 1] = { ...reply, splitJobId: task.id }
-          else messages.pop()
-        }
-        messages.push({ role: 'user', text: message.text, images: message.images })
-        if (continueReply) messages.push({
-          role: 'assistant', text: '',
-          continuedFrom: {
-            textEnd: Math.max(reply.continuedFrom?.textEnd ?? 0, (current.job?.textStartOffset ?? 0) + (current.job?.text.length ?? 0)),
-            activityIds: new Set([...(reply.continuedFrom?.activityIds ?? []), ...(reply.activities?.map(({ id }) => id) ?? [])]),
-          },
-        })
-        return { ...settled, messages, queued: current.queued?.filter(({ id }) => id !== message.id) }
-      })
-    } catch (error) {
-      patch(key, (current) => ({ ...current, supplementing: undefined, queuePaused: attempted || current.queuePaused, supplementError: errorMessage(error) }))
-    }
+    })
   }
 
   useImperativeHandle(forwardedRef, () => ({ cancel }), [cancel])
@@ -757,7 +858,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   useEffect(() => { if (resume) reportResume(resume) }, [resume, reportResume])
 
   const pendingMessage = !busy && nextMessage?.awaitingWorkspace ? nextMessage : undefined
-  const queuedMessages = role === 'bot' ? undefined : pendingMessage ? scope?.queued?.slice(1) : scope?.queued
+  const queuedMessages = role === 'bot' ? undefined
+    : pendingMessage ? scope?.queued?.filter(({ id }) => id !== pendingMessage.id) : scope?.queued
   const historyLength = scope?.messages.length ?? 0
   const displayedMessages = useMemo<HeadlessBotMessage[]>(() => {
     const messages = scope?.messages ?? []
@@ -915,8 +1017,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         : showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot')
           ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
     </div>
-    {role === 'bot' && recoveryCandidates.length && !busy && !scope?.messages.length && !scope?.queued?.length && !scope?.draft.trim()
-      ? <section className="headless-bot-workspace__queue composer-queue" aria-label={locale === 'zh-CN' ? '可取回的 Bot 输入' : 'Recoverable Bot input'}>
+    {recoveryCandidates.length && !busy && !scope?.queued?.length && !scope?.draft.trim()
+      && (role !== 'bot' || !scope?.messages.length)
+      ? <section className="headless-bot-workspace__queue composer-queue" aria-label={role === 'bot'
+        ? (locale === 'zh-CN' ? '可取回的 Bot 输入' : 'Recoverable Bot input')
+        : (locale === 'zh-CN' ? '可取回的待处理输入' : 'Recoverable pending input')}>
         <div className="composer-queue__header">{locale === 'zh-CN' ? '发现同项目、同智能体的待处理输入' : 'Pending input from this project and agent'}</div>
         <ol className="composer-queue__list scroll-area">
           {recoveryCandidates.map((candidate) => <li key={candidate.key} className="composer-queue__item">
@@ -927,14 +1032,23 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
               </small> : null}
             </span>
             <button type="button" className="button button--compact"
-              aria-label={`${locale === 'zh-CN' ? '取回待处理的 Bot 输入' : 'Recover pending Bot input'}: ${candidate.entries[0]?.text ?? ''}`}
+              aria-label={`${role === 'bot'
+                ? (locale === 'zh-CN' ? '取回待处理的 Bot 输入' : 'Recover pending Bot input')
+                : (locale === 'zh-CN' ? '取回待处理输入' : 'Recover pending input')}: ${candidate.entries[0]?.text ?? ''}`}
               onClick={() => recoverPendingInput(candidate)}>{locale === 'zh-CN' ? '取回' : 'Recover'}</button>
+            <IconButton size="small" label={`${locale === 'zh-CN' ? '忽略待处理输入' : 'Dismiss pending input'}: ${candidate.entries[0]?.text ?? ''}`}
+              onClick={() => dismissRecoveryCandidate(candidate)}><X size={12} /></IconButton>
           </li>)}
         </ol>
       </section> : null}
+    {scope?.queuePaused && queuedCount > 0 ? <div className="headless-bot-workspace__queue-paused" role="status">
+      <span>{locale === 'zh-CN' ? '队列已暂停，待你确认后继续发送。' : 'The queue is paused. Resume when you are ready to send.'}</span>
+      <button type="button" className="button button--compact" disabled={!canDispatch || busy} onClick={() => {
+        if (key) patch(key, (current) => ({ ...current, queuePaused: false }))
+      }}>{locale === 'zh-CN' ? '继续发送' : 'Resume queue'}</button>
+    </div> : null}
     {queuedMessages?.length ? <section className="headless-bot-workspace__queue composer-queue" aria-label={t('composer.queue.title')}>
       <div className="composer-queue__header" aria-live="polite">{t('composer.queue.title')} · {queuedMessages.length}</div>
-      {scope?.supplementError ? <p className="headless-bot-workspace__error" role="alert">{scope.supplementError}</p> : null}
       <ol className="composer-queue__list scroll-area">
         {queuedMessages.map((message) => <li key={message.id} className="composer-queue__item">
           <span className="composer-queue__text" title={message.text}>
@@ -946,18 +1060,23 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
                 : ''}
             </small> : null}
           </span>
-          <button type="button" className="button button--compact" disabled={!canDispatch || scope?.supplementing !== undefined}
+          <button type="button" className="button button--compact" disabled={!canDispatch}
             aria-label={t('composer.queue.sendNowAria', { text: message.text })}
-            title={busy ? t(canSupplement(message) ? 'headlessBot.supplementHint' : 'headlessBot.sendNextHint') : t('headlessBot.sendNow')}
-            onClick={() => void sendNow(message)}>{t(busy && !canSupplement(message) ? 'headlessBot.sendNext' : 'headlessBot.sendNow')}</button>
-          {message.awaitingWorkspace || message.images?.length ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
+            title={busy ? t('headlessBot.sendNextHint') : t('headlessBot.sendNow')}
+            onClick={() => void sendNow(message)}>{t(busy ? 'headlessBot.sendNext' : 'headlessBot.sendNow')}</button>
+          <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
             if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== message.id) }))
-          }}><X size={12} /></IconButton> : null}
+          }}><X size={12} /></IconButton>
         </li>)}
       </ol>
     </section> : null}
     <form className="headless-bot-workspace__composer" onSubmit={submit}>
       {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t('headlessBot.waitingForWorktree')}</p> : null}
+      {scope?.restoredJobId ? <p className="headless-bot-workspace__hint" role="status">
+        {locale === 'zh-CN'
+          ? '上一次任务仍在运行，队列将在它结束后继续发送。'
+          : 'The previous turn is still running. Queued input will continue when it finishes.'}
+      </p> : null}
       {actionError?.key === key && actionError ? <p className="headless-bot-workspace__error" role="alert">{actionError.message}</p> : null}
       {scope?.error && scope.error !== CLAUDE_TURN_TIMEOUT_MESSAGE ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}
       {preparationError ? <p className="headless-bot-workspace__error" role="alert">{preparationError}</p> : null}

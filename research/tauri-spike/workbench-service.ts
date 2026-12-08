@@ -32,7 +32,7 @@ import type { CodingCliLaunchObserver } from './coding/types'
 import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { HeadlessService, parseCodexReasoningEffort } from './headless-service'
-import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage } from './headless-history'
+import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
 import { reconcileTerminalRestores } from './terminal-restore'
@@ -210,6 +210,16 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 declare const AIO_BOT_SKILL_TEXT: string
 declare const AIO_OMP_MODEL_SWITCH_EXTENSION: string
 const BOT_SYSTEM_PROMPT = 'You are the AIO Bot for this workspace. Follow the bundled skill below.\n' + AIO_BOT_SKILL_TEXT
+const FOLLOW_UP_SYSTEM_PROMPT = `${AIO_FOLLOW_UP_INTRO} AIO may deliver follow-up user inputs while you are working.
+
+Before starting work, after lengthy operations, and before your final reply, run the AIO input command with the shell syntax for this environment:
+  Bash: "$AIO_BOT_NODE" "$AIO_BOT_CLI" input-list --json
+  PowerShell: & $env:AIO_BOT_NODE $env:AIO_BOT_CLI input-list --json
+
+For each returned input, decide from the user's intent:
+- If it clarifies, corrects, or extends the current request, incorporate it into the current work and run input-handled <id> --json with the same shell syntax only after the work addresses it.
+- If it is independent or its relationship is unclear, run input-next-turn <id> --json with the same shell syntax and finish the current request. If this turn completes successfully, AIO starts another turn for it automatically.
+Never replace an unfinished request with a later input. If this turn fails or is interrupted, unhandled inputs stay queued for the user. If the input command is unavailable, continue the current request; AIO will start anything not handled as the next turn after a successful turn.`
 
 async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown, entry?: SavedTerminalRestore, restoring = false, model?: string): Promise<TerminalProgram> {
   if (!isTerminalAgent(agent)) throw new TypeError('Invalid terminal agent')
@@ -1274,12 +1284,12 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     maxActiveJobs: () => store.getSettings().headlessMaxActiveJobs,
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => id === 'grok-build' ? grokBuild.requireReady() : codingPlugins.requireReady(id),
-    startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable, codexReasoningEffort) => {
+    startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable, codexReasoningEffort, role) => {
       return coding.send(
         { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
         onAdmitted,
         executable,
-        { environment, role: environment ? 'bot' : undefined, codexReasoningEffort,
+        { environment, role, codexReasoningEffort,
           ...(pluginId === 'pi' ? { run: runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
             await grokBuild.requireReady()
             return grokBuild.provider.run(turn)
@@ -1305,7 +1315,19 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         systemPrompt: BOT_SYSTEM_PROMPT,
       }
     },
+    prepareFollowUp: async (cwd, projectId, conversationId, inputHandled) => {
+      const inbox = await context.botControl?.prepare(
+        cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, undefined, { inputsOnly: true },
+      )
+      if (!inbox) throw new Error('Headless follow-up input is unavailable')
+      return {
+        id: inbox.id,
+        environment: { ...inbox.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
+        systemPrompt: FOLLOW_UP_SYSTEM_PROMPT,
+      }
+    },
     closeBot: (id) => context.botControl?.close(id) ?? Promise.resolve(),
+    diagnostic: (message) => diagnostic(message),
     publish: (job: HeadlessJob) => {
       if (job.status === 'idle' && job.role === 'bot' && job.projectId) {
         const projectId = job.projectId

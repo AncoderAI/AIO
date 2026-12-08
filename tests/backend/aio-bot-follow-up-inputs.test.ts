@@ -81,6 +81,22 @@ it('rejects an input checkpoint when the Bot closes during the snapshot', async 
   }
 })
 
+it('limits an ordinary follow-up token to reading and deciding inputs', async () => {
+  const control = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn() })
+  try {
+    const { id, env } = await control.prepare(process.cwd(), 'project', 'conversation-owner', vi.fn(), undefined, { inputsOnly: true })
+    expect(env.AIO_BOT_CONVERSATION_ID).toBeUndefined()
+    expect(control.offerInput(id, 'input-a', 'A requirement')).toBe(true)
+    expect(JSON.parse(await runBotCli(['input-list', '--json'], env))).toEqual({
+      inputs: [{ id: 'input-a', text: 'A requirement' }],
+    })
+    await runBotCli(['input-next-turn', 'input-a', '--json'], env)
+    await expect(runBotCli(['agent-list', '--json'], env)).rejects.toThrow(/only manage follow-up inputs/)
+    await expect(runBotCli(['task-list', '--json'], env)).rejects.toThrow(/only manage follow-up inputs/)
+    await expect(runBotCli(['events', '--json'], env)).rejects.toThrow(/only manage follow-up inputs/)
+  } finally { await control.stop() }
+})
+
 it('lets only the running Bot decide which submitted inputs it has handled', async () => {
   const control = new BotControlService({ create: vi.fn(), submit: vi.fn(), kill: vi.fn() })
   let botEnv: Record<string, string> = {}

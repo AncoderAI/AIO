@@ -97,7 +97,6 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     () => window.prime?.grokBuild?.listModels?.() ?? Promise.resolve([]))
   const codexCatalog = useModelCatalog('aio.codex.models.v1', cwd,
     (projectRoot) => window.prime?.headless?.listCodexModels?.(projectRoot) ?? Promise.resolve([]))
-  const sequence = useRef(0)
   const preparations = useRef(new Map<string, TabPreparation>())
   const workspaceRefs = useRef(new Map<string, HeadlessBotWorkspaceHandle>())
   const activeTabRef = useRef<HTMLButtonElement>(null)
@@ -165,7 +164,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     if (!projectId || !cwd) return
     if (provider === 'grok-build' && !grokBuildReady) return
     const key = scopeKey(projectId, cwd)!
-    const id = `${provider}-${role ?? 'ordinary'}-${++sequence.current}`
+    // Tab ids also scope persisted pending input. A random id prevents a new
+    // tab from inheriting a stale queue left by an earlier AIO run.
+    const id = crypto.randomUUID()
     const preparing = !nonGitProject && provider !== 'grok-build'
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }

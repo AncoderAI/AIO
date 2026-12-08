@@ -277,7 +277,7 @@ export class CodingCliService {
       pluginId: session.provider,
       ...(session.role ? { role: session.role } : {}),
       ...(session.role === 'bot' && aioBotConversationId(prompt) ? { botConversationId: aioBotConversationId(prompt) } : {}),
-      title: summarizeCodingTask(session.role === 'bot' ? visibleHeadlessPrompt(prompt) : prompt) || 'Conversation',
+      title: summarizeCodingTask(visibleHeadlessPrompt(prompt)) || 'Conversation',
       updatedAt: session.updatedAt ?? this.historyFileUpdatedAt,
       ...(session.nativeId ? { resume: session.id } : {}),
     }
@@ -299,7 +299,7 @@ export class CodingCliService {
       ...this.historySummary(projectId, session),
       ...paginateHeadlessMessages(session.messages.map(({ role, text, timestamp, durationMs, activities }) => ({
         role,
-        text: session.role === 'bot' && role === 'user' ? visibleHeadlessPrompt(text) : text,
+        text: role === 'user' ? visibleHeadlessPrompt(text) : text,
         ...(timestamp !== undefined ? { timestamp } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(activities?.length ? { activities: activities.map((activity) => ({ ...activity })) } : {}),
