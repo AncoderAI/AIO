@@ -49,6 +49,14 @@ interface ActiveTurn {
    * must not each demand a separate result.
    */
   queuedSteers: number
+  /**
+   * Root tool calls that have not produced a tool result yet. Claude Code's
+   * stream-json reader drops user frames that arrive while one of these is
+   * executing, so appended inputs must wait until the root result.
+   */
+  pendingTools: Set<string>
+  /** Appended inputs held back while a root tool is running. */
+  bufferedSteers: string[]
   resolve(receipt: CodingReceipt): void
   reject(error: Error): void
 }
@@ -325,7 +333,8 @@ class ClaudeConnection {
     turn.onProgress?.('waiting')
     const completion = new Promise<CodingReceipt>((resolveReceipt, reject) => {
       this.current = {
-        turn, output: new ClaudeText(turn.onDelta), tools: new Map(), resultError: '', resultFailed: false, outstandingTurns: 1, queuedSteers: 0,
+        turn, output: new ClaudeText(turn.onDelta), tools: new Map(), resultError: '', resultFailed: false,
+        outstandingTurns: 1, queuedSteers: 0, pendingTools: new Set(), bufferedSteers: [],
         resolve: resolveReceipt, reject,
       }
     })
@@ -352,6 +361,17 @@ class ClaudeConnection {
     active.queuedSteers += 1
     // The CLI may already be idle between turns when an appended input lands.
     if (active.outstandingTurns <= 0) active.outstandingTurns = 1
+    // While a root tool runs, the stream-json reader silently drops user
+    // frames. Hold the input and write it immediately after the root result,
+    // which starts the same coalesced follow-up turn the caller expects.
+    if (active.pendingTools.size > 0) {
+      active.bufferedSteers.push(prompt)
+      return Promise.resolve(true)
+    }
+    return this.writeSteer(active, prompt)
+  }
+
+  private writeSteer(active: ActiveTurn, prompt: string): Promise<boolean> {
     const frame = {
       type: 'user', uuid: randomUUID(), session_id: this._sessionId ?? active.turn.nativeId ?? '',
       parent_tool_use_id: null,
@@ -428,7 +448,10 @@ class ClaudeConnection {
     if (message.type === 'assistant') {
       active.output.snapshot(typeof message.uuid === 'string' ? message.uuid : undefined, textBlocks(message))
     }
-    if (message.type === 'assistant' || message.type === 'user') this.publishTools(active, message)
+    if (message.type === 'assistant' || message.type === 'user') {
+      this.trackTools(active, message)
+      this.publishTools(active, message)
+    }
     if (message.type !== 'result') return
     active.resultFailed = message.is_error === true || message.subtype !== 'success'
     active.resultText = typeof message.result === 'string' ? message.result : ''
@@ -444,11 +467,27 @@ class ClaudeConnection {
     // Any appended inputs accepted before this result belong to one coalesced
     // follow-up turn, no matter how many stdin frames the caller wrote.
     if (active.queuedSteers > 0) {
+      const buffered = active.bufferedSteers.splice(0)
       active.queuedSteers = 0
       active.outstandingTurns = 1
+      // Writing right after the root result starts a fresh turn, which is the
+      // only safe delivery point for inputs accepted during a tool call.
+      for (const text of buffered) void this.writeSteer(active, text)
       return
     }
     this.complete(active)
+  }
+
+  private trackTools(active: ActiveTurn, message: ClaudeMessage): void {
+    if (!Array.isArray(message.message?.content)) return
+    for (const block of message.message.content) {
+      if (!isRecord(block)) continue
+      if (message.type === 'assistant' && block.type === 'tool_use' && typeof block.id === 'string') {
+        active.pendingTools.add(block.id)
+      } else if (message.type === 'user' && block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+        active.pendingTools.delete(block.tool_use_id)
+      }
+    }
   }
 
   private publishTools(active: ActiveTurn, message: ClaudeMessage): void {

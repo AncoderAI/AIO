@@ -264,3 +264,126 @@ npx vitest run \
 
 - live 对比用例默认跳过，避免 CI 依赖本机 CLI 与 PTY；需要在有 `claude` / `omp` 的环境显式开启。
 - 原生 steer 的覆盖范围取决于各 provider 的能力：OMP RPC、Claude stream-json、Codex `turn/steer`、Grok-build `steer`；不支持的 provider 自动走 inbox。
+
+## 补充：更复杂的三组对比用例（2026-12-08 追加）
+
+在基础用例之上，又增加了三组更接近真实使用方式的对比：
+
+1. **多阶段 steering**：第一轮响应被挂起时输入第一条追加，第一轮结束后再输入第二条追加，验证两条输入是否按阶段进入后续 turn。
+2. **工具执行期间 steering**：模型发起真实 `Bash` 工具调用（`sleep 3`），在工具执行期间输入追加内容，验证追加内容最终是否送达并被执行。
+3. **确定性缓冲回归**：用 mock `spawn` 固定复现“工具执行期间追加输入”的帧序列，保护修复不被回退。
+
+### 执行过程数据
+
+以下数据由测试内的 loopback fixture 记录，包含请求顺序、请求类型、是否携带 marker、`model`、`max_tokens`、`tools` 数量与 `system` 前 80 字符。`toolsCount` 用来区分真实对话 turn 与终端自动发起的辅助请求（标题/摘要等）。
+
+#### Claude Code：多阶段
+
+```text
+terminal  capture kind=task    tools=0  hasSteer1=false hasSteer2=false   (辅助请求)
+terminal  capture kind=task    tools=2  hasSteer1=false hasSteer2=false   (真实第 1 轮)
+terminal  capture kind=phase2  tools=0  hasSteer1=true  hasSteer2=false   (辅助请求)
+terminal  capture kind=phase2  tools=2  hasSteer1=true  hasSteer2=false   (真实第 2 轮)
+terminal  capture kind=phase3  tools=0  hasSteer1=false hasSteer2=true    (辅助请求)
+terminal  capture kind=phase3  tools=2  hasSteer1=true  hasSteer2=true    (真实第 3 轮)
+headless  capture kind=task    tools=8  hasSteer1=false hasSteer2=false
+headless  capture kind=phase2  tools=8  hasSteer1=true  hasSteer2=false
+headless  capture kind=phase3  tools=8  hasSteer1=true  hasSteer2=true
+```
+
+结论：
+
+- 终端真实 turn 序列为 `task → phase2(含 steer1) → phase3(含 steer1+steer2)`；无头路径完全相同。
+- 终端每条用户消息会额外产生一个 `tools=0` 的辅助请求（同一模型、同一 `system` 前缀），这是数量差异的来源，不参与 steering。
+- 两侧都看到 `PHASE3-STREAM`，两次 steer 都返回 `true`。
+
+#### Claude Code：工具执行期间
+
+```text
+terminal  capture kind=task       tools=2  hasSteer=false hasToolResult=false
+terminal  capture kind=post-tool  tools=2  hasSteer=true  hasToolResult=true
+headless  capture kind=task       tools=8  hasSteer=false hasToolResult=false
+headless  capture kind=post-tool  tools=8  hasSteer=false hasToolResult=true
+headless  capture kind=steer      tools=8  hasSteer=true  hasToolResult=true
+```
+
+结果：
+
+```json
+{"terminalInPostTool":true,"headlessInPostTool":false}
+```
+
+- 终端会把工具执行期间输入的文本合并进 **工具结果之后的同一个请求**。
+- Claude Code 的 stream-json 通道会静默丢弃工具执行期间写入的 user frame。专项探针（真实 CLI + loopback SSE）显示：
+  - 在 `Bash sleep 3` 执行中（约 1.7s）写入的 frame，既没有出现在 post-tool 请求里，也没有出现在其后的任何 turn；
+  - 在 root `result` 之后写入的 frame 会立即开启 follow-up turn；
+  - 在 post-tool 响应流进行中写入的 frame 会被处理；
+  - 在 tool_result 事件时写入的 frame 会被处理。
+- 因此 AIO 采用缓冲策略：`pendingTools.size > 0` 时把 steer 放进 `bufferedSteers`，root `result` 到达后立即冲刷，作为一个合并的 follow-up turn 重新送入。输入不会丢失，最终答案仍为 `TOOL-STEER-FINAL`，只是投递点从“post-tool 请求”变为“post-tool 之后的独立 turn”。
+- 确定性用例 `buffers appended input while a root tool runs and flushes it after the result` 断言：
+  - 工具执行期间 `steer()` 返回 `true`，但 50ms 内第二帧尚未写入 stdin；
+  - 释放工具后 receipt 为 `tool answer\n\nsteer answer`；
+  - stdin 帧顺序为 `['initial request', 'during tool']`。
+
+#### OMP：三组用例
+
+```text
+baseline   terminal requests=4  headless requests=3
+multiphase terminal: task=true phase2=true phase3=true steer1InPhase2=true steer2InPhase3=true
+           headless: task=true phase2=true phase3=true steer1InPhase2=true steer2InPhase3=true
+tool       {"terminalInPostTool":true,"headlessInPostTool":true}
+```
+
+结论：
+
+- 基础追加、多阶段追加、工具执行期间追加三种场景，OMP 终端与 OMP RPC 无头路径的投递语义一致。
+- 工具执行期间的追加输入在两侧都会进入 post-tool 请求，没有 Claude stream-json 的丢弃问题。
+
+### 差异汇总（补充）
+
+| 场景 | Claude Code 终端 | Claude Code stream-json（AIO） | OMP 终端 | OMP RPC（AIO） |
+|---|---|---|---|---|
+| 响应进行中追加 | 本地排队，当前轮结束后合并送入 | 同左 | 同左 | 同左 |
+| 多阶段追加 | steer1 进入下一轮，steer2 进入再下一轮 | 相同 | 相同 | 相同 |
+| 工具执行期间追加 | 合并进 post-tool 请求 | 原 frame 会被静默丢弃；AIO 缓冲后作为 post-tool 之后的合并 turn 送入 | 合并进 post-tool 请求 | 相同 |
+| 输入是否丢失 | 否 | 修复前会丢失，修复后不会 | 否 | 否 |
+| 最终答案 | `TOOL-STEER-FINAL` | `TOOL-STEER-FINAL` | `TOOL-STEER-FINAL` | `TOOL-STEER-FINAL` |
+
+也就是说：
+
+- **Claude Code 的真实差异在投递点，不在最终结果**。终端能“就地”并入 post-tool 请求；stream-json 协议没有这个能力，AIO 只能安全地延后到下一个合并 turn。
+- **OMP 没有差异**，三种场景均与终端一致。
+
+### 本轮验证
+
+- Claude live：`3 passed`，约 70s。
+- OMP live：`3 passed`，约 47s。
+- `tests/backend/claude-coding-stream-json.test.ts`：`7 passed`。
+- `tests/frontend/headless-bot-workspace.test.tsx`：`51 passed`。
+- 类型检查：`tsconfig.node.json`、`tsconfig.web.json`、`tsconfig.tests.json`、`tsconfig.scripts.json` 全部通过。
+- Biome 对改动文件：exit 0（1 条既有 warning、37 条 style info，无 error）。
+
+### 本轮改动（未提交）
+
+```text
+ M research/tauri-spike/cli-plugins/claude/coding.ts
+ M tests/backend/claude-coding-stream-json.test.ts
+ M tests/backend/aio-steering-terminal-comparison-live.test.ts
+ M tests/backend/aio-steering-terminal-comparison-omp-live.test.ts
+ M docs/record/2026-12-08-steering-terminal-comparison.md
+ M docs/user/2026-12-08-steering-terminal-comparison.md
+```
+
+`coding.ts` 的核心变化：`ActiveTurn` 增加 `pendingTools: Set<string>` 与 `bufferedSteers: string[]`；从 assistant `tool_use` / user `tool_result` 帧维护未完成的 root 工具集合；工具未结束时 steer 只入缓冲，root `result` 后用 `writeSteer` 冲刷。
+
+### 复现命令（补充）
+
+```bash
+# Claude 三组 live 对比
+AIO_RUN_STEERING_COMPARISON=1 npx vitest run \
+  tests/backend/aio-steering-terminal-comparison-live.test.ts --disableConsoleIntercept
+
+# OMP 三组 live 对比
+AIO_RUN_STEERING_COMPARISON=1 npx vitest run \
+  tests/backend/aio-steering-terminal-comparison-omp-live.test.ts --disableConsoleIntercept
+```
