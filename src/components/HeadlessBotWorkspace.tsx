@@ -1002,6 +1002,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         if (isUser && date) { previousUserDate = date.toDateString(); previousUserTime = time }
         const pendingInput = index >= historyLength ? scope?.queued?.[index - historyLength] : undefined
         const isPending = Boolean(pendingInput)
+        const canDeletePending = isPending && (role !== 'bot' || !busy)
         const editingAllowed = !isPending && isUser && Boolean(key && canSend && (message.text || message.images?.length))
         return <article className={`headless-bot-message is-${message.role}`} key={`${key}:${message.role}:${index}`}>
         {showDate && date ? <time className="headless-message-date" dateTime={date.toISOString()}>
@@ -1033,7 +1034,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
               : `${message.textStartOffset.toLocaleString(locale)} earlier characters were removed from the live view while the task continues.`}
           </small> : null}
           <AssistantReply message={message} streaming={running && index === historyLength - 1} onOpenFileLink={openFileLink} />
-        </> : <p>{message.text}</p>}
+        </> : isPending ? <div className="headless-bot-message__pending">
+          <p>{message.text}</p>
+          {canDeletePending ? <IconButton className="headless-bot-message__delete" size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
+            if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== pendingInput?.id) }))
+          }}><X size={12} /></IconButton> : null}
+        </div> : <p>{message.text}</p>}
         {isPending && preparing && index === historyLength ? <small role="status">{locale === 'zh-CN' ? '正在准备工作目录…' : 'Preparing working directory…'}</small> : null}
         {pendingInput?.deliveryUncertain ? <>
           <small role="status">
@@ -1048,9 +1054,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
               ? (locale === 'zh-CN' ? '仅重新发送文字' : 'Retry text only')
               : (locale === 'zh-CN' ? '重试发送' : 'Retry sending')}</button>
         </> : null}
-        {isPending && (role !== 'bot' || !busy) ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
-          if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== pendingInput?.id) }))
-        }}><X size={12} /></IconButton> : (isUser || !busy || index < displayedMessages.length - 1) ? <HeadlessMessageActions
+        {canDeletePending ? null : (isUser || !busy || index < displayedMessages.length - 1) ? <HeadlessMessageActions
           role={message.role} text={message.text} timestamp={time}
           onError={(error) => { if (key) setActionError({ key, message: errorMessage(error) }) }}
           onEdit={editingAllowed && key ? () => setEditing({ key, index, text: message.text }) : undefined}
