@@ -68,7 +68,6 @@ interface QueuedMessage {
   text: string
   images?: DraftImage[]
   attachmentNames?: string[]
-  awaitingWorkspace?: boolean
   submittedAt?: number
   deliveryUncertain?: boolean
   /** Accepted by the running provider's native steering channel. */
@@ -508,6 +507,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       setActionError({ key, message: pendingSaveErrorMessage })
       return
     }
+    followMessages.current = true
+    setHistoryPage(undefined)
     patch(key, (current) => ({
       ...current,
       ...(resume && !current.resume ? { resume } : {}),
@@ -626,6 +627,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (!key || !canSubmit) return
+    // Sending always returns to the live edge so the new input is visible even
+    // when the user was browsing older history.
+    followMessages.current = true
+    setHistoryPage(undefined)
     const id = ++queueSequence.current
     if (hasDraft) {
       onMessageAccepted?.()
@@ -641,7 +646,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       const text = current.draft.trim() || (images?.length ? t('composer.images.describe') : '')
       if (!text) return { ...current, queuePaused: false }
       const queued = current.queued ?? []
-      const message = { id, persistenceId: crypto.randomUUID(), text, images, awaitingWorkspace: preparing, submittedAt }
+      const message = { id, persistenceId: crypto.randomUUID(), text, images, submittedAt }
       savePendingNow([...(current.pendingDelivery ? [current.pendingDelivery] : []), ...queued, message], false)
       return {
         ...current,
@@ -920,17 +925,17 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const resume = scope?.resume
   useEffect(() => { if (resume) reportResume(resume) }, [resume, reportResume])
 
-  const pendingMessage = !busy && nextMessage?.awaitingWorkspace ? nextMessage : undefined
-  const queuedMessages = role === 'bot' ? undefined
-    : pendingMessage ? scope?.queued?.filter(({ id }) => id !== pendingMessage.id) : scope?.queued
   const historyLength = scope?.messages.length ?? 0
+  // Keep every queued follow-up in the transcript as a pending user message.
+  // A separate queue banner duplicates the same text and hides it from the
+  // conversation the user is reading.
   const displayedMessages = useMemo<HeadlessBotMessage[]>(() => {
     const messages = scope?.messages ?? []
-    const pending = role === 'bot' ? scope?.queued : pendingMessage ? [pendingMessage] : undefined
-    return pending?.length ? [...messages, ...pending.map((message): HeadlessBotMessage => ({
+    const queued = scope?.queued ?? []
+    return queued.length ? [...messages, ...queued.map((message): HeadlessBotMessage => ({
       role: 'user', text: message.text, images: message.images, timestamp: message.submittedAt,
     }))] : messages
-  }, [pendingMessage, role, scope?.messages, scope?.queued])
+  }, [scope?.messages, scope?.queued])
   const pageSize = 12
   const [historyPage, setHistoryPage] = useState<{ key: typeof key; end: number }>()
   const pageEnd = historyPage?.key === key && historyPage
@@ -995,8 +1000,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         const showDate = isUser && date && (previousUserDate !== date.toDateString()
           || (previousUserTime !== undefined && date.getTime() - previousUserTime >= 30 * 60_000))
         if (isUser && date) { previousUserDate = date.toDateString(); previousUserTime = time }
-        const pendingInput = role === 'bot' ? scope?.queued?.[index - historyLength]
-          : index >= historyLength ? pendingMessage : undefined
+        const pendingInput = index >= historyLength ? scope?.queued?.[index - historyLength] : undefined
         const isPending = Boolean(pendingInput)
         const editingAllowed = !isPending && isUser && Boolean(key && canSend && (message.text || message.images?.length))
         return <article className={`headless-bot-message is-${message.role}`} key={`${key}:${message.role}:${index}`}>
@@ -1030,26 +1034,22 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           </small> : null}
           <AssistantReply message={message} streaming={running && index === historyLength - 1} onOpenFileLink={openFileLink} />
         </> : <p>{message.text}</p>}
-        {isPending && preparing ? <small role="status">{locale === 'zh-CN' ? '正在准备工作目录…' : 'Preparing working directory…'}</small> : null}
-        {role === 'bot' && pendingInput?.steered ? <small role="status">
-          {locale === 'zh-CN' ? '已并入当前轮，正在处理。' : 'Sent into the current turn.'}
-        </small> : null}
-        {role === 'bot' && pendingInput?.deliveryUncertain ? <>
-          <small role="status">{locale === 'zh-CN' ? '需要确认投递状态' : 'Delivery needs confirmation'}</small>
+        {isPending && preparing && index === historyLength ? <small role="status">{locale === 'zh-CN' ? '正在准备工作目录…' : 'Preparing working directory…'}</small> : null}
+        {pendingInput?.deliveryUncertain ? <>
+          <small role="status">
+            {locale === 'zh-CN' ? '需要确认投递状态，请核对后再发送。' : 'Delivery needs confirmation. Verify before sending again.'}
+          </small>
           {pendingInput.attachmentNames?.length && !pendingInput.images?.length ? <small>
             {locale === 'zh-CN' ? '请重新添加附件' : 'Reattach files'} · {pendingInput.attachmentNames.join(', ')}
           </small> : null}
-          <button type="button" className="button button--compact" disabled={!canDispatch} onClick={() => {
-            if (key) patch(key, (current) => ({
-              ...current, queuePaused: false, queued: current.queued?.map((entry) =>
-                entry.id === pendingInput.id ? { ...entry, deliveryUncertain: false } : entry),
-            }))
-          }}>{pendingInput.attachmentNames?.length && !pendingInput.images?.length
+          <button type="button" className="button button--compact" disabled={!canDispatch}
+            aria-label={locale === 'zh-CN' ? `重试发送：${pendingInput.text}` : `Retry sending: ${pendingInput.text}`}
+            onClick={() => retryUncertain(pendingInput)}>{pendingInput.attachmentNames?.length && !pendingInput.images?.length
               ? (locale === 'zh-CN' ? '仅重新发送文字' : 'Retry text only')
               : (locale === 'zh-CN' ? '重试发送' : 'Retry sending')}</button>
         </> : null}
         {isPending && (role !== 'bot' || !busy) ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
-          if (key) patch(key, (current) => ({ ...current, queuePaused: false, queued: current.queued?.filter(({ id }) => id !== pendingInput?.id) }))
+          if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== pendingInput?.id) }))
         }}><X size={12} /></IconButton> : (isUser || !busy || index < displayedMessages.length - 1) ? <HeadlessMessageActions
           role={message.role} text={message.text} timestamp={time}
           onError={(error) => { if (key) setActionError({ key, message: errorMessage(error) }) }}
@@ -1113,31 +1113,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         if (key) patch(key, (current) => ({ ...current, queuePaused: false }))
       }}>{locale === 'zh-CN' ? '继续发送' : 'Resume queue'}</button>
     </div> : null}
-    {queuedMessages?.length ? <section className="headless-bot-workspace__queue composer-queue" aria-label={t('composer.queue.title')}>
-      <div className="composer-queue__header" aria-live="polite">{t('composer.queue.title')} · {queuedMessages.length}</div>
-      <ol className="composer-queue__list scroll-area">
-        {queuedMessages.map((message) => <li key={message.id} className="composer-queue__item">
-          <span className="composer-queue__text" title={message.text}>
-            {message.text}
-            {message.steered ? <small>
-              {locale === 'zh-CN' ? ' 已并入当前轮，正在处理。' : ' Sent into the current turn.'}
-            </small> : null}
-            {message.deliveryUncertain ? <small>
-              {locale === 'zh-CN' ? '投递状态未确认，请核对后再发送。' : ' Delivery is unconfirmed. Verify before sending again.'}
-              {message.attachmentNames?.length
-                ? ` ${locale === 'zh-CN' ? '附件需重新添加' : 'Reattach files'}: ${message.attachmentNames.join(', ')}`
-                : ''}
-            </small> : null}
-          </span>
-          {message.deliveryUncertain ? <button type="button" className="button button--compact" disabled={!canDispatch}
-            aria-label={locale === 'zh-CN' ? `重试发送：${message.text}` : `Retry sending: ${message.text}`}
-            onClick={() => retryUncertain(message)}>{locale === 'zh-CN' ? '重试发送' : 'Retry sending'}</button> : null}
-          <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
-            if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== message.id) }))
-          }}><X size={12} /></IconButton>
-        </li>)}
-      </ol>
-    </section> : null}
     <form className="headless-bot-workspace__composer" onSubmit={submit}>
       {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t('headlessBot.waitingForWorktree')}</p> : null}
       {scope?.restoredJobId ? <p className="headless-bot-workspace__hint" role="status">

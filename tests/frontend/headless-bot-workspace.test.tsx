@@ -7,7 +7,7 @@ import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
 import { buildPendingInputStorageKey, loadPendingInputs, savePendingInputs } from '../../src/lib/headless-pending-input'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
+import type { BotRecoveryResult, HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
 import type { BotChoice } from '../../src/components/BotSelector'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -57,10 +57,13 @@ describe('HeadlessBotWorkspace', () => {
     window.localStorage.clear()
   })
 
-  const render = async (projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1') => {
+  const render = async (
+    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession,
+  ) => {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
+          initialSession={initialSession}
           botConversationId={role === 'bot' ? conversationId : undefined} botPicker={<span>Picker</span>} />
       </I18nProvider>,
     ))
@@ -175,6 +178,65 @@ describe('HeadlessBotWorkspace', () => {
     expect(steer).toHaveBeenCalledWith(expect.stringMatching(/^job-/), 'second PI message')
   })
 
+  it('shows ordinary queued follow-ups inline instead of a queue banner', async () => {
+    role = 'ordinary'
+    await render()
+    await typeAndSend('first task')
+    await typeAndSend('queued follow-up')
+    expect(container.querySelector('.composer-queue')).toBeNull()
+    expect(container.textContent).not.toContain('Queued messages')
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['first task', 'queued follow-up'])
+    // The pending input keeps its delete control in the transcript.
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Delete queued message: queued follow-up"]',
+    )!.click())
+    expect(container.textContent).not.toContain('queued follow-up')
+  })
+
+  it('keeps a paused ordinary queue paused when one queued input is deleted', async () => {
+    role = 'ordinary'
+    await render()
+    await typeAndSend('first task')
+    await typeAndSend('queued one')
+    await typeAndSend('queued two')
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'failed', text: '', error: 'provider failed',
+    }))
+    expect(container.textContent).toContain('The queue is paused')
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Delete queued message: queued one"]',
+    )!.click())
+    expect(container.textContent).not.toContain('queued one')
+    expect(container.textContent).toContain('queued two')
+    // Deleting one input must not clear the failure pause and silently send
+    // the remaining input.
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('The queue is paused')
+  })
+
+  it('returns to the live edge when sending after paging through history', async () => {
+    role = 'ordinary'
+    const initialSession: HeadlessSession = {
+      id: 'session-1', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z', resume: 'resume-history',
+      messages: Array.from({ length: 20 }, (_, index) => ({
+        role: index % 2 === 0 ? 'user' : 'assistant', text: `history ${index}`,
+        timestamp: Date.UTC(2026, 11, 8, 0, index),
+      })),
+    }
+    await render('project-a', '/repo', 'conversation-1', initialSession)
+    const older = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Older messages')
+    expect(older).toBeDefined()
+    await act(async () => older!.click())
+    expect(container.textContent).not.toContain('history 19')
+    await typeAndSend('live follow-up')
+    // Sending snaps back to the newest page, so both the existing tail and the
+    // new input are visible instead of the input landing outside the page.
+    expect(container.textContent).toContain('history 19')
+    expect(container.textContent).toContain('live follow-up')
+  })
+
   it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)(
     'lets an ordinary %s turn decide which follow-up belongs to the current turn', async (provider) => {
       role = 'ordinary'
@@ -210,9 +272,11 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('steer this requirement')
     await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'steer this requirement'))
     expect(offerBotInput).not.toHaveBeenCalled()
-    // The queue stays visible as the durable source of truth until the turn
-    // succeeds, but the input is no longer waiting for the next turn.
-    expect(container.textContent).toContain('Sent into the current turn')
+    // The follow-up appears directly in the transcript; there is no separate
+    // queue banner even while the running turn owns the input.
+    expect(container.querySelector('.composer-queue')).toBeNull()
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'steer this requirement'])
     const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
     // A restart cannot prove the provider finished processing a steered input,
     // so the durable copy asks for confirmation instead of replaying silently.
@@ -250,7 +314,7 @@ describe('HeadlessBotWorkspace', () => {
       .toEqual(['original task', 'first follow-up', 'second follow-up'])
     const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
     expect(window.localStorage.getItem(key)).toBeNull()
-    expect(container.textContent).not.toContain('Sent into the current turn')
+    expect(container.textContent).not.toContain('Queued messages')
   })
 
   it('does not offer an input while its native steering request is in flight', async () => {
@@ -266,9 +330,10 @@ describe('HeadlessBotWorkspace', () => {
     // not be mistaken for a declined one.
     await typeAndSend('second follow-up')
     expect(offerBotInput).not.toHaveBeenCalled()
-    verdict.resolve(true)
-    await vi.waitFor(() => expect(container.textContent).toContain('Sent into the current turn'))
+    await act(async () => { verdict.resolve(true); await verdict.promise })
     expect(offerBotInput).not.toHaveBeenCalled()
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'first follow-up', 'second follow-up'])
   })
 
   it('falls back to the inbox when native steering rejects', async () => {
@@ -281,7 +346,7 @@ describe('HeadlessBotWorkspace', () => {
     await vi.waitFor(() => expect(offerBotInput).toHaveBeenCalledWith(
       'job-claude-0', expect.any(String), 'fallback input',
     ))
-    expect(container.textContent).not.toContain('Sent into the current turn')
+    expect(container.textContent).not.toContain('Queued messages')
   })
 
   it('keeps a steered follow-up when the running turn fails', async () => {
@@ -738,7 +803,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(run).not.toHaveBeenCalled()
     expect(container.textContent).toContain('interrupted ordinary task')
     expect(container.textContent).toContain('ordinary follow-up')
-    expect(container.textContent).toContain('Delivery is unconfirmed')
+    expect(container.textContent).toContain('Delivery needs confirmation')
     expect(container.querySelector('[aria-label^="Send queued message immediately"]')).toBeNull()
     await act(async () => container.querySelector<HTMLButtonElement>(
       '[aria-label="Retry sending: interrupted ordinary task"]',
