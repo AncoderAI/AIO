@@ -4,7 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
-import { buildPendingInputStorageKey, savePendingInputs } from '../../src/lib/headless-pending-input'
+import { buildPendingInputStorageKey, loadPendingInputs, savePendingInputs } from '../../src/lib/headless-pending-input'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
 import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
@@ -143,7 +143,8 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('still busy')
   })
 
-  it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)('handles independent %s inputs in order without steering', async (provider) => {
+  it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)(
+    'keeps independent %s inputs for later turns when native steering is unavailable', async (provider) => {
     choice = provider
     const admitted = deferred<void>()
     const start = run.getMockImplementation() as (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => Promise<HeadlessTask>
@@ -169,7 +170,9 @@ describe('HeadlessBotWorkspace', () => {
       expect(run).toHaveBeenCalledTimes(index + 2)
       expect(run.mock.calls[index + 1][0]).toMatchObject({ pluginId: provider, role: 'bot', prompt: next, resume: 'pi-resume' })
     }
-    expect(steer).not.toHaveBeenCalled()
+    // The provider had no steering channel, so the inputs stayed queued and
+    // became the next turns. Steering is best effort, never a requirement.
+    expect(steer).toHaveBeenCalledWith(expect.stringMatching(/^job-/), 'second PI message')
   })
 
   it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)(
@@ -182,7 +185,11 @@ describe('HeadlessBotWorkspace', () => {
       await typeAndSend('original task')
       await typeAndSend('fits this turn')
       await typeAndSend('independent task')
-      expect(offerBotInput).toHaveBeenCalledTimes(2)
+      await vi.waitFor(() => expect(offerBotInput).toHaveBeenCalledTimes(2))
+      // Each input first tried the provider's steering channel; the provider
+      // declined, so both fell back to the model-mediated inbox.
+      expect(steer).toHaveBeenCalledTimes(2)
+      expect(steer.mock.calls.map(([, text]) => text)).toEqual(['fits this turn', 'independent task'])
       const [jobId, inputId] = offerBotInput.mock.calls[0] as unknown as [string, string, string]
       await act(async () => pending.get(jobId)!.result.resolve({
         id: jobId, pluginId: provider, status: 'completed', text: 'done', resume: 'resume-ordinary',
@@ -193,6 +200,104 @@ describe('HeadlessBotWorkspace', () => {
       expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
         .toEqual(['original task', 'fits this turn', 'independent task'])
     })
+
+  it('delivers a queued follow-up through native steering without offering it to the inbox', async () => {
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    steer.mockResolvedValue(true)
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('steer this requirement')
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'steer this requirement'))
+    expect(offerBotInput).not.toHaveBeenCalled()
+    // The queue stays visible as the durable source of truth until the turn
+    // succeeds, but the input is no longer waiting for the next turn.
+    expect(container.textContent).toContain('Sent into the current turn')
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    // A restart cannot prove the provider finished processing a steered input,
+    // so the durable copy asks for confirmation instead of replaying silently.
+    await vi.waitFor(() => expect(loadPendingInputs(window.localStorage, key, 'claude')).toEqual([
+      expect.objectContaining({ text: 'steer this requirement', status: 'uncertain' }),
+    ]))
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done', resume: 'resume-steer',
+    }))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'steer this requirement'])
+    expect(window.localStorage.getItem(key)).toBeNull()
+  })
+
+  it('consumes several queued follow-ups that native steering merged into one turn', async () => {
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    steer.mockResolvedValue(true)
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('first follow-up')
+    await typeAndSend('second follow-up')
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(2))
+    expect(steer.mock.calls.map(([, text]) => text)).toEqual(['first follow-up', 'second follow-up'])
+    expect(offerBotInput).not.toHaveBeenCalled()
+    // Claude Code can coalesce both appended inputs into one provider result;
+    // the frontend still owns both IDs and must retire both on success.
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done', resume: 'resume-multi-steer',
+      handledInputIds: [],
+    }))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'first follow-up', 'second follow-up'])
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    expect(window.localStorage.getItem(key)).toBeNull()
+    expect(container.textContent).not.toContain('Sent into the current turn')
+  })
+
+  it('does not offer an input while its native steering request is in flight', async () => {
+    const verdict = deferred<boolean>()
+    steer.mockReturnValue(verdict.promise)
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('first follow-up')
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'first follow-up'))
+    // A later queue update re-runs the delivery effect. The in-flight steer must
+    // not be mistaken for a declined one.
+    await typeAndSend('second follow-up')
+    expect(offerBotInput).not.toHaveBeenCalled()
+    verdict.resolve(true)
+    await vi.waitFor(() => expect(container.textContent).toContain('Sent into the current turn'))
+    expect(offerBotInput).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the inbox when native steering rejects', async () => {
+    steer.mockRejectedValue(new Error('steering unavailable'))
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('fallback input')
+    await vi.waitFor(() => expect(offerBotInput).toHaveBeenCalledWith(
+      'job-claude-0', expect.any(String), 'fallback input',
+    ))
+    expect(container.textContent).not.toContain('Sent into the current turn')
+  })
+
+  it('keeps a steered follow-up when the running turn fails', async () => {
+    steer.mockResolvedValue(true)
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('steer then fail')
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'steer then fail'))
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'failed', text: '', error: 'provider failed',
+    }))
+    // A failed turn did not consume the steered input. It remains queued and
+    // becomes the next Bot turn instead of disappearing.
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'steer then fail' })
+  })
 
   it('does not let an unconfirmed input block later queued inputs', async () => {
     let rejectStart!: (error: Error) => void
@@ -234,6 +339,9 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
     expect(offerBotInput).toHaveBeenCalledTimes(2)
     expect(offerBotInput.mock.calls[1][2]).toBe('during turn')
+    // A retry belongs to the inbox fallback; it must not steer the same input
+    // into the provider twice.
+    expect(steer).toHaveBeenCalledTimes(1)
   })
 
   it('resumes an ordinary queue paused by a failed turn', async () => {
@@ -700,9 +808,9 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('original task')
     await typeAndSend('add a requirement')
     await typeAndSend('independent task')
+    await vi.waitFor(() => expect(offerBotInput).toHaveBeenCalledTimes(2))
+    expect(steer).toHaveBeenCalledTimes(2)
     const [jobId, inputId] = offerBotInput.mock.calls[0] as unknown as [string, string, string]
-    expect(offerBotInput).toHaveBeenCalledTimes(2)
-    expect(steer).not.toHaveBeenCalled()
     await act(async () => pending.get(jobId)!.result.resolve({
       id: jobId, pluginId: 'claude', status: 'idle', text: 'original task and requirement addressed',
       resume: 'same-session', handledInputIds: [inputId],

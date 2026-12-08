@@ -108,6 +108,31 @@ it('counts only root results when appended input overlaps forwarded subagent out
   await expect(running).resolves.toEqual({ nativeId: sessionId, text: 'first answer\n\nsecond answer', finalText: 'second answer' })
 })
 
+it('completes when several appended inputs share one root result', async () => {
+  fakeClaude((turn) => turn < 2 ? [] : [
+    { type: 'assistant', uuid: 'root-initial', session_id: sessionId, parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'initial answer' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, parent_tool_use_id: null, result: 'initial answer' },
+    { type: 'system', subtype: 'init', session_id: sessionId, parent_tool_use_id: null },
+    { type: 'assistant', uuid: 'root-combined', session_id: sessionId, parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'combined answer' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, parent_tool_use_id: null, result: 'combined answer' },
+  ])
+  let steer!: (text: string) => Promise<boolean>
+  const running = runClaude({
+    executable: process.execPath, cwd: tmpdir(), prompt: 'first request', role: 'bot',
+    signal: new AbortController().signal, onDelta: () => undefined,
+    onSteerReady: (send) => { steer = send },
+  })
+  await vi.waitFor(() => expect(steer).toBeTypeOf('function'))
+  await expect(steer('first follow-up')).resolves.toBe(true)
+  await expect(steer('second follow-up')).resolves.toBe(true)
+  const timeout = new Promise<never>((_resolve, reject) => {
+    setTimeout(() => reject(new Error('runClaude did not complete after coalesced append')), 2_000)
+  })
+  await expect(Promise.race([running, timeout])).resolves.toEqual({
+    nativeId: sessionId, text: 'initial answer\n\ncombined answer', finalText: 'combined answer',
+  })
+})
+
 it('cancels safely across a compaction boundary and resumes the root session in a new process', async () => {
   let nativeId: string | undefined
   fakeClaude(() => [

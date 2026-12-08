@@ -71,6 +71,8 @@ interface QueuedMessage {
   awaitingWorkspace?: boolean
   submittedAt?: number
   deliveryUncertain?: boolean
+  /** Accepted by the running provider's native steering channel. */
+  steered?: boolean
 }
 
 interface HeadlessBotScope {
@@ -276,7 +278,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
   const inFlight = useRef(new Set<string>())
-  const inputOffers = useRef<{ jobId: string; ids: Set<string>; attempts: Map<string, number> } | undefined>(undefined)
+  const inputOffers = useRef<{
+    jobId: string
+    steering: Set<string>
+    declined: Set<string>
+    offered: Set<string>
+    attempts: Map<string, number>
+  } | undefined>(undefined)
+  /** Inputs accepted by native steering, grouped by the turn that accepted them. */
+  const steeredDeliveries = useRef(new Map<string, Set<string>>())
   const [offerRetryTick, setOfferRetryTick] = useState(0)
   const mounted = useRef(false)
   useEffect(() => {
@@ -521,7 +531,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       id: message.persistenceId ?? `legacy-${message.id}`,
       text: message.text,
       submittedAt: message.submittedAt,
-      status: message.deliveryUncertain || message === scope?.pendingDelivery ? 'uncertain' : 'pending',
+      status: message.deliveryUncertain || message.steered || message === scope?.pendingDelivery ? 'uncertain' : 'pending',
       attachmentNames: message.images?.map(({ name }) => name) ?? message.attachmentNames,
     }))
   }, [scope?.pendingDelivery, scope?.queued])
@@ -534,7 +544,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       id: message.persistenceId ?? `legacy-${message.id}`,
       text: message.text,
       submittedAt: message.submittedAt,
-      status: message.deliveryUncertain ? 'uncertain' : 'pending',
+      status: message.deliveryUncertain || message.steered ? 'uncertain' : 'pending',
       attachmentNames: message.images?.map(({ name }) => name) ?? message.attachmentNames,
       })), {
       cwd: sourceCwd,
@@ -653,6 +663,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (!canDispatch || !key || !projectId || !cwd || choice === 'none' || inFlight.current.has(key)) return
     inFlight.current.add(key)
     let admitted = false
+    let activeJobId: string | undefined
     let withdrewWhileWaiting = false
     const startedAt = Date.now()
     savePendingNow([delivery, ...(scope?.queued ?? []).filter(({ id }) => id !== message.id)], false)
@@ -716,6 +727,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         }
       }
       admitted = true
+      activeJobId = task.id
       tasks.current.set(key, task)
       if (draftProjectId && delivery.persistenceId) {
         confirmedDeliveries.current.add(delivery.persistenceId)
@@ -728,7 +740,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
       const final = await task.result
       const succeeded = final.status === 'completed' || final.status === 'idle'
-      const handled = new Set(succeeded ? final.handledInputIds : undefined)
+      // A successful turn owns both the inbox inputs the model reported as
+      // handled and the inputs accepted by the provider's native steering
+      // channel. A failed turn leaves every queued input for the next turn.
+      const steered = succeeded ? steeredDeliveries.current.get(final.id) : undefined
+      const handled = new Set([...(succeeded ? final.handledInputIds ?? [] : []), ...(steered ?? [])])
+      steeredDeliveries.current.delete(final.id)
+      if (inputOffers.current?.jobId === final.id) inputOffers.current = undefined
       for (const inputId of handled) {
         confirmedDeliveries.current.add(inputId)
         if (draftProjectId) removePendingInput(window.localStorage, role, draftProjectId, choice, inputId)
@@ -739,34 +757,45 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         if (adopted.length) messages.splice(messages.length - 1, 0, ...adopted.map((entry): HeadlessBotMessage => ({
           role: 'user', text: entry.text, images: entry.images, timestamp: entry.submittedAt,
         })))
+        const remaining = adopted.length ? current.queued?.filter((entry) => !adopted.includes(entry)) : current.queued
         return {
           ...current, job: final, processing: false, pendingDelivery: undefined,
           queuePaused: role !== 'bot' && !succeeded,
           resume: final.resume ?? current.resume,
           botConversationId: final.botConversationId ?? current.botConversationId,
           error: final.status === 'failed' ? final.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed) : undefined,
-          queued: adopted.length ? current.queued?.filter((entry) => !adopted.includes(entry)) : current.queued,
+          queued: succeeded ? remaining
+            : remaining?.map((entry) => entry.steered ? { ...entry, steered: false } : entry),
           messages,
         }
       })
     } catch (error) {
       pendingCancels.current.get(key)?.resolve(withdrewWhileWaiting)
       pendingCancels.current.delete(key)
-      patch(key, (current) => ({
-        ...current,
-        draft: admitted || message.images?.length || (role === 'bot' && !withdrewWhileWaiting)
-          ? current.draft : current.draft ? `${prompt}\n${current.draft}` : prompt,
-        queued: !admitted && role === 'bot' && !withdrewWhileWaiting
+      // Native delivery is only confirmed by a successful turn. Re-expose
+      // steered entries to the queue so a failed turn can be retried.
+      if (activeJobId) {
+        steeredDeliveries.current.delete(activeJobId)
+        if (inputOffers.current?.jobId === activeJobId) inputOffers.current = undefined
+      }
+      patch(key, (current) => {
+        const queued = !admitted && role === 'bot' && !withdrewWhileWaiting
           ? [{ ...message, persistenceId: delivery.persistenceId, deliveryUncertain: true }, ...(current.queued ?? [])]
-          : !admitted && message.images?.length ? [message, ...(current.queued ?? [])] : current.queued,
-        messages: admitted ? current.messages : current.messages.slice(0, -2),
-        error: withdrewWhileWaiting ? undefined : errorMessage(error),
-        job: undefined,
-        processing: false,
-        waitingForWorktree: false,
-        pendingDelivery: undefined,
-        queuePaused: role !== 'bot',
-      }))
+          : !admitted && message.images?.length ? [message, ...(current.queued ?? [])] : current.queued
+        return {
+          ...current,
+          draft: admitted || message.images?.length || (role === 'bot' && !withdrewWhileWaiting)
+            ? current.draft : current.draft ? `${prompt}\n${current.draft}` : prompt,
+          queued: queued?.map((entry) => entry.steered ? { ...entry, steered: false } : entry),
+          messages: admitted ? current.messages : current.messages.slice(0, -2),
+          error: withdrewWhileWaiting ? undefined : errorMessage(error),
+          job: undefined,
+          processing: false,
+          waitingForWorktree: false,
+          pendingDelivery: undefined,
+          queuePaused: role !== 'bot',
+        }
+      })
     } finally {
       tasks.current.delete(key)
       inFlight.current.delete(key)
@@ -777,13 +806,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const runningInputJobId = busy && !scope?.pendingDelivery && running ? scope?.job?.id : undefined
   useEffect(() => {
     const headless = window.prime?.headless
-    if (!runningInputJobId || !headless?.offerBotInput) return
+    if (!runningInputJobId || (!headless?.steer && !headless?.offerBotInput)) return
     if (inputOffers.current?.jobId !== runningInputJobId) {
-      inputOffers.current = { jobId: runningInputJobId, ids: new Set(), attempts: new Map() }
+      inputOffers.current = {
+        jobId: runningInputJobId, steering: new Set(), declined: new Set(), offered: new Set(), attempts: new Map(),
+      }
     }
     const offers = inputOffers.current
     const retry = (inputId: string) => {
-      offers.ids.delete(inputId)
+      offers.offered.delete(inputId)
       const attempts = (offers.attempts.get(inputId) ?? 0) + 1
       offers.attempts.set(inputId, attempts)
       // The Bot attaches to a job shortly after it is published. Retry for a
@@ -796,14 +827,46 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         }
       }, 1_000)
     }
+    const offer = (message: QueuedMessage) => {
+      const inputId = message.persistenceId
+      // The inbox protocol carries at most 4 KiB; longer inputs stay queued for
+      // the next turn, where they are sent as the turn's full prompt.
+      if (!inputId || !headless?.offerBotInput || message.text.length > 4096) return
+      offers.offered.add(inputId)
+      void headless.offerBotInput(runningInputJobId, inputId, message.text)
+        .then((offered) => { if (!offered) retry(inputId) }, () => retry(inputId))
+    }
     for (const message of scope?.queued ?? []) {
       const id = message.persistenceId
-      if (!id || offers.ids.has(id) || message.deliveryUncertain || message.images?.length || message.text.length > 4096) continue
-      offers.ids.add(id)
-      void headless.offerBotInput(runningInputJobId, id, message.text)
-        .then((offered) => { if (!offered) retry(id) }, () => retry(id))
+      if (!id || message.deliveryUncertain || message.images?.length || message.steered) continue
+      if (steeredDeliveries.current.get(runningInputJobId)?.has(id) || offers.offered.has(id) || offers.steering.has(id)) continue
+      // Native steering was already declined for this input; keep retrying the
+      // inbox path instead of attempting the same steer again.
+      if (offers.declined.has(id)) { offer(message); continue }
+      offers.steering.add(id)
+      if (!headless?.steer) { offers.steering.delete(id); offer(message); continue }
+      // Prefer the provider's native steering channel (OMP RPC, Claude
+      // stream-json, Codex turn/steer). Providers without one report false and
+      // fall back to the durable inbox/next-turn protocol.
+      void headless.steer(runningInputJobId, message.text).then((steered) => {
+        offers.steering.delete(id)
+        if (!mounted.current || inputOffers.current?.jobId !== runningInputJobId) return
+        if (!steered) { offers.declined.add(id); offer(message); return }
+        const delivered = steeredDeliveries.current.get(runningInputJobId) ?? new Set<string>()
+        delivered.add(id)
+        steeredDeliveries.current.set(runningInputJobId, delivered)
+        if (key) patch(key, (current) => ({
+          ...current,
+          queued: current.queued?.map((entry) => entry.persistenceId === id ? { ...entry, steered: true } : entry),
+        }))
+      }, () => {
+        offers.steering.delete(id)
+        if (!mounted.current || inputOffers.current?.jobId !== runningInputJobId) return
+        offers.declined.add(id)
+        offer(message)
+      })
     }
-  }, [offerRetryTick, runningInputJobId, scope?.queued])
+  }, [offerRetryTick, runningInputJobId, scope?.queued, key])
   useEffect(() => {
     // A turn restored from disk may still be running in the host. Wait for the
     // reconciliation to release it before dispatching queued inputs.
@@ -968,6 +1031,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           <AssistantReply message={message} streaming={running && index === historyLength - 1} onOpenFileLink={openFileLink} />
         </> : <p>{message.text}</p>}
         {isPending && preparing ? <small role="status">{locale === 'zh-CN' ? '正在准备工作目录…' : 'Preparing working directory…'}</small> : null}
+        {role === 'bot' && pendingInput?.steered ? <small role="status">
+          {locale === 'zh-CN' ? '已并入当前轮，正在处理。' : 'Sent into the current turn.'}
+        </small> : null}
         {role === 'bot' && pendingInput?.deliveryUncertain ? <>
           <small role="status">{locale === 'zh-CN' ? '需要确认投递状态' : 'Delivery needs confirmation'}</small>
           {pendingInput.attachmentNames?.length && !pendingInput.images?.length ? <small>
@@ -1053,6 +1119,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         {queuedMessages.map((message) => <li key={message.id} className="composer-queue__item">
           <span className="composer-queue__text" title={message.text}>
             {message.text}
+            {message.steered ? <small>
+              {locale === 'zh-CN' ? ' 已并入当前轮，正在处理。' : ' Sent into the current turn.'}
+            </small> : null}
             {message.deliveryUncertain ? <small>
               {locale === 'zh-CN' ? '投递状态未确认，请核对后再发送。' : ' Delivery is unconfirmed. Verify before sending again.'}
               {message.attachmentNames?.length

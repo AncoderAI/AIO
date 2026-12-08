@@ -41,7 +41,14 @@ interface ActiveTurn {
   resultText?: string
   resultError: string
   resultFailed: boolean
-  pendingResults: number
+  /** Root turns whose result has not arrived yet. */
+  outstandingTurns: number
+  /**
+   * Accepted appended inputs that have not been assigned to a turn yet.
+   * Claude Code may coalesce several of them into one follow-up turn, so they
+   * must not each demand a separate result.
+   */
+  queuedSteers: number
   resolve(receipt: CodingReceipt): void
   reject(error: Error): void
 }
@@ -318,7 +325,7 @@ class ClaudeConnection {
     turn.onProgress?.('waiting')
     const completion = new Promise<CodingReceipt>((resolveReceipt, reject) => {
       this.current = {
-        turn, output: new ClaudeText(turn.onDelta), tools: new Map(), resultError: '', resultFailed: false, pendingResults: 1,
+        turn, output: new ClaudeText(turn.onDelta), tools: new Map(), resultError: '', resultFailed: false, outstandingTurns: 1, queuedSteers: 0,
         resolve: resolveReceipt, reject,
       }
     })
@@ -342,7 +349,9 @@ class ClaudeConnection {
     const active = this.current
     const prompt = text.trim()
     if (!active || !prompt || !this.alive) return Promise.resolve(false)
-    active.pendingResults += 1
+    active.queuedSteers += 1
+    // The CLI may already be idle between turns when an appended input lands.
+    if (active.outstandingTurns <= 0) active.outstandingTurns = 1
     const frame = {
       type: 'user', uuid: randomUUID(), session_id: this._sessionId ?? active.turn.nativeId ?? '',
       parent_tool_use_id: null,
@@ -351,7 +360,7 @@ class ClaudeConnection {
     return new Promise((resolveWrite) => {
       this.child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => {
         if (!error) return resolveWrite(true)
-        active.pendingResults -= 1
+        active.queuedSteers = Math.max(0, active.queuedSteers - 1)
         this.fail(error)
         resolveWrite(false)
       })
@@ -426,8 +435,19 @@ class ClaudeConnection {
     if (Array.isArray(message.errors)) {
       active.resultError = boundedError(message.errors.find((value): value is string => typeof value === 'string') ?? '')
     }
-    active.pendingResults -= 1
-    if (active.pendingResults > 0 && !active.resultFailed) return
+    active.outstandingTurns -= 1
+    if (active.resultFailed) {
+      this.complete(active)
+      return
+    }
+    if (active.outstandingTurns > 0) return
+    // Any appended inputs accepted before this result belong to one coalesced
+    // follow-up turn, no matter how many stdin frames the caller wrote.
+    if (active.queuedSteers > 0) {
+      active.queuedSteers = 0
+      active.outstandingTurns = 1
+      return
+    }
     this.complete(active)
   }
 
