@@ -73,4 +73,28 @@ describe('HeadlessWorktreeRecovery', () => {
     expect(await restarted.list()).toMatchObject([{ prompt: 'Inspect the work from the interrupted turn' }])
     await expect(restarted.checkpoint(record(root), options)).rejects.toThrow('pending')
   })
+
+  it('lets a new turn replace a completed delivery checkpoint without losing the pinned delivery', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-completed-delivery-'))
+    roots.push(root)
+    const recovery = new HeadlessWorktreeRecovery(join(root, 'state.json'))
+    const options = { pluginId: 'claude' as const, projectId: 'grant', cwd: root, prompt: 'finished turn' }
+    await recovery.checkpoint(record(root), options)
+    await recovery.markCompleted('grant', 'a'.repeat(40))
+    expect(await recovery.list()).toMatchObject([{ completed: true, deliveryCommit: 'a'.repeat(40) }])
+
+    await recovery.clearCompleted('grant', 'b'.repeat(40))
+    expect(await recovery.list()).toHaveLength(1)
+
+    await recovery.checkpoint(record(root), { ...options, prompt: 'next turn' })
+    expect(await recovery.list()).toMatchObject([{ prompt: 'next turn' }])
+    expect((await recovery.list())[0]).not.toHaveProperty('completed')
+    expect((await recovery.list())[0]).not.toHaveProperty('deliveryCommit')
+
+    await recovery.clearCompleted('grant', 'a'.repeat(40))
+    expect(await recovery.list()).toHaveLength(1)
+    await recovery.markCompleted('grant', 'c'.repeat(40))
+    await recovery.clearCompleted('grant', 'c'.repeat(40))
+    expect(await recovery.list()).toEqual([])
+  })
 })

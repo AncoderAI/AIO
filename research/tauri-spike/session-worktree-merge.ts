@@ -13,6 +13,16 @@ export interface SessionDelivery {
   commit: string
 }
 
+export interface SessionIntegrationHooks {
+  prepared?(integration: {
+    integrationBranch: string
+    integrationPath: string
+    baselineCommit: string
+    integratedCommit: string
+  }): Promise<void>
+  verified?(integratedCommit: string): Promise<void>
+}
+
 export interface SessionIntegrationOptions {
   repositoryPath: string
   targetBranch: string
@@ -21,6 +31,7 @@ export interface SessionIntegrationOptions {
   deliveries: readonly SessionDelivery[]
   resolveConflict?(worktreePath: string, conflictedPaths: readonly string[], delivery: SessionDelivery): Promise<void>
   verify(worktreePath: string): Promise<void>
+  hooks?: SessionIntegrationHooks
 }
 
 export interface ResumeSessionIntegrationOptions {
@@ -184,7 +195,12 @@ async function conflictResult(
   }
 }
 
-async function landIntegration(options: ResumeSessionIntegrationOptions, root: string): Promise<SessionIntegrationResult> {
+interface LandIntegrationOptions extends ResumeSessionIntegrationOptions {
+  skipVerification?: boolean
+  hooks?: SessionIntegrationHooks
+}
+
+async function landIntegration(options: LandIntegrationOptions, root: string): Promise<SessionIntegrationResult> {
   const { targetBranch, integrationBranch, integrationPath, baselineCommit } = options
   const includedCommits = [...options.includedCommits]
   const unmerged = await git(integrationPath, ['diff', '--name-only', '--diff-filter=U'], 'Conflict inspection')
@@ -194,18 +210,21 @@ async function landIntegration(options: ResumeSessionIntegrationOptions, root: s
     return { status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits, reason: 'Integration worktree has uncommitted changes' }
   }
   const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
-  try {
-    await options.verify(integrationPath)
-  } catch (error) {
-    return { status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits, reason: error instanceof Error ? error.message : String(error) }
-  }
-  const verifiedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
-  const postVerificationStatus = await git(integrationPath, ['status', '--porcelain=v1', '--untracked-files=all'], 'Post-verification worktree inspection')
-  if (verifiedCommit !== integratedCommit || postVerificationStatus) {
-    return {
-      status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits,
-      reason: 'Verification modified the integration commit or worktree',
+  if (!options.skipVerification) {
+    try {
+      await options.verify(integrationPath)
+    } catch (error) {
+      return { status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits, reason: error instanceof Error ? error.message : String(error) }
     }
+    const verifiedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
+    const postVerificationStatus = await git(integrationPath, ['status', '--porcelain=v1', '--untracked-files=all'], 'Post-verification worktree inspection')
+    if (verifiedCommit !== integratedCommit || postVerificationStatus) {
+      return {
+        status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits,
+        reason: 'Verification modified the integration commit or worktree',
+      }
+    }
+    await options.hooks?.verified?.(integratedCommit)
   }
   const currentTarget = await refCommit(root, `refs/heads/${targetBranch}`)
   if (currentTarget !== baselineCommit) {
@@ -288,9 +307,13 @@ export async function integrateSessionWorktrees(options: SessionIntegrationOptio
       }
       includedCommits.push(delivery.commit)
     }
+    const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
+    await options.hooks?.prepared?.({
+      integrationBranch, integrationPath, baselineCommit, integratedCommit,
+    })
     return landIntegration({
       repositoryPath: root, targetBranch, integrationBranch, integrationPath, baselineCommit, includedCommits,
-      verify: options.verify,
+      verify: options.verify, hooks: options.hooks,
     }, root)
   })
 }
@@ -306,3 +329,29 @@ export async function finalizeSessionIntegration(options: ResumeSessionIntegrati
     return landIntegration({ ...options, targetBranch, integrationPath }, root)
   })
 }
+/**
+ * Resumes a retained integration worktree after AIO stopped mid-delivery. Reuses the
+ * already-built commit and skips verification when that commit was verified before.
+ */
+export async function continueSessionIntegration(
+  options: ResumeSessionIntegrationOptions & { verifiedCommit?: string; hooks?: SessionIntegrationHooks },
+): Promise<SessionIntegrationResult | undefined> {
+  const root = await repositoryRoot(options.repositoryPath)
+  const targetBranch = await validateBranch(root, options.targetBranch)
+  await validateBranch(root, options.integrationBranch)
+  if (!isAbsolute(options.integrationPath)) return undefined
+  const integrationPath = resolve(options.integrationPath)
+  const entry = (await worktrees(root)).find((candidate) => candidate.path === integrationPath && candidate.branch === options.integrationBranch)
+  if (!entry) return undefined
+  return withTargetLock(root, targetBranch, async () => {
+    const integratedCommit = await refCommit(root, `refs/heads/${options.integrationBranch}`)
+    return landIntegration({
+      ...options,
+      repositoryPath: root,
+      targetBranch,
+      integrationPath,
+      skipVerification: options.verifiedCommit === integratedCommit,
+    }, root)
+  })
+}
+

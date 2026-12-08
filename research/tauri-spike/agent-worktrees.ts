@@ -79,6 +79,10 @@ function parseAutomation(value: unknown): AgentWorktreeAutomationStatus | undefi
     phase: value.phase,
     deliveryCommit: value.deliveryCommit,
     integrationPath: typeof value.integrationPath === 'string' ? value.integrationPath : undefined,
+    integrationBranch: typeof value.integrationBranch === 'string' ? value.integrationBranch : undefined,
+    baselineCommit: typeof value.baselineCommit === 'string' ? value.baselineCommit : undefined,
+    integrationCommit: typeof value.integrationCommit === 'string' ? value.integrationCommit : undefined,
+    verifiedCommit: typeof value.verifiedCommit === 'string' ? value.verifiedCommit : undefined,
     integratedCommit: typeof value.integratedCommit === 'string' ? value.integratedCommit : undefined,
     reason: typeof value.reason === 'string' ? value.reason.slice(0, 500) : undefined,
     conflictedPaths: Array.isArray(value.conflictedPaths)

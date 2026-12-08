@@ -2,8 +2,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  continueSessionIntegration,
   finalizeSessionIntegration,
   integrateSessionWorktrees,
   type SessionDelivery,
@@ -246,5 +247,52 @@ describe('session worktree automatic integration', () => {
       verify: async () => undefined,
     })).rejects.toThrow(/has uncommitted changes/)
     expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+  }, 30_000)
+
+  it('resumes a retained integration and skips verification for an already verified commit', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'retained', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    let verified = ''
+    const first = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'retained-attempt',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => { writeFileSync(join(current.repositoryPath, 'local.txt'), 'dirty\n') },
+      hooks: { verified: async (commit) => { verified = commit } },
+    })
+    expect(first.status).toBe('target_dirty')
+    expect(verified).toBe(git(first.integrationPath, 'rev-parse', 'HEAD'))
+    rmSync(join(current.repositoryPath, 'local.txt'))
+
+    const verify = vi.fn(async () => { throw new Error('verification must be reused') })
+    const resumed = await continueSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationBranch: first.integrationBranch,
+      integrationPath: first.integrationPath,
+      baselineCommit: first.baselineCommit,
+      includedCommits: first.includedCommits,
+      verifiedCommit: verified,
+      verify,
+    })
+    expect(resumed?.status).toBe('completed')
+    expect(verify).not.toHaveBeenCalled()
+    expect(readFileSync(join(current.repositoryPath, 'candidate.txt'), 'utf8').replaceAll('\r\n', '\n')).toBe('candidate\n')
+  }, 30_000)
+
+  it('ignores a retained integration that is no longer linked to its branch', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'missing-retained', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    expect(await continueSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationBranch: 'aio/integration/missing',
+      integrationPath: join(current.managedRoot, 'missing'),
+      baselineCommit: current.baseline,
+      includedCommits: [candidate.commit],
+      verify: async () => undefined,
+    })).toBeUndefined()
   }, 30_000)
 })

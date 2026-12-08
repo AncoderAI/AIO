@@ -442,6 +442,10 @@ export interface AgentWorktreeAutomationStatus {
   phase: 'queued' | 'integrating' | 'merged' | 'blocked'
   deliveryCommit: string
   integrationPath?: string
+  integrationBranch?: string
+  baselineCommit?: string
+  integrationCommit?: string
+  verifiedCommit?: string
   integratedCommit?: string
   reason?: string
   conflictedPaths?: string[]

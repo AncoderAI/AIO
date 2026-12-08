@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -62,6 +63,7 @@ describe('automatic session delivery', () => {
       })
       await Promise.all([automation.deliver(one, repo), automation.deliver(two, repo)])
       expect(states.get('one')).toEqual(expect.objectContaining({ phase: 'merged' }))
+      expect(existsSync(states.get('one')!.integrationPath!)).toBe(false)
       expect(dirname(states.get('one')!.integrationPath!)).toBe(repo + '.worktrees')
       expect(states.get('two')).toEqual(expect.objectContaining({ phase: 'merged' }))
       expect(await readFile(join(repo, 'first.txt'), 'utf8')).toBe('one')
@@ -70,6 +72,61 @@ describe('automatic session delivery', () => {
       await dispose(one, two)
     }
   }, 30_000)
+
+  it('queues a newer completion while the previous delivery is still verifying', async () => {
+    const record = session('concurrent')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'one')
+      let release!: () => void
+      const held = new Promise<void>((resolve) => { release = resolve })
+      let started!: () => void
+      const verifying = new Promise<void>((resolve) => { started = resolve })
+      let runs = 0
+      const automation = new SessionWorktreeAutomation({
+        update: async () => undefined,
+        verify: async (cwd) => {
+          expect(await readFile(join(cwd, 'base.txt'), 'utf8')).toContain('baseline')
+          runs += 1
+          if (runs === 1) { started(); await held }
+        },
+      })
+      const first = automation.deliver(record, repo)
+      await verifying
+      await writeFile(join(record.cwd, 'second.txt'), 'two')
+      const second = automation.deliver(record, repo)
+      release()
+      await Promise.all([first, second])
+      expect(runs).toBe(2)
+      expect(await readFile(join(repo, 'first.txt'), 'utf8')).toBe('one')
+      expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('two')
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
+  it('reuses a verified integration after the target becomes clean and skips re-verification', async () => {
+    const record = session('retained')
+    try {
+      await writeFile(join(record.cwd, 'result.txt'), 'result')
+      const verify = vi.fn(async () => undefined)
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify,
+      })
+      await writeFile(join(repo, 'local.txt'), 'local\n')
+      await automation.deliver(record, repo)
+      expect(record.automation).toMatchObject({ phase: 'blocked', retryWhenClean: true, verifiedCommit: expect.any(String) })
+      expect(verify).toHaveBeenCalledTimes(1)
+      await rm(join(repo, 'local.txt'))
+      await automation.resume(record, repo)
+      expect(record.automation).toMatchObject({ phase: 'merged' })
+      expect(verify).toHaveBeenCalledTimes(1)
+      expect(await readFile(join(repo, 'result.txt'), 'utf8')).toBe('result')
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
 
   it('runs the original npm verification on the integrated worktree before landing', async () => {
     await writeFile(join(repo, 'package.json'), JSON.stringify({
