@@ -159,6 +159,46 @@ describe('bootstrap startup', () => {
       vi.useRealTimers()
     }
   })
+
+  it('paints cached sessions while switching back to a project', async () => {
+    const otherSession = { ...ompSession, projectPath: '/other', filePath: '/other/session.jsonl', title: 'Other session' }
+    const ompCatalog = deferred<SessionRecord[]>()
+    const otherCatalog = deferred<SessionRecord[]>()
+    const pending = deferred<SessionRecord[]>()
+    let ompCalls = 0
+    const listSessions = vi.fn((path: string) => path === '/omp'
+      ? (++ompCalls === 1 ? ompCatalog.promise : pending.promise)
+      : otherCatalog.promise)
+    const bridge = {
+      projects: { listInitial: async () => [ompProject] },
+      sessions: { list: listSessions, onChanged: () => () => undefined },
+      app: { getMeta: async () => meta },
+    } as unknown as PrimeWorkApi
+    const workspaceRef = { current: { generation: 0, project: ompProject } }
+    const setProjects = vi.fn()
+    const reportError = vi.fn()
+    const activateWorkspace = () => 0
+    function BootstrapProbe({ project }: { project: ProjectRecord }) {
+      const [sessions, setSessions] = useState<SessionRecord[]>([])
+      useBootstrap({
+        bridge, activeProject: project, setProjects, setSessions, workspaceRef, activateWorkspace, reportError,
+      })
+      return <output>{sessions.map((session) => session.title).join(',')}</output>
+    }
+
+    await act(async () => root.render(<BootstrapProbe project={ompProject} />))
+    await act(async () => ompCatalog.resolve([ompSession]))
+    expect(container.textContent).toBe('OMP session')
+    workspaceRef.current = { generation: 1, project: otherProject }
+    await act(async () => root.render(<BootstrapProbe project={otherProject} />))
+    await act(async () => otherCatalog.resolve([otherSession]))
+    expect(container.textContent).toBe('Other session')
+    workspaceRef.current = { generation: 2, project: ompProject }
+    await act(async () => root.render(<BootstrapProbe project={ompProject} />))
+    // The refresh is still pending, so the rows come from the cached catalog.
+    expect(container.textContent).toBe('OMP session')
+    expect(listSessions.mock.calls.map(([path]) => path)).toEqual(['/omp', '/other', '/omp'])
+  })
 })
 
 describe('inactive runtime event isolation', () => {
@@ -217,13 +257,14 @@ describe('inactive runtime event isolation', () => {
 
 describe('sidebar brand', () => {
   const noop = () => undefined
-  function renderSidebar() {
+  function renderSidebar(catalogLoading = false) {
     return act(async () => {
       root.render(
         <Sidebar
           projects={[ompProject]}
           sessions={[ompSession]}
           activeView="session"
+          catalogLoading={catalogLoading}
           activeHarness="omp"
           onSelectProject={noop}
           onSelectSession={noop}
@@ -252,6 +293,13 @@ describe('sidebar brand', () => {
     expect(brand!.querySelector('button')).toBeNull()
     expect(brand!.querySelector('.brand-mark__dev')?.textContent).toBe('DEV')
     expect(brand!.getAttribute('title')).toContain('Development build')
+  })
+
+  it('keeps project rows in place while the catalog refreshes', async () => {
+    await renderSidebar(true)
+
+    expect(container.querySelector('.project-row__main')).not.toBeNull()
+    expect(container.querySelector('.sidebar__empty')).toBeNull()
   })
 })
 

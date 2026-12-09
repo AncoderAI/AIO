@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { projectContainsPath, readClosedSidebarProjects } from '@/lib/workspace'
 import type { WorkspaceSnapshot } from '@/app/workspace'
 import type {
@@ -130,6 +130,10 @@ export function useBootstrap({
   const [initialized, setInitialized] = useState(!bridge)
   const [workspaceReady, setWorkspaceReady] = useState(!bridge)
   const previousHarnessRef = useRef(harness)
+  // Remember the last catalog per project so revisiting one paints its rows
+  // instead of an empty list while the refreshed catalog is in flight.
+  const sessionCatalogRef = useRef(new Map<string, SessionRecord[]>())
+  const activeCacheKeyRef = useRef<string | undefined>(undefined)
 
   const refreshHarnesses = useCallback(async () => {
     if (!bridge) return null
@@ -172,7 +176,7 @@ export function useBootstrap({
     return () => { cancelled = true }
   }, [activateWorkspace, bridge, harness, onHarnessSwitch, ready, recentProjectLimit, reportError, setProjects, workspaceRef])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setInitialized(workspaceReady)
     if (!bridge || !ready || !workspaceReady || !loadSessionCatalog) return
     if (!activeProject || activeProject.harness !== harness) {
@@ -185,8 +189,15 @@ export function useBootstrap({
     const pendingChangedFiles = new Map<string, number>()
     let pendingCatalogRevision = 0
     let nextRevision = 0
+    const cacheKey = `${harness}\0${activeProject.id}`
+    const previousCacheKey = activeCacheKeyRef.current
+    activeCacheKeyRef.current = cacheKey
     setInitialized(false)
-    setSessions((current) => current.filter((session) => projectContainsPath(activeProject, session.projectPath)))
+    setSessions((current) => {
+      if (previousCacheKey && previousCacheKey !== cacheKey && current.length) sessionCatalogRef.current.set(previousCacheKey, current)
+      const scoped = current.filter((session) => projectContainsPath(activeProject, session.projectPath))
+      return scoped.length ? scoped : sessionCatalogRef.current.get(cacheKey) ?? []
+    })
     const refresh = () => {
       const currentRequest = ++requestId
       const changedFiles = new Map(pendingChangedFiles)
@@ -196,14 +207,18 @@ export function useBootstrap({
         if (disposed || currentRequest !== requestId || workspaceRef.current.project?.id !== activeProject.id) return
         const records = [...new Map(results.flat().map((session) => [session.filePath, session])).values()]
           .sort((a, b) => Date.parse(b.lastUserMessageAt ?? b.createdAt) - Date.parse(a.lastUserMessageAt ?? a.createdAt))
-        setSessions((current) => mergeSessionCatalog(
-          current,
-          records,
-          workspaceRef.current.sessionFile,
-          changedFiles,
-          catalogRevision,
-          sessionHasOpenExtensionUi,
-        ))
+        setSessions((current) => {
+          const next = mergeSessionCatalog(
+            current,
+            records,
+            workspaceRef.current.sessionFile,
+            changedFiles,
+            catalogRevision,
+            sessionHasOpenExtensionUi,
+          )
+          sessionCatalogRef.current.set(cacheKey, next)
+          return next
+        })
         for (const [filePath, revision] of changedFiles) {
           if (pendingChangedFiles.get(filePath) === revision) pendingChangedFiles.delete(filePath)
         }

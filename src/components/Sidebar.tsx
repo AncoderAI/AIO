@@ -371,8 +371,9 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           <IconButton size="small" label={t('sidebar.category.addRoot')} onClick={() => openCategoryEditor()}><FolderTree size={13} /></IconButton>
           <IconButton size="small" label={t('sidebar.addProject')} data-testid="sidebar-add-project" onClick={onAddProject}><FolderPlus size={13} /></IconButton>
         </div>
-        {catalogLoading ? <p className="sidebar__empty" role="status">{t('sidebar.catalogLoading')}</p>
-          : projectRows.length === 0 ? <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p> : null}
+        {projectRows.length === 0 ? (catalogLoading
+          ? <p className="sidebar__empty" role="status">{t('sidebar.catalogLoading')}</p>
+          : <p className="sidebar__empty">{t('sidebar.noMatchingWork')}</p>) : null}
         {projectRows.map((row) => {
           if (row.kind === 'category') return <ProjectCategoryRow
             key={`category:${row.category.id}`}
