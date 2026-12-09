@@ -435,6 +435,27 @@ async function authorizedCwd(context: Pick<ServiceContext, 'store'>, value: stri
   throw new TypeError('Working directory is outside the authorized projects')
 }
 
+const WORKTREE_DISCARD_IDLE_TIMEOUT_MS = 10_000
+
+/** Stops a closing tab's turn and waits for the host to settle before removing its worktree. */
+async function waitForWorktreeIdle(
+  context: Pick<ServiceContext, 'headless' | 'startingWorktreeProjects' | 'worktreeAutomation'>,
+  projectId: string,
+  worktreeId: string,
+): Promise<boolean> {
+  const deadline = Date.now() + WORKTREE_DISCARD_IDLE_TIMEOUT_MS
+  for (;;) {
+    const starting = context.startingWorktreeProjects.has(projectId)
+    const running = context.headless.isProjectRunning(projectId)
+    if (starting || running) await context.headless.cancelProject(projectId)
+    if (!starting && !running && !context.worktreeAutomation.isRunning(worktreeId)) return true
+    if (Date.now() >= deadline) return false
+    const { promise, resolve } = Promise.withResolvers<void>()
+    setTimeout(resolve, 100)
+    await promise
+  }
+}
+
 async function agentWorktreeOwner(context: Pick<ServiceContext, 'store'>, value: string): Promise<{ cwd: string; ownerProjectId: string }> {
   const cwd = await authorizedCwd(context, value)
   const candidates: { id: string; root: string }[] = []
@@ -660,7 +681,6 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'headless:start': {
       if (!isRecord(first)) throw new TypeError('Headless options must be an object')
       const projectId = requireId(first.projectId, 'project id')
-      context.agentWorktrees.markUsed(projectId)
       if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build') throw new TypeError('Invalid headless plugin')
       const options: HeadlessStartOptions = {
         pluginId: first.pluginId,
@@ -882,35 +902,21 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
           createdAt: now, updatedAt: now, dirty: false, changeCount: 0,
         }
       }
-      return context.agentWorktrees.create(cwd, second as AgentWorktreeCreateOptions, true)
-    }
-    case 'projects:discard-unused-agent-worktree': {
-      const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
-      const removed = await context.agentWorktrees.discardUnused(cwd, requireId(second, 'worktree id'), async (record) => {
-        if (context.startingWorktreeProjects.has(record.projectId) || context.headless.isProjectRunning(record.projectId) || context.worktreeAutomation.isRunning(record.id)
-          || context.settlingWorktreeProjects.has(record.projectId)) return false
-        return await authorizedCwd(context, record.cwd, record.projectId) === record.cwd
-      })
-      if (!removed) return false
-      await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== removed.projectId) })
-      return true
+      return context.agentWorktrees.create(cwd, second as AgentWorktreeCreateOptions)
     }
     case 'projects:discard-agent-worktree': {
       const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
       const id = requireId(second, 'worktree id')
       let record = (await context.agentWorktrees.all()).find((item) => item.id === id)
-      if (record && (context.startingWorktreeProjects.has(record.projectId)
-        || context.headless.isProjectRunning(record.projectId)
-        || context.worktreeAutomation.isRunning(record.id))) return false
-      const settling = record && context.settlingWorktreeProjects.get(record.projectId)
+      if (!record) return false
+      const settling = context.settlingWorktreeProjects.get(record.projectId)
       if (settling) await settling
       record = (await context.agentWorktrees.all()).find((item) => item.id === id)
       if (!record) return false
-      if (context.startingWorktreeProjects.has(record.projectId)
-        || context.headless.isProjectRunning(record.projectId)
-        || context.worktreeAutomation.isRunning(record.id)) return false
+      if (!await waitForWorktreeIdle(context, record.projectId, record.id)) return false
       const projectId = record.projectId
       if (!await context.agentWorktrees.discardClean(cwd, id)) return false
+      await context.headlessRecovery.clearProject(projectId)
       await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== projectId) })
       return true
     }

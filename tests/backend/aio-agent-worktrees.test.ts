@@ -38,9 +38,9 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
-  it('discards only untouched provisional worktrees', async () => {
+  it('discards a clean worktree after a host restart and keeps a dirty one', async () => {
     const { root, cwd } = await repository()
-    const manager = new AgentWorktreeManager({
+    const createManager = () => new AgentWorktreeManager({
       statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
       authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
       registerProject: async (directory) => ({
@@ -50,18 +50,15 @@ describe('AgentWorktreeManager', () => {
       status,
     })
     const options = { kind: 'headless', agent: 'claude' } as const
-    const provisional = await manager.create(cwd, options, true)
-    const used = await manager.create(cwd, options, true)
-    const dirty = await manager.create(cwd, options, true)
-    manager.markUsed(used.projectId)
+    const clean = await createManager().create(cwd, options)
+    const dirty = await createManager().create(cwd, options)
     await writeFile(join(dirty.cwd, 'untracked.txt'), 'keep')
+    const reloaded = createManager()
 
-    expect(await manager.discardUnused(cwd, used.id, async () => true)).toBeUndefined()
-    expect(await manager.discardUnused(cwd, dirty.id, async () => true)).toBeUndefined()
-    expect(await manager.discardUnused(cwd, provisional.id, async () => true)).toMatchObject({ id: provisional.id })
-    await expect(stat(provisional.cwd)).rejects.toHaveProperty('code', 'ENOENT')
-    expect((await git(cwd, 'branch', '--list', provisional.branch)).stdout).toBe('')
-    expect((await manager.list(cwd, false)).map(({ id }) => id)).toEqual([dirty.id, used.id])
+    expect(await reloaded.discardClean(cwd, clean.id)).toBe(true)
+    expect(await reloaded.discardClean(cwd, dirty.id)).toBe(false)
+    await expect(stat(clean.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'branch', '--list', clean.branch)).stdout).toBe('')
     expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
   })
 

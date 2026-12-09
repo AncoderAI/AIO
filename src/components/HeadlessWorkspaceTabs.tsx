@@ -217,7 +217,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }, [])
 
   const discardWorktree = useCallback((root: string, id: string) => {
-    void window.prime?.projects.discardUnusedAgentWorktree?.(root, id).catch((error: unknown) => onError?.(error))
+    void window.prime?.projects.discardAgentWorktree?.(root, id).catch((error: unknown) => onError?.(error))
   }, [onError])
 
   const prepareTab = useCallback(async (id: string, entry: TabPreparation) => {
@@ -392,20 +392,11 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const scope = scopes[scopeKeyValue]
     const tab = scope?.tabs.find((candidate) => candidate.id === id)
     if (!scope || !tab) return
-    if (tab.running) await workspaceRefs.current.get(id)?.cancel()
+    await workspaceRefs.current.get(id)?.cancel()
     const entry = preparations.current.get(id)
     preparations.current.delete(id)
     const worktreeId = entry?.worktreeId ?? tab.worktreeId
-    if (worktreeId) {
-      const submitted = entry ? entry.submitted : tab.submitted
-      if (submitted || !entry) {
-        // A restored tab has no preparation entry, so the host deletes its
-        // worktree only when the branch is clean and unchanged or already merged.
-        void window.prime?.projects.discardAgentWorktree?.(entry?.root ?? tab.sourceCwd, worktreeId).catch((error: unknown) => onError?.(error))
-      } else {
-        discardWorktree(entry.root, worktreeId)
-      }
-    }
+    if (worktreeId) discardWorktree(entry?.root ?? tab.sourceCwd, worktreeId)
     setScopes((current) => {
       const latest = current[scopeKeyValue]
       if (!latest) return current

@@ -99,7 +99,6 @@ function contains(root: string, path: string): boolean {
 }
 
 export class AgentWorktreeManager {
-  private readonly unused = new Map<string, string>()
   private readonly discarding = new Set<string>()
   private state = emptyState()
   private loaded?: Promise<void>
@@ -129,7 +128,7 @@ export class AgentWorktreeManager {
     await this.writes
   }
 
-  async create(cwdValue: string, input: AgentWorktreeCreateOptions, provisional = false): Promise<AgentWorktreeRecord> {
+  async create(cwdValue: string, input: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord> {
     await this.load()
     if (!isAgentWorktreeInput(input)) throw new TypeError('Invalid agent worktree options')
     const owner = await this.options.authorizeOwner(cwdValue)
@@ -172,37 +171,7 @@ export class AgentWorktreeManager {
     }
     this.state.worktrees.push(created)
     await this.persist()
-    if (provisional && input.kind === 'headless') this.unused.set(created.projectId, owner.cwd)
     return { ...created }
-  }
-
-  markUsed(projectId: string): void {
-    if (this.discarding.has(projectId)) throw new Error('Session worktree is being discarded')
-    this.unused.delete(projectId)
-  }
-
-  async discardUnused(ownerCwd: string, id: string, canDiscard: (record: AgentWorktreeRecord) => Promise<boolean>): Promise<AgentWorktreeRecord | undefined> {
-    const owner = await this.options.authorizeOwner(ownerCwd)
-    const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
-    if (!record || this.unused.get(record.projectId) !== owner.cwd || this.discarding.has(record.projectId)) return
-    this.discarding.add(record.projectId)
-    try {
-      if (!await canDiscard(record)) return
-      const linked = (await listGitWorktrees(owner.cwd)).find((tree) => resolve(tree.path) === resolve(record.cwd))
-      if (linked?.branch !== record.branch || linked.head !== record.baseCommit) return
-      const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
-      const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignored', '--ignore-submodules=none'], { ...options, cwd: record.cwd })
-      if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout) return
-      const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', record.cwd], { ...options, cwd: owner.cwd })
-      if (removed.code !== 0 || removed.timedOut) return
-      this.unused.delete(record.projectId)
-      await runProcess('git', ['update-ref', '-d', 'refs/heads/' + record.branch, record.baseCommit], { ...options, cwd: owner.cwd })
-      this.state.worktrees = this.state.worktrees.filter((item) => item.id !== id)
-      await this.persist()
-      return record
-    } finally {
-      this.discarding.delete(record.projectId)
-    }
   }
 
   /** Releases the directory of a session whose turn left no changes; the branch keeps the session identity. */

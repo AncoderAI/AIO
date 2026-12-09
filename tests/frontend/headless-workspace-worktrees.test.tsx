@@ -53,7 +53,7 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
-it('discards an unused worktree provisionally and a submitted one permanently when tabs close', async () => {
+it('discards a tab worktree through the permanent path whether or not it was submitted', async () => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
@@ -62,11 +62,10 @@ it('discards an unused worktree provisionally and a submitted one permanently wh
     created += 1
     return { id: `tree-${created}`, projectId: `project-${created}`, cwd: `/tree/${created}`, branch: `branch-${created}` }
   })
-  const discardUnused = vi.fn().mockResolvedValue(true)
   const discardUsed = vi.fn().mockResolvedValue(true)
   const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
   Object.defineProperty(window, 'prime', { configurable: true, value: {
-    projects: { createAgentWorktree: create, discardUnusedAgentWorktree: discardUnused, discardAgentWorktree: discardUsed },
+    projects: { createAgentWorktree: create, discardAgentWorktree: discardUsed },
     headless: { run },
   } })
   const input = () => container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
@@ -84,14 +83,13 @@ it('discards an unused worktree provisionally and a submitted one permanently wh
     await act(async () => input().form!.requestSubmit())
     await close()
     expect(discardUsed).toHaveBeenCalledExactlyOnceWith('/source', 'tree-1')
-    expect(discardUnused).not.toHaveBeenCalled()
 
     await act(async () => ref.current!.openTab('claude'))
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))
     await vi.waitFor(() => expect(input().disabled).toBe(false))
     await close()
-    expect(discardUnused).toHaveBeenCalledExactlyOnceWith('/source', 'tree-2')
-    expect(discardUsed).toHaveBeenCalledTimes(1)
+    expect(discardUsed).toHaveBeenCalledTimes(2)
+    expect(discardUsed).toHaveBeenLastCalledWith('/source', 'tree-2')
   } finally {
     act(() => root.unmount())
     container.remove()
