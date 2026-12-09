@@ -1223,7 +1223,7 @@ export default function App() {
       const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
       const sourceCwd = inCurrentProject ? workspace.workspaceRef.current.cwd ?? project.primaryFolder : project.primaryFolder
       if (!inCurrentProject) void selectProject(project)
-      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id)
+      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id)
       expandHeadlessPane()
       setGitGraphOpen(false)
       setView('session')

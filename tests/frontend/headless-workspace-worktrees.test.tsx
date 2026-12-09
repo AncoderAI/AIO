@@ -53,7 +53,7 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
-it('discards an unused worktree provisionally and a submitted one permanently when tabs close', async () => {
+it('discards a tab worktree through the permanent path whether or not it was submitted', async () => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
@@ -62,11 +62,10 @@ it('discards an unused worktree provisionally and a submitted one permanently wh
     created += 1
     return { id: `tree-${created}`, projectId: `project-${created}`, cwd: `/tree/${created}`, branch: `branch-${created}` }
   })
-  const discardUnused = vi.fn().mockResolvedValue(true)
   const discardUsed = vi.fn().mockResolvedValue(true)
   const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
   Object.defineProperty(window, 'prime', { configurable: true, value: {
-    projects: { createAgentWorktree: create, discardUnusedAgentWorktree: discardUnused, discardAgentWorktree: discardUsed },
+    projects: { createAgentWorktree: create, discardAgentWorktree: discardUsed },
     headless: { run },
   } })
   const input = () => container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
@@ -84,14 +83,45 @@ it('discards an unused worktree provisionally and a submitted one permanently wh
     await act(async () => input().form!.requestSubmit())
     await close()
     expect(discardUsed).toHaveBeenCalledExactlyOnceWith('/source', 'tree-1')
-    expect(discardUnused).not.toHaveBeenCalled()
 
     await act(async () => ref.current!.openTab('claude'))
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))
     await vi.waitFor(() => expect(input().disabled).toBe(false))
     await close()
-    expect(discardUnused).toHaveBeenCalledExactlyOnceWith('/source', 'tree-2')
-    expect(discardUsed).toHaveBeenCalledTimes(1)
+    expect(discardUsed).toHaveBeenCalledTimes(2)
+    expect(discardUsed).toHaveBeenLastCalledWith('/source', 'tree-2')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it.each(['omp', 'claude', 'codex', 'pi'] as const)('discards a closed %s tab through the same worktree path for both roles', async (provider) => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  let created = 0
+  const create = vi.fn(async () => {
+    created += 1
+    return { id: `tree-${created}`, projectId: `project-${created}`, cwd: `/tree/${created}`, branch: `aio/session/${provider}-${created}` }
+  })
+  const discard = vi.fn().mockResolvedValue(true)
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    projects: { createAgentWorktree: create, discardAgentWorktree: discard },
+    headless: { run: vi.fn() },
+  } })
+  const close = async () => act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
+    for (const [index, role] of ([undefined, 'bot'] as const).entries()) {
+      await act(async () => ref.current!.openTab(provider, role))
+      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(index + 1))
+      await close()
+      await vi.waitFor(() => expect(discard).toHaveBeenCalledTimes(index + 1))
+      expect(discard).toHaveBeenLastCalledWith('/source', `tree-${index + 1}`)
+    }
   } finally {
     act(() => root.unmount())
     container.remove()
@@ -419,6 +449,66 @@ it('restores a worktree tab and its session after the renderer restarts', async 
     act(() => root.unmount())
     container.remove()
     window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('backfills the worktree id of a persisted tab from the host ledger', async () => {
+  window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
+    version: 1,
+    scopes: {
+      'source\0/source': {
+        activeId: 'legacy',
+        tabs: [{
+          id: 'legacy', projectId: 'tree-project', cwd: '/tree/1', ownerProjectId: 'source',
+          sourceCwd: '/source', provider: 'claude', ordinal: 1, resume: 'resume-1',
+        }],
+      },
+    },
+  }))
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const list = vi.fn().mockResolvedValue([{ id: 'tree-1', projectId: 'tree-project', cwd: '/tree/1', branch: 'aio/session/claude-1' }])
+  const discard = vi.fn().mockResolvedValue(true)
+  Object.defineProperty(window, 'prime', {
+    configurable: true,
+    value: { projects: { listAgentWorktrees: list, discardAgentWorktree: discard } },
+  })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    await vi.waitFor(() => expect(list).toHaveBeenCalledWith('/source', false))
+    await vi.waitFor(() => expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toContain('worktreeId'))
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
+    await vi.waitFor(() => expect(discard).toHaveBeenCalledWith('/source', 'tree-1'))
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('carries the worktree id when opening a previous session', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const discard = vi.fn().mockResolvedValue(true)
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: { discardAgentWorktree: discard } } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    await act(async () => ref.current!.restoreSession({
+      id: 'session-1', projectId: 'tree-project', cwd: '/tree/1', pluginId: 'claude',
+      title: 'Previous session', updatedAt: new Date().toISOString(), messages: [], resume: 'resume-1',
+    }, '/source', 'source', 'tree-1'))
+    expect(container.querySelector('[role="tab"][aria-label="Claude Code"]')?.getAttribute('title')).toContain('tree-1')
+    expect(container.querySelector('[data-worktree-id="tree-1"]')).not.toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
+    await vi.waitFor(() => expect(discard).toHaveBeenCalledWith('/source', 'tree-1'))
+  } finally {
+    act(() => root.unmount())
+    container.remove()
     Reflect.deleteProperty(window, 'prime')
   }
 })

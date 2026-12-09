@@ -1227,7 +1227,6 @@ export interface PrimeWorkApi {
     listWorktrees(cwd: string, harness?: HarnessId): Promise<GitWorktree[]>
     listAgentWorktrees?(cwd: string, refreshStatus?: boolean): Promise<AgentWorktreeRecord[]>
     createAgentWorktree?(cwd: string, options: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord>
-    discardUnusedAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>
     discardAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>
     diffAgentWorktree?(cwd: string, id: string): Promise<GitDiff>
     openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>

@@ -38,6 +38,27 @@ describe('headless coding CLI service', () => {
     expect(service.get(job.id)).toMatchObject({ status: 'idle', dispatchSummaries: [summary] })
   })
 
+  it('cancels only the running jobs of a closing worktree project', async () => {
+    const cancelCoding = vi.fn(() => true)
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async (_plugin, cwd) => runningSession(cwd === '/one' ? 'session-1' : 'session-2'),
+      cancelCoding,
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    await service.start({ pluginId: 'claude', projectId: 'one', cwd: '/one', prompt: 'first' })
+    await service.start({ pluginId: 'claude', projectId: 'two', cwd: '/two', prompt: 'second' })
+
+    expect(await service.cancelProject('one')).toBe(true)
+    expect(cancelCoding).toHaveBeenCalledExactlyOnceWith('session-1')
+    service.onCodingSession({ ...runningSession('session-1'), status: 'cancelled', revision: 2 })
+    expect(service.isProjectRunning('one')).toBe(false)
+    expect(service.isProjectRunning('two')).toBe(true)
+  })
+
   it('gives an ordinary headless turn a follow-up inbox and accepts its decisions', async () => {
     let inputHandled: ((id: string) => void) | undefined
     let prompt = ''

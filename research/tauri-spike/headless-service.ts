@@ -139,6 +139,12 @@ export class HeadlessService {
     return [...this.jobs.values()].some((job) => job.projectId === projectId && job.status === 'running')
   }
 
+  async cancelProject(projectId: string): Promise<boolean> {
+    const running = [...this.jobs.values()].filter((job) => job.projectId === projectId && job.status === 'running')
+    const cancelled = await Promise.all(running.map((job) => this.cancel(job.id)))
+    return cancelled.some(Boolean)
+  }
+
   async start(raw: unknown): Promise<HeadlessJob> {
     const options = startOptions(raw)
     const requestedResumeKey = options.resume ? `${options.pluginId}\0${options.resume}` : undefined

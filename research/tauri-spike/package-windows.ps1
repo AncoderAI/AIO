@@ -52,7 +52,7 @@ $portableName = $setup.Name -replace '-setup\.exe$', '-portable.exe'
 $portablePath = Join-Path $setup.DirectoryName $portableName
 $buildId = [guid]::NewGuid().ToString('N')
 $stagingName = '.aio-portable-' + $buildId
-$staging = New-Item -ItemType Directory -Path (Join-Path $setup.DirectoryName $stagingName)
+$staging = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) $stagingName)
 try {
     $payload = Join-Path $staging.FullName 'payload'
     & $sevenZip x $setup.FullName 'ancoder-tauri-spike.exe' 'probe-sidecar\*' "-o$payload" -y
@@ -88,7 +88,7 @@ try {
     }
 } finally {
     $resolvedStaging = Resolve-Path -LiteralPath $staging.FullName
-    if ($resolvedStaging.Path -eq (Join-Path $setup.DirectoryName $stagingName)) {
+    if ($resolvedStaging.Path -eq $staging.FullName) {
         Remove-Item -LiteralPath $resolvedStaging.Path -Recurse -Force
     }
 }

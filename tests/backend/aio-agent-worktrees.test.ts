@@ -38,9 +38,9 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
-  it('discards only untouched provisional worktrees', async () => {
+  it('discards a clean worktree after a host restart and keeps a dirty one', async () => {
     const { root, cwd } = await repository()
-    const manager = new AgentWorktreeManager({
+    const createManager = () => new AgentWorktreeManager({
       statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
       authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
       registerProject: async (directory) => ({
@@ -50,18 +50,15 @@ describe('AgentWorktreeManager', () => {
       status,
     })
     const options = { kind: 'headless', agent: 'claude' } as const
-    const provisional = await manager.create(cwd, options, true)
-    const used = await manager.create(cwd, options, true)
-    const dirty = await manager.create(cwd, options, true)
-    manager.markUsed(used.projectId)
+    const clean = await createManager().create(cwd, options)
+    const dirty = await createManager().create(cwd, options)
     await writeFile(join(dirty.cwd, 'untracked.txt'), 'keep')
+    const reloaded = createManager()
 
-    expect(await manager.discardUnused(cwd, used.id, async () => true)).toBeUndefined()
-    expect(await manager.discardUnused(cwd, dirty.id, async () => true)).toBeUndefined()
-    expect(await manager.discardUnused(cwd, provisional.id, async () => true)).toMatchObject({ id: provisional.id })
-    await expect(stat(provisional.cwd)).rejects.toHaveProperty('code', 'ENOENT')
-    expect((await git(cwd, 'branch', '--list', provisional.branch)).stdout).toBe('')
-    expect((await manager.list(cwd, false)).map(({ id }) => id)).toEqual([dirty.id, used.id])
+    expect(await reloaded.discardClean(cwd, clean.id)).toBe(true)
+    expect(await reloaded.discardClean(cwd, dirty.id)).toBe(false)
+    await expect(stat(clean.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'branch', '--list', clean.branch)).stdout).toBe('')
     expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
   })
 
@@ -142,6 +139,35 @@ describe('AgentWorktreeManager', () => {
     expect(await manager.release(record, cwd)).toBe(false)
     expect(await manager.discardClean(cwd, record.id)).toBe(false)
     expect(await readFile(join(record.cwd, 'change.txt'), 'utf8')).toBe('keep\n')
+  }, 30_000)
+
+  it('discards a clean worktree after its branch is merged into the target', async () => {
+    const { root, cwd } = await repository()
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async (directory) => ({
+        id: directory, path: directory, folders: [directory], primaryFolder: directory,
+        name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+      }),
+      status,
+    })
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    await writeFile(join(record.cwd, 'merged.txt'), 'merged\n')
+    await git(record.cwd, 'add', 'merged.txt')
+    await git(record.cwd, 'commit', '-q', '-m', 'session change')
+
+    expect(await manager.discardClean(cwd, record.id)).toBe(false)
+    await git(cwd, 'merge', '--ff-only', record.branch)
+    await writeFile(join(record.cwd, 'untracked.txt'), 'keep\n')
+    expect(await manager.discardClean(cwd, record.id)).toBe(false)
+    expect(await readFile(join(record.cwd, 'untracked.txt'), 'utf8')).toBe('keep\n')
+    await rm(join(record.cwd, 'untracked.txt'))
+
+    expect(await manager.discardClean(cwd, record.id)).toBe(true)
+    await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toBe('')
+    expect(await manager.all()).toEqual([])
   }, 30_000)
 
   it.skipIf(process.platform !== 'win32')('checks out long paths without changing repository Git configuration', async () => {
