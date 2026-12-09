@@ -1,6 +1,6 @@
 import { Bot, BrainCircuit, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
 import { forwardRef, useCallback, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
+import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle, type HeadlessPrompt } from './HeadlessBotWorkspace'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { isNotGitRepository } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
@@ -31,6 +31,7 @@ interface HeadlessWorkspaceTab {
   initialSession?: HeadlessSession
   resume?: string
   branch?: string
+  prompt?: HeadlessPrompt
   preparing?: boolean
   preparationError?: string
 }
@@ -53,7 +54,8 @@ interface TabPreparation {
 }
 
 export interface HeadlessWorkspaceTabsHandle {
-  openTab(provider: HeadlessProvider, role?: 'bot'): void
+  openTab(provider: HeadlessProvider, role?: 'bot', options?: { prompt?: HeadlessPrompt; root?: boolean }): boolean
+  openDefaultTab(prompt: HeadlessPrompt): boolean
   showConversation(projectId?: string, cwd?: string): void
   restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string): void
 }
@@ -144,14 +146,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     }
   }, [discardWorktree, onError, updateTab])
 
-  const openTab = useCallback((provider: HeadlessProvider, role?: 'bot') => {
-    if (!projectId || !cwd) return
-    if (provider === 'grok-build' && !grokBuildReady) return
+  const openTab = useCallback((provider: HeadlessProvider, role?: 'bot', options?: { prompt?: HeadlessPrompt; root?: boolean }) => {
+    if (!projectId || !cwd) return false
+    if (provider === 'grok-build' && !grokBuildReady) return false
     const key = scopeKey(projectId, cwd)!
     // Tab ids also scope persisted pending input. A random id prevents a new
     // tab from inheriting a stale queue left by an earlier AIO run.
     const id = crypto.randomUUID()
-    const preparing = !nonGitProject && provider !== 'grok-build'
+    const preparing = !options?.root && !nonGitProject && provider !== 'grok-build'
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const activeTab = scope.tabs.find((candidate) => candidate.id === scope.activeId)
@@ -168,6 +170,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         ...(role === 'bot' ? { companionProvider: activeTab && !activeTab.role ? activeTab.provider : defaultProvider } : {}),
         role,
         ...(role === 'bot' ? { botConversationId: crypto.randomUUID() } : {}),
+        ...(options?.prompt && !role ? { prompt: options.prompt, codexModel: scope.codexModel, codexReasoningEffort: scope.codexReasoningEffort } : {}),
         ordinal,
         running: false,
       }
@@ -178,7 +181,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       preparations.current.set(id, entry)
       void prepareTab(id, entry)
     }
-  }, [branch, cwd, getModelRoute, grokBuildReady, nonGitProject, prepareTab, projectId])
+    return true
+  }, [branch, cwd, defaultProvider, getModelRoute, grokBuildReady, nonGitProject, prepareTab, projectId])
+
+  // The default workspace runs in the project directory itself. Mirror that when
+  // its first submission opens a tab, instead of moving the turn into a worktree.
+  const openDefaultTab = useCallback((prompt: HeadlessPrompt) => defaultProvider
+    ? openTab(defaultProvider, undefined, { prompt, root: true })
+    : false, [defaultProvider, openTab])
 
   const showConversation = useCallback((targetProjectId = projectId, targetCwd = cwd) => {
     const targetScope = scopeKey(targetProjectId, targetCwd)
@@ -212,7 +222,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     })
   }, [getModelRoute])
 
-  useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession }), [openTab, showConversation, restoreSession])
+  useImperativeHandle(forwardedRef, () => ({ openTab, openDefaultTab, showConversation, restoreSession }), [openDefaultTab, openTab, showConversation, restoreSession])
 
   const select = (id: string) => {
     if (!currentScope) return
@@ -435,6 +445,8 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           role={tab.role ?? 'ordinary'}
           botPicker={creationMenus(tab)}
           initialSession={tab.initialSession}
+          initialPrompt={tab.prompt}
+          onInitialPromptConsumed={() => updateTab(scope, tab.id, { prompt: undefined })}
           botConversationId={tab.botConversationId}
           onResumeChange={(resume) => setScopes((current) => {
             const stored = current[scope]

@@ -3,6 +3,7 @@
 import { act, createRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
+import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
 import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
 import { I18nProvider } from '../../src/lib/i18n'
 import type { HeadlessJob, HeadlessStartOptions } from '../../src/types/api'
@@ -361,6 +362,49 @@ it('does not expose an active Bot tab queue as recoverable until its source tab 
     expect(cancel).toHaveBeenCalledOnce()
     await vi.waitFor(() => expect(container.textContent).toContain('Pending input from this project and agent'))
     expect(container.textContent).toContain('private queued follow-up')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('opens an OMP tab in the project directory when the default OMP workspace sends', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
+  const create = vi.fn().mockResolvedValue({ id: 'pi-tree', projectId: 'pi-project', cwd: '/pi-tree', branch: 'pi' })
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    headless: { run }, projects: { createAgentWorktree: create },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" defaultProvider="omp"
+      legacy={(visible) => <HeadlessBotWorkspace
+        projectId="source" cwd="/source" choice="omp" showEmpty={false} visible={visible}
+        onSendRequest={(prompt) => ref.current?.openDefaultTab(prompt) ?? false}
+      />}
+    /></I18nProvider>))
+    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab="conversation"] textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'default prompt')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })))
+
+    const ompTab = container.querySelector<HTMLElement>('[data-provider="omp"]')!
+    expect(ompTab).not.toBeNull()
+    expect(ompTab.querySelector('[role="tab"]')!.getAttribute('aria-selected')).toBe('true')
+    expect(create).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'omp', projectId: 'source', cwd: '/source', prompt: 'default prompt' })
+
+    await act(async () => { ref.current!.openTab('pi') })
+    expect(container.querySelector('[data-provider="omp"]')).not.toBeNull()
+    expect(container.querySelectorAll('[role="tab"]').length).toBe(2)
+    expect(container.querySelector<HTMLElement>('[data-provider="pi"] [role="tab"]')!.getAttribute('aria-selected')).toBe('true')
   } finally {
     act(() => root.unmount())
     container.remove()

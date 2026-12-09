@@ -1640,6 +1640,7 @@ export default function App() {
                       visible={visible && !workspace.activeSessionId}
                       messageEnterAction={settingsState.settings.messageEnterAction}
                       onOpenFileLink={bridge ? openTranscriptFile : undefined}
+                      onSendRequest={(prompt) => headlessTabsRef.current?.openDefaultTab(prompt) ?? false}
                     />
                   </>}
                   messageEnterAction={settingsState.settings.messageEnterAction}

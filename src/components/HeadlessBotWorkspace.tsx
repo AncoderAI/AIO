@@ -41,10 +41,15 @@ interface HeadlessBotMessage {
   splitJobId?: string
 }
 
-interface DraftImage {
+export interface DraftImage {
   id: string
   file: File
   name: string
+}
+
+export interface HeadlessPrompt {
+  text: string
+  images?: DraftImage[]
 }
 
 function ImagePreview({ image, onRemove }: { image: DraftImage; onRemove?(): void }) {
@@ -230,11 +235,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   visible?: boolean
   showEmpty?: boolean
   initialSession?: HeadlessSession
+  initialPrompt?: HeadlessPrompt
   botConversationId?: string
   onResumeChange?(resume: string): void
   onRunningChange?(running: boolean, route?: string): void
   onDraftContentChange?(hasContent: boolean): void
   onMessageAccepted?(): void
+  onInitialPromptConsumed?(): void
+  /** Return true when another workspace takes over the submission. */
+  onSendRequest?(prompt: HeadlessPrompt): boolean
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
 }>(function HeadlessBotWorkspace({
   tabId,
@@ -256,11 +265,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   visible = true,
   showEmpty = true,
   initialSession,
+  initialPrompt,
   botConversationId,
   onResumeChange,
   onRunningChange,
   onDraftContentChange,
   onMessageAccepted,
+  onInitialPromptConsumed,
+  onSendRequest,
   onOpenFileLink,
 }, forwardedRef) {
   const { locale, t } = useI18n()
@@ -273,7 +285,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const [recoveryCandidates, setRecoveryCandidates] = useState<PendingInputCandidate[]>([])
   const [scopes, setScopes] = useState<ScopeMap>(() => key && initialSession
     ? { [key]: { draft: '', messages: initialSession.messages, resume: initialSession.resume, botConversationId: initialSession.botConversationId, olderCursor: initialSession.olderCursor } }
-    : {})
+    : key && initialPrompt
+      ? { [key]: { draft: initialPrompt.text, images: initialPrompt.images, messages: [] } }
+      : {})
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
   const inFlight = useRef(new Set<string>())
@@ -298,6 +312,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const confirmedDeliveries = useRef(new Set<string>())
   const pendingCancels = useRef(new Map<string, { promise: Promise<boolean>; resolve(value: boolean): void }>())
   const queueSequence = useRef(0)
+  /** A seeded prompt is submitted exactly once, after the workspace can dispatch. */
+  const initialPromptSent = useRef(false)
   const composing = useRef(false)
   const runningChangeRef = useRef(onRunningChange)
   const pendingInputActivityVersion = useSyncExternalStore(
@@ -636,6 +652,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       onMessageAccepted?.()
       if (canDispatch && !busy && !queuedCount && !inFlight.current.has(key) && scope) {
         const text = scope.draft.trim() || t('composer.images.describe')
+        if (onSendRequest?.({ text, images: scope.images })) {
+          patch(key, (current) => ({ ...current, draft: '', images: undefined }))
+          return
+        }
         void startTurn({ id, text, images: scope.images }, true)
         return
       }
@@ -806,6 +826,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       inFlight.current.delete(key)
     }
   })
+
+  useEffect(() => {
+    if (!key || !initialPrompt || initialPromptSent.current || !canDispatch) return
+    initialPromptSent.current = true
+    onInitialPromptConsumed?.()
+    const text = initialPrompt.text.trim()
+    if (!text && !initialPrompt.images?.length) return
+    void startTurn({ id: ++queueSequence.current, text: text || t('composer.images.describe'), images: initialPrompt.images, submittedAt: Date.now() }, true)
+  }, [canDispatch, initialPrompt, key, onInitialPromptConsumed, startTurn, t])
 
   const nextMessage = (scope?.queued ?? []).find((message) => !message.deliveryUncertain)
   const runningInputJobId = busy && !scope?.pendingDelivery && running ? scope?.job?.id : undefined
