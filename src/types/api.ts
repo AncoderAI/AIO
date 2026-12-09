@@ -477,6 +477,8 @@ export interface AgentWorktreeRecord {
   changeCount: number
   error?: string
   released?: boolean
+  /** Set when a closed tab asked for disposal while the worktree was busy. */
+  disposeRequestedAt?: string
   automation?: AgentWorktreeAutomationStatus
   recovery?: { phase: 'running' | 'interrupted'; error?: string }
 }
@@ -1011,6 +1013,13 @@ export interface HeadlessTask {
   cancel(): Promise<boolean>
 }
 
+/** Why a project cannot accept a new headless turn right now. */
+export interface HeadlessProjectState {
+  starting: boolean
+  /** A small descriptor so the renderer can explain the wait without streaming the turn. */
+  job?: Pick<HeadlessJob, 'id' | 'projectId' | 'pluginId' | 'status'>
+}
+
 export interface HeadlessSessionSummary {
   id: string
   projectId: string
@@ -1194,6 +1203,7 @@ export interface PrimeWorkApi {
     run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void): Promise<HeadlessTask>
     listCodexModels?(cwd: string): Promise<CodexHeadlessModel[]>
     start(options: HeadlessStartOptions): Promise<HeadlessJob>
+    projectState?(projectId: string): Promise<HeadlessProjectState>
     get(id: string): Promise<HeadlessJob>
     cancel(id: string): Promise<boolean>
     steer?(id: string, text: string, images?: readonly PromptImage[]): Promise<boolean>

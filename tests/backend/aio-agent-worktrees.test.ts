@@ -294,6 +294,41 @@ describe('AgentWorktreeManager', () => {
     ])
   }, 30_000)
 
+  it('persists a close intent across restarts until the worktree takes it back', async () => {
+    const { root, cwd } = await repository()
+    const managerOptions = {
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (value: string) => ({ cwd: await realpath(value), ownerProjectId: 'owner-project' }),
+      registerProject: async (value: string): Promise<ProjectRecord> => {
+        const path = await realpath(value)
+        return {
+          id: 'worktree-project', harness: 'omp', name: 'agent', path, folders: [path], primaryFolder: path,
+          pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), sessionCount: 0,
+        }
+      },
+      status,
+    }
+    const record = await new AgentWorktreeManager(managerOptions).create(cwd, { kind: 'headless', agent: 'claude' })
+    const manager = new AgentWorktreeManager(managerOptions)
+
+    expect(await manager.requestDispose(record.id)).toBe(true)
+    const requestedAt = (await manager.findByProjectId(record.projectId))?.disposeRequestedAt
+    expect(requestedAt).toBeTruthy()
+    const reloaded = new AgentWorktreeManager(managerOptions)
+    expect((await reloaded.findByProjectId(record.projectId))?.disposeRequestedAt).toBe(requestedAt)
+    // A sweep acting on an older intent must not remove a worktree whose tab
+    // reopened and took the close request back.
+    expect(await reloaded.discardClean(cwd, record.id, '2000-01-01T00:00:00.000Z')).toBe(false)
+    expect((await reloaded.findByProjectId(record.projectId))?.disposeRequestedAt).toBe(requestedAt)
+
+    // A stale clear from an older close must not cancel a newer intent.
+    await reloaded.clearDispose(record.id, '2000-01-01T00:00:00.000Z')
+    expect((await reloaded.findByProjectId(record.projectId))?.disposeRequestedAt).toBe(requestedAt)
+    await reloaded.clearDispose(record.id, requestedAt)
+    expect((await reloaded.findByProjectId(record.projectId))?.disposeRequestedAt).toBeUndefined()
+    expect(await reloaded.requestDispose('missing')).toBe(false)
+  }, 30_000)
+
   it('rolls back its generated worktree and branch when project authorization fails', async () => {
     const { root, cwd } = await repository()
     const manager = new AgentWorktreeManager({

@@ -84,6 +84,7 @@ interface HeadlessBotScope {
   modelRoute?: string
   processing?: boolean
   waitingForWorktree?: boolean
+  waitingForWorktreeReason?: 'starting' | 'running'
   error?: string
   queued?: QueuedMessage[]
   queuePaused?: boolean
@@ -716,7 +717,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           messages: updateAssistant(current.messages, job),
         }))
       }
-      const waitUntil = Date.now() + 120_000
       let task: HeadlessTask
       for (;;) {
         try {
@@ -724,13 +724,21 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           break
         } catch (error) {
           if (errorMessage(error) !== HEADLESS_WORKTREE_BUSY_MESSAGE) throw error
-          patch(key, (current) => current.waitingForWorktree ? current : { ...current, waitingForWorktree: true })
-          await new Promise<void>((resolve) => setTimeout(resolve, 1_000))
+          // A worktree accepts one turn at a time. Waiting is a normal queue
+          // state, not a failure: keep the message and send it as soon as the
+          // running turn (or a restart restore) settles. The composer's Stop
+          // action withdraws the message and brings it back as a draft.
+          const state = await window.prime?.headless?.projectState?.(projectId)?.catch(() => undefined)
+          patch(key, (current) => ({
+            ...current,
+            waitingForWorktree: true,
+            waitingForWorktreeReason: state?.starting ? 'starting' : 'running',
+          }))
+          await new Promise<void>((resolve) => setTimeout(resolve, state?.starting || state?.job ? 2_000 : 1_000))
           if (!mounted.current || pendingCancels.current.has(key)) {
             withdrewWhileWaiting = true
             throw error
           }
-          if (Date.now() >= waitUntil) throw new Error(t('headlessBot.worktreeWaitExpired'))
         }
       }
       admitted = true
@@ -1116,7 +1124,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }}>{locale === 'zh-CN' ? '继续发送' : 'Resume queue'}</button>
     </div> : null}
     <form className="headless-bot-workspace__composer" onSubmit={submit}>
-      {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t('headlessBot.waitingForWorktree')}</p> : null}
+      {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree')}</p> : null}
       {scope?.restoredJobId ? <p className="headless-bot-workspace__hint" role="status">
         {locale === 'zh-CN'
           ? '上一次任务仍在运行，队列将在它结束后继续发送。'
