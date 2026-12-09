@@ -1,5 +1,5 @@
 import { Bot, BrainCircuit, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
-import { forwardRef, useCallback, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { isNotGitRepository } from '@/lib/errors'
@@ -33,6 +33,8 @@ interface HeadlessWorkspaceTab {
   branch?: string
   preparing?: boolean
   preparationError?: string
+  worktreeId?: string
+  submitted?: boolean
 }
 
 interface TabScope {
@@ -40,6 +42,103 @@ interface TabScope {
   activeId: string
   codexModel?: string
   codexReasoningEffort?: string
+}
+
+const TABS_STORAGE_KEY = 'aio.headless-workspace-tabs.v1'
+
+function storedText(value: unknown, max = 4096): string | undefined {
+  return typeof value === 'string' && value.length > 0 && value.length <= max ? value : undefined
+}
+
+function isHeadlessProvider(value: unknown): value is HeadlessProvider {
+  return value === 'omp' || value === 'claude' || value === 'codex' || value === 'pi' || value === 'grok-build'
+}
+
+function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const tab = value as Record<string, unknown>
+  const id = storedText(tab.id, 256)
+  const projectId = storedText(tab.projectId, 256)
+  const cwd = storedText(tab.cwd)
+  const ownerProjectId = storedText(tab.ownerProjectId, 256)
+  const sourceCwd = storedText(tab.sourceCwd)
+  const provider = isHeadlessProvider(tab.provider) ? tab.provider : undefined
+  if (!id || !projectId || !cwd || !ownerProjectId || !sourceCwd || !provider) return undefined
+  const storedOrdinal = typeof tab.ordinal === 'number' && Number.isSafeInteger(tab.ordinal) && tab.ordinal > 0 ? tab.ordinal : ordinal
+  return {
+    id, projectId, cwd, ownerProjectId, sourceCwd, provider, ordinal: storedOrdinal, running: false,
+    ...(tab.role === 'bot' ? { role: 'bot' as const } : {}),
+    ...(isHeadlessProvider(tab.companionProvider) ? { companionProvider: tab.companionProvider } : {}),
+    ...(storedText(tab.botConversationId, 256) ? { botConversationId: storedText(tab.botConversationId, 256) } : {}),
+    ...(storedText(tab.sourceBranch, 255) ? { sourceBranch: storedText(tab.sourceBranch, 255) } : {}),
+    ...(storedText(tab.codexModel, 256) ? { codexModel: storedText(tab.codexModel, 256) } : {}),
+    ...(storedText(tab.codexReasoningEffort, 64) ? { codexReasoningEffort: storedText(tab.codexReasoningEffort, 64) } : {}),
+    ...(storedText(tab.grokBuildModel, 256) ? { grokBuildModel: storedText(tab.grokBuildModel, 256) } : {}),
+    ...(storedText(tab.resume) ? { resume: storedText(tab.resume) } : {}),
+    ...(storedText(tab.branch, 255) ? { branch: storedText(tab.branch, 255) } : {}),
+    ...(storedText(tab.worktreeId, 256) ? { worktreeId: storedText(tab.worktreeId, 256) } : {}),
+    ...(tab.submitted === true ? { submitted: true } : {}),
+  }
+}
+
+function loadScopes(): Record<string, TabScope> {
+  try {
+    const raw = window.localStorage.getItem(TABS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const stored = parsed as Record<string, unknown>
+    if (stored.version !== 1 || !stored.scopes || typeof stored.scopes !== 'object' || Array.isArray(stored.scopes)) return {}
+    const scopes: Record<string, TabScope> = {}
+    for (const [key, value] of Object.entries(stored.scopes as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+      const entry = value as Record<string, unknown>
+      if (!Array.isArray(entry.tabs)) continue
+      const tabs = entry.tabs.map((tab, index) => parseStoredTab(tab, index + 1))
+        .filter((tab): tab is HeadlessWorkspaceTab => Boolean(tab))
+      if (!tabs.length) continue
+      const activeId = storedText(entry.activeId, 256)
+      const codexModel = storedText(entry.codexModel, 256)
+      const codexReasoningEffort = storedText(entry.codexReasoningEffort, 64)
+      scopes[key] = {
+        tabs,
+        activeId: activeId && (activeId === LEGACY_ID || tabs.some((tab) => tab.id === activeId)) ? activeId : tabs[0].id,
+        ...(codexModel ? { codexModel } : {}),
+        ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
+      }
+    }
+    return scopes
+  } catch {
+    return {}
+  }
+}
+
+function persistScopes(scopes: Record<string, TabScope>): void {
+  try {
+    const stored = Object.fromEntries(Object.entries(scopes).flatMap(([key, scope]) => {
+      // A tab that is still creating its worktree cannot be restored safely:
+      // reopening it would create a second worktree.
+      const tabs = scope.tabs.filter((tab) => !tab.preparing && !tab.preparationError)
+      if (!tabs.length) return []
+      return [[key, {
+        activeId: scope.activeId,
+        tabs: tabs.map((tab) => ({
+          id: tab.id, projectId: tab.projectId, cwd: tab.cwd, ownerProjectId: tab.ownerProjectId,
+          sourceCwd: tab.sourceCwd, sourceBranch: tab.sourceBranch, provider: tab.provider,
+          companionProvider: tab.companionProvider, role: tab.role, botConversationId: tab.botConversationId,
+          ordinal: tab.ordinal, codexModel: tab.codexModel, codexReasoningEffort: tab.codexReasoningEffort,
+          grokBuildModel: tab.grokBuildModel, resume: tab.resume, branch: tab.branch,
+          worktreeId: tab.worktreeId, submitted: tab.submitted,
+        })),
+        ...(scope.codexModel ? { codexModel: scope.codexModel } : {}),
+        ...(scope.codexReasoningEffort ? { codexReasoningEffort: scope.codexReasoningEffort } : {}),
+      }]]
+    }))
+    if (!Object.keys(stored).length) window.localStorage.removeItem(TABS_STORAGE_KEY)
+    else window.localStorage.setItem(TABS_STORAGE_KEY, JSON.stringify({ version: 1, scopes: stored }))
+  } catch {
+    // A renderer without writable storage keeps tabs for this run only.
+  }
 }
 
 interface TabPreparation {
@@ -91,7 +190,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
   const cliFrequency = useChoiceFrequency('headless-cli')
   const botFrequency = useChoiceFrequency('headless-bot')
-  const [scopes, setScopes] = useState<Record<string, TabScope>>({})
+  const [scopes, setScopes] = useState<Record<string, TabScope>>(loadScopes)
   const grokCatalog = useModelCatalog('aio.grok-build.models.v1', grokBuildReady ? grokBuild.email ?? '' : undefined,
     () => window.prime?.grokBuild?.listModels?.() ?? Promise.resolve([]))
   const codexCatalog = useModelCatalog('aio.codex.models.v1', cwd,
@@ -131,7 +230,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         return
       }
       entry.worktreeId = target.id
-      updateTab(entry.scope, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch })
+      updateTab(entry.scope, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id })
     } catch (error) {
       if (!current()) return
       if (isNotGitRepository(error)) {
@@ -214,6 +313,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession }), [openTab, showConversation, restoreSession])
 
+  useEffect(() => { persistScopes(scopes) }, [scopes])
   const select = (id: string) => {
     if (!currentScope) return
     setScopes((current) => ({ ...current, [currentScope]: { ...(current[currentScope] ?? { tabs: [] }), activeId: id } }))
@@ -236,9 +336,16 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     if (tab.running) await workspaceRefs.current.get(id)?.cancel()
     const entry = preparations.current.get(id)
     preparations.current.delete(id)
-    if (entry?.worktreeId) {
-      if (entry.submitted) void window.prime?.projects.discardAgentWorktree?.(entry.root, entry.worktreeId).catch((error: unknown) => onError?.(error))
-      else discardWorktree(entry.root, entry.worktreeId)
+    const worktreeId = entry?.worktreeId ?? tab.worktreeId
+    if (worktreeId) {
+      const submitted = entry ? entry.submitted : tab.submitted
+      if (submitted || !entry) {
+        // A restored tab has no preparation entry, so the host only deletes
+        // its worktree when the branch still points at its base commit.
+        void window.prime?.projects.discardAgentWorktree?.(entry?.root ?? tab.sourceCwd, worktreeId).catch((error: unknown) => onError?.(error))
+      } else {
+        discardWorktree(entry.root, worktreeId)
+      }
     }
     setScopes((current) => {
       const latest = current[scopeKeyValue]
@@ -419,6 +526,7 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           onMessageAccepted={() => {
             const entry = preparations.current.get(tab.id)
             if (entry) entry.submitted = true
+            updateTab(scope, tab.id, { submitted: true })
           }}
           preparing={tab.preparing}
           preparationError={tab.preparationError}
@@ -435,6 +543,7 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
           role={tab.role ?? 'ordinary'}
           botPicker={creationMenus(tab)}
           initialSession={tab.initialSession}
+          initialResume={tab.resume}
           botConversationId={tab.botConversationId}
           onResumeChange={(resume) => setScopes((current) => {
             const stored = current[scope]

@@ -230,6 +230,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   visible?: boolean
   showEmpty?: boolean
   initialSession?: HeadlessSession
+  initialResume?: string
   botConversationId?: string
   onResumeChange?(resume: string): void
   onRunningChange?(running: boolean, route?: string): void
@@ -256,6 +257,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   visible = true,
   showEmpty = true,
   initialSession,
+  initialResume,
   botConversationId,
   onResumeChange,
   onRunningChange,
@@ -271,8 +273,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const [editing, setEditing] = useState<{ key: string; index: number; text: string }>()
   const [actionError, setActionError] = useState<{ key: string; message: string }>()
   const [recoveryCandidates, setRecoveryCandidates] = useState<PendingInputCandidate[]>([])
-  const [scopes, setScopes] = useState<ScopeMap>(() => key && initialSession
-    ? { [key]: { draft: '', messages: initialSession.messages, resume: initialSession.resume, botConversationId: initialSession.botConversationId, olderCursor: initialSession.olderCursor } }
+  const [scopes, setScopes] = useState<ScopeMap>(() => key && (initialSession || initialResume)
+    ? { [key]: { draft: '', messages: initialSession?.messages ?? [], resume: initialSession?.resume ?? initialResume, botConversationId: initialSession?.botConversationId, olderCursor: initialSession?.olderCursor } }
     : {})
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)

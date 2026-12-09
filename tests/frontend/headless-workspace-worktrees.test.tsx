@@ -2,12 +2,14 @@
 
 import { act, createRef } from 'react'
 import { createRoot } from 'react-dom/client'
-import { expect, it, vi } from 'vitest'
+import { beforeEach, expect, it, vi } from 'vitest'
 import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
 import { I18nProvider } from '../../src/lib/i18n'
 import type { HeadlessJob, HeadlessStartOptions } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+beforeEach(() => { window.localStorage.clear() })
 
 it.each([undefined, 'bot'] as const)('opens PI from the %s headless menu and routes submissions to its worktree', async (role) => {
   const container = document.body.appendChild(document.createElement('div'))
@@ -361,6 +363,58 @@ it('does not expose an active Bot tab queue as recoverable until its source tab 
     expect(cancel).toHaveBeenCalledOnce()
     await vi.waitFor(() => expect(container.textContent).toContain('Pending input from this project and agent'))
     expect(container.textContent).toContain('private queued follow-up')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('restores a worktree tab and its session after the renderer restarts', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  let root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const create = vi.fn(async () => ({ id: 'tree-1', projectId: 'tree-project', cwd: '/tree/1', branch: 'aio/session/claude-1' }))
+  const discard = vi.fn().mockResolvedValue(true)
+  const run = vi.fn(async (options: HeadlessStartOptions) => ({
+    id: 'job', cancel: async () => true,
+    result: Promise.resolve({ id: 'job', pluginId: options.pluginId, status: 'completed', text: 'done', resume: 'resume-1' }),
+  }))
+  Object.defineProperty(window, 'prime', {
+    configurable: true,
+    value: { projects: { createAgentWorktree: create, discardAgentWorktree: discard }, headless: { run } },
+  })
+  const render = async () => act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+    projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+  const typeAndSend = async (text: string) => {
+    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.form!.requestSubmit())
+  }
+  try {
+    await render()
+    await act(async () => ref.current!.openTab('claude'))
+    await vi.waitFor(() => expect(container.querySelector('[role="tab"][aria-label="Claude Code 1"]')).not.toBeNull())
+    await typeAndSend('first prompt')
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toContain('resume-1'))
+
+    act(() => root.unmount())
+    root = createRoot(container)
+    await render()
+    expect(container.querySelector('[role="tab"][aria-label="Claude Code 1"]')).not.toBeNull()
+    await typeAndSend('second prompt')
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({
+      pluginId: 'claude', projectId: 'tree-project', cwd: '/tree/1', prompt: 'second prompt', resume: 'resume-1',
+    })
+
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
+    expect(discard).toHaveBeenCalledWith('/source', 'tree-1')
   } finally {
     act(() => root.unmount())
     container.remove()
