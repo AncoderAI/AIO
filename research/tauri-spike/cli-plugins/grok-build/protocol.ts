@@ -27,7 +27,7 @@ export function sdkExecutionFailure(stage: string, error: unknown): string {
   return `Grok Build SDK failed while ${stage}: ${detail}${http}.`
 }
 export type WorkerRequest = { id: number } & (
-  { method: 'status' | 'login' | 'cancelLogin' | 'logout' | 'close' }
+  { method: 'status' | 'listModels' | 'login' | 'cancelLogin' | 'logout' | 'close' }
   | { method: 'run'; turn: WireTurn }
   | { method: 'cancel'; runId: number }
   | { method: 'steer'; runId: number; text: string }

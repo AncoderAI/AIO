@@ -17,6 +17,7 @@ export interface OmpHeadlessOptions {
   requireSessionPath(path: string): Promise<string>
   summaryReader?: (path: string, stat: Stats) => Promise<OmpSessionMetadata>
   publishText(runtimeId: string, update: HeadlessOmpUpdate): void
+  botConfigOverlayPath?: string
 }
 
 function responseText(value: unknown): string {
@@ -30,6 +31,11 @@ function responseText(value: unknown): string {
   return ''
 }
 
+function isOmpConfigCompatibilityFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /OMP (?:RPC exited|does not support RPC protocol)/i.test(message)
+}
+
 export class OmpHeadlessExecution {
   private readonly smokeCancels = new Map<string, AbortController>()
 
@@ -38,9 +44,22 @@ export class OmpHeadlessExecution {
   async start(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt> {
     if (this.options.smoke) return this.startSmoke(cwd, prompt, resume)
     await this.validateResume(cwd, resume)
-    const runtime = await this.options.agents.startUnattended(
-      { cwd, sessionPath: resume, ...(model ? { model } : {}) }, 'yolo', { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}) },
+    const start = (configOverlayPath?: string) => this.options.agents.startUnattended(
+      { cwd, sessionPath: resume, ...(model ? { model } : {}) },
+      'yolo',
+      { evictIdle: false, promptOnly: true, ...(environment ? { environment } : {}), ...(configOverlayPath ? { configOverlayPath } : {}) },
     )
+    const botConfigOverlayPath = environment ? this.options.botConfigOverlayPath : undefined
+    let runtime: RuntimeInfo
+    try {
+      runtime = await start(botConfigOverlayPath)
+    } catch (error) {
+      // Older OMP releases do not accept --config. A failed pre-prompt start
+      // is safe to retry without the optional overlay; the Bot remains usable
+      // with that release's native wait behavior.
+      if (!botConfigOverlayPath || !isOmpConfigCompatibilityFailure(error)) throw error
+      runtime = await start()
+    }
     try { onReady?.(runtime) }
     catch (error) {
       await this.options.agents.stop(runtime.runtimeId).catch(() => false)
@@ -70,11 +89,11 @@ export class OmpHeadlessExecution {
     return true
   }
 
-  async steer(runtimeId: string, prompt: string): Promise<boolean> {
+  async steer(runtimeId: string, prompt: string, images?: readonly PromptImage[]): Promise<boolean> {
     if (this.options.smoke) return false
     const runtime = this.options.agents.list().find((entry) => entry.runtimeId === runtimeId)
     if (!runtime?.isStreaming || runtime.isCompacting) return false
-    const receipt = await this.options.agents.command(runtimeId, { type: 'steer', message: prompt })
+    const receipt = await this.options.agents.command(runtimeId, { type: 'steer', message: prompt, ...(images?.length ? { images: [...images] } : {}) })
     return receipt.success !== false
   }
 

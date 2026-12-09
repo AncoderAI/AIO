@@ -25,3 +25,9 @@ AncoderWork 对上游的修改包括但不限于：收敛为 OMP 单后端、移
 
 界面视觉参考了 [DeepSeek Harness Desktop](https://github.com/anywhere-labs/deepseek-harness-desktop)
 的公开界面预览，仅作设计语言参考，未使用其源代码。
+
+LLM 网关中的服务商预设与模型标识参考自 [magpie](https://github.com/yetone/magpie)：
+
+- 上游：`yetone/magpie`，MIT License
+- 参考位置：`internal/catalog/bundled/api.json.gz`、`internal/routes`、`internal/gateway`
+- 使用方式：仅提取服务商地址、驱动类型和模型 ID，作为可编辑的本地预设；未复制其运行时实现。

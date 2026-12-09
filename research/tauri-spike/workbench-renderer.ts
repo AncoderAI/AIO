@@ -1,6 +1,6 @@
 import { runHeadlessTask } from '../../src/lib/headless-task'
 import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
-import type { HeadlessJob, HeadlessStartOptions, PrimeWorkApi, TerminalCreatedEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
+import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, PrimeWorkApi, TerminalCreatedEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
 interface TauriEvent<T> {
   payload: T
@@ -38,6 +38,7 @@ const domainNames: Record<DesktopDomain, string> = {
   longRun: 'long-run',
   skillRuns: 'skill-runs',
   providers: 'providers',
+  gateway: 'gateway',
   terminal: 'terminal',
   git: 'git',
   plugins: 'plugins',
@@ -48,6 +49,8 @@ const domainNames: Record<DesktopDomain, string> = {
 
 const eventMethods = new Map<string, string>([
   ['headless.onEvent', 'headless:event'],
+  ['headless.onWorktreeRecycled', 'headless:worktree-recycled'],
+  ['headless.onBotResultsChanged', 'headless:bot-results-changed'],
   ['app.onOpenSettings', 'app:open-settings'],
   ['app.onInstallOmpProgress', 'app:install-omp-progress'],
   ['updates.onChanged', 'updates:changed'],
@@ -59,6 +62,8 @@ const eventMethods = new Map<string, string>([
   ['browser.onChanged', 'browser:changed'],
   ['browser.onPointer', 'browser:pointer'],
   ['browser.onActivity', 'browser:activity'],
+  ['gateway.onChanged', 'gateway:changed'],
+  ['gateway.onAgentsChanged', 'gateway:agents-changed'],
 ])
 
 function methodName(value: string): string {
@@ -126,6 +131,8 @@ function terminalBridgeMethod(property: string): ((...args: never[]) => unknown)
       }
     case 'submitTask':
       return (...args: unknown[]) => request<void>('terminal:submit-task', args)
+    case 'switchModel':
+      return (...args: unknown[]) => request<void>('terminal:switch-model', args)
     case 'input':
       return (...args: unknown[]) => {
         // Separate Tauri invokes are asynchronous. Preserve the order of keystrokes and paste events.
@@ -172,6 +179,21 @@ function domainApi(domain: DesktopDomain): object {
   return new Proxy(Object.create(null) as object, {
     get(_target, property) {
       if (typeof property !== 'string') return undefined
+      if (domain === 'headless' && property === 'listBotResults') {
+        return async (projectId: string, cwd: string, conversationId: string) => {
+          const results = new Map<string, BotRecoveryResult>()
+          let offset = 0
+          while (true) {
+            const page = await request<{ rows: BotRecoveryResult[]; next?: number }>(
+              'headless:list-bot-results', [projectId, cwd, conversationId, offset],
+            )
+            for (const row of page.rows) results.set(row.id, row)
+            if (page.next === undefined) return [...results.values()]
+            if (page.next <= offset) throw new Error('Invalid bot result offset')
+            offset = page.next
+          }
+        }
+      }
       if (domain === 'headless' && property === 'run') {
         return (options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void) => runHeadlessTask({
           start: (input) => request('headless:start', [input]),
@@ -213,7 +235,7 @@ function domainApi(domain: DesktopDomain): object {
             && typeof payload === 'object' && payload !== null && 'phase' in payload) {
             callback((payload as { phase: unknown }).phase)
           } else callback(payload)
-        })
+        }, eventName === 'headless:bot-results-changed')
       }
       const channel = wireDomain + ':' + methodName(property)
       return (...args: unknown[]) => request(channel, args)

@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { BotTaskQueue, type BotQueueDispatch } from '../../research/tauri-spike/bot-task-queue'
 
 const directories: string[] = []
@@ -104,6 +104,47 @@ it('rejects malformed manifests and fails closed on invalid persisted attempts a
   await writeFile(file, JSON.stringify(state))
   await expect(BotTaskQueue.load(file, dispatch)).rejects.toThrow('Invalid or duplicate Bot queue attempt')
   expect(launched).toHaveLength(2)
+})
+
+it('waits for the terminal queue event without periodic wakeups', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'aio-queue-event-'))
+  directories.push(directory)
+  const file = join(directory, 'queue.json')
+  let launch!: BotQueueDispatch
+  const queue = await BotTaskQueue.create(file, {
+    tasks: [{ id: 'one', agent: 'omp', workflow: 'single', prompt: 'finish once' }],
+  }, async (task) => { launch = task })
+  await queue.start()
+  await vi.waitFor(() => expect(launch).toBeDefined())
+  let settled = false
+  const waiting = queue.waitForTerminal().finally(() => { settled = true })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  expect(settled).toBe(false)
+  await queue.report(launch.id, launch.attemptId, 'completed')
+  await expect(waiting).resolves.toMatchObject({ status: 'completed' })
+})
+
+it('bounds a terminal queue event wait without changing queue state', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'aio-queue-event-timeout-'))
+  directories.push(directory)
+  const queue = await BotTaskQueue.create(join(directory, 'queue.json'), {
+    tasks: [{ id: 'one', agent: 'omp', workflow: 'single', prompt: 'keep running' }],
+  }, async () => undefined)
+  await queue.start()
+  await expect(queue.waitForTerminal(1)).resolves.toMatchObject({ status: 'running' })
+})
+
+it('releases a terminal queue event wait when its client disconnects', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'aio-queue-event-abort-'))
+  directories.push(directory)
+  const queue = await BotTaskQueue.create(join(directory, 'queue.json'), {
+    tasks: [{ id: 'one', agent: 'omp', workflow: 'single', prompt: 'keep running' }],
+  }, async () => undefined)
+  await queue.start()
+  const controller = new AbortController()
+  const waiting = queue.waitForTerminal(undefined, controller.signal)
+  controller.abort()
+  await expect(waiting).resolves.toMatchObject({ status: 'running' })
 })
 
 it('dispatches all four agents, uses role-specific reports, and supports a workflow without review', async () => {

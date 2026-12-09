@@ -1,8 +1,10 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AgentWorktreeManager } from '../../research/tauri-spike/agent-worktrees'
 import { SessionWorktreeAutomation } from '../../research/tauri-spike/session-worktree-automation'
 import { TerminalWorktreeDelivery } from '../../research/tauri-spike/terminal-worktree-delivery'
 import type { AgentWorktreeAutomationStatus, AgentWorktreeRecord } from '../../src/types/api'
@@ -62,12 +64,112 @@ describe('automatic session delivery', () => {
       })
       await Promise.all([automation.deliver(one, repo), automation.deliver(two, repo)])
       expect(states.get('one')).toEqual(expect.objectContaining({ phase: 'merged' }))
+      expect(existsSync(states.get('one')!.integrationPath!)).toBe(false)
       expect(dirname(states.get('one')!.integrationPath!)).toBe(repo + '.worktrees')
       expect(states.get('two')).toEqual(expect.objectContaining({ phase: 'merged' }))
       expect(await readFile(join(repo, 'first.txt'), 'utf8')).toBe('one')
       expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('two')
     } finally {
       await dispose(one, two)
+    }
+  }, 30_000)
+
+  it('queues a newer completion while the previous delivery is still verifying', async () => {
+    const record = session('concurrent')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'one')
+      let release!: () => void
+      const held = new Promise<void>((resolve) => { release = resolve })
+      let started!: () => void
+      const verifying = new Promise<void>((resolve) => { started = resolve })
+      let runs = 0
+      const automation = new SessionWorktreeAutomation({
+        update: async () => undefined,
+        verify: async (cwd) => {
+          expect(await readFile(join(cwd, 'base.txt'), 'utf8')).toContain('baseline')
+          runs += 1
+          if (runs === 1) { started(); await held }
+        },
+      })
+      const first = automation.deliver(record, repo)
+      await verifying
+      await writeFile(join(record.cwd, 'second.txt'), 'two')
+      const second = automation.deliver(record, repo)
+      release()
+      await Promise.all([first, second])
+      expect(runs).toBe(2)
+      expect(await readFile(join(repo, 'first.txt'), 'utf8')).toBe('one')
+      expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('two')
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
+  it('reuses a verified integration after the target becomes clean and skips re-verification', async () => {
+    const record = session('retained')
+    try {
+      await writeFile(join(record.cwd, 'result.txt'), 'result')
+      const verify = vi.fn(async () => undefined)
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify,
+      })
+      await writeFile(join(repo, 'local.txt'), 'local\n')
+      await automation.deliver(record, repo)
+      expect(record.automation).toMatchObject({ phase: 'blocked', retryWhenClean: true, verifiedCommit: expect.any(String) })
+      expect(verify).toHaveBeenCalledTimes(1)
+      await rm(join(repo, 'local.txt'))
+      await automation.resume(record, repo)
+      expect(record.automation).toMatchObject({ phase: 'merged' })
+      expect(verify).toHaveBeenCalledTimes(1)
+      expect(await readFile(join(repo, 'result.txt'), 'utf8')).toBe('result')
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
+
+  it('recycles the session worktree when a completed turn committed nothing', async () => {
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async (directory) => ({
+        id: directory, path: directory, folders: [directory], primaryFolder: directory,
+        name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+      }),
+      status: async () => ({ isRepo: true, branch: 'main', files: [] }),
+    })
+    const record = await manager.create(repo, { kind: 'headless', agent: 'omp' })
+    manager.markUsed(record.projectId)
+    const verify = vi.fn(async () => undefined)
+    const automation = new SessionWorktreeAutomation({
+      update: (item, status) => manager.updateAutomation(item.id, status),
+      recycle: async (item, repository) => Boolean(await manager.discard(repository, item.id)),
+      verify,
+    })
+    try {
+      await automation.deliver(record, repo)
+      await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+      expect(git(repo, 'branch', '--list', record.branch)).toBe('')
+      expect(await manager.list(repo, false)).toEqual([])
+      expect(verify).not.toHaveBeenCalled()
+      expect(git(repo, 'rev-parse', 'HEAD')).toBe(base)
+    } finally {
+      await rm(record.cwd, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it('keeps a session worktree that still owns undelivered commits', async () => {
+    const record = session('keep')
+    const recycle = vi.fn(async () => true)
+    try {
+      await writeFile(join(record.cwd, 'result.txt'), 'result')
+      const automation = new SessionWorktreeAutomation({ update: async () => undefined, recycle, verify: async () => {} })
+      await automation.deliver(record, repo)
+      expect(recycle).not.toHaveBeenCalled()
+      expect(await readFile(join(repo, 'result.txt'), 'utf8')).toBe('result')
+    } finally {
+      await dispose(record)
     }
   }, 30_000)
 

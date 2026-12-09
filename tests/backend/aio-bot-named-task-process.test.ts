@@ -244,7 +244,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'FIRST BOT TURN', role: 'bot', botConversationId: 'process-conversation',
       })
       const firstResult = await waitForJob(service, first.id)
-      expect(firstResult).toMatchObject({ status: 'completed' })
+      expect(firstResult).toMatchObject({ status: 'idle' })
       expect(firstResult.text).toContain('CHILD_CREATED:child-thread')
       expect(firstResult.resume).toBeTruthy()
       expect(firstResult.botConversationId).toBeTruthy()
@@ -262,7 +262,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'SECOND BOT TURN', resume: restored?.resume, role: 'bot', botConversationId: firstResult.botConversationId,
       })
       const secondResult = await waitForJob(service, second.id)
-      expect(secondResult).toMatchObject({ status: 'completed' })
+      expect(secondResult).toMatchObject({ status: 'idle' })
       expect(secondResult.text).toContain('CHILD_RESUMED:child-thread')
     } finally {
       await service?.close().catch(() => undefined)
@@ -313,7 +313,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'RECOVER KILLED TASK', resume: inspection.resume, role: 'bot', botConversationId: interrupted.botConversationId,
       })
       const result = await waitForJob(service, recovered.id)
-      expect(result).toMatchObject({ status: 'completed' })
+      expect(result).toMatchObject({ status: 'idle' })
       expect(result.text).toContain('CHILD_RESUMED:child-thread')
       const invocations = await readFile(invocationFile, 'utf8')
       expect(invocations.match(/hang-before-result/g)?.length).toBe(1)

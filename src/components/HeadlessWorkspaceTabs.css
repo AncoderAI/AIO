@@ -1,5 +1,5 @@
 .headless-workspace-tabs { min-width: 0; min-height: 0; height: 100%; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto auto auto; background: var(--canvas); }
-.headless-workspace-tabs__bar { grid-area: 3 / 1; z-index: 1; min-width: 0; height: 37px; display: flex; align-items: center; border-block: 1px solid var(--terminal-border); background: var(--surface-subtle); }
+.headless-workspace-tabs__bar { grid-area: 3 / 1; z-index: 1; min-width: 0; height: 37px; display: flex; align-items: center; border-block: var(--border-width) solid var(--terminal-border); background: var(--surface-subtle); }
 .headless-workspace-tabs__list { height: 100%; min-width: 0; flex: 1; display: flex; align-items: center; gap: 2px; padding-left: 7px; overflow-x: auto; scrollbar-width: none; }
 .headless-workspace-tabs__list::-webkit-scrollbar { display: none; }
 .headless-workspace-tab > [role="tab"] { white-space: nowrap; }

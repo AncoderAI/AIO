@@ -12,7 +12,7 @@ import { IconButton } from './ui'
 import { AgentWorktreeList } from './AgentWorktreeList'
 
 const viewTitles: Record<Exclude<WorkspaceView, 'session'>, MessageKey> = {
-  projects: 'nav.projects', activity: 'nav.activity', plugins: 'nav.capabilities', skills: 'nav.skills', settings: 'nav.settings',
+  projects: 'nav.projects', activity: 'nav.activity', plugins: 'nav.capabilities', skills: 'nav.skills', settings: 'nav.settings', gateway: 'gateway.title',
 }
 
 interface TitleToolbarProps {
@@ -45,12 +45,13 @@ export function TitleToolbar({ project, view, productName = 'Prime Work', sideba
       </div>
       {notice ? <div className="title-toolbar__notice no-drag">{notice}</div> : null}
       <div className="title-toolbar__actions no-drag">
-        {onCreateTerminal && project ? <AgentWorktreeList cwd={project.primaryFolder} projectId={project.id} /> : null}
-        {onCreateTerminal
-          ? <IconButton data-testid="toolbar-new-terminal" label={t('terminal.new')} onClick={onCreateTerminal}><Terminal size={17} /></IconButton>
-          : <IconButton className={terminalOpen ? 'is-active' : ''} label={t('layout.toggleTerminal', { shortcut: shortcutLabel(platform, ['Primary', 'J']) })} onClick={onToggleTerminal}><Terminal size={17} /></IconButton>}
-        {view === 'session' && showInspector ? <IconButton data-testid="inspector-hover-trigger" className={inspectorOpen ? 'is-active' : ''} label={t('layout.toggleInspector')} onPointerEnter={onRevealInspector} onPointerLeave={onLeaveInspector} onFocus={onRevealInspector} onClick={onToggleInspector}><PanelRight size={16} /></IconButton> : null}
-        {view !== 'session' ? <IconButton label={t('layout.closePage')} onClick={onClosePage}><X size={17} /></IconButton> : null}
+        {view === 'session' ? <>
+          {onCreateTerminal && project ? <AgentWorktreeList cwd={project.primaryFolder} projectId={project.id} /> : null}
+          {onCreateTerminal
+            ? <IconButton data-testid="toolbar-new-terminal" label={t('terminal.new')} onClick={onCreateTerminal}><Terminal size={17} /></IconButton>
+            : <IconButton className={terminalOpen ? 'is-active' : ''} label={t('layout.toggleTerminal', { shortcut: shortcutLabel(platform, ['Primary', 'J']) })} onClick={onToggleTerminal}><Terminal size={17} /></IconButton>}
+          {showInspector ? <IconButton data-testid="inspector-hover-trigger" className={inspectorOpen ? 'is-active' : ''} label={t('layout.toggleInspector')} onPointerEnter={onRevealInspector} onPointerLeave={onLeaveInspector} onFocus={onRevealInspector} onClick={onToggleInspector}><PanelRight size={16} /></IconButton> : null}
+        </> : <IconButton className="title-toolbar__close-page" label={t('layout.closePage')} onClick={onClosePage}><X size={17} /></IconButton>}
       </div>
     </header>
   )

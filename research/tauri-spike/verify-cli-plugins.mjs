@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline'
 
@@ -10,9 +11,10 @@ const local = (path) => fileURLToPath(new URL(path, import.meta.url))
 const defaultSidecar = local('sidecar/')
 const projectsOnly = process.argv.includes('--projects-only')
 const botOnly = process.argv.includes('--bot-only')
+const recoveryOnly = process.argv.includes('--bot-recovery-only')
 const isolationOnly = process.argv.includes('--isolation-only')
 const worktreesOnly = process.argv.includes('--session-worktrees')
-const modeArguments = new Set(['--projects-only', '--bot-only', '--isolation-only', '--session-worktrees'])
+const modeArguments = new Set(['--projects-only', '--bot-only', '--bot-recovery-only', '--isolation-only', '--session-worktrees'])
 const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).filter((argument) => !modeArguments.has(argument))
 const node = nodeArgument ?? (process.platform === 'win32' ? join(defaultSidecar, 'node.exe') : process.execPath)
 const service = serviceArgument ?? join(defaultSidecar, 'workbench-service.cjs')
@@ -597,40 +599,109 @@ async function preservesDormantRestoreEntriesAcrossPluginLifecycle() {
   await reopened.close()
 }
 
-async function controlsWorkerFromPackagedBotTerminal() {
+async function restoresNamedBotResultsAcrossRestart() {
+  const dataPath = join(profile, 'bot-recovery')
+  const initial = new WireService({ dataPath })
+  const [project] = await initial.request('projects:list-initial', 'omp', true)
+  const cwd = await realpath(project.primaryFolder)
+  await initial.close()
+
+  const owner = 'recovery-smoke'
+  const peer = 'other-bot'
+  const ownerId = (conversation) => createHash('sha256')
+    .update(project.id).update('\0').update(resolve(cwd)).update('\0').update(conversation).digest('hex')
+  const instant = '2026-01-10T10:00:00.000Z'
+  const tasks = [
+    ['pi', 'chip-link', owner],
+    ['codex', 'private-can', owner],
+    ['claude', 'public-can', owner],
+    ['grok-build', 'self-test', owner],
+    ['omp', 'private-task', peer],
+  ].map(([agent, task, conversation]) => ({
+    agent, task, cwd, projectId: project.id, ownerId: ownerId(conversation),
+    generation: 1, createdAt: instant, updatedAt: instant,
+    ...(agent === 'grok-build' ? { status: 'running' } : { status: 'idle', lastResult: task + ' result' }),
+  }))
+  await writeFile(join(dataPath, 'named-bot-tasks-v1.json'), JSON.stringify({ version: 1, tasks }))
+
+  let previous
+  for (let launch = 0; launch < 3; launch += 1) {
+    const reopened = new WireService({ dataPath })
+    const results = async (conversation) => {
+      const page = await reopened.request('headless:list-bot-results', project.id, cwd, conversation)
+      assert.equal(page.next, undefined)
+      return page.rows
+    }
+    const visible = await results(owner)
+    assert.equal(visible.length, 4)
+    assert.equal(new Set(visible.map((entry) => entry.id)).size, 4)
+    for (const task of tasks.filter((entry) => entry.ownerId === ownerId(owner))) {
+      const found = visible.find((entry) => entry.task === task.task)
+      assert.equal(found?.agent, task.agent)
+      assert.equal(found.generation, 1)
+      assert.equal(found.status, task.status === 'running' ? 'interrupted' : 'completed')
+      assert.equal(found.result, task.lastResult)
+      assert.equal(found.canContinue, false)
+    }
+    assert.deepEqual(await results(owner), visible)
+    assert.deepEqual((await results(peer)).map((entry) => entry.task), ['private-task'])
+    assert.deepEqual(await results('unused-bot'), [])
+    await assert.rejects(reopened.request('headless:list-bot-results', project.id, dirname(cwd), owner), /does not belong/)
+    if (previous) assert.deepEqual(visible, previous)
+    previous = visible
+    await reopened.close()
+  }
+}
+
+async function rejectsWorkerTerminalFromPackagedBot() {
   const client = new WireService({ dataPath: join(profile, 'bot-control') })
   const [project] = await client.request('projects:list-initial', 'omp', true)
   await assert.rejects(
-    client.request('terminal:create', { cwd: project.primaryFolder, projectId: project.id, agent: 'codex', model: 'renderer-spoof' }),
-    /model is internal/i,
+    client.request('terminal:create', { cwd: project.primaryFolder, projectId: project.id, agent: 'codex', initialPrompt: 'renderer-spoof' }),
+    /initial terminal prompt is internal/i,
   )
   const bot = await client.request('terminal:create', { cwd: project.primaryFolder, projectId: project.id, agent: 'claude', role: 'bot' })
   const output = (id) => client.events.filter(e => e.event === 'terminal:data' && e.payload.terminalId === id).map(e => e.payload.data).join('')
   await waitForEvent(client, () => output(bot.terminalId).includes('AIO-TERMINAL-CLAUDE'), 'Missing Bot PTY')
   const run = (command) => client.request('terminal:input', bot.terminalId, command + '\r')
   const cli = '"%AIO_BOT_NODE%" "%AIO_BOT_CLI%"'
-  const receiptPath = join(project.primaryFolder, 'worker.json')
-  await run('echo NATIVE-FIRST-TASK|' + cli + ' create codex --stdin --json > "' + receiptPath + '" && echo CREATE-%OS%-OK')
-  await waitForEvent(client, () => output(bot.terminalId).includes('CREATE-Windows_NT-OK'), 'Bundled Bot CLI failed to create a worker')
-  const { terminalId } = JSON.parse(await readFile(receiptPath, 'utf8'))
-  assert.equal(typeof terminalId, 'string')
-  await waitForEvent(client, () => output(terminalId).includes('AIO-TERMINAL-CODEX'), 'Missing worker PTY')
-  await waitForEvent(client, () => output(terminalId).includes('NATIVE-FIRST-TASK'), 'Codex did not receive its native initial prompt')
-  await run(cli + ' send ' + terminalId + ' "echo WORKER-%COMPUTERNAME%-OK"')
-  await waitForEvent(client, () => output(terminalId).includes('WORKER-' + process.env.COMPUTERNAME + '-OK'), 'Worker did not receive Bot prompt')
-  const reportPath = join(project.primaryFolder, 'report.ready')
-  const reportResultPath = join(project.primaryFolder, 'report.json')
-  await client.request('terminal:input', terminalId, cli + ' report done "smoke check passed" --json > "' + reportResultPath + '" && echo ready > "' + reportPath + '"\r')
-  await waitForFile(reportPath, 'Worker failed to report task completion')
-  const reportResult = JSON.parse(await readFile(reportResultPath, 'utf8'))
+  const receiptPath = join(project.primaryFolder, 'worker-error.txt')
+  const checkedPath = join(project.primaryFolder, 'worker-check.ready')
+  await run(cli + ' create codex > "' + receiptPath + '" 2>&1 || echo ready > "' + checkedPath + '"')
+  await waitForFile(checkedPath, 'Bundled Bot CLI allowed terminal delegation')
+  assert.match(await readFile(receiptPath, 'utf8'), /Bot delegation is headless only/i)
+  const agentsPath = join(project.primaryFolder, 'dispatch-agents.json')
+  const agentsReady = join(project.primaryFolder, 'dispatch-agents.ready')
+  await run(cli + ' agent-list --json > "' + agentsPath + '" && echo ready > "' + agentsReady + '"')
+  await waitForFile(agentsReady, 'Bundled Bot CLI did not return its dispatch catalog')
+  const { agents } = JSON.parse(await readFile(agentsPath, 'utf8'))
+  assert.deepEqual(new Set(agents.map(({ id }) => id)), new Set(['omp', 'claude', 'codex', 'pi', 'grok-build']))
+  const modelsPath = join(project.primaryFolder, 'dispatch-models.json')
+  const modelsReady = join(project.primaryFolder, 'dispatch-models.ready')
+  await run(cli + ' agent-models codex --json > "' + modelsPath + '" && echo ready > "' + modelsReady + '"')
+  await waitForFile(modelsReady, 'Bundled Bot CLI did not return Codex models')
+  assert.equal(JSON.parse(await readFile(modelsPath, 'utf8')).models[0].id, 'codex-smoke-model')
+  const badPlan = join(project.primaryFolder, 'invalid-dispatch.json')
+  const rejectedPlan = join(project.primaryFolder, 'invalid-dispatch.out')
+  const rejectedReady = join(project.primaryFolder, 'invalid-dispatch.ready')
+  await writeFile(badPlan, JSON.stringify({ tasks: [
+    { task: 'first', agent: 'codex', model: 'codex-smoke-model', prompt: 'Fixture' },
+    { task: 'second', agent: 'codex', model: 'model-not-in-catalog', prompt: 'Fixture' },
+  ] }))
+  await run(cli + ' task-plan --stdin --json < "' + badPlan + '" > "' + rejectedPlan + '" 2>&1 || echo ready > "' + rejectedReady + '"')
+  await waitForFile(rejectedReady, 'Bundled Bot accepted an invalid plan')
+  assert.match(await readFile(rejectedPlan, 'utf8'), /Model model-not-in-catalog is unavailable/i)
+  const tasksPath = join(project.primaryFolder, 'dispatch-tasks.json')
+  const tasksReady = join(project.primaryFolder, 'dispatch-tasks.ready')
+  await run(cli + ' task-list --json > "' + tasksPath + '" && echo ready > "' + tasksReady + '"')
+  await waitForFile(tasksReady, 'Bundled Bot CLI did not list named tasks')
+  assert.deepEqual(JSON.parse(await readFile(tasksPath, 'utf8')).tasks, [])
   const eventsPath = join(project.primaryFolder, 'events.json')
   const eventsReadyPath = join(project.primaryFolder, 'events.ready')
   await run(cli + ' events --json > "' + eventsPath + '" && echo ready > "' + eventsReadyPath + '"')
   await waitForFile(eventsReadyPath, 'Bot failed to read events')
   const { events } = JSON.parse(await readFile(eventsPath, 'utf8'))
-  assert(events.some(e => e.terminalId === terminalId && e.event?.status === 'done' && e.event.summary === 'smoke check passed'), JSON.stringify({ reportResult, events }))
-  await run(cli + ' close ' + terminalId)
-  await waitForEvent(client, e => e.event === 'terminal:exit' && e.payload.terminalId === terminalId, 'Worker failed to close')
+  assert(!events.some(e => e.type === 'terminal_created'), 'A denied fallback created a terminal')
   await client.request('terminal:kill', bot.terminalId)
   await client.close()
 }
@@ -795,16 +866,20 @@ async function verifiesAgentWorktreesOverThePackagedBridge() {
 }
 
 try {
-  if (!botOnly && !isolationOnly && !worktreesOnly) await keepsImportedProjectsBeyondTheRecentLimit()
+  if (!botOnly && !recoveryOnly && !isolationOnly && !worktreesOnly) await keepsImportedProjectsBeyondTheRecentLimit()
   if (worktreesOnly) {
     await verifiesAgentWorktreesOverThePackagedBridge()
     process.stdout.write('AIO packaged workbench created eight isolated worktrees and restored their list\n')
   } else if (isolationOnly) {
     await preservesPeerPluginsAcrossEveryPluginLifecycle()
     process.stdout.write('AIO coding CLI plugin isolation matrix passed\n')
+  } else if (recoveryOnly) {
+    await restoresNamedBotResultsAcrossRestart()
+    process.stdout.write('AIO Bot retained scoped task results across consecutive service restarts\n')
   } else if (botOnly) {
-    await controlsWorkerFromPackagedBotTerminal()
-    process.stdout.write('AIO packaged Bot CLI created, instructed and closed a worker PTY\n')
+    await restoresNamedBotResultsAcrossRestart()
+    await rejectsWorkerTerminalFromPackagedBot()
+    process.stdout.write('AIO packaged Bot recovered scoped task results across restarts and verified dispatch controls\n')
   } else if (projectsOnly) {
     process.stdout.write('AIO sidecar imported and persisted 21 projects; recent list remains capped at 20\n')
   } else {

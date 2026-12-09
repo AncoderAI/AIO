@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { build as viteBuild } from 'vite'
 import { stageGrokBuildRuntime } from './stage-grok-build-runtime.mjs'
+import { stageGatewaySdk } from './stage-gateway-sdk.mjs'
 
 const require = createRequire(import.meta.url)
 const esbuild = require(require.resolve('esbuild', {
@@ -31,6 +32,7 @@ if (process.platform === 'win32') {
 await viteBuild({ configFile: local('workbench-vite.config.ts') })
 await copyFile(local('ui/preview-fixture.html'), local('workbench-dist/preview-fixture.html'))
 await stageGrokBuildRuntime()
+await stageGatewaySdk()
 await esbuild.build({
   entryPoints: {
     'workbench-service': local('workbench-service.ts'),
@@ -46,6 +48,7 @@ await esbuild.build({
   target: 'node24',
   format: 'cjs',
   define: {
+    AIO_OMP_MODEL_SWITCH_EXTENSION: JSON.stringify(await readFile(local('cli-plugins/omp/model-switch-extension.mjs'), 'utf8')),
     AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
   },
   plugins: [{

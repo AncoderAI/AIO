@@ -4,7 +4,7 @@
 .terminal-drawer--loading { align-items: center; justify-content: center; color: var(--terminal-control); font-size: 11px; animation: none; }
 .terminal-drawer.is-maximized:not([hidden]) { flex: 1 1 0; }
 .terminal-drawer.is-maximized:not([hidden]) ~ :is(.conversation-pane, .workbench-page) { display: none; }
-.terminal-control-bar { height: 37px; flex: 0 0 37px; display: flex; align-items: center; min-width: 0; border-top: 1px solid var(--terminal-border); color: var(--terminal-control); background: var(--terminal-toolbar-bg); }
+.terminal-control-bar { height: 37px; flex: 0 0 37px; display: flex; align-items: center; min-width: 0; border-top: var(--border-width) solid var(--terminal-border); color: var(--terminal-control); background: var(--terminal-toolbar-bg); }
 .terminal-tabs, .terminal-actions { height: 100%; display: flex; align-items: center; gap: 2px; }
 .terminal-tabs { flex: 1 1 auto; min-width: 0; padding-left: 7px; overflow-x: auto; scrollbar-width: none; }
 .terminal-actions { flex: 0 0 auto; padding: 0 7px; }
@@ -20,7 +20,7 @@
 .terminal-live-dot.is-connected { background: var(--success); }
 .terminal-control-bar .icon-button { color: var(--terminal-control); }
 .terminal-control-bar .icon-button:hover { color: var(--terminal-control-active); background: var(--terminal-control-hover); }
-.terminal-context-menu { position: fixed; z-index: 200; width: 148px; padding: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
+.terminal-context-menu { position: fixed; z-index: 200; width: 148px; padding: 4px; border: var(--border-width) solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
 .terminal-context-menu button { width: 100%; min-height: 30px; display: flex; align-items: center; gap: 7px; padding: 0 8px; border-radius: 5px; color: var(--text-secondary); background: transparent; text-align: left; font-size: 12px; }
 .terminal-context-menu button:hover:not(:disabled), .terminal-context-menu button:focus-visible { color: var(--text); background: var(--surface-hover); }
 .terminal-context-menu button:disabled { opacity: .45; cursor: default; }

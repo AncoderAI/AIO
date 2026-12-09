@@ -258,6 +258,13 @@ describe('OMP RPC adapter argv', () => {
     expect(() => OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, appendSystemPromptPath: '--evil' })).toThrow('Invalid append-system-prompt path')
   })
 
+  it('adds a validated per-process config overlay', () => {
+    expect(OMP_RPC_ADAPTER.buildStartArgs(baseInput)).not.toContain('--config')
+    const args = OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, configOverlayPath: '/app/omp-bot-config.yml' })
+    expect(args.slice(-2)).toEqual(['--config', '/app/omp-bot-config.yml'])
+    expect(() => OMP_RPC_ADAPTER.buildStartArgs({ ...baseInput, configOverlayPath: '--evil' })).toThrow('Invalid config overlay path')
+  })
+
   it('forwards the scoped app extensions', () => {
     const environment = {
       PRIME_WORK_BROWSER_SKILL_PATH: '/skills/browser.md',
@@ -545,7 +552,7 @@ describe('OMP RPC event normalization', () => {
 
   it('cancels an active native headless turn without turning the child boundary into success', async () => {
     const fake = fakeOmpAgent({
-      promptScript: `streaming = true; send({ type: 'agent_start' }); send({ type: 'agent_end' })`,
+      promptScript: `streaming = true; send({ type: 'agent_start' }); streaming = false; send({ type: 'agent_end', isTerminal: false })`,
       abortScript: `streaming = false; send({ type: 'agent_end', isTerminal: true, message: { stopReason: 'aborted', errorMessage: 'cancelled by user' } })`,
     })
     const manager = ompManager(fake.executable)
@@ -645,6 +652,26 @@ describe('OMP RPC event normalization', () => {
     const ends = events.filter((event) => event.type === 'agent_end')
     expect(ends).toHaveLength(1)
     expect(ends[0].isTerminal).toBe(true)
+  })
+
+  it('does not complete a headless run from idle polling after a non-terminal boundary', async () => {
+    const fake = fakeOmpAgent({ promptScript: `
+    streaming = true
+    send({ type: 'agent_start' })
+    streaming = false
+    send({ type: 'agent_end', isTerminal: false })
+    setTimeout(() => {
+      streaming = true
+      send({ type: 'agent_start' })
+      setTimeout(() => { streaming = false; send({ type: 'agent_end', isTerminal: true }) }, 20)
+    }, 1100)` })
+    const manager = ompManager(fake.executable)
+    const runtime = await manager.start({ cwd: fake.cwd })
+    const outcome = manager.runPromptWithOutcome(runtime.runtimeId, 'wait for the continuation')
+
+    await new Promise((resolveWait) => setTimeout(resolveWait, 900))
+    expect(manager.list()[0]?.isStreaming).toBe(true)
+    await expect(outcome).resolves.toMatchObject({ kind: 'success' })
   })
 
   it('keeps a legacy root agent_end that has no terminal marker', async () => {

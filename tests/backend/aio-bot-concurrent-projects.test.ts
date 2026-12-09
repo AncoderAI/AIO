@@ -106,7 +106,7 @@ it('isolates concurrent projects, Bots, and agent sessions across restart, failu
     return { resume, text: `Completed ${spec.key} generation ${generation}` }
   }
   const runners: Record<NamedBotTaskAgent, NamedBotTaskRunner> = {
-    omp: runner, claude: runner, codex: runner, 'grok-build': runner,
+    omp: runner, claude: runner, codex: runner, pi: runner, 'grok-build': runner,
   }
   const workspaceResolver: NamedBotWorkspaceResolver = async (cwd, projectId) => ({
     version: 1, kind: 'directory', realPath: cwd,
@@ -211,9 +211,9 @@ it('isolates concurrent projects, Bots, and agent sessions across restart, failu
     record.conversationId ??= job.botConversationId
     return { record, job }
   }))
-  const waitJobs = async (jobs: Awaited<ReturnType<typeof startRound>>, expected: 'completed' | 'failed' = 'completed') => {
+  const waitJobs = async (jobs: Awaited<ReturnType<typeof startRound>>) => {
     await Promise.all(jobs.map(({ record, job }) => vi.waitFor(() =>
-      expect(record.headless!.get(job.id).status).toBe(expected), { timeout: 20_000 })))
+      expect(record.headless!.get(job.id).status).toBe('idle'), { timeout: 20_000 })))
     for (const { record, job } of jobs) {
       const final = record.headless!.get(job.id)
       record.resume = final.resume
@@ -267,7 +267,7 @@ it('isolates concurrent projects, Bots, and agent sessions across restart, failu
     .some(({ record, job }) => record.headless!.get(job.id).status === 'running')).toBe(true)
   gate(3, slowKey).resolve()
   await Promise.all(thirdJobs.map(async ({ record, job }) => {
-    const expected = record.label === 'project-1|claude' ? 'failed' : 'completed'
+    const expected = record.label === 'project-1|claude' ? 'failed' : 'idle'
     await vi.waitFor(() => expect(record.headless!.get(job.id).status).toBe(expected), { timeout: 20_000 })
   }))
   const failedRecord = records.find(({ label }) => label === 'project-1|claude')!

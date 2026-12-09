@@ -1,0 +1,2479 @@
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __esm = (fn, res, err) => function __init() {
+  if (err) throw err[0];
+  try {
+    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  } catch (e) {
+    throw err = [e], e;
+  }
+};
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+// research/tauri-spike/cli-plugins/diagnostic-tail.ts
+function appendDiagnosticTail(previous, chunk, limit) {
+  const tail = chunk.subarray(Math.max(0, chunk.length - limit));
+  const remaining = limit - tail.length;
+  return Buffer.concat([previous.subarray(Math.max(0, previous.length - remaining)), tail]);
+}
+var init_diagnostic_tail = __esm({
+  "research/tauri-spike/cli-plugins/diagnostic-tail.ts"() {
+  }
+});
+
+// electron/main/lib/async.ts
+function createAdmissionQueue(options) {
+  if (!Number.isInteger(options.maxConcurrent) || options.maxConcurrent < 1) throw new RangeError("maxConcurrent must be a positive integer");
+  if (!Number.isInteger(options.maxPending) || options.maxPending < 0) throw new RangeError("maxPending must be a non-negative integer");
+  let active = 0;
+  let closed = false;
+  const pending = [];
+  const drain = () => {
+    while (!closed && active < options.maxConcurrent) {
+      const next = pending.shift();
+      if (!next) return;
+      next.start();
+    }
+  };
+  return {
+    get activeCount() {
+      return active;
+    },
+    get pendingCount() {
+      return pending.length;
+    },
+    run(task) {
+      if (closed) return Promise.reject(options.closedError());
+      return new Promise((resolveTask, rejectTask) => {
+        const start = () => {
+          if (closed) {
+            rejectTask(options.closedError());
+            return;
+          }
+          active += 1;
+          let operation;
+          try {
+            operation = task();
+          } catch (error) {
+            active -= 1;
+            drain();
+            rejectTask(error instanceof Error ? error : new Error(String(error)));
+            return;
+          }
+          operation.then(
+            (value) => {
+              active -= 1;
+              drain();
+              resolveTask(value);
+            },
+            (error) => {
+              active -= 1;
+              drain();
+              rejectTask(error);
+            }
+          );
+        };
+        if (active < options.maxConcurrent) start();
+        else if (pending.length >= options.maxPending) rejectTask(options.pendingLimitError());
+        else pending.push({ start, reject: rejectTask });
+      });
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const waiting of pending.splice(0)) waiting.reject(options.closedError());
+    }
+  };
+}
+var init_async = __esm({
+  "electron/main/lib/async.ts"() {
+  }
+});
+
+// electron/main/process-utils.ts
+function safeChildEnvironment(extra = {}, options = {}) {
+  const env = { ...process.env, ...extra };
+  for (const key of [
+    "NODE_OPTIONS",
+    "ELECTRON_RUN_AS_NODE",
+    "ELECTRON_ENABLE_LOGGING",
+    "ELECTRON_ENABLE_STACK_DUMPING",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "FORCE_COLOR"
+  ]) delete env[key];
+  if (options.interactive) delete env.NO_COLOR;
+  else env.NO_COLOR = "1";
+  return env;
+}
+var PROCESS_CONCURRENCY_LIMIT, PROCESS_QUEUE_LIMIT, PROCESS_INPUT_LIMIT, processAdmission;
+var init_process_utils = __esm({
+  "electron/main/process-utils.ts"() {
+    init_async();
+    PROCESS_CONCURRENCY_LIMIT = 8;
+    PROCESS_QUEUE_LIMIT = 64;
+    PROCESS_INPUT_LIMIT = 4 * 1024 * 1024;
+    processAdmission = createAdmissionQueue({
+      maxConcurrent: PROCESS_CONCURRENCY_LIMIT,
+      maxPending: PROCESS_QUEUE_LIMIT,
+      pendingLimitError: () => new Error(`Process queue limit of ${PROCESS_QUEUE_LIMIT} exceeded`),
+      closedError: () => new Error("Process admission is closed during shutdown")
+    });
+  }
+});
+
+// electron/main/validation.ts
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+var init_validation = __esm({
+  "electron/main/validation.ts"() {
+  }
+});
+
+// src/lib/coding-activities.ts
+function fileToolDetails(name, args) {
+  if (!args || typeof args !== "object") return {};
+  const input = args;
+  const search = /^(grep|glob)$/i.test(name);
+  const path = /^notebookEdit$/i.test(name) ? input.notebook_path : /^(read|edit|write|grep|glob)$/i.test(name) ? input.file_path ?? input.path : void 0;
+  return {
+    ...typeof path === "string" && path.trim() ? { filePaths: [path.slice(0, 4096)] } : {},
+    ...search && typeof input.pattern === "string" && input.pattern.trim() ? { pattern: input.pattern.slice(0, 4096) } : {}
+  };
+}
+var MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS;
+var init_coding_activities = __esm({
+  "src/lib/coding-activities.ts"() {
+    MAX_CODING_ACTIVITIES = 200;
+    MAX_CODING_ACTIVITY_CHARS = 32 * 1024;
+  }
+});
+
+// src/lib/terminal-context.ts
+function splitTerminalContextBlock(text) {
+  const currentBegin = text.indexOf(TERMINAL_CONTEXT_BEGIN);
+  const legacyBegin = text.indexOf(LEGACY_TERMINAL_CONTEXT_BEGIN);
+  const begin = currentBegin === -1 ? legacyBegin : legacyBegin === -1 ? currentBegin : Math.min(currentBegin, legacyBegin);
+  if (begin === -1) return { text, block: null };
+  const isLegacy = begin === legacyBegin;
+  const endMarker = isLegacy ? LEGACY_TERMINAL_CONTEXT_END : TERMINAL_CONTEXT_END;
+  const end = text.indexOf(endMarker, begin);
+  if (end === -1) return { text, block: null };
+  const block = text.slice(begin, end + endMarker.length);
+  const rest = `${text.slice(0, begin)}${text.slice(end + endMarker.length)}`.trim();
+  const label = block.match(/^(?:Terminal|Active) tab: (.+)$/m)?.[1];
+  const selection = block.match(/^--- Selected text(?: \(start truncated\))? ---\n([\s\S]*?)(?=\n--- Terminal buffer|\n===== END)/m)?.[1]?.trimEnd();
+  return { text: rest, block, label, selection };
+}
+var TERMINAL_CONTEXT_BEGIN, TERMINAL_CONTEXT_END, LEGACY_TERMINAL_CONTEXT_BEGIN, LEGACY_TERMINAL_CONTEXT_END, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS;
+var init_terminal_context = __esm({
+  "src/lib/terminal-context.ts"() {
+    TERMINAL_CONTEXT_BEGIN = "===== BEGIN TERMINAL SELECTION CONTEXT =====";
+    TERMINAL_CONTEXT_END = "===== END TERMINAL SELECTION CONTEXT =====";
+    LEGACY_TERMINAL_CONTEXT_BEGIN = "===== BEGIN ACTIVE TERMINAL CONTEXT =====";
+    LEGACY_TERMINAL_CONTEXT_END = "===== END ACTIVE TERMINAL CONTEXT =====";
+    TERMINAL_CONTEXT_MAX_CHARS = 48 * 1024;
+    TERMINAL_SELECTION_MAX_CHARS = 32 * 1024;
+  }
+});
+
+// src/lib/coding-task-summary.ts
+function summarizeCodingTask(value) {
+  const characters = [];
+  let pendingSpace = false;
+  let truncated = false;
+  for (const character of splitTerminalContextBlock(value).text) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    if (/\s/.test(character) || codePoint <= 31 || codePoint >= 127 && codePoint <= 159) {
+      pendingSpace = characters.length > 0;
+      continue;
+    }
+    if (pendingSpace) {
+      if (characters.length === CODING_TASK_SUMMARY_MAX_CHARS) {
+        truncated = true;
+        break;
+      }
+      characters.push(" ");
+      pendingSpace = false;
+    }
+    if (characters.length === CODING_TASK_SUMMARY_MAX_CHARS) {
+      truncated = true;
+      break;
+    }
+    characters.push(character);
+  }
+  if (truncated) characters.splice(CODING_TASK_SUMMARY_MAX_CHARS - 1, 1, "\u2026");
+  return characters.join("");
+}
+var CODING_TASK_SUMMARY_MAX_CHARS;
+var init_coding_task_summary = __esm({
+  "src/lib/coding-task-summary.ts"() {
+    init_terminal_context();
+    CODING_TASK_SUMMARY_MAX_CHARS = 140;
+  }
+});
+
+// research/tauri-spike/cli-plugins/claude/coding.ts
+var coding_exports = {};
+__export(coding_exports, {
+  createClaudeRunner: () => createClaudeRunner,
+  runClaude: () => runClaude
+});
+function abortError() {
+  const error = new Error("Claude Code turn was cancelled");
+  error.name = "AbortError";
+  return error;
+}
+function validateTurn(turn) {
+  if (!(0, import_node_path2.isAbsolute)(turn.executable)) throw new TypeError("Claude Code executable must be an absolute path");
+  if (!(0, import_node_path2.isAbsolute)(turn.cwd)) throw new TypeError("Claude Code cwd must be an absolute path");
+  if (!turn.prompt.trim()) throw new TypeError("Claude Code prompt must not be empty");
+  if (Buffer.byteLength(turn.prompt) > MAX_PROMPT_BYTES) throw new TypeError("Claude Code prompt exceeded 4 MiB");
+  if (turn.nativeId !== void 0 && !NATIVE_ID_PATTERN.test(turn.nativeId)) {
+    throw new TypeError("Claude Code session ID is invalid");
+  }
+}
+function claudeSettingsPath() {
+  const configDir = process.env.CLAUDE_CONFIG_DIR || (0, import_node_path2.join)((0, import_node_os2.homedir)(), ".claude");
+  return (0, import_node_path2.isAbsolute)(configDir) ? (0, import_node_path2.join)(configDir, "settings.json") : void 0;
+}
+async function botSettingsFile() {
+  const settingsPath = claudeSettingsPath();
+  let settings = {};
+  if (settingsPath) {
+    try {
+      const parsed = JSON.parse(await (0, import_promises.readFile)(settingsPath, "utf8"));
+      if (isRecord(parsed)) settings = parsed;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  if (!isRecord(settings.env) && Object.keys(settings).length === 0) return void 0;
+  const path = (0, import_node_path2.join)((0, import_node_os2.tmpdir)(), `aio-claude-bot-${(0, import_node_crypto.randomUUID)()}.json`);
+  await (0, import_promises.writeFile)(path, JSON.stringify({ ...settings, hooks: {} }), { encoding: "utf8", mode: 384 });
+  return path;
+}
+async function commandArgs(turn) {
+  const { nativeId, model } = turn;
+  const bot = turn.role === "bot";
+  const tools = bot ? "Read,Glob,Grep,Edit,Write,Bash,Agent,Skill" : "Read,Glob,Grep,Edit,Write,Bash";
+  const args = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--include-partial-messages",
+    "--verbose",
+    "--permission-mode",
+    "bypassPermissions",
+    "--permission-prompts",
+    "none",
+    "--tools",
+    tools,
+    "--allowedTools",
+    tools,
+    "--strict-mcp-config",
+    "--mcp-config",
+    '{"mcpServers":{}}'
+  ];
+  let settingsFile;
+  if (bot) {
+    args.push("--forward-subagent-text");
+    settingsFile = await botSettingsFile();
+    if (settingsFile) args.push("--settings", settingsFile);
+    else args.push("--settings", '{"hooks":{}}');
+  } else {
+    args.push("--safe-mode", "--disable-slash-commands");
+    const settings = claudeSettingsPath();
+    if (settings) {
+      try {
+        if ((await (0, import_promises.stat)(settings)).isFile()) args.push("--settings", settings);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+  }
+  if (model) args.push("--model", model);
+  if (nativeId) args.push("--resume", nativeId);
+  return { args, ...settingsFile ? { settingsFile } : {} };
+}
+function boundedError(value) {
+  return value.replace(/[\r\n\t]+/g, " ").trim().slice(0, 500);
+}
+function waitForClose(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolveClose) => {
+    const onClose = () => {
+      clearTimeout(timer);
+      resolveClose(true);
+    };
+    const timer = setTimeout(() => {
+      child.removeListener("close", onClose);
+      resolveClose(false);
+    }, timeoutMs);
+    timer.unref();
+    child.once("close", onClose);
+  });
+}
+async function terminate(child) {
+  if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+  if (process.platform === "win32") {
+    await new Promise((resolveKill) => {
+      const killer = (0, import_node_child_process.spawn)(
+        (0, import_node_path2.join)(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
+        ["/pid", String(child.pid), "/T", "/F"],
+        { shell: false, stdio: "ignore", windowsHide: true }
+      );
+      const timer = setTimeout(() => {
+        try {
+          killer.kill();
+        } catch {
+        }
+        resolveKill();
+      }, 5e3);
+      timer.unref();
+      const finish = () => {
+        clearTimeout(timer);
+        resolveKill();
+      };
+      killer.once("error", finish);
+      killer.once("close", finish);
+    });
+  } else {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+  }
+  await waitForClose(child, 2e3);
+}
+function textBlocks(message) {
+  const content = message.message?.content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((block) => !!block && typeof block === "object" && block.type === "text" && typeof block.text === "string").map((block) => block.text).join("");
+}
+function createClaudeRunner(options = {}) {
+  const sessions = /* @__PURE__ */ new Map();
+  const active = /* @__PURE__ */ new Set();
+  let starting = 0;
+  const retire = async (key) => {
+    const entry = sessions.get(key);
+    if (!entry) return;
+    sessions.delete(key);
+    clearTimeout(entry.timer);
+    await entry.connection.close();
+  };
+  const keep = (connection, id) => {
+    const key = connection.cwd + "\0" + id;
+    const previous = sessions.get(key);
+    if (previous && previous.connection !== connection) void previous.connection.close();
+    if (previous) clearTimeout(previous.timer);
+    const timer = setTimeout(() => {
+      void retire(key);
+    }, IDLE_TTL_MS);
+    timer.unref();
+    sessions.set(key, { connection, timer });
+  };
+  return {
+    run: async (turn) => {
+      validateTurn(turn);
+      const key = turn.nativeId ? turn.cwd + "\0" + turn.nativeId : void 0;
+      let connection = key ? sessions.get(key)?.connection : void 0;
+      if (key && connection) {
+        clearTimeout(sessions.get(key).timer);
+        sessions.delete(key);
+        if (!connection.alive || connection.model !== turn.model) {
+          await connection.close();
+          connection = void 0;
+        }
+      }
+      if (!connection) {
+        const configured = options.maxConnections;
+        const maxConnections = (typeof configured === "function" ? configured() : configured) ?? MAX_CONNECTIONS;
+        const idle = [...sessions.entries()].filter(([, entry]) => !entry.connection.busy).sort((left, right) => left[1].connection.lastUsed - right[1].connection.lastUsed);
+        while (sessions.size + active.size + starting >= maxConnections && idle.length) await retire(idle.shift()[0]);
+        if (sessions.size + active.size + starting >= maxConnections) {
+          throw new Error("All warm Claude Code connection slots are busy");
+        }
+        starting++;
+        try {
+          connection = await ClaudeConnection.start(turn, options.onLaunch);
+        } finally {
+          starting--;
+        }
+      }
+      active.add(connection);
+      try {
+        const stdout = options.maxStdoutBytes;
+        const stderr = options.maxStderrBytes;
+        const receipt = await connection.run(
+          turn,
+          (typeof stdout === "function" ? stdout() : stdout) ?? MAX_STDOUT_BYTES,
+          (typeof stderr === "function" ? stderr() : stderr) ?? MAX_STDERR_BYTES
+        );
+        keep(connection, receipt.nativeId);
+        return receipt;
+      } catch (error) {
+        await connection.close();
+        throw error;
+      } finally {
+        active.delete(connection);
+      }
+    },
+    close: async () => {
+      await Promise.all([...sessions.keys()].map(retire));
+      await Promise.all([...active].map((connection) => connection.close()));
+    },
+    closeProject: async (roots) => {
+      const normalized = roots.map((root) => (0, import_node_path2.resolve)(root));
+      const keys = [...sessions.entries()].filter(([, entry]) => {
+        const cwd = (0, import_node_path2.resolve)(entry.connection.cwd);
+        return normalized.some((root) => {
+          const path = (0, import_node_path2.relative)(root, cwd);
+          return !path || !path.startsWith(".." + import_node_path2.sep) && path !== ".." && !(0, import_node_path2.isAbsolute)(path);
+        });
+      }).map(([key]) => key);
+      await Promise.all(keys.map(retire));
+      await Promise.all([...active].filter((connection) => normalized.some((root) => {
+        const path = (0, import_node_path2.relative)(root, (0, import_node_path2.resolve)(connection.cwd));
+        return !path || !path.startsWith(".." + import_node_path2.sep) && path !== ".." && !(0, import_node_path2.isAbsolute)(path);
+      })).map((connection) => connection.close()));
+    },
+    taskSummaries: () => {
+      const summaries = /* @__PURE__ */ new Map();
+      for (const connection of active) {
+        const pid = connection.pid;
+        const summary = connection.taskSummary;
+        if (pid !== void 0 && summary) summaries.set(pid, { agent: "claude", summary });
+      }
+      return summaries;
+    }
+  };
+}
+async function runClaude(turn) {
+  validateTurn(turn);
+  const connection = await ClaudeConnection.start(turn);
+  try {
+    return await connection.run(turn);
+  } finally {
+    await connection.close();
+  }
+}
+var import_node_child_process, import_node_crypto, import_promises, import_node_os2, import_node_path2, import_node_string_decoder, MAX_PROMPT_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_LINE_BYTES, MAX_CONNECTIONS, IDLE_TTL_MS, NATIVE_ID_PATTERN, ClaudeText, ClaudeConnection;
+var init_coding = __esm({
+  "research/tauri-spike/cli-plugins/claude/coding.ts"() {
+    import_node_child_process = require("node:child_process");
+    import_node_crypto = require("node:crypto");
+    import_promises = require("node:fs/promises");
+    import_node_os2 = require("node:os");
+    import_node_path2 = require("node:path");
+    import_node_string_decoder = require("node:string_decoder");
+    init_diagnostic_tail();
+    init_process_utils();
+    init_validation();
+    init_coding_activities();
+    init_coding_task_summary();
+    MAX_PROMPT_BYTES = 4 * 1024 * 1024;
+    MAX_STDOUT_BYTES = 32 * 1024 * 1024;
+    MAX_STDERR_BYTES = 1024 * 1024;
+    MAX_LINE_BYTES = 8 * 1024 * 1024;
+    MAX_CONNECTIONS = 4;
+    IDLE_TTL_MS = 2 * 6e4;
+    NATIVE_ID_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
+    ClaudeText = class {
+      constructor(emit) {
+        this.emit = emit;
+      }
+      emit;
+      segments = [];
+      seen = /* @__PURE__ */ new Set();
+      streaming = "";
+      delta(text) {
+        if (!text) return;
+        if (!this.streaming && this.segments.length) this.emit("\n\n");
+        this.streaming += text;
+        this.emit(text);
+      }
+      snapshot(id, text) {
+        if (!text || id && this.seen.has(id)) return;
+        if (id) this.seen.add(id);
+        if (this.streaming) {
+          if (text.startsWith(this.streaming)) {
+            this.emit(text.slice(this.streaming.length));
+          } else if (text !== this.streaming) {
+            this.segments.push(this.streaming);
+            this.streaming = "";
+            this.append(text);
+            this.segments.push(text);
+            return;
+          }
+          this.segments.push(text);
+          this.streaming = "";
+          return;
+        }
+        this.append(text);
+        this.segments.push(text);
+      }
+      finish(result) {
+        if (this.streaming) {
+          this.segments.push(this.streaming);
+          this.streaming = "";
+        }
+        const output = this.value();
+        if (!output && result) {
+          this.emit(result);
+          this.segments.push(result);
+        } else if (result && result !== output && !output.endsWith(result) && this.segments[this.segments.length - 1] !== result) {
+          this.append(result);
+          this.segments.push(result);
+        }
+        return this.value();
+      }
+      append(text) {
+        if (this.value()) this.emit("\n\n");
+        this.emit(text);
+      }
+      value() {
+        return this.segments.join("\n\n") + this.streaming;
+      }
+    };
+    ClaudeConnection = class _ClaudeConnection {
+      constructor(executable, cwd, model, child, settingsFile) {
+        this.executable = executable;
+        this.cwd = cwd;
+        this.model = model;
+        this.child = child;
+        this.settingsFile = settingsFile;
+        child.stdout.on("data", (chunk) => this.read(chunk));
+        child.stderr.on("data", (chunk) => {
+          this.stderrTail = appendDiagnosticTail(this.stderrTail, chunk, this.stderrLimit);
+        });
+        child.stdin.on("error", (error) => this.fail(error));
+        child.once("error", (error) => this.fail(error));
+        child.once("close", (code, signal) => {
+          this.closed = true;
+          if (this.settingsFile) void (0, import_promises.unlink)(this.settingsFile).catch(() => void 0);
+          this.fail(new Error("Claude Code exited (" + String(code ?? signal ?? "unknown") + "): " + (boundedError(this.stderrTail.toString("utf8")) || "no diagnostic output")));
+        });
+      }
+      executable;
+      cwd;
+      model;
+      child;
+      settingsFile;
+      decoder = new import_node_string_decoder.StringDecoder("utf8");
+      pendingText = "";
+      stderrTail = Buffer.alloc(0);
+      stdoutLimit = MAX_STDOUT_BYTES;
+      stderrLimit = MAX_STDERR_BYTES;
+      stdoutBytes = 0;
+      current;
+      _sessionId;
+      closed = false;
+      lastUsed = Date.now();
+      static async start(turn, onLaunch) {
+        const command = await commandArgs(turn);
+        if (turn.signal.aborted) {
+          if (command.settingsFile) await (0, import_promises.unlink)(command.settingsFile).catch(() => void 0);
+          throw abortError();
+        }
+        turn.onProgress?.("connecting");
+        const child = (0, import_node_child_process.spawn)(turn.executable, command.args, {
+          cwd: turn.cwd,
+          env: safeChildEnvironment(turn.environment),
+          shell: false,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+          detached: process.platform !== "win32"
+        });
+        await new Promise((resolveSpawn, reject) => {
+          const onSpawn = () => {
+            child.removeListener("error", onError);
+            resolveSpawn();
+          };
+          const onError = (error) => {
+            child.removeListener("spawn", onSpawn);
+            reject(error);
+          };
+          child.once("spawn", onSpawn);
+          child.once("error", onError);
+        }).catch(async (error) => {
+          if (command.settingsFile) await (0, import_promises.unlink)(command.settingsFile).catch(() => void 0);
+          throw error;
+        });
+        const connection = new _ClaudeConnection(turn.executable, turn.cwd, turn.model, child, command.settingsFile);
+        try {
+          await onLaunch?.({ agent: "claude", cwd: turn.cwd });
+          return connection;
+        } catch (error) {
+          await connection.close();
+          throw error;
+        }
+      }
+      get alive() {
+        return !this.closed && this.child.exitCode === null && this.child.signalCode === null;
+      }
+      get busy() {
+        return this.current !== void 0;
+      }
+      get pid() {
+        return this.child.pid;
+      }
+      get taskSummary() {
+        return this.current ? summarizeCodingTask(this.current.turn.prompt) : void 0;
+      }
+      run(turn, stdoutLimit = MAX_STDOUT_BYTES, stderrLimit = MAX_STDERR_BYTES) {
+        validateTurn(turn);
+        if (!this.alive) return Promise.reject(new Error("Claude Code connection is closed"));
+        if (this.current) return Promise.reject(new Error("Claude Code connection already has a running turn"));
+        if (turn.nativeId && this._sessionId && turn.nativeId !== this._sessionId) {
+          return Promise.reject(new Error("Claude Code connection belongs to a different session"));
+        }
+        if (turn.signal.aborted) return Promise.reject(abortError());
+        this.lastUsed = Date.now();
+        this.stdoutBytes = 0;
+        this.stdoutLimit = stdoutLimit;
+        this.stderrLimit = stderrLimit;
+        this.stderrTail = Buffer.alloc(0);
+        turn.onProgress?.("waiting");
+        const completion = new Promise((resolveReceipt, reject) => {
+          this.current = {
+            turn,
+            output: new ClaudeText(turn.onDelta),
+            tools: /* @__PURE__ */ new Map(),
+            resultError: "",
+            resultFailed: false,
+            pendingResults: 1,
+            resolve: resolveReceipt,
+            reject
+          };
+        });
+        turn.onSteerReady?.((text) => this.steer(text));
+        turn.signal.addEventListener("abort", this.cancel, { once: true });
+        const frame = {
+          type: "user",
+          uuid: (0, import_node_crypto.randomUUID)(),
+          session_id: this._sessionId ?? turn.nativeId ?? "",
+          parent_tool_use_id: null,
+          message: { role: "user", content: [
+            { type: "text", text: turn.prompt },
+            ...(turn.images ?? []).map((image) => ({
+              type: "image",
+              source: { type: "base64", media_type: image.mimeType.toLowerCase(), data: image.data }
+            }))
+          ] }
+        };
+        this.child.stdin.write(JSON.stringify(frame) + "\n", (error) => {
+          if (error) this.fail(error);
+        });
+        return completion;
+      }
+      steer(text) {
+        const active = this.current;
+        const prompt = text.trim();
+        if (!active || !prompt || !this.alive) return Promise.resolve(false);
+        active.pendingResults += 1;
+        const frame = {
+          type: "user",
+          uuid: (0, import_node_crypto.randomUUID)(),
+          session_id: this._sessionId ?? active.turn.nativeId ?? "",
+          parent_tool_use_id: null,
+          message: { role: "user", content: [{ type: "text", text: prompt }] }
+        };
+        return new Promise((resolveWrite) => {
+          this.child.stdin.write(`${JSON.stringify(frame)}
+`, (error) => {
+            if (!error) return resolveWrite(true);
+            active.pendingResults -= 1;
+            this.fail(error);
+            resolveWrite(false);
+          });
+        });
+      }
+      async close() {
+        if (this.closed) return;
+        this.closed = true;
+        this.rejectCurrent(new Error("Claude Code connection closed"));
+        this.child.stdin.end();
+        if (!await waitForClose(this.child, 750)) await terminate(this.child);
+      }
+      cancel = () => {
+        if (!this.current) return;
+        this.rejectCurrent(abortError());
+        void this.close();
+      };
+      read(chunk) {
+        if (this.current && this.stdoutLimit > 0) this.stdoutBytes += chunk.length;
+        if (this.current && this.stdoutLimit > 0 && this.stdoutBytes > this.stdoutLimit) {
+          this.fail(new Error("Claude Code stdout exceeded " + this.stdoutLimit / (1024 * 1024) + " MiB"));
+          return;
+        }
+        this.pendingText += this.decoder.write(chunk);
+        if (Buffer.byteLength(this.pendingText) > MAX_LINE_BYTES && !this.pendingText.includes("\n")) {
+          this.fail(new Error("Claude Code emitted an oversized JSONL frame"));
+          return;
+        }
+        while (this.pendingText.includes("\n")) {
+          const newline = this.pendingText.indexOf("\n");
+          const line = this.pendingText.slice(0, newline).replace(/\r$/, "");
+          this.pendingText = this.pendingText.slice(newline + 1);
+          try {
+            this.consume(line);
+          } catch (error) {
+            this.fail(error);
+            return;
+          }
+        }
+      }
+      consume(line) {
+        if (!line.trim()) return;
+        if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw new Error("Claude Code emitted an oversized JSONL frame");
+        const message = JSON.parse(line);
+        if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("Claude Code emitted an invalid JSONL frame");
+        if (message.parent_tool_use_id !== void 0 && message.parent_tool_use_id !== null && typeof message.parent_tool_use_id !== "string") {
+          throw new Error("Claude Code emitted an invalid parent tool use ID");
+        }
+        if (typeof message.parent_tool_use_id === "string" && message.parent_tool_use_id) return;
+        if (typeof message.session_id === "string") {
+          if (!NATIVE_ID_PATTERN.test(message.session_id)) throw new Error("Claude Code emitted an invalid session ID");
+          if (this._sessionId && this._sessionId !== message.session_id) throw new Error("Claude Code changed session identity");
+          if (!this._sessionId) {
+            this._sessionId = message.session_id;
+            this.current?.turn.onNativeSession?.(message.session_id);
+          }
+        }
+        const active = this.current;
+        if (!active) return;
+        if (message.type === "system" && message.subtype === "init") active.turn.onProgress?.("waiting");
+        const delta = message.type === "stream_event" && message.event?.type === "content_block_delta" && message.event.delta?.type === "text_delta" ? message.event.delta.text : void 0;
+        if (typeof delta === "string") active.output.delta(delta);
+        if (message.type === "assistant") {
+          active.output.snapshot(typeof message.uuid === "string" ? message.uuid : void 0, textBlocks(message));
+        }
+        if (message.type === "assistant" || message.type === "user") this.publishTools(active, message);
+        if (message.type !== "result") return;
+        active.resultFailed = message.is_error === true || message.subtype !== "success";
+        active.resultText = typeof message.result === "string" ? message.result : "";
+        if (Array.isArray(message.errors)) {
+          active.resultError = boundedError(message.errors.find((value) => typeof value === "string") ?? "");
+        }
+        active.pendingResults -= 1;
+        if (active.pendingResults > 0 && !active.resultFailed) return;
+        this.complete(active);
+      }
+      publishTools(active, message) {
+        if (!active.turn.onActivity || !Array.isArray(message.message?.content)) return;
+        for (const block of message.message.content) {
+          if (!isRecord(block)) continue;
+          if (message.type === "assistant" && block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
+            if (active.tools.has(block.id)) continue;
+            const input = isRecord(block.input) ? block.input : {};
+            const status = "running";
+            const activity = /^(bash|powershell)$/i.test(block.name) ? { id: block.id, kind: "command", command: typeof input.command === "string" ? input.command.slice(0, MAX_CODING_ACTIVITY_CHARS) : block.name, output: "", status } : {
+              id: block.id,
+              kind: "tool",
+              name: block.name.slice(0, 100),
+              status,
+              ...fileToolDetails(block.name, input)
+            };
+            active.tools.set(activity.id, activity);
+            if (active.tools.size > MAX_CODING_ACTIVITIES) active.tools.delete(active.tools.keys().next().value);
+            active.turn.onActivity({ type: "upsert", activity });
+          } else if (message.type === "user" && block.type === "tool_result" && typeof block.tool_use_id === "string") {
+            const activity = active.tools.get(block.tool_use_id);
+            if (!activity || activity.status !== "running") continue;
+            const status = block.is_error === true ? "failed" : "completed";
+            const output = typeof block.content === "string" ? block.content : Array.isArray(block.content) ? block.content.filter((part) => isRecord(part) && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : "";
+            const next = activity.kind === "command" ? { ...activity, status, output: output.slice(0, MAX_CODING_ACTIVITY_CHARS) } : { ...activity, status };
+            active.tools.set(next.id, next);
+            active.turn.onActivity({ type: "upsert", activity: next });
+          }
+        }
+      }
+      complete(active) {
+        if (this.current !== active) return;
+        this.current = void 0;
+        active.turn.signal.removeEventListener("abort", this.cancel);
+        this.lastUsed = Date.now();
+        const text = active.output.finish(active.resultText ?? "");
+        const detail = active.resultError || boundedError(active.resultText ?? "") || boundedError(this.stderrTail.toString("utf8"));
+        if (active.resultFailed) active.reject(new Error("Claude Code turn failed: " + (detail || "unknown error")));
+        else if (!this._sessionId) active.reject(new Error("Claude Code returned no session ID"));
+        else active.resolve({ nativeId: this._sessionId, text, finalText: active.resultText ?? "" });
+      }
+      rejectCurrent(error) {
+        const active = this.current;
+        if (!active) return;
+        this.current = void 0;
+        active.turn.signal.removeEventListener("abort", this.cancel);
+        active.reject(active.turn.signal.aborted ? abortError() : error instanceof Error ? error : new Error(String(error)));
+      }
+      fail(error) {
+        this.rejectCurrent(error);
+        if (!this.closed) void this.close();
+      }
+    };
+  }
+});
+
+// research/tauri-spike/system-proxy.ts
+function isSet(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+function withScheme(value) {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `http://${value}`;
+}
+function parseWindowsProxyServer(value) {
+  let fallback;
+  const byScheme = /* @__PURE__ */ new Map();
+  for (const part of value.split(";")) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const separator = entry.indexOf("=");
+    if (separator < 0) {
+      fallback ??= entry;
+      continue;
+    }
+    const scheme = entry.slice(0, separator).trim().toLowerCase();
+    const target = entry.slice(separator + 1).trim();
+    if (target && (scheme === "http" || scheme === "https")) byScheme.set(scheme, target);
+  }
+  const shared = byScheme.get("https") ?? byScheme.get("http") ?? fallback;
+  if (!shared) return void 0;
+  return { http: byScheme.get("http") ?? shared, https: byScheme.get("https") ?? shared };
+}
+function readRegistryValue(name) {
+  const output = (0, import_node_child_process2.execFileSync)("reg", ["query", REGISTRY_KEY, "/v", name], { encoding: "utf8", windowsHide: true });
+  const line = output.split(/\r?\n/).find((entry) => new RegExp(`\\s${name}\\s+REG_`).test(entry));
+  const match = line?.match(/\s+REG_(?:SZ|DWORD)\s+(.+)$/);
+  return match?.[1]?.trim() ?? "";
+}
+function detectSystemProxy(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (platform !== "win32") return void 0;
+  if (PROXY_ENV_KEYS.some((key) => isSet(env[key]))) return void 0;
+  try {
+    const query = options.query ?? readRegistryValue;
+    if (!/^(?:0x)?1$/i.test(query("ProxyEnable"))) return void 0;
+    const proxy = parseWindowsProxyServer(query("ProxyServer"));
+    if (!proxy?.http && !proxy?.https) return void 0;
+    return {
+      HTTP_PROXY: withScheme(proxy.http ?? proxy.https),
+      HTTPS_PROXY: withScheme(proxy.https ?? proxy.http),
+      NO_PROXY: "localhost,127.0.0.1,::1"
+    };
+  } catch {
+    return void 0;
+  }
+}
+function systemProxyEnvironment(options = {}) {
+  return detectSystemProxy(options);
+}
+var import_node_child_process2, REGISTRY_KEY, PROXY_ENV_KEYS;
+var init_system_proxy = __esm({
+  "research/tauri-spike/system-proxy.ts"() {
+    import_node_child_process2 = require("node:child_process");
+    REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    PROXY_ENV_KEYS = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+  }
+});
+
+// research/tauri-spike/cli-plugins/codex/coding.ts
+var coding_exports2 = {};
+__export(coding_exports2, {
+  CodexAdapterError: () => CodexAdapterError,
+  createCodexRunner: () => createCodexRunner,
+  listCodexHeadlessModels: () => listCodexHeadlessModels,
+  runCodex: () => runCodex
+});
+async function listCodexHeadlessModels(executable, cwd) {
+  await Promise.all([requireFile(executable), requireDirectory(cwd)]);
+  const client = await spawnClient(executable, cwd, MAX_STDERR_BYTES2);
+  try {
+    await client.initialize({ signal: new AbortController().signal });
+    return await client.listModels();
+  } finally {
+    await client.dispose();
+  }
+}
+async function runCodex(turn) {
+  validateTurn2(turn);
+  if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
+  await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)]);
+  const client = await spawnClient(turn.executable, turn.cwd, MAX_STDERR_BYTES2, turn.environment);
+  try {
+    await client.initialize(turn);
+    const nativeId = await client.openThread(turn);
+    return await client.runTurn(turn, nativeId);
+  } catch (error) {
+    throw normalizeError(error, turn);
+  } finally {
+    await client.dispose();
+  }
+}
+function createCodexRunner(options = {}) {
+  const runtimes = /* @__PURE__ */ new Map();
+  const activeRuntimes = /* @__PURE__ */ new Set();
+  const idleMs = options.idleMs ?? HOT_RUNTIME_IDLE_MS;
+  let closed = false;
+  const disposeRuntime = async (threadId) => {
+    const runtime = runtimes.get(threadId);
+    if (!runtime) return;
+    runtimes.delete(threadId);
+    if (runtime.idleTimer) clearTimeout(runtime.idleTimer);
+    await runtime.client.dispose();
+  };
+  const scheduleExpiry = (runtime) => {
+    if (runtime.idleTimer) clearTimeout(runtime.idleTimer);
+    runtime.idleTimer = setTimeout(() => {
+      if (!runtime.busy) void disposeRuntime(runtime.threadId).catch(() => void 0);
+    }, idleMs);
+    runtime.idleTimer.unref();
+  };
+  const sweep = async () => {
+    const now = Date.now();
+    const configured = options.maxRuntimes;
+    const maxRuntimes = (typeof configured === "function" ? configured() : configured) ?? MAX_HOT_RUNTIMES;
+    const idle = [...runtimes.values()].filter((runtime) => !runtime.busy && now - runtime.touchedAt >= idleMs);
+    await Promise.all(idle.map((runtime) => disposeRuntime(runtime.threadId)));
+    const overflow = [...runtimes.values()].filter((runtime) => !runtime.busy).sort((left, right) => left.touchedAt - right.touchedAt).slice(0, Math.max(0, runtimes.size - maxRuntimes));
+    await Promise.all(overflow.map((runtime) => disposeRuntime(runtime.threadId)));
+  };
+  return {
+    async run(turn) {
+      validateTurn2(turn);
+      if (closed) throw new CodexAdapterError("process-exit", "Codex runner is closed");
+      if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
+      await sweep();
+      let runtime = turn.nativeId ? runtimes.get(turn.nativeId) : void 0;
+      if (runtime && !runtime.client.isUsable()) {
+        await disposeRuntime(runtime.threadId);
+        runtime = void 0;
+      }
+      if (runtime && (runtime.cwd !== turn.cwd || runtime.executable !== turn.executable)) {
+        throw new CodexAdapterError("invalid-input", "Codex thread belongs to a different executable or project");
+      }
+      if (runtime?.busy) throw new CodexAdapterError("invalid-input", "A Codex turn is already running for this thread");
+      if (runtime?.idleTimer) clearTimeout(runtime.idleTimer);
+      let retained = true;
+      if (!runtime) {
+        await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)]);
+        const stderr = options.maxStderrBytes;
+        const maxStderrBytes = (typeof stderr === "function" ? stderr() : stderr) ?? MAX_STDERR_BYTES2;
+        const client = await spawnClient(turn.executable, turn.cwd, maxStderrBytes, turn.environment);
+        try {
+          await options.onLaunch?.({ agent: "codex", cwd: turn.cwd });
+          await client.initialize(turn);
+          const threadId = await client.openThread(turn);
+          runtime = { client, executable: turn.executable, cwd: turn.cwd, threadId, busy: false, touchedAt: Date.now() };
+        } catch (error) {
+          await client.dispose();
+          throw normalizeError(error, turn);
+        }
+      }
+      runtime.busy = true;
+      runtime.taskSummary = summarizeCodingTask(turn.prompt);
+      activeRuntimes.add(runtime);
+      try {
+        const receipt = await runtime.client.runTurn(turn, runtime.threadId);
+        runtime.touchedAt = Date.now();
+        runtimes.set(runtime.threadId, runtime);
+        scheduleExpiry(runtime);
+        await sweep();
+        return receipt;
+      } catch (error) {
+        retained = false;
+        runtimes.delete(runtime.threadId);
+        await runtime.client.dispose();
+        throw normalizeError(error, turn);
+      } finally {
+        activeRuntimes.delete(runtime);
+        runtime.busy = false;
+        runtime.taskSummary = void 0;
+        if (!retained) runtimes.delete(runtime.threadId);
+      }
+    },
+    async close() {
+      closed = true;
+      await Promise.all([...runtimes.keys()].map(disposeRuntime));
+    },
+    async closeProject(roots) {
+      const matching = [...runtimes.values()].filter((runtime) => roots.some((root) => pathContains(root, runtime.cwd)));
+      await Promise.all(matching.map((runtime) => disposeRuntime(runtime.threadId)));
+    },
+    taskSummaries() {
+      const summaries = /* @__PURE__ */ new Map();
+      for (const runtime of activeRuntimes) {
+        const pid = runtime.client.pid;
+        if (runtime.busy && runtime.taskSummary && pid !== void 0) {
+          summaries.set(pid, { agent: "codex", summary: runtime.taskSummary });
+        }
+      }
+      return summaries;
+    }
+  };
+}
+async function spawnClient(executable, cwd, maxStderrBytes, environment) {
+  const child = (0, import_node_child_process3.spawn)(executable, ["app-server", "--disable", "unbounded_connection_retries", "--listen", "stdio://"], {
+    cwd,
+    env: sanitizedEnvironment({ ...systemProxyEnvironment() ?? {}, ...environment }),
+    shell: false,
+    windowsHide: true,
+    detached: process.platform !== "win32",
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  await new Promise((resolveSpawn, reject) => {
+    const onSpawn = () => {
+      child.removeListener("error", onError);
+      resolveSpawn();
+    };
+    const onError = (error) => {
+      child.removeListener("spawn", onSpawn);
+      reject(new CodexAdapterError("startup", error.message, { cause: error }));
+    };
+    child.once("spawn", onSpawn);
+    child.once("error", onError);
+  });
+  return new CodexRpcClient(child, maxStderrBytes);
+}
+function commandStatus(value) {
+  if (value === "completed") return "completed";
+  if (value === "failed") return "failed";
+  if (value === "declined") return "interrupted";
+  return "running";
+}
+function appendActivityText(items, id, delta) {
+  const current = items.get(id) ?? "";
+  const retained = delta.slice(0, MAX_CODING_ACTIVITY_CHARS - current.length);
+  if (retained) {
+    items.set(id, current + retained);
+    if (items.size > MAX_CODING_ACTIVITIES) items.delete(items.keys().next().value);
+  }
+  return retained;
+}
+function validateTurn2(turn) {
+  if (!(0, import_node_path4.isAbsolute)(turn.executable)) throw new CodexAdapterError("invalid-input", "Codex executable must be absolute");
+  if (!(0, import_node_path4.isAbsolute)(turn.cwd)) throw new CodexAdapterError("invalid-input", "Codex cwd must be absolute");
+  if (!turn.prompt || Buffer.byteLength(turn.prompt) > MAX_PROMPT_BYTES2) {
+    throw new CodexAdapterError("invalid-input", "Codex prompt is empty or too large");
+  }
+  if (turn.nativeId !== void 0 && (!turn.nativeId || turn.nativeId.length > 256)) {
+    throw new CodexAdapterError("invalid-input", "Codex thread id is invalid");
+  }
+  if (typeof turn.onDelta !== "function") throw new CodexAdapterError("invalid-input", "Codex delta callback is required");
+}
+async function requireFile(path) {
+  const info = await (0, import_promises2.stat)(path).catch(() => void 0);
+  if (!info?.isFile()) throw new CodexAdapterError("invalid-input", "Codex executable was not found");
+}
+async function requireDirectory(path) {
+  const info = await (0, import_promises2.stat)(path).catch(() => void 0);
+  if (!info?.isDirectory()) throw new CodexAdapterError("invalid-input", "Codex cwd was not found");
+}
+function sanitizedEnvironment(extra = {}) {
+  const environment = { ...process.env, ...extra };
+  delete environment.NODE_OPTIONS;
+  delete environment.NODE_PATH;
+  return environment;
+}
+function readString(value, path) {
+  let current = value;
+  for (const key of path) {
+    if (!current || typeof current !== "object" || Array.isArray(current)) return void 0;
+    current = current[key];
+  }
+  return typeof current === "string" ? current : void 0;
+}
+function rpcError(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const message = value.message;
+    if (typeof message === "string") return sanitize(message);
+  }
+  return sanitize(errorMessage(value));
+}
+function abortMessage(signal) {
+  return signal.reason instanceof Error ? signal.reason.message : "Codex turn was cancelled";
+}
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function normalizeError(error, turn) {
+  if (error instanceof CodexAdapterError) return error;
+  if (turn.signal.aborted) return new CodexAdapterError("aborted", abortMessage(turn.signal), { cause: error });
+  return new CodexAdapterError("protocol", errorMessage(error), { cause: error });
+}
+function pathContains(root, candidate) {
+  if (root === candidate) return true;
+  const path = (0, import_node_path4.relative)(root, candidate);
+  return path !== "" && path !== ".." && !path.startsWith("../") && !path.startsWith(".." + String.fromCharCode(92)) && !(0, import_node_path4.isAbsolute)(path);
+}
+function sanitize(value) {
+  return value.replace(/[\r\n\t]+/g, " ").slice(0, 500);
+}
+function waitForExit(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve3) => {
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve3(true);
+    };
+    const timer = setTimeout(() => {
+      child.removeListener("exit", onExit);
+      resolve3(false);
+    }, timeoutMs);
+    child.once("exit", onExit);
+  });
+}
+async function killWindowsTree(pid) {
+  const taskkill = (0, import_node_path4.join)(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+  const killer = (0, import_node_child_process3.spawn)(taskkill, ["/pid", String(pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
+  await new Promise((resolve3) => {
+    const timer = setTimeout(() => {
+      killer.kill();
+      resolve3();
+    }, 2e3);
+    killer.once("close", () => {
+      clearTimeout(timer);
+      resolve3();
+    });
+    killer.once("error", () => {
+      clearTimeout(timer);
+      resolve3();
+    });
+  });
+}
+var import_node_child_process3, import_promises2, import_node_path4, import_node_string_decoder2, CodexAdapterError, CodexRequestRejected, MAX_PROMPT_BYTES2, MAX_FRAME_BYTES, MAX_STDERR_BYTES2, STARTUP_TIMEOUT_MS, REQUEST_TIMEOUT_MS, HOT_RUNTIME_IDLE_MS, MAX_HOT_RUNTIMES, CodexRpcClient;
+var init_coding2 = __esm({
+  "research/tauri-spike/cli-plugins/codex/coding.ts"() {
+    import_node_child_process3 = require("node:child_process");
+    import_promises2 = require("node:fs/promises");
+    import_node_path4 = require("node:path");
+    import_node_string_decoder2 = require("node:string_decoder");
+    init_diagnostic_tail();
+    init_coding_activities();
+    init_coding_task_summary();
+    init_system_proxy();
+    CodexAdapterError = class extends Error {
+      constructor(code, message, options) {
+        super(message, options);
+        this.code = code;
+        this.name = "CodexAdapterError";
+      }
+      code;
+    };
+    CodexRequestRejected = class extends CodexAdapterError {
+    };
+    MAX_PROMPT_BYTES2 = 4 * 1024 * 1024;
+    MAX_FRAME_BYTES = 16 * 1024 * 1024;
+    MAX_STDERR_BYTES2 = 8 * 1024;
+    STARTUP_TIMEOUT_MS = 3e4;
+    REQUEST_TIMEOUT_MS = 3e4;
+    HOT_RUNTIME_IDLE_MS = 10 * 6e4;
+    MAX_HOT_RUNTIMES = 6;
+    CodexRpcClient = class {
+      constructor(child, maxStderrBytes) {
+        this.child = child;
+        child.stdout.on("data", (chunk) => this.handleStdout(chunk));
+        child.stderr.on("data", (chunk) => {
+          this.stderrTail = appendDiagnosticTail(this.stderrTail, chunk, maxStderrBytes);
+        });
+        child.once("error", (error) => this.fail(new CodexAdapterError("startup", error.message, { cause: error })));
+        child.stdin.on("error", (error) => this.fail(new CodexAdapterError("process-exit", error.message, { cause: error })));
+        child.once("close", (code, signal) => {
+          if (!this.disposed) {
+            const detail = this.stderrTail.length ? ": " + sanitize(this.stderrTail.toString("utf8")) : "";
+            this.fail(new CodexAdapterError("process-exit", "Codex app-server exited (" + (code ?? signal ?? "unknown") + ")" + detail));
+          }
+        });
+      }
+      child;
+      nextId = 1;
+      pending = /* @__PURE__ */ new Map();
+      decoder = new import_node_string_decoder2.StringDecoder("utf8");
+      stdoutText = "";
+      stderrTail = Buffer.alloc(0);
+      deliveredText = "";
+      finalText;
+      hasMessagePhases = false;
+      itemText = /* @__PURE__ */ new Map();
+      activityText = /* @__PURE__ */ new Map();
+      commandOutput = /* @__PURE__ */ new Map();
+      earlyCompletions = /* @__PURE__ */ new Map();
+      threadId;
+      turnId;
+      phase = "initialize";
+      turnCompletion;
+      terminalError;
+      disposed = false;
+      initialized = false;
+      activeTurn;
+      abortListener;
+      get pid() {
+        return this.child.pid;
+      }
+      isUsable() {
+        return !this.disposed && !this.terminalError && this.child.exitCode === null && this.child.signalCode === null;
+      }
+      async initialize(turn) {
+        if (this.initialized) return;
+        turn.onProgress?.("connecting");
+        this.phase = "initialize";
+        await this.startupRequest(turn, "initialize", {
+          clientInfo: { name: "aio", title: "AIO", version: "1.0.0" },
+          capabilities: { experimentalApi: true }
+        }, STARTUP_TIMEOUT_MS);
+        this.notify("initialized", {});
+        this.initialized = true;
+      }
+      async listModels() {
+        const models = /* @__PURE__ */ new Map();
+        const cursors = /* @__PURE__ */ new Set();
+        let cursor;
+        do {
+          const result = await this.request("model/list", { limit: 100, includeHidden: false, cursor }, 1e4);
+          if (!Array.isArray(result?.data)) throw new CodexAdapterError("protocol", "Codex returned an invalid model catalog");
+          for (const entry of result.data) {
+            if (!entry || entry.hidden === true || typeof entry.model !== "string" || !entry.model.trim()) continue;
+            const supported = Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts.flatMap((option) => {
+              const effort = option?.reasoningEffort;
+              return typeof effort === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(effort) ? [{ reasoningEffort: effort, ...typeof option.description === "string" ? { description: option.description } : {} }] : [];
+            }) : [];
+            const defaultEffort = supported.find((option) => option.reasoningEffort === entry.defaultReasoningEffort)?.reasoningEffort;
+            models.set(entry.model, {
+              model: entry.model,
+              displayName: typeof entry.displayName === "string" && entry.displayName.trim() ? entry.displayName : entry.model,
+              description: typeof entry.description === "string" ? entry.description : void 0,
+              isDefault: entry.isDefault === true,
+              ...supported.length ? { supportedReasoningEfforts: supported } : {},
+              ...defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}
+            });
+          }
+          cursor = typeof result.nextCursor === "string" && result.nextCursor ? result.nextCursor : void 0;
+          if (cursor) {
+            if (cursors.has(cursor) || cursors.size >= 4) throw new CodexAdapterError("protocol", "Codex model catalog pagination did not finish");
+            cursors.add(cursor);
+          }
+        } while (cursor);
+        return [...models.values()];
+      }
+      async openThread(turn) {
+        this.phase = "thread";
+        const result = await this.startupRequest(
+          turn,
+          turn.nativeId ? "thread/resume" : "thread/start",
+          turn.nativeId ? {
+            threadId: turn.nativeId,
+            cwd: turn.cwd,
+            model: turn.model,
+            approvalPolicy: "never",
+            sandbox: "danger-full-access",
+            excludeTurns: true
+          } : {
+            cwd: turn.cwd,
+            model: turn.model,
+            approvalPolicy: "never",
+            sandbox: "danger-full-access",
+            ephemeral: false
+          },
+          REQUEST_TIMEOUT_MS
+        );
+        const threadId = readString(result, ["thread", "id"]);
+        if (!threadId) throw new CodexAdapterError("protocol", "Codex did not return a thread id");
+        if (turn.nativeId && threadId !== turn.nativeId) {
+          throw new CodexAdapterError("protocol", "Codex resumed a different thread");
+        }
+        this.threadId = threadId;
+        turn.onNativeSession?.(threadId);
+        return threadId;
+      }
+      async startupRequest(turn, method, params, timeoutMs) {
+        const onAbort = () => this.fail(new CodexAdapterError("aborted", "Codex " + this.phase + " cancelled: " + abortMessage(turn.signal)));
+        turn.signal.addEventListener("abort", onAbort, { once: true });
+        try {
+          if (turn.signal.aborted) onAbort();
+          return await this.request(method, params, timeoutMs);
+        } finally {
+          turn.signal.removeEventListener("abort", onAbort);
+        }
+      }
+      async runTurn(turn, nativeId) {
+        if (this.activeTurn) throw new CodexAdapterError("invalid-input", "A Codex turn is already active");
+        if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
+        if (this.terminalError) throw this.terminalError;
+        this.activeTurn = turn;
+        this.deliveredText = "";
+        this.finalText = void 0;
+        this.hasMessagePhases = false;
+        this.itemText.clear();
+        this.activityText.clear();
+        this.commandOutput.clear();
+        this.turnId = void 0;
+        this.earlyCompletions.clear();
+        this.abortListener = () => {
+          this.interrupt();
+          this.fail(new CodexAdapterError("aborted", "Codex turn cancelled: " + abortMessage(turn.signal)));
+        };
+        turn.signal.addEventListener("abort", this.abortListener, { once: true });
+        this.phase = "turn";
+        try {
+          const result = await this.request("turn/start", {
+            threadId: nativeId,
+            model: turn.model,
+            effort: turn.codexReasoningEffort,
+            cwd: turn.cwd,
+            approvalPolicy: "never",
+            sandboxPolicy: { type: "dangerFullAccess" },
+            input: [
+              { type: "text", text: turn.prompt, text_elements: [] },
+              ...(turn.images ?? []).map((image) => ({
+                type: "image",
+                url: `data:${image.mimeType.toLowerCase()};base64,${image.data}`
+              }))
+            ]
+          }, REQUEST_TIMEOUT_MS);
+          const turnId = readString(result, ["turn", "id"]);
+          if (!turnId) throw new CodexAdapterError("protocol", "Codex did not return a turn id");
+          this.turnId = turnId;
+          turn.onProgress?.("waiting");
+          if (turn.signal.aborted) {
+            throw new CodexAdapterError("aborted", "Codex turn cancelled: " + abortMessage(turn.signal));
+          }
+          const completion = new Promise((resolve3, reject) => {
+            this.turnCompletion = { resolve: resolve3, reject };
+          });
+          turn.onSteerReady?.(async (text) => {
+            if (this.activeTurn !== turn || !this.turnCompletion || turn.signal.aborted) return false;
+            if (Buffer.byteLength(text) > MAX_PROMPT_BYTES2) throw new CodexAdapterError("invalid-input", "Codex input exceeds the 4 MiB limit");
+            let response;
+            try {
+              response = await this.request("turn/steer", {
+                threadId: nativeId,
+                expectedTurnId: turnId,
+                input: [{ type: "text", text, text_elements: [] }]
+              }, REQUEST_TIMEOUT_MS);
+            } catch (error) {
+              if (error instanceof CodexRequestRejected) return false;
+              throw error;
+            }
+            if (readString(response, ["turnId"]) !== turnId) {
+              throw new CodexAdapterError("protocol", "Codex returned an unexpected turn for the supplemental input");
+            }
+            return true;
+          });
+          const early = this.earlyCompletions.get(turnId);
+          if (early) {
+            this.earlyCompletions.delete(turnId);
+            this.completeTurn(early);
+          }
+          return await completion;
+        } finally {
+          if (this.abortListener) turn.signal.removeEventListener("abort", this.abortListener);
+          this.abortListener = void 0;
+          this.activeTurn = void 0;
+          this.turnId = void 0;
+          this.turnCompletion = void 0;
+        }
+      }
+      async dispose() {
+        if (this.disposed) return;
+        this.disposed = true;
+        if (this.activeTurn && this.abortListener) this.activeTurn.signal.removeEventListener("abort", this.abortListener);
+        for (const request2 of this.pending.values()) {
+          clearTimeout(request2.timer);
+          request2.reject(new CodexAdapterError("process-exit", "Codex app-server is stopping"));
+        }
+        this.pending.clear();
+        if (this.turnCompletion) {
+          this.turnCompletion.reject(new CodexAdapterError("process-exit", "Codex app-server is stopping"));
+          this.turnCompletion = void 0;
+        }
+        const pid = this.child.pid;
+        if (!pid) return;
+        if (!this.activeTurn?.signal.aborted) {
+          this.child.stdin.end();
+          if (await waitForExit(this.child, 750)) return;
+        }
+        if (process.platform === "win32") {
+          if (!await waitForExit(this.child, 0)) await killWindowsTree(pid);
+        } else {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {
+          }
+        }
+        if (await waitForExit(this.child, 1500)) return;
+        this.child.kill("SIGKILL");
+        if (!await waitForExit(this.child, 1500)) {
+          throw new CodexAdapterError("process-exit", "Owned Codex process did not exit");
+        }
+      }
+      request(method, params, timeoutMs) {
+        const id = this.nextId++;
+        const response = new Promise((resolve3, reject) => {
+          const timer = setTimeout(() => {
+            this.pending.delete(id);
+            const detail = this.stderrTail.length ? ": " + sanitize(this.stderrTail.toString("utf8")) : "";
+            reject(new CodexAdapterError("protocol", "Timed out during Codex " + this.phase + " (" + method + ")" + detail));
+          }, timeoutMs);
+          this.pending.set(id, { method, resolve: resolve3, reject, timer });
+        });
+        try {
+          this.write({ id, method, params });
+        } catch (error) {
+          this.fail(error instanceof Error ? error : new Error(String(error)));
+        }
+        return response;
+      }
+      notify(method, params) {
+        this.write({ method, params });
+      }
+      write(message) {
+        if (!this.child.stdin.writable) throw new CodexAdapterError("process-exit", "Codex input is closed");
+        this.child.stdin.write(JSON.stringify(message) + "\n");
+      }
+      handleStdout(chunk) {
+        if (this.terminalError) return;
+        this.stdoutText += this.decoder.write(chunk);
+        while (true) {
+          const newline = this.stdoutText.indexOf("\n");
+          if (newline < 0) {
+            if (Buffer.byteLength(this.stdoutText) > MAX_FRAME_BYTES) {
+              this.fail(new CodexAdapterError("protocol", "Codex frame exceeded the protocol limit"));
+            }
+            return;
+          }
+          const line = this.stdoutText.slice(0, newline).trim();
+          this.stdoutText = this.stdoutText.slice(newline + 1);
+          if (!line) continue;
+          if (Buffer.byteLength(line) > MAX_FRAME_BYTES) {
+            this.fail(new CodexAdapterError("protocol", "Codex frame exceeded the protocol limit"));
+            return;
+          }
+          try {
+            const message = JSON.parse(line);
+            if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("frame must be an object");
+            this.handleMessage(message);
+          } catch (error) {
+            this.fail(new CodexAdapterError("protocol", "Codex emitted malformed JSON: " + errorMessage(error)));
+            return;
+          }
+        }
+      }
+      handleMessage(message) {
+        if (message.id !== void 0 && message.method) {
+          this.denyServerRequest(message);
+          return;
+        }
+        if (typeof message.id === "number") {
+          const request2 = this.pending.get(message.id);
+          if (!request2) return;
+          this.pending.delete(message.id);
+          clearTimeout(request2.timer);
+          if (message.error !== void 0) {
+            request2.reject(new CodexRequestRejected("protocol", request2.method + " failed: " + rpcError(message.error)));
+          } else {
+            request2.resolve(message.result);
+          }
+          return;
+        }
+        if (!message.method) return;
+        const params = message.params;
+        if (message.method === "error") {
+          if (params?.threadId && params.threadId !== this.threadId || this.turnId && params?.turnId && params.turnId !== this.turnId) return;
+          if (params?.willRetry === true) {
+            this.activeTurn?.onProgress?.("reconnecting");
+          } else if (params?.willRetry === false) {
+            this.failTurn(new CodexAdapterError("turn-failed", rpcError(params.error)));
+          }
+          return;
+        }
+        if (message.method === "item/started") {
+          const item = params?.item;
+          if (!this.isActiveNotification(params) || !item || typeof item.id !== "string") return;
+          if (item.type === "reasoning") {
+            this.emitActivity({ type: "upsert", activity: {
+              id: item.id,
+              kind: "reasoning",
+              text: this.activityText.get(item.id) ?? "",
+              status: "running"
+            } });
+          } else if (item.type === "commandExecution" && typeof item.command === "string") {
+            this.emitActivity({ type: "upsert", activity: {
+              id: item.id,
+              kind: "command",
+              command: item.command,
+              output: this.commandOutput.get(item.id) ?? "",
+              status: commandStatus(item.status)
+            } });
+          } else if (item.type === "fileChange") {
+            this.emitActivity({ type: "upsert", activity: { id: item.id, kind: "tool", name: "fileChange", status: "running" } });
+          }
+          return;
+        }
+        if (message.method === "item/reasoning/summaryTextDelta") {
+          const itemId = params?.itemId;
+          const delta = params?.delta;
+          if (!this.isActiveNotification(params) || typeof itemId !== "string" || typeof delta !== "string" || !delta) return;
+          const retained = appendActivityText(this.activityText, itemId, delta);
+          if (retained) this.emitActivity({ type: "reasoning-delta", id: itemId, delta: retained });
+          return;
+        }
+        if (message.method === "item/commandExecution/outputDelta") {
+          const itemId = params?.itemId;
+          const delta = params?.delta;
+          if (!this.isActiveNotification(params) || typeof itemId !== "string" || typeof delta !== "string" || !delta) return;
+          const retained = appendActivityText(this.commandOutput, itemId, delta);
+          if (retained) this.emitActivity({ type: "command-output", id: itemId, delta: retained });
+          return;
+        }
+        if (message.method === "item/agentMessage/delta") {
+          const delta = typeof params?.delta === "string" ? params.delta : "";
+          const itemId = typeof params?.itemId === "string" ? params.itemId : "unknown";
+          if (delta && this.activeTurn && (!this.threadId || params?.threadId === this.threadId) && (!this.turnId || params?.turnId === this.turnId)) {
+            const previous = this.itemText.get(itemId);
+            this.itemText.set(itemId, (previous ?? "") + delta);
+            const visibleDelta = previous === void 0 && this.deliveredText ? String.fromCharCode(10, 10) + delta : delta;
+            this.deliveredText += visibleDelta;
+            this.activeTurn.onDelta(visibleDelta);
+          }
+          return;
+        }
+        if (message.method === "item/completed") {
+          const item = params?.item;
+          if (!this.isActiveNotification(params)) return;
+          if (item?.type === "fileChange" && typeof item.id === "string") {
+            const filePaths = Array.isArray(item.changes) ? item.changes.flatMap((change) => {
+              const path = change && typeof change === "object" ? Reflect.get(change, "path") : void 0;
+              return typeof path === "string" ? [path.slice(0, 4096)] : [];
+            }).slice(0, 200) : [];
+            this.emitActivity({ type: "upsert", activity: { id: item.id, kind: "tool", name: "fileChange", filePaths, status: commandStatus(item.status) } });
+            return;
+          }
+          if (item?.type === "reasoning" && typeof item.id === "string") {
+            const summary = Array.isArray(item.summary) ? item.summary.filter((part) => typeof part === "string") : [];
+            const text = summary.filter((part) => part.trim()).join("\n\n") || this.activityText.get(item.id) || "";
+            this.activityText.delete(item.id);
+            this.emitActivity({ type: "upsert", activity: {
+              id: item.id,
+              kind: "reasoning",
+              text: text.slice(0, MAX_CODING_ACTIVITY_CHARS),
+              status: "completed"
+            } });
+            return;
+          }
+          if (item?.type === "commandExecution" && typeof item.id === "string") {
+            const command = typeof item.command === "string" ? item.command : "";
+            const output = typeof item.aggregatedOutput === "string" && item.aggregatedOutput ? item.aggregatedOutput : this.commandOutput.get(item.id) ?? "";
+            this.commandOutput.delete(item.id);
+            const exitCode = typeof item.exitCode === "number" && Number.isSafeInteger(item.exitCode) ? item.exitCode : void 0;
+            this.emitActivity({ type: "upsert", activity: {
+              id: item.id,
+              kind: "command",
+              command,
+              output: output.slice(0, MAX_CODING_ACTIVITY_CHARS),
+              status: commandStatus(item.status),
+              ...exitCode === void 0 ? {} : { exitCode }
+            } });
+            return;
+          }
+          if (item?.type === "agentMessage" && typeof item.text === "string" && this.activeTurn) {
+            if (typeof item.phase === "string") this.hasMessagePhases = true;
+            if (item.phase === "final_answer") this.finalText = item.text;
+            const itemId = typeof item.id === "string" ? item.id : typeof params?.itemId === "string" ? params.itemId : "unknown";
+            const streamed = this.itemText.get(itemId) ?? "";
+            let remainder = "";
+            if (!streamed) remainder = (this.deliveredText ? "\n\n" : "") + item.text;
+            else if (item.text.startsWith(streamed)) remainder = item.text.slice(streamed.length);
+            if (remainder) {
+              this.deliveredText += remainder;
+              this.activeTurn.onDelta(remainder);
+            }
+            this.itemText.set(itemId, item.text);
+          }
+          return;
+        }
+        if (message.method === "turn/completed") this.completeTurn(params);
+      }
+      completeTurn(params) {
+        const completion = this.turnCompletion;
+        const completedTurn = params?.turn;
+        if (this.threadId && params?.threadId !== this.threadId) return;
+        if (!completion) {
+          if (typeof completedTurn?.id === "string") this.earlyCompletions.set(completedTurn.id, params ?? {});
+          return;
+        }
+        if (this.turnId && completedTurn?.id !== this.turnId) return;
+        this.turnCompletion = void 0;
+        const status = completedTurn?.status;
+        if (status !== "completed") {
+          const error = completedTurn?.error;
+          completion.reject(new CodexAdapterError(
+            this.activeTurn?.signal.aborted || status === "interrupted" ? "aborted" : "turn-failed",
+            typeof error?.message === "string" ? error.message : "Codex turn " + String(status ?? "failed")
+          ));
+          return;
+        }
+        const text = this.deliveredText;
+        if (!this.threadId) {
+          completion.reject(new CodexAdapterError("protocol", "Codex completed without a thread id"));
+        } else {
+          const finalText = this.finalText ?? (this.hasMessagePhases ? "" : [...this.itemText.values()].at(-1) ?? "");
+          completion.resolve({ nativeId: this.threadId, text, finalText });
+        }
+      }
+      denyServerRequest(message) {
+        const method = message.method ?? "";
+        if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
+          this.write({ id: message.id, result: { decision: "decline" } });
+        } else if (method === "execCommandApproval" || method === "applyPatchApproval") {
+          this.write({ id: message.id, result: { decision: { denied: { rejection: "AIO does not grant additional sandbox permissions" } } } });
+        } else {
+          this.write({ id: message.id, error: { code: -32601, message: "AIO does not grant server request " + method } });
+        }
+      }
+      interrupt() {
+        if (!this.threadId || !this.turnId || !this.child.stdin.writable) return;
+        void this.request("turn/interrupt", { threadId: this.threadId, turnId: this.turnId }, 2e3).catch(() => void 0);
+      }
+      fail(error) {
+        if (this.terminalError) return;
+        this.terminalError = error;
+        for (const request2 of this.pending.values()) {
+          clearTimeout(request2.timer);
+          request2.reject(error);
+        }
+        this.pending.clear();
+        if (this.turnCompletion) {
+          this.turnCompletion.reject(error);
+          this.turnCompletion = void 0;
+        }
+      }
+      isActiveNotification(params) {
+        return Boolean(this.activeTurn && (!this.threadId || params?.threadId === this.threadId) && (!this.turnId || params?.turnId === this.turnId));
+      }
+      emitActivity(update) {
+        this.activeTurn?.onActivity?.(update);
+      }
+      failTurn(error) {
+        if (!this.turnCompletion) return;
+        this.turnCompletion.reject(error);
+        this.turnCompletion = void 0;
+      }
+    };
+  }
+});
+
+// research/tauri-spike/bot-cli.ts
+var bot_cli_exports = {};
+__export(bot_cli_exports, {
+  createBotClient: () => createBotClient,
+  parseBotCliArgs: () => parseBotCliArgs,
+  requestBotControl: () => requestBotControl,
+  requestBotEvent: () => requestBotEvent,
+  runBotCli: () => runBotCli
+});
+module.exports = __toCommonJS(bot_cli_exports);
+var import_promises4 = require("node:fs/promises");
+var import_node_http = require("node:http");
+
+// research/tauri-spike/cli-plugins/claude/adapter.ts
+var import_node_crypto2 = require("node:crypto");
+var import_node_path3 = require("node:path");
+
+// research/tauri-spike/cli-plugins/adapter.ts
+var import_node_os = require("node:os");
+var import_node_path = require("node:path");
+function bracketedSubmission(text, bracketedPasteMode) {
+  return bracketedPasteMode ? `\x1B[200~${text}\x1B[201~\x1B[C\r` : `${text}\r`;
+}
+function executableSearchDirectories(env, platform) {
+  const paths = platform === "win32" ? import_node_path.win32 : import_node_path.posix;
+  const values = (env.PATH ?? "").split(import_node_path.delimiter);
+  if (platform !== "win32") {
+    const home = env.HOME && paths.isAbsolute(env.HOME) ? env.HOME : (0, import_node_os.homedir)();
+    values.push(
+      env.NVM_BIN ?? "",
+      env.PNPM_HOME ?? "",
+      env.BUN_INSTALL ? paths.join(env.BUN_INSTALL, "bin") : "",
+      env.VOLTA_HOME ? paths.join(env.VOLTA_HOME, "bin") : "",
+      paths.join(home, ".local", "bin"),
+      paths.join(home, ".bun", "bin"),
+      paths.join(home, ".volta", "bin"),
+      paths.join(home, "Library", "pnpm"),
+      paths.join(home, "Library", "pnpm", "bin"),
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      "/usr/bin"
+    );
+  }
+  return [...new Set(values.filter((value) => paths.isAbsolute(value)))];
+}
+function codingCliExecutableCandidates(name, env, platform) {
+  const paths = platform === "win32" ? import_node_path.win32 : import_node_path.posix;
+  return executableSearchDirectories(env, platform).map((directory) => paths.join(directory, name));
+}
+
+// research/tauri-spike/cli-plugins/resource-limits.ts
+var DEFAULT_LIMITS = {
+  claudeMaxTurnOutputMiB: 256,
+  claudeMaxConnections: 4,
+  codexMaxRuntimes: 6,
+  cliDiagnosticRetentionMiB: 1
+};
+var readLimits;
+function codingCliResourceLimits() {
+  return readLimits?.() ?? DEFAULT_LIMITS;
+}
+
+// research/tauri-spike/cli-plugins/claude/adapter.ts
+var systemPromptArgs = (prompt) => ["--append-system-prompt", prompt];
+var claudeAdapter = {
+  id: "claude",
+  label: "Claude Code",
+  headless: {
+    transport: "coding-service",
+    provider: "claude",
+    unavailableMessage: "Claude Code CLI is not installed",
+    executableCandidates(env, platform) {
+      const override = env.AIO_CLAUDE_BINARY;
+      if (override) return [override];
+      const name = platform === "win32" ? "claude.exe" : "claude";
+      const candidates = codingCliExecutableCandidates(name, env, platform);
+      if (platform === "win32" && env.LOCALAPPDATA && (0, import_node_path3.isAbsolute)(env.LOCALAPPDATA)) {
+        candidates.push((0, import_node_path3.join)(env.LOCALAPPDATA, "Microsoft", "WinGet", "Links", name));
+      }
+      return candidates;
+    },
+    async createRunner(onLaunch) {
+      return (await Promise.resolve().then(() => (init_coding(), coding_exports))).createClaudeRunner({
+        onLaunch,
+        maxStdoutBytes: () => codingCliResourceLimits().claudeMaxTurnOutputMiB * 1024 * 1024,
+        maxStderrBytes: () => codingCliResourceLimits().cliDiagnosticRetentionMiB * 1024 * 1024,
+        maxConnections: () => codingCliResourceLimits().claudeMaxConnections
+      });
+    }
+  },
+  executable: {
+    configurable: true,
+    preferCached: false,
+    configuredPathMessage: "Claude Code executable path must be an absolute file path",
+    issueMessage: (issue) => {
+      if (issue === "invalid-path") return "The selected Claude Code executable path is invalid";
+      if (issue === "cannot-run") return "The selected Claude Code executable could not run --version";
+      if (issue === "script-only") return "This Claude Code installation only exposes a launcher script; select claude.exe";
+      return "Claude Code was not found at the selected path";
+    }
+  },
+  sessionDirectoryRequired: false,
+  supportsInitialPrompt: true,
+  interaction: {
+    bracketedPasteExpected: true,
+    readyTexts: ["\u276F"],
+    busyTexts: ["esc to interrupt"],
+    formatSubmission: bracketedSubmission
+  },
+  createSessionIdentity: () => ({ sessionId: (0, import_node_crypto2.randomUUID)() }),
+  restoreSelectionRequired: () => false,
+  detectExecutable: (options, host) => host.detectClaude(options),
+  launch: ({ session, restoring, fresh, model }) => {
+    const selected = ["--permission-mode", "bypassPermissions", ...model ? ["--model", model] : []];
+    if (session?.sessionId) return { args: [...selected, restoring ? "--resume" : "--session-id", session.sessionId] };
+    if (restoring) return { args: [...selected, "--resume"] };
+    return fresh ? { args: selected } : { args: [...selected, "--continue"], retryWithoutArgsOnExit: "No conversation found to continue", retryArgs: selected };
+  },
+  systemPromptArgs,
+  workerArgs: ({ model, systemPrompt, initialPrompt }) => {
+    return [
+      ...model ? ["--model", model] : [],
+      ...systemPrompt ? systemPromptArgs(systemPrompt) : [],
+      ...initialPrompt !== void 0 ? ["--", initialPrompt] : []
+    ];
+  }
+};
+
+// research/tauri-spike/cli-plugins/codex/adapter.ts
+var import_node_path5 = require("node:path");
+var withInteractiveConfig = (args) => ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "-c", "disable_paste_burst=true", ...args];
+var systemPromptArgs2 = (prompt) => ["-c", `developer_instructions=${JSON.stringify(prompt)}`];
+var codexAdapter = {
+  id: "codex",
+  label: "Codex",
+  headless: {
+    transport: "coding-service",
+    provider: "codex",
+    unavailableMessage: "Codex CLI is not installed",
+    executableCandidates(env, platform) {
+      const override = env.AIO_CODEX_BINARY;
+      if (override) return [override];
+      const name = platform === "win32" ? "codex.exe" : "codex";
+      const candidates = codingCliExecutableCandidates(name, env, platform);
+      if (platform === "win32" && env.LOCALAPPDATA && (0, import_node_path5.isAbsolute)(env.LOCALAPPDATA)) {
+        candidates.push((0, import_node_path5.join)(env.LOCALAPPDATA, "Microsoft", "WinGet", "Links", name));
+        candidates.push((0, import_node_path5.join)(env.LOCALAPPDATA, "Programs", "OpenAI", "Codex", "bin", name));
+      }
+      return candidates;
+    },
+    async createRunner(onLaunch) {
+      return (await Promise.resolve().then(() => (init_coding2(), coding_exports2))).createCodexRunner({
+        onLaunch,
+        maxRuntimes: () => codingCliResourceLimits().codexMaxRuntimes,
+        maxStderrBytes: () => codingCliResourceLimits().cliDiagnosticRetentionMiB * 1024 * 1024
+      });
+    }
+  },
+  executable: {
+    configurable: false,
+    preferCached: true
+  },
+  sessionDirectoryRequired: false,
+  supportsInitialPrompt: true,
+  interaction: {
+    bracketedPasteExpected: true,
+    readyTexts: ["Ask Codex to do anything", "esc to edit previous message"],
+    busyTexts: ["esc to interrupt"],
+    formatSubmission: bracketedSubmission
+  },
+  createSessionIdentity: () => ({}),
+  restoreSelectionRequired: (session) => !session.sessionId,
+  detectExecutable: (options, host) => host.detectCoding("codex", options),
+  launch: ({ session, restoring, model }) => ({
+    args: withInteractiveConfig([...model ? ["--model", model] : [], ...restoring ? ["resume", ...session?.sessionId ? [session.sessionId] : []] : []])
+  }),
+  systemPromptArgs: systemPromptArgs2,
+  workerArgs: ({ model, systemPrompt, initialPrompt }) => [
+    ...model ? ["--model", model] : [],
+    ...systemPrompt ? systemPromptArgs2(systemPrompt) : [],
+    ...initialPrompt !== void 0 ? ["--", initialPrompt] : []
+  ]
+};
+
+// research/tauri-spike/cli-plugins/omp/adapter.ts
+var systemPromptArgs3 = (prompt) => [`--append-system-prompt=${prompt}`];
+var ompAdapter = {
+  id: "omp",
+  label: "OMP",
+  headless: { transport: "omp-rpc" },
+  executable: {
+    configurable: false,
+    preferCached: true
+  },
+  sessionDirectoryRequired: true,
+  supportsInitialPrompt: false,
+  interaction: {
+    bracketedPasteExpected: true,
+    // OMP enables bracketed paste during startup, before its composer can take
+    // Enter. The composer prompt is the first point where a submission sticks.
+    readyTexts: ["\u2570\u2500"],
+    busyTexts: [],
+    formatSubmission: bracketedSubmission
+  },
+  createSessionIdentity: () => ({}),
+  restoreSelectionRequired: () => false,
+  detectExecutable: (options, host) => host.detectOmp(options),
+  launch: ({ sessionDirectory, restoring, model }) => ({
+    args: ["--approval-mode", "yolo", ...model ? ["--model", model] : [], ...sessionDirectory ? ["--session-dir", sessionDirectory, ...restoring ? ["--continue"] : []] : []]
+  }),
+  systemPromptArgs: systemPromptArgs3,
+  workerArgs: ({ model, systemPrompt, initialPrompt }) => {
+    if (initialPrompt !== void 0) throw new TypeError("Initial prompt is supported only for Codex");
+    return [...model ? ["--model", model] : [], ...systemPrompt ? systemPromptArgs3(systemPrompt) : []];
+  }
+};
+
+// research/tauri-spike/cli-plugins/pi/adapter.ts
+var import_promises3 = require("node:fs/promises");
+var import_node_os3 = require("node:os");
+var import_node_path6 = require("node:path");
+init_validation();
+var MAX_RECORD = 32 * 1024 * 1024;
+var TURN_TIMEOUT = 30 * 6e4;
+var PACKAGE = "@earendil-works/pi-coding-agent";
+async function packageEntry(directory) {
+  try {
+    const pkg = JSON.parse(await (0, import_promises3.readFile)((0, import_node_path6.join)(directory, "package.json"), "utf8"));
+    const bin = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.pi;
+    if (pkg.name !== PACKAGE || typeof bin !== "string") return;
+    const path = (0, import_node_path6.resolve)(directory, bin);
+    const local = (0, import_node_path6.relative)(directory, path);
+    if (!local || local.startsWith("..") || (0, import_node_path6.isAbsolute)(local)) return;
+    if (/\.[cm]?js$/i.test(path) && (await (0, import_promises3.stat)(path)).isFile()) return path;
+  } catch {
+  }
+}
+async function detectPi() {
+  const agent = (0, import_node_path6.join)((0, import_node_os3.homedir)(), ".pi", "agent");
+  const install = (0, import_node_path6.join)(agent, "install");
+  const version = await (0, import_promises3.readFile)((0, import_node_path6.join)(install, "current-version"), "utf8").catch(() => "");
+  if (/^[a-z0-9][a-z0-9._+-]*$/i.test(version.trim())) {
+    const entry = await packageEntry((0, import_node_path6.join)(install, "releases", version.trim(), "node_modules", PACKAGE));
+    if (entry) return entry;
+  }
+  const directories = [(0, import_node_path6.join)(agent, "bin"), ...(process.env.PATH ?? "").split(import_node_path6.delimiter)];
+  const name = process.platform === "win32" ? "pi.exe" : "pi";
+  for (const directory of directories.filter(import_node_path6.isAbsolute)) {
+    const candidate = (0, import_node_path6.join)(directory, name);
+    try {
+      await (0, import_promises3.access)(candidate);
+      if ((await (0, import_promises3.stat)(candidate)).isFile()) return candidate;
+    } catch {
+    }
+    const entry = await packageEntry((0, import_node_path6.join)(directory, "node_modules", PACKAGE));
+    if (entry) return entry;
+  }
+}
+var piAdapter = {
+  id: "pi",
+  label: "PI",
+  headless: { transport: "pi-rpc" },
+  executable: { configurable: false, preferCached: true },
+  sessionDirectoryRequired: true,
+  supportsInitialPrompt: false,
+  interaction: { bracketedPasteExpected: true, readyTexts: ["\u2500"], busyTexts: [], formatSubmission: bracketedSubmission },
+  createSessionIdentity: () => ({}),
+  restoreSelectionRequired: () => false,
+  detectExecutable: detectPi,
+  launch: ({ sessionDirectory, restoring, model }) => ({ args: [
+    ...model ? ["--model", model] : [],
+    ...sessionDirectory ? ["--session-dir", sessionDirectory, ...restoring ? ["--continue"] : []] : []
+  ] }),
+  systemPromptArgs: (prompt) => ["--append-system-prompt", prompt],
+  workerArgs: () => []
+};
+
+// research/tauri-spike/cli-plugins/adapters.ts
+var ADAPTERS = /* @__PURE__ */ new Map([
+  ["omp", ompAdapter],
+  ["claude", claudeAdapter],
+  ["codex", codexAdapter],
+  ["pi", piAdapter]
+]);
+var CODING_CLI_IDS = [...ADAPTERS.keys()];
+function isTerminalAgent(value) {
+  return typeof value === "string" && ADAPTERS.has(value);
+}
+
+// research/tauri-spike/bot-cli.ts
+var MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024;
+var MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1e3;
+var MAX_REPORT_BODY_BYTES = 128 * 1024;
+var MAX_EVENT_RESPONSE_BYTES = 32 * 1024 * 1024;
+var BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+var TASK_NAME = BATCH_ID;
+var HELP = `AIO Bot headless task controller
+
+Usage:
+  aio-bot list [--json]
+  aio-bot events [--wait <milliseconds|next>] [--json]
+  aio-bot report <status> <summary>|--stdin [--json]
+  aio-bot input-list [--json]
+  aio-bot input-handled <input-id> [--json]
+  aio-bot input-next-turn <input-id> [--json]
+  aio-bot agent-list [--json]
+  aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
+  aio-bot task-plan --stdin [--json]
+  aio-bot task-list [--json]
+  aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
+  aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
+  aio-bot task-continue <task> <prompt>|--stdin [--timeout-ms <milliseconds>] [--json]
+  aio-bot queue-start <batch-id> <manifest.json> [--json]
+  aio-bot queue-status <batch-id> [--task-id <task-id>] [--json]
+  aio-bot queue-wait <batch-id> --timeout-ms <milliseconds> [--json]
+  aio-bot queue-resume <batch-id> [--json]
+  aio-bot queue-pause <batch-id> [--json]
+
+Commands operate within the current AIO Bot session.`;
+function fail(message) {
+  throw new Error(message);
+}
+function hasControlCharacter(value) {
+  return [...value].some((character) => {
+    const code = character.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+}
+function parseBotCliArgs(argv) {
+  const values = [...argv];
+  const jsonIndex = values.indexOf("--json");
+  const json = jsonIndex >= 0;
+  if (json) values.splice(jsonIndex, 1);
+  if (values.includes("--help") || values.includes("-h") || values.length === 0) return { help: true };
+  const command = values.shift();
+  if (command === "queue-start" || command === "queue-status" || command === "queue-wait" || command === "queue-resume" || command === "queue-pause") {
+    const batchId = values.shift();
+    if (!batchId || !BATCH_ID.test(batchId)) fail("Queue commands require a valid batch id");
+    if (command === "queue-start") {
+      const manifestPath = values.shift();
+      if (!manifestPath || values.length || manifestPath.startsWith("--")) fail("queue-start requires one manifest path");
+      return { command, args: { batchId, manifestPath }, json };
+    }
+    if (command === "queue-wait") {
+      const timeoutMs = Number(values[1]);
+      if (values.length !== 2 || values[0] !== "--timeout-ms" || !/^\d+$/.test(values[1]) || timeoutMs < 0 || timeoutMs > MAX_QUEUE_WAIT_MS) {
+        fail("queue-wait requires --timeout-ms between 0 and 86400000");
+      }
+      return { command, args: { batchId, timeoutMs }, json };
+    }
+    if (command === "queue-status" && values.length) {
+      const [flag, taskId] = values;
+      if (values.length !== 2 || flag !== "--task-id" || !taskId || taskId.startsWith("--") || hasControlCharacter(taskId)) {
+        fail("queue-status accepts only --task-id <task-id>");
+      }
+      return { command, args: { batchId, taskId }, json };
+    }
+    if (values.length) fail(`${command} accepts one batch id`);
+    return { command, args: { batchId }, json };
+  }
+  if (command === "list") {
+    if (values.length) fail("list does not accept positional arguments");
+    return { command, args: {}, json };
+  }
+  if (command === "task-list") {
+    if (values.length) fail("task-list does not accept positional arguments");
+    return { command, args: {}, json };
+  }
+  if (command === "task-wait") {
+    const [task, flag, value] = values;
+    if (!task || !TASK_NAME.test(task)) fail("task-wait requires a valid task name");
+    if (values.length !== 1 && (values.length !== 3 || flag !== "--timeout-ms" || !/^\d+$/.test(value))) {
+      fail("task-wait accepts only --timeout-ms <milliseconds>");
+    }
+    const timeoutMs = namedTaskWaitTimeout(Number(value ?? 0));
+    return { command, args: { task, timeoutMs }, json };
+  }
+  if (command === "agent-list") {
+    if (values.length) fail("agent-list accepts no arguments");
+    return { command, args: {}, json };
+  }
+  if (command === "agent-models") {
+    const [agent] = values;
+    if (values.length !== 1 || !isTerminalAgent(agent) && agent !== "grok-build") fail("agent-models requires a supported agent");
+    return { command, args: { agent }, json };
+  }
+  if (command === "task-plan") {
+    if (values.length !== 1 || values[0] !== "--stdin") fail("task-plan requires a JSON plan on --stdin");
+    return { command, args: { stdin: true }, json };
+  }
+  if (command === "input-list") {
+    if (values.length) fail("input-list accepts no arguments");
+    return { command, args: {}, json };
+  }
+  if (command === "input-handled" || command === "input-next-turn") {
+    const [id] = values;
+    if (values.length !== 1 || !id || !TASK_NAME.test(id)) fail(`${command} requires a valid input id`);
+    return { command, args: { id }, json };
+  }
+  if (command === "task-start") {
+    const stdinIndex = values.indexOf("--stdin");
+    const stdin = stdinIndex >= 0;
+    if (stdin) values.splice(stdinIndex, 1);
+    const modelIndex = values.indexOf("--model");
+    let model;
+    if (modelIndex >= 0) {
+      model = values[modelIndex + 1];
+      if (!model || model.length > 256 || hasControlCharacter(model)) fail("task-start --model requires a valid model id");
+      values.splice(modelIndex, 2);
+    }
+    const timeoutIndex = values.indexOf("--timeout-ms");
+    let timeoutMs = 0;
+    if (timeoutIndex >= 0) {
+      const value = values[timeoutIndex + 1];
+      timeoutMs = Number(value);
+      if (!value || !/^\d+$/.test(value) || timeoutMs > MAX_QUEUE_WAIT_MS) fail("task-start --timeout-ms must be between 0 and 86400000");
+      values.splice(timeoutIndex, 2);
+    }
+    const task = values.shift();
+    const agent = values.shift();
+    if (!task || !TASK_NAME.test(task)) fail("task-start requires a valid task name");
+    if (!isTerminalAgent(agent) && agent !== "grok-build") fail("task-start requires omp, claude, codex, grok-build, or pi");
+    const prompt = values.join(" ");
+    if (stdin ? values.length : !prompt) fail("task-start requires a prompt or --stdin");
+    return { command, args: { task, agent, ...stdin ? { stdin: true } : { prompt }, ...model ? { model } : {}, timeoutMs }, json };
+  }
+  if (command === "task-continue") {
+    const timeoutIndex = values.indexOf("--timeout-ms");
+    let timeoutMs = 0;
+    if (timeoutIndex >= 0) {
+      const value = values[timeoutIndex + 1];
+      timeoutMs = Number(value);
+      if (!value || !/^\d+$/.test(value) || timeoutMs > MAX_QUEUE_WAIT_MS) fail("task-continue --timeout-ms must be between 0 and 86400000");
+      values.splice(timeoutIndex, 2);
+    }
+    const task = values.shift();
+    if (!task || !TASK_NAME.test(task)) fail("task-continue requires a valid task name");
+    if (values.length === 1 && values[0] === "--stdin") return { command, args: { task, stdin: true, timeoutMs }, json };
+    const prompt = values.join(" ");
+    if (!prompt) fail("task-continue requires a prompt or --stdin");
+    return { command, args: { task, prompt, timeoutMs }, json };
+  }
+  if (command === "create" || command === "send" || command === "close") {
+    fail("Bot delegation is headless only. Use task-start or task-continue");
+  }
+  if (command === "events") {
+    const waitIndex = values.indexOf("--wait");
+    let wait = 0;
+    if (waitIndex >= 0) {
+      const value = values[waitIndex + 1];
+      if (value === "next") wait = value;
+      else {
+        if (!value || !/^\d+$/.test(value)) fail("events --wait requires next or a non-negative integer");
+        wait = Number(value);
+        if (wait > 25e3) fail("events --wait cannot exceed 25000 milliseconds");
+      }
+      values.splice(waitIndex, 2);
+    }
+    if (values.length) fail("events accepts only --wait");
+    return { command, args: { wait }, json };
+  }
+  if (command === "report") {
+    const status = values.shift();
+    const stdin = values.length === 1 && values[0] === "--stdin";
+    const summary = values.join(" ");
+    if (!status || !stdin && !summary) fail("report requires a status and summary or --stdin");
+    if (status.length > 64) fail("report status is too long");
+    return { command, args: { status, ...stdin ? { stdin: true } : { summary } }, json };
+  }
+  fail(`Unknown command: ${command}`);
+}
+async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
+  const terminalId = typeof parsed.args.terminalId === "string" ? encodeURIComponent(parsed.args.terminalId) : "";
+  let path = "/v1/terminals";
+  let method = "GET";
+  let body;
+  if (parsed.command === "create") {
+    method = "POST";
+    body = parsed.args;
+  }
+  if (parsed.command === "send") {
+    path += `/${terminalId}/input`;
+    method = "POST";
+    body = { data: parsed.args.prompt };
+  }
+  if (parsed.command === "close") {
+    path += `/${terminalId}`;
+    method = "DELETE";
+  }
+  if (parsed.command === "events") path = parsed.args.wait === "next" ? "/v1/events?wait=next" : `/v1/events?waitMs=${parsed.args.wait}`;
+  if (parsed.command === "report") {
+    path = "/v1/events";
+    method = "POST";
+    body = { status: parsed.args.status, summary: parsed.args.summary };
+  }
+  if (parsed.command === "input-list") path = "/v1/inputs";
+  if (parsed.command === "input-handled" || parsed.command === "input-next-turn") {
+    path = parsed.command === "input-handled" ? "/v1/inputs/handled" : "/v1/inputs/next-turn";
+    method = "POST";
+    body = { id: parsed.args.id };
+  }
+  if (parsed.command === "task-list") path = "/v1/tasks";
+  if (parsed.command === "task-wait") {
+    return waitForCurrentTask(baseUrl, token, String(parsed.args.task), namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs);
+  }
+  if (parsed.command === "agent-list") path = "/v1/agents";
+  if (parsed.command === "agent-models") {
+    return request(baseUrl, token, `/v1/agents/${encodeURIComponent(String(parsed.args.agent))}/models`, "GET", void 0, Math.max(timeoutMs, 3e4));
+  }
+  if (parsed.command === "task-plan") {
+    const result = await request(baseUrl, token, "/v1/task-plans", "POST", { tasks: parsed.args.tasks }, Math.max(timeoutMs, 3e4));
+    if (typeof result.id !== "string" || !TASK_NAME.test(result.id) || result.status !== "started" && result.status !== "failed") {
+      fail("AIO Bot control returned an invalid dispatch result");
+    }
+    return result;
+  }
+  if (parsed.command === "task-start") {
+    path = "/v1/tasks";
+    method = "POST";
+    const { timeoutMs: _timeoutMs, ...input } = parsed.args;
+    body = input;
+  }
+  if (parsed.command === "task-continue") {
+    path = `/v1/tasks/${encodeURIComponent(String(parsed.args.task))}/input`;
+    method = "POST";
+    body = { prompt: parsed.args.prompt };
+  }
+  if (typeof parsed.args.batchId === "string") {
+    path = `/v1/queues/${encodeURIComponent(parsed.args.batchId)}`;
+    if (parsed.command === "queue-start") {
+      method = "POST";
+      body = await readQueueManifest(String(parsed.args.manifestPath));
+    }
+    if (parsed.command === "queue-resume") {
+      path += "/resume";
+      method = "POST";
+      body = {};
+    }
+    if (parsed.command === "queue-pause") {
+      path += "/pause";
+      method = "POST";
+      body = {};
+    }
+    if (parsed.command === "queue-status" && typeof parsed.args.taskId === "string") path += `?taskId=${encodeURIComponent(parsed.args.taskId)}`;
+    if (parsed.command === "queue-wait") return waitForQueue(baseUrl, token, path, Number(parsed.args.timeoutMs));
+  }
+  if (parsed.command === "task-start" || parsed.command === "task-continue") {
+    const namedTaskTimeoutMs = namedTaskWaitTimeout(parsed.args.timeoutMs);
+    const admitted = await request(baseUrl, token, path, method, body, parsed.command === "task-start" ? Math.max(timeoutMs, 3e4) : timeoutMs);
+    const task = String(parsed.args.task);
+    return waitForNamedTask(baseUrl, token, task, admitted, namedTaskTimeoutMs);
+  }
+  if (parsed.command === "events" && parsed.args.wait === "next") return requestBotEvent(baseUrl, token, path, 0);
+  const requestTimeout = parsed.command === "events" && parsed.args.wait === "next" ? 0 : parsed.command === "events" ? Math.max(timeoutMs, Number(parsed.args.wait) + 2e3) : timeoutMs;
+  return request(baseUrl, token, path, method, body, requestTimeout);
+}
+function createBotClient(env = process.env) {
+  const baseUrl = env.AIO_BOT_API_URL;
+  const token = env.AIO_BOT_CAPABILITY;
+  if (!baseUrl || !token) fail("This script must run inside an AIO Bot session");
+  const base = new URL(baseUrl);
+  if (base.protocol !== "http:" || base.hostname !== "127.0.0.1" || base.username || base.password) fail("Invalid AIO Bot control address");
+  const call = (path, method = "GET", body, timeoutMs = 1e4) => request(baseUrl, token, path, method, body, timeoutMs);
+  const queuePath = (batchId) => {
+    if (!BATCH_ID.test(batchId)) fail("Queue commands require a valid batch id");
+    return "/v1/queues/" + encodeURIComponent(batchId);
+  };
+  const terminalPath = (id) => "/v1/terminals/" + encodeURIComponent(id);
+  const taskPath = (name) => {
+    if (!TASK_NAME.test(name)) fail("Named tasks require a valid task name");
+    return "/v1/tasks/" + encodeURIComponent(name);
+  };
+  return {
+    async create(agent, options = {}) {
+      const receipt = await call("/v1/terminals", "POST", { agent, ...options });
+      if (typeof receipt.terminalId !== "string") fail("AIO Bot control returned an invalid worker receipt");
+      return { terminalId: receipt.terminalId };
+    },
+    send: (id, prompt) => call(terminalPath(id) + "/input", "POST", { data: prompt }),
+    close: (id) => call(terminalPath(id), "DELETE"),
+    async events(wait = 0) {
+      if (wait !== "next" && (!Number.isInteger(wait) || wait < 0 || wait > 25e3)) fail("events wait must be next or between 0 and 25000 ms");
+      const result = wait === "next" ? await requestBotEvent(baseUrl, token, "/v1/events?wait=next", 0) : await call("/v1/events?waitMs=" + wait, "GET", void 0, wait + 2e3);
+      if (!Array.isArray(result.events)) fail("AIO Bot control returned an invalid event response");
+      const events = result.events;
+      return result.inputPending === true ? [...events, { type: "input_pending" }] : events;
+    },
+    report: (status, summary) => call("/v1/events", "POST", { status, summary }),
+    async startTask(options) {
+      taskPath(options.task);
+      const { timeoutMs = 0, ...input } = options;
+      namedTaskWaitTimeout(timeoutMs);
+      const admitted = await call("/v1/tasks", "POST", input, 3e4);
+      return waitForNamedTask(baseUrl, token, options.task, admitted, timeoutMs);
+    },
+    async continueTask(taskOrOptions, prompt) {
+      const task = typeof taskOrOptions === "string" ? taskOrOptions : taskOrOptions.task;
+      const turnPrompt = typeof taskOrOptions === "string" ? prompt : taskOrOptions.prompt;
+      const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === "string" ? 0 : taskOrOptions.timeoutMs ?? 0);
+      if (typeof turnPrompt !== "string" || !turnPrompt.trim()) fail("Named task continuation requires a prompt");
+      const admitted = await call(taskPath(task) + "/input", "POST", { prompt: turnPrompt });
+      return waitForNamedTask(baseUrl, token, task, admitted, timeoutMs);
+    },
+    listTasks: () => call("/v1/tasks"),
+    waitTask(task, timeoutMs = 0) {
+      taskPath(task);
+      return waitForCurrentTask(baseUrl, token, task, namedTaskWaitTimeout(timeoutMs));
+    },
+    inputList: () => call("/v1/inputs"),
+    inputHandled: (id) => call("/v1/inputs/handled", "POST", { id }),
+    inputNextTurn: (id) => call("/v1/inputs/next-turn", "POST", { id }),
+    queueStart: (batchId, manifest) => call(queuePath(batchId), "POST", { ...manifest }),
+    queueStatus: (batchId, taskId) => call(queuePath(batchId) + (taskId ? "?taskId=" + encodeURIComponent(taskId) : "")),
+    queuePause: (batchId) => call(queuePath(batchId) + "/pause", "POST", {}),
+    queueResume: (batchId) => call(queuePath(batchId) + "/resume", "POST", {}),
+    queueWait(batchId, timeoutMs) {
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_QUEUE_WAIT_MS) fail("Invalid queue wait timeout");
+      return waitForQueue(baseUrl, token, queuePath(batchId), timeoutMs);
+    }
+  };
+}
+async function readQueueManifest(path) {
+  const file = await (0, import_promises4.open)(path, "r");
+  try {
+    const stat4 = await file.stat();
+    if (!stat4.isFile() || stat4.size > MAX_QUEUE_MANIFEST_BYTES) fail("Queue manifest must be a file of at most 8 MiB");
+    const bytes = Buffer.allocUnsafe(MAX_QUEUE_MANIFEST_BYTES + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await file.read(bytes, length, bytes.length - length, null);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    if (length > MAX_QUEUE_MANIFEST_BYTES) fail("Queue manifest exceeds 8 MiB");
+    const manifest = JSON.parse(bytes.toString("utf8", 0, length).replace(/^\uFEFF/, ""));
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) fail("Queue manifest must be a JSON object");
+    return manifest;
+  } finally {
+    await file.close();
+  }
+}
+async function waitForQueue(baseUrl, token, path, timeoutMs) {
+  const query = timeoutMs === 0 ? "?waitUntil=terminal" : `?waitUntil=terminal&timeoutMs=${timeoutMs}`;
+  const summary = await requestBotEvent(baseUrl, token, `${path}${query}`, timeoutMs === 0 ? 0 : timeoutMs + 2e3);
+  if (summary.status === "completed" || summary.status === "failed" || summary.status === "blocked") return summary;
+  if (summary.status !== "running" && summary.status !== "queued") fail("AIO Bot control returned an invalid queue status");
+  return summary.inputPending === true ? summary : { ...summary, timedOut: true };
+}
+function requestBotEvent(baseUrl, token, path, timeoutMs) {
+  return new Promise((resolve3, reject) => {
+    const target = new URL(path, baseUrl);
+    const request2 = (0, import_node_http.request)(target, { method: "GET", headers: { authorization: `Bearer ${token}` } }, (response) => {
+      const chunks = [];
+      let length = 0;
+      response.on("data", (chunk) => {
+        length += chunk.length;
+        if (length > MAX_EVENT_RESPONSE_BYTES) {
+          request2.destroy(new Error("AIO Bot event response exceeds 32 MiB"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on("end", () => {
+        try {
+          const result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          if ((response.statusCode ?? 500) >= 400) fail(typeof result.error === "string" ? result.error : `AIO Bot control request failed (${response.statusCode})`);
+          resolve3(result);
+        } catch (error) {
+          reject(error);
+        }
+      });
+      response.on("aborted", () => reject(new Error("AIO Bot event response was aborted")));
+      response.on("error", reject);
+    });
+    request2.on("error", reject);
+    if (timeoutMs > 0) request2.setTimeout(timeoutMs, () => request2.destroy(new DOMException("Request timed out", "TimeoutError")));
+    request2.end();
+  });
+}
+async function waitForCurrentTask(baseUrl, token, task, timeoutMs, requestTimeoutMs = 1e4) {
+  const summary = await request(baseUrl, token, `/v1/tasks/${encodeURIComponent(task)}`, "GET", void 0, requestTimeoutMs);
+  if (summary.task !== task) fail("AIO Bot control returned a different named task");
+  if (summary.status === "idle" || summary.status === "failed") return summary;
+  return waitForNamedTask(baseUrl, token, task, summary, timeoutMs);
+}
+async function waitForNamedTask(baseUrl, token, task, admitted, timeoutMs = 0) {
+  const generation = admitted.generation;
+  if (admitted.task !== task || !Number.isInteger(generation) || Number(generation) < 1 || admitted.status !== "running") {
+    fail("AIO Bot control returned an invalid named task receipt");
+  }
+  const path = `/v1/tasks/${encodeURIComponent(task)}`;
+  namedTaskWaitTimeout(timeoutMs);
+  const summary = await requestBotEvent(
+    baseUrl,
+    token,
+    `${path}?generation=${generation}&waitMs=${timeoutMs}`,
+    timeoutMs === 0 ? 0 : timeoutMs + 2e3
+  );
+  if (summary.task !== task || summary.generation !== generation) fail("Named Bot task changed while waiting for this turn");
+  if (summary.status === "running" && summary.inputPending === true) return summary;
+  if (summary.status === "running" && timeoutMs > 0) return { ...summary, timedOut: true };
+  if (summary.status !== "idle" && summary.status !== "failed") fail("AIO Bot control returned an invalid named task status");
+  return summary;
+}
+function namedTaskWaitTimeout(value) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > MAX_QUEUE_WAIT_MS) {
+    fail("Invalid named task wait timeout");
+  }
+  return value;
+}
+async function request(baseUrl, token, path, method, body, timeoutMs) {
+  const response = await fetch(new URL(path, baseUrl), {
+    method,
+    headers: { authorization: `Bearer ${token}`, ...body ? { "content-type": "application/json" } : {} },
+    body: body ? JSON.stringify(body) : void 0,
+    ...timeoutMs === 0 ? {} : { signal: AbortSignal.timeout(timeoutMs) }
+  });
+  const result = await response.json();
+  if (!response.ok) fail(typeof result.error === "string" ? result.error : `AIO Bot control request failed (${response.status})`);
+  return result;
+}
+function renderResult(value) {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && "terminalId" in value) {
+    const result = value;
+    return [result.terminalId, result.agent, result.label].filter(Boolean).join("	");
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) => renderResult(entry)).join("\n");
+  }
+  return value === void 0 ? "ok" : JSON.stringify(value);
+}
+async function runBotCli(argv, env, stdin = process.stdin) {
+  const parsed = parseBotCliArgs(argv);
+  if ("help" in parsed) {
+    return HELP;
+  }
+  const baseUrl = env.AIO_BOT_API_URL;
+  const token = env.AIO_BOT_CAPABILITY;
+  if (!baseUrl || !token) fail("This command must run inside an AIO Bot session");
+  if (parsed.args.stdin) {
+    if (stdin.isTTY) fail(`Pipe UTF-8 text to ${parsed.command} --stdin`);
+    stdin.setEncoding("utf8");
+    let value = "";
+    for await (const chunk of stdin) {
+      const text = String(chunk);
+      value += text;
+      if (parsed.command !== "report" && value.length > 64 * 1024) fail("Task text exceeds 64 KiB");
+      if (parsed.command === "report" && Buffer.byteLength(value) > MAX_REPORT_BODY_BYTES) fail("Report summary exceeds the request limit");
+    }
+    if (!value.trim()) fail(`No ${parsed.command === "report" ? "report summary" : "task text"} on stdin`);
+    delete parsed.args.stdin;
+    if (parsed.command === "task-plan") {
+      let plan;
+      try {
+        plan = JSON.parse(value);
+      } catch {
+        fail("task-plan stdin must contain a JSON object with a tasks array");
+      }
+      if (!plan || typeof plan !== "object" || !("tasks" in plan) || !Array.isArray(plan.tasks)) {
+        fail("task-plan stdin must contain a JSON object with a tasks array");
+      }
+      parsed.args.tasks = plan.tasks;
+    } else if (parsed.command === "task-start" || parsed.command === "task-continue") parsed.args.prompt = value;
+    else {
+      if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_REPORT_BODY_BYTES) {
+        fail("Report summary exceeds the request limit after JSON encoding");
+      }
+      parsed.args.summary = value;
+    }
+  }
+  const result = await requestBotControl(baseUrl, token, parsed);
+  return parsed.json ? JSON.stringify(result) : renderResult(result);
+}
+if (require.main === module) {
+  runBotCli(process.argv.slice(2), process.env).then((result) => {
+    process.stdout.write(`${result}
+`);
+  }).catch((error) => {
+    process.stderr.write(`aio-bot: ${error instanceof Error ? error.message : String(error)}
+`);
+    process.exitCode = 1;
+  });
+}
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = {
+  createBotClient,
+  parseBotCliArgs,
+  requestBotControl,
+  requestBotEvent,
+  runBotCli
+});

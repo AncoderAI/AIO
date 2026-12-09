@@ -2,9 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Readable } from 'node:stream'
 
-import { runBotCli } from '../../research/tauri-spike/bot-cli'
+import { createBotClient } from '../../research/tauri-spike/bot-cli'
 import { BotControlService, type BotTerminalCreate } from '../../research/tauri-spike/bot-control'
 import type { ContinueNamedBotTaskOptions, StartNamedBotTaskInput } from '../../research/tauri-spike/named-bot-tasks'
 
@@ -12,12 +11,9 @@ const active: BotControlService[] = []
 afterEach(async () => { await Promise.all(active.splice(0).map((service) => service.stop())) })
 
 function fixture() {
-  const create = vi.fn(async (_options: BotTerminalCreate) => ({ terminalId: 'worker-1', shell: 'Codex' }))
-  const submit = vi.fn(async () => undefined)
-  const kill = vi.fn(async () => true)
-  const service = new BotControlService({ create, submit, kill })
+  const service = new BotControlService({ create: vi.fn(), submit: vi.fn(), kill: vi.fn() })
   active.push(service)
-  return { service, create, submit, kill }
+  return service
 }
 
 async function request(env: Record<string, string>, path: string, init: RequestInit = {}) {
@@ -39,7 +35,7 @@ describe('BotControlService', () => {
     const continueTask = vi.fn(async (_ownerId: string, _task: string, _prompt: string, _options: ContinueNamedBotTaskOptions) => taskSummary)
     const create = vi.fn(async (_options: BotTerminalCreate) => ({ terminalId: 'child-worker', shell: 'Codex' }))
     const service = new BotControlService({ create, submit: vi.fn(), kill: vi.fn(async () => true) }, {
-      directory: '', createWorkspace: vi.fn(), namedTasks: { list, get, start, continue: continueTask, close: vi.fn() },
+      directory: '', createWorkspace: vi.fn(), namedTasks: { list, get, wait: get, start, continue: continueTask, close: vi.fn() },
     })
     active.push(service)
 
@@ -94,37 +90,24 @@ describe('BotControlService', () => {
     expect(await (await request(nextTurn.env, '/v1/tasks/settings-fix')).json()).toEqual(taskSummary)
     expect(get).toHaveBeenCalledWith('conversation-1', 'settings-fix')
 
-    await request(nextTurn.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'codex' }) })
-    const workerEnvironment = create.mock.calls[0]![0].environment!
-    expect((await request(workerEnvironment, '/v1/tasks')).status).toBe(403)
+    const piTask = { task: 'inspect', agent: 'pi', prompt: 'Inspect the workspace', model: 'magpie/pi-route' }
+    expect((await request(nextTurn.env, '/v1/tasks', {
+      method: 'POST', body: JSON.stringify(piTask),
+    })).status).toBe(202)
+    expect(start).toHaveBeenLastCalledWith('conversation-1', 'D:\\workspace', 'project', expect.objectContaining(piTask))
   })
 
-  it('lets an orchestration script run Grok Build directly and receives a scoped SDK result', async () => {
-    const create = vi.fn()
-    const submit = vi.fn()
-    const kill = vi.fn()
-    const runGrok = vi.fn(async () => 'Grok task completed')
-    const service = new BotControlService({ create, submit, kill }, { directory: '', createWorkspace: vi.fn(), runGrok })
-    active.push(service)
-    const bot = await service.prepare('D:\\workspace', 'project')
-    const { terminalId } = await (await request(bot.env, '/v1/terminals', {
-      method: 'POST', body: JSON.stringify({ agent: 'grok-build', model: 'grok-4.7' }),
-    })).json()
-    expect((await request(bot.env, '/v1/terminals/' + terminalId + '/input', {
-      method: 'POST', body: JSON.stringify({ data: 'Do one task' }),
-    })).status).toBe(200)
-    await vi.waitFor(async () => {
-      const { events } = await (await request(bot.env, '/v1/events')).json()
-      expect(events).toContainEqual(expect.objectContaining({
-        type: 'agent_event', terminalId, event: { status: 'completed', summary: 'Grok task completed' },
-      }))
+  it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'])('rejects terminal delegation for %s', async (agent) => {
+    const service = fixture()
+    const bot = await service.prepare('D:\\workspace')
+    const result = await request(bot.env, '/v1/terminals', {
+      method: 'POST', body: JSON.stringify({ agent, fallbackTask: 'failed-task' }),
     })
-    expect(runGrok).toHaveBeenCalledWith(expect.objectContaining({ cwd: 'D:\\workspace', projectId: 'project', model: 'grok-4.7' }))
-    expect(create).not.toHaveBeenCalled()
-    expect(submit).not.toHaveBeenCalled()
+    expect(result.status).toBe(400)
+    expect(await result.json()).toEqual({ error: 'Bot delegation is headless only. Use task-start or task-continue' })
   })
 
-  it('keeps queued and directly launched workers running after 49 hours until explicitly stopped', async () => {
+  it('keeps headless queue workers running after 49 hours until explicitly stopped', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-bot-long-running-'))
     const signals: AbortSignal[] = []
     const service = new BotControlService({ create: vi.fn(), submit: vi.fn(), kill: vi.fn(async () => true) }, {
@@ -145,17 +128,10 @@ describe('BotControlService', () => {
         { id: 'reviewed', agent: 'grok-build', workflow: 'review', prompt: 'Develop' },
       ]
       expect((await request(bot.env, path, { method: 'POST', body: JSON.stringify({ tasks }) })).status).toBe(200)
-      const { terminalId } = await (await request(bot.env, '/v1/terminals', {
-        method: 'POST', body: JSON.stringify({ agent: 'grok-build' }),
-      })).json()
-      expect((await request(bot.env, '/v1/terminals/' + terminalId + '/input', {
-        method: 'POST', body: JSON.stringify({ data: 'Run directly' }),
-      })).status).toBe(200)
-      await vi.waitFor(() => expect(signals).toHaveLength(3))
+      await vi.waitFor(() => expect(signals).toHaveLength(2))
       await vi.advanceTimersByTimeAsync(49 * 60 * 60_000)
       expect(signals.every(signal => !signal.aborted)).toBe(true)
       expect(await (await request(bot.env, path)).json()).toMatchObject({ status: 'running', counts: { developing: 2 } })
-      expect((await (await request(bot.env, '/v1/terminals')).json()).terminals).toContain(terminalId)
     } finally {
       vi.useRealTimers()
       await service.stop()
@@ -164,14 +140,13 @@ describe('BotControlService', () => {
     expect(signals.every(signal => signal.aborted)).toBe(true)
   })
 
-  it('routes queue reports once, keeps the workspace across review, and returns a compact settled summary', async () => {
+  it('keeps the headless workspace across review and returns a compact settled summary', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-bot-control-queue-'))
-    let terminalSequence = 0
-    const create = vi.fn(async (_options: BotTerminalCreate) => ({ terminalId: 'queue-' + ++terminalSequence, shell: 'test' }))
-    const submit = vi.fn(async (_id: string, _prompt: string) => undefined)
-    const kill = vi.fn(async (_id: string) => true)
+    const create = vi.fn()
     const createWorkspace = vi.fn(async () => ({ cwd: 'D:\\worktree', projectId: 'worktree-project' }))
-    const service = new BotControlService({ create, submit, kill }, { directory, createWorkspace })
+    const runOmp = vi.fn(async () => 'AIO status: completed\nChecks passed')
+    const runCodex = vi.fn(async () => 'AIO status: approved\nReview passed')
+    const service = new BotControlService({ create, submit: vi.fn(), kill: vi.fn() }, { directory, createWorkspace, runOmp, runCodex })
     try {
       const bot = await service.prepare('D:\\workspace', 'project')
       const other = await service.prepare('D:\\other', 'other-project')
@@ -180,34 +155,13 @@ describe('BotControlService', () => {
       expect((await request(bot.env, path, manifest)).status).toBe(200)
       expect((await request(bot.env, path, manifest)).status).toBe(409)
       expect((await request(other.env, path)).status).toBe(404)
-      await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1))
-      const omp = create.mock.calls[0]![0].environment!
-      expect((await request(omp, path)).status).toBe(403)
-      const report = (env: Record<string, string>, status: string) => request(env, '/v1/events', {
-        method: 'POST', body: JSON.stringify({ status, summary: 'Checks passed' }),
-      })
-      expect(await (await report(omp, 'approved')).json()).toEqual({ accepted: false })
-      await service.close(bot.id)
-      const observer = await service.prepare('D:\\workspace', 'project')
-      const waiting = request(observer.env, path + '?waitMs=25000')
-      expect(await (await report(omp, 'completed')).json()).toEqual({ accepted: true })
-      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))
-      expect(submit).toHaveBeenCalledTimes(1)
-      expect(kill).toHaveBeenCalledWith('queue-1')
-      expect(create.mock.calls.map(([options]) => [options.agent, options.cwd])).toEqual([
-        ['omp', 'D:\\worktree'], ['codex', 'D:\\worktree'],
-      ])
-      expect(create.mock.calls[1]![0].initialPrompt).toContain('Review the existing task changes')
-      expect(createWorkspace).toHaveBeenCalledTimes(1)
-      const codex = create.mock.calls[1]![0].environment!
-      expect(await (await report(codex, 'approved')).json()).toEqual({ accepted: true })
-      const summary = await (await waiting).json()
+      const summary = await (await request(bot.env, path + '?waitUntil=terminal')).json()
       expect(summary).toMatchObject({ status: 'completed', total: 1, counts: { completed: 1 } })
       expect(summary).not.toHaveProperty('tasks')
-      expect(await (await request(observer.env, '/v1/events')).json()).toEqual({ events: [] })
-      expect(await (await request(observer.env, path + '?taskId=test-task')).json()).toMatchObject({
-        status: 'completed', workspace: { projectId: 'worktree-project' },
-      })
+      expect(runOmp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: 'D:\\worktree' }))
+      expect(runCodex).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: 'D:\\worktree', prompt: expect.stringContaining('Review the existing task changes') }))
+      expect(createWorkspace).toHaveBeenCalledOnce()
+      expect(create).not.toHaveBeenCalled()
     } finally {
       await service.stop()
       await rm(directory, { recursive: true, force: true })
@@ -299,59 +253,21 @@ describe('BotControlService', () => {
     }
   })
 
-  it('preserves multiline stdin reports from both OMP and Codex queue workers', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'aio-bot-control-terminal-report-'))
-    const create = vi.fn(async ({ agent }: BotTerminalCreate) => ({ terminalId: agent, shell: agent }))
-    const service = new BotControlService({ create, submit: vi.fn(), kill: vi.fn(async () => true) }, {
-      directory,
-      createWorkspace: async () => ({ cwd: 'D:\\worktree', projectId: 'worktree-project' }),
+  it('records a missing headless queue runner as failed without starting a terminal', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-bot-control-no-headless-'))
+    const create = vi.fn()
+    const service = new BotControlService({ create, submit: vi.fn(), kill: vi.fn() }, {
+      directory, createWorkspace: async () => ({ cwd: 'D:\\worktree', projectId: 'worktree-project' }),
     })
     try {
       const bot = await service.prepare('D:\\workspace', 'project')
-      const path = '/v1/queues/terminal-reports'
-      const tasks = ['omp', 'codex'].map(agent => ({ id: agent, agent, workflow: 'single', prompt: 'Inspect PTC' }))
-      expect((await request(bot.env, path, { method: 'POST', body: JSON.stringify({ tasks }) })).status).toBe(200)
-      await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))
-      const summary = "引号 'quoted'\n字面量 `$()` 和 Windows 路径 D:\\worktree"
-      for (const [{ agent, environment }] of create.mock.calls) {
-        if (!environment) throw new Error('No report credential for ' + agent)
-        expect(await runBotCli(['report', 'completed', '--stdin', '--json'], environment, Readable.from([summary])))
-          .toBe('{"accepted":true}')
-        expect(await (await request(bot.env, path + '?taskId=' + agent)).json())
-          .toMatchObject({ status: 'completed', summary })
-      }
-    } finally {
-      await service.stop()
-      await rm(directory, { recursive: true, force: true })
-    }
-  })
-
-  it('starts a Claude queue worker with its first task in the native launch when no headless runner is provided', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'aio-bot-control-claude-'))
-    const create = vi.fn(async (_options: BotTerminalCreate) => ({ terminalId: 'claude-worker', shell: 'Claude Code' }))
-    const submit = vi.fn()
-    const service = new BotControlService(
-      { create, submit, kill: vi.fn(async () => true) },
-      { directory, createWorkspace: vi.fn(async () => ({ cwd: 'D:\\worktree', projectId: 'worktree-project' })) },
-    )
-    try {
-      const bot = await service.prepare('D:\\workspace', 'project')
-      await request(bot.env, '/v1/queues/claude-native', {
-        method: 'POST',
-        body: JSON.stringify({ tasks: [{ id: 'inspect', agent: 'claude', workflow: 'single', prompt: 'Inspect PTC' }] }),
-      })
-      await vi.waitFor(() => expect(create).toHaveBeenCalledOnce())
-      const options = create.mock.calls[0]![0]
-      expect(options).toMatchObject({ agent: 'claude', cwd: 'D:\\worktree' })
-      expect(options.initialPrompt).toContain('Inspect PTC')
-      expect(submit).not.toHaveBeenCalled()
-
-      await request(options.environment!, '/v1/events', {
-        method: 'POST', body: JSON.stringify({ status: 'completed', summary: 'PTC inspected' }),
-      })
-      await vi.waitFor(async () => {
-        expect(await (await request(bot.env, '/v1/queues/claude-native')).json()).toMatchObject({ status: 'completed' })
-      })
+      const path = '/v1/queues/claude-native'
+      expect((await request(bot.env, path, {
+        method: 'POST', body: JSON.stringify({ tasks: [{ id: 'inspect', agent: 'claude', workflow: 'single', prompt: 'Inspect PTC' }] }),
+      })).status).toBe(200)
+      const task = await (await request(bot.env, path + '?waitUntil=terminal&taskId=inspect')).json()
+      expect(task).toMatchObject({ status: 'failed', summary: expect.stringContaining('Headless queue runner is unavailable for claude') })
+      expect(create).not.toHaveBeenCalled()
     } finally {
       await service.stop()
       await rm(directory, { recursive: true, force: true })
@@ -359,7 +275,7 @@ describe('BotControlService', () => {
   })
 
   it('starts lazily once when concurrent Bot sessions are prepared', async () => {
-    const { service } = fixture()
+    const service = fixture()
     const [first, second] = await Promise.all([
       service.prepare('D:\\one'),
       service.prepare('D:\\two'),
@@ -367,128 +283,18 @@ describe('BotControlService', () => {
 
     expect(first.env.AIO_BOT_API_URL).toBe(second.env.AIO_BOT_API_URL)
     expect(first.env.AIO_BOT_CAPABILITY).not.toBe(second.env.AIO_BOT_CAPABILITY)
-    expect((await request(first.env, '/v1/terminals')).status).toBe(200)
-    expect((await request(second.env, '/v1/terminals')).status).toBe(200)
+    expect((await request(first.env, '/v1/events')).status).toBe(200)
+    expect((await request(second.env, '/v1/events')).status).toBe(200)
   })
 
-  it('scopes worker terminal lifecycle commands to the Bot token', async () => {
-    const { service, create, submit, kill } = fixture()
-    await service.start()
-    const bot = await service.prepare('D:\\workspace', 'project-1')
-    service.attach(bot.id, 'bot-1')
-
-    const created = await request(bot.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'codex', model: 'gpt-5.6-mini', initialPrompt: 'Fix tests.\nReport evidence.' }) })
-    expect(created.status).toBe(201)
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({ agent: 'codex', cwd: 'D:\\workspace', projectId: 'project-1', fresh: true, model: 'gpt-5.6-mini', initialPrompt: 'Fix tests.\nReport evidence.' }))
-
-    const claude = await request(bot.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'claude', initialPrompt: 'inspect the project' }) })
-    expect(claude.status).toBe(201)
-    expect(create).toHaveBeenCalledWith(expect.objectContaining({ agent: 'claude', initialPrompt: 'inspect the project' }))
-
-    const sent = await request(bot.env, '/v1/terminals/worker-1/input', { method: 'POST', body: JSON.stringify({ data: 'repair tests' }) })
-    expect(sent.status).toBe(200)
-    expect(submit).toHaveBeenCalledWith('worker-1', 'repair tests')
-
-    const closed = await request(bot.env, '/v1/terminals/worker-1', { method: 'DELETE' })
-    expect(closed.status).toBe(200)
-    expect(kill).toHaveBeenCalledWith('worker-1')
-  })
-
-  it('rejects unauthenticated access and terminals owned by another Bot', async () => {
-    const { service } = fixture()
-    await service.start()
-    const first = await service.prepare('D:\\one')
-    const second = await service.prepare('D:\\two')
-    service.attach(first.id, 'bot-1')
-    service.attach(second.id, 'bot-2')
-    await request(first.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'claude' }) })
-
-    expect((await fetch(first.env.AIO_BOT_API_URL + '/v1/terminals')).status).toBe(401)
-    expect((await request(second.env, '/v1/terminals/worker-1', { method: 'DELETE' })).status).toBe(404)
-  })
-
-  it('queues scoped hook and terminal-exit events for the Bot', async () => {
-    const { service, create } = fixture()
-    await service.start()
+  it('rejects an unauthenticated request to list named tasks', async () => {
+    const service = fixture()
     const bot = await service.prepare('D:\\workspace')
-    service.attach(bot.id, 'bot-1')
-    await request(bot.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'omp' }) })
-
-    const workerEnvironment = create.mock.calls[0]![0].environment!
-    const hook = await request(workerEnvironment, '/v1/events', { method: 'POST', body: JSON.stringify({ type: 'task_complete', summary: 'all tests passed' }) })
-    expect(hook.status).toBe(202)
-    service.onTerminalExit({ terminalId: 'worker-1', exitCode: 0 })
-
-    const events = await request(bot.env, '/v1/events')
-    expect(await events.json()).toEqual({ events: [
-      expect.objectContaining({ type: 'terminal_created', terminalId: 'worker-1' }),
-      expect.objectContaining({ type: 'agent_event', terminalId: 'worker-1' }),
-      expect.objectContaining({ type: 'terminal_exit', terminalId: 'worker-1', exitCode: 0 }),
-    ] })
-    expect((await request(workerEnvironment, '/v1/terminals')).status).toBe(401)
-  })
-
-  it('retains a worker exit that arrives before terminal creation resolves', async () => {
-    let resolveCreate!: (receipt: { terminalId: string; shell: string }) => void
-    const create = vi.fn((_options: BotTerminalCreate) => new Promise<{ terminalId: string; shell: string }>((resolve) => { resolveCreate = resolve }))
-    const service = new BotControlService({ create, submit: vi.fn(), kill: vi.fn() })
-    active.push(service)
-    const bot = await service.prepare('D:\\workspace')
-    const creating = request(bot.env, '/v1/terminals', {
-      method: 'POST', body: JSON.stringify({ agent: 'claude' }),
-    })
-    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce())
-    service.onTerminalExit({ terminalId: 'fast-exit', exitCode: 1 })
-    resolveCreate({ terminalId: 'fast-exit', shell: 'Claude Code' })
-    expect((await creating).status).toBe(201)
-
-    expect(await (await request(bot.env, '/v1/events')).json()).toEqual({ events: [
-      expect.objectContaining({ type: 'terminal_created', terminalId: 'fast-exit' }),
-      expect.objectContaining({ type: 'terminal_exit', terminalId: 'fast-exit', exitCode: 1 }),
-    ] })
-    expect(await (await request(bot.env, '/v1/terminals')).json()).toEqual({ terminals: [] })
-  })
-
-  it('scopes a worker token while creation is pending and attaches its early report', async () => {
-    let resolveCreate!: (receipt: { terminalId: string; shell: string }) => void
-    const create = vi.fn((_options: BotTerminalCreate) => new Promise<{ terminalId: string; shell: string }>((resolve) => { resolveCreate = resolve }))
-    const service = new BotControlService({ create, submit: vi.fn(), kill: vi.fn() })
-    active.push(service)
-    const bot = await service.prepare('D:\\workspace')
-    const creating = request(bot.env, '/v1/terminals', {
-      method: 'POST', body: JSON.stringify({ agent: 'claude', initialPrompt: 'Report immediately' }),
-    })
-    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce())
-    const workerEnvironment = create.mock.calls[0]![0].environment!
-    expect((await request(workerEnvironment, '/v1/terminals')).status).toBe(403)
-    const reporting = request(workerEnvironment, '/v1/events', {
-      method: 'POST', body: JSON.stringify({ status: 'completed', summary: 'Immediate result' }),
-    })
-
-    resolveCreate({ terminalId: 'fast-worker', shell: 'Claude Code' })
-    expect((await creating).status).toBe(201)
-    expect((await reporting).status).toBe(202)
-    const { events } = await (await request(bot.env, '/v1/events')).json()
-    expect(events).toContainEqual(expect.objectContaining({ type: 'terminal_created', terminalId: 'fast-worker' }))
-    expect(events).toContainEqual(expect.objectContaining({ type: 'agent_event', terminalId: 'fast-worker' }))
-  })
-
-  it('revokes credentials and closes owned workers when the Bot exits', async () => {
-    const { service, create, kill } = fixture()
-    await service.start()
-    const bot = await service.prepare('D:\\workspace')
-    service.attach(bot.id, 'bot-1')
-    await request(bot.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'claude' }) })
-    const workerEnvironment = create.mock.calls[0]![0].environment!
-
-    service.onTerminalExit({ terminalId: 'bot-1', exitCode: 0 })
-    await vi.waitFor(() => expect(kill).toHaveBeenCalledWith('worker-1'))
-    expect((await request(bot.env, '/v1/terminals')).status).toBe(401)
-    expect((await request(workerEnvironment, '/v1/events', { method: 'POST', body: '{}' })).status).toBe(401)
+    expect((await fetch(bot.env.AIO_BOT_API_URL + '/v1/tasks')).status).toBe(401)
   })
 
   it('wakes an outstanding event wait when the control service closes', async () => {
-    const { service } = fixture()
+    const service = fixture()
     await service.start()
     const bot = await service.prepare('D:\\workspace')
     const waiting = request(bot.env, '/v1/events?waitMs=25000')
@@ -499,30 +305,52 @@ describe('BotControlService', () => {
     expect((await waiting).status).toBe(200)
   })
 
-  it('preserves events for the active reader when another event request competes with it', async () => {
-    const { service, create } = fixture()
+  it('wakes an unbounded event reader when its Bot scope closes', async () => {
+    const service = fixture()
     const bot = await service.prepare('D:\\workspace')
-    await request(bot.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'codex' }) })
-    await request(bot.env, '/v1/events')
+    const waiting = createBotClient(bot.env).events('next')
+    const outcome = expect(waiting).rejects.toThrow('Bot session closed')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    await service.close(bot.id)
+    await outcome
+  })
 
+  it('releases an unbounded event reader when its client disconnects', async () => {
+    const service = fixture()
+    const bot = await service.prepare('D:\\workspace')
+    const controller = new AbortController()
+    const waiting = request(bot.env, '/v1/events?wait=next', { signal: controller.signal })
+    controller.abort()
+    await expect(waiting).rejects.toThrow()
+    await vi.waitFor(async () => {
+      expect((await request(bot.env, '/v1/events')).status).toBe(200)
+    })
+  })
+
+  it('rejects an invalid wait mode without retaining the event reader', async () => {
+    const service = fixture()
+    const bot = await service.prepare('D:\\workspace')
+    expect((await request(bot.env, '/v1/events?wait=poll')).status).toBe(400)
+    expect((await request(bot.env, '/v1/events')).status).toBe(200)
+  })
+
+  it('preserves the active reader when another event request competes with it', async () => {
+    const service = fixture()
+    const bot = await service.prepare('D:\\workspace')
     const waiting = request(bot.env, '/v1/events?waitMs=25000')
     await new Promise((resolve) => setTimeout(resolve, 10))
     const competing = await request(bot.env, '/v1/events?waitMs=25000')
     expect(competing.status).toBe(409)
     expect(await competing.json()).toEqual({ error: 'Another Bot event reader is already active' })
 
-    const workerEnvironment = create.mock.calls[0]![0].environment!
-    await request(workerEnvironment, '/v1/events', {
-      method: 'POST', body: JSON.stringify({ status: 'completed', summary: 'Checks passed' }),
-    })
-    expect(await (await waiting).json()).toEqual({ events: [
-      expect.objectContaining({ type: 'agent_event', terminalId: 'worker-1' }),
-    ] })
-    expect(await (await request(bot.env, '/v1/events')).json()).toEqual({ events: [] })
+    await service.close(bot.id)
+    const closed = await waiting
+    expect(closed.status).toBe(401)
+    expect(await closed.json()).toEqual({ error: 'Bot session closed' })
   })
 
   it('releases the active event reader when its client disconnects', async () => {
-    const { service } = fixture()
+    const service = fixture()
     const bot = await service.prepare('D:\\workspace')
     const controller = new AbortController()
     const waiting = request(bot.env, '/v1/events?waitMs=25000', { signal: controller.signal })
@@ -535,14 +363,4 @@ describe('BotControlService', () => {
     })
   })
 
-  it('closes a headless Bot scope and all worker terminals without a controller terminal', async () => {
-    const { service, kill } = fixture()
-    const bot = await service.prepare('D:\\workspace')
-    await request(bot.env, '/v1/terminals', { method: 'POST', body: JSON.stringify({ agent: 'codex' }) })
-
-    await service.close(bot.id)
-
-    expect(kill).toHaveBeenCalledWith('worker-1')
-    expect((await request(bot.env, '/v1/terminals')).status).toBe(401)
-  })
 })

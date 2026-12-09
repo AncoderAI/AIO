@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import type { CodingActivityDelta, CodingDelta, CodingSession, CodingSessionProvider } from '../../src/types/coding'
-import type { HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, HeadlessProvider } from '../../src/types/api'
+import type { BotDispatchSummary, HeadlessJob, HeadlessStartOptions, PromptImage, RuntimeInfo, HeadlessProvider } from '../../src/types/api'
 import type { PromptExecutionOutcome } from '../../electron/main/agent-rpc/manager'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
 import { isRecord, requireId, requireString } from '../../electron/main/validation'
 import { applyCodingActivityUpdate } from '../../src/lib/coding-activities'
+import { errorMessage } from '../../src/lib/errors'
 
 const MAX_JOBS = 200
+// Follow-up delivery is an optimization. Never leave an ordinary turn stuck
+// behind a Bot control server that has not finished starting.
+const FOLLOW_UP_INBOX_TIMEOUT_MS = 5_000
 // Keep the live text well below the 32 MiB desktop frame cap. A job event can
 // also carry up to 200 bounded activities, so the text cannot consume the
 // entire transport budget by itself.
@@ -35,17 +39,26 @@ export interface HeadlessServiceDependencies {
     onAdmitted: (session: CodingSession) => void,
     environment?: NodeJS.ProcessEnv,
     executable?: string,
+    codexReasoningEffort?: string,
+    role?: 'bot',
   ): Promise<CodingSession>
   cancelCoding(id: string): boolean
   steerCoding?(id: string, prompt: string): Promise<boolean>
   startOmp(cwd: string, prompt: string, images?: readonly PromptImage[], model?: string, resume?: string, environment?: NodeJS.ProcessEnv, onReady?: (runtime: RuntimeInfo) => void): Promise<OmpStartReceipt>
   cancelOmp(runtimeId: string): Promise<boolean>
-  steerOmp?(runtimeId: string, prompt: string): Promise<boolean>
-  prepareBot?(cwd: string, projectId: string, conversationId: string): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  steerOmp?(runtimeId: string, prompt: string, images?: readonly PromptImage[]): Promise<boolean>
+  prepareBot?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void, dispatchSummary: (summary: BotDispatchSummary) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  /** Give an ordinary headless turn its own follow-up inbox without Bot delegation instructions. */
+  prepareFollowUp?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+  /** Override the follow-up inbox timeout (tests use a short value). */
+  followUpInboxTimeoutMs?: number
+  offerBotInput?(botId: string, inputId: string, text: string): boolean
   resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string): Promise<string | undefined>
   resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string): Promise<string | undefined>
   bindBotConversation?(pluginId: HeadlessProvider, resume: string, projectId: string, cwd: string, conversationId: string): Promise<void>
   closeBot?(id: string): Promise<void>
+  /** Records a non-fatal service diagnostic without failing the running turn. */
+  diagnostic?(message: string): void
   publish(job: HeadlessJob): void
 }
 
@@ -80,6 +93,12 @@ function pluginId(value: unknown): HeadlessProvider {
   return value
 }
 
+export function parseCodexReasoningEffort(provider: HeadlessProvider, effort: unknown): string | undefined {
+  if (effort === undefined) return undefined
+  if (provider !== 'codex' || typeof effort !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) throw new TypeError('Invalid Codex reasoning effort')
+  return effort
+}
+
 function startOptions(value: unknown): HeadlessStartOptions {
   if (!isRecord(value)) throw new TypeError('Headless options must be an object')
   const id = pluginId(value.pluginId)
@@ -94,6 +113,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
     prompt: requireString(value.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
     images,
     model: value.model === undefined ? undefined : requireString(value.model, 'model', { min: 1, max: 256, trim: true }),
+    codexReasoningEffort: parseCodexReasoningEffort(id, value.codexReasoningEffort),
     resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
     role: value.role === undefined ? undefined : value.role === 'bot' ? 'bot' : (() => { throw new TypeError('Invalid headless role') })(),
     botConversationId: value.botConversationId === undefined ? undefined : requireId(value.botConversationId, 'Bot conversation id'),
@@ -151,10 +171,45 @@ export class HeadlessService {
         ? await this.dependencies.resolveBotConversationId?.(options.pluginId, options.botConversationId, cwd)
       : undefined
     const botConversationId = options.role === 'bot' ? indexedConversationId ?? randomUUID() : undefined
-    const bot = options.role === 'bot'
-      ? await this.dependencies.prepareBot?.(cwd, options.projectId, botConversationId!) ?? (() => { throw new Error('Headless Bot control is unavailable') })()
-      : undefined
-    const prompt = bot ? `${bot.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
+    const inputHandled = (id: string) => {
+      if (job.status !== 'running') return
+      job.handledInputIds = [...(job.handledInputIds ?? []), id]
+      this.publish(job)
+    }
+    const dispatchSummary = (summary: BotDispatchSummary) => {
+      if (job.status !== 'running') return
+      job.dispatchSummaries = [...(job.dispatchSummaries ?? []), summary]
+      this.publish(job)
+    }
+    const prepareFollowUp = this.dependencies.prepareFollowUp
+    // Follow-up delivery is an optimization for ordinary turns. If its inbox
+    // cannot start (or takes too long), the turn still runs and queued inputs
+    // start the next turn.
+    let inbox: { id: string; environment: Record<string, string>; systemPrompt: string } | undefined
+    if (options.role === 'bot') {
+      inbox = await this.dependencies.prepareBot?.(cwd, options.projectId, botConversationId!, inputHandled, dispatchSummary)
+        ?? (() => { throw new Error('Headless Bot control is unavailable') })()
+    } else if (prepareFollowUp) {
+      const preparation = prepareFollowUp(cwd, options.projectId, randomUUID(), inputHandled)
+        .catch((error: unknown) => {
+          this.diagnostic(`[headless-service] follow-up inbox unavailable for ${options.pluginId} in ${options.projectId}: ${errorMessage(error)}`)
+          return undefined
+        })
+      let timedOut = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => { timedOut = true; resolve(undefined) }, this.dependencies.followUpInboxTimeoutMs ?? FOLLOW_UP_INBOX_TIMEOUT_MS)
+      })
+      inbox = await Promise.race([preparation, timeout])
+      if (timer) clearTimeout(timer)
+      if (timedOut) {
+        this.diagnostic(`[headless-service] follow-up inbox timed out for ${options.pluginId} in ${options.projectId}`)
+        // A late inbox cannot receive inputs for a turn that already started;
+        // close it instead of leaking a control session.
+        void preparation.then((late) => late ? this.closeBot(late.id) : undefined).catch(() => undefined)
+      }
+    }
+    const prompt = inbox ? `${inbox.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
     const job: HeadlessJob = {
       id: randomUUID(), pluginId: options.pluginId, projectId: options.projectId, cwd,
       status: 'running', text: '', startedAt: Date.now(), ...(options.role ? { role: options.role } : {}),
@@ -169,11 +224,11 @@ export class HeadlessService {
           job.resume = runtime.sessionFile
           if (botConversationId && runtime.sessionFile) botBinding = this.dependencies.bindBotConversation?.(options.pluginId, runtime.sessionFile, options.projectId, cwd, botConversationId)
           this.reserveResume(job)
-          this.active.set(job.id, { ompRuntimeId: runtime.runtimeId, ompMessageAbsoluteStart: 0, ...(bot ? { botId: bot.id } : {}) })
+          this.active.set(job.id, { ompRuntimeId: runtime.runtimeId, ompMessageAbsoluteStart: 0, ...(inbox ? { botId: inbox.id } : {}) })
           this.ompJobs.set(runtime.runtimeId, job.id)
           this.publish(job)
         }
-        const receipt = await this.dependencies.startOmp(cwd, prompt, options.images, options.model, options.resume, bot?.environment, attach)
+        const receipt = await this.dependencies.startOmp(cwd, prompt, options.images, options.model, options.resume, inbox?.environment, attach)
         if (!this.ompJobs.has(receipt.runtime.runtimeId)) attach(receipt.runtime)
         await botBinding
         void receipt.done.then(async ({ outcome, text }) => {
@@ -190,12 +245,14 @@ export class HeadlessService {
           if (botConversationId && job.resume) {
             await this.dependencies.bindBotConversation?.(options.pluginId, job.resume, options.projectId, cwd, botConversationId)
           }
-          job.status = outcome.kind === 'success' ? 'completed' : outcome.kind === 'cancelled' ? 'cancelled' : 'failed'
+          job.status = outcome.kind === 'success'
+            ? job.role === 'bot' ? 'idle' : 'completed'
+            : outcome.kind === 'cancelled' ? 'cancelled' : 'failed'
           if (job.status === 'failed') job.error = outcome.message ?? `OMP ended with ${outcome.kind}`
           this.active.delete(job.id)
           this.ompJobs.delete(receipt.runtime.runtimeId)
           this.releaseResume(job.id)
-          void this.closeBot(bot?.id)
+          void this.closeBot(inbox?.id)
           this.publish(job)
         }, (error) => this.fail(job, error)).catch((error) => this.fail(job, error))
       } else {
@@ -205,17 +262,17 @@ export class HeadlessService {
           job.resume = session.id
           if (botConversationId) botBinding = this.dependencies.bindBotConversation?.(options.pluginId, session.id, options.projectId, cwd, botConversationId)
           this.reserveResume(job)
-          this.active.set(job.id, { codingSessionId: session.id, ...(bot ? { botId: bot.id } : {}) })
+          this.active.set(job.id, { codingSessionId: session.id, ...(inbox ? { botId: inbox.id } : {}) })
           this.codingJobs.set(session.id, job.id)
           this.onCodingSession(session)
         }
-        const session = await this.dependencies.startCoding(options.pluginId, cwd, prompt, options.images, options.model, options.resume, attach, bot?.environment, executable)
+        const session = await this.dependencies.startCoding(options.pluginId, cwd, prompt, options.images, options.model, options.resume, attach, inbox?.environment, executable, options.codexReasoningEffort, options.role)
         if (!admitted) attach(session)
         await botBinding
       }
       return snapshot(job)
     } catch (error) {
-      await this.closeBot(bot?.id)
+      await this.closeBot(inbox?.id)
       this.fail(job, error)
       throw error
     }
@@ -228,6 +285,17 @@ export class HeadlessService {
     return snapshot(job)
   }
 
+  offerBotInput(jobValue: unknown, inputValue: unknown, textValue: unknown): boolean {
+    const id = requireId(jobValue, 'headless job id')
+    const inputId = requireId(inputValue, 'Bot input id')
+    const text = requireString(textValue, 'Bot input', { min: 1, max: 4096, trim: true })
+    const job = this.jobs.get(id)
+    const botId = this.active.get(id)?.botId
+    return job?.status === 'running' && botId
+      ? (this.dependencies.offerBotInput?.(botId, inputId, text) ?? false)
+      : false
+  }
+
   async cancel(value: unknown): Promise<boolean> {
     const id = requireId(value, 'headless job id')
     const job = this.jobs.get(id)
@@ -238,13 +306,15 @@ export class HeadlessService {
     return false
   }
 
-  async steer(value: unknown, text: unknown): Promise<boolean> {
+  async steer(value: unknown, text: unknown, imageInput?: unknown): Promise<boolean> {
     const id = requireId(value, 'headless job id')
     const prompt = requireString(text, 'supplemental prompt', { min: 1, max: 1024 * 1024, trim: true })
     const job = this.jobs.get(id)
     const active = this.active.get(id)
     if (job?.status !== 'running' || !active) return false
-    if (active.ompRuntimeId && this.dependencies.steerOmp) return this.dependencies.steerOmp(active.ompRuntimeId, prompt)
+    const images = validatePromptImages(imageInput)
+    if (active.ompRuntimeId && this.dependencies.steerOmp) return this.dependencies.steerOmp(active.ompRuntimeId, prompt, images)
+    if (images?.length) return false
     if (active.codingSessionId && this.dependencies.steerCoding) {
       return this.dependencies.steerCoding(active.codingSessionId, prompt)
     }
@@ -261,7 +331,7 @@ export class HeadlessService {
     job.activities = assistant?.activities
     this.replaceText(job, assistant?.text ?? '')
     job.resume = session.id
-    if (session.status === 'idle') job.status = 'completed'
+    if (session.status === 'idle') job.status = job.role === 'bot' ? 'idle' : 'completed'
     else if (session.status === 'failed') { job.status = 'failed'; job.error = session.error ?? 'Coding CLI task failed' }
     else if (session.status === 'cancelled') job.status = 'cancelled'
     if (job.status !== 'running') {
@@ -377,6 +447,10 @@ export class HeadlessService {
 
   private async closeBot(id?: string): Promise<void> {
     if (id) await this.dependencies.closeBot?.(id).catch(() => undefined)
+  }
+
+  private diagnostic(message: string): void {
+    try { this.dependencies.diagnostic?.(message) } catch { /* Diagnostics must not fail a turn. */ }
   }
 
   private reserveResume(job: HeadlessJob): void {

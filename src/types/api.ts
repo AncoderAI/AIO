@@ -8,7 +8,7 @@ import type { CodingActivity, CodingMessage } from './coding'
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
-export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings'
+export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway'
 export type InspectorTab = 'summary' | 'changes' | 'browser' | 'files'
 export type SessionStatus = 'idle' | 'running' | 'waiting' | 'complete' | 'failed' | 'unknown'
 
@@ -442,6 +442,10 @@ export interface AgentWorktreeAutomationStatus {
   phase: 'queued' | 'integrating' | 'merged' | 'blocked'
   deliveryCommit: string
   integrationPath?: string
+  integrationBranch?: string
+  baselineCommit?: string
+  integrationCommit?: string
+  verifiedCommit?: string
   integratedCommit?: string
   reason?: string
   conflictedPaths?: string[]
@@ -474,6 +478,14 @@ export interface AgentWorktreeRecord {
   error?: string
   automation?: AgentWorktreeAutomationStatus
   recovery?: { phase: 'running' | 'interrupted'; error?: string }
+}
+
+export interface AgentWorktreeRecycledEvent {
+  /** Worktree record that was removed because the session committed nothing. */
+  worktreeId: string
+  /** Worktree project id that the session tabs were opened against. */
+  projectId: string
+  cwd: string
 }
 
 export interface GitFileChange {
@@ -510,9 +522,15 @@ export interface GitCommitDetails { hash: string; subject: string; body: string;
 export type ProcessFailureReason = 'timeout' | 'overflow' | 'exit' | 'blocked'
 export interface ProcessOutcome { ok: boolean; output: string; reason?: ProcessFailureReason }
 
-export type TerminalAgent = 'omp' | 'claude' | 'codex'
-export type CodingCliPluginId = TerminalAgent | 'pi'
+export type TerminalAgent = 'omp' | 'claude' | 'codex' | 'pi'
+export type CodingCliPluginId = TerminalAgent
 export type HeadlessProvider = CodingCliPluginId | 'grok-build'
+
+export interface GrokBuildModel {
+  id: string
+  displayName: string
+  description?: string
+}
 
 export interface GrokBuildStatus {
   status: 'logged-out' | 'waiting' | 'logged-in' | 'expired' | 'failed'
@@ -886,14 +904,63 @@ export interface CodingCliPluginStatus {
   executableSource?: 'configured' | 'environment' | 'path' | 'windows-path' | 'native' | 'winget' | 'npm'
 }
 
+export interface CodexHeadlessModel {
+  model: string
+  displayName: string
+  description?: string
+  isDefault: boolean
+  defaultReasoningEffort?: string
+  supportedReasoningEfforts?: { reasoningEffort: string; description?: string }[]
+}
+
+export interface BotDispatchAgent {
+  id: HeadlessProvider
+  label: string
+  ready: boolean
+  reason?: string
+  defaultModel?: string
+}
+
+export interface BotDispatchModel {
+  id: string
+  label: string
+  description?: string
+  isDefault?: boolean
+  route?: { candidates: number; strategy: 'order' | 'rotate' }
+}
+
+export interface BotDispatchTask {
+  task: string
+  agent: HeadlessProvider
+  model?: string
+  prompt: string
+  reason?: string
+  replaces?: string
+}
+
+export interface BotDispatchAssignment {
+  task: string
+  agent: HeadlessProvider
+  model?: string
+}
+
+export interface BotDispatchSummary {
+  id: string
+  assignments: Array<BotDispatchAssignment & {
+    reason?: string
+    previous?: BotDispatchAssignment
+    phase?: 'development' | 'review'
+  }>
+}
+
 export interface HeadlessStartOptions {
   pluginId: HeadlessProvider
   projectId: string
   cwd: string
   prompt: string
   images?: PromptImage[]
-  /** Kept for the headless service contract; the workbench no longer selects a model. */
   model?: string
+  codexReasoningEffort?: string
   resume?: string
   role?: 'bot'
   /** Stable owner for child tasks delegated by a Bot across headless turns. */
@@ -909,12 +976,26 @@ export interface HeadlessToolProgress {
   pattern?: string
 }
 
+export interface BotRecoveryResult {
+  id: string
+  task: string
+  agent: HeadlessProvider
+  model?: string
+  generation: number
+  status: 'completed' | 'interrupted' | 'failed'
+  result?: string
+  error?: string
+  canContinue: boolean
+  updatedAt: string
+}
+
 export interface HeadlessJob {
   id: string
   pluginId: HeadlessProvider
   projectId?: string
   cwd?: string
-  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  /** Bot turns settle to idle so the host does not infer that the Bot's overall task is complete. */
+  status: 'running' | 'idle' | 'completed' | 'failed' | 'cancelled'
   text: string
   /** Number of leading characters omitted from the bounded live-text window. */
   textStartOffset?: number
@@ -926,6 +1007,8 @@ export interface HeadlessJob {
   resume?: string
   role?: 'bot'
   botConversationId?: string
+  handledInputIds?: string[]
+  dispatchSummaries?: BotDispatchSummary[]
   error?: string
 }
 
@@ -953,9 +1036,156 @@ export interface HeadlessSession extends HeadlessSessionSummary {
   olderCursor?: string
 }
 
+export interface LlmGatewayUpstream {
+  id: string
+  baseURL: string
+  driver?: string
+  label?: string
+  /** Stored in the app config (0600) and passed to the SDK through a per-provider environment variable. */
+  apiKey?: string
+  /** Environment variable the SDK process reads the API key from when no apiKey is stored. */
+  apiKeyEnv?: string
+  models?: string[]
+}
+
+export interface LlmGatewayCandidate {
+  provider: string
+  model: string
+}
+
+export type LlmGatewayStrategy = 'order' | 'rotate'
+
+export type LlmGatewayAutoSwitchStrategy = 'health' | 'balanced' | 'rotate'
+
+/**
+ * AIO reorders a route's candidates from the gateway trace before the SDK
+ * picks one, so the active LLM follows recent health without agent restarts.
+ * Stored beside the routes; never sent to the SDK.
+ */
+export interface LlmGatewayAutoSwitch {
+  enabled: boolean
+  strategy: LlmGatewayAutoSwitchStrategy
+  /** Recompute interval in seconds. */
+  intervalSeconds?: number
+  /** How far back trace outcomes count. */
+  windowMinutes?: number
+}
+
+export type LlmGatewayGroupNameMode = 'off' | 'own' | 'on'
+
+export interface LlmGatewayDefaults {
+  /** Rate-limited members go to the back of the order instead of keeping their place. */
+  sink?: boolean
+  /** Seconds to wait for the first streamed event before trying the next member; 0 waits. */
+  firstToken?: number
+  /** Seconds to keep retrying after every member failed before returning the last error; -1 is off. */
+  patience?: number
+}
+
+export interface LlmGatewayAutoGroups {
+  /** Group models that two or more providers serve under the same id. */
+  enabled?: boolean
+  /** Provider ids left out of automatic groups. */
+  exclude?: string[]
+}
+
+export interface LlmGatewayConfig {
+  tokenEnv?: string
+  /** Stable caller token saved locally so agent configs keep working across restarts. */
+  token?: string
+  /** Stable listen port; omitted or legacy 0 resolves to the fixed default. */
+  port?: number
+  strategy?: LlmGatewayStrategy
+  /** Naming of automatically created groups in the model catalog. */
+  groupNames?: LlmGatewayGroupNameMode
+  autoGroups?: LlmGatewayAutoGroups
+  autoSwitch?: LlmGatewayAutoSwitch
+  defaults?: LlmGatewayDefaults
+  upstreams: LlmGatewayUpstream[]
+  routes: Record<string, LlmGatewayCandidate[]>
+}
+
+export interface LlmGatewayProbeRequest {
+  baseURL: string
+  driver?: string
+  apiKey?: string
+  apiKeyEnv?: string
+}
+
+export interface LlmGatewayProbeResult {
+  models: string[]
+  /** True when the provider answered but listed no models. */
+  empty?: boolean
+}
+
+export type LlmGatewayPhase = 'stopped' | 'starting' | 'running' | 'failed'
+
+export interface LlmGatewayStatus {
+  phase: LlmGatewayPhase
+  url?: string
+  port?: number
+  pid?: number
+  startedAt?: number
+  error?: string
+  configPath: string
+  tracePath: string
+  tokenEnv: string
+  tokenReady: boolean
+  tokenSource: 'environment' | 'generated' | 'none'
+  restartRequired: boolean
+  /** Whether each upstream has a key stored or its apiKeyEnv is present in the SDK process environment. */
+  credentials: Record<string, boolean>
+  /** Path of the generated SDK config written by AIO. */
+  runtimeConfigPath: string
+  /** Whether the AIO SDK gateway CLI was found. */
+  sdkAvailable: boolean
+  sdkPath?: string
+  /** Configured port that was busy on the last start; the gateway moved to `port`. */
+  portFallbackFrom?: number
+  /** Runtime state of the auto-switch loop while the gateway runs. */
+  autoSwitch?: LlmGatewayAutoSwitchStatus
+}
+
+export interface LlmGatewayAutoSwitchStatus {
+  enabled: boolean
+  strategy: LlmGatewayAutoSwitchStrategy
+  lastRunAt?: number
+  lastChangeAt?: number
+  /** Route names whose candidate order changed on the last run. */
+  changed?: string[]
+  error?: string
+}
+
+export interface LlmGatewayTraceEntry {
+  seq: number
+  routeId: number
+  at: string
+  model: string
+  dialect: string
+  provider: string
+  candidateModel: string
+  attempt: number
+  outcome: string
+  error?: string
+  kind?: string
+}
+
+export interface LlmGatewayTraceEntries {
+  entries: LlmGatewayTraceEntry[]
+  cursor: number
+  truncated?: boolean
+}
+
+export interface LlmGatewayToken {
+  tokenEnv: string
+  source: 'environment' | 'generated' | 'none'
+  value?: string
+}
+
 export interface PrimeWorkApi {
   grokBuild?: {
     status(): Promise<GrokBuildStatus>
+    listModels?(): Promise<GrokBuildModel[]>
     login(): Promise<GrokBuildStatus>
     cancelLogin(): Promise<GrokBuildStatus>
     logout(): Promise<GrokBuildStatus>
@@ -969,11 +1199,16 @@ export interface PrimeWorkApi {
   }
   headless?: {
     run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void): Promise<HeadlessTask>
+    listCodexModels?(cwd: string): Promise<CodexHeadlessModel[]>
     start(options: HeadlessStartOptions): Promise<HeadlessJob>
     get(id: string): Promise<HeadlessJob>
     cancel(id: string): Promise<boolean>
-    steer?(id: string, text: string): Promise<boolean>
+    steer?(id: string, text: string, images?: readonly PromptImage[]): Promise<boolean>
+    offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
+    onWorktreeRecycled?(callback: (event: AgentWorktreeRecycledEvent) => void): () => void
+    listBotResults?(projectId: string, cwd: string, conversationId: string): Promise<BotRecoveryResult[]>
+    onBotResultsChanged?(listener: () => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
   }
@@ -1054,6 +1289,22 @@ export interface PrimeWorkApi {
     install(runId: string, name?: string): Promise<SkillRecord>
     onChanged(callback: (snapshot: SkillRunSnapshot) => void): () => void
   }
+  gateway?: {
+    status(): Promise<LlmGatewayStatus>
+    config(): Promise<LlmGatewayConfig>
+    saveConfig(config: LlmGatewayConfig): Promise<LlmGatewayConfig>
+    start(): Promise<LlmGatewayStatus>
+    stop(): Promise<LlmGatewayStatus>
+    token(): Promise<LlmGatewayToken>
+    trace(afterSeq?: number): Promise<LlmGatewayTraceEntries>
+    clearTrace(): Promise<boolean>
+    probeModels(request: LlmGatewayProbeRequest): Promise<LlmGatewayProbeResult>
+    agents(): Promise<GatewayAgentWiringState>
+    applyAgent(agent: GatewayAgentId, model: string): Promise<GatewayAgentWiringState>
+    restoreAgent(agent: GatewayAgentId): Promise<GatewayAgentWiringState>
+    onChanged(callback: (status: LlmGatewayStatus) => void): () => void
+    onAgentsChanged?(callback: (state: GatewayAgentWiringState) => void): () => void
+  }
   providers: {
     catalog(force?: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
     setEnabled(providerId: string, enabled: boolean, harness?: HarnessId): Promise<PrimeModelCatalog>
@@ -1064,10 +1315,11 @@ export interface PrimeWorkApi {
     listRestorable?(projectIds: string[]): Promise<Record<string, TerminalRestoreEntry[]>>
     /** Writes a pasted image to a temporary file and returns its absolute path. */
     attachImage?(image: PromptImage): Promise<string>
-    create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string }>
+    create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string; gatewayRoute?: string }>
     bindSession(terminalId: string, sessionPath: string): Promise<boolean>
     input(terminalId: string, data: string, isTask?: boolean): void | Promise<void>
     submitTask?(terminalId: string, text: string): Promise<void>
+    switchModel?(terminalId: string, route: string): Promise<void>
     resize(terminalId: string, cols: number, rows: number): void
     setActiveContext(terminalId: string, context: TerminalActiveContext): void
     clearActiveContext(terminalId: string): void
@@ -1110,3 +1362,21 @@ export interface PrimeWorkApi {
 }
 
 declare global { interface Window { prime: PrimeWorkApi } }
+
+export type GatewayAgentId = 'omp' | 'claude' | 'pi'
+
+export interface GatewayAgentWiringStatus {
+  agent: GatewayAgentId
+  /** True while AIO owns the agent's config for the gateway. */
+  applied: boolean
+  /** Model/route written as the agent's default. */
+  model?: string
+  /** Config file AIO writes and restores. */
+  configPath: string
+}
+
+export interface GatewayAgentWiringState {
+  omp: GatewayAgentWiringStatus
+  claude: GatewayAgentWiringStatus
+  pi?: GatewayAgentWiringStatus
+}

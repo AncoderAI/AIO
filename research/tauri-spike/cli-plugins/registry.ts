@@ -11,7 +11,7 @@ import ompManifest from './omp/manifest.json'
 
 import piManifest from './pi/manifest.json'
 
-const IDS: readonly CodingCliPluginId[] = [...CODING_CLI_IDS, 'pi']
+const IDS: readonly CodingCliPluginId[] = CODING_CLI_IDS
 const HOST_API_VERSION = 1
 const STATE_VERSION = 1
 const MAX_STATE_BYTES = 64 * 1024

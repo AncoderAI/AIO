@@ -25,6 +25,8 @@ export interface ProviderCatalog {
 export interface UnattendedStartExtras {
   noTitle?: boolean
   appendSystemPromptPath?: string
+  /** Trusted OMP configuration overlay for this unattended process only. */
+  configOverlayPath?: string
   promptOnly?: boolean
   /** Trusted, same-process-only environment additions. Never renderer input. */
   environment?: NodeJS.ProcessEnv
@@ -251,6 +253,7 @@ export class AgentRpcManager {
         approvalMode: approvalModeOverride ?? this.approvalMode(),
         noTitle: extras?.noTitle,
         appendSystemPromptPath: extras?.appendSystemPromptPath,
+        configOverlayPath: extras?.configOverlayPath,
         environment: runtimeEnvironment,
       })
       runtime = await this.admitRuntime(() => {
@@ -423,9 +426,11 @@ export class AgentRpcManager {
    * event listener is attached before the prompt is sent, observes that retry
    * lifecycle, and is always removed before this method settles.
    */
-  async runPromptWithOutcome(runtimeId: unknown, messageValue: unknown, timeoutMs?: number): Promise<PromptExecutionOutcome> {
+  async runPromptWithOutcome(runtimeId: unknown, prompt: unknown, timeoutMs?: number): Promise<PromptExecutionOutcome> {
     const id = requireId(runtimeId, 'runtimeId')
-    const message = requireString(messageValue, 'message', { min: 1, max: 1024 * 1024 })
+    const command = isRecord(prompt) && prompt.type === 'prompt'
+      ? prompt
+      : { type: 'prompt', message: requireString(prompt, 'message', { min: 1, max: 1024 * 1024 }) }
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 60 * 60_000)) {
       throw new TypeError('Invalid scheduled run timeout')
     }
@@ -521,7 +526,7 @@ export class AgentRpcManager {
 
     try {
       try {
-        await this.command(id, { type: 'prompt', message })
+        await this.command(id, command)
       } catch (error) {
         return withSubagentTraces(outcomeForFailure(error instanceof Error ? error.message : String(error), runtime.snapshot()))
       }

@@ -4,9 +4,10 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
-import { botPendingInputStorageKey } from '../../src/lib/bot-pending-input'
+import { buildPendingInputStorageKey, loadPendingInputs, savePendingInputs } from '../../src/lib/headless-pending-input'
+import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { HeadlessJob, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
+import type { BotRecoveryResult, HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
 import type { BotChoice } from '../../src/components/BotSelector'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -20,14 +21,17 @@ function deferred<T>() {
 describe('HeadlessBotWorkspace', () => {
   let container: HTMLDivElement
   let root: Root
-  let choice: BotChoice | 'pi'
+  let choice: BotChoice | 'pi' | 'grok-build'
+  let role: 'bot' | 'ordinary'
   let run: ReturnType<typeof vi.fn>
+  let getJob: ReturnType<typeof vi.fn>
   let steer: ReturnType<typeof vi.fn>
   const pending = new Map<string, { update?: (job: HeadlessJob) => void; result: ReturnType<typeof deferred<HeadlessJob>>; cancel: ReturnType<typeof vi.fn> }>()
 
   beforeEach(() => {
     window.localStorage.clear()
     choice = 'claude'
+    role = 'bot'
     container = document.body.appendChild(document.createElement('div'))
     root = createRoot(container)
     run = vi.fn(async (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void): Promise<HeadlessTask> => {
@@ -35,11 +39,12 @@ describe('HeadlessBotWorkspace', () => {
       const result = deferred<HeadlessJob>()
       const cancel = vi.fn(async () => true)
       pending.set(id, { update, result, cancel })
-      update?.({ id, pluginId: options.pluginId, role: 'bot', status: 'running', text: '' })
+      update?.({ id, pluginId: options.pluginId, ...(options.role ? { role: options.role } : {}), status: 'running', text: '' })
       return { id, result: result.promise, cancel }
     })
     steer = vi.fn(async () => false)
-    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run, steer } } })
+    getJob = vi.fn(async (id: string): Promise<HeadlessJob> => ({ id, pluginId: 'claude', status: 'idle', text: '' }))
+    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run, get: getJob, steer } } })
   })
 
   afterEach(() => {
@@ -48,14 +53,18 @@ describe('HeadlessBotWorkspace', () => {
     pending.clear()
     Reflect.deleteProperty(window, 'prime')
     vi.restoreAllMocks()
+    vi.useRealTimers()
     window.localStorage.clear()
   })
 
-  const render = async (projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1') => {
+  const render = async (
+    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession,
+  ) => {
     await act(async () => root.render(
       <I18nProvider preference="en">
-        {/* biome-ignore lint/a11y/useValidAriaRole: role is a HeadlessBotWorkspace prop, not an ARIA role */}
-        <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role="bot" botConversationId={conversationId} botPicker={<span>Picker</span>} />
+        <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
+          initialSession={initialSession}
+          botConversationId={role === 'bot' ? conversationId : undefined} botPicker={<span>Picker</span>} />
       </I18nProvider>,
     ))
   }
@@ -69,13 +78,82 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => input.form!.requestSubmit())
   }
 
-  it('drains PI follow-ups in order with the same resume token and no overlap', async () => {
-    choice = 'pi'
+  it('restores each child generation once and ignores old-conversation reads after switching tabs', async () => {
+    const row = { id: 'child-1', task: 'inspect', generation: 1, agent: 'pi', model: 'magpie/value',
+      status: 'completed', result: 'Stored findings', canContinue: true, updatedAt: '2026-12-08T00:00:00Z' } satisfies BotRecoveryResult
+    const second = { ...row, id: 'child-2', generation: 2, status: 'interrupted', result: undefined } satisfies BotRecoveryResult
+    const delayed = deferred<BotRecoveryResult[]>()
+    const listBotResults = vi.fn(async (_project: string, _cwd: string, conversation: string): Promise<BotRecoveryResult[]> =>
+      conversation === 'conversation-1' ? [row, second] : [])
+    let notify: (() => void) | undefined
+    const unsubscribe = vi.fn()
+    Object.assign(window.prime!.headless!, { listBotResults, onBotResultsChanged: (listener: () => void) => { notify = listener; return unsubscribe } })
+    await render()
+    expect(listBotResults).toHaveBeenCalledWith('project-a', '/repo', 'conversation-1')
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+    expect(container.textContent).toContain('Stored findings')
+    expect(container.textContent).toContain('Interrupted')
+    await act(async () => notify?.())
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+    listBotResults.mockImplementationOnce(() => delayed.promise)
+    act(() => notify?.())
+    await render('other-project', '/other', 'other-conversation')
+    await act(async () => delayed.resolve([row]))
+    expect(container.querySelector('.headless-bot-result')).toBeNull()
+    expect(unsubscribe).toHaveBeenCalled()
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('sends an OMP follow-up once the backend worktree is free, without duplicating the transcript', async () => {
+    vi.useFakeTimers()
+    choice = 'omp'
+    run.mockRejectedValueOnce(HEADLESS_WORKTREE_BUSY_MESSAGE)
+    run.mockRejectedValueOnce(new Error(HEADLESS_WORKTREE_BUSY_MESSAGE))
+    await render()
+    await typeAndSend('OMP follow-up')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('when the session worktree is available')
+    await act(async () => vi.advanceTimersByTimeAsync(2_000))
+    expect(run).toHaveBeenCalledTimes(3)
+    expect(run.mock.calls.map(([options]) => options.prompt)).toEqual(Array(3).fill('OMP follow-up'))
+    expect(container.querySelectorAll('.headless-bot-message.is-user')).toHaveLength(1)
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).not.toContain('when the session worktree is available')
+  })
+
+  it('restores a waiting OMP message when Stop is clicked, without another start attempt', async () => {
+    vi.useFakeTimers()
+    choice = 'omp'
+    run.mockRejectedValueOnce(HEADLESS_WORKTREE_BUSY_MESSAGE)
+    await render()
+    await typeAndSend('keep this draft')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="headless-bot-cancel"]')!.click())
+    await act(async () => vi.advanceTimersByTimeAsync(2_000))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('keep this draft')
+    expect(container.querySelector('.headless-bot-message.is-user')).toBeNull()
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('keeps the submitted OMP input after the worktree wait limit', async () => {
+    vi.useFakeTimers()
+    choice = 'omp'
+    run.mockRejectedValue(HEADLESS_WORKTREE_BUSY_MESSAGE)
+    await render()
+    await typeAndSend('retry later')
+    await act(async () => vi.advanceTimersByTimeAsync(120_000))
+    expect(container.querySelector('.headless-bot-message.is-user')?.textContent).toContain('retry later')
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('still busy')
+  })
+
+  it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)(
+    'keeps independent %s inputs for later turns when native steering is unavailable', async (provider) => {
+    choice = provider
     const admitted = deferred<void>()
     const start = run.getMockImplementation() as (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => Promise<HeadlessTask>
     run.mockImplementationOnce(async (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => {
       const task = await start(options, update)
-      update?.({ id: task.id, pluginId: 'pi', status: 'running', text: '', botConversationId: 'server-conversation' })
+      update?.({ id: task.id, pluginId: provider, status: 'running', text: '', botConversationId: 'server-conversation' })
       await admitted.promise
       return task
     })
@@ -83,18 +161,294 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('first PI message')
     await typeAndSend('second PI message')
     await typeAndSend('third PI message')
-    expect([...container.querySelectorAll('.composer-queue__text')].map((element) => element.textContent))
-      .toEqual(['second PI message', 'third PI message'])
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map((element) => element.textContent))
+      .toEqual(['first PI message', 'second PI message', 'third PI message'])
+    expect(container.querySelector('.composer-queue')).toBeNull()
     expect(run).toHaveBeenCalledTimes(1)
     await act(async () => admitted.resolve())
     for (const [index, next] of ['second PI message', 'third PI message'].entries()) {
-      await act(async () => pending.get(`job-pi-${index}`)!.result.resolve({
-        id: `job-pi-${index}`, pluginId: 'pi', role: 'bot', status: 'completed', text: 'reply', resume: 'pi-resume',
+      await act(async () => pending.get(`job-${provider}-${index}`)!.result.resolve({
+        id: `job-${provider}-${index}`, pluginId: provider, role: 'bot', status: 'idle', text: 'reply', resume: 'pi-resume',
       }))
       expect(run).toHaveBeenCalledTimes(index + 2)
-      expect(run.mock.calls[index + 1][0]).toMatchObject({ pluginId: 'pi', role: 'bot', prompt: next, resume: 'pi-resume' })
+      expect(run.mock.calls[index + 1][0]).toMatchObject({ pluginId: provider, role: 'bot', prompt: next, resume: 'pi-resume' })
     }
-    expect(steer).not.toHaveBeenCalled()
+    // The provider had no steering channel, so the inputs stayed queued and
+    // became the next turns. Steering is best effort, never a requirement.
+    expect(steer).toHaveBeenCalledWith(expect.stringMatching(/^job-/), 'second PI message')
+  })
+
+  it('shows ordinary queued follow-ups inline instead of a queue banner', async () => {
+    role = 'ordinary'
+    await render()
+    await typeAndSend('first task')
+    await typeAndSend('queued follow-up')
+    expect(container.querySelector('.composer-queue')).toBeNull()
+    expect(container.textContent).not.toContain('Queued messages')
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['first task', 'queued follow-up'])
+    // The pending input keeps its delete control in the transcript.
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Delete queued message: queued follow-up"]',
+    )!.click())
+    expect(container.textContent).not.toContain('queued follow-up')
+  })
+
+  it('keeps a paused ordinary queue paused when one queued input is deleted', async () => {
+    role = 'ordinary'
+    await render()
+    await typeAndSend('first task')
+    await typeAndSend('queued one')
+    await typeAndSend('queued two')
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'failed', text: '', error: 'provider failed',
+    }))
+    expect(container.textContent).toContain('The queue is paused')
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Delete queued message: queued one"]',
+    )!.click())
+    expect(container.textContent).not.toContain('queued one')
+    expect(container.textContent).toContain('queued two')
+    // Deleting one input must not clear the failure pause and silently send
+    // the remaining input.
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('The queue is paused')
+  })
+
+  it('returns to the live edge when sending after paging through history', async () => {
+    role = 'ordinary'
+    const initialSession: HeadlessSession = {
+      id: 'session-1', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z', resume: 'resume-history',
+      messages: Array.from({ length: 20 }, (_, index) => ({
+        role: index % 2 === 0 ? 'user' : 'assistant', text: `history ${index}`,
+        timestamp: Date.UTC(2026, 11, 8, 0, index),
+      })),
+    }
+    await render('project-a', '/repo', 'conversation-1', initialSession)
+    const older = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Older messages')
+    expect(older).toBeDefined()
+    await act(async () => older!.click())
+    expect(container.textContent).not.toContain('history 19')
+    await typeAndSend('live follow-up')
+    // Sending snaps back to the newest page, so both the existing tail and the
+    // new input are visible instead of the input landing outside the page.
+    expect(container.textContent).toContain('history 19')
+    expect(container.textContent).toContain('live follow-up')
+  })
+
+  it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)(
+    'lets an ordinary %s turn decide which follow-up belongs to the current turn', async (provider) => {
+      role = 'ordinary'
+      choice = provider
+      const offerBotInput = vi.fn(async () => true)
+      Object.assign(window.prime!.headless!, { offerBotInput })
+      await render()
+      await typeAndSend('original task')
+      await typeAndSend('fits this turn')
+      await typeAndSend('independent task')
+      await vi.waitFor(() => expect(offerBotInput).toHaveBeenCalledTimes(2))
+      // Each input first tried the provider's steering channel; the provider
+      // declined, so both fell back to the model-mediated inbox.
+      expect(steer).toHaveBeenCalledTimes(2)
+      expect(steer.mock.calls.map(([, text]) => text)).toEqual(['fits this turn', 'independent task'])
+      const [jobId, inputId] = offerBotInput.mock.calls[0] as unknown as [string, string, string]
+      await act(async () => pending.get(jobId)!.result.resolve({
+        id: jobId, pluginId: provider, status: 'completed', text: 'done', resume: 'resume-ordinary',
+        handledInputIds: [inputId],
+      }))
+      expect(run).toHaveBeenCalledTimes(2)
+      expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'independent task', resume: 'resume-ordinary' })
+      expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+        .toEqual(['original task', 'fits this turn', 'independent task'])
+    })
+
+  it('delivers a queued follow-up through native steering without offering it to the inbox', async () => {
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    steer.mockResolvedValue(true)
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('steer this requirement')
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'steer this requirement'))
+    expect(offerBotInput).not.toHaveBeenCalled()
+    // The follow-up appears directly in the transcript; there is no separate
+    // queue banner even while the running turn owns the input.
+    expect(container.querySelector('.composer-queue')).toBeNull()
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'steer this requirement'])
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    // A restart cannot prove the provider finished processing a steered input,
+    // so the durable copy asks for confirmation instead of replaying silently.
+    await vi.waitFor(() => expect(loadPendingInputs(window.localStorage, key, 'claude')).toEqual([
+      expect.objectContaining({ text: 'steer this requirement', status: 'uncertain' }),
+    ]))
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done', resume: 'resume-steer',
+    }))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'steer this requirement'])
+    expect(window.localStorage.getItem(key)).toBeNull()
+  })
+
+  it('consumes several queued follow-ups that native steering merged into one turn', async () => {
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    steer.mockResolvedValue(true)
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('first follow-up')
+    await typeAndSend('second follow-up')
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(2))
+    expect(steer.mock.calls.map(([, text]) => text)).toEqual(['first follow-up', 'second follow-up'])
+    expect(offerBotInput).not.toHaveBeenCalled()
+    // Claude Code can coalesce both appended inputs into one provider result;
+    // the frontend still owns both IDs and must retire both on success.
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'done', resume: 'resume-multi-steer',
+      handledInputIds: [],
+    }))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'first follow-up', 'second follow-up'])
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    expect(window.localStorage.getItem(key)).toBeNull()
+    expect(container.textContent).not.toContain('Queued messages')
+  })
+
+  it('does not offer an input while its native steering request is in flight', async () => {
+    const verdict = deferred<boolean>()
+    steer.mockReturnValue(verdict.promise)
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('first follow-up')
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'first follow-up'))
+    // A later queue update re-runs the delivery effect. The in-flight steer must
+    // not be mistaken for a declined one.
+    await typeAndSend('second follow-up')
+    expect(offerBotInput).not.toHaveBeenCalled()
+    await act(async () => { verdict.resolve(true); await verdict.promise })
+    expect(offerBotInput).not.toHaveBeenCalled()
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'first follow-up', 'second follow-up'])
+  })
+
+  it('falls back to the inbox when native steering rejects', async () => {
+    steer.mockRejectedValue(new Error('steering unavailable'))
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('fallback input')
+    await vi.waitFor(() => expect(offerBotInput).toHaveBeenCalledWith(
+      'job-claude-0', expect.any(String), 'fallback input',
+    ))
+    expect(container.textContent).not.toContain('Queued messages')
+  })
+
+  it('keeps a steered follow-up when the running turn fails', async () => {
+    steer.mockResolvedValue(true)
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('steer then fail')
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'steer then fail'))
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'failed', text: '', error: 'provider failed',
+    }))
+    // A failed turn did not consume the steered input. It remains queued and
+    // becomes the next Bot turn instead of disappearing.
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'steer then fail' })
+  })
+
+  it('does not let an unconfirmed input block later queued inputs', async () => {
+    let rejectStart!: (error: Error) => void
+    run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
+    await render()
+    await typeAndSend('unknown delivery')
+    await act(async () => rejectStart(new Error('admission rejected')))
+    expect(container.textContent).toContain('Delivery needs confirmation')
+    await typeAndSend('later input')
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'later input' })
+    expect(container.textContent).toContain('unknown delivery')
+  })
+
+  it('ignores a stale paused flag when restoring a Bot queue', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'stale-paused', text: 'send despite stale pause', status: 'pending' },
+    ], { cwd: '/repo', resume: 'resume-bot', paused: true })
+    await render()
+    // Bot queues have no visible pause/resume controls, so honouring a stored
+    // pause would strand this input without any way to release it.
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'send despite stale pause', resume: 'resume-bot' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('retries offering a queued input after the Bot attaches to the running turn', async () => {
+    vi.useFakeTimers()
+    const offerBotInput = vi.fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    await render()
+    await typeAndSend('original turn')
+    await typeAndSend('during turn')
+    expect(offerBotInput).toHaveBeenCalledTimes(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    expect(offerBotInput).toHaveBeenCalledTimes(2)
+    expect(offerBotInput.mock.calls[1][2]).toBe('during turn')
+    // A retry belongs to the inbox fallback; it must not steer the same input
+    // into the provider twice.
+    expect(steer).toHaveBeenCalledTimes(1)
+  })
+
+  it('resumes an ordinary queue paused by a failed turn', async () => {
+    role = 'ordinary'
+    await render()
+    await typeAndSend('first task')
+    await typeAndSend('queued follow-up')
+    const first = pending.get('job-claude-0')!
+    await act(async () => first.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'failed', text: '', error: 'provider failed',
+    }))
+    // A failed turn pauses the queue. The paused state must be visible and
+    // recoverable, otherwise the remaining input looks permanently stuck.
+    expect(container.textContent).toContain('The queue is paused')
+    const resume = Array.from(container.querySelectorAll('button'))
+      .find((button) => button.textContent === 'Resume queue')
+    expect(resume).toBeDefined()
+    await act(async () => resume!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'queued follow-up' })
+  })
+
+  it('shows selected and changed dispatch assignments before the Bot has a text response', async () => {
+    await render()
+    await typeAndSend('Analyze and implement')
+    const job = { id: 'job-claude-0', pluginId: 'claude', status: 'running', text: '' } as const
+    const active = pending.get(job.id)!
+    const original = { id: 'plan-a', assignments: [{ task: 'analysis', agent: 'codex', model: 'strong', reason: 'Analyze the risks first' }] } as const
+    const initial = { ...original, assignments: [...original.assignments] }
+    await act(async () => active.update?.({ ...job, dispatchSummaries: [initial] }))
+    expect(container.querySelector('[aria-label="Dispatch plan"]')?.textContent).toContain('Codex · strong')
+    expect(container.textContent).toContain('Analyze the risks first')
+    await act(async () => active.update?.({ ...job, dispatchSummaries: [initial, {
+      id: 'plan-b', assignments: [{ task: 'retry', agent: 'pi', model: 'magpie/value', reason: 'Use a compatible fallback',
+        previous: { task: 'analysis', agent: 'codex', model: 'strong' } }],
+    }] }))
+    const change = container.querySelector('[aria-label="Dispatch change"]')
+    expect(change?.textContent).toContain('Codex · strong →')
+    expect(change?.textContent).toContain('PI · magpie/value')
+    expect(change?.textContent).toContain('Use a compatible fallback')
+    await act(async () => active.result.resolve({ ...job, status: 'idle', text: 'Finished' }))
+    expect(container.querySelectorAll('.headless-bot-dispatch')).toHaveLength(2)
   })
 
   it('loads an earlier bounded history page through the desktop bridge', async () => {
@@ -244,7 +598,6 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('first turn')
     await pasteImage()
     await typeAndSend('check attached image')
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: check attached image"]')!.click())
     expect(steer).not.toHaveBeenCalled()
     expect(run).toHaveBeenCalledTimes(1)
     const first = pending.get('job-claude-0')!
@@ -340,7 +693,8 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('second')
     await typeAndSend('third')
     expect(run).toHaveBeenCalledTimes(1)
-    expect(container.textContent).toContain('Queued messages · 2')
+    expect(container.querySelector('.composer-queue')).toBeNull()
+    expect(container.querySelectorAll('.headless-bot-message.is-user')).toHaveLength(3)
     expect(container.querySelectorAll('footer button')).toHaveLength(1)
     expect(container.querySelector('footer button')?.getAttribute('aria-label')).toBe('Stop')
     const complete = async (index: number) => {
@@ -358,26 +712,178 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('footer button')?.getAttribute('aria-label')).toBe('Send')
   })
 
-  it('restores an unsent Bot follow-up as paused queued input after the workspace reopens', async () => {
+  it('waits for a turn left running after reopening, then sends the queued follow-up', async () => {
+    vi.useFakeTimers()
     await render()
     await typeAndSend('active turn')
     await typeAndSend('persist this follow-up')
     expect(run).toHaveBeenCalledTimes(1)
-    expect([...Object.keys(window.localStorage)].some((key) => key.includes('conversation-1'))).toBe(true)
-
     act(() => root.unmount())
     root = createRoot(container)
+    const running: HeadlessJob = {
+      id: 'job-claude-0', pluginId: 'claude', role: 'bot', status: 'running', text: '',
+    }
+    getJob.mockResolvedValue(running)
     await render()
-    expect(container.textContent).toContain('persist this follow-up')
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    // The follow-up was only queued, so it must not be marked uncertain. It
+    // also must not race the restored turn, which is still running.
     expect(run).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('persist this follow-up')
+    expect(container.textContent).toContain('The previous turn is still running')
+    getJob.mockResolvedValue({ ...running, status: 'idle', text: 'finished' })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'persist this follow-up', botConversationId: 'conversation-1' })
+    // The admitted turn was not persisted as a queued input, so reopening does
+    // not replay or duplicate it.
+    expect(container.textContent).not.toContain('active turn')
+  })
 
+  it('restores an ordinary queued follow-up with its saved session context', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'restored-ordinary', text: 'continue ordinary work', status: 'pending', submittedAt: Date.now() },
+    ], { cwd: '/repo', resume: 'restored-ordinary-resume' })
+    await render()
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({
+        prompt: 'continue ordinary work', projectId: 'project-a', cwd: '/repo', resume: 'restored-ordinary-resume',
+      }),
+      expect.any(Function),
+    ))
+    expect(container.textContent).toContain('continue ordinary work')
+  })
+
+  it('pauses a restored ordinary queue that has no saved session context', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'contextless-ordinary', text: 'continue without context', status: 'pending' },
+    ], { cwd: '/repo' })
+    await render()
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    expect(run).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('continue without context')
+    expect(container.querySelector('[aria-label^="Send queued message immediately"]')).toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__queue-paused button')!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'continue without context' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('deletes a restored plain-text queue entry', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'deletable-ordinary', text: 'drop this queued input', status: 'pending' },
+    ], { cwd: '/repo' })
+    await render()
+    expect(container.textContent).toContain('drop this queued input')
+    expect(container.querySelector('[aria-label^="Send queued message immediately"]')).toBeNull()
     await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: persist this follow-up"]',
+      '[aria-label="Delete queued message: drop this queued input"]',
     )!.click())
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
-    expect(run.mock.calls[1][0]).toMatchObject({
-      prompt: 'persist this follow-up', projectId: 'project-a', botConversationId: 'conversation-1',
-    })
+    expect(container.textContent).not.toContain('drop this queued input')
+    expect(window.localStorage.getItem(key)).toBeNull()
+  })
+
+  it('waits for confirmation before continuing an ordinary queue interrupted by a restart', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'interrupted-ordinary', text: 'interrupted ordinary task', status: 'uncertain' },
+      { id: 'queued-ordinary', text: 'ordinary follow-up', status: 'pending' },
+    ])
+    await render()
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    expect(run).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('interrupted ordinary task')
+    expect(container.textContent).toContain('ordinary follow-up')
+    expect(container.textContent).toContain('Delivery needs confirmation')
+    expect(container.querySelector('[aria-label^="Send queued message immediately"]')).toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Retry sending: interrupted ordinary task"]',
+    )!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'interrupted ordinary task' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('recovers an ordinary queue left by a previous tab with its session context', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'previous-tab', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'orphan-ordinary', text: 'orphan ordinary work', status: 'pending' },
+    ], { cwd: '/repo', branch: 'main', runCwd: '/repo', resume: 'orphan-resume' })
+    await render()
+    expect(container.textContent).toContain('Pending input from this project and agent')
+    expect(container.textContent).toContain('/repo')
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Recover pending input: orphan ordinary work"]',
+    )!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'orphan ordinary work', resume: 'orphan-resume' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('does not run a recovered queue from a different worktree without confirmation', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'previous-tab', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'other-worktree', text: 'work from another worktree', status: 'pending' },
+    ], { cwd: '/repo', branch: 'feature', runCwd: '/repo/.worktrees/old-tab', resume: 'old-resume' })
+    await render()
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Recover pending input: work from another worktree"]',
+    )!.click())
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    expect(run).not.toHaveBeenCalled()
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__queue-paused button')!.click())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'work from another worktree', resume: 'old-resume' }),
+      expect.any(Function),
+    ))
+  })
+
+  it('dismisses a recoverable queue without running it', async () => {
+    role = 'ordinary'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'previous-tab', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'dismissed-ordinary', text: 'never run this', status: 'pending' },
+    ], { cwd: '/repo' })
+    await render()
+    await act(async () => container.querySelector<HTMLButtonElement>(
+      '[aria-label="Dismiss pending input: never run this"]',
+    )!.click())
+    expect(container.textContent).not.toContain('Pending input from this project and agent')
+    expect(window.localStorage.getItem(key)).toBeNull()
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('only adopts inputs the Bot handled in a successful turn', async () => {
+    const offerBotInput = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, { offerBotInput })
+    await render()
+    await typeAndSend('original task')
+    await typeAndSend('add a requirement')
+    await typeAndSend('independent task')
+    await vi.waitFor(() => expect(offerBotInput).toHaveBeenCalledTimes(2))
+    expect(steer).toHaveBeenCalledTimes(2)
+    const [jobId, inputId] = offerBotInput.mock.calls[0] as unknown as [string, string, string]
+    await act(async () => pending.get(jobId)!.result.resolve({
+      id: jobId, pluginId: 'claude', status: 'idle', text: 'original task and requirement addressed',
+      resume: 'same-session', handledInputIds: [inputId],
+    }))
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'independent task', resume: 'same-session' })
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'add a requirement', 'independent task'])
   })
 
   it('marks an unconfirmed Bot dispatch for verification and does not replay it on reopen', async () => {
@@ -389,12 +895,10 @@ describe('HeadlessBotWorkspace', () => {
     act(() => root.unmount())
     root = createRoot(container)
     await render()
-    expect(container.textContent).toContain('Delivery is unconfirmed. Verify before sending again.')
+    expect(container.textContent).toContain('Delivery needs confirmation')
     expect(run).toHaveBeenCalledTimes(1)
 
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: dispatch with unknown outcome"]',
-    )!.click())
+    await act(async () => [...container.querySelectorAll('button')].find((button) => button.textContent === 'Retry sending')!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
   })
 
@@ -419,11 +923,9 @@ describe('HeadlessBotWorkspace', () => {
       '[aria-label="Recover pending Bot input: recover after AIO restart"]',
     )!.click())
     expect(run).toHaveBeenCalledTimes(1)
-    expect(container.textContent).toContain('Delivery is unconfirmed. Verify before sending again.')
+    expect(container.textContent).toContain('Delivery needs confirmation')
 
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: recover after AIO restart"]',
-    )!.click())
+    await act(async () => [...container.querySelectorAll('button')].find((button) => button.textContent === 'Retry sending')!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
     expect(run.mock.calls[1][0]).toMatchObject({ botConversationId: 'temporary-tab-2' })
   })
@@ -432,8 +934,8 @@ describe('HeadlessBotWorkspace', () => {
     await render('project-a', '/repo', 'temporary-tab')
     await typeAndSend('active turn')
     await typeAndSend('queued before server identity')
-    const temporaryKey = botPendingInputStorageKey('project-a', 'temporary-tab', 'claude')
-    const officialKey = botPendingInputStorageKey('project-a', 'official-conversation', 'claude')
+    const temporaryKey = buildPendingInputStorageKey('bot', 'project-a', 'temporary-tab', 'claude')
+    const officialKey = buildPendingInputStorageKey('bot', 'project-a', 'official-conversation', 'claude')
     expect(window.localStorage.getItem(temporaryKey)).not.toBeNull()
 
     await act(async () => pending.get('job-claude-0')!.update?.({
@@ -450,129 +952,23 @@ describe('HeadlessBotWorkspace', () => {
     await render('project-a', '/repo', 'official-conversation')
     expect(container.textContent).toContain('queued before server identity')
     expect(container.textContent).not.toContain('Pending input from this project and agent')
-    expect(run).toHaveBeenCalledTimes(1)
-  })
-
-  it('keeps an unconfirmed steer message paused until the user verifies and resends it', async () => {
-    const steering = deferred<boolean>()
-    steer.mockImplementationOnce(() => steering.promise)
-    await render()
-    await typeAndSend('active turn')
-    await typeAndSend('steer with unknown outcome')
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: steer with unknown outcome"]',
-    )!.click())
-    expect(steer).toHaveBeenCalledOnce()
-
-    act(() => root.unmount())
-    root = createRoot(container)
-    await render()
-    expect(container.textContent).toContain('Delivery is unconfirmed. Verify before sending again.')
-    expect(run).toHaveBeenCalledTimes(1)
-
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: steer with unknown outcome"]',
-    )!.click())
+    // The host reports the saved job as finished, so the queued input proceeds
+    // in the official conversation without waiting for manual confirmation.
+    expect(container.textContent).not.toContain('Delivery needs confirmation')
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'queued before server identity', botConversationId: 'official-conversation' })
   })
 
-  it('keeps a queued follow-up available but pauses it when the user stops', async () => {
+  it('processes the next input when only the active turn is stopped', async () => {
     await render()
     await typeAndSend('first')
     await typeAndSend('queued')
     const task = pending.get('job-claude-0')!
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="headless-bot-cancel"]')!.click())
     await act(async () => task.result.resolve({ id: 'job-claude-0', pluginId: 'claude', status: 'cancelled', text: '' }))
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(container.textContent).toContain('Queued messages · 1')
-    await act(async () => container.querySelector<HTMLButtonElement>('footer button')!.click())
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(container.textContent).toContain('queued')
     expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'queued' })
-  })
-
-  it('promotes the selected queued message without stopping or overlapping the current turn', async () => {
-    await render()
-    await typeAndSend('first')
-    await typeAndSend('original next')
-    await typeAndSend('promote me')
-    const first = pending.get('job-claude-0')!
-    const queue = container.querySelector('.headless-bot-workspace__queue')!
-    const action = queue.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: promote me"]')!
-    await act(async () => action.click())
-    expect(first.cancel).not.toHaveBeenCalled()
-    expect(run).toHaveBeenCalledTimes(1)
-    expect([...queue.querySelectorAll('.composer-queue__text')].map((row) => row.textContent))
-      .toEqual(['promote me', 'original next'])
-    await act(async () => first.result.resolve({
-      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'first reply', resume: 'same-session',
-    }))
-    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'promote me', resume: 'same-session' })
-    await act(async () => pending.get('job-claude-1')!.result.resolve({
-      id: 'job-claude-1', pluginId: 'claude', status: 'completed', text: 'second reply', resume: 'same-session',
-    }))
-    expect(run.mock.calls[2][0]).toMatchObject({ prompt: 'original next', resume: 'same-session' })
-  })
-
-  it('adds accepted supplemental context to a running Codex turn without sending a second turn', async () => {
-    choice = 'codex'
-    steer.mockResolvedValueOnce(true)
-    await render()
-    await typeAndSend('original task')
-    await typeAndSend('supplemental question')
-    const running = pending.get('job-codex-0')!
-    const sendNow = container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: supplemental question"]')!
-    await act(async () => sendNow.click())
-    expect(steer).toHaveBeenCalledExactlyOnceWith('job-codex-0', 'supplemental question')
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(running.cancel).not.toHaveBeenCalled()
-    expect(container.querySelector('.headless-bot-workspace__queue')).toBeNull()
-    await act(async () => running.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'reply with context', resume: 'existing-session',
-    }))
-    expect(container.querySelector('.headless-bot-workspace__messages')?.textContent).toContain('supplemental question')
-    expect(container.querySelector('.headless-bot-workspace__messages')?.textContent).toContain('reply with context')
-    expect(run).toHaveBeenCalledTimes(1)
-
-    await typeAndSend('after completion')
-    expect(run).toHaveBeenCalledTimes(2)
-    expect(run.mock.calls[1][0]).toMatchObject({
-      prompt: 'after completion', resume: 'existing-session', botConversationId: 'conversation-1',
-    })
-  })
-
-  it('sends supplemental context to Claude while its current turn is running', async () => {
-    steer.mockResolvedValueOnce(true)
-    await render()
-    await typeAndSend('original task')
-    await typeAndSend('new detail')
-    const sendNow = container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: new detail"]')!
-    await act(async () => sendNow.click())
-    expect(steer).toHaveBeenCalledExactlyOnceWith('job-claude-0', 'new detail')
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(container.querySelector('.headless-bot-workspace__queue')).toBeNull()
-  })
-
-  it('queues an unaccepted supplement once and sends it after the active native turn completes', async () => {
-    choice = 'codex'
-    steer.mockResolvedValueOnce(false)
-    await render()
-    await typeAndSend('original task')
-    await typeAndSend('follow-up detail')
-    const sendNow = container.querySelector<HTMLButtonElement>('[aria-label="Send queued message immediately: follow-up detail"]')!
-    await act(async () => sendNow.click())
-    expect(steer).toHaveBeenCalledExactlyOnceWith('job-codex-0', 'follow-up detail')
-    expect(run).toHaveBeenCalledTimes(1)
-
-    await act(async () => pending.get('job-codex-0')!.result.resolve({
-      id: 'job-codex-0', pluginId: 'codex', role: 'bot', status: 'completed', text: 'first reply', resume: 'native-codex-session',
-    }))
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
-    expect(run.mock.calls[1][0]).toMatchObject({
-      prompt: 'follow-up detail', resume: 'native-codex-session', botConversationId: 'conversation-1',
-    })
-    await act(async () => pending.get('job-codex-1')!.result.resolve({
-      id: 'job-codex-1', pluginId: 'codex', role: 'bot', status: 'completed', text: 'second reply', resume: 'native-codex-session',
-    }))
-    expect(run).toHaveBeenCalledTimes(2)
   })
 
   it('keeps late stream events inside the provider scope that started them', async () => {
@@ -587,7 +983,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('claude-only update')
   })
 
-  it('keeps one pending start per scope and restores a draft if admission fails', async () => {
+  it('retains the submitted input if admission fails', async () => {
     let rejectStart!: (error: Error) => void
     run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
     await render()
@@ -597,8 +993,10 @@ describe('HeadlessBotWorkspace', () => {
     await act(async () => input.form!.requestSubmit())
     expect(run).toHaveBeenCalledTimes(1)
     await act(async () => rejectStart(new Error('admission rejected')))
-    expect(input.value).toBe('keep this draft')
+    expect(input.value).toBe('')
     expect(input.disabled).toBe(false)
+    expect(container.textContent).toContain('keep this draft')
+    expect(container.textContent).toContain('Delivery needs confirmation')
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('admission rejected')
   })
 

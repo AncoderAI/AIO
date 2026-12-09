@@ -108,6 +108,106 @@ it('counts only root results when appended input overlaps forwarded subagent out
   await expect(running).resolves.toEqual({ nativeId: sessionId, text: 'first answer\n\nsecond answer', finalText: 'second answer' })
 })
 
+it('completes when several appended inputs share one root result', async () => {
+  fakeClaude((turn) => turn < 2 ? [] : [
+    { type: 'assistant', uuid: 'root-initial', session_id: sessionId, parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'initial answer' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, parent_tool_use_id: null, result: 'initial answer' },
+    { type: 'system', subtype: 'init', session_id: sessionId, parent_tool_use_id: null },
+    { type: 'assistant', uuid: 'root-combined', session_id: sessionId, parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'combined answer' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, parent_tool_use_id: null, result: 'combined answer' },
+  ])
+  let steer!: (text: string) => Promise<boolean>
+  const running = runClaude({
+    executable: process.execPath, cwd: tmpdir(), prompt: 'first request', role: 'bot',
+    signal: new AbortController().signal, onDelta: () => undefined,
+    onSteerReady: (send) => { steer = send },
+  })
+  await vi.waitFor(() => expect(steer).toBeTypeOf('function'))
+  await expect(steer('first follow-up')).resolves.toBe(true)
+  await expect(steer('second follow-up')).resolves.toBe(true)
+  const timeout = new Promise<never>((_resolve, reject) => {
+    setTimeout(() => reject(new Error('runClaude did not complete after coalesced append')), 2_000)
+  })
+  await expect(Promise.race([running, timeout])).resolves.toEqual({
+    nativeId: sessionId, text: 'initial answer\n\ncombined answer', finalText: 'combined answer',
+  })
+})
+
+it('buffers appended input while a root tool runs and flushes it after the result', async () => {
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null as number | null, signalCode: null, pid: 54322, kill: vi.fn(),
+  })
+  const texts: string[] = []
+  let releaseTool!: () => void
+  const toolGate = new Promise<void>((resolveGate) => { releaseTool = resolveGate })
+  let firstFrame!: () => void
+  const firstFrameSeen = new Promise<void>((resolveFrame) => { firstFrame = resolveFrame })
+  let pending = ''
+  child.stdin.on('data', (buffer) => {
+    pending += buffer.toString('utf8')
+    while (pending.includes('\n')) {
+      const newline = pending.indexOf('\n')
+      const line = pending.slice(0, newline)
+      pending = pending.slice(newline + 1)
+      if (!line) continue
+      const frame = JSON.parse(line) as { message: { content: Array<{ text?: string }> } }
+      texts.push(frame.message.content[0]?.text ?? '')
+      if (texts.length === 1) {
+        firstFrame()
+        child.stdout.write(`${JSON.stringify({
+          type: 'assistant', uuid: 'root-tool', session_id: sessionId, parent_tool_use_id: null,
+          message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'sleep 3' } }] },
+        })}\n`)
+        void toolGate.then(() => {
+          child.stdout.write(`${JSON.stringify({
+            type: 'user', session_id: sessionId, parent_tool_use_id: null,
+            message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] },
+          })}\n`)
+          child.stdout.write(`${JSON.stringify({
+            type: 'assistant', uuid: 'root-tool-answer', session_id: sessionId, parent_tool_use_id: null,
+            message: { content: [{ type: 'text', text: 'tool answer' }] },
+          })}\n`)
+          child.stdout.write(`${JSON.stringify({
+            type: 'result', subtype: 'success', session_id: sessionId, parent_tool_use_id: null, result: 'tool answer',
+          })}\n`)
+        })
+      } else if (texts.length === 2) {
+        child.stdout.write(`${JSON.stringify({
+          type: 'assistant', uuid: 'root-steer', session_id: sessionId, parent_tool_use_id: null,
+          message: { content: [{ type: 'text', text: 'steer answer' }] },
+        })}\n`)
+        child.stdout.write(`${JSON.stringify({
+          type: 'result', subtype: 'success', session_id: sessionId, parent_tool_use_id: null, result: 'steer answer',
+        })}\n`)
+      }
+    }
+  })
+  child.stdin.on('finish', () => {
+    child.exitCode = 0
+    child.emit('close', 0, null)
+  })
+  start.mockImplementation(() => {
+    setImmediate(() => child.emit('spawn'))
+    return child as unknown as ReturnType<typeof spawn>
+  })
+  let steer!: (text: string) => Promise<boolean>
+  const running = runClaude({
+    executable: process.execPath, cwd: tmpdir(), prompt: 'initial request', role: 'bot',
+    signal: new AbortController().signal, onDelta: () => undefined,
+    onSteerReady: (send) => { steer = send },
+  })
+  await firstFrameSeen
+  await vi.waitFor(() => expect(steer).toBeTypeOf('function'))
+  await new Promise((resolveTick) => setTimeout(resolveTick, 20))
+  await expect(steer('during tool')).resolves.toBe(true)
+  await new Promise((resolveTick) => setTimeout(resolveTick, 50))
+  expect(texts).toEqual(['initial request'])
+  releaseTool()
+  await expect(running).resolves.toEqual({ nativeId: sessionId, text: 'tool answer\n\nsteer answer', finalText: 'steer answer' })
+  expect(texts).toEqual(['initial request', 'during tool'])
+})
+
 it('cancels safely across a compaction boundary and resumes the root session in a new process', async () => {
   let nativeId: string | undefined
   fakeClaude(() => [

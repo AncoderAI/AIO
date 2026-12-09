@@ -51,7 +51,7 @@ async function readSettingsForUpdate(path: string, agentName = 'OMP'): Promise<{
     throw new TypeError(`${agentName} settings are not valid JSON; fix them before connecting an MCP server`)
   }
   let value: unknown
-  try { value = JSON.parse(content) } catch { throw new TypeError(`${agentName} settings are not valid JSON; fix them before connecting an MCP server`) }
+  try { value = JSON.parse(content.replace(/^\uFEFF/, '')) } catch { throw new TypeError(`${agentName} settings are not valid JSON; fix them before connecting an MCP server`) }
   if (!isRecord(value)) throw new TypeError(`${agentName} settings must contain a JSON object`)
   return { settings: value, fingerprint: createHash('sha256').update(content).digest('hex'), source: content }
 }

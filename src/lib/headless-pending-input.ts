@@ -1,0 +1,218 @@
+export type PendingInputStatus = 'pending' | 'uncertain'
+export type PendingInputRole = 'bot' | 'ordinary'
+
+export interface PendingInput {
+  id: string
+  text: string
+  submittedAt?: number
+  status: PendingInputStatus
+  attachmentNames?: string[]
+}
+
+export interface PendingInputQueueState {
+  entries: PendingInput[]
+  /** Display metadata for the project and branch the queue came from. */
+  sourceCwd?: string
+  sourceBranch?: string
+  /** The directory the interrupted turn actually ran in (a session worktree). */
+  runCwd?: string
+  /** Resume token of the last admitted turn, so restored inputs keep context. */
+  resume?: string
+  /** A job that was still running when the queue was last saved. */
+  jobId?: string
+  /** The user (or a failed turn) had paused the queue. */
+  paused?: boolean
+}
+
+export interface PendingInputCandidate extends PendingInputQueueState {
+  key: string
+  identity: string
+}
+
+interface StoredPendingInputs extends PendingInputQueueState {
+  version: 1
+  provider: string
+}
+
+/** Bound a single queue so repeated dispatch or recovery cannot grow it forever. */
+const MAX_STORED_PENDING_INPUTS = 50
+
+// Keep the Bot prefix unchanged so pending input written by earlier releases is
+// still recoverable. Ordinary headless turns use a separate namespace.
+const STORAGE_PREFIXES: Record<PendingInputRole, string> = {
+  bot: 'aio.bot-pending-input.v1',
+  ordinary: 'aio.headless-pending-input.v1',
+}
+const activeStorageKeys = new Map<string, number>()
+const activityListeners = new Set<() => void>()
+let activityVersion = 0
+
+function publishActivityChange(): void {
+  activityVersion += 1
+  for (const listener of activityListeners) listener()
+}
+
+export function registerActivePendingInput(key: string): () => void {
+  activeStorageKeys.set(key, (activeStorageKeys.get(key) ?? 0) + 1)
+  publishActivityChange()
+  return () => {
+    const count = activeStorageKeys.get(key)
+    if (!count) return
+    if (count === 1) activeStorageKeys.delete(key)
+    else activeStorageKeys.set(key, count - 1)
+    publishActivityChange()
+  }
+}
+
+export function subscribePendingInputActivity(listener: () => void): () => void {
+  activityListeners.add(listener)
+  return () => { activityListeners.delete(listener) }
+}
+
+export function getPendingInputActivityVersion(): number { return activityVersion }
+
+export function buildPendingInputStorageKey(
+  role: PendingInputRole,
+  projectId: string,
+  identity: string,
+  provider: string,
+): string {
+  return `${STORAGE_PREFIXES[role]}:${encodeURIComponent(projectId)}:${encodeURIComponent(identity)}:${encodeURIComponent(provider)}`
+}
+
+export function findPendingInputCandidates(
+  storage: Storage,
+  role: PendingInputRole,
+  projectId: string,
+  provider: string,
+  excludeIdentity?: string,
+): PendingInputCandidate[] {
+  const prefix = `${STORAGE_PREFIXES[role]}:${encodeURIComponent(projectId)}:`
+  const suffix = `:${encodeURIComponent(provider)}`
+  const candidates: PendingInputCandidate[] = []
+  for (let index = 0; index < storage.length; index += 1) {
+    const key = storage.key(index)
+    if (!key?.startsWith(prefix) || !key.endsWith(suffix)) continue
+    if (activeStorageKeys.has(key)) continue
+    const encodedIdentity = key.slice(prefix.length, -suffix.length)
+    let identity: string
+    try { identity = decodeURIComponent(encodedIdentity) } catch { continue }
+    if (!identity || identity === excludeIdentity) continue
+    const state = loadPendingInputState(storage, key, provider)
+    if (state.entries.length) candidates.push({ key, identity, ...state })
+  }
+  return candidates.sort((left, right) => {
+    const latest = (candidate: PendingInputCandidate) => Math.max(...candidate.entries.map(({ submittedAt }) => submittedAt ?? 0))
+    return latest(right) - latest(left)
+  })
+}
+
+export function removePendingInput(
+  storage: Storage,
+  role: PendingInputRole,
+  projectId: string,
+  provider: string,
+  id: string,
+): void {
+  const prefix = `${STORAGE_PREFIXES[role]}:${encodeURIComponent(projectId)}:`
+  const suffix = `:${encodeURIComponent(provider)}`
+  for (let index = storage.length - 1; index >= 0; index -= 1) {
+    const key = storage.key(index)
+    if (!key?.startsWith(prefix) || !key.endsWith(suffix)) continue
+    try {
+      const parsed = JSON.parse(storage.getItem(key) ?? 'null') as Partial<StoredPendingInputs> | null
+      if (!parsed || !Array.isArray(parsed.entries)) continue
+      const entries = parsed.entries.filter((entry) => entry?.id !== id)
+      if (entries.length === parsed.entries.length) continue
+      if (!entries.length) storage.removeItem(key)
+      else storage.setItem(key, JSON.stringify({ ...parsed, entries }))
+    } catch {}
+  }
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value ? value : undefined
+}
+
+export function loadPendingInputState(storage: Storage, key: string, provider: string): PendingInputQueueState {
+  try {
+    const parsed: unknown = JSON.parse(storage.getItem(key) ?? 'null')
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { entries: [] }
+    const value = parsed as Partial<StoredPendingInputs>
+    if (value.version !== 1 || value.provider !== provider || !Array.isArray(value.entries)) return { entries: [] }
+    const entries = value.entries.flatMap((entry): PendingInput[] => {
+      if (!entry || typeof entry !== 'object') return []
+      const candidate = entry as Partial<PendingInput>
+      if (typeof candidate.id !== 'string' || !candidate.id
+        || typeof candidate.text !== 'string' || !candidate.text.trim()
+        || (candidate.status !== 'pending' && candidate.status !== 'uncertain')) return []
+      return [{
+        id: candidate.id,
+        text: candidate.text,
+        status: candidate.status,
+        submittedAt: typeof candidate.submittedAt === 'number' && Number.isFinite(candidate.submittedAt) ? candidate.submittedAt : undefined,
+        attachmentNames: Array.isArray(candidate.attachmentNames)
+          ? candidate.attachmentNames.filter((name): name is string => typeof name === 'string' && Boolean(name))
+          : undefined,
+      }]
+    })
+    if (!entries.length) return { entries }
+    return {
+      entries,
+      sourceCwd: text(value.sourceCwd),
+      sourceBranch: text(value.sourceBranch),
+      runCwd: text(value.runCwd),
+      resume: text(value.resume),
+      jobId: text(value.jobId),
+      paused: value.paused === true ? true : undefined,
+    }
+  } catch {
+    return { entries: [] }
+  }
+}
+
+export function loadPendingInputs(storage: Storage, key: string, provider: string): PendingInput[] {
+  return loadPendingInputState(storage, key, provider).entries
+}
+
+export interface PendingInputSource {
+  cwd?: string
+  branch?: string
+  runCwd?: string
+  resume?: string
+  jobId?: string
+  paused?: boolean
+}
+
+export function savePendingInputs(
+  storage: Storage,
+  key: string,
+  provider: string,
+  entries: PendingInput[],
+  source?: PendingInputSource,
+): boolean {
+  try {
+    if (!entries.length) {
+      storage.removeItem(key)
+      return true
+    }
+    storage.setItem(key, JSON.stringify({
+      version: 1,
+      provider,
+      entries: entries.slice(-MAX_STORED_PENDING_INPUTS),
+      sourceCwd: source?.cwd,
+      sourceBranch: source?.branch,
+      runCwd: source?.runCwd,
+      resume: source?.resume,
+      jobId: source?.jobId,
+      paused: source?.paused || undefined,
+    } satisfies StoredPendingInputs))
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function removePendingInputQueue(storage: Storage, key: string): void {
+  try { storage.removeItem(key) } catch {}
+}

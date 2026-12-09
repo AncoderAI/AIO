@@ -70,6 +70,19 @@ describe('TerminalWorkspaceInput', () => {
     expect(input().value).toBe('')
   })
 
+  it('shows independent Agent and Bot model controls immediately after their target menus', async () => {
+    await render({
+      agentModelPicker: <button type="button" data-testid="agent-model">Agent model</button>,
+      botPicker: <button type="button" data-testid="bot-choice">Bot</button>,
+      botModelPicker: <button type="button" data-testid="bot-model">Bot model</button>,
+    })
+
+    const controls = container.querySelector('.terminal-workspace-input__controls')!
+    expect([...controls.children].slice(0, 4).map((element) =>
+      element.getAttribute('data-testid') ?? element.querySelector('button')?.textContent,
+    )).toEqual(['OMP', 'agent-model', 'bot-choice', 'bot-model'])
+  })
+
   it('sends with Worktree unchecked and lets the user opt in or out', async () => {
     const onUseWorktreeChange = vi.fn()
     const { onSend } = await render({ worktreeAvailable: true, onUseWorktreeChange })

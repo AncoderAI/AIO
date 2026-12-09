@@ -182,7 +182,7 @@ async function readSettings(path: string, scope: PluginWarning['scope']): Promis
     return invalid(`${filename} unreadable — plugins hidden`)
   }
   let value: unknown
-  try { value = JSON.parse(content) } catch { return invalid(`${filename} invalid — plugins hidden`) }
+  try { value = JSON.parse(content.replace(/^\uFEFF/, '')) } catch { return invalid(`${filename} invalid — plugins hidden`) }
   if (!isRecord(value)) return invalid(`${filename} invalid — plugins hidden`)
   return { settings: value }
 }

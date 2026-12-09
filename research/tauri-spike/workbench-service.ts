@@ -6,7 +6,7 @@ import { lstat, mkdir, readdir, realpath, stat, unlink, writeFile } from 'node:f
 import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
-import type { AgentWorktreeCreateOptions, AppSettings, GrokBuildStatus, HeadlessJob, HeadlessStartOptions, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import type { AgentWorktreeCreateOptions, AgentWorktreeRecord, AppSettings, BotDispatchAgent, BotDispatchModel, GrokBuildStatus, HeadlessJob, HeadlessProvider, HeadlessStartOptions, LlmGatewayProbeRequest, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { configureCodingCliResourceLimits, codingCliResourceLimits } from './cli-plugins/resource-limits'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
@@ -19,6 +19,7 @@ import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
 import { DesktopIdeService } from '../../electron/main/desktop-ides'
 import { SessionService } from '../../electron/main/sessions'
+import { PluginService } from '../../electron/main/plugins'
 import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
@@ -30,8 +31,8 @@ import { CodingCliLaunchLedger } from './coding/launch-ledger'
 import type { CodingCliLaunchObserver } from './coding/types'
 import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
-import { HeadlessService } from './headless-service'
-import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage } from './headless-history'
+import { HeadlessService, parseCodexReasoningEffort } from './headless-service'
+import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
 import { reconcileTerminalRestores } from './terminal-restore'
@@ -40,21 +41,29 @@ import { BotControlService } from './bot-control'
 import { botConversationOwnerId } from './bot-conversation'
 import { BotConversationIndex, restoreIndexedBotSession } from './bot-conversation-index'
 import { NamedBotTaskService, type NamedBotTaskRunner } from './named-bot-tasks'
+import { reconcileNamedBotNativeHistory } from './named-bot-native-recovery'
 import { resolveNamedBotWorkspaceIdentity } from './named-bot-workspace'
 import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { detectPi, runPi } from './cli-plugins/pi/adapter'
 import { GrokBuildProvider } from './cli-plugins/grok-build/client'
 import type { CodingCliExecutableHost } from './cli-plugins/adapter'
 import { OmpHeadlessExecution } from './cli-plugins/omp/headless'
+import { OmpTerminalModelSwitch } from './omp-terminal-model-switch'
 import { runOmpQueueTask } from './cli-plugins/omp/queue-runner'
 import { AgentWorktreeManager, isAgentWorktreeInput } from './agent-worktrees'
 import { SessionWorktreeAutomation } from './session-worktree-automation'
 import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 import { systemProxyEnvironment } from './system-proxy'
+import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService } from './gateway-service'
+import { GatewayAgentConfig } from './gateway-agent-config'
+import { autoStartGateway } from './gateway-autostart'
+import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
+import { gatewayDispatchModels } from '../../src/lib/gateway-agent-routes'
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
+  plugins: PluginService
   store: JsonStateStore
   discovery: HarnessDiscoveryService
   initialDiscovery: Promise<void>
@@ -71,6 +80,8 @@ interface ServiceContext {
   codingPlugins: CodingCliPluginRegistry
   ompHeadless: OmpHeadlessExecution
   grokBuild: ReturnType<typeof grokBuildControl>
+  gateway: LlmGatewayService
+  gatewayAgents: GatewayAgentConfig
   headless: HeadlessService
   agentWorktrees: AgentWorktreeManager
   worktreeAutomation: SessionWorktreeAutomation
@@ -112,6 +123,7 @@ console.error = diagnostic
 function emit(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n') }
 let activeBotControl: BotControlService | undefined
 let activeTerminalDelivery: TerminalWorktreeDelivery | undefined
+const terminalModelSwitches = new Map<string, OmpTerminalModelSwitch>()
 const terminalOwner: TerminalOwner = {
   id: 1,
   isDestroyed: () => false,
@@ -119,6 +131,9 @@ const terminalOwner: TerminalOwner = {
     emit({ event, payload })
     if (event === 'terminal:exit') {
       const exit = payload as import('../../src/types/api').TerminalExitEvent
+      const modelSwitch = terminalModelSwitches.get(exit.terminalId)
+      terminalModelSwitches.delete(exit.terminalId)
+      void modelSwitch?.close()
       activeBotControl?.onTerminalExit(exit)
       void activeTerminalDelivery?.detach(exit.terminalId).catch((error) => diagnostic(errorMessage(error)))
     }
@@ -193,8 +208,18 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 }
 
 declare const AIO_BOT_SKILL_TEXT: string
+declare const AIO_OMP_MODEL_SWITCH_EXTENSION: string
 const BOT_SYSTEM_PROMPT = 'You are the AIO Bot for this workspace. Follow the bundled skill below.\n' + AIO_BOT_SKILL_TEXT
-const BOT_WORKER_SYSTEM_PROMPT = 'You are a worker terminal owned by an AIO Bot. Complete the bounded task sent to this terminal. Report meaningful progress, blockers, and completion by running the controller named by AIO_BOT_NODE and AIO_BOT_CLI with the report command. For multiline reports, redirect a UTF-8 file into report <status> --stdin so the shell does not parse the report text. Never print or disclose AIO_BOT_CAPABILITY.'
+const FOLLOW_UP_SYSTEM_PROMPT = `${AIO_FOLLOW_UP_INTRO} AIO may deliver follow-up user inputs while you are working.
+
+Before starting work, after lengthy operations, and before your final reply, run the AIO input command with the shell syntax for this environment:
+  Bash: "$AIO_BOT_NODE" "$AIO_BOT_CLI" input-list --json
+  PowerShell: & $env:AIO_BOT_NODE $env:AIO_BOT_CLI input-list --json
+
+For each returned input, decide from the user's intent:
+- If it clarifies, corrects, or extends the current request, incorporate it into the current work and run input-handled <id> --json with the same shell syntax only after the work addresses it.
+- If it is independent or its relationship is unclear, run input-next-turn <id> --json with the same shell syntax and finish the current request. If this turn completes successfully, AIO starts another turn for it automatically.
+Never replace an unfinished request with a later input. If this turn fails or is interrupted, unhandled inputs stay queued for the user. If the input command is unavailable, continue the current request; AIO will start anything not handled as the next turn after a successful turn.`
 
 async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fresh: unknown, entry?: SavedTerminalRestore, restoring = false, model?: string): Promise<TerminalProgram> {
   if (!isTerminalAgent(agent)) throw new TypeError('Invalid terminal agent')
@@ -217,13 +242,14 @@ async function resolveTerminalAgent(context: ServiceContext, agent: unknown, fre
   const sessionDirectory = entry ? resolve(context.terminalRestoreRoot, entry.id) : undefined
   if (sessionDirectory && adapter.sessionDirectoryRequired) await mkdir(sessionDirectory, { recursive: true })
   const launch = adapter.launch({ session: entry, sessionDirectory, restoring, fresh, model })
+  const usesNode = agent === 'pi' && /\.[cm]?js$/i.test(executable)
   // Codex is the only CLI that ignores the WinINET proxy browsers use. Claude
   // Code and OMP talk to their own relays, which reset when sent abroad.
   const proxy = agent === 'codex' ? systemProxyEnvironment() : undefined
-  return { executable, args: launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit, retryArgs: launch.retryArgs, ...(proxy ? { env: { ...proxy } } : {}) }
+  return { executable: usesNode ? process.execPath : executable, args: usesNode ? [executable, ...launch.args] : launch.args, label: adapter.label, agent, interaction: adapter.interaction, retryWithoutArgsOnExit: launch.retryWithoutArgsOnExit, retryArgs: launch.retryArgs, ...(proxy ? { env: { ...proxy } } : {}) }
 }
 
-type AgentTerminalPurpose = 'user' | 'bot' | 'worker'
+type AgentTerminalPurpose = 'user' | 'bot'
 
 interface AgentTerminalCreate {
   agent: TerminalAgent
@@ -234,13 +260,11 @@ interface AgentTerminalCreate {
   fresh?: boolean
   restoreId?: string
   purpose: AgentTerminalPurpose
-  environment?: Record<string, string>
   model?: string
-  initialPrompt?: string
   terminalOptions?: Record<string, unknown>
 }
 
-async function createAgentTerminal(context: ServiceContext, request: AgentTerminalCreate): Promise<{ terminalId: string; shell: string }> {
+async function createAgentTerminal(context: ServiceContext, request: AgentTerminalCreate): Promise<{ terminalId: string; shell: string; gatewayRoute?: string }> {
   const service = await terminalService(context)
   const adapter = codingCliAdapter(request.agent)
   const previous = request.restoreId === undefined ? undefined : context.store.getTerminalRestores().find(
@@ -264,17 +288,14 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
     ...adapter.createSessionIdentity(),
   } : undefined)
   const requiresSelection = previous?.pendingTask && adapter.restoreSelectionRequired(previous)
-  const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), request.model)
-  if (request.purpose === 'worker') {
-    const proxy = request.agent === 'codex' ? systemProxyEnvironment() : undefined
-    if (request.agent === 'codex') launch.diagnoseCodexStartup = true
-    launch.env = { ...(proxy ?? {}), ...request.environment }
-    launch.args.push(...adapter.workerArgs({
-      model: request.model,
-      systemPrompt: !context.smoke || context.liveCli ? BOT_WORKER_SYSTEM_PROMPT : undefined,
-      initialPrompt: request.initialPrompt,
-    }))
-  }
+  const gatewayAgent = request.agent === 'codex' ? undefined : request.agent
+  const useGatewayDefault = gatewayAgent && !request.model
+    && (!context.smoke || context.liveCli) && context.gateway.status().phase === 'running'
+  const gatewayRoute = useGatewayDefault ? (await context.gatewayAgents.state())[gatewayAgent]?.model : undefined
+  const model = gatewayRoute
+    ? gatewayAgent === 'claude' ? CLAUDE_TERMINAL_ROUTE : `magpie/${gatewayRoute}`
+    : request.model
+  const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), model)
   const bot = request.purpose === 'bot' ? await context.botControl?.prepare(cwd, request.projectId) : undefined
   if (bot) {
     launch.label = `${request.agent}_Bot`
@@ -282,10 +303,19 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
     if (!context.smoke || context.liveCli) launch.args.push(...adapter.systemPromptArgs(BOT_SYSTEM_PROMPT))
   }
   let receipt: { terminalId: string; shell: string }
+  const modelSwitch = (request.agent === 'omp' || request.agent === 'pi') && request.purpose === 'user' && (!context.smoke || context.liveCli)
+    && typeof AIO_OMP_MODEL_SWITCH_EXTENSION === 'string'
+    ? await OmpTerminalModelSwitch.create(AIO_OMP_MODEL_SWITCH_EXTENSION, request.agent) : undefined
+  if (modelSwitch) {
+    launch.args.push('--extension', modelSwitch.extension)
+    launch.env = { ...launch.env, AIO_OMP_MODEL_SWITCH_DIR: modelSwitch.directory }
+  }
   try {
     receipt = await service.create(terminalOwner, { ...request.terminalOptions, cwd }, launch)
+    if (modelSwitch) terminalModelSwitches.set(receipt.terminalId, modelSwitch)
     if (bot) context.botControl?.attach(bot.id, receipt.terminalId)
   } catch (error) {
+    await modelSwitch?.close()
     if (bot) context.botControl?.discard(bot.id)
     throw error
   }
@@ -307,7 +337,7 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
       }).catch((error) => diagnostic(`[workbench-service] terminal task recovery: ${errorMessage(error)}`))
     }
   }
-  return receipt
+  return gatewayRoute ? { ...receipt, gatewayRoute } : receipt
 }
 
 function requireRequest(value: unknown): WireRequest {
@@ -511,6 +541,10 @@ function grokBuildControl(provider: GrokBuildProvider, enabled: boolean, disable
   }
   return {
     provider, status,
+    listModels() {
+      if (changing || !enabled || login) throw new Error('Grok Build is disabled or its sign-in is changing')
+      return provider.listModels()
+    },
     async login(): Promise<GrokBuildStatus> {
       if (!enabled || changing) throw new Error('Grok Build is disabled or its settings are changing')
       if (!login) {
@@ -540,10 +574,53 @@ function grokBuildControl(provider: GrokBuildProvider, enabled: boolean, disable
   }
 }
 
+async function codexModels(context: ServiceContext, cwd: string) {
+  if (context.smoke && !context.liveCli) return [{
+    model: 'codex-smoke-model', displayName: 'Codex smoke model', isDefault: true,
+    defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }],
+  }]
+  const executable = await context.codingPlugins.requireReady('codex')
+  const { listCodexHeadlessModels } = await import('./cli-plugins/codex/coding')
+  return listCodexHeadlessModels(executable, cwd)
+}
+
+async function dispatchAgents(context: ServiceContext): Promise<BotDispatchAgent[]> {
+  const [plugins, wiring, grok] = await Promise.all([
+    context.codingPlugins.list(), context.gatewayAgents.state(), context.grokBuild.status(),
+  ])
+  const agents: BotDispatchAgent[] = plugins.map(({ id, name, ready, installed, enabled, compatible }) => {
+    const route = id === 'codex' || context.gateway.status().phase !== 'running' || !wiring[id]?.applied
+      ? undefined : wiring[id]?.model
+    const defaultModel = route && id !== 'claude' ? `magpie/${route}` : route
+    return {
+      id, label: name, ready, ...(defaultModel ? { defaultModel } : {}),
+      ...(!ready ? { reason: !installed ? 'Plugin is not installed' : !enabled ? 'Plugin is disabled'
+        : !compatible ? 'Plugin is incompatible' : 'Agent executable is unavailable' } : {}),
+    }
+  })
+  const grokReady = grok.enabled !== false && grok.status === 'logged-in'
+  agents.push({ id: 'grok-build', label: 'Grok Build', ready: grokReady, defaultModel: 'grok-4.7',
+    ...(!grokReady ? { reason: grok.enabled === false ? 'Provider is disabled' : 'Sign in to Grok Build' } : {}) })
+  return agents
+}
+
+async function dispatchModels(context: ServiceContext, agent: HeadlessProvider, path: string, projectId?: string): Promise<BotDispatchModel[]> {
+  const cwd = await authorizedCwd(context, path, projectId)
+  if (agent === 'codex') return (await codexModels(context, cwd)).map(({ model, displayName, description, isDefault }) =>
+    ({ id: model, label: displayName, description, isDefault }))
+  if (agent === 'grok-build') return (await context.grokBuild.listModels()).map(({ id, displayName, description }) =>
+    ({ id, label: displayName || id, description }))
+  await context.codingPlugins.requireReady(agent)
+  const status = context.gateway.status()
+  if (status.phase !== 'running') return []
+  return gatewayDispatchModels(await context.gateway.config(), agent, status.credentials)
+}
+
 async function dispatch(context: ServiceContext, request: WireRequest): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
     case 'grok-build:status': return context.grokBuild.status()
+    case 'grok-build:list-models': return context.grokBuild.listModels()
     case 'grok-build:login': return context.grokBuild.login()
     case 'grok-build:cancel-login': return context.grokBuild.cancelLogin()
     case 'grok-build:logout': return context.grokBuild.logout()
@@ -569,11 +646,15 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'coding-plugins:set-executable':
       return context.codingPlugins.setExecutable(first, second)
+    case 'headless:list-codex-models': {
+      const cwd = await authorizedCwd(context, requireString(first, 'cwd', { min: 1, max: 4096 }))
+      return codexModels(context, cwd)
+    }
     case 'headless:start': {
       if (!isRecord(first)) throw new TypeError('Headless options must be an object')
       const projectId = requireId(first.projectId, 'project id')
       context.agentWorktrees.markUsed(projectId)
-      if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build' && first.pluginId !== 'pi') throw new TypeError('Invalid headless plugin')
+      if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build') throw new TypeError('Invalid headless plugin')
       const options: HeadlessStartOptions = {
         pluginId: first.pluginId,
         projectId,
@@ -581,6 +662,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         prompt: requireString(first.prompt, 'prompt', { min: 1, max: 1024 * 1024, trim: true }),
         images: validatePromptImages(first.images),
         ...(first.model !== undefined ? { model: requireString(first.model, 'model', { min: 1, max: 256, trim: true }) } : {}),
+        codexReasoningEffort: parseCodexReasoningEffort(first.pluginId, first.codexReasoningEffort),
         resume: first.resume === undefined ? undefined : requireString(first.resume, 'resume token', { min: 1, max: 4096 }),
         role: first.role === undefined ? undefined : first.role === 'bot' ? 'bot' as const : (() => { throw new TypeError('Invalid headless role') })(),
         botConversationId: first.botConversationId === undefined ? undefined : requireId(first.botConversationId, 'Bot conversation id'),
@@ -588,9 +670,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const record = await context.agentWorktrees.findByProjectId(projectId)
       if (!record) return context.headless.start(options)
       await context.settlingWorktreeProjects.get(projectId)
-      if (context.startingWorktreeProjects.has(projectId) || context.headless.isProjectRunning(projectId)
-        || context.worktreeAutomation.isRunning(record.id)) {
-        throw new Error('This session worktree is finishing its current task or integration')
+      if (context.startingWorktreeProjects.has(projectId) || context.headless.isProjectRunning(projectId)) {
+        throw new Error(HEADLESS_WORKTREE_BUSY_MESSAGE)
       }
       context.startingWorktreeProjects.add(projectId)
       try {
@@ -609,7 +690,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (cancelled && projectId) await context.headlessRecovery.clearProject(projectId)
       return cancelled
     }
-    case 'headless:steer': return context.headless.steer(first, second)
+    case 'headless:steer': return context.headless.steer(first, second, third)
+    case 'headless:offer-bot-input': return context.headless.offerBotInput(first, second, third)
     case 'headless:list-sessions': {
       const scope = await projectHistoryScope(context, first)
       const [coding, omp] = await Promise.all([
@@ -633,7 +715,34 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (!summary?.resume) return null
       const transcript = await context.sessions.read(summary.resume)
       const botConversationId = ompHeadlessConversationId(transcript)
-      return { ...summary, ...(botConversationId ? { botConversationId } : {}), ...ompHeadlessTranscriptPage(transcript, before) }
+      return restoreIndexedBotSession(context.botConversations,
+        { ...summary, ...(botConversationId ? { botConversationId } : {}), ...ompHeadlessTranscriptPage(transcript, before) })
+    }
+    case 'headless:list-bot-results': {
+      const projectId = requireId(first, 'project id')
+      const cwd = resolve(requireString(second, 'Bot result workspace', { min: 1, max: 4096 }))
+      const conversationId = requireId(third, 'Bot conversation id')
+      const offset = requireInteger(fourth ?? 0, 'Bot result offset', 0, Number.MAX_SAFE_INTEGER)
+      const worktree = (await context.agentWorktrees.all()).find((record) => resolve(record.cwd) === cwd
+        && (record.projectId === projectId || record.ownerProjectId === projectId))
+      const project = context.store.getProjects().find((entry) => entry.harness === 'omp'
+        && entry.id === (worktree?.ownerProjectId ?? projectId))
+      if (!project) throw new TypeError('Project was not found')
+      if (!project.folders.some((folder) => isPathWithin(resolve(folder), cwd)) && !worktree) {
+        throw new TypeError('Bot result workspace does not belong to this project')
+      }
+      const resultProjectId = worktree?.projectId ?? projectId
+      const rows = (await context.namedTasks!.listResults(botConversationOwnerId(resultProjectId, cwd, conversationId))).slice(offset)
+      const page = [] as typeof rows
+      let bytes = 0
+      for (const row of rows) {
+        const rowBytes = Buffer.byteLength(JSON.stringify(row))
+        if (page.length && (page.length >= 64 || bytes + rowBytes > 4 * 1024 * 1024)) break
+        page.push(row)
+        bytes += rowBytes
+      }
+      const next = offset + page.length
+      return { rows: page, ...(next < offset + rows.length ? { next } : {}) }
     }
     case 'coding:status': {
       const plugins = await context.codingPlugins.list()
@@ -800,6 +909,34 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'sessions:read':
       context.startSessionChanges()
       return context.sessions.read(first)
+    case 'gateway:status': return context.gateway.status()
+    case 'gateway:config': return context.gateway.config()
+    case 'gateway:save-config': return context.gateway.saveConfig(first)
+    case 'gateway:start': {
+      const status = await context.gateway.start()
+      if (status.phase === 'running') await context.gatewayAgents.refresh().catch((error) => diagnostic('[workbench-service] gateway agent refresh: ' + errorMessage(error)))
+      return status
+    }
+    case 'gateway:stop': return context.gateway.stop()
+    case 'gateway:token': return context.gateway.token()
+    case 'gateway:trace': return context.gateway.trace(typeof first === 'number' ? first : 0)
+    case 'gateway:clear-trace': return context.gateway.clearTrace()
+    case 'gateway:probe-models': return context.gateway.probeModels(first as LlmGatewayProbeRequest)
+    case 'gateway:agents': return context.gatewayAgents.state()
+    case 'gateway:apply-agent': {
+      const agent = first === 'omp' || first === 'claude' || first === 'pi' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
+      const state = await context.gatewayAgents.apply(agent, requireString(second, 'gateway route', { min: 1, max: 256, trim: true }))
+      if (agent === 'claude') await context.gateway.refreshClaudeRoute()
+      emit({ event: 'gateway:agents-changed', payload: state })
+      return state
+    }
+    case 'gateway:restore-agent': {
+      const agent = first === 'omp' || first === 'claude' || first === 'pi' ? first : (() => { throw new TypeError('Invalid gateway agent') })()
+      const state = await context.gatewayAgents.restore(agent)
+      if (agent === 'claude') await context.gateway.refreshClaudeRoute()
+      emit({ event: 'gateway:agents-changed', payload: state })
+      return state
+    }
     case 'providers:catalog':
       if (context.smoke) return { primeVersion: 'unknown', refreshedAt: new Date().toISOString(), models: [], providers: [], warning: 'OMP discovery is disabled in UI smoke mode.' }
       await context.codingPlugins.requireReady('omp')
@@ -864,10 +1001,21 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       await writeFile(path, Buffer.from(image.data, 'base64'))
       return path
     }
+    case 'terminal:switch-model': {
+      const id = requireId(first, 'terminal id')
+      const route = requireString(second, 'gateway route', { min: 1, max: 256, trim: true })
+      const modelSwitch = terminalModelSwitches.get(id)
+      if (!modelSwitch) throw new Error('Resume this terminal session to apply the selected model')
+      const wiring = (await context.gatewayAgents.state())[modelSwitch.agent]
+      if (!wiring?.applied || wiring.model !== route) throw new Error('The gateway model selection has changed')
+      await modelSwitch.switchTo(route)
+      return
+    }
     case 'terminal:submit-task': {
       const service = await terminalService(context)
       const terminalId = requireId(first, 'terminal id')
       const prompt = requireString(second, 'terminal prompt', { min: 1, max: 1024 * 1024 })
+      await terminalModelSwitches.get(terminalId)?.waitForSelection()
       const deliveryPrompt = await context.terminalWorktreeDelivery.prepare(terminalId, prompt)
       try { return await service.submitTask(terminalOwner, terminalId, deliveryPrompt) }
       catch (error) {
@@ -890,7 +1038,14 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'long-run:get':
     case 'skill-runs:get': return null
     case 'browser:state': return { tabs: [], selectedTabId: null }
-    case 'plugins:list': return { skills: [], warnings: [{ scope: 'user', path: '', message: 'Plugin discovery is pending in the Tauri workbench.' }] }
+    case 'plugins:list': return context.plugins.list(first)
+    case 'plugins:refresh': return context.plugins.refresh()
+    case 'plugins:install': return context.plugins.install(first)
+    case 'plugins:install-extension': return context.plugins.installExtension(first)
+    case 'plugins:connect-mcp': return context.plugins.connectMcp(first)
+    case 'plugins:set-mcp-enabled': return context.plugins.setMcpEnabled(first)
+    case 'plugins:mutate-capability': return context.plugins.mutateCapability(first)
+    case 'plugins:read-skill-document': return context.plugins.readSkillDocument(first)
     case 'git:status': return context.smoke ? { isRepo: true, files: [] } : context.git.status(first)
     case 'git:diff': return context.git.diff(first, second, third)
     case 'git:history': return context.smoke ? { commits: [], branches: [], truncated: false } : context.git.history(first, second)
@@ -908,6 +1063,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
 async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean, liveCli: boolean): Promise<ServiceContext> {
   if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Workbench paths must be absolute')
   await mkdir(appDataPath, { recursive: true })
+  const ompBotConfigOverlayPath = resolve(appDataPath, 'omp-bot-config.yml')
+  await writeFile(ompBotConfigOverlayPath, 'tools:\n  approval:\n    wait: deny\n', { mode: 0o600 })
   const resourceInfo = await lstat(resourceRoot)
   if (!resourceInfo.isDirectory() || resourceInfo.isSymbolicLink()) throw new TypeError('Workbench resource root must be a stable directory')
   const legacyProfile = await Promise.all([
@@ -950,6 +1107,15 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   })
   const projectSearch = new ProjectSearchService((rootValue) => authorizedCwd(context, rootValue))
   const desktopIdes = new DesktopIdeService((rootValue) => authorizedCwd(context, rootValue))
+  const gateway = new LlmGatewayService(appDataPath, resourceRoot, async (): Promise<string | undefined> =>
+    (await gatewayAgents.state()).claude.model)
+  gateway.onChanged((status) => emit({ event: 'gateway:changed', payload: status }))
+  const gatewayAgents = new GatewayAgentConfig({
+    appDataPath,
+    home: homedir(),
+    env: process.env,
+    connection: async () => ({ status: gateway.status(), config: await gateway.config(), token: await gateway.token() }),
+  })
   const smokeRunner = async ({ prompt, nativeId, signal, onDelta }: {
     prompt: string
     nativeId?: string
@@ -1037,6 +1203,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     requireSessionPath: (path) => sessions.requireSessionPath(path),
     summaryReader: ompSessionServiceOptions().summaryReader,
     publishText: (runtimeId, update) => headless.onPluginTextUpdate(runtimeId, update),
+    botConfigOverlayPath: ompBotConfigOverlayPath,
   })
   const agentWorktrees = new AgentWorktreeManager({
     statePath: resolve(appDataPath, 'agent-worktrees-v1.json'),
@@ -1049,8 +1216,29 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const ownerRepository = (record: import('../../src/types/api').AgentWorktreeRecord): string | undefined => (
     context.store.getProjects().find((project) => project.id === record.ownerProjectId)?.primaryFolder
   )
+  const recycleUnchangedWorktree = async (record: AgentWorktreeRecord, repositoryPath: string): Promise<boolean> => {
+    // Only a finished ordinary headless session is recycled. Terminal worktrees can still be open
+    // while delivery polls, and Bot conversations keep their worktree because results, checkpoints,
+    // and resumable input are keyed by that project and directory.
+    const removed = await agentWorktrees.discard(repositoryPath, record.id, async (candidate) => (
+      candidate.kind === 'headless'
+      && !candidate.role
+      && !context.startingWorktreeProjects.has(candidate.projectId)
+      && !context.headless.isProjectRunning(candidate.projectId)
+      && !context.worktreeAutomation.isRunning(candidate.id)
+      && await authorizedCwd(context, candidate.cwd, candidate.projectId).then(() => true, () => false)
+    ))
+    if (!removed) return false
+    await context.headlessRecovery.clearProject(removed.projectId)
+    await context.store.update((state) => {
+      state.projects = state.projects.filter((project) => project.id !== removed.projectId)
+    })
+    emit({ event: 'headless:worktree-recycled', payload: { worktreeId: removed.id, projectId: removed.projectId, cwd: removed.cwd } })
+    return true
+  }
   const worktreeAutomation = new SessionWorktreeAutomation({
     update: (record, status) => agentWorktrees.updateAutomation(record.id, status),
+    recycle: (record, repositoryPath) => recycleUnchangedWorktree(record, repositoryPath),
     startResolver: async (record, path, files, delivery) => {
       const existed = context.store.getProjects().some((project) => resolve(project.primaryFolder) === resolve(path))
       const project = await addSelectedProject(context, path)
@@ -1099,15 +1287,32 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     })
   })
   activeTerminalDelivery = terminalWorktreeDelivery
-  const deliverCompletedHeadlessWorktree = async (job: HeadlessJob): Promise<boolean> => {
-    if (job.status !== 'completed' || !job.projectId) return false
-    const record = await agentWorktrees.findByProjectId(job.projectId)
-    const repository = record ? ownerRepository(record) : undefined
-    if (!record) return false
+  const prepareCompletedHeadlessWorktree = async (record: AgentWorktreeRecord, pinnedCommit?: string): Promise<string> => {
+    if (!pinnedCommit) await context.namedTasks?.waitForProject(record.projectId)
+    const commit = pinnedCommit ?? await worktreeAutomation.snapshot(record)
+    await headlessRecovery.markCompleted(record.projectId, commit)
+    await worktreeAutomation.pinDelivery(record, commit)
+    return commit
+  }
+  const publishCompletedHeadlessWorktree = (record: AgentWorktreeRecord, repository: string, commit: string): void => {
+    void worktreeAutomation.publish(record, repository, commit)
+      .then(() => headlessRecovery.clearCompleted(record.projectId, commit))
+      .catch((error) => {
+        diagnostic(`[workbench-service] automatic worktree delivery: ${errorMessage(error)}`)
+        return headlessRecovery.recordRestartFailure(record.id, error)
+      })
+  }
+  const settleCompletedHeadlessWorktree = async (projectId: string): Promise<void> => {
+    const record = await agentWorktrees.findByProjectId(projectId)
+    if (!record) {
+      await headlessRecovery.clearProject(projectId)
+      return
+    }
+    const repository = ownerRepository(record)
     if (!repository) throw new Error('The owner project for this completed worktree is unavailable')
-    await context.namedTasks?.waitForProject(job.projectId)
-    await worktreeAutomation.deliver(record, repository)
-    return true
+    await headlessRecovery.markCompleted(projectId)
+    const commit = await prepareCompletedHeadlessWorktree(record)
+    publishCompletedHeadlessWorktree(record, repository, commit)
   }
   const settlingWorktreeProjects = new Map<string, Promise<void>>()
   const startingWorktreeProjects = new Set<string>()
@@ -1116,12 +1321,12 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     maxActiveJobs: () => store.getSettings().headlessMaxActiveJobs,
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => id === 'grok-build' ? grokBuild.requireReady() : codingPlugins.requireReady(id),
-    startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable) => {
+    startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable, codexReasoningEffort, role) => {
       return coding.send(
         { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
         onAdmitted,
         executable,
-        { environment, role: environment ? 'bot' : undefined,
+        { environment, role, codexReasoningEffort,
           ...(pluginId === 'pi' ? { run: runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
             await grokBuild.requireReady()
             return grokBuild.provider.run(turn)
@@ -1133,12 +1338,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     steerCoding: (id, prompt) => coding.steer(id, prompt),
     startOmp: (cwd, prompt, images, model, resume, environment, onReady) => ompHeadless.start(cwd, prompt, images, model, resume, environment, onReady),
     cancelOmp: (runtimeId) => ompHeadless.cancel(runtimeId),
-    steerOmp: (runtimeId, prompt) => ompHeadless.steer(runtimeId, prompt),
+    steerOmp: (runtimeId, prompt, images) => ompHeadless.steer(runtimeId, prompt, images),
     resolveBotConversation: (pluginId, resume, cwd) => botConversations.find(pluginId, resume, cwd),
     resolveBotConversationId: (pluginId, conversationId, cwd) => botConversations.findConversation(pluginId, conversationId, cwd),
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),
-    prepareBot: async (cwd, projectId, conversationId) => {
-      const bot = await context.botControl?.prepare(cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId))
+    offerBotInput: (id, inputId, text) => context.botControl?.offerInput(id, inputId, text) ?? false,
+    prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary) => {
+      const bot = await context.botControl?.prepare(cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, dispatchSummary)
       if (!bot) throw new Error('Bot control service is unavailable')
       return {
         id: bot.id,
@@ -1146,18 +1352,35 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         systemPrompt: BOT_SYSTEM_PROMPT,
       }
     },
+    prepareFollowUp: async (cwd, projectId, conversationId, inputHandled) => {
+      const inbox = await context.botControl?.prepare(
+        cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, undefined, { inputsOnly: true },
+      )
+      if (!inbox) throw new Error('Headless follow-up input is unavailable')
+      return {
+        id: inbox.id,
+        environment: { ...inbox.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
+        systemPrompt: FOLLOW_UP_SYSTEM_PROMPT,
+      }
+    },
     closeBot: (id) => context.botControl?.close(id) ?? Promise.resolve(),
+    diagnostic: (message) => diagnostic(message),
     publish: (job: HeadlessJob) => {
+      if (job.status === 'idle' && job.role === 'bot' && job.projectId) {
+        const projectId = job.projectId
+        const settling = headlessRecovery.clearProject(projectId)
+          .catch((error) => diagnostic(`[workbench-service] clear idle Bot checkpoint: ${errorMessage(error)}`))
+          .finally(() => { settlingWorktreeProjects.delete(projectId) })
+        settlingWorktreeProjects.set(projectId, settling)
+      }
       emit({ event: 'headless:event', payload: job })
       if (job.status === 'running' && job.projectId && job.resume) {
         void headlessRecovery.updateResume(job.projectId, job.resume)
           .catch((error) => diagnostic(`[workbench-service] checkpoint headless resume: ${errorMessage(error)}`))
       }
-      if (job.status === 'completed' && job.projectId) {
+      if (job.status === 'completed' && job.role !== 'bot' && job.projectId) {
         const projectId = job.projectId
-        const settling = headlessRecovery.markCompleted(projectId)
-          .then(() => deliverCompletedHeadlessWorktree(job))
-          .then((delivered) => delivered ? headlessRecovery.clearProject(projectId) : undefined)
+        const settling = settleCompletedHeadlessWorktree(projectId)
           .catch((error) => diagnostic(`[workbench-service] automatic worktree delivery: ${errorMessage(error)}`))
           .finally(() => { settlingWorktreeProjects.delete(projectId) })
         settlingWorktreeProjects.set(projectId, settling)
@@ -1182,7 +1405,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 30_000)
   worktreeRetryTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, coding, codingCliHistory, launchLedger, codingPlugins, ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, plugins: new PluginService(
+    () => discovery.executable('omp') ?? null,
+    (path) => authorizedCwd(context, path),
+  ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
@@ -1231,6 +1457,12 @@ async function main(): Promise<void> {
     throw new Error('Usage: workbench-service <absolute appDataPath> <absolute resourceRoot> [--smoke]')
   }
   const context = await createContext(appDataPath, resourceRoot, mode !== undefined, mode === '--live-cli-ui')
+  void autoStartGateway({
+    smoke: context.smoke,
+    gateway: context.gateway,
+    agents: context.gatewayAgents,
+    onError: (message) => diagnostic('[workbench-service] gateway auto-start: ' + message),
+  })
   const onLaunch: CodingCliLaunchObserver = async (launch) => { await context.launchLedger.record(launch) }
   const codexRunnerOptions = () => ({
     onLaunch,
@@ -1243,16 +1475,16 @@ async function main(): Promise<void> {
     maxStderrBytes: () => codingCliResourceLimits().cliDiagnosticRetentionMiB * 1024 * 1024,
     maxConnections: () => codingCliResourceLimits().claudeMaxConnections,
   })
-  const nestedTaskPrompt = (prompt: string): string => `${prompt}
+  const nestedTaskPrompt = (prompt: string, recoveryId?: string): string => `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}
 
-You may delegate bounded implementation or verification work through your temporary AIO Bot capability. Start an OMP, Claude Code, Codex, or Grok Build child task by piping its full UTF-8 prompt to:
-& $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-start <task-name> <omp|claude|codex|grok-build> --stdin --json
+You may delegate bounded implementation or verification work through your temporary AIO Bot capability. Start an OMP, Claude Code, Codex, Grok Build, or PI child task by piping its full UTF-8 prompt to:
+& $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-start <task-name> <omp|claude|codex|grok-build|pi> --stdin --json
 In Bash, invoke "$AIO_BOT_NODE" "$AIO_BOT_CLI" with the same arguments.
 After context compaction or a restart, use task-list --json to find your existing children. Continue the intended child with task-continue <task-name> --stdin --json. Check its returned status before using its result. Your credential is scoped to your children and expires when this turn ends.`
-  const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build'): NamedBotTaskRunner => async (turn) => {
+  const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build' | 'pi'): NamedBotTaskRunner => async (turn) => {
     const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
     const environment = { ...turn.environment }
-    const prompt = nestedTaskPrompt(turn.prompt)
+    const prompt = nestedTaskPrompt(turn.prompt, turn.recoveryId)
     if (agent === 'grok-build') {
       await context.grokBuild.requireReady()
       const result = await context.grokBuild.provider.run({
@@ -1264,6 +1496,13 @@ After context compaction or a restart, use task-list --json to find your existin
       return { text: result.text, resume: result.nativeId }
     }
     const executable = await context.codingPlugins.requireReady(agent)
+    if (agent === 'pi') {
+      const result = await runPi({
+        executable, cwd: workspace, prompt, model: turn.model, nativeId: turn.resume,
+        role: 'bot', signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta: () => undefined,
+      })
+      return { text: result.text, resume: result.nativeId }
+    }
     const runner = agent === 'codex'
       ? (await import('./cli-plugins/codex/coding')).createCodexRunner(codexRunnerOptions())
       : (await import('./cli-plugins/claude/coding')).createClaudeRunner(claudeRunnerOptions())
@@ -1284,7 +1523,7 @@ After context compaction or a restart, use task-list --json to find your existin
       const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
       turn.signal.throwIfAborted()
       const receipt = await context.ompHeadless.start(
-        workspace, nestedTaskPrompt(turn.prompt), undefined, turn.model, turn.resume, turn.environment,
+        workspace, nestedTaskPrompt(turn.prompt, turn.recoveryId), undefined, turn.model, turn.resume, turn.environment,
         (runtime) => { if (runtime.sessionFile) turn.onResume(runtime.sessionFile) },
       )
       if (receipt.runtime.sessionFile) turn.onResume(receipt.runtime.sessionFile)
@@ -1302,25 +1541,32 @@ After context compaction or a restart, use task-list --json to find your existin
     claude: namedTaskRunner('claude'),
     codex: namedTaskRunner('codex'),
     'grok-build': namedTaskRunner('grok-build'),
+    pi: namedTaskRunner('pi'),
   }, (cwd, projectId) => resolveNamedBotWorkspaceIdentity(cwd, projectId, {
     authorize: (path, grant) => authorizedCwd(context, path, grant),
     findManaged: (grant) => context.agentWorktrees.findByProjectId(grant),
-  }))
-  context.namedTasks = namedTasks
-  context.botControl = new BotControlService({
-    create: async (options) => {
-      const receipt = await createAgentTerminal(context, {
-        ...options, purpose: 'worker',
-        environment: { ...options.environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
-      })
-      emit({ event: 'bot:terminal-created', payload: { ...receipt, agent: options.agent, cwd: options.cwd, projectId: options.projectId } })
-      return receipt
+  }), {
+    onResultsChanged: () => emit({ event: 'headless:bot-results-changed', payload: null }),
+    reconcile: (input) => reconcileNamedBotNativeHistory({
+      agent: input.agent,
+      cwd: input.cwd,
+      resume: input.resume,
+      prompt: nestedTaskPrompt(input.prompt, input.recoveryId),
+      startedAt: input.startedAt,
+    }),
+    restoreEnvironment: async (task) => {
+      await context.botControl!.start()
+      return context.botControl!.restoreNamedTaskEnvironment(task)
     },
-    submit: async (terminalId, data) => (await terminalService(context)).submitTask(terminalOwner, terminalId, data),
-    kill: (terminalId) => terminalService(context).then((service) => service.kill(terminalOwner, terminalId)),
-  }, {
+  })
+  context.namedTasks = namedTasks
+  context.botControl = new BotControlService(undefined, {
     directory: resolve(appDataPath, 'bot-task-queues-v1'),
     namedTasks,
+    catalog: {
+      listAgents: () => dispatchAgents(context),
+      listModels: (agent, cwd, projectId) => dispatchModels(context, agent, cwd, projectId),
+    },
     createWorkspace: (cwd) => context.agentWorktrees.create(cwd, { kind: 'terminal', agent: 'omp' }),
     runCodex: async ({ cwd, projectId, prompt, model, environment, signal }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
@@ -1376,24 +1622,38 @@ After context compaction or a restart, use task-list --json to find your existin
     await context.codingPlugins.list()
     for (const pending of pendingTurns) {
       if (context.shuttingDown) return
+      const available = await stat(pending.cwd).then(() => true, () => false)
+      if (!available) {
+        await context.headlessRecovery.clearProject(pending.projectId)
+        diagnostic(`[workbench-service] drop stale headless checkpoint: ${pending.cwd}`)
+        continue
+      }
       // A background Bot may already have dispatched children or edited files.
       // Resume it on the next explicit user turn with its existing binding.
       if (pending.role === 'bot' && !pending.completed) continue
       const record = await context.agentWorktrees.findByProjectId(pending.projectId)
       if (!record || record.id !== pending.worktreeId || resolve(record.cwd) !== resolve(pending.cwd)) {
-        await context.headlessRecovery.recordRestartFailure(pending.worktreeId, new Error('Managed worktree is unavailable after restart'))
+        await context.headlessRecovery.clearProject(pending.projectId)
+        diagnostic(`[workbench-service] drop headless checkpoint without its worktree: ${pending.cwd}`)
         continue
       }
       try {
         if (pending.completed) {
           const repository = context.store.getProjects().find(({ id }) => id === record.ownerProjectId)?.primaryFolder
           if (!repository) throw new Error('Worktree owner project is unavailable after restart')
-          await context.worktreeAutomation.deliver(record, repository)
-          await context.headlessRecovery.clearProject(pending.projectId)
+          let commit: string | undefined
+          const settling = prepareCompletedHeadlessWorktree(record, pending.deliveryCommit)
+            .then((prepared) => { commit = prepared })
+          context.settlingWorktreeProjects.set(pending.projectId, settling)
+          try { await settling } finally {
+            if (context.settlingWorktreeProjects.get(pending.projectId) === settling) context.settlingWorktreeProjects.delete(pending.projectId)
+          }
+          if (commit) publishCompletedHeadlessWorktree(record, repository, commit)
         } else {
           const options = {
             pluginId: pending.pluginId, projectId: pending.projectId, cwd: pending.cwd,
-            prompt: pending.prompt, model: pending.model, images: pending.images, resume: pending.resume, role: pending.role,
+            prompt: pending.prompt, model: pending.model, codexReasoningEffort: pending.codexReasoningEffort,
+            images: pending.images, resume: pending.resume, role: pending.role,
             botConversationId: pending.botConversationId,
           }
           context.recoveringHeadlessProjects.add(pending.projectId)
@@ -1416,15 +1676,22 @@ After context compaction or a restart, use task-list --json to find your existin
     }
   }
   emit({ event: 'workbench:ready', payload: { smoke: context.smoke, harnesses: context.discovery.snapshot() } })
-  const recovery = recoverHeadless().catch((error) => diagnostic(`[workbench-service] background recovery: ${errorMessage(error)}`))
+  const recovery = Promise.allSettled([
+    recoverHeadless(),
+    context.namedTasks.recoverInterrupted(),
+  ]).then((results) => {
+    for (const result of results) if (result.status === 'rejected') {
+      diagnostic(`[workbench-service] background recovery: ${errorMessage(result.reason)}`)
+    }
+  })
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let queue = Promise.resolve()
   const backgroundReplies = new Set<Promise<void>>()
-  const backgroundReads = new Set([
-    'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read',
+  const backgroundRequests = new Set([
+    'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read', 'plugins:list', 'plugins:refresh', 'plugins:read-skill-document',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
-    'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
-    'headless:list-sessions', 'headless:read-session',
+    'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'gateway:trace', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',
+    'headless:list-sessions', 'headless:read-session', 'headless:list-bot-results', 'headless:list-codex-models', 'grok-build:list-models', 'terminal:switch-model',
   ])
   // Panel reads must not queue behind checkout or agent startup.
   const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory',
@@ -1437,14 +1704,17 @@ After context compaction or a restart, use task-list --json to find your existin
         (result) => emit({ id: request.id, result }),
         (error) => emit({ id: request.id, error: errorMessage(error) }),
       )
-      const startBackgroundRead = () => {
+      const startBackgroundRequest = () => {
         const pending = reply()
         backgroundReplies.add(pending)
         void pending.then(() => backgroundReplies.delete(pending), () => backgroundReplies.delete(pending))
       }
-      if (panelReads.has(request.channel)) startBackgroundRead()
-      else queue = queue.then(backgroundReads.has(request.channel) ? startBackgroundRead : reply)
-        .catch((error) => diagnostic('[workbench-service] ' + errorMessage(error)))
+      if (panelReads.has(request.channel)) startBackgroundRequest()
+      else queue = queue.then(() => {
+        const pendingTerminalSelection = request.channel === 'terminal:submit-task' && typeof request.args[0] === 'string'
+          && terminalModelSwitches.get(request.args[0])?.switching
+        return backgroundRequests.has(request.channel) || pendingTerminalSelection ? startBackgroundRequest() : reply()
+      }).catch((error) => diagnostic('[workbench-service] ' + errorMessage(error)))
     } catch (error) {
       diagnostic('[workbench-service] ' + errorMessage(error))
     }
@@ -1481,7 +1751,7 @@ After context compaction or a restart, use task-list --json to find your existin
   context.terminalWorktreeDelivery.stop()
   await context.botControl?.stop()
   activeBotControl = undefined
-  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.initialDiscovery, ...backgroundReplies])
+  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.gateway.dispose(), context.initialDiscovery, ...backgroundReplies])
   await context.grokBuild.provider.close()
   await recovery
   await context.headlessRecovery.flush()

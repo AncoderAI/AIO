@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
@@ -41,7 +41,22 @@ interface ActiveTurn {
   resultText?: string
   resultError: string
   resultFailed: boolean
-  pendingResults: number
+  /** Root turns whose result has not arrived yet. */
+  outstandingTurns: number
+  /**
+   * Accepted appended inputs that have not been assigned to a turn yet.
+   * Claude Code may coalesce several of them into one follow-up turn, so they
+   * must not each demand a separate result.
+   */
+  queuedSteers: number
+  /**
+   * Root tool calls that have not produced a tool result yet. Claude Code's
+   * stream-json reader drops user frames that arrive while one of these is
+   * executing, so appended inputs must wait until the root result.
+   */
+  pendingTools: Set<string>
+  /** Appended inputs held back while a root tool is running. */
+  bufferedSteers: string[]
   resolve(receipt: CodingReceipt): void
   reject(error: Error): void
 }
@@ -62,7 +77,38 @@ function validateTurn(turn: CodingTurn): void {
   }
 }
 
-async function commandArgs(turn: CodingTurn): Promise<string[]> {
+function claudeSettingsPath(): string | undefined {
+  const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
+  return isAbsolute(configDir) ? join(configDir, 'settings.json') : undefined
+}
+
+/**
+ * Bots must not run the user's hooks, but they still need the user's gateway
+ * environment. Merge the two into a private settings file for this child.
+ */
+async function botSettingsFile(): Promise<string | undefined> {
+  const settingsPath = claudeSettingsPath()
+  let settings: Record<string, unknown> = {}
+  if (settingsPath) {
+    try {
+      const parsed = JSON.parse(await readFile(settingsPath, 'utf8')) as unknown
+      if (isRecord(parsed)) settings = parsed
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+  if (!isRecord(settings.env) && Object.keys(settings).length === 0) return undefined
+  const path = join(tmpdir(), `aio-claude-bot-${randomUUID()}.json`)
+  await writeFile(path, JSON.stringify({ ...settings, hooks: {} }), { encoding: 'utf8', mode: 0o600 })
+  return path
+}
+
+interface ClaudeCommand {
+  args: string[]
+  settingsFile?: string
+}
+
+async function commandArgs(turn: CodingTurn): Promise<ClaudeCommand> {
   const { nativeId, model } = turn
   const bot = turn.role === 'bot'
   const tools = bot ? 'Read,Glob,Grep,Edit,Write,Bash,Agent,Skill' : 'Read,Glob,Grep,Edit,Write,Bash'
@@ -73,13 +119,16 @@ async function commandArgs(turn: CodingTurn): Promise<string[]> {
     '--tools', tools, '--allowedTools', tools,
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
   ]
-  if (bot) args.push('--forward-subagent-text', '--settings', '{"hooks":{}}')
-  else args.push('--safe-mode', '--disable-slash-commands')
-  if (model) args.push('--model', model)
-  if (!bot) {
-    const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
-    if (isAbsolute(configDir)) {
-      const settings = join(configDir, 'settings.json')
+  let settingsFile: string | undefined
+  if (bot) {
+    args.push('--forward-subagent-text')
+    settingsFile = await botSettingsFile()
+    if (settingsFile) args.push('--settings', settingsFile)
+    else args.push('--settings', '{"hooks":{}}')
+  } else {
+    args.push('--safe-mode', '--disable-slash-commands')
+    const settings = claudeSettingsPath()
+    if (settings) {
       try {
         if ((await stat(settings)).isFile()) args.push('--settings', settings)
       } catch (error) {
@@ -87,8 +136,9 @@ async function commandArgs(turn: CodingTurn): Promise<string[]> {
       }
     }
   }
+  if (model) args.push('--model', model)
   if (nativeId) args.push('--resume', nativeId)
-  return args
+  return { args, ...(settingsFile ? { settingsFile } : {}) }
 }
 
 function boundedError(value: string): string {
@@ -214,6 +264,7 @@ class ClaudeConnection {
     readonly cwd: string,
     readonly model: string | undefined,
     private readonly child: ChildProcessWithoutNullStreams,
+    private readonly settingsFile?: string,
   ) {
     child.stdout.on('data', (chunk: Buffer) => this.read(chunk))
     child.stderr.on('data', (chunk: Buffer) => {
@@ -223,16 +274,20 @@ class ClaudeConnection {
     child.once('error', (error) => this.fail(error))
     child.once('close', (code, signal) => {
       this.closed = true
+      if (this.settingsFile) void unlink(this.settingsFile).catch(() => undefined)
       this.fail(new Error('Claude Code exited (' + String(code ?? signal ?? 'unknown') + '): '
         + (boundedError(this.stderrTail.toString('utf8')) || 'no diagnostic output')))
     })
   }
 
   static async start(turn: CodingTurn, onLaunch?: CodingCliLaunchObserver): Promise<ClaudeConnection> {
-    const args = await commandArgs(turn)
-    if (turn.signal.aborted) throw abortError()
+    const command = await commandArgs(turn)
+    if (turn.signal.aborted) {
+      if (command.settingsFile) await unlink(command.settingsFile).catch(() => undefined)
+      throw abortError()
+    }
     turn.onProgress?.('connecting')
-    const child = spawn(turn.executable, args, {
+    const child = spawn(turn.executable, command.args, {
       cwd: turn.cwd, env: safeChildEnvironment(turn.environment), shell: false, stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, detached: process.platform !== 'win32',
     })
@@ -241,8 +296,11 @@ class ClaudeConnection {
       const onError = (error: Error): void => { child.removeListener('spawn', onSpawn); reject(error) }
       child.once('spawn', onSpawn)
       child.once('error', onError)
+    }).catch(async (error) => {
+      if (command.settingsFile) await unlink(command.settingsFile).catch(() => undefined)
+      throw error
     })
-    const connection = new ClaudeConnection(turn.executable, turn.cwd, turn.model, child)
+    const connection = new ClaudeConnection(turn.executable, turn.cwd, turn.model, child, command.settingsFile)
     try {
       await onLaunch?.({ agent: 'claude', cwd: turn.cwd })
       return connection
@@ -275,7 +333,8 @@ class ClaudeConnection {
     turn.onProgress?.('waiting')
     const completion = new Promise<CodingReceipt>((resolveReceipt, reject) => {
       this.current = {
-        turn, output: new ClaudeText(turn.onDelta), tools: new Map(), resultError: '', resultFailed: false, pendingResults: 1,
+        turn, output: new ClaudeText(turn.onDelta), tools: new Map(), resultError: '', resultFailed: false,
+        outstandingTurns: 1, queuedSteers: 0, pendingTools: new Set(), bufferedSteers: [],
         resolve: resolveReceipt, reject,
       }
     })
@@ -299,7 +358,20 @@ class ClaudeConnection {
     const active = this.current
     const prompt = text.trim()
     if (!active || !prompt || !this.alive) return Promise.resolve(false)
-    active.pendingResults += 1
+    active.queuedSteers += 1
+    // The CLI may already be idle between turns when an appended input lands.
+    if (active.outstandingTurns <= 0) active.outstandingTurns = 1
+    // While a root tool runs, the stream-json reader silently drops user
+    // frames. Hold the input and write it immediately after the root result,
+    // which starts the same coalesced follow-up turn the caller expects.
+    if (active.pendingTools.size > 0) {
+      active.bufferedSteers.push(prompt)
+      return Promise.resolve(true)
+    }
+    return this.writeSteer(active, prompt)
+  }
+
+  private writeSteer(active: ActiveTurn, prompt: string): Promise<boolean> {
     const frame = {
       type: 'user', uuid: randomUUID(), session_id: this._sessionId ?? active.turn.nativeId ?? '',
       parent_tool_use_id: null,
@@ -308,7 +380,7 @@ class ClaudeConnection {
     return new Promise((resolveWrite) => {
       this.child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => {
         if (!error) return resolveWrite(true)
-        active.pendingResults -= 1
+        active.queuedSteers = Math.max(0, active.queuedSteers - 1)
         this.fail(error)
         resolveWrite(false)
       })
@@ -376,16 +448,46 @@ class ClaudeConnection {
     if (message.type === 'assistant') {
       active.output.snapshot(typeof message.uuid === 'string' ? message.uuid : undefined, textBlocks(message))
     }
-    if (message.type === 'assistant' || message.type === 'user') this.publishTools(active, message)
+    if (message.type === 'assistant' || message.type === 'user') {
+      this.trackTools(active, message)
+      this.publishTools(active, message)
+    }
     if (message.type !== 'result') return
     active.resultFailed = message.is_error === true || message.subtype !== 'success'
     active.resultText = typeof message.result === 'string' ? message.result : ''
     if (Array.isArray(message.errors)) {
       active.resultError = boundedError(message.errors.find((value): value is string => typeof value === 'string') ?? '')
     }
-    active.pendingResults -= 1
-    if (active.pendingResults > 0 && !active.resultFailed) return
+    active.outstandingTurns -= 1
+    if (active.resultFailed) {
+      this.complete(active)
+      return
+    }
+    if (active.outstandingTurns > 0) return
+    // Any appended inputs accepted before this result belong to one coalesced
+    // follow-up turn, no matter how many stdin frames the caller wrote.
+    if (active.queuedSteers > 0) {
+      const buffered = active.bufferedSteers.splice(0)
+      active.queuedSteers = 0
+      active.outstandingTurns = 1
+      // Writing right after the root result starts a fresh turn, which is the
+      // only safe delivery point for inputs accepted during a tool call.
+      for (const text of buffered) void this.writeSteer(active, text)
+      return
+    }
     this.complete(active)
+  }
+
+  private trackTools(active: ActiveTurn, message: ClaudeMessage): void {
+    if (!Array.isArray(message.message?.content)) return
+    for (const block of message.message.content) {
+      if (!isRecord(block)) continue
+      if (message.type === 'assistant' && block.type === 'tool_use' && typeof block.id === 'string') {
+        active.pendingTools.add(block.id)
+      } else if (message.type === 'user' && block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+        active.pendingTools.delete(block.tool_use_id)
+      }
+    }
   }
 
   private publishTools(active: ActiveTurn, message: ClaudeMessage): void {

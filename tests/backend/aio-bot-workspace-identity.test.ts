@@ -21,7 +21,7 @@ function runner(): NamedBotTaskRunner {
 
 function runners() {
   const run = runner()
-  return { omp: run, claude: run, codex: run, 'grok-build': run }
+  return { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
 }
 
 describe('named Bot workspace identity', () => {
@@ -87,7 +87,7 @@ describe('named Bot workspace identity', () => {
       return { resume: turn.resume ?? `native-${turn.prompt}`, text: 'done' }
     }
     service = new NamedBotTaskService(join(root, 'tasks.json'), {
-      omp: run, claude: run, codex: run, 'grok-build': run,
+      omp: run, claude: run, codex: run, pi: run, 'grok-build': run,
     }, resolver)
     await service.start('owner', workspace, 'project', {
       task: 'parent', agent: 'claude', prompt: 'parent', environment: {},

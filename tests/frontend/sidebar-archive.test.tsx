@@ -62,9 +62,9 @@ describe('sidebar project context menu', () => {
     })
 
     const update = container.querySelector('.sidebar__footer .sidebar-update')
-    const settings = container.querySelector('.sidebar__footer button[title="Settings"]')
+    const skills = container.querySelector('.sidebar__footer button[title="Skills"]')
     expect(update).not.toBeNull()
-    expect(update?.parentElement).toBe(settings?.parentElement)
+    expect(update?.parentElement).toBe(skills?.parentElement)
     expect(update?.getAttribute('title')).toBe('Download and restart AIO 0.2.0')
     expect(update?.querySelector('.lucide-download')).not.toBeNull()
     await press(update!)
@@ -77,7 +77,7 @@ describe('sidebar project context menu', () => {
     expect(onUpdateAction).toHaveBeenCalledOnce()
   })
 
-  it('hides the update control next to Settings when no update is available', async () => {
+  it('hides the update control when no update is available', async () => {
     const onUpdateAction = vi.fn()
     await act(async () => {
       root.render(
@@ -90,8 +90,6 @@ describe('sidebar project context menu', () => {
     })
 
     const update = container.querySelector('.sidebar__footer .sidebar-update')
-    const settings = container.querySelector('.sidebar__footer button[title="Settings"]')
-    expect(settings).not.toBeNull()
     expect(update).toBeNull()
     expect(onUpdateAction).not.toHaveBeenCalled()
   })

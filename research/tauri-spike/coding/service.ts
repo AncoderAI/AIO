@@ -57,7 +57,7 @@ interface PendingActivity {
 }
 
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
-export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot'; run?: CodingRunner }
+export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot'; run?: CodingRunner; codexReasoningEffort?: string }
 export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
 function isProvider(value: unknown): value is CodingSessionProvider {
@@ -277,7 +277,7 @@ export class CodingCliService {
       pluginId: session.provider,
       ...(session.role ? { role: session.role } : {}),
       ...(session.role === 'bot' && aioBotConversationId(prompt) ? { botConversationId: aioBotConversationId(prompt) } : {}),
-      title: summarizeCodingTask(session.role === 'bot' ? visibleHeadlessPrompt(prompt) : prompt) || 'Conversation',
+      title: summarizeCodingTask(visibleHeadlessPrompt(prompt)) || 'Conversation',
       updatedAt: session.updatedAt ?? this.historyFileUpdatedAt,
       ...(session.nativeId ? { resume: session.id } : {}),
     }
@@ -299,7 +299,7 @@ export class CodingCliService {
       ...this.historySummary(projectId, session),
       ...paginateHeadlessMessages(session.messages.map(({ role, text, timestamp, durationMs, activities }) => ({
         role,
-        text: session.role === 'bot' && role === 'user' ? visibleHeadlessPrompt(text) : text,
+        text: role === 'user' ? visibleHeadlessPrompt(text) : text,
         ...(timestamp !== undefined ? { timestamp } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(activities?.length ? { activities: activities.map((activity) => ({ ...activity })) } : {}),
@@ -449,6 +449,7 @@ export class CodingCliService {
           // The final save retries a failed checkpoint and records the turn outcome.
           if (rememberNativeId(nativeId)) void this.persist().catch(() => undefined)
         },
+        codexReasoningEffort: trusted?.codexReasoningEffort,
         onSteerReady: (send) => { if (turn) turn.steer = send },
         onProgress: (phase) => {
           if (signal.aborted || session.progress === phase) return

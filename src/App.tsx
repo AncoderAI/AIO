@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
-import { GitBranch, PanelLeft } from 'lucide-react'
+import { GitBranch, Network, PanelLeft, Settings } from 'lucide-react'
 import { Sidebar } from '@/components/Sidebar'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
@@ -14,6 +14,7 @@ import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '@/compo
 import { HeadlessBotWorkspace } from '@/components/HeadlessBotWorkspace'
 import './styles/dual-workspace-integration.css'
 import { BotSelector, type BotChoice } from '@/components/BotSelector'
+import { GatewayModelSelector } from '@/components/GatewayModelSelector'
 import { LongRunSummary } from '@/components/LongRunSummary'
 import { LongRunPanel } from '@/components/LongRunPanel'
 import { NightTaskList } from '@/components/NightTaskList'
@@ -40,6 +41,7 @@ import { useBootstrap } from '@/hooks/useBootstrap'
 import { useBrowserAnnotations } from '@/hooks/useBrowserAnnotations'
 import { useDualWorkspaceLayout } from '@/hooks/useDualWorkspaceLayout'
 import { useExtensionUi } from '@/hooks/useExtensionUi'
+import { useGatewayAgentModels } from '@/hooks/useGatewayAgentModels'
 import { INSPECTOR_DEFAULT, INSPECTOR_MIN, TERMINAL_DEFAULT, TERMINAL_MIN, usePanelLayout } from '@/hooks/usePanelLayout'
 import { usePluginSkills } from '@/hooks/usePluginSkills'
 import { useProviderCatalog } from '@/hooks/useProviderCatalog'
@@ -48,7 +50,7 @@ import { useStableCallback } from '@/hooks/useStableCallback'
 import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
-import { HARNESS_IDS, type AgentWorktreeRecord, type CodingCliPluginAction, type CodingCliPluginStatus, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HeadlessSessionSummary, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import { HARNESS_IDS, type AgentWorktreeRecord, type CodingCliPluginAction, type CodingCliPluginStatus, type GatewayAgentId, type HeadlessProvider, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HeadlessSessionSummary, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -65,6 +67,7 @@ const CodingCliPluginsSettings = lazy(() => import('@/components/CodingCliPlugin
 const PluginsPage = lazy(() => import('@/pages/PluginsPage').then((module) => ({ default: module.PluginsPage })))
 const SkillsPage = lazy(() => import('@/pages/SkillsPage').then((module) => ({ default: module.SkillsPage })))
 const OnboardingWizard = lazy(() => import('@/components/onboarding/OnboardingWizard').then((module) => ({ default: module.OnboardingWizard })))
+const GatewaySettings = lazy(() => import('@/pages/settings/GatewaySettings').then((module) => ({ default: module.GatewaySettings })))
 const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((module) => ({ default: module.SettingsPage })))
 
 const hasBridge = () => typeof window !== 'undefined' && typeof window.prime !== 'undefined'
@@ -105,12 +108,14 @@ const HARNESS_PROVIDER_DOCS: Record<HarnessId, string> = {
   omp: 'https://github.com/can1357/oh-my-pi/blob/main/docs/providers.md',
 }
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string
+const UTILITY_VIEWS = new Set<WorkspaceView>(['gateway', 'settings'])
 const LOADING_VIEW_LABEL_KEYS: Partial<Record<WorkspaceView, MessageKey>> = {
   projects: 'nav.projects',
   activity: 'nav.activity',
   plugins: 'nav.capabilities',
   skills: 'nav.skills',
   settings: 'nav.settings',
+  gateway: 'gateway.title',
 }
 const LoadingPanel = ({ label }: { label: string }) => {
   const { t } = useI18n()
@@ -130,10 +135,14 @@ const TerminalLoadingPanel = () => {
 interface ProjectTerminalGroup {
   initialLaunch: TerminalLaunch
   launches: TerminalLaunchRequest[]
-  activeAgent?: CodingChoice
+  activeAgent?: TerminalAgent
   activeRole?: 'bot'
   activeIsolated?: boolean
   activeTabId?: string
+  activeAgentGatewayRoute?: string
+  activeBotGatewayRoute?: string
+  activeCompanionAgent?: TerminalAgent
+  activeCompanionGatewayRoute?: string
 }
 
 interface TerminalLaunchContext {
@@ -151,10 +160,12 @@ const BOT_AGENT_LABELS: Record<Exclude<BotChoice, 'none'>, string> = {
   omp: 'OMP Bot',
   claude: 'Claude Code Bot',
   codex: 'Codex Bot',
+  pi: 'PI Bot',
 }
 
 export default function App() {
   const bridge = hasBridge() ? window.prime : null
+  const gatewayModels = useGatewayAgentModels(bridge)
   const initialProject = bridge ? undefined : SAMPLE_PROJECTS[0]
   const initialSession = bridge ? undefined : SAMPLE_SESSIONS[0]
   const [projects, setProjects] = useState<ProjectRecord[]>(() => bridge ? [] : SAMPLE_PROJECTS)
@@ -166,19 +177,25 @@ export default function App() {
   const [projectLibrary, setProjectLibrary] = useState<ProjectRecord[]>([])
   const [pageHistory, setPageHistory] = useState<Exclude<WorkspaceView, 'session'>[]>([])
   const view: WorkspaceView = pageHistory.at(-1) ?? 'session'
+  const sidebarHiddenForPage = UTILITY_VIEWS.has(view)
   const [gitGraphOpen, setGitGraphOpen] = useState(false)
   const [gitGraphMounted, setGitGraphMounted] = useState(false)
   const gitGraphVisible = gitGraphOpen && view === 'session'
   const setView = useCallback((nextView: WorkspaceView) => {
     setPageHistory((history) => {
       if (nextView === 'session') return history.length ? [] : history
-      return history.at(-1) === nextView ? history : [...history, nextView]
+      const currentView = history.at(-1) ?? 'session'
+      if (currentView === nextView) return history
+      if (UTILITY_VIEWS.has(currentView) && UTILITY_VIEWS.has(nextView)) {
+        return [...history.slice(0, -1), nextView]
+      }
+      return [...history, nextView]
     })
   }, [])
   const closePage = useCallback(() => setPageHistory((history) => history.slice(0, -1)), [])
   const [codingChoice, setCodingChoice] = useState<CodingChoice>('omp')
-  const [terminalChoice, setTerminalChoice] = useState<CodingChoice>('omp')
-  const [terminalSelectionDraft, setTerminalSelectionDraft] = useState<{ projectKey: string; agent: CodingChoice; role?: 'bot'; launch?: Promise<TerminalTaskTarget> }>()
+  const [terminalChoice, setTerminalChoice] = useState<TerminalAgent>('omp')
+  const [terminalSelectionDraft, setTerminalSelectionDraft] = useState<{ projectKey: string; agent: TerminalAgent; role?: 'bot'; launch?: Promise<TerminalTaskTarget> }>()
   const [dualWorkspaceLayout, setDualWorkspaceLayout] = useDualWorkspaceLayout()
   const terminalPaneCollapsed = dualWorkspaceLayout === 'terminal-collapsed'
   const headlessPaneCollapsed = dualWorkspaceLayout === 'bot-collapsed'
@@ -455,6 +472,7 @@ export default function App() {
     }, 120)
   }, [cancelSidebarHide, hideAutomaticSidebar])
   const revealAutomaticSidebar = () => {
+    if (sidebarHiddenForPage) return
     cancelSidebarHide()
     setSidebarVisibility((current) => current === 'hidden' ? 'automatic' : current)
   }
@@ -463,7 +481,8 @@ export default function App() {
   const inspectorManualRef = useRef(false)
   const inspectorHideTimerRef = useRef<number | undefined>(undefined)
   const sidebarPinned = autoHidePanels && view !== 'session'
-  const sidebarVisible = autoHidePanels ? sidebarPinned || sidebarVisibility !== 'hidden' : settingsState.sidebarOpen && !layout.sidebarSuppressed
+  const sidebarLocked = sidebarPinned || sidebarHiddenForPage
+  const sidebarVisible = !sidebarHiddenForPage && (autoHidePanels ? sidebarPinned || sidebarVisibility !== 'hidden' : settingsState.sidebarOpen && !layout.sidebarSuppressed)
   const inspectorVisible = view === 'session' && !gitGraphVisible && (autoHidePanels ? inspectorRevealed : settingsState.inspectorOpen && !layout.inspectorSuppressed)
   const handlePanelBlur = (event: ReactFocusEvent, panel: 'sidebar' | 'inspector') => {
     if (!autoHidePanels) return
@@ -572,6 +591,9 @@ export default function App() {
   }, [activeSessionStatus, locallyOwnedActiveSession, refreshGit])
   const agentBrowser = useAgentBrowserTabs({ bridge, reportError })
   const terminalDrawerRef = useRef<TerminalDrawerHandle>(null)
+  const gatewaySelections = useRef(new Map<GatewayAgentId, Promise<string>>())
+  const [pendingTerminalModels, setPendingTerminalModels] = useState<Record<string, string>>({})
+  const terminalModelRequests = useRef(new Map<string, Promise<void>>())
   const terminalOwnsKeyboard = useRef(false)
   useEffect(() => {
     if (!terminalVisible) terminalOwnsKeyboard.current = false
@@ -580,9 +602,13 @@ export default function App() {
   const terminalSelection = terminalOpen && projectTerminalSelection?.key === terminalProjectKey ? projectTerminalSelection?.value : undefined
   const terminalAgent = activeTerminalGroup?.activeAgent
   const selectedTerminalDraft = terminalSelectionDraft?.projectKey === terminalProjectKey ? terminalSelectionDraft : undefined
-  const workspaceTerminalAgent = selectedTerminalDraft?.agent ?? terminalAgent ?? terminalChoice
   const workspaceTerminalRole = selectedTerminalDraft ? selectedTerminalDraft.role : activeTerminalGroup?.activeRole
-  const workspaceTerminalBot = workspaceTerminalRole === 'bot' ? workspaceTerminalAgent : 'none'
+  const workspaceTerminalAgent = workspaceTerminalRole === 'bot'
+    ? selectedTerminalDraft ? terminalChoice : activeTerminalGroup?.activeCompanionAgent ?? terminalChoice
+    : selectedTerminalDraft?.agent ?? terminalAgent ?? terminalChoice
+  const workspaceTerminalBot = workspaceTerminalRole === 'bot'
+    ? selectedTerminalDraft?.agent ?? terminalAgent ?? 'none'
+    : 'none'
   const [terminalWorktreeGeneration, setTerminalWorktreeGeneration] = useState<number>()
   const [selectedTerminalTab, setSelectedTerminalTab] = useState<{ projectKey: string; tabId: string }>()
   const terminalUseWorktree = !nonGitProject && terminalWorktreeGeneration === workspace.workspaceGeneration
@@ -638,10 +664,10 @@ export default function App() {
     clearSessionAttention, reportError, t,
   })
   const toggleSidebar = useCallback(() => {
-    if (sidebarPinned) return
+    if (sidebarLocked) return
     if (!autoHidePanels) { persistToggleSidebar(); return }
     setSidebarPinnedPreference(sidebarVisibility !== 'manual')
-  }, [autoHidePanels, persistToggleSidebar, setSidebarPinnedPreference, sidebarPinned, sidebarVisibility])
+  }, [autoHidePanels, persistToggleSidebar, setSidebarPinnedPreference, sidebarLocked, sidebarVisibility])
   const closeSidebar = useCallback(() => {
     if (sidebarPinned) return
     if (!autoHidePanels) {
@@ -850,7 +876,7 @@ export default function App() {
     const session = sessions.find((candidate) => candidate.filePath === filePath)
     if (session) void selectSession(session)
   }, [selectSession, sessions])
-  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', launchContext?: TerminalLaunchContext): Promise<TerminalLaunch | undefined> => {
+  const resolveTerminalLaunch = useCallback(async (ownerKey: string, agent?: TerminalAgent, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', launchContext?: TerminalLaunchContext): Promise<TerminalLaunch | undefined> => {
     const current = workspace.workspaceRef.current
     const ownerProject = launchContext?.ownerProject ?? current.project ?? activeProject
     const cwd = restore?.cwd ?? launchContext?.cwd ?? current.cwd ?? activeCwd
@@ -874,7 +900,7 @@ export default function App() {
       role,
     }
   }, [activeCwd, activeProject, activeTerminalSessionPath, codingSelectorAvailable, grantProject, reportError, settingsState.settings.terminalShell, workspace.workspaceGeneration, workspace.workspaceRef])
-  const openTerminal = useCallback(async (agent?: CodingChoice, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', connection?: Pick<TerminalLaunch, 'onConnect' | 'connectedTarget'>, launchContext?: TerminalLaunchContext) => {
+  const openTerminal = useCallback(async (agent?: TerminalAgent, fresh?: boolean, restore?: TerminalRestoreEntry, role?: 'bot', connection?: Pick<TerminalLaunch, 'onConnect' | 'connectedTarget'>, launchContext?: TerminalLaunchContext, companion?: Pick<TerminalLaunch, 'companionAgent' | 'companionGatewayRoute'>) => {
     if (agent && registry && !cliPlugins.some((plugin) => plugin.id === agent && plugin.ready)) {
       setView('plugins')
       return
@@ -892,7 +918,8 @@ export default function App() {
     try {
       const launch = await resolveTerminalLaunch(key, agent, fresh, restore, role, launchContext)
       if (!launch) return
-      const request = { id: crypto.randomUUID(), launch: connection ? { ...launch, ...connection } : launch }
+      const contextualLaunch = companion ? { ...launch, ...companion } : launch
+      const request = { id: crypto.randomUUID(), launch: connection ? { ...contextualLaunch, ...connection } : contextualLaunch }
       setProjectTerminals((current) => {
         const group = current[key]
         if (group && !agent && !fresh) return current
@@ -926,7 +953,7 @@ export default function App() {
       setProjectBots((current) => ({ ...current, [key]: 'none' }))
     }
   }, [botChoice, openTerminal, terminalProjectKey])
-  const createIsolatedTerminalContext = useCallback(async (agent: CodingChoice, role?: 'bot'): Promise<TerminalLaunchContext> => {
+  const createIsolatedTerminalContext = useCallback(async (agent: TerminalAgent, role?: 'bot'): Promise<TerminalLaunchContext> => {
     const selectedProject = workspace.workspaceRef.current.project ?? activeProject
     const createAgentWorktree = bridge?.projects.createAgentWorktree
     if (!selectedProject || !createAgentWorktree) throw new Error('Session worktree creation is unavailable')
@@ -941,7 +968,7 @@ export default function App() {
       throw error
     }
   }, [activeProject, bridge, grantProject, nonGitProject, workspace.workspaceRef])
-  const ensureWorkspaceAgent = (agent: CodingChoice, fresh = false, role?: 'bot') => {
+  const ensureWorkspaceAgent = (agent: TerminalAgent, fresh = false, role?: 'bot') => {
     if (!terminalProjectKey || !activeCwd) return Promise.reject(new Error(t('terminal.noProject')))
     const projectKey = terminalProjectKey
     const launchKey = `${projectKey}\0${activeCwd}\0${agent}\0${role ?? ''}\0${terminalUseWorktree}`
@@ -958,7 +985,12 @@ export default function App() {
         if (result instanceof Error) reject(result)
         else resolve(result)
       }
-      void openTerminal(agent, true, undefined, role, { onConnect, connectedTarget: ready }, launchContext).then((opened) => {
+      const companion = role === 'bot' ? {
+        companionAgent: workspaceTerminalAgent,
+        companionGatewayRoute: activeTerminalGroup?.activeAgentGatewayRoute
+          ?? ((workspaceTerminalAgent === 'omp' || workspaceTerminalAgent === 'claude') ? gatewayModels.wiring?.[workspaceTerminalAgent].model : undefined),
+      } : undefined
+      void openTerminal(agent, true, undefined, role, { onConnect, connectedTarget: ready }, launchContext, companion).then((opened) => {
         if (!opened) reject(new Error(t('terminal.agentNotReady')))
       }, reject)
     })).finally(() => {
@@ -967,11 +999,11 @@ export default function App() {
     pending.set(pendingKey, ready)
     return ready
   }
-  const selectWorkspaceTerminal = (agent: CodingChoice, role?: 'bot') => {
+  const selectWorkspaceTerminal = (agent: TerminalAgent, role?: 'bot') => {
     if (!terminalProjectKey) return
     setTerminalSelectionDraft({ projectKey: terminalProjectKey, agent, role })
   }
-  const selectTerminalChoice = (agent: CodingChoice) => {
+  const selectTerminalChoice = (agent: TerminalAgent) => {
     expandTerminalPane()
     if (!terminalProjectKey) return
     const launch = ensureWorkspaceAgent(agent)
@@ -1000,11 +1032,24 @@ export default function App() {
     const generation = workspace.workspaceRef.current.generation
     const selectedActiveTab = !selectedTerminalDraft && Boolean(terminalAgent)
       && selectedTerminalTab?.projectKey === terminalProjectKey && selectedTerminalTab?.tabId === activeTerminalGroup?.activeTabId
+    const targetAgent = workspaceTerminalRole === 'bot' && workspaceTerminalBot !== 'none' ? workspaceTerminalBot : workspaceTerminalAgent
     const existing = !selectedTerminalDraft && (selectedActiveTab || Boolean(activeTerminalGroup?.activeIsolated) === terminalUseWorktree)
-      ? terminalDrawerRef.current?.getActiveWorkspaceAgent(workspaceTerminalAgent, workspaceTerminalRole) : undefined
+      ? terminalDrawerRef.current?.getActiveWorkspaceAgent(targetAgent, workspaceTerminalRole) : undefined
     if (selectedActiveTab && !existing) throw new Error(t('terminal.agentNotReady'))
     const terminal = await (existing ?? selectedTerminalDraft?.launch
-      ?? ensureWorkspaceAgent(workspaceTerminalAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
+      ?? ensureWorkspaceAgent(targetAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
+    const tabId = existing ? activeTerminalGroup?.activeTabId : undefined
+    if (targetAgent === 'claude') await resolveGatewayRoute('claude')
+    let pending = tabId ? terminalModelRequests.current.get(tabId) : undefined
+    while (tabId && pending) {
+      try { await pending } catch (error) {
+        const latest = terminalModelRequests.current.get(tabId)
+        if (!latest || latest === pending) throw error
+      }
+      const latest = terminalModelRequests.current.get(tabId)
+      if (latest === pending) break
+      pending = latest
+    }
     if (workspace.workspaceRef.current.generation !== generation) throw new Error(t('terminal.agentNotReady'))
     setTerminalSelectionDraft((current) => current === selectedTerminalDraft ? undefined : current)
     await terminal.submit(prompt)
@@ -1175,8 +1220,10 @@ export default function App() {
       if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
       const worktree = worktrees.find((entry) => entry.cwd === restored.cwd)
       const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
-      if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
-      headlessTabsRef.current?.restoreSession(isolatedSession, workspace.workspaceRef.current.cwd ?? project.primaryFolder, project.id)
+      const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
+      const sourceCwd = inCurrentProject ? workspace.workspaceRef.current.cwd ?? project.primaryFolder : project.primaryFolder
+      if (!inCurrentProject) void selectProject(project)
+      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id)
       expandHeadlessPane()
       setGitGraphOpen(false)
       setView('session')
@@ -1253,6 +1300,7 @@ export default function App() {
     : view === 'plugins' && !ompReady ? <div className="page scroll-area"><div className="page-container">{cliSettings}</div></div>
     : view === 'plugins' ? <PluginsPage cliSettings={cliSettings} harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} activeProjectPath={activeProject?.primaryFolder} askUserEnabled={settingsState.settings.askUserEnabled} onSetAskUserEnabled={(enabled) => settingsState.updateSettings({ askUserEnabled: enabled })} browserEnabled={settingsState.settings.browserEnabled} onSetBrowserEnabled={(enabled) => settingsState.updateSettings({ browserEnabled: enabled })} onOpenExternal={openExternal} onRefresh={pluginSkills.refresh} onInstall={installSkill} onInstallExtension={installExtension} onConnectMcp={connectMcp} onSetMcpEnabled={setMcpEnabled} onMutateCapability={mutateCapability} />
     : view === 'skills' ? <SkillsPage harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} onRefresh={pluginSkills.refresh} onReveal={revealInFileManager} onReadDocument={(path) => bridge ? bridge.plugins.readSkillDocument(path, activeHarness) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} skillRun={liveSkillRun ?? undefined} onStartSkillRun={async (options: SkillRunStartOptions) => { if (!bridge) throw new Error(t('app.error.skillsDesktopOnly')); setLiveSkillRun(await bridge.skillRuns.start(options)) }} onStopSkillRun={async () => { if (!bridge) return; await bridge.skillRuns.stop() }} onContinueSkillRun={async (runId) => { if (!bridge) return; setLiveSkillRun(await bridge.skillRuns.continue(runId, 30 * 60_000)) }} onInstallSkillRun={async (runId, name) => { if (!bridge) return; await bridge.skillRuns.install(runId, name); await pluginSkills.refresh(); setToast('Skill installed to your personal library.') }} onReportSkillRun={(runId) => bridge ? bridge.skillRuns.report(runId) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} />
+    : view === 'gateway' ? <div className="settings-content__inner"><GatewaySettings bridge={bridge} plugins={cliPlugins} /></div>
     : view === 'settings' ? <SettingsPage cliSettings={cliSettings} showOmpSettings={!registry || cliPlugins.some((plugin) => plugin.id === 'omp' && plugin.installed && plugin.enabled)} initialSection={settingsSectionRequest.section} initialSectionRequestId={settingsSectionRequest.id} settings={settingsState.settings} meta={meta} providerCatalog={provider.catalog} onUpdate={settingsState.updateSettings} onRefreshHarnesses={refreshDetectedHarnesses} onRefreshProviders={() => provider.refresh(true)} onSetProviderEnabled={provider.setEnabled} onSetAllProvidersEnabled={provider.setAllEnabled} onSetAllProvidersDisabled={provider.setAllDisabled} onSetModelEnabled={provider.setModelEnabled} onResetBrowser={async () => {
         if (!bridge) throw new Error(t('app.error.browserDataDesktopOnly'))
         if (!await bridge.settings.resetBrowserData()) { const error = new Error(t('app.error.browserDataClearFailed')); reportError(error); throw error }
@@ -1273,7 +1321,94 @@ export default function App() {
     setFilesDockWidth(value)
     try { window.localStorage.setItem('aio.files-dock-width.v1', String(value)) } catch {}
   }
+  const gatewayAgentId = (agent?: string): GatewayAgentId | undefined => agent === 'omp' || agent === 'claude' || agent === 'pi' ? agent : undefined
+  const configuredGatewayRoute = (agent?: string) => {
+    const id = gatewayAgentId(agent)
+    return id ? gatewayModels.wiring?.[id]?.model : undefined
+  }
+  const resolveGatewayRoute = async (agent: HeadlessProvider, fallback?: string) => {
+    const id = gatewayAgentId(agent)
+    if (!id) return fallback
+    let selected = fallback
+    let pending = gatewaySelections.current.get(id)
+    while (pending) {
+      selected = await pending
+      const next = gatewaySelections.current.get(id)
+      if (next === pending) break
+      pending = next
+    }
+    return selected
+  }
+  const availableGatewayRoutes = (agent?: string) => {
+    const id = gatewayAgentId(agent)
+    return id ? gatewayModels.routesByAgent[id] : []
+  }
+  const applyGatewayRoute = (agent: string | undefined, route: string, switchCurrentTerminal = false) => {
+    const id = gatewayAgentId(agent)
+    if (!id) return
+    const target = switchCurrentTerminal ? terminalDrawerRef.current?.getActiveModelSwitchTarget(id) : undefined
+    const selection = gatewayModels.applyModel(id, route).then(() => route)
+    gatewaySelections.current.set(id, selection)
+    if (!target) {
+      void selection.catch(reportError).finally(() => {
+        if (gatewaySelections.current.get(id) === selection) gatewaySelections.current.delete(id)
+      })
+      return
+    }
+    const { tabId } = target
+    setPendingTerminalModels((current) => ({ ...current, [tabId]: route }))
+    const switching = selection.then(() => {
+      if (terminalModelRequests.current.get(tabId) === switching) return target.switchModel(route)
+    })
+    terminalModelRequests.current.set(tabId, switching)
+    void switching.catch((error) => {
+      if (terminalModelRequests.current.get(tabId) === switching) reportError(error)
+    }).finally(() => {
+      if (gatewaySelections.current.get(id) === selection) gatewaySelections.current.delete(id)
+      if (terminalModelRequests.current.get(tabId) !== switching) return
+      terminalModelRequests.current.delete(tabId)
+      setPendingTerminalModels(({ [tabId]: _, ...current }) => current)
+    })
+  }
+  const pendingTerminalModel = activeTerminalGroup?.activeTabId ? pendingTerminalModels[activeTerminalGroup.activeTabId] : undefined
   const terminalBotPicker = <BotSelector compactMenu={dualWorkspaceEnabled} value={dualWorkspaceEnabled ? workspaceTerminalBot : botChoice} disabled={!activeProject} frequencyKey={dualWorkspaceEnabled ? 'terminal-bot' : undefined} onChange={selectTerminalBot} />
+  const terminalAgentModelPicker = <GatewayModelSelector
+    kind="agent"
+    agent={workspaceTerminalAgent}
+    value={configuredGatewayRoute(workspaceTerminalAgent)}
+    runningValue={workspaceTerminalAgent === 'claude' || (selectedTerminalDraft && selectedTerminalDraft.role !== 'bot')
+      ? undefined
+      : workspaceTerminalRole === 'bot'
+        ? activeTerminalGroup?.activeCompanionGatewayRoute
+        : activeTerminalGroup?.activeAgentGatewayRoute}
+    routes={availableGatewayRoutes(workspaceTerminalAgent)}
+    pendingValue={!selectedTerminalDraft && workspaceTerminalRole !== 'bot' ? pendingTerminalModel : undefined}
+    busy={gatewayModels.applying === gatewayAgentId(workspaceTerminalAgent)}
+    disabled={!activeProject}
+    onChange={(route) => applyGatewayRoute(workspaceTerminalAgent, route, !selectedTerminalDraft && workspaceTerminalRole !== 'bot')}
+  />
+  const terminalBotModelPicker = <GatewayModelSelector
+    kind="bot"
+    agent={workspaceTerminalBot === 'none' ? undefined : workspaceTerminalBot}
+    value={workspaceTerminalBot === 'none' ? undefined : configuredGatewayRoute(workspaceTerminalBot)}
+    runningValue={workspaceTerminalBot !== 'none' && workspaceTerminalBot !== 'claude' && !selectedTerminalDraft
+      ? activeTerminalGroup?.activeBotGatewayRoute : undefined}
+    routes={availableGatewayRoutes(workspaceTerminalBot)}
+    busy={workspaceTerminalBot !== 'none' && gatewayModels.applying === gatewayAgentId(workspaceTerminalBot)}
+    disabled={!activeProject || workspaceTerminalBot === 'none'}
+    onChange={(route) => applyGatewayRoute(workspaceTerminalBot === 'none' ? undefined : workspaceTerminalBot, route)}
+  />
+  const headlessModelPicker = (agent: HeadlessProvider | undefined, role: 'ordinary' | 'bot', disabled: boolean, route?: string, companion?: boolean) => <GatewayModelSelector
+    kind={role === 'bot' ? 'bot' : 'agent'}
+    agent={agent}
+    value={configuredGatewayRoute(agent)}
+    runningValue={agent === 'claude' && companion ? undefined : route}
+    pendingValue={role === 'ordinary' && companion && agent === terminalAgent && workspaceTerminalRole !== 'bot' ? pendingTerminalModel : undefined}
+    routes={availableGatewayRoutes(agent)}
+    busy={gatewayModels.applying === gatewayAgentId(agent)}
+    disabled={disabled}
+    onChange={(nextRoute) => applyGatewayRoute(agent, nextRoute, role === 'ordinary' && Boolean(companion) && !selectedTerminalDraft)}
+  />
   const terminalDock = (
     <Suspense fallback={terminalVisible ? <TerminalLoadingPanel /> : null}>
       {Object.entries(projectTerminals).map(([key, group]) => {
@@ -1297,17 +1432,29 @@ export default function App() {
             setSelectedTerminalTab({ projectKey: key, tabId })
             setTerminalSelectionDraft((current) => current?.projectKey === key ? undefined : current)
           } : undefined}
-          onActiveAgentChange={(agent, role, isolated, tabId) => {
+          onActiveAgentChange={(agent, role, isolated, tabId, gatewayRoute, companionAgent, companionGatewayRoute) => {
             if (!visible) return
             setProjectTerminals((current) => {
               const terminalGroup = current[key]
+              const routeMatches = role === 'bot'
+                ? terminalGroup?.activeBotGatewayRoute === gatewayRoute
+                : terminalGroup?.activeAgentGatewayRoute === gatewayRoute
               if (!terminalGroup || (terminalGroup.activeAgent === agent && terminalGroup.activeRole === role
-                && terminalGroup.activeIsolated === isolated && terminalGroup.activeTabId === tabId)) return current
-              return { ...current, [key]: { ...terminalGroup, activeAgent: agent, activeRole: role, activeIsolated: isolated, activeTabId: tabId } }
+                && terminalGroup.activeIsolated === isolated && terminalGroup.activeTabId === tabId && routeMatches)) return current
+              return { ...current, [key]: {
+                ...terminalGroup,
+                activeAgent: agent,
+                activeRole: role,
+                activeIsolated: isolated,
+                activeTabId: tabId,
+                activeCompanionAgent: role === 'bot' ? companionAgent : undefined,
+                activeCompanionGatewayRoute: role === 'bot' ? companionGatewayRoute : undefined,
+                ...(role === 'bot' ? { activeBotGatewayRoute: gatewayRoute } : { activeAgentGatewayRoute: gatewayRoute }),
+              } }
             })
-            if (dualWorkspaceEnabled && agent) {
+            if (dualWorkspaceEnabled && agent && role !== 'bot') {
               setTerminalChoice(agent)
-            } else if (agent && role !== 'bot') setCodingChoice(agent)
+            } else if (agent && agent !== 'pi' && role !== 'bot') setCodingChoice(agent)
           }}
           onBotChange={(agent) => {
             const pending = pendingProjectBotsRef.current.get(key)
@@ -1335,7 +1482,7 @@ export default function App() {
     && settingsState.settings.showFileChangesPopup && !changesCardDismissed
     ? <ChangesCard git={git} onOpenChanges={openChanges} onClose={() => setChangesCardDismissed(true)} />
     : null
-  const defaultWorkspaceCli = (['omp', 'claude', 'codex'] as const)
+  const defaultWorkspaceCli = (['omp', 'claude', 'codex', 'pi'] as const)
     .find((id) => !registry || cliPlugins.some((plugin) => plugin.id === id && plugin.ready))
   const ordinaryConversation = (controls?: ReactNode) => (
     <main className={`conversation-pane ${!dualWorkspaceEnabled && terminalOpen && compactTerminalWorkspace ? 'conversation-pane--terminal-compact' : ''}`}>
@@ -1382,7 +1529,7 @@ export default function App() {
       }
     }}>
     <div className="sidebar-rail" onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
-      <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarPinned} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
+      <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarLocked} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
       <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => {
         if (!filesOpen) {
           setGitGraphOpen(false)
@@ -1412,6 +1559,8 @@ export default function App() {
         modelsByProvider={provider.modelsByProvider}
         providers={provider.catalog?.providers ?? EMPTY_PROVIDERS}
       /> : null}
+      <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={view === 'gateway' ? 'is-active' : ''} aria-current={view === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
+      <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={view === 'settings' ? 'is-active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
@@ -1455,7 +1604,9 @@ export default function App() {
                   }}
                   cliPlugins={registry ? cliPlugins : undefined}
                   onSelect={selectTerminalChoice}
+                  agentModelPicker={terminalAgentModelPicker}
                   botPicker={terminalBotPicker}
+                  botModelPicker={terminalBotModelPicker}
                   targetLabel={workspaceTerminalBot !== 'none' ? BOT_AGENT_LABELS[workspaceTerminalBot] : undefined}
                   onSend={submitTerminalWorkspaceInput}
                 /></>}
@@ -1469,14 +1620,20 @@ export default function App() {
                   branch={git.branch ?? activeProject?.gitBranch}
                   cliPlugins={registry ? cliPlugins : undefined}
                   defaultProvider={defaultWorkspaceCli}
+                  getModelRoute={configuredGatewayRoute}
+                  resolveModelRoute={resolveGatewayRoute}
+                  renderModelPicker={headlessModelPicker}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
-                  legacy={(visible, controls) => <>
+                  legacy={(visible, controls, codexModel, codexReasoningEffort) => <>
                     {workspace.activeSessionId ? ordinaryConversation(controls) : null}
                     <HeadlessBotWorkspace
                       projectId={activeProject?.id}
                       cwd={activeCwd}
                       choice={defaultWorkspaceCli ?? 'none'}
+                      model={defaultWorkspaceCli === 'codex' ? codexModel : configuredGatewayRoute(defaultWorkspaceCli)}
+                      codexReasoningEffort={codexReasoningEffort}
+                      resolveModelRoute={resolveGatewayRoute}
                       showEmpty={false}
                       botPicker={controls}
                       available={!registry || ompReady}

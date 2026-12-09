@@ -9,6 +9,7 @@ const AGENT_LABEL_KEYS: Record<TerminalAgent, MessageKey> = {
   omp: 'page.activity.agent.omp',
   claude: 'page.activity.agent.claude',
   codex: 'page.activity.agent.codex',
+  pi: 'dualWorkspace.agent.pi',
 }
 
 export function ActivityPage() {

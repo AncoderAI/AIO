@@ -1,7 +1,7 @@
 .dual-workspace { width: 100%; height: 100%; min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); background: var(--canvas); }
-.dual-workspace__pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--border); }
+.dual-workspace__pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: var(--border-width) solid var(--border); }
 .dual-workspace__pane:last-child { border-right: 0; }
-.dual-workspace__header { height: 35px; flex: 0 0 35px; display: flex; align-items: center; justify-content: space-between; gap: 7px; padding: 0 7px 0 10px; border-bottom: 1px solid var(--border); color: var(--text-secondary); background: var(--surface-subtle); }
+.dual-workspace__header { height: 35px; flex: 0 0 35px; display: flex; align-items: center; justify-content: space-between; gap: 7px; padding: 0 7px 0 10px; border-bottom: var(--border-width) solid var(--border); color: var(--text-secondary); background: var(--surface-subtle); }
 .dual-workspace__pane[data-workspace-pane="headless"] .dual-workspace__header { justify-content: flex-start; }
 .dual-workspace__header strong { min-width: 0; overflow: hidden; font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .dual-workspace__content { min-width: 0; min-height: 0; flex: 1; position: relative; display: flex; flex-direction: column; }
@@ -15,5 +15,5 @@
 :root[data-theme="dark"] .dual-workspace__pane[data-collapsed] .dual-workspace__header { background: color-mix(in srgb, var(--canvas) 75%, black); }
 @media (max-width: 760px) {
   .dual-workspace:not([data-terminal-collapsed]):not([data-headless-collapsed]) { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
-  .dual-workspace:not([data-terminal-collapsed]):not([data-headless-collapsed]) .dual-workspace__pane { border-right: 0; border-bottom: 1px solid var(--border); }
+  .dual-workspace:not([data-terminal-collapsed]):not([data-headless-collapsed]) .dual-workspace__pane { border-right: 0; border-bottom: var(--border-width) solid var(--border); }
 }

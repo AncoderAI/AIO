@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CodingSession } from '../../src/types/coding'
-import type { HeadlessJob, RuntimeInfo } from '../../src/types/api'
+import type { BotDispatchSummary, HeadlessJob, RuntimeInfo } from '../../src/types/api'
 import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
 
@@ -10,10 +10,196 @@ const runningSession = (id = 'coding-session'): CodingSession => ({
 })
 
 describe('headless coding CLI service', () => {
+  it('publishes a live dispatch summary and retains it through Bot completion', async () => {
+    const publish = vi.fn()
+    let summarize: ((summary: BotDispatchSummary) => void) | undefined
+    const startCoding = vi.fn(async () => runningSession())
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding,
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish,
+      prepareBot: async (_cwd, _project, _conversation, _input, dispatchSummary) => {
+        summarize = dispatchSummary
+        return { id: 'bot-id', environment: {}, systemPrompt: 'Bot' }
+      },
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task', role: 'bot' })
+    expect(startCoding).toHaveBeenCalledWith(
+      'claude', '/project', 'Bot\n\nUser task:\ntask', undefined, undefined, undefined, expect.any(Function), {}, '/bin/claude', undefined, 'bot',
+    )
+    const summary = { id: 'plan-a', assignments: [{ task: 'review', agent: 'codex', model: 'check' }] } satisfies BotDispatchSummary
+    summarize?.(summary)
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: job.id, status: 'running', text: '', dispatchSummaries: [summary],
+    }))
+    service.onCodingSession({ ...runningSession(), status: 'idle', revision: 2 })
+    summarize?.({ ...summary, id: 'late-plan' })
+    expect(service.get(job.id)).toMatchObject({ status: 'idle', dispatchSummaries: [summary] })
+  })
+
+  it('gives an ordinary headless turn a follow-up inbox and accepts its decisions', async () => {
+    let inputHandled: ((id: string) => void) | undefined
+    let prompt = ''
+    let environment: NodeJS.ProcessEnv | undefined
+    let role: 'bot' | undefined
+    const closeBot = vi.fn(async () => undefined)
+    const offerBotInput = vi.fn(() => true)
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async (_plugin, _cwd, value, _images, _model, _resume, _admitted, inboxEnvironment, _executable, _effort, inboxRole) => {
+        prompt = value
+        environment = inboxEnvironment
+        role = inboxRole
+        return runningSession()
+      },
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+      prepareFollowUp: async (_cwd, _project, _conversation, handled) => {
+        inputHandled = handled
+        return { id: 'follow-up-inbox', environment: { AIO_BOT_CLI: 'cli' }, systemPrompt: 'Follow-up rules' }
+      },
+      offerBotInput, closeBot,
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
+    expect(prompt).toBe('Follow-up rules\n\nUser task:\ntask')
+    expect(environment).toEqual({ AIO_BOT_CLI: 'cli' })
+    expect(role).toBeUndefined()
+    expect(service.offerBotInput(job.id, 'input-1', 'more context')).toBe(true)
+    expect(offerBotInput).toHaveBeenCalledWith('follow-up-inbox', 'input-1', 'more context')
+    inputHandled?.('input-1')
+    expect(service.get(job.id).handledInputIds).toEqual(['input-1'])
+    service.onCodingSession({ ...runningSession(), status: 'idle', revision: 2 })
+    expect(service.get(job.id).status).toBe('completed')
+    expect(closeBot).toHaveBeenCalledWith('follow-up-inbox')
+  })
+
+  it('gives an ordinary OMP turn its follow-up inbox and closes it on completion', async () => {
+    const runtime = { runtimeId: 'omp-follow-up', harness: 'omp', cwd: '/project', isStreaming: true } as const
+    let settle!: (value: { outcome: { kind: 'success'; runtime: RuntimeInfo; subagentTraces: [] }; text: string }) => void
+    const done = new Promise<{ outcome: { kind: 'success'; runtime: RuntimeInfo; subagentTraces: [] }; text: string }>((resolve) => { settle = resolve })
+    let prompt = ''
+    let environment: NodeJS.ProcessEnv | undefined
+    let inputHandled: ((id: string) => void) | undefined
+    const closeBot = vi.fn(async () => undefined)
+    const offerBotInput = vi.fn(() => true)
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/omp',
+      startCoding: vi.fn(),
+      cancelCoding: vi.fn(),
+      startOmp: async (_cwd, value, _images, _model, _resume, inboxEnvironment, ready) => {
+        prompt = value
+        environment = inboxEnvironment
+        ready?.(runtime)
+        return { runtime, done }
+      },
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+      prepareFollowUp: async (_cwd, _project, _conversation, handled) => {
+        inputHandled = handled
+        return { id: 'omp-follow-up-inbox', environment: { AIO_BOT_CLI: 'cli' }, systemPrompt: 'Follow-up rules' }
+      },
+      offerBotInput, closeBot,
+    })
+    const job = await service.start({ pluginId: 'omp', projectId: 'project-1', cwd: '/project', prompt: 'task' })
+    expect(prompt).toBe('Follow-up rules\n\nUser task:\ntask')
+    expect(environment).toEqual({ AIO_BOT_CLI: 'cli' })
+    expect(service.offerBotInput(job.id, 'input-1', 'more context')).toBe(true)
+    expect(offerBotInput).toHaveBeenCalledWith('omp-follow-up-inbox', 'input-1', 'more context')
+    inputHandled?.('input-1')
+    expect(service.get(job.id).handledInputIds).toEqual(['input-1'])
+    settle({ outcome: { kind: 'success', runtime: { ...runtime, isStreaming: false }, subagentTraces: [] }, text: 'done' })
+    await vi.waitFor(() => expect(service.get(job.id).status).toBe('completed'))
+    expect(closeBot).toHaveBeenCalledWith('omp-follow-up-inbox')
+  })
+
+  it('runs an ordinary headless turn when its follow-up inbox is unavailable', async () => {
+    let prompt = ''
+    let environment: NodeJS.ProcessEnv | undefined
+    let role: 'bot' | undefined
+    const closeBot = vi.fn(async () => undefined)
+    const diagnostic = vi.fn()
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async (_plugin, _cwd, value, _images, _model, _resume, _admitted, inboxEnvironment, _executable, _effort, inboxRole) => {
+        prompt = value
+        environment = inboxEnvironment
+        role = inboxRole
+        return runningSession()
+      },
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+      prepareFollowUp: async () => { throw new Error('Bot control is unavailable') },
+      offerBotInput: vi.fn(() => true), closeBot, diagnostic,
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
+    expect(prompt).toBe('task')
+    expect(environment).toBeUndefined()
+    expect(role).toBeUndefined()
+    expect(service.offerBotInput(job.id, 'input-1', 'more context')).toBe(false)
+    expect(closeBot).not.toHaveBeenCalled()
+    expect(diagnostic).toHaveBeenCalledWith(expect.stringContaining('follow-up inbox unavailable'))
+  })
+
+  it('starts an ordinary turn when follow-up inbox preparation times out', async () => {
+    let prompt = ''
+    const closeBot = vi.fn(async () => undefined)
+    const diagnostic = vi.fn()
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async (_plugin, _cwd, value) => {
+        prompt = value
+        return runningSession()
+      },
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+      followUpInboxTimeoutMs: 5,
+      prepareFollowUp: () => new Promise((resolve) => {
+        setTimeout(() => resolve({ id: 'late-inbox', environment: { AIO_BOT_CLI: 'cli' }, systemPrompt: 'Late rules' }), 30)
+      }),
+      closeBot, diagnostic,
+    })
+    await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
+    expect(prompt).toBe('task')
+    expect(diagnostic).toHaveBeenCalledWith(expect.stringContaining('follow-up inbox timed out'))
+    await vi.waitFor(() => expect(closeBot).toHaveBeenCalledWith('late-inbox'))
+  })
+
+  it('does not fail a turn when the diagnostic sink throws', async () => {
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(),
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+      prepareFollowUp: async () => { throw new Error('Bot control is unavailable') },
+      diagnostic: () => { throw new Error('diagnostic failed') },
+    })
+    await expect(service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' }))
+      .resolves.toMatchObject({ pluginId: 'claude', status: 'running' })
+  })
+
   it('takes the execution transport from each independent plugin adapter', () => {
     expect(codingCliAdapter('omp').headless).toEqual({ transport: 'omp-rpc' })
     expect(codingCliAdapter('claude').headless).toMatchObject({ transport: 'coding-service', provider: 'claude' })
     expect(codingCliAdapter('codex').headless).toMatchObject({ transport: 'coding-service', provider: 'codex' })
+  })
+
+  it('passes the selected reasoning effort to Codex and rejects it for other providers', async () => {
+    const startCoding = vi.fn(async (): Promise<CodingSession> => ({ ...runningSession(), provider: 'codex' }))
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/codex',
+      startCoding,
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      publish: vi.fn(),
+    })
+    const request = { projectId: 'project-1', cwd: '/project', prompt: 'task', model: 'codex-b', codexReasoningEffort: 'high' }
+    await expect(service.start({ ...request, pluginId: 'codex' })).resolves.toMatchObject({ pluginId: 'codex' })
+    expect(startCoding).toHaveBeenCalledWith('codex', '/project', 'task', undefined, 'codex-b', undefined, expect.any(Function), undefined, '/bin/codex', 'high', undefined)
+    await expect(service.start({ ...request, pluginId: 'claude' })).rejects.toThrow('Invalid Codex reasoning effort')
   })
 
   it('enforces a configurable active-task limit without consuming history capacity', async () => {
@@ -83,7 +269,7 @@ describe('headless coding CLI service', () => {
       .rejects.toThrow('outside project')
     const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
     expect(job).toMatchObject({ pluginId: 'claude', status: 'running', resume: 'coding-session' })
-    expect(startCoding).toHaveBeenCalledWith('claude', '/project', 'task', undefined, undefined, undefined, expect.any(Function), undefined, '/bin/claude')
+    expect(startCoding).toHaveBeenCalledWith('claude', '/project', 'task', undefined, undefined, undefined, expect.any(Function), undefined, '/bin/claude', undefined, undefined)
 
     service.onCodingDelta({
       id: 'coding-session', provider: 'claude', cwd: '/project', revision: 2,
@@ -138,7 +324,7 @@ describe('headless coding CLI service', () => {
     const images = [{ type: 'image' as const, mimeType: 'image/png', data: 'iVBORw0KGgo=' }]
     await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'inspect', images })
     expect(startCoding).toHaveBeenCalledWith(
-      'claude', '/project', 'inspect', images, undefined, undefined, expect.any(Function), undefined, '/bin/claude',
+      'claude', '/project', 'inspect', images, undefined, undefined, expect.any(Function), undefined, '/bin/claude', undefined, undefined,
     )
     await expect(service.start({
       pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'bad',
@@ -247,6 +433,33 @@ describe('headless coding CLI service', () => {
     await vi.waitFor(() => expect(service.get(job.id)).toMatchObject({ status: 'completed', text: 'live answer' }))
   })
 
+  it('settles a successful OMP Bot turn as idle without declaring its overall task complete', async () => {
+    const runtime: RuntimeInfo = {
+      runtimeId: 'omp-bot-runtime', harness: 'omp', cwd: '/project', sessionFile: '/sessions/bot.jsonl', isStreaming: true,
+    }
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/omp',
+      startCoding: vi.fn(),
+      cancelCoding: vi.fn(),
+      startOmp: async () => ({
+        runtime,
+        done: Promise.resolve({
+          outcome: { kind: 'success' as const, runtime: { ...runtime, isStreaming: false }, subagentTraces: [] },
+          text: 'progress update',
+        }),
+      }),
+      cancelOmp: vi.fn(),
+      prepareBot: vi.fn(async () => ({ id: 'bot-scope', environment: {}, systemPrompt: 'Bot instructions' })),
+      closeBot: vi.fn(async () => undefined),
+      publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'omp', projectId: 'project-1', cwd: '/project', prompt: 'task', role: 'bot' })
+    await vi.waitFor(() => expect(service.get(job.id)).toMatchObject({
+      role: 'bot', status: 'idle', text: 'progress update', resume: '/sessions/bot.jsonl',
+    }))
+  })
+
   it('rejects concurrent work against the same native resume identity', async () => {
     let finish!: (session: CodingSession) => void
     let markAdmitted!: () => void
@@ -339,7 +552,7 @@ describe('headless coding CLI service', () => {
       messages: [{ role: 'user', text: 'coordinate workers' }, { role: 'assistant', text: 'done' }],
     })
     await vi.waitFor(() => expect(closeBot).toHaveBeenCalledWith('bot-scope'))
-    expect(service.get(job.id)).toMatchObject({ role: 'bot', status: 'completed', text: 'done' })
+    expect(service.get(job.id)).toMatchObject({ role: 'bot', status: 'idle', text: 'done' })
   })
 
   it('routes interleaved Bot conversations and agents to their own native sessions exactly once', async () => {

@@ -8,7 +8,7 @@ import { applyCodingActivityUpdates } from '@/lib/coding-activities'
 import { AssistantReply } from './CodingActivityList'
 import { IconButton, MenuSelect } from './ui'
 
-export type CodingChoice = TerminalAgent
+export type CodingChoice = Exclude<TerminalAgent, 'pi'>
 
 interface TauriDesktop {
   core: { invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> }
@@ -332,7 +332,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   }
 
   const pickerOptions = registryMode
-    ? cliPlugins.filter((plugin) => plugin.installed && plugin.enabled && plugin.compatible)
+    ? cliPlugins.filter((plugin) => plugin.id !== 'pi' && plugin.installed && plugin.enabled && plugin.compatible)
       .map((plugin) => ({ value: plugin.id, label: plugin.name, disabled: !plugin.ready, hint: plugin.ready ? undefined : copy.unavailable }))
     : (['omp', 'claude', 'codex'] as const).map((choice) => {
       const unavailable = choice !== 'omp' && !availability[choice].available

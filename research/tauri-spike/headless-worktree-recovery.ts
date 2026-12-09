@@ -15,12 +15,14 @@ export interface PendingHeadlessWorktreeTurn {
   botConversationId?: string
   prompt: string
   model?: string
+  codexReasoningEffort?: string
   images?: PromptImage[]
   resume?: string
   createdAt: string
   updatedAt: string
   lastError?: string
   completed?: boolean
+  deliveryCommit?: string
 }
 
 interface RecoveryState { version: 1; pending: PendingHeadlessWorktreeTurn[] }
@@ -51,11 +53,13 @@ function parsePending(value: unknown): PendingHeadlessWorktreeTurn | undefined {
     botConversationId: typeof value.botConversationId === 'string' ? value.botConversationId : undefined,
     prompt: value.prompt,
     model: typeof value.model === 'string' ? value.model : undefined,
+    codexReasoningEffort: value.pluginId === 'codex' && typeof value.codexReasoningEffort === 'string' ? value.codexReasoningEffort : undefined,
     images,
     resume: typeof value.resume === 'string' ? value.resume : undefined,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     completed: value.completed === true || undefined,
+    deliveryCommit: typeof value.deliveryCommit === 'string' ? value.deliveryCommit : undefined,
     lastError: typeof value.lastError === 'string' ? value.lastError.slice(0, 500) : undefined,
   }
 }
@@ -101,7 +105,9 @@ export class HeadlessWorktreeRecovery {
     const replacingInterrupted = existing && options.role === 'bot' && options.pluginId === existing.pluginId
       && this.interruptedBots.has(record.id) && (options.resume && options.resume === existing.resume
         || options.botConversationId && options.botConversationId === existing.botConversationId)
-    if (existing && !replacingInterrupted) throw new Error('This session worktree already has a pending background turn')
+    // A completed turn may still be publishing its commit. Its delivery is pinned in the
+    // worktree automation state, so a new foreground turn can safely take over the checkpoint.
+    if (existing && existing.completed !== true && !replacingInterrupted) throw new Error('This session worktree already has a pending background turn')
     const now = new Date().toISOString()
     const pending: PendingHeadlessWorktreeTurn = {
       worktreeId: record.id,
@@ -112,6 +118,7 @@ export class HeadlessWorktreeRecovery {
       botConversationId: options.botConversationId,
       prompt: options.prompt,
       model: options.model,
+      codexReasoningEffort: options.codexReasoningEffort,
       images: options.images,
       resume: options.resume,
       createdAt: now,
@@ -143,12 +150,22 @@ export class HeadlessWorktreeRecovery {
     await this.persist()
   }
 
-  async markCompleted(projectId: string): Promise<void> {
+  async markCompleted(projectId: string, deliveryCommit?: string): Promise<void> {
     await this.load()
     const pending = this.state.pending.find((item) => item.projectId === projectId)
-    if (!pending || pending.completed) return
+    if (!pending) return
+    if (pending.completed && (deliveryCommit === undefined || pending.deliveryCommit === deliveryCommit)) return
     pending.completed = true
+    if (deliveryCommit) pending.deliveryCommit = deliveryCommit
     pending.updatedAt = new Date().toISOString()
+    await this.persist()
+  }
+
+  async clearCompleted(projectId: string, deliveryCommit: string): Promise<void> {
+    await this.load()
+    const pending = this.state.pending.find((item) => item.projectId === projectId && item.completed && item.deliveryCommit === deliveryCommit)
+    if (!pending) return
+    this.state.pending.splice(this.state.pending.indexOf(pending), 1)
     await this.persist()
   }
 

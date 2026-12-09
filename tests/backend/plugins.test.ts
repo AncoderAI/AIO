@@ -341,6 +341,16 @@ describe('PluginService discovery', () => {
     expect(catalog.skills).toContainEqual(expect.objectContaining({ name: 'local', kind: 'skill' }))
   })
 
+  it('accepts a UTF-8 BOM in settings.json', async () => {
+    const root = temp()
+    const agentDir = join(root, 'agent')
+    mkdirSync(agentDir)
+    writeFileSync(join(agentDir, 'settings.json'), `\uFEFF${JSON.stringify({ theme: 'dark' })}`)
+    const service = new PluginService(null, async (path) => realpathSync(path), { agentDir })
+
+    expect((await service.list()).warnings).toEqual([])
+  })
+
   it('retains reveal authorization independently for user and project catalogs', async () => {
     const root = temp()
     const agentDir = join(root, 'agent')

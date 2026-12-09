@@ -217,6 +217,22 @@ export class BotTaskQueue {
     return this.summary()
   }
 
+  async waitForTerminal(timeoutMs?: number, signal?: AbortSignal): Promise<ReturnType<BotTaskQueue['summary']>> {
+    if (this.summary().status === 'running' && !signal?.aborted) await new Promise<void>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const done = () => {
+        if (timer) clearTimeout(timer)
+        signal?.removeEventListener('abort', done)
+        this.waiters.delete(done)
+        resolve()
+      }
+      if (timeoutMs !== undefined) timer = setTimeout(done, timeoutMs)
+      signal?.addEventListener('abort', done, { once: true })
+      this.waiters.add(done)
+    })
+    return this.summary()
+  }
+
   private current(id: string, attemptId: string): Task | undefined {
     return this.state.tasks.find((task) => task.id === id && task.attemptId === attemptId && active(task))
   }

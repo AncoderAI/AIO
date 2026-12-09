@@ -89,7 +89,7 @@ export interface CodingCliWorkerOptions {
 export interface CodingCliAdapter {
   readonly id: TerminalAgent
   readonly label: string
-  readonly headless: CodingServiceHeadless | { transport: 'omp-rpc' }
+  readonly headless: CodingServiceHeadless | { transport: 'omp-rpc' | 'pi-rpc' }
   readonly executable: CodingCliExecutablePolicy
   readonly sessionDirectoryRequired: boolean
   readonly supportsInitialPrompt: boolean

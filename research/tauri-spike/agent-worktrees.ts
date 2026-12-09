@@ -79,6 +79,10 @@ function parseAutomation(value: unknown): AgentWorktreeAutomationStatus | undefi
     phase: value.phase,
     deliveryCommit: value.deliveryCommit,
     integrationPath: typeof value.integrationPath === 'string' ? value.integrationPath : undefined,
+    integrationBranch: typeof value.integrationBranch === 'string' ? value.integrationBranch : undefined,
+    baselineCommit: typeof value.baselineCommit === 'string' ? value.baselineCommit : undefined,
+    integrationCommit: typeof value.integrationCommit === 'string' ? value.integrationCommit : undefined,
+    verifiedCommit: typeof value.verifiedCommit === 'string' ? value.verifiedCommit : undefined,
     integratedCommit: typeof value.integratedCommit === 'string' ? value.integratedCommit : undefined,
     reason: typeof value.reason === 'string' ? value.reason.slice(0, 500) : undefined,
     conflictedPaths: Array.isArray(value.conflictedPaths)
@@ -177,9 +181,24 @@ export class AgentWorktreeManager {
   }
 
   async discardUnused(ownerCwd: string, id: string, canDiscard: (record: AgentWorktreeRecord) => Promise<boolean>): Promise<AgentWorktreeRecord | undefined> {
+    await this.load()
     const owner = await this.options.authorizeOwner(ownerCwd)
     const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
-    if (!record || this.unused.get(record.projectId) !== owner.cwd || this.discarding.has(record.projectId)) return
+    if (!record || this.unused.get(record.projectId) !== owner.cwd) return
+    return this.discard(owner.cwd, record.id, canDiscard)
+  }
+
+  /**
+   * Removes a worktree and its session branch once it has no changes of its own, even after a
+   * completed session. The untouched check keeps commit history that was never delivered.
+   */
+  async discard(
+    ownerCwd: string, id: string, canDiscard: (record: AgentWorktreeRecord) => Promise<boolean> = async () => true,
+  ): Promise<AgentWorktreeRecord | undefined> {
+    await this.load()
+    const owner = await this.options.authorizeOwner(ownerCwd)
+    const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
+    if (!record || this.discarding.has(record.projectId)) return
     this.discarding.add(record.projectId)
     try {
       if (!await canDiscard(record)) return

@@ -61,24 +61,37 @@ interface MenuSelectProps {
   groups: readonly MenuSelectGroup[]
   disabled?: boolean
   align?: 'start' | 'end'
+  searchPlaceholder?: string
+  emptySearchLabel?: string
   onOpen?(): void
   onChange(value: string): void
 }
 
 /** Custom-styled dropdown replacing a native `<select>` so the popup matches the app's own menu chrome. */
-export function MenuSelect({ label, icon, compact, value, valueLabel, groups, disabled, align = 'start', onOpen, onChange }: MenuSelectProps) {
+export function MenuSelect({ label, icon, compact, value, valueLabel, groups, disabled, align = 'start', searchPlaceholder, emptySearchLabel, onOpen, onChange }: MenuSelectProps) {
   const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
   const rootRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const searchRef = useRef<HTMLInputElement>(null)
   const menuId = useId()
+  const search = searchPlaceholder ? query.trim().toLocaleLowerCase() : ''
+  const visibleGroups = search ? groups.map((group) => ({
+    ...group,
+    options: group.options.filter(({ label, hint, value }) => `${label} ${hint ?? ''} ${value}`.toLocaleLowerCase().includes(search)),
+  })).filter((group) => group.options.length > 0) : groups
 
   useEffect(() => {
     if (!open) return
+    searchRef.current?.focus()
     const onPointerDown = (event: PointerEvent) => {
       if (!(event.target instanceof Node) || rootRef.current?.contains(event.target)) return
       setOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false)
+      if (event.key !== 'Escape') return
+      if (rootRef.current?.contains(document.activeElement)) triggerRef.current?.focus()
+      setOpen(false)
     }
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
@@ -91,6 +104,7 @@ export function MenuSelect({ label, icon, compact, value, valueLabel, groups, di
   return (
     <div className={`menu-select ${compact ? 'menu-select--compact' : ''}`} ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
         className="menu-select__trigger"
         title={label}
@@ -100,7 +114,10 @@ export function MenuSelect({ label, icon, compact, value, valueLabel, groups, di
         aria-controls={open ? menuId : undefined}
         disabled={disabled}
         onClick={() => {
-          if (!open) onOpen?.()
+          if (!open) {
+            setQuery('')
+            onOpen?.()
+          }
           setOpen(!open)
         }}
       >
@@ -109,8 +126,10 @@ export function MenuSelect({ label, icon, compact, value, valueLabel, groups, di
         <ChevronDown className="menu-select__chevron" size={12} aria-hidden="true" />
       </button>
       {open ? (
-        <div className={`menu-select__menu ${align === 'end' ? 'menu-select__menu--end' : ''}`} id={menuId} role="menu" aria-label={label}>
-          {groups.map((group) => (
+        <div className={`menu-select__menu ${align === 'end' ? 'menu-select__menu--end' : ''}`}>
+          {searchPlaceholder ? <input ref={searchRef} type="search" className="menu-select__search" aria-label={searchPlaceholder} placeholder={searchPlaceholder} value={query} onChange={(event) => setQuery(event.target.value)} /> : null}
+          <div id={menuId} role="menu" aria-label={label}>
+          {visibleGroups.map((group) => (
             <div className="menu-select__group" key={group.key} role="group" aria-label={group.heading}>
               {group.heading ? <div className="menu-select__heading">{group.heading}</div> : null}
               {group.options.map((option) => {
@@ -123,7 +142,7 @@ export function MenuSelect({ label, icon, compact, value, valueLabel, groups, di
                     aria-checked={selected}
                     className={`menu-select__option ${selected ? 'is-selected' : ''}`}
                     disabled={option.disabled}
-                    onClick={() => { setOpen(false); onChange(option.value) }}
+                    onClick={() => { setOpen(false); if (searchPlaceholder) triggerRef.current?.focus(); onChange(option.value) }}
                   >
                     <span className="menu-select__option-label">
                       {option.label}
@@ -135,6 +154,8 @@ export function MenuSelect({ label, icon, compact, value, valueLabel, groups, di
               })}
             </div>
           ))}
+          </div>
+          {search && !visibleGroups.length && emptySearchLabel ? <div className="menu-select__option" role="status">{emptySearchLabel}</div> : null}
         </div>
       ) : null}
     </div>

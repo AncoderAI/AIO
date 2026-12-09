@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { detectPi, runPi } from '../../research/tauri-spike/cli-plugins/pi/adapter'
 import { CodingCliService } from '../../research/tauri-spike/coding/service'
 import { isAgentWorktreeInput } from '../../research/tauri-spike/agent-worktrees'
-import type { AgentWorktreeRecord, HeadlessJob, HeadlessSession, HeadlessSessionSummary, ProjectRecord } from '../../src/types/api'
+import type { AgentWorktreeRecord, HeadlessJob, HeadlessSession, HeadlessSessionSummary, ProjectRecord, PromptImage } from '../../src/types/api'
 import type { CodingSession } from '../../src/types/coding'
 
 let cwd: string
@@ -168,7 +168,7 @@ describe('PI RPC adapter', () => {
     let service: Awaited<ReturnType<typeof startWorkbench>> | undefined
     try {
       await writeFile(join(agent, 'models.json'), JSON.stringify({ providers: { fixture: {
-        api: 'openai-completions', baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: 'dummy', models: [{ id: 'local-pi' }],
+        api: 'openai-completions', baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: 'dummy', models: [{ id: 'local-pi', input: ['text', 'image'] }],
       } } }))
       service = await startWorkbench(profile, agent)
       await service.request('coding-plugins:set', 'pi', 'install')
@@ -177,20 +177,21 @@ describe('PI RPC adapter', () => {
         { kind: 'headless', agent: 'pi', role: 'bot' })
       expect(git('worktree', 'list', '--porcelain')).toContain(worktree.branch)
       expect(worktree.cwd).not.toBe(project)
-      const send = async (bridge: Awaited<ReturnType<typeof startWorkbench>>, prompt: string, resume?: string) => {
+      const send = async (bridge: Awaited<ReturnType<typeof startWorkbench>>, prompt: string, resume?: string, images?: PromptImage[]) => {
         let job = await bridge.request<HeadlessJob>('headless:start', {
-          pluginId: 'pi', projectId: worktree.projectId, cwd: worktree.cwd, role: 'bot', prompt, resume, model: 'fixture/local-pi',
+          pluginId: 'pi', projectId: worktree.projectId, cwd: worktree.cwd, role: 'bot', prompt, resume, images, model: 'fixture/local-pi',
         })
         await vi.waitFor(async () => {
           job = await bridge.request<HeadlessJob>('headless:get', job.id)
           if (job.status === 'running') throw new Error('Waiting for PI response')
         }, { timeout: 10_000 })
-        expect(job).toMatchObject({ status: 'completed', cwd: worktree.cwd })
+        expect(job).toMatchObject({ status: 'idle', cwd: worktree.cwd })
         return job
       }
       const first = await send(service, 'pi-marker-first')
       expect(first.resume).toBeTruthy()
-      expect((await send(service, 'pi-marker-second', first.resume)).resume).toBe(first.resume)
+      const data = 'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAYAAADN5B7xAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAYSURBVChTY/i/lOE/KZgBXYAQHtVADAYA+Ef9IUGmfnQAAAAASUVORK5CYII='
+      expect((await send(service, 'pi-marker-second', first.resume, [{ type: 'image', mimeType: 'image/png', data }])).resume).toBe(first.resume)
       await service.close()
       service = await startWorkbench(profile, agent)
       const sessions = await service.request<HeadlessSessionSummary[]>('headless:list-sessions', owner.id)
@@ -201,6 +202,7 @@ describe('PI RPC adapter', () => {
       expect((await send(service, 'pi-marker-after-restart', restored.resume)).resume).toBe(first.resume)
       expect(requests).toHaveLength(3)
       expect(JSON.stringify(requests[1])).toContain('pi-marker-first')
+      expect(JSON.stringify(requests[1]).includes('data:image/png;base64,')).toBe(true)
       expect(JSON.stringify(requests[2])).toContain('pi-marker-first')
       expect(JSON.stringify(requests[2])).toContain('pi-marker-second')
     } finally {

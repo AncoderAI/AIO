@@ -1,5 +1,6 @@
 import { fork, type ChildProcess, type ForkOptions } from 'node:child_process'
 import { join } from 'node:path'
+import type { GrokBuildModel } from '../../../../src/types/api'
 import type { CodingActivityUpdate } from '../../../../src/types/coding'
 import type { CodingReceipt, CodingTurn } from '../../coding/types'
 import { isGrokBuildLoginUrl, type GrokBuildStatus, type WorkerRequest } from './protocol'
@@ -29,6 +30,10 @@ export class GrokBuildProvider {
 
   status(): Promise<GrokBuildStatus> {
     return this.request<GrokBuildStatus>({ method: 'status' }).catch(() => ({ status: 'failed', error: 'The Grok Build worker is unavailable.' }))
+  }
+
+  listModels(): Promise<GrokBuildModel[]> {
+    return this.request({ method: 'listModels' })
   }
 
   login(onUrl: (url: string) => void): Promise<GrokBuildStatus> {
