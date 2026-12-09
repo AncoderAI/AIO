@@ -139,6 +139,12 @@ export class HeadlessService {
     return [...this.jobs.values()].some((job) => job.projectId === projectId && job.status === 'running')
   }
 
+  /** The turn currently occupying a project, if any. */
+  runningJob(projectId: string): Pick<HeadlessJob, 'id' | 'projectId' | 'pluginId' | 'status'> | undefined {
+    const job = [...this.jobs.values()].find((candidate) => candidate.projectId === projectId && candidate.status === 'running')
+    return job ? { id: job.id, projectId: job.projectId, pluginId: job.pluginId, status: job.status } : undefined
+  }
+
   async cancelProject(projectId: string): Promise<boolean> {
     const running = [...this.jobs.values()].filter((job) => job.projectId === projectId && job.status === 'running')
     const cancelled = await Promise.all(running.map((job) => this.cancel(job.id)))

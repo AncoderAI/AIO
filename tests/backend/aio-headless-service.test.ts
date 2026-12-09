@@ -52,11 +52,16 @@ describe('headless coding CLI service', () => {
     await service.start({ pluginId: 'claude', projectId: 'one', cwd: '/one', prompt: 'first' })
     await service.start({ pluginId: 'claude', projectId: 'two', cwd: '/two', prompt: 'second' })
 
+    expect(service.runningJob('one')).toMatchObject({ projectId: 'one', status: 'running', pluginId: 'claude' })
+    expect(service.runningJob('two')?.projectId).toBe('two')
+    expect(service.runningJob('missing')).toBeUndefined()
     expect(await service.cancelProject('one')).toBe(true)
     expect(cancelCoding).toHaveBeenCalledExactlyOnceWith('session-1')
     service.onCodingSession({ ...runningSession('session-1'), status: 'cancelled', revision: 2 })
     expect(service.isProjectRunning('one')).toBe(false)
     expect(service.isProjectRunning('two')).toBe(true)
+    expect(service.runningJob('one')).toBeUndefined()
+    expect(service.runningJob('two')?.projectId).toBe('two')
   })
 
   it('reports running jobs as active and releases them on completion', async () => {

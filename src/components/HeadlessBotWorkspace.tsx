@@ -84,6 +84,7 @@ interface HeadlessBotScope {
   modelRoute?: string
   processing?: boolean
   waitingForWorktree?: boolean
+  waitingForWorktreeReason?: 'starting' | 'running'
   error?: string
   queued?: QueuedMessage[]
   queuePaused?: boolean
@@ -474,8 +475,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       if (!ignoredJobs.current.has(running.job.id)) adoptJob(target, running.job)
       return
     }
-    if (turns?.some((turn) => turn.projectId === projectId && (turn.state === 'starting' || turn.state === 'settling'))) {
-      patch(target, (current) => current.waitingForWorktree ? current : { ...current, waitingForWorktree: true })
+    const pending = turns?.find((turn) => turn.projectId === projectId && (turn.state === 'starting' || turn.state === 'settling'))
+    if (pending) {
+      patch(target, (current) => current.waitingForWorktree ? current : {
+        ...current,
+        waitingForWorktree: true,
+        waitingForWorktreeReason: pending.state === 'starting' ? 'starting' : 'running',
+      })
       return
     }
     // The turn may have finished between the event stream and this query.
@@ -889,7 +895,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           break
         } catch (error) {
           if (errorMessage(error) !== HEADLESS_WORKTREE_BUSY_MESSAGE) throw error
-          patch(key, (current) => current.waitingForWorktree ? current : { ...current, waitingForWorktree: true })
+patch(key, (current) => current.waitingForWorktree ? current : {
+            ...current,
+            waitingForWorktree: true,
+            waitingForWorktreeReason: 'running',
+          })
           if (!mounted.current || pendingCancels.current.has(key)) {
             withdrewWhileWaiting = true
             throw error
@@ -915,6 +925,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
               pendingDelivery: undefined,
               processing: false,
               waitingForWorktree: !holder.job,
+              waitingForWorktreeReason: holder.job ? 'running' : 'starting',
               error: undefined,
               queuePaused: false,
             }))
@@ -924,7 +935,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           }
           // Busy without a visible owner is a short host-side race. Keep the
           // input queued and retry; never expire it into an unsendable state.
-          await new Promise<void>((resolve) => setTimeout(resolve, 1_000))
+          // The project-state RPC can still distinguish pre-turn preparation.
+          const state = await window.prime?.headless?.projectState?.(projectId)?.catch(() => undefined)
+          if (state?.starting) {
+            patch(key, (current) => ({ ...current, waitingForWorktreeReason: 'starting' }))
+            await new Promise<void>((resolve) => setTimeout(resolve, 2_000))
+          } else {
+            await new Promise<void>((resolve) => setTimeout(resolve, 1_000))
+          }
           if (!mounted.current || pendingCancels.current.has(key)) {
             withdrewWhileWaiting = true
             throw error
@@ -1356,7 +1374,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }}>{locale === 'zh-CN' ? '继续发送' : 'Resume queue'}</button>
     </div> : null}
     <form className="headless-bot-workspace__composer" onSubmit={submit}>
-      {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t('headlessBot.waitingForWorktree')}</p> : null}
+      {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree')}</p> : null}
       {scope?.restoredJobId ? <p className="headless-bot-workspace__hint" role="status">
         {locale === 'zh-CN'
           ? '上一次任务仍在运行，队列将在它结束后继续发送。'

@@ -699,6 +699,9 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       await context.settlingWorktreeProjects.get(projectId)
       const record = await context.agentWorktrees.findByProjectId(projectId)
       if (!record) throw new Error('The session worktree was discarded before the turn started')
+      // A resumed tab takes ownership back from a close request that was left
+      // pending while the worktree was busy.
+      if (record.disposeRequestedAt) await context.agentWorktrees.clearDispose(record.id, record.disposeRequestedAt)
       if (context.startingWorktreeProjects.has(projectId) || context.headless.isProjectRunning(projectId)) {
         throw new Error(HEADLESS_WORKTREE_BUSY_MESSAGE)
       }
@@ -958,12 +961,24 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (settling) await settling
       record = (await context.agentWorktrees.all()).find((item) => item.id === id)
       if (!record) return false
-      if (!await waitForWorktreeIdle(context, record.projectId, record.id)) return false
+      if (!await waitForWorktreeIdle(context, record.projectId, record.id)) {
+        // The tab is already closing, so remember the intent and finish the
+        // removal as soon as the turn and its integration work settle.
+        await context.agentWorktrees.requestDispose(id)
+        return false
+      }
       const projectId = record.projectId
       if (!await context.agentWorktrees.discardClean(cwd, id)) return false
       await context.headlessRecovery.clearProject(projectId)
       await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== projectId) })
       return true
+    }
+    case 'headless:project-state': {
+      const projectId = requireId(first, 'project id')
+      return {
+        starting: context.startingWorktreeProjects.has(projectId),
+        job: context.headless.runningJob(projectId),
+      }
     }
     case 'projects:list-agent-worktrees': {
       if (context.smoke) return []
@@ -1480,11 +1495,49 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       .finally(() => { worktreeRetryActive = false })
   }, 30_000)
   worktreeRetryTimer.unref()
+  // A tab that closes while its turn is still running leaves a durable close
+  // intent on the record. Finish those removals here instead of losing them
+  // when the renderer's one-shot request returns while the project is busy.
+  let disposalActive = false
+  const disposalTimer = setInterval(() => {
+    if (disposalActive || context.shuttingDown) return
+    disposalActive = true
+    void (async () => {
+      for (const snapshot of await agentWorktrees.all()) {
+        if (!snapshot.disposeRequestedAt || context.shuttingDown) continue
+        // Re-read before acting: a reopened tab clears the intent in
+        // headless:start, and that start must not be cancelled by this sweep.
+        const record = await agentWorktrees.findByProjectId(snapshot.projectId)
+        if (!record?.disposeRequestedAt || context.shuttingDown) continue
+        if (startingWorktreeProjects.has(record.projectId)
+          || headless.isProjectRunning(record.projectId)
+          || worktreeAutomation.isRunning(record.id)) {
+          await headless.cancelProject(record.projectId)
+          continue
+        }
+        const repository = ownerRepository(record)
+        if (!repository) {
+          await agentWorktrees.clearDispose(record.id, record.disposeRequestedAt)
+          continue
+        }
+        if (await agentWorktrees.discardClean(repository, record.id, record.disposeRequestedAt)) {
+          await headlessRecovery.clearProject(record.projectId)
+          await store.update((state) => {
+            state.projects = state.projects.filter((project) => project.id !== record.projectId)
+          })
+        } else {
+          await agentWorktrees.clearDispose(record.id, record.disposeRequestedAt)
+        }
+      }
+    })().catch((error) => diagnostic(`[workbench-service] dispose closed worktrees: ${errorMessage(error)}`))
+      .finally(() => { disposalActive = false })
+  }, 5_000)
+  disposalTimer.unref()
   let sessionChangesStarted = false
   context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
-  ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli, appDataPath,
+  ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => { clearInterval(worktreeRetryTimer); clearInterval(disposalTimer) }, headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli, appDataPath,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true

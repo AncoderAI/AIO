@@ -68,6 +68,8 @@ function parseRecord(value: unknown): AgentWorktreeRecord | undefined {
     changeCount: Number.isSafeInteger(value.changeCount) && Number(value.changeCount) >= 0 ? Number(value.changeCount) : 0,
     error: typeof value.error === 'string' ? value.error.slice(0, 500) : undefined,
     released: value.released === true,
+    disposeRequestedAt: typeof value.disposeRequestedAt === 'string' && Number.isFinite(Date.parse(value.disposeRequestedAt))
+      ? value.disposeRequestedAt : undefined,
     automation: parseAutomation(value.automation),
   }
 }
@@ -234,12 +236,17 @@ export class AgentWorktreeManager {
     return { ...stored, automation: stored.automation ? { ...stored.automation } : undefined }
   }
 
-  /** Removes a clean worktree whose branch is unchanged or already merged; used when its tab closes. */
-  async discardClean(ownerCwd: string, id: string): Promise<boolean> {
+  /**
+   * Removes a clean worktree whose branch is unchanged or already merged; used
+   * when its tab closes. A background sweep passes the close intent it acted
+   * on so a tab that reopened and started a turn in the meantime wins.
+   */
+  async discardClean(ownerCwd: string, id: string, expectedDispose?: string): Promise<boolean> {
     await this.load()
     const owner = await this.options.authorizeOwner(ownerCwd)
     const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
     if (!record || this.discarding.has(record.projectId)) return false
+    if (expectedDispose !== undefined && record.disposeRequestedAt !== expectedDispose) return false
     this.discarding.add(record.projectId)
     try {
       const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
@@ -257,6 +264,7 @@ export class AgentWorktreeManager {
       if (linked.head !== record.baseCommit && !await this.mergedInto(owner.cwd, record, linked.head)) return false
       const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { ...options, cwd: record.cwd })
       if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout) return false
+      if (expectedDispose !== undefined && this.state.worktrees.find((item) => item.id === id)?.disposeRequestedAt !== expectedDispose) return false
       const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', record.cwd], { ...options, cwd: owner.cwd })
       if (removed.code !== 0 || removed.timedOut) return false
       await runProcess('git', ['update-ref', '-d', ref, linked.head], { ...options, cwd: owner.cwd })
@@ -330,6 +338,29 @@ export class AgentWorktreeManager {
   async all(): Promise<AgentWorktreeRecord[]> {
     await this.load()
     return this.state.worktrees.map((record) => ({ ...record, automation: record.automation ? { ...record.automation } : undefined }))
+  }
+
+  /** Persists a close intent so a busy or briefly unavailable worktree is still removed later. */
+  async requestDispose(id: string): Promise<boolean> {
+    await this.load()
+    const record = this.state.worktrees.find((item) => item.id === id)
+    if (!record) return false
+    if (!record.disposeRequestedAt) {
+      record.disposeRequestedAt = new Date().toISOString()
+      record.updatedAt = record.disposeRequestedAt
+      await this.persist()
+    }
+    return true
+  }
+
+  /** Clears one close intent; a newer request for the same worktree is preserved. */
+  async clearDispose(id: string, requestedAt?: string): Promise<void> {
+    await this.load()
+    const record = this.state.worktrees.find((item) => item.id === id)
+    if (!record?.disposeRequestedAt || (requestedAt && record.disposeRequestedAt !== requestedAt)) return
+    record.disposeRequestedAt = undefined
+    record.updatedAt = new Date().toISOString()
+    await this.persist()
   }
 
   async diff(cwdValue: string, id: string): Promise<GitDiff> {

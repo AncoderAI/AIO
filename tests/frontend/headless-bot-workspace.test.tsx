@@ -112,13 +112,13 @@ describe('HeadlessBotWorkspace', () => {
     await render()
     await typeAndSend('OMP follow-up')
     expect(run).toHaveBeenCalledTimes(1)
-    expect(container.querySelector('[role="status"]')?.textContent).toContain('when the session worktree is available')
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('previous turn is still using this session worktree')
     await act(async () => vi.advanceTimersByTimeAsync(2_000))
     expect(run).toHaveBeenCalledTimes(3)
     expect(run.mock.calls.map(([options]) => options.prompt)).toEqual(Array(3).fill('OMP follow-up'))
     expect(container.querySelectorAll('.headless-bot-message.is-user')).toHaveLength(1)
     expect(container.querySelector('[role="alert"]')).toBeNull()
-    expect(container.textContent).not.toContain('when the session worktree is available')
+    expect(container.textContent).not.toContain('previous turn is still using this session worktree')
   })
 
   it('restores a waiting OMP message when Stop is clicked, without another start attempt', async () => {
@@ -135,9 +135,10 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull()
   })
 
-  it('never expires a queued OMP input while the worktree stays busy', async () => {
+  it('keeps waiting without a deadline and sends when the worktree eventually frees', async () => {
     vi.useFakeTimers()
     choice = 'omp'
+    const succeed = run.getMockImplementation() as (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => Promise<HeadlessTask>
     run.mockRejectedValue(HEADLESS_WORKTREE_BUSY_MESSAGE)
     await render()
     await typeAndSend('retry later')
@@ -145,7 +146,26 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('.headless-bot-message.is-user')?.textContent).toContain('retry later')
     expect(container.querySelector('[role="alert"]')).toBeNull()
     expect(container.textContent).not.toContain('still busy')
-    expect(container.textContent).toContain('when the session worktree is available')
+    expect(container.querySelector('[role="status"]')?.textContent)
+      .toContain('previous turn is still using this session worktree')
+    const attempts = run.mock.calls.length
+    run.mockImplementation(succeed)
+    await act(async () => vi.advanceTimersByTimeAsync(1_000))
+    expect(run.mock.calls.length).toBe(attempts + 1)
+    expect(container.querySelector('[role="status"]')).toBeNull()
+  })
+
+  it('distinguishes a starting session worktree from a running turn', async () => {
+    vi.useFakeTimers()
+    choice = 'omp'
+    run.mockRejectedValueOnce(HEADLESS_WORKTREE_BUSY_MESSAGE)
+    Object.assign(window.prime!.headless!, { projectState: vi.fn(async () => ({ starting: true })) })
+    await render()
+    await typeAndSend('queued while starting')
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Preparing this session worktree')
+    await act(async () => vi.advanceTimersByTimeAsync(2_000))
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('[role="status"]')).toBeNull()
   })
 
   it('adopts a running host turn and sends the queued input when it ends', async () => {
@@ -257,7 +277,7 @@ describe('HeadlessBotWorkspace', () => {
     }))
     expect(run).toHaveBeenCalledTimes(2)
     expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'deferred follow-up' })
-  })
+})
 
   it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)(
     'keeps independent %s inputs for later turns when native steering is unavailable', async (provider) => {
