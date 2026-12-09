@@ -65,6 +65,38 @@ describe('AgentWorktreeManager', () => {
     expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
   })
 
+  it('discards a used worktree once the session committed nothing', async () => {
+    const { root, cwd } = await repository()
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async (directory) => ({
+        id: directory, path: directory, folders: [directory], primaryFolder: directory,
+        name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+      }),
+      status,
+    })
+    const options = { kind: 'headless', agent: 'claude' } as const
+    const untouched = await manager.create(cwd, options)
+    const committed = await manager.create(cwd, options)
+    const dirty = await manager.create(cwd, options)
+    manager.markUsed(untouched.projectId)
+    manager.markUsed(committed.projectId)
+    manager.markUsed(dirty.projectId)
+    await writeFile(join(committed.cwd, 'shared.txt'), 'changed\n')
+    await git(committed.cwd, 'commit', '-aqm', 'session change')
+    await writeFile(join(dirty.cwd, 'untracked.txt'), 'keep')
+
+    expect(await manager.discard(cwd, committed.id)).toBeUndefined()
+    expect(await manager.discard(cwd, dirty.id)).toBeUndefined()
+    expect(await manager.discard(cwd, untouched.id)).toMatchObject({ id: untouched.id })
+    await expect(stat(untouched.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'branch', '--list', untouched.branch)).stdout).toBe('')
+    expect((await manager.list(cwd, false)).map(({ id }) => id)).toEqual([dirty.id, committed.id])
+    expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
+    expect((await git(committed.cwd, 'log', '-1', '--format=%s')).stdout.trim()).toBe('session change')
+  }, 30_000)
+
   it.skipIf(process.platform !== 'win32')('checks out long paths without changing repository Git configuration', async () => {
     const { root, cwd } = await repository()
     const file = join('a'.repeat(75), 'b'.repeat(75), 'source.c')

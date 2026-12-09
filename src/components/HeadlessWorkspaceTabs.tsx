@@ -1,5 +1,5 @@
 import { Bot, BrainCircuit, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
-import { forwardRef, useCallback, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { isNotGitRepository } from '@/lib/errors'
@@ -145,6 +145,37 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       }
     }
   }, [discardWorktree, onError, updateTab])
+
+  // A finished session that committed nothing has its worktree and branch recycled. Keep the
+  // transcript in the tab and prepare a fresh worktree so the next message still runs isolated.
+  useEffect(() => {
+    const subscribe = window.prime?.headless?.onWorktreeRecycled
+    if (!subscribe) return
+    return subscribe(({ worktreeId }) => {
+      const recycled = [...preparations.current.entries()]
+        .filter(([, entry]) => entry.worktreeId === worktreeId)
+        .map(([id]) => id)
+      if (!recycled.length) return
+      for (const id of recycled) {
+        const entry = preparations.current.get(id)!
+        entry.worktreeId = undefined
+        entry.idle = true
+        entry.submitted = false
+      }
+      const stale = new Set(recycled)
+      setScopes((current) => {
+        let changed = false
+        const next = Object.fromEntries(Object.entries(current).map(([key, scope]) => {
+          const tabs = scope.tabs.map((tab) => stale.has(tab.id)
+            ? { ...tab, preparing: true, preparationError: undefined, branch: undefined }
+            : tab)
+          if (tabs.some((tab, index) => tab !== scope.tabs[index])) changed = true
+          return [key, { ...scope, tabs }]
+        }))
+        return changed ? next : current
+      })
+    })
+  }, [])
 
   const draftChanged = (id: string, hasContent: boolean) => {
     const entry = preparations.current.get(id)

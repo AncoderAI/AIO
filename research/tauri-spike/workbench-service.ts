@@ -1216,8 +1216,29 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const ownerRepository = (record: import('../../src/types/api').AgentWorktreeRecord): string | undefined => (
     context.store.getProjects().find((project) => project.id === record.ownerProjectId)?.primaryFolder
   )
+  const recycleUnchangedWorktree = async (record: AgentWorktreeRecord, repositoryPath: string): Promise<boolean> => {
+    // Only a finished ordinary headless session is recycled. Terminal worktrees can still be open
+    // while delivery polls, and Bot conversations keep their worktree because results, checkpoints,
+    // and resumable input are keyed by that project and directory.
+    const removed = await agentWorktrees.discard(repositoryPath, record.id, async (candidate) => (
+      candidate.kind === 'headless'
+      && !candidate.role
+      && !context.startingWorktreeProjects.has(candidate.projectId)
+      && !context.headless.isProjectRunning(candidate.projectId)
+      && !context.worktreeAutomation.isRunning(candidate.id)
+      && await authorizedCwd(context, candidate.cwd, candidate.projectId).then(() => true, () => false)
+    ))
+    if (!removed) return false
+    await context.headlessRecovery.clearProject(removed.projectId)
+    await context.store.update((state) => {
+      state.projects = state.projects.filter((project) => project.id !== removed.projectId)
+    })
+    emit({ event: 'headless:worktree-recycled', payload: { worktreeId: removed.id, projectId: removed.projectId, cwd: removed.cwd } })
+    return true
+  }
   const worktreeAutomation = new SessionWorktreeAutomation({
     update: (record, status) => agentWorktrees.updateAutomation(record.id, status),
+    recycle: (record, repositoryPath) => recycleUnchangedWorktree(record, repositoryPath),
     startResolver: async (record, path, files, delivery) => {
       const existed = context.store.getProjects().some((project) => resolve(project.primaryFolder) === resolve(path))
       const project = await addSelectedProject(context, path)

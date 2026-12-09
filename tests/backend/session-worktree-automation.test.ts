@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AgentWorktreeManager } from '../../research/tauri-spike/agent-worktrees'
 import { SessionWorktreeAutomation } from '../../research/tauri-spike/session-worktree-automation'
 import { TerminalWorktreeDelivery } from '../../research/tauri-spike/terminal-worktree-delivery'
 import type { AgentWorktreeAutomationStatus, AgentWorktreeRecord } from '../../src/types/api'
@@ -127,6 +128,50 @@ describe('automatic session delivery', () => {
     }
   }, 30_000)
 
+
+  it('recycles the session worktree when a completed turn committed nothing', async () => {
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async (directory) => ({
+        id: directory, path: directory, folders: [directory], primaryFolder: directory,
+        name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+      }),
+      status: async () => ({ isRepo: true, branch: 'main', files: [] }),
+    })
+    const record = await manager.create(repo, { kind: 'headless', agent: 'omp' })
+    manager.markUsed(record.projectId)
+    const verify = vi.fn(async () => undefined)
+    const automation = new SessionWorktreeAutomation({
+      update: (item, status) => manager.updateAutomation(item.id, status),
+      recycle: async (item, repository) => Boolean(await manager.discard(repository, item.id)),
+      verify,
+    })
+    try {
+      await automation.deliver(record, repo)
+      await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+      expect(git(repo, 'branch', '--list', record.branch)).toBe('')
+      expect(await manager.list(repo, false)).toEqual([])
+      expect(verify).not.toHaveBeenCalled()
+      expect(git(repo, 'rev-parse', 'HEAD')).toBe(base)
+    } finally {
+      await rm(record.cwd, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it('keeps a session worktree that still owns undelivered commits', async () => {
+    const record = session('keep')
+    const recycle = vi.fn(async () => true)
+    try {
+      await writeFile(join(record.cwd, 'result.txt'), 'result')
+      const automation = new SessionWorktreeAutomation({ update: async () => undefined, recycle, verify: async () => {} })
+      await automation.deliver(record, repo)
+      expect(recycle).not.toHaveBeenCalled()
+      expect(await readFile(join(repo, 'result.txt'), 'utf8')).toBe('result')
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
 
   it('runs the original npm verification on the integrated worktree before landing', async () => {
     await writeFile(join(repo, 'package.json'), JSON.stringify({

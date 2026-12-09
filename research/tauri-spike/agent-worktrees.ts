@@ -181,9 +181,24 @@ export class AgentWorktreeManager {
   }
 
   async discardUnused(ownerCwd: string, id: string, canDiscard: (record: AgentWorktreeRecord) => Promise<boolean>): Promise<AgentWorktreeRecord | undefined> {
+    await this.load()
     const owner = await this.options.authorizeOwner(ownerCwd)
     const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
-    if (!record || this.unused.get(record.projectId) !== owner.cwd || this.discarding.has(record.projectId)) return
+    if (!record || this.unused.get(record.projectId) !== owner.cwd) return
+    return this.discard(owner.cwd, record.id, canDiscard)
+  }
+
+  /**
+   * Removes a worktree and its session branch once it has no changes of its own, even after a
+   * completed session. The untouched check keeps commit history that was never delivered.
+   */
+  async discard(
+    ownerCwd: string, id: string, canDiscard: (record: AgentWorktreeRecord) => Promise<boolean> = async () => true,
+  ): Promise<AgentWorktreeRecord | undefined> {
+    await this.load()
+    const owner = await this.options.authorizeOwner(ownerCwd)
+    const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
+    if (!record || this.discarding.has(record.projectId)) return
     this.discarding.add(record.projectId)
     try {
       if (!await canDiscard(record)) return

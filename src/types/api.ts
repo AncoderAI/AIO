@@ -480,6 +480,14 @@ export interface AgentWorktreeRecord {
   recovery?: { phase: 'running' | 'interrupted'; error?: string }
 }
 
+export interface AgentWorktreeRecycledEvent {
+  /** Worktree record that was removed because the session committed nothing. */
+  worktreeId: string
+  /** Worktree project id that the session tabs were opened against. */
+  projectId: string
+  cwd: string
+}
+
 export interface GitFileChange {
   path: string
   status: string
@@ -1198,6 +1206,7 @@ export interface PrimeWorkApi {
     steer?(id: string, text: string, images?: readonly PromptImage[]): Promise<boolean>
     offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
+    onWorktreeRecycled?(callback: (event: AgentWorktreeRecycledEvent) => void): () => void
     listBotResults?(projectId: string, cwd: string, conversationId: string): Promise<BotRecoveryResult[]>
     onBotResultsChanged?(listener: () => void): () => void
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>

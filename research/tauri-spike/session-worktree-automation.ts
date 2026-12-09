@@ -14,6 +14,7 @@ interface AutomationOptions {
   update(record: AgentWorktreeRecord, status: AgentWorktreeAutomationStatus): Promise<unknown>
   startResolver?(record: AgentWorktreeRecord, path: string, files: readonly string[], delivery: SessionDelivery): Promise<void>
   verify?(cwd: string, repository: string, baseCommit: string): Promise<void>
+  recycle?(record: AgentWorktreeRecord, repositoryPath: string): Promise<boolean>
 }
 
 async function git(cwd: string, args: readonly string[], expected = 0): Promise<string> {
@@ -89,6 +90,13 @@ export class SessionWorktreeAutomation {
   }
 
   async publish(record: AgentWorktreeRecord, repositoryPath: string, commit: string): Promise<void> {
+    if (commit === record.baseCommit) {
+      // The session committed nothing, so there is nothing to integrate. Recycle its worktree and
+      // branch instead of leaving an idle session behind, unless a newer delivery is still running.
+      if (this.active.has(record.id) || this.queued.has(record.id)) return
+      await this.options.recycle?.(record, repositoryPath)
+      return
+    }
     if (this.active.has(record.id)) {
       // Commits on a session branch are cumulative, so only the newest queued delivery matters.
       this.queued.set(record.id, { record, repositoryPath, commit })
