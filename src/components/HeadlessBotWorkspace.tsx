@@ -22,7 +22,7 @@ import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/ri
 import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
-import type { BotDispatchSummary, BotRecoveryResult, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
+import type { BotDispatchSummary, BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
 import type { CodingActivity } from '@/types/coding'
 import { AssistantReply } from './CodingActivityList'
 import { HeadlessMessageActions } from './HeadlessMessageActions'
@@ -89,6 +89,8 @@ interface HeadlessBotScope {
   queuePaused?: boolean
   /** A turn persisted as running that the restored queue must not race. */
   restoredJobId?: string
+  /** Set when this renderer adopted a host turn it did not start. */
+  adoptedJobId?: string
   pendingDelivery?: QueuedMessage
   olderCursor?: string
   loadingOlder?: boolean
@@ -272,6 +274,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const key = tabId ?? scopeKey(projectId, cwd, choice, role)
   const [editing, setEditing] = useState<{ key: string; index: number; text: string }>()
   const [actionError, setActionError] = useState<{ key: string; message: string }>()
+  const [hostReconciledKey, setHostReconciledKey] = useState<string>()
   const [recoveryCandidates, setRecoveryCandidates] = useState<PendingInputCandidate[]>([])
   const [scopes, setScopes] = useState<ScopeMap>(() => key && (initialSession || initialResume)
     ? { [key]: { draft: '', messages: initialSession?.messages ?? [], resume: initialSession?.resume ?? initialResume, botConversationId: initialSession?.botConversationId, olderCursor: initialSession?.olderCursor } }
@@ -298,6 +301,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const skipStorageSave = useRef(new Set<string>())
   const activePendingStorage = useRef<{ key: string; projectId: string; provider: string } | undefined>(undefined)
   const confirmedDeliveries = useRef(new Set<string>())
+  /** Host jobs this renderer stopped explicitly; never re-adopt them while they settle. */
+  const ignoredJobs = useRef(new Set<string>())
   const pendingCancels = useRef(new Map<string, { promise: Promise<boolean>; resolve(value: boolean): void }>())
   const queueSequence = useRef(0)
   const composing = useRef(false)
@@ -362,9 +367,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
     patch(target, (current) => {
       if (current.restoredJobId !== jobId) return current
+      const adopted = current.adoptedJobId === jobId
       return {
         ...current,
         restoredJobId: undefined,
+        processing: adopted ? false : current.processing,
+        adoptedJobId: adopted ? undefined : current.adoptedJobId,
+        job: adopted ? undefined : current.job,
         // The old turn may have adopted queued inputs in-turn before the UI
         // stopped. Those are delivered; drop them instead of sending again.
         queued: handled?.length
@@ -373,6 +382,131 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
     })
   }
+
+  /** Apply a terminal snapshot and release every gate that blocks the queue. */
+  const settleAdoptedJob = useStableCallback((target: string, job: HeadlessJob) => {
+    if (!mounted.current) return
+    ignoredJobs.current.delete(job.id)
+    const succeeded = job.status === 'completed' || job.status === 'idle'
+    const steered = succeeded ? steeredDeliveries.current.get(job.id) : undefined
+    const handled = new Set([...(succeeded ? job.handledInputIds ?? [] : []), ...(steered ?? [])])
+    steeredDeliveries.current.delete(job.id)
+    if (inputOffers.current?.jobId === job.id) inputOffers.current = undefined
+    for (const inputId of handled) {
+      confirmedDeliveries.current.add(inputId)
+      if (draftProjectId) removePendingInput(window.localStorage, role, draftProjectId, choice, inputId)
+    }
+    patch(target, (current) => {
+      if (current.adoptedJobId !== job.id && current.restoredJobId !== job.id) return current
+      const adopted = current.adoptedJobId === job.id
+      return {
+        ...current,
+        job,
+        ...(adopted
+          ? { messages: updateAssistant(current.messages, { ...job, completedAt: job.completedAt ?? Date.now() }) }
+          : {}),
+        processing: false,
+        restoredJobId: undefined,
+        adoptedJobId: undefined,
+        waitingForWorktree: false,
+        pendingDelivery: undefined,
+        resume: job.resume ?? current.resume,
+        botConversationId: job.botConversationId ?? current.botConversationId,
+        error: job.status === 'failed'
+          ? job.error ?? (role === 'bot' ? t('headlessBot.failed') : ordinaryCopy.failed)
+          : undefined,
+        // Stop and failure pause an ordinary queue; a completed turn releases it.
+        queuePaused: role !== 'bot' && !succeeded,
+        queued: handled.size
+          ? current.queued?.filter(({ persistenceId }) => !persistenceId || !handled.has(persistenceId))
+          : current.queued,
+      }
+    })
+  })
+
+  /**
+   * Take over a running host turn. Adoption keeps the transcript live and,
+   * more importantly, keeps `busy` true until the host really finishes so the
+   * queue can continue instead of retrying a start that is guaranteed to fail.
+   */
+  const adoptJob = useStableCallback((target: string, job: HeadlessJob) => {
+    if (!mounted.current || ignoredJobs.current.has(job.id)) return
+    patch(target, (current) => {
+      if (job.status !== 'running') {
+        return current
+      }
+      // A local delivery is authoritative while it is being admitted.
+      if (current.pendingDelivery) return current
+      const adopted = current.adoptedJobId === job.id
+      // Append a live assistant bubble on the first snapshot; later events
+      // replace it instead of growing the transcript.
+      const messages = adopted
+        ? updateAssistant(current.messages, job)
+        : updateAssistant([...current.messages, { role: 'assistant', text: '' }], job)
+      return {
+        ...current,
+        job,
+        processing: true,
+        restoredJobId: job.id,
+        adoptedJobId: job.id,
+        waitingForWorktree: false,
+        // A pause persisted by an earlier busy/failed attempt must not strand
+        // the queue behind a turn that is now running normally.
+        queuePaused: false,
+        resume: job.resume ?? current.resume,
+        botConversationId: job.botConversationId ?? current.botConversationId,
+        messages,
+      }
+    })
+  })
+
+  const syncActiveTurn = useStableCallback(async (target: string, knownJobId?: string) => {
+    const active = window.prime?.headless?.active
+    if (!projectId) return
+    if (inFlight.current.has(target) || tasks.current.has(target)) return
+    let turns: HeadlessActiveTurn[] | undefined
+    if (active) {
+      try { turns = await active(projectId) } catch { turns = undefined }
+    }
+    if (!mounted.current) return
+    const running = turns?.find((turn) => turn.projectId === projectId && turn.state === 'running' && turn.job)
+    if (running?.job) {
+      if (!ignoredJobs.current.has(running.job.id)) adoptJob(target, running.job)
+      return
+    }
+    if (turns?.some((turn) => turn.projectId === projectId && (turn.state === 'starting' || turn.state === 'settling'))) {
+      patch(target, (current) => current.waitingForWorktree ? current : { ...current, waitingForWorktree: true })
+      return
+    }
+    // The turn may have finished between the event stream and this query.
+    if (knownJobId) {
+      const get = window.prime?.headless?.get
+      if (get) {
+        let job: HeadlessJob | undefined
+        try { job = await get(knownJobId) } catch { job = undefined }
+        if (!mounted.current) return
+        if (job?.status === 'running') {
+          if (!ignoredJobs.current.has(job.id)) adoptJob(target, job)
+          return
+        }
+        if (job) {
+          settleAdoptedJob(target, job)
+          return
+        }
+      }
+    }
+    patch(target, (current) => {
+      if (!current.waitingForWorktree && !current.restoredJobId && !current.processing) return current
+      return {
+        ...current,
+        waitingForWorktree: false,
+        processing: false,
+        restoredJobId: undefined,
+        adoptedJobId: undefined,
+        job: current.job?.status === 'running' ? undefined : current.job,
+      }
+    })
+  })
 
   // A queue restored next to a job that was still running must wait for that
   // turn, but only until the host confirms its real state. Marking every
@@ -384,18 +518,49 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       releaseRestoredJob(target, jobId)
       return
     }
-    for (;;) {
-      let job: HeadlessJob | undefined
-      try { job = await get(jobId) } catch { job = undefined }
-      if (!mounted.current) return
-      if (job?.status !== 'running') {
-        releaseRestoredJob(target, jobId, job?.handledInputIds)
-        return
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 5_000))
-      if (!mounted.current) return
+    if (inFlight.current.has(target) || tasks.current.has(target)) return
+    let job: HeadlessJob | undefined
+    try { job = await get(jobId) } catch { job = undefined }
+    if (!mounted.current) return
+    if (job?.status !== 'running') {
+      if (job) settleAdoptedJob(target, job)
+      else releaseRestoredJob(target, jobId)
+      return
     }
+    adoptJob(target, job)
   })
+
+  // Reconcile with the host on mount and while the UI is waiting for a turn it
+  // did not start. Events are the fast path; this poll is the fallback when an
+  // event is lost across a reload or a host restart.
+  useEffect(() => {
+    if (!key || !projectId) return
+    const canQueryHost = Boolean(window.prime?.headless?.active || window.prime?.headless?.get)
+    if (!canQueryHost) {
+      setHostReconciledKey(key)
+      return
+    }
+    // Hold automatic dispatch until the first host query answers. A restart
+    // recovery or a turn that is still running must get the chance to claim
+    // the worktree before a restored queue starts another turn.
+    void syncActiveTurn(key, scope?.restoredJobId).finally(() => {
+      if (mounted.current) setHostReconciledKey(key)
+    })
+    if (!scope?.waitingForWorktree && !scope?.restoredJobId && !scope?.processing) return
+    const timer = window.setInterval(() => { void syncActiveTurn(key, scope?.restoredJobId) }, 2_000)
+    return () => window.clearInterval(timer)
+  }, [key, projectId, scope?.processing, scope?.restoredJobId, scope?.waitingForWorktree, syncActiveTurn])
+
+  useEffect(() => {
+    const subscribe = window.prime?.headless?.onEvent
+    if (!subscribe || !key || !projectId) return
+    return subscribe((job) => {
+      if (job.projectId !== projectId) return
+      if (inFlight.current.has(key) || tasks.current.has(key)) return
+      if (job.status === 'running') adoptJob(key, job)
+      else settleAdoptedJob(key, job)
+    })
+  }, [adoptJob, key, projectId, settleAdoptedJob])
 
   useEffect(() => pendingInputStorageKey ? registerActivePendingInput(pendingInputStorageKey) : undefined, [pendingInputStorageKey])
 
@@ -672,6 +837,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     let admitted = false
     let activeJobId: string | undefined
     let withdrewWhileWaiting = false
+    let deferredToOwner = false
     const startedAt = Date.now()
     savePendingNow([delivery, ...(scope?.queued ?? []).filter(({ id }) => id !== message.id)], false)
     patch(key, (current) => ({
@@ -716,7 +882,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           messages: updateAssistant(current.messages, job),
         }))
       }
-      const waitUntil = Date.now() + 120_000
       let task: HeadlessTask
       for (;;) {
         try {
@@ -725,12 +890,45 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         } catch (error) {
           if (errorMessage(error) !== HEADLESS_WORKTREE_BUSY_MESSAGE) throw error
           patch(key, (current) => current.waitingForWorktree ? current : { ...current, waitingForWorktree: true })
+          if (!mounted.current || pendingCancels.current.has(key)) {
+            withdrewWhileWaiting = true
+            throw error
+          }
+          let turns: HeadlessActiveTurn[] | undefined
+          try { turns = await window.prime?.headless?.active?.(projectId) } catch { turns = undefined }
+          if (!mounted.current || pendingCancels.current.has(key)) {
+            withdrewWhileWaiting = true
+            throw error
+          }
+          const holder = turns?.find((turn) => turn.projectId === projectId && turn.state === 'running' && turn.job
+              && !ignoredJobs.current.has(turn.job.id))
+            ?? turns?.find((turn) => turn.projectId === projectId && (turn.state === 'starting' || turn.state === 'settling'))
+          if (holder) {
+            // The worktree is legitimately owned by another turn (usually one
+            // recovered in the host after a reload). Put this input back in
+            // the queue and adopt the owner instead of treating the busy
+            // worktree as a failed send.
+            patch(key, (current) => ({
+              ...current,
+              messages: current.messages.slice(0, -2),
+              queued: [{ ...message, persistenceId: delivery.persistenceId, deliveryUncertain: false }, ...(current.queued ?? [])],
+              pendingDelivery: undefined,
+              processing: false,
+              waitingForWorktree: !holder.job,
+              error: undefined,
+              queuePaused: false,
+            }))
+            if (holder.job) adoptJob(key, holder.job)
+            deferredToOwner = true
+            throw error
+          }
+          // Busy without a visible owner is a short host-side race. Keep the
+          // input queued and retry; never expire it into an unsendable state.
           await new Promise<void>((resolve) => setTimeout(resolve, 1_000))
           if (!mounted.current || pendingCancels.current.has(key)) {
             withdrewWhileWaiting = true
             throw error
           }
-          if (Date.now() >= waitUntil) throw new Error(t('headlessBot.worktreeWaitExpired'))
         }
       }
       admitted = true
@@ -785,7 +983,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         steeredDeliveries.current.delete(activeJobId)
         if (inputOffers.current?.jobId === activeJobId) inputOffers.current = undefined
       }
-      patch(key, (current) => {
+      // When the worktree is owned by an adopted turn, this input is already back
+      // in the queue and must not be reported as a failed delivery.
+      if (!deferredToOwner || withdrewWhileWaiting) patch(key, (current) => {
         const queued = !admitted && role === 'bot' && !withdrewWhileWaiting
           ? [{ ...message, persistenceId: delivery.persistenceId, deliveryUncertain: true }, ...(current.queued ?? [])]
           : !admitted && message.images?.length ? [message, ...(current.queued ?? [])] : current.queued
@@ -877,12 +1077,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   useEffect(() => {
     // A turn restored from disk may still be running in the host. Wait for the
     // reconciliation to release it before dispatching queued inputs.
-    if (canDispatch && !busy && !scope?.queuePaused && !scope?.restoredJobId && nextMessage) {
+    if (canDispatch && hostReconciledKey === key && !busy && !scope?.queuePaused && !scope?.restoredJobId
+      && !scope?.waitingForWorktree && nextMessage) {
       void startTurn(nextMessage).catch((error) => {
         if (key) setActionError({ key, message: errorMessage(error) })
       })
     }
-  }, [canDispatch, busy, key, nextMessage, queuedCount, scope?.queuePaused, scope?.restoredJobId, startTurn])
+  }, [canDispatch, busy, hostReconciledKey, key, nextMessage, queuedCount, scope?.queuePaused, scope?.restoredJobId, scope?.waitingForWorktree, startTurn])
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
@@ -903,7 +1104,46 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       pendingCancels.current.set(key, { promise, resolve })
       return promise
     }
-    if (!task) return false
+    if (!task) {
+      const jobId = scope?.restoredJobId ?? scope?.job?.id
+      const cancelJob = window.prime?.headless?.cancel
+      if (jobId && cancelJob) {
+        // An adopted turn has no local task. Cancel it in the host so a stuck
+        // provider cannot keep the worktree (and the queue) blocked forever.
+        ignoredJobs.current.add(jobId)
+        if (pausePending && role !== 'bot') patch(key, (current) => ({ ...current, queuePaused: true }))
+        try {
+          const cancelled = await cancelJob(jobId)
+          if (cancelled) {
+            const final: HeadlessJob = scope?.job?.id === jobId
+              ? { ...scope.job, status: 'cancelled', completedAt: Date.now() }
+              : {
+                  id: jobId,
+                  pluginId: choice === 'none' ? 'omp' : choice,
+                  status: 'cancelled',
+                  text: '',
+                  ...(projectId ? { projectId } : {}),
+                  ...(cwd ? { cwd } : {}),
+                  ...(role === 'bot' ? { role: 'bot' as const } : {}),
+                }
+            settleAdoptedJob(key, final)
+            // Keep ignoring this id until the host removes it from active or
+            // publishes its terminal event, so a slow cancellation does not
+            // immediately re-adopt the dying turn.
+            ignoredJobs.current.add(jobId)
+          } else {
+            // The host could not stop it; adopt the still-running turn again.
+            ignoredJobs.current.delete(jobId)
+          }
+          return cancelled
+        } catch (error) {
+          ignoredJobs.current.delete(jobId)
+          patch(key, (current) => ({ ...current, error: errorMessage(error) }))
+          return false
+        }
+      }
+      return false
+    }
     try { return await task.cancel() }
     catch (error) { patch(key, (current) => ({ ...current, error: errorMessage(error) })); return false }
   })

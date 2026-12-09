@@ -6,7 +6,7 @@ import { lstat, mkdir, readdir, realpath, stat, unlink, writeFile } from 'node:f
 import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
-import type { AgentWorktreeCreateOptions, AgentWorktreeRecord, AppSettings, BotDispatchAgent, BotDispatchModel, GrokBuildStatus, HeadlessJob, HeadlessProvider, HeadlessStartOptions, LlmGatewayProbeRequest, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import type { AgentWorktreeCreateOptions, AgentWorktreeRecord, AppSettings, BotDispatchAgent, BotDispatchModel, GrokBuildStatus, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessStartOptions, LlmGatewayProbeRequest, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { configureCodingCliResourceLimits, codingCliResourceLimits } from './cli-plugins/resource-limits'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
@@ -716,6 +716,51 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       } finally {
         context.startingWorktreeProjects.delete(projectId)
       }
+    }
+    case 'headless:active': {
+      const projectId = first === undefined ? undefined : requireId(first, 'project id')
+      const turns: HeadlessActiveTurn[] = context.headless.listActive(projectId).map((job) => ({
+        projectId: job.projectId!,
+        state: 'running',
+        jobId: job.id,
+        pluginId: job.pluginId,
+        ...(job.role ? { role: job.role } : {}),
+        ...(job.cwd ? { cwd: job.cwd } : {}),
+        ...(job.startedAt !== undefined ? { startedAt: job.startedAt } : {}),
+        job,
+      }))
+      // Pre-turn and post-turn work also owns the worktree, but has no job yet.
+      const seen = new Set(turns.map((turn) => turn.projectId))
+      // A restart checkpoint is about to start an ordinary turn. Reporting it
+      // here keeps a renderer from dispatching a second turn into the same
+      // worktree while recovery is still opening the provider.
+      for (const pending of await context.headlessRecovery.list().catch(() => [])) {
+        if (pending.completed || pending.role === 'bot' || pending.lastError) continue
+        if (projectId && pending.projectId !== projectId) continue
+        if (seen.has(pending.projectId)) continue
+        seen.add(pending.projectId)
+        const startedAt = Date.parse(pending.createdAt)
+        turns.push({
+          projectId: pending.projectId,
+          state: 'starting',
+          pluginId: pending.pluginId,
+          cwd: pending.cwd,
+          ...(Number.isFinite(startedAt) ? { startedAt } : {}),
+        })
+      }
+      for (const id of context.startingWorktreeProjects) {
+        if (projectId && id !== projectId) continue
+        if (seen.has(id)) continue
+        seen.add(id)
+        turns.push({ projectId: id, state: 'starting' })
+      }
+      for (const id of context.settlingWorktreeProjects.keys()) {
+        if (projectId && id !== projectId) continue
+        if (seen.has(id)) continue
+        seen.add(id)
+        turns.push({ projectId: id, state: 'settling' })
+      }
+      return turns
     }
     case 'headless:get': return context.headless.get(first)
     case 'headless:cancel': {

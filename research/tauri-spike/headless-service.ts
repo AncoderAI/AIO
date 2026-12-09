@@ -145,6 +145,13 @@ export class HeadlessService {
     return cancelled.some(Boolean)
   }
 
+  /** Running jobs, optionally scoped to one worktree project. */
+  listActive(projectId?: string): HeadlessJob[] {
+    return [...this.jobs.values()]
+      .filter((job) => job.status === 'running' && (!projectId || job.projectId === projectId))
+      .map(snapshot)
+  }
+
   async start(raw: unknown): Promise<HeadlessJob> {
     const options = startOptions(raw)
     const requestedResumeKey = options.resume ? `${options.pluginId}\0${options.resume}` : undefined

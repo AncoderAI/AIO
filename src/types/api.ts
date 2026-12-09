@@ -1011,6 +1011,23 @@ export interface HeadlessTask {
   cancel(): Promise<boolean>
 }
 
+/**
+ * What currently owns a session worktree. `starting` and `settling` cover the
+ * host's pre-turn and post-turn work, where no job exists yet but a new turn
+ * must still queue instead of failing.
+ */
+export interface HeadlessActiveTurn {
+  projectId: string
+  state: 'starting' | 'settling' | 'running'
+  jobId?: string
+  pluginId?: HeadlessProvider
+  role?: 'bot'
+  cwd?: string
+  startedAt?: number
+  /** Snapshot of the running job so a renderer can adopt it after reload. */
+  job?: HeadlessJob
+}
+
 export interface HeadlessSessionSummary {
   id: string
   projectId: string
@@ -1195,6 +1212,8 @@ export interface PrimeWorkApi {
     listCodexModels?(cwd: string): Promise<CodexHeadlessModel[]>
     start(options: HeadlessStartOptions): Promise<HeadlessJob>
     get(id: string): Promise<HeadlessJob>
+    /** Turns that currently own a worktree, including host-side start/settle work. */
+    active?(projectId?: string): Promise<HeadlessActiveTurn[]>
     cancel(id: string): Promise<boolean>
     steer?(id: string, text: string, images?: readonly PromptImage[]): Promise<boolean>
     offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>

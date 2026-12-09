@@ -59,6 +59,24 @@ describe('headless coding CLI service', () => {
     expect(service.isProjectRunning('two')).toBe(true)
   })
 
+  it('reports running jobs as active and releases them on completion', async () => {
+    let sessions = 0
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(`session-${++sessions}`),
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const first = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'first' })
+    const second = await service.start({ pluginId: 'claude', projectId: 'project-2', cwd: '/project', prompt: 'second' })
+    expect(service.listActive('project-1')).toEqual([
+      expect.objectContaining({ id: first.id, projectId: 'project-1', status: 'running' }),
+    ])
+    expect(service.listActive().map((job) => job.id)).toEqual([first.id, second.id])
+    service.onCodingSession({ ...runningSession('session-1'), status: 'idle', revision: 2 })
+    expect(service.listActive().map((job) => job.id)).toEqual([second.id])
+  })
+
   it('gives an ordinary headless turn a follow-up inbox and accepts its decisions', async () => {
     let inputHandled: ((id: string) => void) | undefined
     let prompt = ''

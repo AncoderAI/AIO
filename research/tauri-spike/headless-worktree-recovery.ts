@@ -105,9 +105,16 @@ export class HeadlessWorktreeRecovery {
     const replacingInterrupted = existing && options.role === 'bot' && options.pluginId === existing.pluginId
       && this.interruptedBots.has(record.id) && (options.resume && options.resume === existing.resume
         || options.botConversationId && options.botConversationId === existing.botConversationId)
+    // A checkpoint whose ordinary restart recovery failed would otherwise
+    // block every future turn in this worktree with no way to clear it. A new
+    // explicit user turn deliberately supersedes that failed attempt.
+    const replacingFailedRestart = Boolean(existing && existing.role !== 'bot'
+      && existing.completed !== true && existing.lastError)
     // A completed turn may still be publishing its commit. Its delivery is pinned in the
     // worktree automation state, so a new foreground turn can safely take over the checkpoint.
-    if (existing && existing.completed !== true && !replacingInterrupted) throw new Error('This session worktree already has a pending background turn')
+    if (existing && existing.completed !== true && !replacingInterrupted && !replacingFailedRestart) {
+      throw new Error('This session worktree already has a pending background turn')
+    }
     const now = new Date().toISOString()
     const pending: PendingHeadlessWorktreeTurn = {
       worktreeId: record.id,

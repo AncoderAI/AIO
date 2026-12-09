@@ -58,6 +58,20 @@ describe('HeadlessWorktreeRecovery', () => {
     expect(await recovery.list()).toEqual([])
   })
 
+  it('lets an explicit turn replace a checkpoint whose restart recovery failed', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-failed-recovery-'))
+    roots.push(root)
+    const recovery = new HeadlessWorktreeRecovery(join(root, 'state.json'))
+    const options = { pluginId: 'claude' as const, projectId: 'grant', cwd: root, prompt: 'stuck turn' }
+    await recovery.checkpoint(record(root), options)
+    await recovery.recordRestartFailure('worktree-1', new Error('provider unavailable'))
+
+    await expect(recovery.checkpoint(record(root), { ...options, prompt: 'retry turn' }))
+      .resolves.toMatchObject({ prompt: 'retry turn' })
+    expect(await recovery.list()).toEqual([expect.objectContaining({ prompt: 'retry turn' })])
+    expect((await recovery.list())[0]).not.toHaveProperty('lastError')
+  })
+
   it('keeps an interrupted Bot turn visible and accepts an explicit follow-up in its original conversation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-interrupted-bot-'))
     roots.push(root)

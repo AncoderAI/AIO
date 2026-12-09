@@ -135,15 +135,128 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull()
   })
 
-  it('keeps the submitted OMP input after the worktree wait limit', async () => {
+  it('never expires a queued OMP input while the worktree stays busy', async () => {
     vi.useFakeTimers()
     choice = 'omp'
     run.mockRejectedValue(HEADLESS_WORKTREE_BUSY_MESSAGE)
     await render()
     await typeAndSend('retry later')
-    await act(async () => vi.advanceTimersByTimeAsync(120_000))
+    await act(async () => vi.advanceTimersByTimeAsync(125_000))
     expect(container.querySelector('.headless-bot-message.is-user')?.textContent).toContain('retry later')
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain('still busy')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).not.toContain('still busy')
+    expect(container.textContent).toContain('when the session worktree is available')
+  })
+
+  it('adopts a running host turn and sends the queued input when it ends', async () => {
+    const holder: HeadlessJob = {
+      id: 'job-holder', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
+      status: 'running', text: 'working',
+    }
+    let emit: ((job: HeadlessJob) => void) | undefined
+    const active = vi.fn(async () => [{
+      projectId: 'project-a', state: 'running' as const, jobId: holder.id, pluginId: 'claude' as const, job: holder,
+    }])
+    Object.assign(window.prime!.headless!, {
+      active,
+      onEvent: (listener: (job: HeadlessJob) => void) => { emit = listener; return () => { emit = undefined } },
+    })
+    await render()
+    await act(async () => { await Promise.resolve() })
+    expect(active).toHaveBeenCalledWith('project-a')
+    expect(container.querySelector('[data-testid="headless-bot-cancel"]')).not.toBeNull()
+    await typeAndSend('after the blocker')
+    expect(run).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('after the blocker')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    await act(async () => emit?.({
+      ...holder, status: 'idle', text: 'finished', completedAt: Date.now(),
+    }))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'after the blocker' })
+  })
+
+  it('cancels an adopted host turn through the host API', async () => {
+    const holder: HeadlessJob = {
+      id: 'job-holder', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
+      status: 'running', text: 'working',
+    }
+    const cancelJob = vi.fn(async () => true)
+    Object.assign(window.prime!.headless!, {
+      active: vi.fn(async () => [{
+        projectId: 'project-a', state: 'running' as const, jobId: holder.id, pluginId: 'claude' as const, job: holder,
+      }]),
+      cancel: cancelJob,
+    })
+    await render()
+    await act(async () => { await Promise.resolve() })
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="headless-bot-cancel"]')
+    expect(stop).not.toBeNull()
+    await act(async () => stop!.click())
+    expect(cancelJob).toHaveBeenCalledWith('job-holder')
+    expect(container.querySelector('[data-testid="headless-bot-cancel"]')).toBeNull()
+  })
+
+  it('resumes a previously paused queue once a running host turn is adopted', async () => {
+    role = 'ordinary'
+    choice = 'claude'
+    const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'paused-input', text: 'persist this paused input', status: 'pending', submittedAt: Date.now() },
+    ], { cwd: '/repo', resume: 'resume-0', paused: true })
+    const holder: HeadlessJob = {
+      id: 'job-holder', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
+      status: 'running', text: 'working', resume: 'resume-0',
+    }
+    let emit: ((job: HeadlessJob) => void) | undefined
+    Object.assign(window.prime!.headless!, {
+      active: vi.fn(async () => [{
+        projectId: 'project-a', state: 'running' as const, jobId: holder.id, pluginId: 'claude' as const, job: holder,
+      }]),
+      onEvent: (listener: (job: HeadlessJob) => void) => { emit = listener; return () => { emit = undefined } },
+    })
+    await render()
+    await act(async () => { await Promise.resolve() })
+    expect(run).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('persist this paused input')
+    await act(async () => emit?.({
+      ...holder, status: 'completed', text: 'finished', completedAt: Date.now(),
+    }))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'persist this paused input', resume: 'resume-0' })
+  })
+
+  it('turns a busy start into an adopted turn instead of a failed send', async () => {
+    const holder: HeadlessJob = {
+      id: 'job-holder', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
+      status: 'running', text: 'working',
+    }
+    let emit: ((job: HeadlessJob) => void) | undefined
+    let activeCalls = 0
+    const active = vi.fn(async () => {
+      activeCalls += 1
+      return activeCalls === 1 ? [] : [{
+        projectId: 'project-a', state: 'running' as const, jobId: holder.id, pluginId: 'claude' as const, job: holder,
+      }]
+    })
+    Object.assign(window.prime!.headless!, {
+      active,
+      onEvent: (listener: (job: HeadlessJob) => void) => { emit = listener; return () => { emit = undefined } },
+    })
+    run.mockRejectedValueOnce(HEADLESS_WORKTREE_BUSY_MESSAGE)
+    await render()
+    await act(async () => { await Promise.resolve() })
+    await typeAndSend('deferred follow-up')
+    await act(async () => { await Promise.resolve() })
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.textContent).toContain('deferred follow-up')
+    expect(container.querySelector('[data-testid="headless-bot-cancel"]')).not.toBeNull()
+    await act(async () => emit?.({
+      ...holder, status: 'idle', text: 'finished', completedAt: Date.now(),
+    }))
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'deferred follow-up' })
   })
 
   it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)(
