@@ -51,60 +51,45 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
-it.each(['pending', 'ready', 'submitted'] as const)('tracks a %s worktree when the draft is cleared', async (phase) => {
+it('discards an unused worktree provisionally and a submitted one permanently when tabs close', async () => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
-  const original = { id: 'original-id', projectId: 'original-project', cwd: '/original', branch: 'original' }
-  const replacement = { id: 'replacement-id', projectId: 'replacement-project', cwd: '/replacement', branch: 'replacement' }
-  const originalWorktree = deferred<typeof original>()
-  const create = vi.fn().mockReturnValueOnce(originalWorktree.promise).mockResolvedValueOnce(replacement)
-  const discard = vi.fn().mockResolvedValue(true)
+  let created = 0
+  const create = vi.fn(async () => {
+    created += 1
+    return { id: `tree-${created}`, projectId: `project-${created}`, cwd: `/tree/${created}`, branch: `branch-${created}` }
+  })
+  const discardUnused = vi.fn().mockResolvedValue(true)
+  const discardUsed = vi.fn().mockResolvedValue(true)
   const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
   Object.defineProperty(window, 'prime', { configurable: true, value: {
-    projects: { createAgentWorktree: create, discardUnusedAgentWorktree: discard },
+    projects: { createAgentWorktree: create, discardUnusedAgentWorktree: discardUnused, discardAgentWorktree: discardUsed },
     headless: { run },
   } })
   const input = () => container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
-  const type = async (value: string) => act(async () => {
-    const element = input()
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(element, value)
-    element.dispatchEvent(new Event('input', { bubbles: true }))
-  })
+  const close = async () => act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
   try {
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
       projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
     await act(async () => ref.current!.openTab('claude'))
-    await type('original draft')
-    if (phase === 'ready') await act(async () => originalWorktree.resolve(original))
-    if (phase === 'submitted') {
-      await act(async () => input().form!.requestSubmit())
-      expect(input().value).toBe('')
-      await type('unsent follow-up')
-    }
-    await type('')
-    if (phase === 'pending') {
-      expect(discard).not.toHaveBeenCalled()
-      // A late response belongs to the abandoned draft even after a replacement is ready.
-      await type('replacement prompt')
-    }
-    if (phase !== 'ready') await act(async () => originalWorktree.resolve(original))
-    if (phase === 'submitted') {
-      expect(discard).not.toHaveBeenCalled()
-      expect(create).toHaveBeenCalledTimes(1)
-      expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'original draft', projectId: original.projectId, cwd: original.cwd })
-      await type('another follow-up')
-      await type('')
-      expect(discard).not.toHaveBeenCalled()
-    } else {
-      expect(discard).toHaveBeenCalledExactlyOnceWith('/source', original.id)
-      expect(run).not.toHaveBeenCalled()
-      if (phase === 'ready') await type('replacement prompt')
-      expect(create).toHaveBeenCalledTimes(2)
-      await act(async () => input().form!.requestSubmit())
-      expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'replacement prompt', projectId: replacement.projectId, cwd: replacement.cwd })
-      expect(discard).toHaveBeenCalledTimes(1)
-    }
+    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(input().disabled).toBe(false))
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input(), 'first prompt')
+      input().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input().form!.requestSubmit())
+    await close()
+    expect(discardUsed).toHaveBeenCalledExactlyOnceWith('/source', 'tree-1')
+    expect(discardUnused).not.toHaveBeenCalled()
+
+    await act(async () => ref.current!.openTab('claude'))
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(input().disabled).toBe(false))
+    await close()
+    expect(discardUnused).toHaveBeenCalledExactlyOnceWith('/source', 'tree-2')
+    expect(discardUsed).toHaveBeenCalledTimes(1)
   } finally {
     act(() => root.unmount())
     container.remove()
@@ -311,10 +296,6 @@ it('recovers a pre-worktree Bot prompt explicitly across a new grant while isola
     expect(run).not.toHaveBeenCalled()
 
     await act(async () => restartedGrant.resolve({ projectId: 'new-grant', cwd: '/trees/new-grant', branch: 'bot/restarted' }))
-    expect(run).not.toHaveBeenCalled()
-    await act(async () => container.querySelector<HTMLButtonElement>(
-      '[aria-label="Send queued message immediately: queued before worktree grant"]',
-    )!.click())
     await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
     expect(run.mock.calls[0][0]).toMatchObject({
       projectId: 'new-grant', cwd: '/trees/new-grant', prompt: 'queued before worktree grant', role: 'bot',

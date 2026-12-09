@@ -534,6 +534,16 @@ export async function createGitWorktree(cwd: string, targetPath: string, branchV
   requireProcessSuccess('Git worktree creation', result)
 }
 
+/** Reattaches an existing branch to a released session worktree. */
+export async function attachGitWorktree(cwd: string, targetPath: string, branchValue: unknown): Promise<void> {
+  const repositoryRoot = await inspectRepositoryRoot(cwd)
+  const branch = await validateGitBranch(repositoryRoot, branchValue)
+  const result = await runGit(repositoryRoot, ['worktree', 'add', '--', resolve(targetPath), branch], {
+    timeoutMs: 2 * 60_000, maxBytes: GIT_WORKTREE_OUTPUT_LIMIT,
+  })
+  requireProcessSuccess('Git worktree attachment', result)
+}
+
 function canonicalPath(path: string): string {
   try { return realpathSync(path) } catch { return resolve(path) }
 }

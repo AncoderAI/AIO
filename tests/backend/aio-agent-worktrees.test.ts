@@ -65,6 +65,85 @@ describe('AgentWorktreeManager', () => {
     expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
   })
 
+  it('releases an unchanged worktree, restores it at the same path, and discards it cleanly', async () => {
+    const { root, cwd } = await repository()
+    const registered: string[] = []
+    let registrationFailure = false
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async (directory) => {
+        if (registrationFailure) throw new Error('project refresh failed')
+        registered.push(directory)
+        return {
+          id: directory, path: directory, folders: [directory], primaryFolder: directory,
+          name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+        }
+      },
+      status,
+    })
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    expect(await manager.release(record, cwd)).toBe(true)
+    await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'branch', '--list', record.branch)).stdout.trim()).toBe(record.branch)
+    expect(await manager.list(cwd)).toEqual([])
+
+    registrationFailure = true
+    await expect(manager.restore(record, cwd)).rejects.toThrow('project refresh failed')
+    await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    registrationFailure = false
+
+    const restored = await manager.restore(record, cwd)
+    expect(restored).toMatchObject({ id: record.id, status: 'ready', released: false })
+    expect(registered.at(-1)).toBe(record.cwd)
+    expect(await readFileAt(restored.cwd)).toBe('base\n')
+
+    expect(await manager.discardClean(cwd, record.id)).toBe(true)
+    await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toBe('')
+    expect(await manager.all()).toEqual([])
+  }, 30_000)
+
+  it('restores a worktree recorded as ready after its directory vanished', async () => {
+    const { root, cwd } = await repository()
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async (directory) => ({
+        id: directory, path: directory, folders: [directory], primaryFolder: directory,
+        name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+      }),
+      status,
+    })
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    await git(cwd, 'worktree', 'remove', '--force', record.cwd)
+    await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+
+    const restored = await manager.restore(record, cwd)
+    expect(restored).toMatchObject({ id: record.id, status: 'ready', released: false })
+    expect(await readFileAt(restored.cwd)).toBe('base\n')
+    expect(await manager.discardClean(cwd, record.id)).toBe(true)
+  }, 30_000)
+
+  it('keeps a worktree that has changes when release or clean discard is requested', async () => {
+    const { root, cwd } = await repository()
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async (directory) => ({
+        id: directory, path: directory, folders: [directory], primaryFolder: directory,
+        name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+      }),
+      status,
+    })
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    await writeFile(join(record.cwd, 'change.txt'), 'keep\n')
+
+    expect(await manager.release(record, cwd)).toBe(false)
+    expect(await manager.discardClean(cwd, record.id)).toBe(false)
+    expect(await readFile(join(record.cwd, 'change.txt'), 'utf8')).toBe('keep\n')
+  }, 30_000)
+
   it.skipIf(process.platform !== 'win32')('checks out long paths without changing repository Git configuration', async () => {
     const { root, cwd } = await repository()
     const file = join('a'.repeat(75), 'b'.repeat(75), 'source.c')

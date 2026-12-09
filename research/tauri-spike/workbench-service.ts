@@ -667,15 +667,23 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         role: first.role === undefined ? undefined : first.role === 'bot' ? 'bot' as const : (() => { throw new TypeError('Invalid headless role') })(),
         botConversationId: first.botConversationId === undefined ? undefined : requireId(first.botConversationId, 'Bot conversation id'),
       }
-      const record = await context.agentWorktrees.findByProjectId(projectId)
-      if (!record) return context.headless.start(options)
+      const known = await context.agentWorktrees.findByProjectId(projectId)
+      if (!known) return context.headless.start(options)
       await context.settlingWorktreeProjects.get(projectId)
+      const record = await context.agentWorktrees.findByProjectId(projectId)
+      if (!record) throw new Error('The session worktree was discarded before the turn started')
       if (context.startingWorktreeProjects.has(projectId) || context.headless.isProjectRunning(projectId)) {
         throw new Error(HEADLESS_WORKTREE_BUSY_MESSAGE)
       }
       context.startingWorktreeProjects.add(projectId)
       try {
-        await context.headlessRecovery.checkpoint(record, options)
+        let active = record
+        if (record.released || !(await stat(record.cwd).then(() => true, () => false))) {
+          const repository = context.store.getProjects().find((project) => project.id === record.ownerProjectId)?.primaryFolder
+          if (!repository) throw new Error('The owner project for this session worktree is unavailable')
+          active = await context.agentWorktrees.restore(record, repository)
+        }
+        await context.headlessRecovery.checkpoint(active, options)
         try { return await context.headless.start(options) }
         catch (error) { await context.headlessRecovery.clearProject(projectId); throw error }
       } finally {
@@ -880,6 +888,25 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== removed.projectId) })
       return true
     }
+    case 'projects:discard-agent-worktree': {
+      const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
+      const id = requireId(second, 'worktree id')
+      let record = (await context.agentWorktrees.all()).find((item) => item.id === id)
+      if (record && (context.startingWorktreeProjects.has(record.projectId)
+        || context.headless.isProjectRunning(record.projectId)
+        || context.worktreeAutomation.isRunning(record.id))) return false
+      const settling = record && context.settlingWorktreeProjects.get(record.projectId)
+      if (settling) await settling
+      record = (await context.agentWorktrees.all()).find((item) => item.id === id)
+      if (!record) return false
+      if (context.startingWorktreeProjects.has(record.projectId)
+        || context.headless.isProjectRunning(record.projectId)
+        || context.worktreeAutomation.isRunning(record.id)) return false
+      const projectId = record.projectId
+      if (!await context.agentWorktrees.discardClean(cwd, id)) return false
+      await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== projectId) })
+      return true
+    }
     case 'projects:list-agent-worktrees': {
       if (context.smoke) return []
       const [records, checkpoints] = await Promise.all([
@@ -1058,6 +1085,23 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'git:commit': return context.git.commit(first, second)
     default: return unavailable(request.channel)
   }
+}
+
+async function prepareCompletedHeadlessWorktree(context: ServiceContext, record: AgentWorktreeRecord, pinnedCommit?: string): Promise<string> {
+  if (!pinnedCommit) await context.namedTasks?.waitForProject(record.projectId)
+  const commit = pinnedCommit ?? await context.worktreeAutomation.snapshot(record)
+  await context.headlessRecovery.markCompleted(record.projectId, commit)
+  await context.worktreeAutomation.pinDelivery(record, commit)
+  return commit
+}
+
+function publishCompletedHeadlessWorktree(context: ServiceContext, record: AgentWorktreeRecord, repository: string, commit: string): void {
+  void context.worktreeAutomation.publish(record, repository, commit)
+    .then(() => context.headlessRecovery.clearCompleted(record.projectId, commit))
+    .catch((error) => {
+      diagnostic(`[workbench-service] automatic worktree delivery: ${errorMessage(error)}`)
+      return context.headlessRecovery.recordRestartFailure(record.id, error)
+    })
 }
 
 async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean, liveCli: boolean): Promise<ServiceContext> {
@@ -1266,21 +1310,6 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     })
   })
   activeTerminalDelivery = terminalWorktreeDelivery
-  const prepareCompletedHeadlessWorktree = async (record: AgentWorktreeRecord, pinnedCommit?: string): Promise<string> => {
-    if (!pinnedCommit) await context.namedTasks?.waitForProject(record.projectId)
-    const commit = pinnedCommit ?? await worktreeAutomation.snapshot(record)
-    await headlessRecovery.markCompleted(record.projectId, commit)
-    await worktreeAutomation.pinDelivery(record, commit)
-    return commit
-  }
-  const publishCompletedHeadlessWorktree = (record: AgentWorktreeRecord, repository: string, commit: string): void => {
-    void worktreeAutomation.publish(record, repository, commit)
-      .then(() => headlessRecovery.clearCompleted(record.projectId, commit))
-      .catch((error) => {
-        diagnostic(`[workbench-service] automatic worktree delivery: ${errorMessage(error)}`)
-        return headlessRecovery.recordRestartFailure(record.id, error)
-      })
-  }
   const settleCompletedHeadlessWorktree = async (projectId: string): Promise<void> => {
     const record = await agentWorktrees.findByProjectId(projectId)
     if (!record) {
@@ -1290,8 +1319,18 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     const repository = ownerRepository(record)
     if (!repository) throw new Error('The owner project for this completed worktree is unavailable')
     await headlessRecovery.markCompleted(projectId)
-    const commit = await prepareCompletedHeadlessWorktree(record)
-    publishCompletedHeadlessWorktree(record, repository, commit)
+    const commit = await prepareCompletedHeadlessWorktree(context, record)
+    if (commit === record.baseCommit) {
+      try {
+        if (await agentWorktrees.release(record, repository)) {
+          await headlessRecovery.clearCompleted(projectId, commit)
+          return
+        }
+      } catch (error) {
+        diagnostic(`[workbench-service] release unchanged headless worktree: ${errorMessage(error)}`)
+      }
+    }
+    publishCompletedHeadlessWorktree(context, record, repository, commit)
   }
   const settlingWorktreeProjects = new Map<string, Promise<void>>()
   const startingWorktreeProjects = new Set<string>()
@@ -1621,13 +1660,25 @@ After context compaction or a restart, use task-list --json to find your existin
           const repository = context.store.getProjects().find(({ id }) => id === record.ownerProjectId)?.primaryFolder
           if (!repository) throw new Error('Worktree owner project is unavailable after restart')
           let commit: string | undefined
-          const settling = prepareCompletedHeadlessWorktree(record, pending.deliveryCommit)
+          const settling = prepareCompletedHeadlessWorktree(context, record, pending.deliveryCommit)
             .then((prepared) => { commit = prepared })
           context.settlingWorktreeProjects.set(pending.projectId, settling)
           try { await settling } finally {
             if (context.settlingWorktreeProjects.get(pending.projectId) === settling) context.settlingWorktreeProjects.delete(pending.projectId)
           }
-          if (commit) publishCompletedHeadlessWorktree(record, repository, commit)
+          if (commit) {
+            if (commit === record.baseCommit) {
+              try {
+                if (await context.agentWorktrees.release(record, repository)) {
+                  await context.headlessRecovery.clearCompleted(pending.projectId, commit)
+                  continue
+                }
+              } catch (error) {
+                diagnostic(`[workbench-service] release unchanged headless worktree after restart: ${errorMessage(error)}`)
+              }
+            }
+            publishCompletedHeadlessWorktree(context, record, repository, commit)
+          }
         } else {
           const options = {
             pluginId: pending.pluginId, projectId: pending.projectId, cwd: pending.cwd,
