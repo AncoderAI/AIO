@@ -45,6 +45,7 @@ import { reconcileNamedBotNativeHistory } from './named-bot-native-recovery'
 import { resolveNamedBotWorkspaceIdentity } from './named-bot-workspace'
 import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { detectPi, runPi } from './cli-plugins/pi/adapter'
+import { isWorktreeHistoryCwd, projectWorktreeHistoryDirectories } from './project-history'
 import { GrokBuildProvider } from './cli-plugins/grok-build/client'
 import type { CodingCliExecutableHost } from './cli-plugins/adapter'
 import { OmpHeadlessExecution } from './cli-plugins/omp/headless'
@@ -100,6 +101,7 @@ interface ServiceContext {
   startSessionChanges(): void
   flushOmpMetadata(): Promise<void>
   smoke: boolean
+  appDataPath: string
   liveCli: boolean
   botControl?: BotControlService
   namedTasks?: NamedBotTaskService
@@ -456,14 +458,19 @@ async function projectHistoryScope(context: ServiceContext, value: unknown) {
     ...project.folders.map((root) => ({ root: resolve(root), authorizationProjectId: projectId })),
     ...managed.map((record) => ({ root: resolve(record.cwd), authorizationProjectId: record.projectId })),
   ]
+  const historyDirectories = projectWorktreeHistoryDirectories(project, resolve(context.appDataPath, 'session-worktrees'))
   const checked = new Map<string, Promise<boolean>>()
   const ownsCwd = (cwd: string): Promise<boolean> => {
-    const match = roots.find(({ root }) => root === resolve(cwd) || isPathWithin(root, resolve(cwd)))
+    const wanted = resolve(cwd)
+    // A worktree keeps its transcript after release or discard; its directory
+    // no longer exists, so the live folder-identity check cannot authorize it.
+    if (isWorktreeHistoryCwd(historyDirectories, wanted)) return Promise.resolve(true)
+    const match = roots.find(({ root }) => root === wanted || isPathWithin(root, wanted))
     if (!match) return Promise.resolve(false)
-    let allowed = checked.get(cwd)
+    let allowed = checked.get(wanted)
     if (!allowed) {
-      allowed = authorizedCwd(context, cwd, match.authorizationProjectId).then(() => true, () => false)
-      checked.set(cwd, allowed)
+      allowed = authorizedCwd(context, wanted, match.authorizationProjectId).then(() => true, () => false)
+      checked.set(wanted, allowed)
     }
     return allowed
   }
@@ -1426,7 +1433,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
-  ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli,
+  ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => clearInterval(worktreeRetryTimer), headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli, appDataPath,
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
