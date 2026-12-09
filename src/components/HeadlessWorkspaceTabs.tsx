@@ -48,7 +48,6 @@ interface TabPreparation {
   provider: Exclude<HeadlessProvider, 'grok-build'>
   role?: 'bot'
   generation: number
-  idle: boolean
   submitted: boolean
   worktreeId?: string
 }
@@ -122,7 +121,6 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   const prepareTab = useCallback(async (id: string, entry: TabPreparation) => {
     const generation = ++entry.generation
-    entry.idle = false
     const current = () => preparations.current.get(id) === entry && entry.generation === generation
     try {
       const create = window.prime?.projects.createAgentWorktree
@@ -145,20 +143,6 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       }
     }
   }, [discardWorktree, onError, updateTab])
-
-  const draftChanged = (id: string, hasContent: boolean) => {
-    const entry = preparations.current.get(id)
-    if (!entry || entry.submitted) return
-    if (hasContent) {
-      if (entry.idle) void prepareTab(id, entry)
-    } else if (!entry.idle) {
-      entry.idle = true
-      entry.generation++
-      if (entry.worktreeId) discardWorktree(entry.root, entry.worktreeId)
-      entry.worktreeId = undefined
-      updateTab(entry.scope, id, { preparing: true, preparationError: undefined, branch: undefined })
-    }
-  }
 
   const openTab = useCallback((provider: HeadlessProvider, role?: 'bot') => {
     if (!projectId || !cwd) return
@@ -190,7 +174,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
     if (preparing) {
-      const entry = { scope: key, root: cwd, provider, role, generation: 0, idle: false, submitted: false }
+      const entry = { scope: key, root: cwd, provider, role, generation: 0, submitted: false }
       preparations.current.set(id, entry)
       void prepareTab(id, entry)
     }
@@ -252,7 +236,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     if (tab.running) await workspaceRefs.current.get(id)?.cancel()
     const entry = preparations.current.get(id)
     preparations.current.delete(id)
-    if (entry?.worktreeId && !entry.submitted) discardWorktree(entry.root, entry.worktreeId)
+    if (entry?.worktreeId) {
+      if (entry.submitted) void window.prime?.projects.discardAgentWorktree?.(entry.root, entry.worktreeId).catch((error: unknown) => onError?.(error))
+      else discardWorktree(entry.root, entry.worktreeId)
+    }
     setScopes((current) => {
       const latest = current[scopeKeyValue]
       if (!latest) return current
@@ -429,12 +416,9 @@ ${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClic
         <HeadlessBotWorkspace
           ref={(value) => { if (value) workspaceRefs.current.set(tab.id, value); else workspaceRefs.current.delete(tab.id) }}
           tabId={tab.id}
-          onDraftContentChange={(hasContent) => draftChanged(tab.id, hasContent)}
           onMessageAccepted={() => {
             const entry = preparations.current.get(tab.id)
-            if (!entry) return
-            if (entry.idle) void prepareTab(tab.id, entry)
-            entry.submitted = true
+            if (entry) entry.submitted = true
           }}
           preparing={tab.preparing}
           preparationError={tab.preparationError}

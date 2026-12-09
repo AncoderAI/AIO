@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import type {
@@ -10,7 +10,7 @@ import type {
   GitDiff,
   ProjectRecord,
 } from '../../src/types/api'
-import { createGitWorktree, listGitWorktrees } from '../../electron/main/git'
+import { attachGitWorktree, createGitWorktree, listGitWorktrees } from '../../electron/main/git'
 import { isRecord } from '../../electron/main/validation'
 import { runProcess } from '../../electron/main/process-utils'
 import { projectWorktreeDirectory } from './project-worktree-directory'
@@ -67,6 +67,7 @@ function parseRecord(value: unknown): AgentWorktreeRecord | undefined {
     dirty: value.dirty === true,
     changeCount: Number.isSafeInteger(value.changeCount) && Number(value.changeCount) >= 0 ? Number(value.changeCount) : 0,
     error: typeof value.error === 'string' ? value.error.slice(0, 500) : undefined,
+    released: value.released === true,
     automation: parseAutomation(value.automation),
   }
 }
@@ -204,10 +205,103 @@ export class AgentWorktreeManager {
     }
   }
 
+  /** Releases the directory of a session whose turn left no changes; the branch keeps the session identity. */
+  async release(record: AgentWorktreeRecord, repositoryPath: string): Promise<boolean> {
+    await this.load()
+    const stored = this.state.worktrees.find((item) => item.id === record.id)
+    if (!stored || stored.released || this.discarding.has(stored.projectId)) return false
+    const linked = (await listGitWorktrees(repositoryPath)).find((tree) => resolve(tree.path) === resolve(stored.cwd))
+    if (!linked || linked.branch !== stored.branch || linked.head !== stored.baseCommit) return false
+    const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
+    const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { ...options, cwd: stored.cwd })
+    if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout) return false
+    const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', stored.cwd], { ...options, cwd: repositoryPath })
+    if (removed.code !== 0 || removed.timedOut) return false
+    stored.released = true
+    stored.status = 'missing'
+    stored.dirty = false
+    stored.changeCount = 0
+    stored.error = undefined
+    stored.updatedAt = new Date().toISOString()
+    await this.persist()
+    return true
+  }
+
+  /** Recreates a released worktree at the same path so resumed sessions keep their identity. */
+  async restore(record: AgentWorktreeRecord, repositoryPath: string): Promise<AgentWorktreeRecord> {
+    await this.load()
+    const stored = this.state.worktrees.find((item) => item.id === record.id)
+    if (!stored) throw new Error('Agent worktree was not found')
+    const missing = !(await stat(stored.cwd).then(() => true, () => false))
+    if (!stored.released && !missing) return { ...stored, automation: stored.automation ? { ...stored.automation } : undefined }
+    const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
+    const branch = await runProcess('git', ['rev-parse', '--verify', `refs/heads/${stored.branch}^{commit}`], { ...options, cwd: repositoryPath })
+    if (branch.code !== 0 || branch.stdout.trim() !== stored.baseCommit) {
+      throw new Error('The session worktree branch no longer matches its base commit')
+    }
+    if (missing) {
+      await mkdir(dirname(stored.cwd), { recursive: true })
+      await attachGitWorktree(repositoryPath, stored.cwd, stored.branch)
+    } else {
+      const linked = (await listGitWorktrees(repositoryPath)).find((tree) => resolve(tree.path) === resolve(stored.cwd))
+      if (!linked || linked.branch !== stored.branch || linked.head !== stored.baseCommit) {
+        throw new Error('The session worktree path is occupied')
+      }
+    }
+    try {
+      const project = await this.options.registerProject(stored.cwd)
+      if (project.id !== stored.projectId) throw new Error('The session worktree project was recreated with a different identity')
+    } catch (error) {
+      await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', stored.cwd], { ...options, cwd: repositoryPath }).catch(() => undefined)
+      throw error
+    }
+    stored.released = false
+    stored.status = 'ready'
+    stored.dirty = false
+    stored.changeCount = 0
+    stored.error = undefined
+    stored.updatedAt = new Date().toISOString()
+    await this.persist()
+    return { ...stored, automation: stored.automation ? { ...stored.automation } : undefined }
+  }
+
+  /** Removes a worktree whose branch still points at its base commit; used when its tab closes. */
+  async discardClean(ownerCwd: string, id: string): Promise<boolean> {
+    await this.load()
+    const owner = await this.options.authorizeOwner(ownerCwd)
+    const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
+    if (!record || this.discarding.has(record.projectId)) return false
+    this.discarding.add(record.projectId)
+    try {
+      const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
+      const ref = `refs/heads/${record.branch}`
+      if (record.released) {
+        const branch = await runProcess('git', ['rev-parse', '--verify', `${ref}^{commit}`], { ...options, cwd: owner.cwd })
+        if (branch.code === 0 && branch.stdout.trim() !== record.baseCommit) return false
+        if (branch.code === 0) await runProcess('git', ['update-ref', '-d', ref, record.baseCommit], { ...options, cwd: owner.cwd })
+        this.state.worktrees = this.state.worktrees.filter((item) => item.id !== id)
+        await this.persist()
+        return true
+      }
+      const linked = (await listGitWorktrees(owner.cwd)).find((tree) => resolve(tree.path) === resolve(record.cwd))
+      if (!linked || linked.branch !== record.branch || linked.head !== record.baseCommit) return false
+      const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { ...options, cwd: record.cwd })
+      if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout) return false
+      const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', record.cwd], { ...options, cwd: owner.cwd })
+      if (removed.code !== 0 || removed.timedOut) return false
+      await runProcess('git', ['update-ref', '-d', ref, record.baseCommit], { ...options, cwd: owner.cwd })
+      this.state.worktrees = this.state.worktrees.filter((item) => item.id !== id)
+      await this.persist()
+      return true
+    } finally {
+      this.discarding.delete(record.projectId)
+    }
+  }
+
   async list(cwdValue: string, refreshStatus = true): Promise<AgentWorktreeRecord[]> {
     await this.load()
     const owner = await this.options.authorizeOwner(cwdValue)
-    const records = this.state.worktrees.filter((item) => item.ownerProjectId === owner.ownerProjectId)
+    const records = this.state.worktrees.filter((item) => item.ownerProjectId === owner.ownerProjectId && !item.released)
     if (!refreshStatus || !records.length) return records.reverse().map((record) => ({ ...record }))
     const linked = new Set((await listGitWorktrees(owner.cwd)).map((item) => resolve(item.path)))
     let changed = false
