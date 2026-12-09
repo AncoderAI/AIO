@@ -265,7 +265,7 @@ export class AgentWorktreeManager {
     return { ...stored, automation: stored.automation ? { ...stored.automation } : undefined }
   }
 
-  /** Removes a worktree whose branch still points at its base commit; used when its tab closes. */
+  /** Removes a clean worktree whose branch is unchanged or already merged; used when its tab closes. */
   async discardClean(ownerCwd: string, id: string): Promise<boolean> {
     await this.load()
     const owner = await this.options.authorizeOwner(ownerCwd)
@@ -284,18 +284,27 @@ export class AgentWorktreeManager {
         return true
       }
       const linked = (await listGitWorktrees(owner.cwd)).find((tree) => resolve(tree.path) === resolve(record.cwd))
-      if (!linked || linked.branch !== record.branch || linked.head !== record.baseCommit) return false
+      if (!linked || linked.branch !== record.branch) return false
+      if (linked.head !== record.baseCommit && !await this.mergedInto(owner.cwd, record, linked.head)) return false
       const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { ...options, cwd: record.cwd })
       if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout) return false
       const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', record.cwd], { ...options, cwd: owner.cwd })
       if (removed.code !== 0 || removed.timedOut) return false
-      await runProcess('git', ['update-ref', '-d', ref, record.baseCommit], { ...options, cwd: owner.cwd })
+      await runProcess('git', ['update-ref', '-d', ref, linked.head], { ...options, cwd: owner.cwd })
       this.state.worktrees = this.state.worktrees.filter((item) => item.id !== id)
       await this.persist()
       return true
     } finally {
       this.discarding.delete(record.projectId)
     }
+  }
+
+  private async mergedInto(ownerCwd: string, record: AgentWorktreeRecord, head: string): Promise<boolean> {
+    if (!record.targetBranch) return false
+    const result = await runProcess('git', ['merge-base', '--is-ancestor', head, `refs/heads/${record.targetBranch}`], {
+      cwd: ownerCwd, timeoutMs: 30_000, maxBytes: 64 * 1024,
+    })
+    return result.code === 0 && !result.timedOut && !result.outputExceeded
   }
 
   async list(cwdValue: string, refreshStatus = true): Promise<AgentWorktreeRecord[]> {

@@ -154,7 +154,7 @@ interface TabPreparation {
 export interface HeadlessWorkspaceTabsHandle {
   openTab(provider: HeadlessProvider, role?: 'bot'): void
   showConversation(projectId?: string, cwd?: string): void
-  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string): void
+  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string): void
 }
 
 const LEGACY_ID = 'conversation'
@@ -191,6 +191,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const cliFrequency = useChoiceFrequency('headless-cli')
   const botFrequency = useChoiceFrequency('headless-bot')
   const [scopes, setScopes] = useState<Record<string, TabScope>>(loadScopes)
+  const backfilledTabs = useRef(new Set<string>())
+  const backfillInFlight = useRef(new Set<string>())
   const grokCatalog = useModelCatalog('aio.grok-build.models.v1', grokBuildReady ? grokBuild.email ?? '' : undefined,
     () => window.prime?.grokBuild?.listModels?.() ?? Promise.resolve([]))
   const codexCatalog = useModelCatalog('aio.codex.models.v1', cwd,
@@ -285,14 +287,20 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     setScopes((current) => ({ ...current, [targetScope]: { ...(current[targetScope] ?? { tabs: [] }), activeId: LEGACY_ID } }))
   }, [cwd, projectId])
 
-  const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId) => {
+  const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string) => {
     const key = scopeKey(ownerProjectId, projectCwd)!
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const existing = scope.tabs.find((tab) => tab.initialSession?.id === session.id || (
         session.resume && tab.resume === session.resume && tab.provider === session.pluginId && tab.role === session.role
       ))
-      if (existing) return { ...current, [key]: { ...scope, activeId: existing.id } }
+      if (existing) {
+        if (!worktreeId || existing.worktreeId) return { ...current, [key]: { ...scope, activeId: existing.id } }
+        return { ...current, [key]: {
+          ...scope, activeId: existing.id,
+          tabs: scope.tabs.map((tab) => tab.id === existing.id ? { ...tab, worktreeId } : tab),
+        } }
+      }
       const tab: HeadlessWorkspaceTab = {
         id: `history-${session.id}`,
         projectId: session.projectId,
@@ -306,6 +314,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         running: false,
         initialSession: session,
         resume: session.resume,
+        ...(worktreeId ? { worktreeId } : {}),
       }
       return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
@@ -313,6 +322,56 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession }), [openTab, showConversation, restoreSession])
 
+  useEffect(() => {
+    const list = window.prime?.projects?.listAgentWorktrees
+    if (!list) return
+    const pending = new Map<string, { id: string; projectId: string; cwd: string }[]>()
+    for (const scope of Object.values(scopes)) for (const tab of scope.tabs) {
+      if (tab.worktreeId || backfilledTabs.current.has(tab.id) || backfillInFlight.current.has(tab.id)) continue
+      backfillInFlight.current.add(tab.id)
+      const tabs = pending.get(tab.sourceCwd) ?? []
+      tabs.push({ id: tab.id, projectId: tab.projectId, cwd: tab.cwd })
+      pending.set(tab.sourceCwd, tabs)
+    }
+    if (!pending.size) return
+    let cancelled = false
+    for (const [sourceCwd, tabs] of pending) {
+      void list(sourceCwd, false).then((records) => {
+        if (cancelled) return
+        const ids = new Map<string, string>()
+        for (const tab of tabs) {
+          const record = records.find((item) => item.projectId === tab.projectId)
+            ?? records.find((item) => item.cwd === tab.cwd)
+          if (record) ids.set(tab.id, record.id)
+        }
+        for (const tab of tabs) {
+          backfillInFlight.current.delete(tab.id)
+          if (!ids.has(tab.id)) backfilledTabs.current.add(tab.id)
+        }
+        if (!ids.size) return
+        setScopes((current) => {
+          let changed = false
+          const next: Record<string, TabScope> = {}
+          for (const [key, scope] of Object.entries(current)) {
+            let scopeChanged = false
+            const updated = scope.tabs.map((tab) => {
+              const worktreeId = ids.get(tab.id)
+              if (!worktreeId || tab.worktreeId) return tab
+              scopeChanged = true
+              return { ...tab, worktreeId }
+            })
+            if (scopeChanged) { changed = true; next[key] = { ...scope, tabs: updated } }
+            else next[key] = scope
+          }
+          return changed ? next : current
+        })
+      }).catch(() => { for (const tab of tabs) backfillInFlight.current.delete(tab.id) })
+    }
+    return () => {
+      cancelled = true
+      for (const tabs of pending.values()) for (const tab of tabs) backfillInFlight.current.delete(tab.id)
+    }
+  }, [scopes])
   useEffect(() => { persistScopes(scopes) }, [scopes])
   const select = (id: string) => {
     if (!currentScope) return
@@ -340,8 +399,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     if (worktreeId) {
       const submitted = entry ? entry.submitted : tab.submitted
       if (submitted || !entry) {
-        // A restored tab has no preparation entry, so the host only deletes
-        // its worktree when the branch still points at its base commit.
+        // A restored tab has no preparation entry, so the host deletes its
+        // worktree only when the branch is clean and unchanged or already merged.
         void window.prime?.projects.discardAgentWorktree?.(entry?.root ?? tab.sourceCwd, worktreeId).catch((error: unknown) => onError?.(error))
       } else {
         discardWorktree(entry.root, worktreeId)
@@ -503,9 +562,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         {legacyTitle ? <div className={visibleScope.activeId === LEGACY_ID ? 'headless-workspace-tab is-active' : 'headless-workspace-tab'}>
           <button ref={visibleScope.activeId === LEGACY_ID ? activeTabRef : undefined} type="button" role="tab" aria-selected={visibleScope.activeId === LEGACY_ID} onClick={() => select(LEGACY_ID)}>{legacyTitle}</button>
         </div> : null}
-        {visibleScope.tabs.map((tab) => <div className={visibleScope.activeId === tab.id ? 'headless-workspace-tab is-active' : 'headless-workspace-tab'} key={tab.id} data-provider={tab.provider} data-role={tab.role ?? 'ordinary'}>
-          <button ref={visibleScope.activeId === tab.id ? activeTabRef : undefined} type="button" role="tab" aria-label={tabName(tab)} title={tab.branch ? `${tab.branch}
-${tab.cwd}` : undefined} aria-selected={visibleScope.activeId === tab.id} onClick={() => select(tab.id)}>{tabName(tab)}{tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}</button>
+        {visibleScope.tabs.map((tab) => <div className={visibleScope.activeId === tab.id ? 'headless-workspace-tab is-active' : 'headless-workspace-tab'} key={tab.id} data-provider={tab.provider} data-role={tab.role ?? 'ordinary'} data-worktree-id={tab.worktreeId}>
+          <button ref={visibleScope.activeId === tab.id ? activeTabRef : undefined} type="button" role="tab" aria-label={tabName(tab)} title={[tab.branch, tab.cwd, tab.worktreeId ? `worktree ${tab.worktreeId}` : undefined].filter(Boolean).join(' | ') || undefined} aria-selected={visibleScope.activeId === tab.id} onClick={() => select(tab.id)}>{tabName(tab)}{tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}</button>
           {tab.branch ? <small>{tab.branch.split('/').at(-1)}</small> : null}
           <button type="button" className="headless-workspace-tab__close" aria-label={(tab.running ? copy.cancelClose : copy.close).replace('{name}', tabName(tab))} onClick={() => void close(currentScope!, tab.id)}><X size={11} /></button>
         </div>)}

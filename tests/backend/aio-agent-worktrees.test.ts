@@ -144,6 +144,35 @@ describe('AgentWorktreeManager', () => {
     expect(await readFile(join(record.cwd, 'change.txt'), 'utf8')).toBe('keep\n')
   }, 30_000)
 
+  it('discards a clean worktree after its branch is merged into the target', async () => {
+    const { root, cwd } = await repository()
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async (directory) => ({
+        id: directory, path: directory, folders: [directory], primaryFolder: directory,
+        name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+      }),
+      status,
+    })
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    await writeFile(join(record.cwd, 'merged.txt'), 'merged\n')
+    await git(record.cwd, 'add', 'merged.txt')
+    await git(record.cwd, 'commit', '-q', '-m', 'session change')
+
+    expect(await manager.discardClean(cwd, record.id)).toBe(false)
+    await git(cwd, 'merge', '--ff-only', record.branch)
+    await writeFile(join(record.cwd, 'untracked.txt'), 'keep\n')
+    expect(await manager.discardClean(cwd, record.id)).toBe(false)
+    expect(await readFile(join(record.cwd, 'untracked.txt'), 'utf8')).toBe('keep\n')
+    await rm(join(record.cwd, 'untracked.txt'))
+
+    expect(await manager.discardClean(cwd, record.id)).toBe(true)
+    await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toBe('')
+    expect(await manager.all()).toEqual([])
+  }, 30_000)
+
   it.skipIf(process.platform !== 'win32')('checks out long paths without changing repository Git configuration', async () => {
     const { root, cwd } = await repository()
     const file = join('a'.repeat(75), 'b'.repeat(75), 'source.c')
