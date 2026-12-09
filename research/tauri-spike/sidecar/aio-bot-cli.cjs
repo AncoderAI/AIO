@@ -664,7 +664,10 @@ var init_coding = __esm({
             tools: /* @__PURE__ */ new Map(),
             resultError: "",
             resultFailed: false,
-            pendingResults: 1,
+            outstandingTurns: 1,
+            queuedSteers: 0,
+            pendingTools: /* @__PURE__ */ new Set(),
+            bufferedSteers: [],
             resolve: resolveReceipt,
             reject
           };
@@ -693,7 +696,15 @@ var init_coding = __esm({
         const active = this.current;
         const prompt = text.trim();
         if (!active || !prompt || !this.alive) return Promise.resolve(false);
-        active.pendingResults += 1;
+        active.queuedSteers += 1;
+        if (active.outstandingTurns <= 0) active.outstandingTurns = 1;
+        if (active.pendingTools.size > 0) {
+          active.bufferedSteers.push(prompt);
+          return Promise.resolve(true);
+        }
+        return this.writeSteer(active, prompt);
+      }
+      writeSteer(active, prompt) {
         const frame = {
           type: "user",
           uuid: (0, import_node_crypto.randomUUID)(),
@@ -705,7 +716,7 @@ var init_coding = __esm({
           this.child.stdin.write(`${JSON.stringify(frame)}
 `, (error) => {
             if (!error) return resolveWrite(true);
-            active.pendingResults -= 1;
+            active.queuedSteers = Math.max(0, active.queuedSteers - 1);
             this.fail(error);
             resolveWrite(false);
           });
@@ -771,16 +782,41 @@ var init_coding = __esm({
         if (message.type === "assistant") {
           active.output.snapshot(typeof message.uuid === "string" ? message.uuid : void 0, textBlocks(message));
         }
-        if (message.type === "assistant" || message.type === "user") this.publishTools(active, message);
+        if (message.type === "assistant" || message.type === "user") {
+          this.trackTools(active, message);
+          this.publishTools(active, message);
+        }
         if (message.type !== "result") return;
         active.resultFailed = message.is_error === true || message.subtype !== "success";
         active.resultText = typeof message.result === "string" ? message.result : "";
         if (Array.isArray(message.errors)) {
           active.resultError = boundedError(message.errors.find((value) => typeof value === "string") ?? "");
         }
-        active.pendingResults -= 1;
-        if (active.pendingResults > 0 && !active.resultFailed) return;
+        active.outstandingTurns -= 1;
+        if (active.resultFailed) {
+          this.complete(active);
+          return;
+        }
+        if (active.outstandingTurns > 0) return;
+        if (active.queuedSteers > 0) {
+          const buffered = active.bufferedSteers.splice(0);
+          active.queuedSteers = 0;
+          active.outstandingTurns = 1;
+          for (const text of buffered) void this.writeSteer(active, text);
+          return;
+        }
         this.complete(active);
+      }
+      trackTools(active, message) {
+        if (!Array.isArray(message.message?.content)) return;
+        for (const block of message.message.content) {
+          if (!isRecord(block)) continue;
+          if (message.type === "assistant" && block.type === "tool_use" && typeof block.id === "string") {
+            active.pendingTools.add(block.id);
+          } else if (message.type === "user" && block.type === "tool_result" && typeof block.tool_use_id === "string") {
+            active.pendingTools.delete(block.tool_use_id);
+          }
+        }
       }
       publishTools(active, message) {
         if (!active.turn.onActivity || !Array.isArray(message.message?.content)) return;

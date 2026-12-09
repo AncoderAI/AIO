@@ -51,7 +51,9 @@ if (-not (Test-Path -LiteralPath $makensis -PathType Leaf)) { throw 'Could not f
 $portableName = $setup.Name -replace '-setup\.exe$', '-portable.exe'
 $portablePath = Join-Path $setup.DirectoryName $portableName
 $buildId = [guid]::NewGuid().ToString('N')
-$stagingName = '.aio-portable-' + $buildId
+# Keep the staging directory name short: makensis cannot open payload files whose
+# absolute path exceeds MAX_PATH, and worktrees add depth below the repository.
+$stagingName = '.p-' + $buildId.Substring(0, 12)
 $staging = New-Item -ItemType Directory -Path (Join-Path $setup.DirectoryName $stagingName)
 try {
     $payload = Join-Path $staging.FullName 'payload'
