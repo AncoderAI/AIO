@@ -49,7 +49,6 @@ const domainNames: Record<DesktopDomain, string> = {
 
 const eventMethods = new Map<string, string>([
   ['headless.onEvent', 'headless:event'],
-  ['headless.onWorktreeRecycled', 'headless:worktree-recycled'],
   ['headless.onBotResultsChanged', 'headless:bot-results-changed'],
   ['app.onOpenSettings', 'app:open-settings'],
   ['app.onInstallOmpProgress', 'app:install-omp-progress'],
