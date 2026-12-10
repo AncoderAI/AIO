@@ -221,6 +221,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   cwd?: string
   ownerProjectId?: string
   sourceCwd?: string
+  worktreeId?: string
   sourceBranch?: string
   choice: BotChoice | 'grok-build' | 'pi'
   model?: string
@@ -248,6 +249,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   cwd,
   ownerProjectId,
   sourceCwd,
+  worktreeId,
   sourceBranch,
   choice,
   model,
@@ -897,6 +899,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         resume: scope?.resume,
         ...(role === 'bot' ? { role: 'bot' } : {}),
         ...(conversationId ? { botConversationId: conversationId } : {}),
+        ...(worktreeId ? { worktreeId } : {}),
       }
       if (images.length && new TextEncoder().encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, channel: 'headless:start', args: [options] })).byteLength >= 2 * 1024 * 1024) {
         throw new Error(t('composer.attachment.tooLarge'))

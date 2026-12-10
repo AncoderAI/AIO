@@ -1,10 +1,27 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { AgentWorktreeRecord } from '../../src/types/api'
 import { HeadlessWorktreeRecovery } from '../../research/tauri-spike/headless-worktree-recovery'
+
+const require = createRequire(import.meta.url)
+const esbuild = require(require.resolve('esbuild', {
+  paths: [dirname(require.resolve('vite/package.json'))],
+})) as { build(options: Record<string, unknown>): Promise<void> }
+const execFileAsync = promisify(execFile)
+
+async function git(cwd: string, ...args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync('git', args, {
+    cwd, windowsHide: true, encoding: 'utf8',
+    env: { ...process.env, GIT_AUTHOR_NAME: 'AIO Test', GIT_AUTHOR_EMAIL: 'aio@example.invalid', GIT_COMMITTER_NAME: 'AIO Test', GIT_COMMITTER_EMAIL: 'aio@example.invalid' },
+  })
+}
 
 const roots: string[] = []
 
@@ -111,4 +128,198 @@ describe('HeadlessWorktreeRecovery', () => {
     await recovery.clearCompleted('grant', 'c'.repeat(40))
     expect(await recovery.list()).toEqual([])
   })
+})
+
+class WorkbenchProcess {
+  private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>()
+  private sequence = 0
+  private stderr = ''
+  private readonly ready: Promise<void>
+
+  constructor(private readonly child: ChildProcessWithoutNullStreams) {
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => { this.stderr = (this.stderr + chunk).slice(-32 * 1024) })
+    this.ready = new Promise((resolveReady, reject) => {
+      const timer = setTimeout(() => reject(this.failure('ready timed out')), 30_000)
+      createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
+        const message = JSON.parse(line) as { id?: number; event?: string; result?: unknown; error?: string }
+        if (message.event === 'workbench:ready') {
+          clearTimeout(timer)
+          resolveReady()
+          return
+        }
+        if (message.id === undefined) return
+        const request = this.pending.get(message.id)
+        if (!request) return
+        clearTimeout(request.timer)
+        this.pending.delete(message.id)
+        if (message.error) request.reject(new Error(message.error))
+        else request.resolve(message.result)
+      })
+      child.once('error', reject)
+      child.once('exit', (code) => reject(this.failure(`exited before ready (${code})`)))
+    })
+  }
+
+  async request<T>(channel: string, ...args: unknown[]): Promise<T> {
+    await this.ready
+    const id = ++this.sequence
+    return new Promise<T>((resolveRequest, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(this.failure(`${channel} timed out`))
+      }, 30_000)
+      this.pending.set(id, { resolve: resolveRequest as (value: unknown) => void, reject, timer })
+      this.child.stdin.write(`${JSON.stringify({ id, channel, args })}\n`)
+    })
+  }
+
+  async close(): Promise<void> {
+    const exited = new Promise<number | null>((resolveExit, reject) => {
+      this.child.once('error', reject)
+      this.child.once('exit', resolveExit)
+    })
+    this.child.stdin.end()
+    const timeout = new Promise<never>((_resolve, reject) => setTimeout(() => reject(this.failure('shutdown timed out')), 30_000))
+    expect(await Promise.race([exited, timeout])).toBe(0)
+  }
+
+  private failure(message: string): Error {
+    return new Error(`${message}${this.stderr ? `\n${this.stderr}` : ''}`)
+  }
+}
+
+async function buildService(directory: string): Promise<string> {
+  const output = join(directory, 'sidecar')
+  await mkdir(output)
+  await esbuild.build({
+    entryPoints: { 'workbench-service': resolve('research/tauri-spike/workbench-service.ts') },
+    outdir: output,
+    outExtension: { '.js': '.cjs' },
+    bundle: true,
+    external: ['node-pty', '@cursor/sdk', '@opentelemetry/api'],
+    platform: 'node',
+    target: 'node24',
+    format: 'cjs',
+    define: { AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.') },
+    logLevel: 'silent',
+  })
+  return join(output, 'workbench-service.cjs')
+}
+
+async function configureCodex(profile: string): Promise<void> {
+  const packageDirectory = join(profile, 'coding-cli-plugins', 'codex')
+  await mkdir(packageDirectory, { recursive: true })
+  await writeFile(join(packageDirectory, 'manifest.json'), await readFile(resolve('research/tauri-spike/cli-plugins/codex/manifest.json'), 'utf8'))
+  await writeFile(join(profile, 'coding-cli-plugins.json'), JSON.stringify({
+    version: 1,
+    plugins: { codex: { installed: true, enabled: true, executablePath: process.execPath } },
+  }))
+}
+
+const fakeCodex = String.raw`
+const fs = require('node:fs')
+const readline = require('node:readline')
+let threadId = ''
+let resumed = false
+const send = (value) => process.stdout.write(JSON.stringify(value) + '\n')
+const remember = () => {
+  const file = process.env.AIO_TEST_CWD_FILE
+  if (file) fs.appendFileSync(file, process.cwd() + '\n')
+}
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.method === 'initialize') return send({ id: message.id, result: {} })
+  if (message.method === 'thread/start') {
+    threadId = 'thread-1'
+    remember()
+    return send({ id: message.id, result: { thread: { id: threadId } } })
+  }
+  if (message.method === 'thread/resume') {
+    threadId = message.params.threadId
+    resumed = true
+    remember()
+    return send({ id: message.id, result: { thread: { id: threadId } } })
+  }
+  if (message.method !== 'turn/start') return
+  const turnId = resumed ? 'turn-2' : 'turn-1'
+  send({ id: message.id, result: { turn: { id: turnId } } })
+  send({ method: 'item/completed', params: { threadId, turnId, item: { id: 'answer', type: 'agentMessage', text: resumed ? 'RESUMED:' + threadId : 'STARTED' } } })
+  send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
+})
+`
+
+async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ cwd?: string; status: string; text: string; error?: string; resume?: string }> {
+  const deadline = Date.now() + 30_000
+  while (Date.now() < deadline) {
+    const job = await service.request<{ cwd?: string; status: string; text: string; error?: string; resume?: string }>('headless:get', id)
+    if (job.status !== 'running') return job
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+  }
+  throw new Error('Headless job timed out')
+}
+
+describe('headless worktree process recovery', () => {
+  it('recreates a discarded worktree in place when a restored tab resumes its session', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-headless-worktree-process-'))
+    roots.push(root)
+    const source = join(root, 'source')
+    const profile = join(root, 'profile')
+    await Promise.all([mkdir(source), mkdir(profile)])
+    await git(source, 'init', '-q')
+    await writeFile(join(source, 'app-server'), fakeCodex)
+    await writeFile(join(source, 'README.md'), 'source\n')
+    await git(source, 'add', '.')
+    await git(source, 'commit', '-qm', 'initial')
+    const servicePath = await buildService(root)
+    await configureCodex(profile)
+    const cwdLog = join(root, 'cwd.log')
+    const service = new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      env: { ...process.env, AIO_TEST_CWD_FILE: cwdLog },
+    }))
+    try {
+      const project = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', source)
+      const worktree = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', project.primaryFolder, {
+        kind: 'headless', agent: 'codex', role: 'bot',
+      })
+      expect(worktree.cwd.startsWith(join(root, 'source.worktrees'))).toBe(true)
+      const first = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: worktree.projectId, cwd: worktree.cwd,
+        prompt: 'FIRST TURN', role: 'bot', botConversationId: 'recovery-conversation',
+      })
+      const firstResult = await waitForJob(service, first.id)
+      expect(firstResult).toMatchObject({ status: 'idle', cwd: worktree.cwd })
+      expect(firstResult.text).toContain('STARTED')
+      expect(firstResult.resume).toBeTruthy()
+
+      // This is the state the disposal sweep leaves behind: directory, branch,
+      // ledger record and project grant all removed while the persisted tab
+      // still carries the old project id and cwd.
+      expect(await service.request<boolean>('projects:discard-agent-worktree', project.primaryFolder, worktree.id)).toBe(true)
+      await expect(stat(worktree.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(await service.request<AgentWorktreeRecord[]>('projects:list-agent-worktrees', source, false)).toEqual([])
+
+      const resumed = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'codex', projectId: worktree.projectId, cwd: worktree.cwd,
+        prompt: 'SECOND TURN', resume: firstResult.resume, role: 'bot', botConversationId: 'recovery-conversation',
+        worktreeId: worktree.id,
+      })
+      const result = await waitForJob(service, resumed.id)
+      expect(result).toMatchObject({ status: 'idle', cwd: worktree.cwd })
+      expect(result.text).toContain('RESUMED:thread-1')
+      expect(await readFile(cwdLog, 'utf8')).toBe(`${worktree.cwd}\n${worktree.cwd}\n`)
+      expect((await git(source, 'rev-parse', '--verify', `refs/heads/${worktree.branch}`)).stdout.trim()).toBeTruthy()
+      expect((await git(source, 'worktree', 'list', '--porcelain')).stdout.replaceAll('\\', '/')).toContain(worktree.cwd.replaceAll('\\', '/'))
+      expect(await service.request<AgentWorktreeRecord[]>('projects:list-agent-worktrees', source, false)).toEqual([
+        expect.objectContaining({
+          id: worktree.id,
+          projectId: worktree.projectId, ownerProjectId: project.id, cwd: worktree.cwd,
+          branch: worktree.branch, kind: 'headless', agent: 'codex', role: 'bot', status: 'ready',
+        }),
+      ])
+    } finally {
+      await service.close().catch(() => undefined)
+    }
+  }, 120_000)
 })

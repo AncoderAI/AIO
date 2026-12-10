@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import type {
   AgentWorktreeCreateOptions,
@@ -11,7 +11,7 @@ import type {
   ProjectRecord,
 } from '../../src/types/api'
 import { attachGitWorktree, createGitWorktree, listGitWorktrees } from '../../electron/main/git'
-import { isRecord } from '../../electron/main/validation'
+import { errorMessage, isRecord } from '../../electron/main/validation'
 import { runProcess } from '../../electron/main/process-utils'
 import { projectWorktreeDirectory } from './project-worktree-directory'
 
@@ -23,10 +23,23 @@ interface AgentWorktreeState {
 interface AgentWorktreeManagerOptions {
   statePath: string
   authorizeOwner(cwd: string): Promise<{ cwd: string; ownerProjectId: string }>
-  registerProject(cwd: string): Promise<ProjectRecord>
+  registerProject(cwd: string, projectId?: string): Promise<ProjectRecord>
   status(cwd: string): Promise<GitStatus>
 }
 
+
+export interface AgentWorktreeRecoveryInput {
+  /** Worktree id the restored tab already holds, preserved so close and disposal keep working. */
+  id?: string
+  projectId: string
+  ownerProjectId: string
+  cwd: string
+  repositoryPath: string
+  branch: string
+  agent: AgentWorktreeCreateOptions['agent']
+  role?: 'bot'
+  baseCommit?: string
+}
 const emptyState = (): AgentWorktreeState => ({ version: 1, worktrees: [] })
 const validAgent = (value: unknown): value is AgentWorktreeCreateOptions['agent'] => (
   value === 'omp' || value === 'claude' || value === 'codex' || value === 'pi'
@@ -220,7 +233,7 @@ export class AgentWorktreeManager {
       }
     }
     try {
-      const project = await this.options.registerProject(stored.cwd)
+      const project = await this.options.registerProject(stored.cwd, stored.projectId)
       if (project.id !== stored.projectId) throw new Error('The session worktree project was recreated with a different identity')
     } catch (error) {
       await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', stored.cwd], { ...options, cwd: repositoryPath }).catch(() => undefined)
@@ -234,6 +247,86 @@ export class AgentWorktreeManager {
     stored.updatedAt = new Date().toISOString()
     await this.persist()
     return { ...stored, automation: stored.automation ? { ...stored.automation } : undefined }
+  }
+
+  /**
+   * Recreates a managed session worktree whose directory and ledger record were
+   * disposed while a restored tab still points at it. The project id is reused
+   * so the tab's authorization, recovery checkpoint and later disposal keep
+   * working, and the path is never reused or overwritten.
+   */
+  async recover(input: AgentWorktreeRecoveryInput): Promise<AgentWorktreeRecord> {
+    await this.load()
+    const cwd = resolve(input.cwd)
+    const id = input.id ?? randomUUID()
+    if (input.branch !== `aio/session/${basename(cwd)}`) {
+      throw new Error('The session worktree path does not match its branch')
+    }
+    if (this.state.worktrees.some((item) => item.id === id || item.projectId === input.projectId)) {
+      throw new Error('The session worktree is already registered')
+    }
+    if (await stat(cwd).then(() => true, () => false)) {
+      throw new Error(`The session worktree path is already occupied: ${cwd}`)
+    }
+    const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
+    try {
+      const branch = await runProcess('git', ['rev-parse', '--verify', `refs/heads/${input.branch}^{commit}`], { ...options, cwd: input.repositoryPath })
+      const existingBranch = branch.code === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(branch.stdout.trim())
+        ? branch.stdout.trim() : undefined
+      let baseCommit = existingBranch
+      if (!baseCommit) {
+        if (input.baseCommit !== undefined && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(input.baseCommit)) {
+          throw new Error('The recorded session worktree base commit is invalid')
+        }
+        if (input.baseCommit) {
+          const known = await runProcess('git', ['cat-file', '-e', `${input.baseCommit}^{commit}`], { ...options, cwd: input.repositoryPath })
+          if (known.code !== 0) throw new Error('The recorded session worktree base commit is no longer in the source repository')
+          baseCommit = input.baseCommit
+        } else {
+          const head = await runProcess('git', ['rev-parse', 'HEAD'], { ...options, cwd: input.repositoryPath })
+          if (head.code !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(head.stdout.trim())) {
+            throw new Error('The source repository has no commit to recreate the session worktree from')
+          }
+          baseCommit = head.stdout.trim()
+        }
+      }
+      if (!baseCommit) throw new Error('The session worktree base commit is unknown')
+      const target = await runProcess('git', ['symbolic-ref', '--short', 'HEAD'], { ...options, cwd: input.repositoryPath })
+      await mkdir(dirname(cwd), { recursive: true })
+      if (existingBranch) await attachGitWorktree(input.repositoryPath, cwd, input.branch)
+      else await createGitWorktree(input.repositoryPath, cwd, input.branch, baseCommit)
+      try {
+        const project = await this.options.registerProject(cwd, input.projectId)
+        if (project.id !== input.projectId) throw new Error('The session worktree project was recreated with a different identity')
+      } catch (error) {
+        await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', cwd], { ...options, cwd: input.repositoryPath }).catch(() => undefined)
+        if (!existingBranch) await runProcess('git', ['branch', '-D', '--', input.branch], { ...options, cwd: input.repositoryPath }).catch(() => undefined)
+        throw error
+      }
+      const now = new Date().toISOString()
+      const recovered: AgentWorktreeRecord = {
+        id,
+        ownerProjectId: input.ownerProjectId,
+        projectId: input.projectId,
+        cwd,
+        branch: input.branch,
+        baseCommit,
+        targetBranch: target.code === 0 && target.stdout.trim() ? target.stdout.trim() : undefined,
+        kind: 'headless',
+        agent: input.agent,
+        role: input.role,
+        status: 'ready',
+        createdAt: now,
+        updatedAt: now,
+        dirty: false,
+        changeCount: 0,
+      }
+      this.state.worktrees.push(recovered)
+      await this.persist()
+      return { ...recovered }
+    } catch (error) {
+      throw new Error(`Could not recreate the disposed session worktree at ${cwd}: ${errorMessage(error)}`)
+    }
   }
 
   /**

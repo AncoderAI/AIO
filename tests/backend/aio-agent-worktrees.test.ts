@@ -33,6 +33,18 @@ async function status(cwd: string): Promise<GitStatus> {
   return { isRepo: true, branch: 'test', files }
 }
 
+function managerFor(root: string, profile = 'profile') {
+  return new AgentWorktreeManager({
+    statePath: join(root, profile, 'agent-worktrees-v1.json'),
+    authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+    registerProject: async (directory, id) => ({
+      id: id ?? directory, path: directory, folders: [directory], primaryFolder: directory,
+      name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0,
+    }),
+    status,
+  })
+}
+
 afterEach(async () => {
   while (roots.length) await rm(roots.pop()!, { recursive: true, force: true, maxRetries: 3 })
 })
@@ -349,3 +361,68 @@ describe('AgentWorktreeManager', () => {
 async function readFileAt(cwd: string): Promise<string> {
   return readFile(join(cwd, 'shared.txt'), 'utf8')
 }
+
+describe('AgentWorktreeManager recovery', () => {
+  it('recreates a disposed worktree from its recorded base commit', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const original = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    expect(await manager.discardClean(cwd, original.id)).toBe(true)
+    await writeFile(join(cwd, 'later.txt'), 'later\n')
+    await git(cwd, 'add', 'later.txt')
+    await git(cwd, 'commit', '-qm', 'later')
+
+    const recovered = await manager.recover({
+      id: original.id, projectId: original.projectId, ownerProjectId: 'owner',
+      cwd: original.cwd, repositoryPath: cwd, branch: original.branch,
+      agent: 'codex', role: 'bot', baseCommit: original.baseCommit,
+    })
+    expect(recovered).toMatchObject({
+      id: original.id, projectId: original.projectId, cwd: original.cwd,
+      branch: original.branch, baseCommit: original.baseCommit, status: 'ready',
+    })
+    expect((await git(cwd, 'rev-parse', `refs/heads/${original.branch}`)).stdout.trim()).toBe(original.baseCommit)
+    expect(await readFile(join(recovered.cwd, 'shared.txt'), 'utf8')).toBe('base\n')
+    await expect(stat(join(recovered.cwd, 'later.txt'))).rejects.toHaveProperty('code', 'ENOENT')
+    expect(await manager.findByProjectId(original.projectId)).toMatchObject({ id: original.id, cwd: original.cwd })
+  }, 30_000)
+
+  it('reuses an existing session branch at its moved head', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const original = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    await writeFile(join(original.cwd, 'work.txt'), 'work\n')
+    await git(original.cwd, 'add', 'work.txt')
+    await git(original.cwd, 'commit', '-qm', 'work')
+    const head = (await git(original.cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    await git(cwd, 'worktree', 'remove', '--force', original.cwd)
+
+    const recovered = await managerFor(root, 'fresh-profile').recover({
+      id: original.id, projectId: original.projectId, ownerProjectId: 'owner',
+      cwd: original.cwd, repositoryPath: cwd, branch: original.branch,
+      agent: 'claude', baseCommit: original.baseCommit,
+    })
+    expect(recovered.baseCommit).toBe(head)
+    expect(await readFile(join(recovered.cwd, 'work.txt'), 'utf8')).toBe('work\n')
+    expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout.replaceAll('\\', '/')).toContain(recovered.cwd.replaceAll('\\', '/'))
+  }, 30_000)
+
+  it('refuses a path that is already occupied', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const original = await manager.create(cwd, { kind: 'headless', agent: 'pi' })
+    await expect(manager.recover({
+      projectId: 'other-project', ownerProjectId: 'owner',
+      cwd: original.cwd, repositoryPath: cwd, branch: original.branch, agent: 'pi',
+    })).rejects.toThrow('already occupied')
+  }, 30_000)
+
+  it('reports a missing source repository clearly', async () => {
+    const { root } = await repository()
+    const cwd = join(root, 'project.worktrees', 'codex-bot-abcdef12')
+    await expect(managerFor(root).recover({
+      projectId: 'project', ownerProjectId: 'owner', cwd,
+      repositoryPath: join(root, 'gone'), branch: 'aio/session/codex-bot-abcdef12', agent: 'codex', role: 'bot',
+    })).rejects.toThrow(`Could not recreate the disposed session worktree at ${cwd}`)
+  }, 30_000)
+ })

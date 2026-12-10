@@ -2,7 +2,7 @@ import { Bot, BrainCircuit, SlidersHorizontal, SquareTerminal, X } from 'lucide-
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
-import { isNotGitRepository } from '@/lib/errors'
+import { errorMessage, isNotGitRepository } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
 import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
@@ -34,6 +34,7 @@ interface HeadlessWorkspaceTab {
   preparing?: boolean
   preparationError?: string
   worktreeId?: string
+  hydrationError?: string
   submitted?: boolean
 }
 
@@ -195,6 +196,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const backfillInFlight = useRef(new Set<string>())
   const hydratedTabs = useRef(new Set<string>())
   const hydratingTabs = useRef(new Set<string>())
+  const claimedTabs = useRef(new Set<string>())
   const grokCatalog = useModelCatalog('aio.grok-build.models.v1', grokBuildReady ? grokBuild.email ?? '' : undefined,
     () => window.prime?.grokBuild?.listModels?.() ?? Promise.resolve([]))
   const codexCatalog = useModelCatalog('aio.codex.models.v1', cwd,
@@ -331,7 +333,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession }), [openTab, showConversation, restoreSession])
 
   const hydrateTab = useCallback(async (key: string, tab: HeadlessWorkspaceTab) => {
-    if (!tab.resume || tab.initialSession || tab.running || tab.preparing || tab.preparationError) return
+    if (!tab.resume || tab.initialSession || tab.running || tab.preparing || tab.preparationError || tab.hydrationError) return
     if (hydratedTabs.current.has(tab.id) || hydratingTabs.current.has(tab.id)) return
     const listSessions = window.prime?.headless?.listSessions
     const readSession = window.prime?.headless?.readSession
@@ -351,8 +353,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         resume: session.resume ?? tab.resume,
         botConversationId: session.botConversationId ?? tab.botConversationId,
       })
-    } catch {
-      // The bridge or host can be unavailable; a later activation retries.
+    } catch (error) {
+      // Stop retrying on every render and let the tab show why its transcript
+      // is unavailable; the retry button clears the error for one attempt.
+      updateTab(key, tab.id, { hydrationError: errorMessage(error) })
     } finally {
       hydratingTabs.current.delete(tab.id)
     }
@@ -413,6 +417,16 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     return () => {
       cancelled = true
       for (const tabs of pending.values()) for (const tab of tabs) backfillInFlight.current.delete(tab.id)
+    }
+  }, [scopes])
+  useEffect(() => {
+    const claim = window.prime?.projects?.claimAgentWorktree
+    if (!claim) return
+    for (const scope of Object.values(scopes)) for (const tab of scope.tabs) {
+      if (!tab.worktreeId || claimedTabs.current.has(tab.worktreeId)) continue
+      const id = tab.worktreeId
+      claimedTabs.current.add(id)
+      void claim(tab.sourceCwd, id).catch(() => { claimedTabs.current.delete(id) })
     }
   }, [scopes])
   useEffect(() => { persistScopes(scopes) }, [scopes])
@@ -614,6 +628,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           updateTab(scope, tab.id, { preparing: true, preparationError: undefined })
           void prepareTab(tab.id, entry)
         }}>{locale === 'zh-CN' ? '重试创建会话' : 'Retry session creation'}</button>}
+        {tab.hydrationError && <div role="alert" className="headless-bot-workspace__error">
+          {tab.hydrationError} <button type="button" onClick={() => {
+            updateTab(scope, tab.id, { hydrationError: undefined })
+            void hydrateTab(scope, { ...tab, hydrationError: undefined })
+          }}>{locale === 'zh-CN' ? '重新读取会话' : 'Retry session history'}</button>
+        </div>}
         <HeadlessBotWorkspace
           ref={(value) => { if (value) workspaceRefs.current.set(tab.id, value); else workspaceRefs.current.delete(tab.id) }}
           tabId={tab.id}
@@ -628,6 +648,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           cwd={tab.preparing || tab.preparationError ? undefined : tab.cwd}
           ownerProjectId={tab.ownerProjectId}
           sourceCwd={tab.sourceCwd}
+          worktreeId={tab.worktreeId}
           sourceBranch={tab.sourceBranch}
           choice={tab.provider}
           model={tab.provider === 'grok-build' ? tab.grokBuildModel

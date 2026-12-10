@@ -407,13 +407,14 @@ it('restores a worktree tab and its session after the renderer restarts', async 
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
   const create = vi.fn(async () => ({ id: 'tree-1', projectId: 'tree-project', cwd: '/tree/1', branch: 'aio/session/claude-1' }))
   const discard = vi.fn().mockResolvedValue(true)
+  const claim = vi.fn().mockResolvedValue(true)
   const run = vi.fn(async (options: HeadlessStartOptions) => ({
     id: 'job', cancel: async () => true,
     result: Promise.resolve({ id: 'job', pluginId: options.pluginId, status: 'completed', text: 'done', resume: 'resume-1' }),
   }))
   Object.defineProperty(window, 'prime', {
     configurable: true,
-    value: { projects: { createAgentWorktree: create, discardAgentWorktree: discard }, headless: { run } },
+    value: { projects: { createAgentWorktree: create, discardAgentWorktree: discard, claimAgentWorktree: claim }, headless: { run } },
   })
   const render = async () => act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
     projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
@@ -440,8 +441,9 @@ it('restores a worktree tab and its session after the renderer restarts', async 
     await typeAndSend('second prompt')
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
     expect(run.mock.calls[1][0]).toMatchObject({
-      pluginId: 'claude', projectId: 'tree-project', cwd: '/tree/1', prompt: 'second prompt', resume: 'resume-1',
+      pluginId: 'claude', projectId: 'tree-project', cwd: '/tree/1', prompt: 'second prompt', resume: 'resume-1', worktreeId: 'tree-1',
     })
+    expect(claim).toHaveBeenCalledWith('/source', 'tree-1')
 
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
     expect(discard).toHaveBeenCalledWith('/source', 'tree-1')
@@ -528,6 +530,27 @@ it('hydrates a restored tab transcript on startup', async () => {
     expect(container.querySelector('[role="tab"][aria-label="Claude Code Bot 1"]')).not.toBeNull()
     expect(container.querySelectorAll('[role="tab"]')).toHaveLength(1)
     expect(container.querySelectorAll('[data-provider="claude"]')).toHaveLength(1)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('shows a transcript error in the tab instead of retrying silently', async () => {
+  seedRestoredTab()
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const listSessions = vi.fn().mockRejectedValue(new Error('host offline'))
+  const readSession = vi.fn()
+  Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { listSessions, readSession } } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    await vi.waitFor(() => expect(container.textContent).toContain('host offline'))
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('host offline')
+    expect(listSessions).toHaveBeenCalledTimes(1)
   } finally {
     act(() => root.unmount())
     container.remove()

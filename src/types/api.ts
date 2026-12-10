@@ -958,6 +958,8 @@ export interface HeadlessStartOptions {
   codexReasoningEffort?: string
   resume?: string
   role?: 'bot'
+  /** Worktree the restored tab already owns; lets the host recreate it under the same identity. */
+  worktreeId?: string
   /** Stable owner for child tasks delegated by a Bot across headless turns. */
   botConversationId?: string
 }
@@ -1257,6 +1259,7 @@ export interface PrimeWorkApi {
     listAgentWorktrees?(cwd: string, refreshStatus?: boolean): Promise<AgentWorktreeRecord[]>
     createAgentWorktree?(cwd: string, options: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord>
     discardAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>
+    claimAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>
     diffAgentWorktree?(cwd: string, id: string): Promise<GitDiff>
     openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>
     createWorktree(cwd: string, branch: string, harness?: HarnessId): Promise<ProjectRecord | null>

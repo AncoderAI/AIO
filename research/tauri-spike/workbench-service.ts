@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { createInterface } from 'node:readline'
 import { lstat, mkdir, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises'
-import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
 import type { AgentWorktreeCreateOptions, AgentWorktreeRecord, AppSettings, BotDispatchAgent, BotDispatchModel, GrokBuildStatus, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessStartOptions, LlmGatewayProbeRequest, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
@@ -389,19 +389,23 @@ async function listProjects(context: ServiceContext, includeSessionCounts = true
     .map((project) => projectRecord(project, project.folders.reduce((total, folder) => total + (counts.get(resolve(folder)) ?? 0), 0)))
 }
 
-async function addSelectedProject(context: ServiceContext, pathValue: unknown): Promise<ProjectRecord> {
+async function addSelectedProject(context: ServiceContext, pathValue: unknown, projectId?: string): Promise<ProjectRecord> {
+  const id = projectId === undefined ? undefined : requireId(projectId, 'project id')
   const captured = await captureFolder(pathValue)
   const now = new Date().toISOString()
   const project = await context.store.update((state): PersistedProject => {
     const existing = state.projects.find((candidate) => candidate.harness === 'omp'
       && (resolve(candidate.path) === captured.path || candidate.folders.some((folder) => resolve(folder) === captured.path)))
     if (existing) {
+      // A recovered session worktree may not claim a grant that now belongs to
+      // a different project identity.
+      if (id !== undefined && existing.id !== id) throw new Error('The session worktree path is already tracked by a different project')
       existing.lastOpenedAt = now
       existing.folderIdentities = { ...existing.folderIdentities, [captured.path]: captured.identity }
       return existing
     }
     const created: PersistedProject = {
-      id: randomUUID(), harness: 'omp', name: basename(captured.path) || captured.path,
+      id: id ?? randomUUID(), harness: 'omp', name: basename(captured.path) || captured.path,
       path: captured.path, folders: [captured.path], primaryFolder: captured.path,
       pinned: false, createdAt: now, lastOpenedAt: now,
       folderIdentities: { [captured.path]: captured.identity },
@@ -468,6 +472,41 @@ async function agentWorktreeOwner(context: Pick<ServiceContext, 'store'>, value:
   const owner = candidates.sort((left, right) => right.root.length - left.root.length)[0]
   if (!owner) throw new TypeError('The active project is not authorized')
   return { cwd, ownerProjectId: owner.id }
+}
+
+/**
+ * Recreates the worktree of a restored tab when its directory and ledger
+ * record were disposed while the tab stayed persisted. The tab's project id
+ * and cwd are the whole input: the cwd must be the managed
+ * `<repository>.worktrees/<agent>[-bot]-<8 hex>` layout recorded for a project
+ * the host already tracks, and must be missing before anything is created.
+ */
+async function recoverDisposedHeadlessWorktree(
+  context: Pick<ServiceContext, 'store' | 'agentWorktrees' | 'appDataPath'>,
+  options: HeadlessStartOptions,
+  projectId: string,
+): Promise<void> {
+  if (options.pluginId === 'grok-build') return
+  const cwd = resolve(options.cwd)
+  const descriptor = /^(omp|claude|codex|pi)(-bot)?-[0-9a-f]{8}$/.exec(basename(cwd))
+  if (!descriptor || descriptor[1] !== options.pluginId || Boolean(descriptor[2]) !== (options.role === 'bot')) return
+  if (await stat(cwd).then(() => true, () => false)) return
+  const legacyRoot = resolve(context.appDataPath, 'session-worktrees')
+  const owner = context.store.getProjects().find((project) => project.harness === 'omp'
+    && projectWorktreeHistoryDirectories(project, legacyRoot).some((root) => resolve(root) === resolve(dirname(cwd))))
+  if (!owner) {
+    throw new Error('The session worktree directory is missing and its source repository is not tracked by this workspace')
+  }
+  await context.agentWorktrees.recover({
+    ...(options.worktreeId === undefined ? {} : { id: requireId(options.worktreeId, 'worktree id') }),
+    projectId,
+    ownerProjectId: owner.id,
+    cwd,
+    repositoryPath: owner.primaryFolder,
+    branch: `aio/session/${basename(cwd)}`,
+    agent: options.pluginId,
+    role: options.role,
+  })
 }
 
 async function projectHistoryScope(context: ServiceContext, value: unknown) {
@@ -693,8 +732,13 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         resume: first.resume === undefined ? undefined : requireString(first.resume, 'resume token', { min: 1, max: 4096 }),
         role: first.role === undefined ? undefined : first.role === 'bot' ? 'bot' as const : (() => { throw new TypeError('Invalid headless role') })(),
         botConversationId: first.botConversationId === undefined ? undefined : requireId(first.botConversationId, 'Bot conversation id'),
+        worktreeId: first.worktreeId === undefined ? undefined : requireId(first.worktreeId, 'worktree id'),
       }
-      const known = await context.agentWorktrees.findByProjectId(projectId)
+      let known = await context.agentWorktrees.findByProjectId(projectId)
+      if (!known) {
+        await recoverDisposedHeadlessWorktree(context, options, projectId)
+        known = await context.agentWorktrees.findByProjectId(projectId)
+      }
       if (!known) return context.headless.start(options)
       await context.settlingWorktreeProjects.get(projectId)
       const record = await context.agentWorktrees.findByProjectId(projectId)
@@ -972,6 +1016,17 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       await context.headlessRecovery.clearProject(projectId)
       await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== projectId) })
       return true
+    }
+    case 'projects:claim-agent-worktree': {
+      const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
+      const id = requireId(second, 'worktree id')
+      const record = (await context.agentWorktrees.all()).find((item) => item.id === id)
+      if (!record?.disposeRequestedAt) return false
+      // A restored tab owns its worktree as soon as it is displayed, so a
+      // pending close must not discard it before the tab sends another turn.
+      const owner = await agentWorktreeOwner(context, cwd)
+      if (owner.ownerProjectId !== record.ownerProjectId) return false
+      return context.agentWorktrees.clearDispose(id, record.disposeRequestedAt).then(() => true)
     }
     case 'headless:project-state': {
       const projectId = requireId(first, 'project id')
@@ -1325,7 +1380,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const agentWorktrees = new AgentWorktreeManager({
     statePath: resolve(appDataPath, 'agent-worktrees-v1.json'),
     authorizeOwner: (cwd) => agentWorktreeOwner(context, cwd),
-    registerProject: (cwd) => addSelectedProject(context, cwd),
+    registerProject: (cwd, id) => addSelectedProject(context, cwd, id),
     status: (cwd) => git.status(cwd),
   })
   const headlessRecovery = new HeadlessWorktreeRecovery(resolve(appDataPath, 'headless-worktree-recovery-v1.json'))
@@ -1505,14 +1560,15 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     void (async () => {
       for (const snapshot of await agentWorktrees.all()) {
         if (!snapshot.disposeRequestedAt || context.shuttingDown) continue
-        // Re-read before acting: a reopened tab clears the intent in
-        // headless:start, and that start must not be cancelled by this sweep.
+        // Re-read before acting: a restored tab claims its worktree before it
+        // sends a turn, and a start that is settling owns the worktree too.
         const record = await agentWorktrees.findByProjectId(snapshot.projectId)
         if (!record?.disposeRequestedAt || context.shuttingDown) continue
-        if (startingWorktreeProjects.has(record.projectId)
+        if (settlingWorktreeProjects.has(record.projectId)
+          || startingWorktreeProjects.has(record.projectId)
           || headless.isProjectRunning(record.projectId)
           || worktreeAutomation.isRunning(record.id)) {
-          await headless.cancelProject(record.projectId)
+          if (!settlingWorktreeProjects.has(record.projectId)) await headless.cancelProject(record.projectId)
           continue
         }
         const repository = ownerRepository(record)
