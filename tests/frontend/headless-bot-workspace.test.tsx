@@ -7,7 +7,7 @@ import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
 import { buildPendingInputStorageKey, loadPendingInputs, savePendingInputs } from '../../src/lib/headless-pending-input'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { BotRecoveryResult, HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
+import type { BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
 import type { BotChoice } from '../../src/components/BotSelector'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -102,6 +102,48 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('.headless-bot-result')).toBeNull()
     expect(unsubscribe).toHaveBeenCalled()
     expect(run).not.toHaveBeenCalled()
+  })
+
+  it('keeps the newest input below child results and follows late layout changes until the reader scrolls up', async () => {
+    const results = deferred<BotRecoveryResult[]>()
+    Object.assign(window.prime!.headless!, { listBotResults: () => results.promise })
+    let notifyResize: (() => void) | undefined
+    const observed = vi.fn()
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { notifyResize = callback }
+      observe = observed
+      disconnect() {}
+    })
+    try {
+      await render()
+      await typeAndSend('start the running task')
+      await typeAndSend('latest queued input')
+      const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+      let scrollHeight = 1000
+      Object.defineProperty(transcript, 'scrollHeight', { get: () => scrollHeight })
+      expect(observed).toHaveBeenCalledWith(transcript.querySelector('.headless-bot-workspace__message-content'))
+      await act(async () => results.resolve([{
+        id: 'child-result', task: 'finished child task', generation: 1, agent: 'pi',
+        status: 'completed', result: 'child output', canContinue: false, updatedAt: '2026-12-08T00:00:00Z',
+      }]))
+      const text = transcript.textContent ?? ''
+      expect(text).toContain('child output')
+      expect(text.indexOf('child output')).toBeLessThan(text.indexOf('latest queued input'))
+      expect(transcript.querySelector('.headless-bot-workspace__message-content')?.lastElementChild?.textContent)
+        .toContain('latest queued input')
+      notifyResize?.()
+      expect(transcript.scrollTop).toBe(1000)
+
+      transcript.scrollTop = 100
+      await act(async () => transcript.dispatchEvent(new Event('scroll')))
+      scrollHeight = 1200
+      notifyResize?.()
+      expect(transcript.scrollTop).toBe(100)
+      await typeAndSend('return to the bottom')
+      expect(transcript.scrollTop).toBe(1200)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('sends an OMP follow-up once the backend worktree is free, without duplicating the transcript', async () => {
@@ -1145,6 +1187,144 @@ describe('HeadlessBotWorkspace', () => {
     await render(undefined, undefined)
     expect(container.querySelector('textarea')?.disabled).toBe(true)
     expect(container.textContent).toContain('Select a Bot')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('does not adopt a running turn from another Bot conversation', async () => {
+    const holder: HeadlessJob = {
+      id: 'job-other', pluginId: 'claude', projectId: 'project-a', cwd: '/repo', role: 'bot',
+      botConversationId: 'conversation-2', status: 'running', text: 'other conversation work',
+    }
+    const active = vi.fn(async () => [{
+      projectId: 'project-a', state: 'running' as const, jobId: holder.id, pluginId: 'claude' as const,
+      role: 'bot' as const, cwd: '/repo', job: holder,
+    }])
+    Object.assign(window.prime!.headless!, { active })
+    await render('project-a', '/repo', 'conversation-1')
+    expect(container.querySelector('[data-testid="headless-bot-cancel"]')).toBeNull()
+    expect(container.textContent).not.toContain('other conversation work')
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.disabled).toBe(false)
+    await typeAndSend('my own work')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'my own work', botConversationId: 'conversation-1' })
+  })
+
+  it('does not gate an ordinary tab on a Bot turn in the same project', async () => {
+    choice = 'omp'
+    role = 'ordinary'
+    const holder: HeadlessJob = {
+      id: 'job-bot', pluginId: 'claude', projectId: 'project-a', cwd: '/repo', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'bot work',
+    }
+    const active = vi.fn(async () => [{
+      projectId: 'project-a', state: 'running' as const, jobId: holder.id, pluginId: 'claude' as const,
+      role: 'bot' as const, cwd: '/repo', job: holder,
+    }])
+    Object.assign(window.prime!.headless!, { active })
+    await render()
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.disabled).toBe(false)
+    await typeAndSend('OMP work')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'OMP work', pluginId: 'omp' })
+  })
+
+  it('keeps composing while the provider is unavailable and sends once it returns', async () => {
+    const renderWithAvailability = async (available: boolean) => {
+      await act(async () => root.render(
+        <I18nProvider preference="en">
+          <HeadlessBotWorkspace projectId="project-a" cwd="/repo" choice={choice} role={role}
+            available={available} botConversationId="conversation-1" botPicker={<span>Picker</span>} />
+        </I18nProvider>,
+      ))
+    }
+    await renderWithAvailability(false)
+    const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    expect(input.disabled).toBe(false)
+    expect(container.querySelector('.headless-bot-workspace__hint')?.textContent).toContain('is unavailable.')
+    await typeAndSend('queue until ready')
+    expect(run).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('queue until ready')
+    await renderWithAvailability(true)
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'queue until ready' })
+  })
+
+  it('releases a restored job gate that belongs to another conversation', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'persisted-1', text: 'after the stale gate', status: 'pending' },
+    ], { cwd: '/repo', resume: 'resume-0', jobId: 'job-other' })
+    getJob.mockResolvedValue({
+      id: 'job-other', pluginId: 'claude', projectId: 'project-a', cwd: '/repo', role: 'bot',
+      botConversationId: 'conversation-2', status: 'running', text: 'other conversation work',
+    })
+    await render()
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'after the stale gate' })
+    expect(container.textContent).not.toContain('The previous turn is still running')
+  })
+
+  it('preserves the saved continuation when a foreign restored job has already completed', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'persisted-1', text: 'my follow-up', status: 'pending' },
+    ], { cwd: '/repo', resume: 'resume-mine', jobId: 'job-other' })
+    getJob.mockResolvedValue({
+      id: 'job-other', pluginId: 'claude', projectId: 'project-a', cwd: '/repo', role: 'bot',
+      botConversationId: 'conversation-2', status: 'completed', text: 'other work', resume: 'resume-other',
+    })
+    await render()
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1))
+    expect(run.mock.calls[0][0]).toMatchObject({ resume: 'resume-mine', botConversationId: 'conversation-1' })
+  })
+
+  it.each(['starting', 'settling'] as const)('queues while the host reports a project-only %s turn', async (state) => {
+    vi.useFakeTimers()
+    const active = vi.fn<() => Promise<HeadlessActiveTurn[]>>(async () => [{ projectId: 'project-a', state }])
+    Object.assign(window.prime!.headless!, { active })
+    await render()
+    await typeAndSend('wait for the worktree')
+    expect(run).not.toHaveBeenCalled()
+
+    active.mockResolvedValue([])
+    await act(async () => vi.advanceTimersByTimeAsync(2_000))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'wait for the worktree' })
+  })
+
+  it('retries a failed initial host query before dispatching queued input', async () => {
+    vi.useFakeTimers()
+    const active = vi.fn<() => Promise<HeadlessActiveTurn[]>>()
+      .mockRejectedValueOnce(new Error('temporary IPC error'))
+      .mockResolvedValue([])
+    Object.assign(window.prime!.headless!, { active })
+    await render()
+    await typeAndSend('wait for a host response')
+    expect(run).not.toHaveBeenCalled()
+
+    await act(async () => vi.advanceTimersByTimeAsync(2_000))
+    expect(active).toHaveBeenCalledTimes(2)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('adopts a first turn by its original request identity after renderer reload', async () => {
+    const job: HeadlessJob = {
+      id: 'job-first', pluginId: 'claude', projectId: 'project-a', cwd: '/repo', role: 'bot',
+      botConversationId: 'conversation-host', requestedBotConversationId: 'conversation-1',
+      resume: 'resume-first', status: 'running', text: 'first turn output',
+    }
+    const onBotConversationIdChange = vi.fn()
+    Object.assign(window.prime!.headless!, {
+      active: vi.fn(async () => [{ projectId: 'project-a', state: 'running' as const, job }]),
+    })
+    await act(async () => root.render(
+      <I18nProvider preference="en">
+        <HeadlessBotWorkspace projectId="project-a" cwd="/repo" choice="claude" role={role}
+          botConversationId="conversation-1" onBotConversationIdChange={onBotConversationIdChange} />
+      </I18nProvider>,
+    ))
+    expect(container.textContent).toContain('first turn output')
+    expect(onBotConversationIdChange).toHaveBeenCalledWith('conversation-host')
     expect(run).not.toHaveBeenCalled()
   })
 })

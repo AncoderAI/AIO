@@ -1003,6 +1003,8 @@ export interface HeadlessJob {
   activities?: CodingActivity[]
   resume?: string
   role?: 'bot'
+  /** Renderer-provided conversation identity when the host resolved a different canonical Bot identity. */
+  requestedBotConversationId?: string
   botConversationId?: string
   handledInputIds?: string[]
   dispatchSummaries?: BotDispatchSummary[]

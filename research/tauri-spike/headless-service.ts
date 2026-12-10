@@ -232,6 +232,9 @@ export class HeadlessService {
     const job: HeadlessJob = {
       id: randomUUID(), pluginId: options.pluginId, projectId: options.projectId, cwd,
       status: 'running', text: '', startedAt: Date.now(), ...(options.role ? { role: options.role } : {}),
+      ...(options.botConversationId && options.botConversationId !== botConversationId
+        ? { requestedBotConversationId: options.botConversationId }
+        : {}),
       ...(botConversationId ? { botConversationId } : {}),
     }
     this.retain(job)

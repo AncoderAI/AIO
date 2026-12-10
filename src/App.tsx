@@ -1221,7 +1221,10 @@ export default function App() {
       const worktree = worktrees.find((entry) => entry.cwd === restored.cwd)
       const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
       const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
-      const sourceCwd = inCurrentProject ? workspace.workspaceRef.current.cwd ?? project.primaryFolder : project.primaryFolder
+      // The tab scope is keyed by the same cwd the workbench renders with. Using
+      // the terminal workspace path here could restore a tab into a scope the
+      // user never sees, which made clicking a history tab look like a no-op.
+      const sourceCwd = inCurrentProject ? activeCwd ?? project.primaryFolder : project.primaryFolder
       if (!inCurrentProject) void selectProject(project)
       headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id)
       expandHeadlessPane()

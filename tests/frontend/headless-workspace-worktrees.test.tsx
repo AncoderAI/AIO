@@ -455,6 +455,39 @@ it('restores a worktree tab and its session after the renderer restarts', async 
   }
 })
 
+it('persists the canonical Bot conversation id reported by the host', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const run = vi.fn(async (options: HeadlessStartOptions, update?: (job: HeadlessJob) => void) => {
+    update?.({
+      id: 'job', pluginId: options.pluginId, projectId: options.projectId, cwd: options.cwd,
+      role: 'bot', status: 'running', text: '', botConversationId: 'canonical-conversation',
+    })
+    return { id: 'job', result: new Promise<HeadlessJob>(() => {}), cancel: async () => true }
+  })
+  Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" nonGitProject legacy={() => null} /></I18nProvider>))
+    await act(async () => ref.current?.openTab('claude', 'bot'))
+    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')
+    if (!input) throw new Error('The Bot tab has no prompt input')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'start')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.form?.requestSubmit())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toContain('canonical-conversation'))
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
 it('backfills the worktree id of a persisted tab from the host ledger', async () => {
   window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
     version: 1,
@@ -530,6 +563,55 @@ it('hydrates a restored tab transcript on startup', async () => {
     expect(container.querySelector('[role="tab"][aria-label="Claude Code Bot 1"]')).not.toBeNull()
     expect(container.querySelectorAll('[role="tab"]')).toHaveLength(1)
     expect(container.querySelectorAll('[data-provider="claude"]')).toHaveLength(1)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('hydrates matching persisted tab ids independently across workspace scopes', async () => {
+  window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
+    version: 1,
+    scopes: {
+      'source\0/source-a': {
+        activeId: 'restored',
+        tabs: [{
+          id: 'restored', projectId: 'tree-a', cwd: '/tree/a', ownerProjectId: 'source',
+          sourceCwd: '/source-a', provider: 'claude', resume: 'resume-a', ordinal: 1,
+        }],
+      },
+      'source\0/source-b': {
+        activeId: 'restored',
+        tabs: [{
+          id: 'restored', projectId: 'tree-b', cwd: '/tree/b', ownerProjectId: 'source',
+          sourceCwd: '/source-b', provider: 'claude', resume: 'resume-b', ordinal: 1,
+        }],
+      },
+    },
+  }))
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const summaries: HeadlessSessionSummary[] = [
+    { id: 'coding:a', projectId: 'source', cwd: '/tree/a', pluginId: 'claude', title: 'A', updatedAt: new Date().toISOString(), resume: 'resume-a' },
+    { id: 'coding:b', projectId: 'source', cwd: '/tree/b', pluginId: 'claude', title: 'B', updatedAt: new Date().toISOString(), resume: 'resume-b' },
+  ]
+  const listSessions = vi.fn().mockResolvedValue(summaries)
+  const readSession = vi.fn(async (_projectId: string, id: string) => ({
+    ...summaries.find((summary) => summary.id === id)!,
+    messages: [{ role: 'assistant' as const, text: id === 'coding:a' ? 'answer a' : 'answer b' }],
+  }))
+  Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { listSessions, readSession } } })
+  const render = async (cwd: string) => act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+    projectId="source" cwd={cwd} branch="main" legacy={() => null} /></I18nProvider>))
+  try {
+    await render('/source-a')
+    await vi.waitFor(() => expect(container.textContent).toContain('answer a'))
+    await render('/source-b')
+    await vi.waitFor(() => expect(container.textContent).toContain('answer b'))
+    expect(readSession).toHaveBeenCalledWith('source', 'coding:a')
+    expect(readSession).toHaveBeenCalledWith('source', 'coding:b')
   } finally {
     act(() => root.unmount())
     container.remove()

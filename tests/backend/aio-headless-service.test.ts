@@ -562,6 +562,7 @@ describe('headless coding CLI service', () => {
       systemPrompt: 'Bot system instructions',
     }))
     const closeBot = vi.fn(async () => undefined)
+    const publish = vi.fn()
     const startCoding = vi.fn(async (_pluginId, _cwd, prompt, _images, _model, _resume, onAdmitted, environment) => {
       expect(prompt).toBe('Bot system instructions\n\nUser task:\ncoordinate workers')
       expect(environment).toEqual({ AIO_BOT_CAPABILITY: 'secret', AIO_BOT_API_URL: 'http://127.0.0.1:1' })
@@ -578,7 +579,7 @@ describe('headless coding CLI service', () => {
       cancelOmp: vi.fn(),
       prepareBot,
       closeBot,
-      publish: vi.fn(),
+      publish,
     })
 
     const job = await service.start({
@@ -588,8 +589,17 @@ describe('headless coding CLI service', () => {
     const conversationId = prepareBot.mock.calls[0][2]
     expect(conversationId).toMatch(/^[0-9a-f-]{36}$/)
     expect(conversationId).not.toBe('conversation-1')
-    expect(job).toMatchObject({ pluginId: 'claude', role: 'bot', status: 'running', resume: 'bot-session' })
+    expect(job).toMatchObject({
+      pluginId: 'claude', role: 'bot', status: 'running', resume: 'bot-session',
+      requestedBotConversationId: 'conversation-1',
+    })
     expect(job.botConversationId).toBe(conversationId)
+    expect(service.listActive('project-1')[0]).toMatchObject({
+      requestedBotConversationId: 'conversation-1', botConversationId: conversationId,
+    })
+    expect(publish).toHaveBeenCalledWith(expect.objectContaining({
+      requestedBotConversationId: 'conversation-1', botConversationId: conversationId,
+    }))
     expect(JSON.stringify(job)).not.toContain('secret')
     service.onCodingSession({
       ...runningSession('bot-session'), status: 'idle', revision: 2,
