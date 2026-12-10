@@ -525,6 +525,7 @@ it('hydrates a restored tab transcript on startup', async () => {
     await vi.waitFor(() => expect(readSession).toHaveBeenCalledWith('source', 'coding:s1'))
     await vi.waitFor(() => expect(container.textContent).toContain('old question'))
     expect(container.textContent).toContain('old answer')
+    expect(container.querySelector('[role="tab"][aria-label="Claude Code Bot 1"]')).not.toBeNull()
     expect(container.querySelectorAll('[role="tab"]')).toHaveLength(1)
     expect(container.querySelectorAll('[data-provider="claude"]')).toHaveLength(1)
   } finally {

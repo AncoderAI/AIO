@@ -363,7 +363,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const tab = visibleScope.tabs.find((candidate) => candidate.id === visibleScope.activeId)
     if (!tab) return
     void hydrateTab(currentScope, tab)
-  }, [currentScope, visibleScope.activeId, hydrateTab])
+  }, [currentScope, visibleScope.activeId, visibleScope.tabs, hydrateTab])
 
   useEffect(() => {
     const list = window.prime?.projects?.listAgentWorktrees
@@ -460,7 +460,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }
   const tabName = (tab: HeadlessWorkspaceTab) => {
     const provider = PROVIDER_NAMES[tab.provider] + (tab.role ? ' Bot' : '')
-    return tab.initialSession ? provider : `${provider} ${tab.ordinal}`
+    // History tabs have ordinal 0; restored tabs keep their number even after
+    // their transcript is hydrated, so two Bot tabs stay distinguishable.
+    return tab.ordinal > 0 ? `${provider} ${tab.ordinal}` : provider
   }
   const allTabs = Object.entries(scopes).flatMap(([scope, value]) => value.tabs.map((tab) => ({ scope, tab })))
 
