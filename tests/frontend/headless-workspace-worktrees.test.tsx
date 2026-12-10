@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { HeadlessJob, HeadlessStartOptions } from '../../src/types/api'
+import type { HeadlessJob, HeadlessSession, HeadlessSessionSummary, HeadlessStartOptions } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -481,6 +481,79 @@ it('backfills the worktree id of a persisted tab from the host ledger', async ()
     await vi.waitFor(() => expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toContain('worktreeId'))
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
     await vi.waitFor(() => expect(discard).toHaveBeenCalledWith('/source', 'tree-1'))
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+function seedRestoredTab() {
+  window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
+    version: 1,
+    scopes: {
+      'source\0/source': {
+        activeId: 'restored',
+        tabs: [{
+          id: 'restored', projectId: 'tree-project', cwd: '/tree/1', ownerProjectId: 'source',
+          sourceCwd: '/source', provider: 'claude', role: 'bot', resume: 'resume-1', ordinal: 1,
+        }],
+      },
+    },
+  }))
+}
+
+const restoredSummary: HeadlessSessionSummary = {
+  id: 'coding:s1', projectId: 'source', cwd: '/tree/1', pluginId: 'claude', role: 'bot',
+  title: 'Old session', updatedAt: new Date().toISOString(), resume: 'resume-1',
+}
+
+it('hydrates a restored tab transcript on startup', async () => {
+  seedRestoredTab()
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const listSessions = vi.fn().mockResolvedValue([restoredSummary])
+  const readSession = vi.fn().mockResolvedValue({
+    ...restoredSummary,
+    messages: [{ role: 'user', text: 'old question' }, { role: 'assistant', text: 'old answer' }],
+  })
+  Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { listSessions, readSession } } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    await vi.waitFor(() => expect(readSession).toHaveBeenCalledWith('source', 'coding:s1'))
+    await vi.waitFor(() => expect(container.textContent).toContain('old question'))
+    expect(container.textContent).toContain('old answer')
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(1)
+    expect(container.querySelectorAll('[data-provider="claude"]')).toHaveLength(1)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('loads messages when opening history for a restored tab', async () => {
+  seedRestoredTab()
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  Object.defineProperty(window, 'prime', { configurable: true, value: { headless: {} } })
+  const session: HeadlessSession = {
+    ...restoredSummary,
+    messages: [{ role: 'user', text: 'history question' }, { role: 'assistant', text: 'history answer' }],
+  }
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(1)
+    await act(async () => ref.current!.restoreSession(session, '/source', 'source'))
+    expect(container.textContent).toContain('history question')
+    expect(container.textContent).toContain('history answer')
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(1)
+    expect(container.querySelectorAll('[data-provider="claude"]')).toHaveLength(1)
   } finally {
     act(() => root.unmount())
     container.remove()

@@ -193,6 +193,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const [scopes, setScopes] = useState<Record<string, TabScope>>(loadScopes)
   const backfilledTabs = useRef(new Set<string>())
   const backfillInFlight = useRef(new Set<string>())
+  const hydratedTabs = useRef(new Set<string>())
+  const hydratingTabs = useRef(new Set<string>())
   const grokCatalog = useModelCatalog('aio.grok-build.models.v1', grokBuildReady ? grokBuild.email ?? '' : undefined,
     () => window.prime?.grokBuild?.listModels?.() ?? Promise.resolve([]))
   const codexCatalog = useModelCatalog('aio.codex.models.v1', cwd,
@@ -295,10 +297,16 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         session.resume && tab.resume === session.resume && tab.provider === session.pluginId && tab.role === session.role
       ))
       if (existing) {
-        if (!worktreeId || existing.worktreeId) return { ...current, [key]: { ...scope, activeId: existing.id } }
+        const hydrated: HeadlessWorkspaceTab = {
+          ...existing,
+          initialSession: session,
+          ...(existing.resume || !session.resume ? {} : { resume: session.resume }),
+          ...(existing.botConversationId || !session.botConversationId ? {} : { botConversationId: session.botConversationId }),
+          ...(!existing.worktreeId && worktreeId ? { worktreeId } : {}),
+        }
         return { ...current, [key]: {
           ...scope, activeId: existing.id,
-          tabs: scope.tabs.map((tab) => tab.id === existing.id ? { ...tab, worktreeId } : tab),
+          tabs: scope.tabs.map((tab) => tab.id === existing.id ? hydrated : tab),
         } }
       }
       const tab: HeadlessWorkspaceTab = {
@@ -321,6 +329,41 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }, [getModelRoute])
 
   useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession }), [openTab, showConversation, restoreSession])
+
+  const hydrateTab = useCallback(async (key: string, tab: HeadlessWorkspaceTab) => {
+    if (!tab.resume || tab.initialSession || tab.running || tab.preparing || tab.preparationError) return
+    if (hydratedTabs.current.has(tab.id) || hydratingTabs.current.has(tab.id)) return
+    const listSessions = window.prime?.headless?.listSessions
+    const readSession = window.prime?.headless?.readSession
+    if (!listSessions || !readSession) return
+    hydratingTabs.current.add(tab.id)
+    try {
+      const summaries = await listSessions(tab.ownerProjectId)
+      const summary = summaries.find((item) => item.resume === tab.resume
+        && item.pluginId === tab.provider
+        && (item.role ?? undefined) === (tab.role ?? undefined))
+      if (!summary) return
+      const session = await readSession(tab.ownerProjectId, summary.id)
+      if (!session) return
+      hydratedTabs.current.add(tab.id)
+      updateTab(key, tab.id, {
+        initialSession: session,
+        resume: session.resume ?? tab.resume,
+        botConversationId: session.botConversationId ?? tab.botConversationId,
+      })
+    } catch {
+      // The bridge or host can be unavailable; a later activation retries.
+    } finally {
+      hydratingTabs.current.delete(tab.id)
+    }
+  }, [updateTab])
+
+  useEffect(() => {
+    if (!currentScope) return
+    const tab = visibleScope.tabs.find((candidate) => candidate.id === visibleScope.activeId)
+    if (!tab) return
+    void hydrateTab(currentScope, tab)
+  }, [currentScope, visibleScope.activeId, hydrateTab])
 
   useEffect(() => {
     const list = window.prime?.projects?.listAgentWorktrees

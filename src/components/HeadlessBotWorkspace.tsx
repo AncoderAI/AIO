@@ -315,6 +315,29 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   )
   runningChangeRef.current = onRunningChange
   const scope = key ? scopes[key] ?? { draft: '', messages: [] } : undefined
+  const restoredSessionId = useRef<string | undefined>(undefined)
+  // `scopes` is initialized once on mount, so a transcript that arrives later
+  // for a restored tab must be applied explicitly. Never replace live output.
+  useEffect(() => {
+    if (!key || !initialSession?.messages.length || restoredSessionId.current === initialSession.id) return
+    const live = scopes[key]
+    if (live && (live.messages.length > 0 || live.job?.status === 'running' || live.processing)) return
+    restoredSessionId.current = initialSession.id
+    setScopes((current) => {
+      const existing = current[key]
+      if (existing && (existing.messages.length > 0 || existing.job?.status === 'running' || existing.processing)) return current
+      return {
+        ...current,
+        [key]: {
+          ...(existing ?? { draft: '' }),
+          messages: initialSession.messages,
+          resume: initialSession.resume ?? existing?.resume,
+          botConversationId: initialSession.botConversationId ?? existing?.botConversationId,
+          olderCursor: initialSession.olderCursor,
+        },
+      }
+    })
+  }, [initialSession, key, scopes])
   const running = scope?.job?.status === 'running'
   const busy = Boolean(scope?.processing)
   // Persist enough execution state that a restored queue keeps its session and
