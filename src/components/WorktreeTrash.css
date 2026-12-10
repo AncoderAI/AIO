@@ -1,0 +1,44 @@
+.worktree-trash {
+  max-height: min(60vh, 510px);
+  overflow: auto;
+}
+
+.worktree-trash > p {
+  margin: 0 0 8px;
+}
+
+.worktree-trash__project {
+  padding-inline: 5px;
+}
+
+.worktree-trash__project svg {
+  flex-shrink: 0;
+}
+
+.worktree-trash__entries {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 8px 22px;
+  padding: 0;
+  list-style: none;
+}
+
+.worktree-trash__entries li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-bottom: var(--border-width) solid var(--border);
+}
+
+.worktree-trash__entry {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.worktree-trash__entry strong {
+  color: var(--text);
+}

@@ -6,6 +6,8 @@ import type {
   AgentWorktreeCreateOptions,
   AgentWorktreeAutomationStatus,
   AgentWorktreeRecord,
+  AgentWorktreeTrashEntry,
+  AgentWorktreeTrashTab,
   GitStatus,
   GitDiff,
   ProjectRecord,
@@ -21,6 +23,7 @@ interface AgentWorktreeState {
 }
 
 interface StoredAgentWorktreeRecord extends AgentWorktreeRecord {
+  trash?: { trashedAt: string; tab: AgentWorktreeTrashTab }
   /** Commit verified as safe to discard before a potentially partial Git removal. */
   disposeCommit?: string
 }
@@ -56,6 +59,30 @@ export function isAgentWorktreeInput(input: unknown): input is AgentWorktreeCrea
     && (input.kind === 'headless' || (input.agent !== 'pi' && input.agent !== 'grok-build'))
 }
 
+function parseTrashTab(value: unknown, record: AgentWorktreeRecord): AgentWorktreeTrashTab | undefined {
+  if (!isRecord(value) || record.kind !== 'headless' || value.worktreeId !== record.id || value.projectId !== record.projectId
+    || value.ownerProjectId !== record.ownerProjectId || value.provider !== record.agent || value.role !== record.role
+    || typeof value.cwd !== 'string' || !isAbsolute(value.cwd) || relative(record.cwd, value.cwd) !== ''
+    || typeof value.sourceCwd !== 'string' || value.sourceCwd.length > 4096 || !isAbsolute(value.sourceCwd)
+    || typeof value.id !== 'string' || !value.id || value.id.length > 256
+    || typeof value.ordinal !== 'number' || !Number.isSafeInteger(value.ordinal) || value.ordinal < 0) return undefined
+  const optional = (key: string, limit = 4096) => typeof value[key] === 'string' && value[key].length <= limit ? value[key] : undefined
+  return {
+    id: value.id, projectId: record.projectId, ownerProjectId: record.ownerProjectId,
+    cwd: record.cwd, sourceCwd: value.sourceCwd, sourceBranch: optional('sourceBranch'),
+    provider: record.agent, role: record.role, companionProvider: validAgent(value.companionProvider) ? value.companionProvider : undefined,
+    ordinal: value.ordinal, botConversationId: optional('botConversationId', 256), codexModel: optional('codexModel', 256),
+    codexReasoningEffort: optional('codexReasoningEffort', 256), grokBuildModel: optional('grokBuildModel', 256), resume: optional('resume'),
+    branch: record.branch, worktreeId: record.id, submitted: value.submitted === true,
+  }
+}
+
+function trashEntry(record: StoredAgentWorktreeRecord): AgentWorktreeTrashEntry | undefined {
+  if (!record.trash) return undefined
+  return { id: record.id, ownerProjectId: record.ownerProjectId, branch: record.branch, cwd: record.cwd,
+    trashedAt: record.trash.trashedAt, tab: { ...record.trash.tab } }
+}
+
 function parseRecord(value: unknown): StoredAgentWorktreeRecord | undefined {
   if (!isRecord(value) || !isAgentWorktreeInput(value)
     || typeof value.id !== 'string'
@@ -68,7 +95,7 @@ function parseRecord(value: unknown): StoredAgentWorktreeRecord | undefined {
     || (value.status !== 'ready' && value.status !== 'missing' && value.status !== 'failed')
     || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
     || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) return undefined
-  return {
+  const record: StoredAgentWorktreeRecord = {
     id: value.id,
     ownerProjectId: value.ownerProjectId,
     projectId: value.projectId,
@@ -92,6 +119,11 @@ function parseRecord(value: unknown): StoredAgentWorktreeRecord | undefined {
       ? value.disposeCommit : undefined,
     automation: parseAutomation(value.automation),
   }
+  if (isRecord(value.trash) && typeof value.trash.trashedAt === 'string' && Number.isFinite(Date.parse(value.trash.trashedAt))) {
+    const tab = parseTrashTab(value.trash.tab, record)
+    if (tab) record.trash = { trashedAt: value.trash.trashedAt, tab }
+  }
+  return record
 }
 
 function parseAutomation(value: unknown): AgentWorktreeAutomationStatus | undefined {
@@ -141,7 +173,7 @@ export class AgentWorktreeManager {
 
   private async persist(): Promise<void> {
     const snapshot = `${JSON.stringify(this.state, null, 2)}\n`
-    this.writes = this.writes.then(async () => {
+    this.writes = this.writes.catch(() => undefined).then(async () => {
       await mkdir(dirname(this.options.statePath), { recursive: true })
       const temporary = `${this.options.statePath}.${randomUUID()}.tmp`
       await writeFile(temporary, snapshot, { encoding: 'utf8', mode: 0o600 })
@@ -200,22 +232,28 @@ export class AgentWorktreeManager {
   async release(record: AgentWorktreeRecord, repositoryPath: string): Promise<boolean> {
     await this.load()
     const stored = this.state.worktrees.find((item) => item.id === record.id)
-    if (!stored || stored.released || this.discarding.has(stored.projectId)) return false
+    if (!stored || stored.released || stored.trash || this.discarding.has(stored.projectId)) return false
     const linked = (await listGitWorktrees(repositoryPath)).find((tree) => resolve(tree.path) === resolve(stored.cwd))
     if (!linked || linked.branch !== stored.branch || linked.head !== stored.baseCommit) return false
     const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
     const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { ...options, cwd: stored.cwd })
-    if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout) return false
-    const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', stored.cwd], { ...options, cwd: repositoryPath })
-    if (removed.code !== 0 || removed.timedOut) return false
-    stored.released = true
-    stored.status = 'missing'
-    stored.dirty = false
-    stored.changeCount = 0
-    stored.error = undefined
-    stored.updatedAt = new Date().toISOString()
-    await this.persist()
-    return true
+    if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout || stored.trash
+      || this.discarding.has(stored.projectId) || !this.state.worktrees.includes(stored)) return false
+    this.discarding.add(stored.projectId)
+    try {
+      const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', stored.cwd], { ...options, cwd: repositoryPath })
+      if (removed.code !== 0 || removed.timedOut) return false
+      stored.released = true
+      stored.status = 'missing'
+      stored.dirty = false
+      stored.changeCount = 0
+      stored.error = undefined
+      stored.updatedAt = new Date().toISOString()
+      await this.persist()
+      return true
+    } finally {
+      this.discarding.delete(stored.projectId)
+    }
   }
 
   /** Recreates a released worktree at the same path so resumed sessions keep their identity. */
@@ -224,7 +262,12 @@ export class AgentWorktreeManager {
     const stored = this.state.worktrees.find((item) => item.id === record.id)
     if (!stored) throw new Error('Agent worktree was not found')
     const missing = !(await stat(stored.cwd).then(() => true, () => false))
-    if (!stored.released && !missing) return { ...stored, automation: stored.automation ? { ...stored.automation } : undefined }
+    if (!stored.released && !missing) {
+      if (stored.trash && !(await listGitWorktrees(repositoryPath)).some((tree) => relative(tree.path, stored.cwd) === '' && tree.branch === stored.branch)) {
+        throw new Error('The original worktree is no longer linked at its recorded path')
+      }
+      return { ...stored, automation: stored.automation ? { ...stored.automation } : undefined }
+    }
     const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
     const branch = await runProcess('git', ['rev-parse', '--verify', `refs/heads/${stored.branch}^{commit}`], { ...options, cwd: repositoryPath })
     if (branch.code !== 0 || branch.stdout.trim() !== stored.baseCommit) {
@@ -341,11 +384,12 @@ export class AgentWorktreeManager {
    * when its tab closes. A background sweep passes the close intent it acted
    * on so a tab that reopened and started a turn in the meantime wins.
    */
-  async discardClean(ownerCwd: string, id: string, expectedDispose?: string): Promise<boolean> {
+  async discardClean(ownerCwd: string, id: string, expectedDispose?: string, expectedTrash?: string): Promise<boolean> {
     await this.load()
     const owner = await this.options.authorizeOwner(ownerCwd)
     const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
     if (!record || this.discarding.has(record.projectId)) return false
+    if (record.trash?.trashedAt !== expectedTrash) return false
     if (expectedDispose !== undefined && record.disposeRequestedAt !== expectedDispose) return false
     let requestedAt = record.disposeRequestedAt
     const keepWorktree = async () => {
@@ -359,7 +403,12 @@ export class AgentWorktreeManager {
       if (record.released) {
         const branch = await runProcess('git', ['rev-parse', '--verify', `${ref}^{commit}`], { ...options, cwd: owner.cwd })
         if (branch.code === 0 && branch.stdout.trim() !== record.baseCommit) return keepWorktree()
-        if (branch.code === 0) await runProcess('git', ['update-ref', '-d', ref, record.baseCommit], { ...options, cwd: owner.cwd })
+        if (expectedTrash && (branch.timedOut || branch.outputExceeded || (branch.code !== 0 && branch.code !== 1 && branch.code !== 128)
+          || (await listGitWorktrees(owner.cwd)).some((tree) => relative(tree.path, record.cwd) === '' || tree.branch === record.branch))) return false
+        if (branch.code === 0) {
+          const removed = await runProcess('git', ['update-ref', '-d', ref, record.baseCommit], { ...options, cwd: owner.cwd })
+          if (expectedTrash && (removed.code !== 0 || removed.timedOut)) return false
+        }
         this.state.worktrees = this.state.worktrees.filter((item) => item.id !== id)
         await this.persist()
         return true
@@ -370,7 +419,7 @@ export class AgentWorktreeManager {
       if (linked) {
         if (linked.branch !== record.branch || (commit && linked.head !== commit)) return keepWorktree()
         if (linked.head !== record.baseCommit && !await this.mergedInto(owner.cwd, record, linked.head)) return keepWorktree()
-        const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { ...options, cwd: record.cwd })
+        const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', ...(expectedTrash ? ['--ignored=matching'] : [])], { ...options, cwd: record.cwd })
         if (status.stdout) return keepWorktree()
         if (status.code !== 0 || status.outputExceeded || status.timedOut || record.disposeRequestedAt !== requestedAt) return false
         // Windows Git can unlink the worktree before reporting a directory-in-use error.
@@ -384,7 +433,7 @@ export class AgentWorktreeManager {
         }
         if (record.disposeRequestedAt !== requestedAt) return false
         commit = linked.head
-        const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', record.cwd], { ...options, cwd: owner.cwd })
+        const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', ...(expectedTrash ? [] : ['--force']), '--', record.cwd], { ...options, cwd: owner.cwd })
         if (removed.code !== 0 || removed.timedOut) return false
       } else {
         if (!requestedAt || !commit || worktrees.some((tree) => tree.branch === record.branch)) return keepWorktree()
@@ -427,7 +476,7 @@ export class AgentWorktreeManager {
   async list(cwdValue: string, refreshStatus = true): Promise<AgentWorktreeRecord[]> {
     await this.load()
     const owner = await this.options.authorizeOwner(cwdValue)
-    const records = this.state.worktrees.filter((item) => item.ownerProjectId === owner.ownerProjectId && !item.released)
+    const records = this.state.worktrees.filter((item) => item.ownerProjectId === owner.ownerProjectId && !item.released && !item.trash)
     if (!refreshStatus || !records.length) return records.reverse().map((record) => ({ ...record }))
     const linked = new Set((await listGitWorktrees(owner.cwd)).map((item) => resolve(item.path)))
     let changed = false
@@ -469,22 +518,81 @@ export class AgentWorktreeManager {
     return { ...record, automation: { ...parsed } }
   }
 
-  async findByProjectId(projectId: string): Promise<AgentWorktreeRecord | undefined> {
+  async findByProjectId(projectId: string): Promise<StoredAgentWorktreeRecord | undefined> {
     await this.load()
     const record = this.state.worktrees.find((item) => item.projectId === projectId)
     return record ? { ...record, automation: record.automation ? { ...record.automation } : undefined } : undefined
   }
 
-  async all(): Promise<AgentWorktreeRecord[]> {
+  async all(): Promise<StoredAgentWorktreeRecord[]> {
     await this.load()
     return this.state.worktrees.map((record) => ({ ...record, automation: record.automation ? { ...record.automation } : undefined }))
+  }
+
+  async trash(ownerCwd: string, id: string, value: unknown): Promise<boolean> {
+    await this.load()
+    const owner = await this.options.authorizeOwner(ownerCwd)
+    const stored = this.state.worktrees.find((record) => record.id === id && record.ownerProjectId === owner.ownerProjectId)
+    if (!stored) return false
+    const tab = parseTrashTab(value, stored)
+    if (!tab) throw new TypeError('Invalid session tab for this worktree')
+    const source = await this.options.authorizeOwner(tab.sourceCwd)
+    if (source.ownerProjectId !== owner.ownerProjectId) throw new TypeError('The tab source project does not own this worktree')
+    if (!this.state.worktrees.includes(stored) || this.discarding.has(stored.projectId)) return false
+    if (stored.trash) return stored.trash.tab.id === tab.id
+    const previous = { updatedAt: stored.updatedAt, disposeRequestedAt: stored.disposeRequestedAt, disposeCommit: stored.disposeCommit }
+    this.discarding.add(stored.projectId)
+    try {
+      const trashedAt = new Date().toISOString()
+      Object.assign(stored, { trash: { trashedAt, tab }, updatedAt: trashedAt, disposeRequestedAt: undefined, disposeCommit: undefined })
+      await this.persist()
+      return true
+    } catch (error) {
+      Object.assign(stored, previous, { trash: undefined })
+      throw error
+    } finally {
+      this.discarding.delete(stored.projectId)
+    }
+  }
+
+  async listTrash(): Promise<AgentWorktreeTrashEntry[]> {
+    await this.load()
+    return this.state.worktrees.flatMap((record) => {
+      const entry = trashEntry(record)
+      return entry ? [entry] : []
+    }).sort((left, right) => right.trashedAt.localeCompare(left.trashedAt))
+  }
+
+  async restoreTrash(ownerCwd: string, id: string): Promise<AgentWorktreeTrashEntry> {
+    await this.load()
+    const owner = await this.options.authorizeOwner(ownerCwd)
+    const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
+    const entry = record && trashEntry(record)
+    if (!record || !entry) throw new Error('Worktree is no longer in the recycle bin')
+    if (this.discarding.has(record.projectId)) throw new Error('Worktree cleanup is in progress')
+    const previous = record.trash
+    this.discarding.add(record.projectId)
+    try {
+      await this.restore(record, owner.cwd)
+      record.trash = undefined
+      record.disposeRequestedAt = undefined
+      record.disposeCommit = undefined
+      record.updatedAt = new Date().toISOString()
+      await this.persist()
+      return entry
+    } catch (error) {
+      record.trash = previous
+      throw error
+    } finally {
+      this.discarding.delete(record.projectId)
+    }
   }
 
   /** Persists a close intent so a busy or briefly unavailable worktree is still removed later. */
   async requestDispose(id: string): Promise<boolean> {
     await this.load()
     const record = this.state.worktrees.find((item) => item.id === id)
-    if (!record) return false
+    if (!record || record.trash) return false
     if (!record.disposeRequestedAt) {
       record.disposeRequestedAt = new Date().toISOString()
       record.updatedAt = record.disposeRequestedAt

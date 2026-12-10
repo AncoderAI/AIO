@@ -483,6 +483,41 @@ export interface AgentWorktreeRecord {
   recovery?: { phase: 'running' | 'interrupted'; error?: string }
 }
 
+export interface AgentWorktreeTrashTab {
+  id: string
+  projectId: string
+  cwd: string
+  ownerProjectId: string
+  sourceCwd: string
+  sourceBranch?: string
+  provider: HeadlessProvider
+  companionProvider?: HeadlessProvider
+  role?: 'bot'
+  botConversationId?: string
+  ordinal: number
+  codexModel?: string
+  codexReasoningEffort?: string
+  grokBuildModel?: string
+  resume?: string
+  branch?: string
+  worktreeId: string
+  submitted?: boolean
+}
+
+export interface AgentWorktreeTrashEntry {
+  id: string
+  ownerProjectId: string
+  branch: string
+  cwd: string
+  trashedAt: string
+  tab: AgentWorktreeTrashTab
+}
+
+export interface AgentWorktreeTrashClearResult {
+  removed: string[]
+  retained: { id: string; reason: string }[]
+}
+
 export interface GitFileChange {
   path: string
   status: string
@@ -1259,6 +1294,10 @@ export interface PrimeWorkApi {
     cancelProjectSearch?(requestId: string): Promise<boolean>
     listWorktrees(cwd: string, harness?: HarnessId): Promise<GitWorktree[]>
     listAgentWorktrees?(cwd: string, refreshStatus?: boolean): Promise<AgentWorktreeRecord[]>
+    trashAgentWorktree?(ownerCwd: string, id: string, tab: AgentWorktreeTrashTab): Promise<boolean>
+    listTrashedAgentWorktrees?(): Promise<AgentWorktreeTrashEntry[]>
+    restoreTrashedAgentWorktree?(id: string): Promise<AgentWorktreeTrashEntry>
+    clearAgentWorktreeTrash?(): Promise<AgentWorktreeTrashClearResult>
     createAgentWorktree?(cwd: string, options: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord>
     discardAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>
     claimAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>

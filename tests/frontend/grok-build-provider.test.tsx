@@ -35,7 +35,7 @@ describe('Grok Build in AIO', () => {
         branch: `aio/session/grok-build-${created}`,
       }
     })
-    const discardAgentWorktree = vi.fn(async () => true)
+    const trashAgentWorktree = vi.fn(async () => true)
     const listModels = vi.fn(async () => [{ id: 'model-a', displayName: 'Fixture A' }, { id: 'model-b', displayName: 'Fixture B' }])
     const run = vi.fn(async () => ({
       id: 'job', cancel: async () => true,
@@ -45,7 +45,7 @@ describe('Grok Build in AIO', () => {
       configurable: true,
       value: {
         grokBuild: { status, login, listModels }, headless: { run }, app: { openExternal },
-        projects: { createAgentWorktree, discardAgentWorktree },
+        projects: { createAgentWorktree, trashAgentWorktree },
       },
     })
     const container = document.body.appendChild(document.createElement('div'))
@@ -121,7 +121,7 @@ describe('Grok Build in AIO', () => {
       expect(container.querySelector(picker)?.textContent).toContain('Fixture A')
       expect(listModels).toHaveBeenCalledOnce()
       await click('[data-role="bot"] .headless-workspace-tab__close')
-      await vi.waitFor(() => expect(discardAgentWorktree).toHaveBeenCalledExactlyOnceWith('C:\\repo', 'grok-tree-1'))
+      await vi.waitFor(() => expect(trashAgentWorktree).toHaveBeenCalledExactlyOnceWith('C:\\repo', 'grok-tree-1', expect.objectContaining({ role: 'bot' })))
 
       // Simulate reopening the workspace with a stale cache and a pending SDK refresh.
       const cachedAt = Date.now()
@@ -143,7 +143,7 @@ describe('Grok Build in AIO', () => {
       expect(container.querySelector('[role="menu"]')?.textContent).toContain('Updated model')
       await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
       await click('[data-worktree-id="grok-tree-3"] .headless-workspace-tab__close')
-      await vi.waitFor(() => expect(discardAgentWorktree).toHaveBeenLastCalledWith('C:\\repo', 'grok-tree-3'))
+      await vi.waitFor(() => expect(trashAgentWorktree).toHaveBeenLastCalledWith('C:\\repo', 'grok-tree-3', expect.objectContaining({ provider: 'grok-build' })))
     } finally {
       vi.restoreAllMocks()
       await act(async () => root.unmount())

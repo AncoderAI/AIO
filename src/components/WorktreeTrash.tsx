@@ -1,0 +1,137 @@
+import { ChevronDown, ChevronRight, Folder, FolderOpen } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { errorMessage } from '@/lib/errors'
+import { useI18n, type MessageKey } from '@/lib/i18n'
+import type { AgentWorktreeTrashClearResult, AgentWorktreeTrashEntry } from '@/types/api'
+import { Modal } from './ui'
+import './WorktreeTrash.css'
+
+interface WorktreeTrashProps {
+  onClose(): void
+  onRestore(entry: AgentWorktreeTrashEntry): Promise<void>
+  projectNames?: ReadonlyMap<string, string>
+}
+
+const retainedLabels = new Map<string, MessageKey>([
+  ['busy', 'worktreeTrash.busy'],
+  ['owner-unavailable', 'worktreeTrash.ownerUnavailable'],
+  ['unsafe-or-unavailable', 'worktreeTrash.unsafe'],
+  ['cleanup-failed', 'worktreeTrash.failed'],
+])
+
+export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTrashProps) {
+  const { t } = useI18n()
+  const [entries, setEntries] = useState<AgentWorktreeTrashEntry[]>([])
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
+  const [error, setError] = useState<string>()
+  const [result, setResult] = useState<AgentWorktreeTrashClearResult>()
+  const [pending, setPending] = useState<'load' | 'restore' | 'clear' | null>('load')
+  const operation = useRef(false)
+  const unavailable = t('worktreeTrash.unavailable')
+
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      try {
+        const list = window.prime?.projects.listTrashedAgentWorktrees
+        if (!list) throw new Error(unavailable)
+        const rows = await list()
+        if (active) setEntries(rows)
+      } catch (failure) {
+        if (active) setError(errorMessage(failure))
+      } finally {
+        if (active) setPending(null)
+      }
+    }
+    void load()
+    return () => { active = false }
+  }, [unavailable])
+
+  const run = async (kind: 'restore' | 'clear', action: () => Promise<void>) => {
+    if (operation.current) return
+    operation.current = true
+    setPending(kind)
+    setError(undefined)
+    try {
+      await action()
+    } catch (failure) {
+      setError(errorMessage(failure))
+    } finally {
+      operation.current = false
+      setPending(null)
+    }
+  }
+
+  const clear = () => run('clear', async () => {
+    setResult(undefined)
+    const clearTrash = window.prime?.projects.clearAgentWorktreeTrash
+    if (!clearTrash) throw new Error(unavailable)
+    const summary = await clearTrash()
+    setResult(summary)
+    const removed = new Set(summary.removed)
+    setEntries((current) => current.filter((entry) => !removed.has(entry.id)))
+  })
+
+  const restore = (entry: AgentWorktreeTrashEntry) => run('restore', async () => {
+    await onRestore(entry)
+    setEntries((current) => current.filter((row) => row.id !== entry.id))
+  })
+
+  const groups = new Map<string, AgentWorktreeTrashEntry[]>()
+  for (const entry of entries) {
+    const group = groups.get(entry.ownerProjectId)
+    if (group) group.push(entry)
+    else groups.set(entry.ownerProjectId, [entry])
+  }
+  const retained = new Map(result?.retained.map(({ id, reason }) => [id, reason]))
+  const close = () => { if (!operation.current) onClose() }
+
+  return (
+    <Modal title={t('worktreeTrash.title')} onClose={close} footer={
+      <button type="button" className="button button--danger" disabled={pending !== null || !entries.length} onClick={() => void clear()}>
+        {t(pending === 'clear' ? 'worktreeTrash.clearing' : 'worktreeTrash.clear')}
+      </button>
+    }>
+      <div className="worktree-trash">
+        {error ? <p role="alert">{error}</p> : null}
+        {result ? <p role="status">{t('worktreeTrash.result', { removed: result.removed.length, retained: result.retained.length })}</p> : null}
+        {pending === 'load' ? <p role="status">{t('common.loading')}</p> : !entries.length && !error ? <p>{t('worktreeTrash.empty')}</p> : null}
+        {[...groups].map(([id, group]) => {
+          const name = projectNames?.get(id) ?? group[0].tab.sourceCwd ?? id
+          const isCollapsed = collapsed.has(id)
+          return (
+            <section className="project-group" key={id} aria-label={name}>
+              <div className="project-row">
+                <button className="project-row__main worktree-trash__project" type="button" aria-expanded={!isCollapsed} title={name} onClick={() => setCollapsed((current) => {
+                  const next = new Set(current)
+                  if (next.has(id)) next.delete(id)
+                  else next.add(id)
+                  return next
+                })}>
+                  {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                  {isCollapsed ? <Folder size={15} /> : <FolderOpen size={15} />}
+                  <span>{name}</span>
+                </button>
+              </div>
+              {isCollapsed ? null : <ul className="worktree-trash__entries">
+                {group.map((entry) => {
+                  const reason = retained.get(entry.id)
+                  return <li key={entry.id}>
+                    <div className="worktree-trash__entry">
+                      <strong>{entry.branch}</strong>
+                      <code title={entry.cwd}>{entry.cwd}</code>
+                      {reason ? <span>{t(retainedLabels.get(reason) ?? 'worktreeTrash.failed')}</span> : null}
+                    </div>
+                    <button type="button" className="button button--compact" aria-label={t('worktreeTrash.restoreAria', { branch: entry.branch })} disabled={pending !== null} onClick={() => void restore(entry)}>
+                      {t('worktreeTrash.restore')}
+                    </button>
+                  </li>
+                })}
+              </ul>}
+            </section>
+          )
+        })}
+      </div>
+    </Modal>
+  )
+}

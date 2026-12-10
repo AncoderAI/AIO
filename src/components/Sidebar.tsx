@@ -77,7 +77,7 @@ export interface SidebarProps {
   onRemoveProject(project: ProjectRecord): void
   onClose?(): void
   onOpenPalette(): void
-  onRenameSession(session: SessionRecord, title: string): Promise<void>
+ onRenameSession(session: SessionRecord, title: string): Promise<void>
   onArchiveSession(session: SessionRecord): Promise<void>
   overlay?: boolean
   platform?: NodeJS.Platform
@@ -550,7 +550,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
         <button type="button" title={t('sidebar.commands')} onClick={onOpenPalette}><Search size={15} /><span>{t('sidebar.commands')}</span><kbd>{commandsShortcut}</kbd></button>
         <div className="sidebar__footer-row">
           <button type="button" title={t('nav.skills')} className={activeView === 'skills' ? 'is-active' : ''} onClick={() => onNavigate('skills')}><WandSparkles size={15} /><span>{t('nav.skills')}</span></button>
-          {updateVisible ? (
+         {updateVisible ? (
             <>
               <span className="sr-only" role="status" aria-live="polite">{updateAnnouncement(updateState, t)}</span>
               <button
@@ -623,7 +623,7 @@ export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps)
     && previous.onRemoveProject === next.onRemoveProject
     && previous.onClose === next.onClose
     && previous.onOpenPalette === next.onOpenPalette
-    && previous.onRenameSession === next.onRenameSession
+   && previous.onRenameSession === next.onRenameSession
     && previous.onArchiveSession === next.onArchiveSession
     && previous.overlay === next.overlay
     && previous.platform === next.platform

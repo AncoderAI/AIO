@@ -8,7 +8,7 @@ import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
 import { useModelCatalog } from '@/hooks/useModelCatalog'
-import type { CodingCliPluginStatus, HeadlessProvider, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
+import type { AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
 interface HeadlessWorkspaceTab {
@@ -84,6 +84,17 @@ function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab |
   }
 }
 
+function snapshotTab(tab: HeadlessWorkspaceTab) {
+  return {
+    id: tab.id, projectId: tab.projectId, cwd: tab.cwd, ownerProjectId: tab.ownerProjectId,
+    sourceCwd: tab.sourceCwd, sourceBranch: tab.sourceBranch, provider: tab.provider,
+    companionProvider: tab.companionProvider, role: tab.role, botConversationId: tab.botConversationId,
+    ordinal: tab.ordinal, codexModel: tab.codexModel, codexReasoningEffort: tab.codexReasoningEffort,
+    grokBuildModel: tab.grokBuildModel, resume: tab.resume, branch: tab.branch,
+    worktreeId: tab.worktreeId, submitted: tab.submitted,
+  }
+}
+
 function loadScopes(): Record<string, TabScope> {
   try {
     const raw = window.localStorage.getItem(TABS_STORAGE_KEY)
@@ -130,14 +141,7 @@ function persistScopes(scopes: Record<string, TabScope>): void {
       if (!tabs.length) return []
       return [[key, {
         activeId: scope.activeId,
-        tabs: tabs.map((tab) => ({
-          id: tab.id, projectId: tab.projectId, cwd: tab.cwd, ownerProjectId: tab.ownerProjectId,
-          sourceCwd: tab.sourceCwd, sourceBranch: tab.sourceBranch, provider: tab.provider,
-          companionProvider: tab.companionProvider, role: tab.role, botConversationId: tab.botConversationId,
-          ordinal: tab.ordinal, codexModel: tab.codexModel, codexReasoningEffort: tab.codexReasoningEffort,
-          grokBuildModel: tab.grokBuildModel, resume: tab.resume, branch: tab.branch,
-          worktreeId: tab.worktreeId, submitted: tab.submitted,
-        })),
+        tabs: tabs.map(snapshotTab),
         ...(scope.codexModel ? { codexModel: scope.codexModel } : {}),
         ...(scope.codexReasoningEffort ? { codexReasoningEffort: scope.codexReasoningEffort } : {}),
       }]]
@@ -155,14 +159,15 @@ interface TabPreparation {
   provider: HeadlessProvider
   role?: 'bot'
   generation: number
-  submitted: boolean
-  worktreeId?: string
+  target?: { id: string; projectId: string; cwd: string; branch: string }
+  pending?: Promise<void>
 }
 
 export interface HeadlessWorkspaceTabsHandle {
   openTab(provider: HeadlessProvider, role?: 'bot'): void
   showConversation(projectId?: string, cwd?: string): void
   restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string): void
+  restoreWorktreeTab(tab: AgentWorktreeTrashTab, projectCwd: string): void
 }
 
 const LEGACY_ID = 'conversation'
@@ -203,6 +208,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const cliFrequency = useChoiceFrequency('headless-cli')
   const botFrequency = useChoiceFrequency('headless-bot')
   const [scopes, setScopes] = useState<Record<string, TabScope>>(loadScopes)
+  const scopesRef = useRef(scopes)
+  useLayoutEffect(() => { scopesRef.current = scopes }, [scopes])
+  const closingTabs = useRef(new Set<string>())
+  const [reconciledTrash, setReconciledTrash] = useState(() => !window.prime?.projects?.listTrashedAgentWorktrees)
   const backfilledTabs = useRef(new Set<string>())
   const backfillInFlight = useRef(new Set<string>())
   const hydratedTabs = useRef(new Set<string>())
@@ -216,7 +225,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const workspaceRefs = useRef(new Map<string, HeadlessBotWorkspaceHandle>())
   const activeTabRef = useRef<HTMLButtonElement>(null)
   const currentScope = scopeKey(projectId, cwd)
-  const visibleScope = currentScope ? scopes[currentScope] ?? { tabs: [], activeId: LEGACY_ID } : { tabs: [], activeId: LEGACY_ID }
+  const visibleScope = reconciledTrash && currentScope ? scopes[currentScope] ?? { tabs: [], activeId: LEGACY_ID } : { tabs: [], activeId: LEGACY_ID }
   const copy = locale === 'zh-CN' ? {
     conversation: '对话', ordinary: '新建无头任务', bot: '新建无头 Bot', close: '关闭 {name}', cancelClose: '取消任务并关闭 {name}', unavailable: '不可用', running: '正在运行',
   } : {
@@ -247,8 +256,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         discardWorktree(entry.root, target.id)
         return
       }
-      entry.worktreeId = target.id
-      updateTab(entry.scope, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id })
+      entry.target = target
+      if (!closingTabs.current.has(runtimeKey)) {
+        updateTab(entry.scope, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id })
+      }
     } catch (error) {
       if (!current()) return
       if (isNotGitRepository(error)) {
@@ -291,9 +302,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
     if (preparing) {
-      const entry = { scope: key, root: cwd, provider, role, generation: 0, submitted: false }
+      const entry: TabPreparation = { scope: key, root: cwd, provider, role, generation: 0 }
       preparations.current.set(runtimeTabKey(key, id), entry)
-      void prepareTab(id, entry)
+      entry.pending = prepareTab(id, entry)
     }
   }, [branch, cwd, defaultProvider, grokBuildReady, nonGitProject, prepareTab, projectId])
 
@@ -307,7 +318,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const key = scopeKey(ownerProjectId, projectCwd)!
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
-      const existing = scope.tabs.find((tab) => tab.initialSession?.id === session.id || (
+      const existing = scope.tabs.find((tab) => (worktreeId && tab.worktreeId === worktreeId) || tab.initialSession?.id === session.id || (
         session.resume && tab.resume === session.resume && tab.provider === session.pluginId && tab.role === session.role
       ))
       if (existing) {
@@ -350,7 +361,20 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     })
   }, [defaultProvider])
 
-  useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession }), [openTab, showConversation, restoreSession])
+  const restoreWorktreeTab = useCallback((snapshot: AgentWorktreeTrashTab, projectCwd: string) => {
+    const tab = parseStoredTab(snapshot, snapshot.ordinal)
+    if (!tab) throw new Error('Invalid worktree tab')
+    const key = scopeKey(tab.ownerProjectId, projectCwd)!
+    const current = scopesRef.current
+    const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
+    const existing = scope.tabs.find((candidate) => candidate.id === tab.id || candidate.worktreeId === tab.worktreeId)
+    const next = { ...current, [key]: { ...scope, tabs: existing ? scope.tabs : [...scope.tabs, tab], activeId: existing?.id ?? tab.id } }
+    persistScopes(next)
+    scopesRef.current = next
+    setScopes(next)
+  }, [])
+
+  useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession, restoreWorktreeTab }), [openTab, showConversation, restoreSession, restoreWorktreeTab])
 
   const hydrateTab = useCallback(async (key: string, tab: HeadlessWorkspaceTab) => {
     if (!tab.resume || tab.initialSession || tab.running || tab.preparing || tab.preparationError || tab.hydrationError) return
@@ -390,6 +414,27 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       hydratingTabs.current.delete(runtimeKey)
     }
   }, [locale, updateTab])
+
+  useEffect(() => {
+    const list = window.prime?.projects?.listTrashedAgentWorktrees
+    if (!list) return
+    let disposed = false
+    void list().then((entries) => {
+      if (disposed) return
+      setScopes((current) => {
+        const next = { ...current }
+        for (const [key, scope] of Object.entries(current)) {
+          const tabs = scope.tabs.filter((tab) => !entries.some((entry) => entry.id === tab.worktreeId || entry.tab.projectId === tab.projectId))
+          if (tabs.length !== scope.tabs.length) next[key] = {
+            ...scope, tabs, activeId: tabs.some((tab) => tab.id === scope.activeId) ? scope.activeId : LEGACY_ID,
+          }
+        }
+        return next
+      })
+    }).catch((error: unknown) => { if (!disposed) onError?.(error) })
+      .finally(() => { if (!disposed) setReconciledTrash(true) })
+    return () => { disposed = true }
+  }, [onError])
 
   useEffect(() => {
     if (!currentScope) return
@@ -450,6 +495,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     }
   }, [scopes])
   useEffect(() => {
+    if (!reconciledTrash) return
     const claim = window.prime?.projects?.claimAgentWorktree
     if (!claim) return
     for (const scope of Object.values(scopes)) for (const tab of scope.tabs) {
@@ -458,8 +504,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       claimedTabs.current.add(id)
       void claim(tab.sourceCwd, id).catch(() => { claimedTabs.current.delete(id) })
     }
-  }, [scopes])
-  useEffect(() => { persistScopes(scopes) }, [scopes])
+  }, [scopes, reconciledTrash])
+  useEffect(() => { if (reconciledTrash) persistScopes(scopes) }, [scopes, reconciledTrash])
   const select = (id: string) => {
     if (!currentScope) return
     setScopes((current) => ({ ...current, [currentScope]: { ...(current[currentScope] ?? { tabs: [] }), activeId: id } }))
@@ -476,24 +522,50 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }
 
   const close = async (scopeKeyValue: string, id: string) => {
-    const scope = scopes[scopeKeyValue]
-    const tab = scope?.tabs.find((candidate) => candidate.id === id)
-    if (!scope || !tab) return
     const runtimeKey = runtimeTabKey(scopeKeyValue, id)
-    await workspaceRefs.current.get(runtimeKey)?.cancel()
-    const entry = preparations.current.get(runtimeKey)
-    preparations.current.delete(runtimeKey)
-    const worktreeId = entry?.worktreeId ?? tab.worktreeId
-    if (worktreeId) discardWorktree(entry?.root ?? tab.sourceCwd, worktreeId)
-    setScopes((current) => {
+    if (closingTabs.current.has(runtimeKey)) return
+    closingTabs.current.add(runtimeKey)
+    try {
+      const entry = preparations.current.get(runtimeKey)
+      await workspaceRefs.current.get(runtimeKey)?.cancel()
+      await entry?.pending
+      const tab = scopesRef.current[scopeKeyValue]?.tabs.find((candidate) => candidate.id === id)
+      if (!tab) return
+      const projects = window.prime?.projects
+      const recorded = !entry?.target && !tab.worktreeId && tab.cwd !== tab.sourceCwd
+        ? (await projects?.listAgentWorktrees?.(tab.sourceCwd, false))?.find((record) => record.projectId === tab.projectId || record.cwd === tab.cwd)
+        : undefined
+      const target = entry?.target ?? recorded
+      const worktreeId = target?.id ?? tab.worktreeId
+      if (worktreeId) {
+        const snapshot: AgentWorktreeTrashTab = { ...snapshotTab(tab), worktreeId,
+          ...(target ? { projectId: target.projectId, cwd: target.cwd, branch: target.branch } : {}),
+        }
+        if (projects?.trashAgentWorktree) {
+          const moved = await projects.trashAgentWorktree(tab.sourceCwd, worktreeId, snapshot)
+          if (!moved) throw new Error(locale === 'zh-CN' ? '无法将 Worktree 移入回收站' : 'Could not move worktree to the recycle bin')
+        } else {
+          throw new Error(locale === 'zh-CN' ? 'Worktree 回收站不可用' : 'The worktree recycle bin is unavailable')
+        }
+      }
+      const current = scopesRef.current
       const latest = current[scopeKeyValue]
-      if (!latest) return current
       const index = latest.tabs.findIndex((candidate) => candidate.id === id)
-      if (index < 0) return current
+      if (index < 0) return
       const tabs = latest.tabs.filter((candidate) => candidate.id !== id)
       const activeId = latest.activeId === id ? latest.tabs[index + 1]?.id ?? latest.tabs[index - 1]?.id ?? LEGACY_ID : latest.activeId
-      return { ...current, [scopeKeyValue]: { tabs, activeId } }
-    })
+      const next = { ...current, [scopeKeyValue]: { ...latest, tabs, activeId } }
+      preparations.current.delete(runtimeKey)
+      persistScopes(next)
+      scopesRef.current = next
+      setScopes(next)
+    } catch (error) {
+      const target = preparations.current.get(runtimeKey)?.target
+      if (target) updateTab(scopeKeyValue, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id })
+      onError?.(error)
+    } finally {
+      closingTabs.current.delete(runtimeKey)
+    }
   }
 
   const status = (provider: HeadlessProvider) => cliPlugins?.find((plugin) => plugin.id === provider)
@@ -530,7 +602,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     // their transcript is hydrated, so two Bot tabs stay distinguishable.
     return tab.ordinal > 0 ? `${provider} ${tab.ordinal}` : provider
   }
-  const allTabs = Object.entries(scopes).flatMap(([scope, value]) => value.tabs.map((tab) => ({ scope, tab })))
+  const allTabs = reconciledTrash ? Object.entries(scopes).flatMap(([scope, value]) => value.tabs.map((tab) => ({ scope, tab }))) : []
 
   useLayoutEffect(() => {
     activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
@@ -678,7 +750,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           const entry = preparations.current.get(runtimeTabKey(scope, tab.id))
           if (!entry) return
           updateTab(scope, tab.id, { preparing: true, preparationError: undefined })
-          void prepareTab(tab.id, entry)
+          entry.pending = prepareTab(tab.id, entry)
         }}>{locale === 'zh-CN' ? '重试创建会话' : 'Retry session creation'}</button>}
         {tab.hydrationError && <div role="alert" className="headless-bot-workspace__error">
           {tab.hydrationError} <button type="button" onClick={() => {
@@ -693,11 +765,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             else workspaceRefs.current.delete(key)
           }}
           tabId={tab.id}
-          onMessageAccepted={() => {
-            const entry = preparations.current.get(runtimeTabKey(scope, tab.id))
-            if (entry) entry.submitted = true
-            updateTab(scope, tab.id, { submitted: true })
-          }}
+          onMessageAccepted={() => updateTab(scope, tab.id, { submitted: true })}
           preparing={tab.preparing}
           preparationError={tab.preparationError}
           projectId={tab.preparing || tab.preparationError ? undefined : tab.projectId}

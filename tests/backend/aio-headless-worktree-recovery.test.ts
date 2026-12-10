@@ -251,7 +251,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 `
 
 const fakeGrokWorker = String.raw`
-const { appendFileSync } = require('node:fs')
+const { appendFileSync, existsSync } = require('node:fs')
 process.on('message', ({ id, method, turn }) => {
   if (method === 'status') return process.send({ id, event: 'result', value: { status: 'logged-in' } })
   if (method === 'close') return process.send({ id, event: 'result', value: true }, () => process.disconnect())
@@ -260,7 +260,14 @@ process.on('message', ({ id, method, turn }) => {
   const nativeId = turn.nativeId ?? 'thread-1'
   const text = turn.nativeId ? 'RESUMED:' + nativeId : 'STARTED'
   process.send({ id, event: 'native', value: nativeId })
-  process.send({ id, event: 'result', value: { nativeId, text, finalText: text } })
+  const finish = () => process.send({ id, event: 'result', value: { nativeId, text, finalText: text } })
+  const releaseFile = process.env.AIO_TEST_GROK_RELEASE_FILE
+  if (!releaseFile) return finish()
+  const timer = setInterval(() => {
+    if (!existsSync(releaseFile)) return
+    clearInterval(timer)
+    finish()
+  }, 25)
 })
 `
 
@@ -275,6 +282,132 @@ async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ cwd?
 }
 
 describe('headless worktree process recovery', () => {
+  it('restores closed worktree tabs across restart and clears only safe recycle bin entries', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-headless-trash-'))
+    roots.push(root)
+    const source = join(root, 'source')
+    const other = join(root, 'other')
+    const profile = join(root, 'profile')
+    await Promise.all([mkdir(source), mkdir(other)])
+    await git(source, 'init', '-q')
+    await writeFile(join(source, '.gitignore'), 'local-secrets/\n')
+    await git(source, 'add', '.gitignore')
+    await git(source, 'commit', '-qm', 'initial')
+    const servicePath = await buildService(root)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    let service = start()
+    try {
+      const owner = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', source)
+      const otherOwner = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', other)
+      const create = () => service.request<AgentWorktreeRecord>('projects:create-agent-worktree', owner.primaryFolder, {
+        kind: 'headless', agent: 'claude', role: 'bot',
+      })
+      const tabFor = (record: AgentWorktreeRecord) => ({
+        id: `tab-${record.id}`, ordinal: 3, projectId: record.projectId, cwd: record.cwd,
+        ownerProjectId: owner.id, sourceCwd: owner.primaryFolder, provider: 'claude', role: 'bot',
+        worktreeId: record.id, resume: 'existing-session', submitted: true,
+      })
+      const archive = async (record: AgentWorktreeRecord) => {
+        const tab = tabFor(record)
+        expect(await service.request('projects:trash-agent-worktree', owner.primaryFolder, record.id, tab)).toBe(true)
+        return tab
+      }
+      const clean = await create()
+      const dirty = await create()
+      const ignored = await create()
+      const unmerged = await create()
+      const active = await create()
+      expect(await service.request('projects:clear-agent-worktree-trash')).toEqual({ removed: [], retained: [] })
+      expect(await service.request('projects:trash-agent-worktree', otherOwner.primaryFolder, clean.id, tabFor(clean))).toBe(false)
+      await expect(service.request('projects:trash-agent-worktree', owner.primaryFolder, clean.id, {
+        ...tabFor(clean), sourceCwd: otherOwner.primaryFolder,
+      })).rejects.toThrow('tab source project does not own this worktree')
+      await writeFile(join(dirty.cwd, 'untracked.txt'), 'keep')
+      await mkdir(join(ignored.cwd, 'local-secrets'))
+      await writeFile(join(ignored.cwd, 'local-secrets', 'settings.txt'), 'keep ignored')
+      await git(unmerged.cwd, 'commit', '--allow-empty', '-qm', 'unmerged')
+      const unmergedHead = (await git(unmerged.cwd, 'rev-parse', 'HEAD')).stdout.trim()
+      await archive(clean)
+      const tab = await archive(dirty)
+      await archive(ignored)
+      await archive(unmerged)
+      expect(await service.request('projects:discard-agent-worktree', owner.primaryFolder, clean.id)).toBe(false)
+      await expect(service.request('headless:start', {
+        pluginId: 'claude', projectId: dirty.projectId, cwd: dirty.cwd, prompt: 'invalid while archived', role: 'bot',
+      })).rejects.toThrow('recycle bin')
+      await expect(service.request('headless:start', {
+        pluginId: 'claude', projectId: 'archived-path-alias', cwd: dirty.cwd, prompt: 'invalid alias while archived', role: 'bot',
+      })).rejects.toThrow('recycle bin')
+      await service.close()
+      service = start()
+      const entries = await service.request<{ id: string }[]>('projects:list-trashed-agent-worktrees')
+      expect(entries.map(({ id }) => id).sort()).toEqual([clean.id, dirty.id, ignored.id, unmerged.id].sort())
+      expect(await service.request('projects:list-agent-worktrees', source, false)).toMatchObject([{ id: active.id }])
+      expect(await service.request('projects:clear-agent-worktree-trash')).toMatchObject({
+        removed: [clean.id], retained: expect.arrayContaining([dirty, ignored, unmerged].map(({ id }) => ({ id, reason: 'unsafe-or-unavailable' }))),
+      })
+      await expect(stat(clean.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect((await git(source, 'branch', '--list', clean.branch)).stdout.trim()).toBe('')
+      const registered = await service.request<{ id: string }[]>('projects:list')
+      expect(registered.map(({ id }) => id)).not.toContain(clean.projectId)
+      expect(await service.request('projects:restore-trashed-agent-worktree', dirty.id)).toMatchObject({ id: dirty.id, tab })
+      expect(await service.request('projects:list-trashed-agent-worktrees')).toHaveLength(2)
+      expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
+      expect(await readFile(join(ignored.cwd, 'local-secrets', 'settings.txt'), 'utf8')).toBe('keep ignored')
+      expect((await git(unmerged.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(unmergedHead)
+      await expect(stat(active.cwd)).resolves.toBeDefined()
+    } finally {
+      await service.close().catch(() => undefined)
+    }
+  }, 60_000)
+
+  it('retains a running archived worktree during bulk cleanup', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-headless-busy-trash-'))
+    roots.push(root)
+    const source = join(root, 'source')
+    await mkdir(source)
+    await git(source, 'init', '-q')
+    await git(source, 'commit', '--allow-empty', '-qm', 'initial')
+    const servicePath = await buildService(root)
+    const runtime = join(dirname(servicePath), 'grok-build-runtime')
+    await mkdir(runtime)
+    await writeFile(join(runtime, 'grok-build-worker.cjs'), fakeGrokWorker)
+    const releaseFile = join(root, 'release-worker')
+    const service = new WorkbenchProcess(spawn(process.execPath, [servicePath, join(root, 'profile'), root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      env: { ...process.env, AIO_TEST_CWD_FILE: join(root, 'cwd.log'), AIO_TEST_GROK_RELEASE_FILE: releaseFile },
+    }))
+    try {
+      const owner = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', source)
+      const worktree = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', owner.primaryFolder, {
+        kind: 'headless', agent: 'grok-build',
+      })
+      const job = await service.request<{ id: string }>('headless:start', {
+        pluginId: 'grok-build', projectId: worktree.projectId, cwd: worktree.cwd, prompt: 'FINISH AFTER CLEANUP',
+      })
+      expect(await service.request('projects:trash-agent-worktree', owner.primaryFolder, worktree.id, {
+        id: 'busy-tab', ordinal: 1, projectId: worktree.projectId, cwd: worktree.cwd,
+        ownerProjectId: owner.id, sourceCwd: owner.primaryFolder, provider: 'grok-build', worktreeId: worktree.id,
+      })).toBe(true)
+      expect(await service.request('projects:clear-agent-worktree-trash')).toEqual({
+        removed: [], retained: [{ id: worktree.id, reason: 'busy' }],
+      })
+      await writeFile(releaseFile, '')
+      expect(await waitForJob(service, job.id)).toMatchObject({ status: 'completed' })
+      await vi.waitFor(async () => {
+        expect(await service.request('headless:active', worktree.projectId)).toEqual([])
+      }, { timeout: 5_000 })
+      await expect(stat(worktree.cwd)).resolves.toBeDefined()
+      expect(await service.request('projects:clear-agent-worktree-trash')).toEqual({ removed: [worktree.id], retained: [] })
+      await expect(stat(worktree.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      await writeFile(releaseFile, '')
+      await service.close().catch(() => undefined)
+    }
+  }, 45_000)
+
   it.skipIf(process.platform !== 'win32')('finishes a closed Bot worktree after Windows releases its directory', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-close-'))
     roots.push(root)
@@ -357,7 +490,7 @@ describe('headless worktree process recovery', () => {
         prompt: 'FIRST TURN', role: 'bot', botConversationId: 'recovery-conversation',
       })
       const firstResult = await waitForJob(service, first.id)
-      expect(firstResult).toMatchObject({ status: 'idle', cwd: worktree.cwd })
+      expect(firstResult, firstResult.error).toMatchObject({ status: 'idle', cwd: worktree.cwd })
       expect(firstResult.text).toContain('STARTED')
       expect(firstResult.resume).toBeTruthy()
 

@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { HeadlessJob, HeadlessSession, HeadlessSessionSummary, HeadlessStartOptions } from '../../src/types/api'
+import type { AgentWorktreeTrashTab, HeadlessJob, HeadlessSession, HeadlessSessionSummary, HeadlessStartOptions } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -53,7 +53,7 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
-it('discards a tab worktree through the permanent path whether or not it was submitted', async () => {
+it('moves a tab worktree to the recycle bin whether or not it was submitted', async () => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
@@ -62,10 +62,10 @@ it('discards a tab worktree through the permanent path whether or not it was sub
     created += 1
     return { id: `tree-${created}`, projectId: `project-${created}`, cwd: `/tree/${created}`, branch: `branch-${created}` }
   })
-  const discardUsed = vi.fn().mockResolvedValue(true)
+  const trashUsed = vi.fn().mockResolvedValue(true)
   const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
   Object.defineProperty(window, 'prime', { configurable: true, value: {
-    projects: { createAgentWorktree: create, discardAgentWorktree: discardUsed },
+    projects: { createAgentWorktree: create, trashAgentWorktree: trashUsed },
     headless: { run },
   } })
   const input = () => container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
@@ -82,14 +82,14 @@ it('discards a tab worktree through the permanent path whether or not it was sub
     })
     await act(async () => input().form!.requestSubmit())
     await close()
-    expect(discardUsed).toHaveBeenCalledExactlyOnceWith('/source', 'tree-1')
+    expect(trashUsed).toHaveBeenCalledExactlyOnceWith('/source', 'tree-1', expect.objectContaining({ worktreeId: 'tree-1' }))
 
     await act(async () => ref.current!.openTab('claude'))
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(2))
     await vi.waitFor(() => expect(input().disabled).toBe(false))
     await close()
-    expect(discardUsed).toHaveBeenCalledTimes(2)
-    expect(discardUsed).toHaveBeenLastCalledWith('/source', 'tree-2')
+    expect(trashUsed).toHaveBeenCalledTimes(2)
+    expect(trashUsed).toHaveBeenLastCalledWith('/source', 'tree-2', expect.objectContaining({ worktreeId: 'tree-2' }))
   } finally {
     act(() => root.unmount())
     container.remove()
@@ -97,7 +97,7 @@ it('discards a tab worktree through the permanent path whether or not it was sub
   }
 })
 
-it.each(['omp', 'claude', 'codex', 'pi'] as const)('discards a closed %s tab through the same worktree path for both roles', async (provider) => {
+it.each(['omp', 'claude', 'codex', 'pi'] as const)('recycles a closed %s tab for both roles', async (provider) => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
@@ -106,9 +106,9 @@ it.each(['omp', 'claude', 'codex', 'pi'] as const)('discards a closed %s tab thr
     created += 1
     return { id: `tree-${created}`, projectId: `project-${created}`, cwd: `/tree/${created}`, branch: `aio/session/${provider}-${created}` }
   })
-  const discard = vi.fn().mockResolvedValue(true)
+  const trash = vi.fn().mockResolvedValue(true)
   Object.defineProperty(window, 'prime', { configurable: true, value: {
-    projects: { createAgentWorktree: create, discardAgentWorktree: discard },
+    projects: { createAgentWorktree: create, trashAgentWorktree: trash },
     headless: { run: vi.fn() },
   } })
   const close = async () => act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
@@ -119,9 +119,66 @@ it.each(['omp', 'claude', 'codex', 'pi'] as const)('discards a closed %s tab thr
       await act(async () => ref.current!.openTab(provider, role))
       await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(index + 1))
       await close()
-      await vi.waitFor(() => expect(discard).toHaveBeenCalledTimes(index + 1))
-      expect(discard).toHaveBeenLastCalledWith('/source', `tree-${index + 1}`)
+      await vi.waitFor(() => expect(trash).toHaveBeenCalledTimes(index + 1))
+      expect(trash).toHaveBeenLastCalledWith('/source', `tree-${index + 1}`, expect.objectContaining({ provider, role }))
     }
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('keeps a tab open when archiving fails and admits only one retry for repeated clicks', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const target = { id: 'tree-retry', projectId: 'child', cwd: '/tree/retry', branch: 'aio/retry' }
+  const pending = deferred<boolean>()
+  const trash = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(true)
+  const onError = vi.fn()
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: {
+    createAgentWorktree: async () => target, trashAgentWorktree: trash,
+  } } })
+  const clickClose = () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click()
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" legacy={() => null} onError={onError} /></I18nProvider>))
+    await act(async () => ref.current!.openTab('codex'))
+    await act(async () => { clickClose(); clickClose() })
+    expect(trash).toHaveBeenCalledOnce()
+    expect(container.querySelector('[data-worktree-id="tree-retry"]')).not.toBeNull()
+    await act(async () => pending.resolve(false))
+    expect(onError).toHaveBeenCalledOnce()
+    expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toContain('tree-retry')
+    await act(async () => clickClose())
+    expect(trash).toHaveBeenCalledTimes(2)
+    expect(trash.mock.calls[1]).toEqual(trash.mock.calls[0])
+    expect(container.querySelector('[data-worktree-id="tree-retry"]')).toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('closes a non-Git tab without creating or recycling a worktree', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const create = vi.fn()
+  const trash = vi.fn()
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: {
+    createAgentWorktree: create, trashAgentWorktree: trash,
+  } } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" nonGitProject legacy={() => null} /></I18nProvider>))
+    await act(async () => ref.current!.openTab('claude'))
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
+    expect(create).not.toHaveBeenCalled()
+    expect(trash).not.toHaveBeenCalled()
+    expect(container.querySelector('.headless-workspace-tab__close')).toBeNull()
   } finally {
     act(() => root.unmount())
     container.remove()
@@ -133,12 +190,13 @@ it.each(['retry', 'close'] as const)('handles %s while a prompt is waiting for a
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
-  const target = { projectId: 'isolated', cwd: '/isolated', branch: 'isolated' }
+  const target = { id: 'tree-pending', projectId: 'isolated', cwd: '/isolated', branch: 'isolated' }
   const waiting = deferred<typeof target>()
   const create = vi.fn().mockReturnValueOnce(waiting.promise).mockResolvedValueOnce(target)
   const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
+  const trash = vi.fn().mockResolvedValue(true)
   Object.defineProperty(window, 'prime', {
-    configurable: true, value: { projects: { createAgentWorktree: create }, headless: { run } },
+    configurable: true, value: { projects: { createAgentWorktree: create, trashAgentWorktree: trash }, headless: { run } },
   })
   try {
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
@@ -162,6 +220,8 @@ it.each(['retry', 'close'] as const)('handles %s while a prompt is waiting for a
       await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
       await act(async () => waiting.resolve(target))
       expect(container.querySelector('[role="tab"]')).toBeNull()
+      expect(trash).toHaveBeenCalledOnce()
+      expect(trash).toHaveBeenCalledWith('/source', 'tree-pending', expect.objectContaining({ projectId: 'isolated', cwd: '/isolated', role: 'bot' }))
       expect(run).not.toHaveBeenCalled()
     }
   } finally {
@@ -406,7 +466,7 @@ it('restores a worktree tab and its session after the renderer restarts', async 
   let root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
   const create = vi.fn(async () => ({ id: 'tree-1', projectId: 'tree-project', cwd: '/tree/1', branch: 'aio/session/claude-1' }))
-  const discard = vi.fn().mockResolvedValue(true)
+  const trash = vi.fn().mockResolvedValue(true)
   const claim = vi.fn().mockResolvedValue(true)
   const run = vi.fn(async (options: HeadlessStartOptions) => ({
     id: 'job', cancel: async () => true,
@@ -414,7 +474,7 @@ it('restores a worktree tab and its session after the renderer restarts', async 
   }))
   Object.defineProperty(window, 'prime', {
     configurable: true,
-    value: { projects: { createAgentWorktree: create, discardAgentWorktree: discard, claimAgentWorktree: claim }, headless: { run } },
+    value: { projects: { createAgentWorktree: create, trashAgentWorktree: trash, claimAgentWorktree: claim }, headless: { run } },
   })
   const render = async () => act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
     projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
@@ -446,7 +506,7 @@ it('restores a worktree tab and its session after the renderer restarts', async 
     expect(claim).toHaveBeenCalledWith('/source', 'tree-1')
 
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
-    expect(discard).toHaveBeenCalledWith('/source', 'tree-1')
+    expect(trash).toHaveBeenCalledWith('/source', 'tree-1', expect.objectContaining({ worktreeId: 'tree-1' }))
   } finally {
     act(() => root.unmount())
     container.remove()
@@ -504,10 +564,10 @@ it('backfills the worktree id of a persisted tab from the host ledger', async ()
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const list = vi.fn().mockResolvedValue([{ id: 'tree-1', projectId: 'tree-project', cwd: '/tree/1', branch: 'aio/session/claude-1' }])
-  const discard = vi.fn().mockResolvedValue(true)
+  const trash = vi.fn().mockResolvedValue(true)
   Object.defineProperty(window, 'prime', {
     configurable: true,
-    value: { projects: { listAgentWorktrees: list, discardAgentWorktree: discard } },
+    value: { projects: { listAgentWorktrees: list, trashAgentWorktree: trash } },
   })
   try {
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
@@ -515,11 +575,40 @@ it('backfills the worktree id of a persisted tab from the host ledger', async ()
     await vi.waitFor(() => expect(list).toHaveBeenCalledWith('/source', false))
     await vi.waitFor(() => expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toContain('worktreeId'))
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
-    await vi.waitFor(() => expect(discard).toHaveBeenCalledWith('/source', 'tree-1'))
+    await vi.waitFor(() => expect(trash).toHaveBeenCalledWith('/source', 'tree-1', expect.objectContaining({ worktreeId: 'tree-1' })))
   } finally {
     act(() => root.unmount())
     container.remove()
     window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('hides a tab left in renderer storage after its worktree entered the recycle bin', async () => {
+  const tab: AgentWorktreeTrashTab = {
+    id: 'stale', projectId: 'tree-project', cwd: '/tree/1', ownerProjectId: 'source', sourceCwd: '/source',
+    provider: 'claude', ordinal: 1, worktreeId: 'tree-1',
+  }
+  window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
+    version: 1, scopes: { 'source\0/source': { activeId: tab.id, tabs: [tab] } },
+  }))
+  const list = vi.fn().mockResolvedValue([{ id: 'tree-1', tab }])
+  const claim = vi.fn().mockResolvedValue(true)
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    projects: { listTrashedAgentWorktrees: list, claimAgentWorktree: claim },
+  } })
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
+    expect(list).toHaveBeenCalledOnce()
+    expect(claim).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-headless-tab="stale"]')).toBeNull()
+    expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
     Reflect.deleteProperty(window, 'prime')
   }
 })
@@ -672,8 +761,8 @@ it('carries the worktree id when opening a previous session', async () => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
-  const discard = vi.fn().mockResolvedValue(true)
-  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: { discardAgentWorktree: discard } } })
+  const trash = vi.fn().mockResolvedValue(true)
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: { trashAgentWorktree: trash } } })
   try {
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
       projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
@@ -684,7 +773,17 @@ it('carries the worktree id when opening a previous session', async () => {
     expect(container.querySelector('[role="tab"][aria-label="Claude Code"]')?.getAttribute('title')).toContain('tree-1')
     expect(container.querySelector('[data-worktree-id="tree-1"]')).not.toBeNull()
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
-    await vi.waitFor(() => expect(discard).toHaveBeenCalledWith('/source', 'tree-1'))
+    await vi.waitFor(() => expect(trash).toHaveBeenCalledWith('/source', 'tree-1', expect.objectContaining({ worktreeId: 'tree-1' })))
+    const snapshot = trash.mock.calls[0][2] as AgentWorktreeTrashTab
+    expect(container.querySelector('[data-headless-tab="history-session-1"]')).toBeNull()
+    await act(async () => ref.current!.restoreWorktreeTab(snapshot, '/source'))
+    expect(container.querySelector('[data-headless-tab="history-session-1"]:not([hidden])')).not.toBeNull()
+    expect(container.querySelector('[data-worktree-id="tree-1"]')).not.toBeNull()
+    expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('Claude Code')
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs key="restart" ref={ref}
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    expect(container.querySelector('[data-headless-tab="history-session-1"]:not([hidden])')).not.toBeNull()
+    expect(container.querySelector('[data-worktree-id="tree-1"]')).not.toBeNull()
   } finally {
     act(() => root.unmount())
     container.remove()

@@ -6,7 +6,7 @@ import { lstat, mkdir, readdir, realpath, stat, unlink, writeFile } from 'node:f
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 
-import type { AgentWorktreeCreateOptions, AgentWorktreeRecord, AppSettings, BotDispatchAgent, BotDispatchModel, GrokBuildStatus, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessStartOptions, LlmGatewayProbeRequest, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
+import type { AgentWorktreeCreateOptions, AgentWorktreeRecord, AgentWorktreeTrashClearResult, AppSettings, BotDispatchAgent, BotDispatchModel, GrokBuildStatus, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessStartOptions, LlmGatewayProbeRequest, ProjectFileEntry, ProjectFileListing, ProjectRecord, TerminalAgent, TerminalRestoreEntry } from '../../src/types/api'
 import { configureCodingCliResourceLimits, codingCliResourceLimits } from './cli-plugins/resource-limits'
 import { MAX_OPEN_PROJECTS } from '../../src/lib/workspace'
 import { listCodingCliProcesses } from '../../electron/main/coding-cli-processes'
@@ -744,6 +744,9 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       }
       let known = await context.agentWorktrees.findByProjectId(projectId)
       if (!known) {
+        if ((await context.agentWorktrees.listTrash()).some((entry) => relative(entry.cwd, options.cwd) === '')) {
+          throw new Error('Restore the worktree from the recycle bin before starting a turn')
+        }
         await recoverDisposedHeadlessWorktree(context, options, projectId)
         known = await context.agentWorktrees.findByProjectId(projectId)
       }
@@ -751,6 +754,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       await context.settlingWorktreeProjects.get(projectId)
       const record = await context.agentWorktrees.findByProjectId(projectId)
       if (!record) throw new Error('The session worktree was discarded before the turn started')
+      if (record.trash) throw new Error('Restore the worktree from the recycle bin before starting a turn')
       // A resumed tab takes ownership back from a close request that was left
       // pending while the worktree was busy.
       if (record.disposeRequestedAt) await context.agentWorktrees.clearDispose(record.id, record.disposeRequestedAt)
@@ -1008,11 +1012,11 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
       const id = requireId(second, 'worktree id')
       let record = (await context.agentWorktrees.all()).find((item) => item.id === id)
-      if (!record) return false
+      if (!record || record.trash) return false
       const settling = context.settlingWorktreeProjects.get(record.projectId)
       if (settling) await settling
       record = (await context.agentWorktrees.all()).find((item) => item.id === id)
-      if (!record) return false
+      if (!record || record.trash) return false
       if (!await waitForWorktreeIdle(context, record.projectId, record.id)) {
         // The tab is already closing, so remember the intent and finish the
         // removal as soon as the turn and its integration work settle.
@@ -1029,12 +1033,54 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
       const id = requireId(second, 'worktree id')
       const record = (await context.agentWorktrees.all()).find((item) => item.id === id)
-      if (!record?.disposeRequestedAt) return false
+      if (!record?.disposeRequestedAt || record.trash) return false
       // A restored tab owns its worktree as soon as it is displayed, so a
       // pending close must not discard it before the tab sends another turn.
       const owner = await agentWorktreeOwner(context, cwd)
       if (owner.ownerProjectId !== record.ownerProjectId) return false
       return context.agentWorktrees.clearDispose(id, record.disposeRequestedAt).then(() => true)
+    }
+    case 'projects:trash-agent-worktree': {
+      const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
+      const id = requireId(second, 'worktree id')
+      return context.agentWorktrees.trash(cwd, id, third)
+    }
+    case 'projects:list-trashed-agent-worktrees':
+      return context.agentWorktrees.listTrash()
+    case 'projects:restore-trashed-agent-worktree': {
+      const id = requireId(first, 'worktree id')
+      const entry = (await context.agentWorktrees.listTrash()).find((item) => item.id === id)
+      if (!entry) throw new Error('Worktree is no longer in the recycle bin')
+      const owner = context.store.getProjects().find((project) => project.id === entry.ownerProjectId)
+      if (!owner) throw new Error('The owner project for this worktree is unavailable')
+      return context.agentWorktrees.restoreTrash(entry.tab.sourceCwd, id)
+    }
+    case 'projects:clear-agent-worktree-trash': {
+      const result: AgentWorktreeTrashClearResult = { removed: [], retained: [] }
+      for (const entry of await context.agentWorktrees.listTrash()) {
+        const owner = context.store.getProjects().find((project) => project.id === entry.ownerProjectId)
+        const { projectId } = entry.tab
+        const busy = context.startingWorktreeProjects.has(projectId) || context.settlingWorktreeProjects.has(projectId)
+          || context.recoveringHeadlessProjects.has(projectId) || context.headless.isProjectRunning(projectId)
+          || context.worktreeAutomation.isRunning(entry.id) || context.namedTasks?.hasActiveProject(projectId)
+        if (!owner || busy) {
+          result.retained.push({ id: entry.id, reason: owner ? 'busy' : 'owner-unavailable' })
+          continue
+        }
+        try {
+          if (!await context.agentWorktrees.discardClean(entry.tab.sourceCwd, entry.id, undefined, entry.trashedAt)) {
+            result.retained.push({ id: entry.id, reason: 'unsafe-or-unavailable' })
+            continue
+          }
+          result.removed.push(entry.id)
+          await context.headlessRecovery.clearProject(projectId)
+          await context.store.update((state) => { state.projects = state.projects.filter((project) => project.id !== projectId) })
+        } catch (error) {
+          diagnostic(`[workbench-service] clean worktree recycle bin: ${errorMessage(error)}`)
+          if (!result.removed.includes(entry.id)) result.retained.push({ id: entry.id, reason: 'cleanup-failed' })
+        }
+      }
+      return result
     }
     case 'headless:project-state': {
       const projectId = requireId(first, 'project id')
@@ -1452,6 +1498,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       await headlessRecovery.clearProject(projectId)
       return
     }
+    if (record.trash) {
+      await headlessRecovery.markCompleted(projectId)
+      return
+    }
     const repository = ownerRepository(record)
     if (!repository) throw new Error('The owner project for this completed worktree is unavailable')
     await headlessRecovery.markCompleted(projectId)
@@ -1550,7 +1600,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     worktreeRetryActive = true
     void (async () => {
       for (const record of await agentWorktrees.all()) {
-        if (record.automation?.phase !== 'blocked' || record.automation.retryWhenClean !== true) continue
+        if (record.trash || record.automation?.phase !== 'blocked' || record.automation.retryWhenClean !== true) continue
         const repository = ownerRepository(record)
         if (repository) await worktreeAutomation.resume(record, repository)
       }
@@ -1565,11 +1615,11 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     disposalActive = true
     void (async () => {
       for (const snapshot of await agentWorktrees.all()) {
-        if (!snapshot.disposeRequestedAt || context.shuttingDown) continue
+        if (snapshot.trash || !snapshot.disposeRequestedAt || context.shuttingDown) continue
         // Re-read before acting: a restored tab claims its worktree before it
         // sends a turn, and a start that is settling owns the worktree too.
         const record = await agentWorktrees.findByProjectId(snapshot.projectId)
-        if (!record?.disposeRequestedAt || context.shuttingDown) continue
+        if (!record?.disposeRequestedAt || record.trash || context.shuttingDown) continue
         if (settlingWorktreeProjects.has(record.projectId)
           || startingWorktreeProjects.has(record.projectId)
           || headless.isProjectRunning(record.projectId)
@@ -1613,6 +1663,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     await addSelectedProject(context, project)
   } else {
     for (const record of await agentWorktrees.all()) {
+      if (record.trash) continue
       const repository = ownerRepository(record)
       if (repository) void worktreeAutomation.resume(record, repository)
         .catch((error) => diagnostic(`[workbench-service] resume worktree integration: ${errorMessage(error)}`))
@@ -1733,7 +1784,11 @@ After context compaction or a restart, use task-list --json to find your existin
     pi: namedTaskRunner('pi'),
   }, (cwd, projectId) => resolveNamedBotWorkspaceIdentity(cwd, projectId, {
     authorize: (path, grant) => authorizedCwd(context, path, grant),
-    findManaged: (grant) => context.agentWorktrees.findByProjectId(grant),
+    findManaged: async (grant) => {
+      const record = await context.agentWorktrees.findByProjectId(grant)
+      if (record?.trash) throw new Error('Restore the worktree from the recycle bin before starting a named Bot task')
+      return record
+    },
   }), {
     onResultsChanged: () => emit({ event: 'headless:bot-results-changed', payload: null }),
     reconcile: (input) => reconcileNamedBotNativeHistory({
@@ -1821,6 +1876,10 @@ After context compaction or a restart, use task-list --json to find your existin
       // Resume it on the next explicit user turn with its existing binding.
       if (pending.role === 'bot' && !pending.completed) continue
       const record = await context.agentWorktrees.findByProjectId(pending.projectId)
+      if (record?.trash) {
+        if (!pending.completed) await context.headlessRecovery.recordRestartFailure(pending.worktreeId, 'Turn paused while its worktree is in the recycle bin')
+        continue
+      }
       if (!record || record.id !== pending.worktreeId || resolve(record.cwd) !== resolve(pending.cwd)) {
         await context.headlessRecovery.clearProject(pending.projectId)
         diagnostic(`[workbench-service] drop headless checkpoint without its worktree: ${pending.cwd}`)
@@ -1896,7 +1955,7 @@ After context compaction or a restart, use task-list --json to find your existin
   ])
   // Panel reads must not queue behind checkout or agent startup.
   const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory',
-    'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:preview-html', 'git:status', 'git:diff', 'git:history'])
+    'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'git:status', 'git:diff', 'git:history'])
   lines.on('line', (line) => {
     try {
       if (Buffer.byteLength(line) > MAX_WIRE_LINE_BYTES) throw new TypeError('Request exceeded the wire limit')

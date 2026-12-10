@@ -437,6 +437,11 @@ export class NamedBotTaskService {
     }
   }
 
+  hasActiveProject(projectId: string): boolean {
+    return [...this.admissions.values()].some((project) => project() === projectId)
+      || [...this.turns.values()].includes(projectId)
+  }
+
   private launch(task: StoredNamedBotTask, prompt: string, environment: Record<string, string>, trustedEnvironment?: Record<string, string>, onSettled?: () => void | Promise<void>): void {
     const turn = this.run(task, prompt, environment, trustedEnvironment, onSettled)
     this.turns.set(turn, task.projectId)

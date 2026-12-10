@@ -11,6 +11,7 @@ const layoutOnly = process.argv.includes('--layout-only')
 const workspaceOnly = process.argv.includes('--workspace-only')
 const pluginOnly = process.argv.includes('--plugin-only')
 const sidebarOnly = process.argv.includes('--sidebar-only')
+const worktreeTrashOnly = process.argv.includes('--worktree-trash-only')
 const dualOnly = process.argv.includes('--dual-only')
 const terminalTargetOnly = process.argv.includes('--terminal-target')
 const terminalEditOnly = process.argv.includes('--terminal-edit-mode')
@@ -70,7 +71,7 @@ async function installBridge(page, fixture) {
     const state = {
       plugins: structuredClone(initialPlugins), settings: structuredClone(settings), projects: structuredClone(projects),
       calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalReleases: [], terminalCount: 0,
-      agentWorktrees: [], agentWorktreeSequence: 0, jobs: {}, jobSequence: 0,
+      agentWorktrees: [], trashedWorktrees: [], busyTrashedWorktrees: [], agentWorktreeSequence: 0, jobs: {}, jobSequence: 0,
     }
     const reply = async (channel, args) => {
       let capturedArgs
@@ -128,6 +129,37 @@ async function installBridge(page, fixture) {
         }
         case 'projects:read-code-lines': return { start: 0, lines: ['first', 'second', 'third'] }
         case 'projects:list-agent-worktrees': return structuredClone(state.agentWorktrees)
+        case 'projects:claim-agent-worktree': return false
+        case 'projects:trash-agent-worktree': {
+          const [ownerCwd, id, tab] = args
+          const record = state.agentWorktrees.find((entry) => entry.id === id)
+          const owner = state.projects.find((entry) => entry.primaryFolder === ownerCwd)
+          if (!record || record.ownerProjectId !== owner?.id) return false
+          const { ownerProjectId, branch, cwd } = record
+          state.trashedWorktrees.push({ id, ownerProjectId, branch, cwd, tab, trashedAt: new Date().toISOString() })
+          return true
+        }
+        case 'projects:list-trashed-agent-worktrees': return structuredClone(state.trashedWorktrees)
+        case 'projects:restore-trashed-agent-worktree': {
+          const index = state.trashedWorktrees.findIndex((entry) => entry.id === args[0])
+          if (index === -1) throw new Error('Worktree is no longer in the recycle bin')
+          const [entry] = state.trashedWorktrees.splice(index, 1)
+          return structuredClone(entry)
+        }
+        case 'projects:clear-agent-worktree-trash': {
+          const retained = []
+          const removed = []
+          state.trashedWorktrees = state.trashedWorktrees.filter(({ id }) => {
+            if (state.busyTrashedWorktrees.includes(id)) {
+              retained.push({ id, reason: 'busy' })
+              return true
+            }
+            removed.push(id)
+            return false
+          })
+          state.agentWorktrees = state.agentWorktrees.filter(({ id }) => !removed.includes(id))
+          return { removed, retained }
+        }
         case 'projects:create-agent-worktree': {
           if (state.failNextWorktree) {
             state.failNextWorktree = false
@@ -1693,6 +1725,98 @@ async function verifyHeadlessMemory(browser, catalog) {
   }
 }
 
+async function verifyWorktreeTrash(browser, catalog) {
+  const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
+  const page = await openScenario(browser, plugins, undefined, true, { showFileChangesPopup: true })
+  const sidebar = page.locator('.sidebar')
+  const pane = page.locator('[data-workspace-pane="headless"]')
+  const dialog = page.getByRole('dialog', { name: 'Worktree recycle bin', exact: true })
+  const trashButton = page.locator('.sidebar-rail').getByRole('button', { name: 'Worktree recycle bin', exact: true })
+  const clear = dialog.getByRole('button', { name: 'Clean up all', exact: true })
+  const group = (name) => dialog.locator('section.project-group').filter({ has: page.getByRole('button', { name, exact: true }) })
+  const revealSidebar = async () => {
+    const trigger = page.getByTestId('sidebar-hover-trigger')
+    if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.hover()
+    await sidebar.waitFor()
+  }
+  const selectProject = async (name) => {
+    await revealSidebar()
+    await sidebar.locator('.project-row__main').getByText(name, { exact: true }).click()
+    await page.waitForFunction((expected) =>
+      document.querySelector('.sidebar .project-row.is-selected .project-row__main')?.textContent === expected, name)
+  }
+  const openTrash = async () => {
+    assert.equal(await sidebar.getByRole('button', { name: 'Worktree recycle bin', exact: true }).count(), 0)
+    assert.equal(await trashButton.evaluate((button) => button.nextElementSibling?.id), 'workbench-gateway-button')
+    const trashPosition = await trashButton.boundingBox()
+    const gatewayPosition = await page.locator('#workbench-gateway-button').boundingBox()
+    assert.ok(trashPosition && gatewayPosition && gatewayPosition.y - trashPosition.y <= 40 && gatewayPosition.y > trashPosition.y)
+    await trashButton.click()
+    await dialog.waitFor()
+  }
+  const createAndTrash = async (provider) => {
+    await chooseHeadless(pane, provider)
+    const row = pane.locator('.headless-workspace-tab.is-active[data-worktree-id]')
+    await row.waitFor()
+    const id = await row.getAttribute('data-worktree-id')
+    const label = await row.getByRole('tab', { selected: true }).getAttribute('aria-label')
+    await row.getByRole('button', { name: 'Close ' + label, exact: true }).click()
+    const archived = await page.waitForFunction((id) =>
+      window.__AIO_PLUGIN_TEST__.trashedWorktrees.find((entry) => entry.id === id), id)
+    await pane.locator(`.headless-workspace-tab[data-worktree-id="${id}"]`).waitFor({ state: 'detached' })
+    return archived.jsonValue()
+  }
+
+  try {
+    await selectProject('First project')
+    const first = await createAndTrash('codex')
+    await selectProject('Second project')
+    const second = await createAndTrash('claude')
+    const third = await createAndTrash('omp')
+    assert.equal(first.ownerProjectId, 'project-one')
+    assert.equal(second.ownerProjectId, 'project-two')
+    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.agentWorktrees.length), 3, 'Closing a tab leaves its worktree intact')
+
+    await openTrash()
+    const firstGroup = group('First project')
+    const secondGroup = group('Second project')
+    const toggle = firstGroup.locator('.project-row button')
+    const restore = firstGroup.getByRole('button', { name: 'Restore ' + first.branch, exact: true })
+    await restore.waitFor()
+    assert.equal(await firstGroup.locator('li').count(), 1)
+    assert.equal(await secondGroup.locator('li').count(), 2)
+    await toggle.click()
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+    await restore.waitFor({ state: 'detached' })
+    await toggle.click()
+    await restore.click()
+    await dialog.waitFor({ state: 'hidden' })
+    const tab = pane.locator(`.headless-workspace-tab[data-worktree-id="${first.id}"]`).getByRole('tab', { selected: true })
+    await tab.waitFor()
+    assert.equal(await pane.locator(`[data-headless-tab="${first.tab.id}"]`).isVisible(), true)
+    assert.match(await tab.getAttribute('title'), /fixtures\\first/)
+    await revealSidebar()
+    assert.equal(await sidebar.locator('.project-row.is-selected .project-row__main').textContent(), 'First project')
+
+    await page.evaluate((id) => { window.__AIO_PLUGIN_TEST__.busyTrashedWorktrees = [id] }, second.id)
+    await openTrash()
+    await secondGroup.getByText(third.branch, { exact: true }).waitFor()
+    assert.equal(await firstGroup.count(), 0)
+    await clear.click()
+    await dialog.getByText('Cleaned up 1. Kept 1.', { exact: true }).waitFor()
+    await secondGroup.getByText('The worktree is still in use.', { exact: true }).waitFor()
+    assert.deepEqual(await secondGroup.locator('li strong').allTextContents(), [second.branch])
+    await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.busyTrashedWorktrees = [] })
+    await clear.click()
+    await dialog.getByText('The recycle bin is empty.', { exact: true }).waitFor()
+    assert.equal(await clear.isDisabled(), true)
+    assert.deepEqual(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.agentWorktrees.map(({ id }) => id)), [first.id])
+    console.log('Worktree recycle bin passed: sidebar entry, close without deletion, grouped collapse/expand, cross-project tab restore, and cleanup retention through empty')
+  } finally {
+    await page.close()
+  }
+}
+
 const server = createServer(async (request, response) => {
   try {
     const path = safeAsset(request.url ?? '/')
@@ -1711,7 +1835,9 @@ const browser = await chromium.launch({ executablePath: browserPath, headless: t
 try {
   const catalog = [plugin('omp', 'OMP'), plugin('claude', 'Claude Code'), plugin('codex', 'Codex')]
 
-  if (headlessMemoryOnly) {
+  if (worktreeTrashOnly) {
+    await verifyWorktreeTrash(browser, catalog)
+  } else if (headlessMemoryOnly) {
     await verifyHeadlessMemory(browser, catalog)
   } else if (rightClickPasteOnly) {
     await verifyRightClickPaste(browser, catalog)

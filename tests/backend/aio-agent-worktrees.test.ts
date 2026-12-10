@@ -51,6 +51,69 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it('remounts a released checkout when restoring its archived tab', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    expect(await manager.release(record, cwd)).toBe(true)
+    await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect(await manager.trash(cwd, record.id, {
+      id: 'closed-tab', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })).toBe(true)
+    const restarted = managerFor(root)
+    const occupiedFile = join(record.cwd, 'unrelated.txt')
+    await mkdir(record.cwd)
+    await writeFile(occupiedFile, 'keep this directory\n')
+    await expect(restarted.restoreTrash(cwd, record.id)).rejects.toThrow('path is occupied')
+    expect(await readFile(occupiedFile, 'utf8')).toBe('keep this directory\n')
+    expect(await restarted.listTrash()).toMatchObject([{ id: record.id }])
+    await rm(occupiedFile)
+    await rm(record.cwd, { recursive: true })
+    expect(await restarted.restoreTrash(cwd, record.id)).toMatchObject({ id: record.id, tab: { id: 'closed-tab', cwd: record.cwd } })
+    expect(await readFileAt(record.cwd)).toBe('base\n')
+    expect(await restarted.listTrash()).toEqual([])
+  }, 30_000)
+
+  it('allows either restore or cleanup to win for the same archived worktree', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    expect(await manager.trash(cwd, record.id, {
+      id: 'closing-tab', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })).toBe(true)
+    const [entry] = await manager.listTrash()
+    const [restored, removed] = await Promise.allSettled([
+      manager.restoreTrash(cwd, record.id),
+      manager.discardClean(cwd, record.id, undefined, entry!.trashedAt),
+    ])
+    expect(removed.status).toBe('fulfilled')
+    expect(removed.status === 'fulfilled' && removed.value).toBe(restored.status === 'rejected')
+    expect(await manager.listTrash()).toEqual([])
+    if (restored.status === 'fulfilled') await expect(stat(record.cwd)).resolves.toBeDefined()
+    else await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+  }, 30_000)
+
+  it('suppresses legacy disposal and automatic release once a worktree is archived', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    expect(await manager.requestDispose(record.id)).toBe(true)
+    const previous = await manager.findByProjectId(record.projectId)
+    expect(previous?.disposeRequestedAt).toBeDefined()
+    expect(await manager.trash(cwd, record.id, {
+      id: 'preserve-tab', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })).toBe(true)
+    const restarted = managerFor(root)
+    expect(await restarted.requestDispose(record.id)).toBe(false)
+    expect(await restarted.discardClean(cwd, record.id, previous?.disposeRequestedAt)).toBe(false)
+    expect(await restarted.release(record, cwd)).toBe(false)
+    expect(await readFileAt(record.cwd)).toBe('base\n')
+    expect(await restarted.listTrash()).toMatchObject([{ id: record.id }])
+  }, 30_000)
+
   it('discards a clean worktree after a host restart and keeps a dirty one', async () => {
     const { root, cwd } = await repository()
     const createManager = () => new AgentWorktreeManager({

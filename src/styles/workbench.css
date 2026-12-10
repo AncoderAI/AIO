@@ -4,7 +4,8 @@
 :root[data-theme="dark"] .sidebar-rail { background: var(--canvas); }
 .app-shell[data-platform='darwin']:not([data-native-titlebar]) .sidebar-rail { padding-top: 32px; }
 .sidebar-rail > .icon-button, .sidebar-rail .long-run-panel__trigger--rail { width: 32px; height: 32px; }
-.sidebar-rail > #workbench-gateway-button { margin-top: auto; }
+.sidebar-rail > #workbench-worktree-trash-button, .sidebar-rail > #workbench-gateway-button { margin-top: auto; }
+.sidebar-rail > #workbench-worktree-trash-button + #workbench-gateway-button { margin-top: 0; }
 .sidebar-rail > .icon-button:disabled { opacity: .5; }
 .app-shell:has(.workbench-files-pane) { --files-pane-width: clamp(var(--files-pane-min-width, 120px), var(--files-pane-user-width, 220px), max(var(--files-pane-min-width, 120px), calc(100vw - var(--sidebar-rail-width) - var(--files-dock-sidebar-width) - 80px))); }
 .app-shell:has(.workbench-files-pane):has(.auto-hide-panel--sidebar:not([data-collapsed])) { --files-dock-sidebar-width: 280px; }
