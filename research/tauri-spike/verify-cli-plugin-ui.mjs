@@ -17,6 +17,7 @@ const terminalTargetOnly = process.argv.includes('--terminal-target')
 const terminalEditOnly = process.argv.includes('--terminal-edit-mode')
 const headlessMemoryOnly = process.argv.includes('--headless-memory')
 const projectHistoryLatency = process.argv.includes('--project-history-latency')
+const sidebarScrollbarOnly = process.argv.includes('--sidebar-scrollbar-only')
 const headlessImagesOnly = process.argv.includes('--headless-images')
 const rightClickPasteOnly = process.argv.includes('--right-click-paste')
 const dualTyping = process.argv.includes('--dual-typing')
@@ -1730,6 +1731,53 @@ async function verifyHeadlessMemory(browser, catalog) {
   }
 }
 
+async function verifySidebarScrollbar(browser, catalog) {
+  const page = await openScenario(browser, catalog)
+  try {
+    await page.evaluate(() => {
+      window.__AIO_SAVED_HISTORY__ = Array.from({ length: 7 }, (_, index) => ({
+        id: `gutter-task-${index}`, projectId: 'project-one', pluginId: 'codex', title: `Saved task ${index}`,
+        cwd: 'C:\\fixtures\\first', updatedAt: '2026-12-10T00:00:00.000Z',
+      }))
+      const scroll = document.querySelector('.sidebar__scroll')
+      const lastProject = [...scroll.querySelectorAll('.project-group')].at(-1)
+      scroll.style.maxHeight = `${Math.ceil(lastProject.getBoundingClientRect().bottom - scroll.getBoundingClientRect().top) + 16}px`
+    })
+    const scroll = page.locator('.sidebar__scroll')
+    const expand = scroll.locator('.project-row__collapse').first()
+    const geometry = () => scroll.evaluate((element) => {
+      const left = element.getBoundingClientRect().left
+      const relativeBounds = (selector) => {
+        const { x, width } = element.querySelector(selector).getBoundingClientRect()
+        return { x: x - left, width }
+      }
+      return {
+        overflowing: element.scrollHeight > element.clientHeight,
+        width: element.clientWidth,
+        heading: relativeBounds('.sidebar__section-heading'),
+        title: relativeBounds('.project-row__main span'),
+        add: relativeBounds('[data-testid="sidebar-add-project"]'),
+      }
+    })
+    const { overflowing: before, ...position } = await geometry()
+    assert.equal(before, false)
+    assert.equal(await scroll.evaluate((element) => getComputedStyle(element).scrollbarGutter), 'stable')
+    await expand.click()
+    await scroll.getByText('Saved task 0', { exact: true }).waitFor()
+    const { overflowing: expanded, ...expandedPosition } = await geometry()
+    assert.equal(expanded, true)
+    assert.deepEqual(expandedPosition, position)
+    await expand.click()
+    await scroll.getByText('Saved task 0', { exact: true }).waitFor({ state: 'hidden' })
+    const { overflowing: collapsed, ...collapsedPosition } = await geometry()
+    assert.equal(collapsed, false)
+    assert.deepEqual(collapsedPosition, position)
+    console.log('Project list horizontal positions stay fixed with and without vertical overflow.')
+  } finally {
+    await page.close()
+  }
+}
+
 async function verifyProjectHistoryLatency(browser, catalog) {
   const plugins = catalog.map((plugin) => ({ ...plugin, installed: true, enabled: true, ready: true }))
   const page = await openScenario(browser, plugins)
@@ -1899,6 +1947,8 @@ try {
 
   if (worktreeTrashOnly) {
     await verifyWorktreeTrash(browser, catalog)
+  } else if (sidebarScrollbarOnly) {
+    await verifySidebarScrollbar(browser, catalog)
   } else if (projectHistoryLatency) {
     await verifyProjectHistoryLatency(browser, catalog)
   } else if (headlessMemoryOnly) {
