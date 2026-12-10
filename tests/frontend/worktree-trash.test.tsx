@@ -41,7 +41,7 @@ it('groups worktrees by project and shows why skipped worktrees were retained', 
   try {
     await act(async () => root.render(<WorktreeTrash onClose={noop} onRestore={onRestore}
       projectNames={new Map([['alpha', 'Alpha'], ['beta', 'Beta']])} />))
-    const dialog = document.querySelector('[role="dialog"]')!
+    const dialog = document.querySelector('#workbench-worktree-trash')!
     const alpha = dialog.querySelector('section[aria-label="Alpha"]')!
     const beta = dialog.querySelector('section[aria-label="Beta"]')!
     expect(alpha.querySelectorAll('li')).toHaveLength(2)
@@ -80,7 +80,7 @@ it('keeps failed cleanup and restore actions retryable and disables cleanup when
   const root = createRoot(node)
   try {
     await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={onRestore} />))
-    const dialog = document.querySelector('[role="dialog"]')!
+    const dialog = document.querySelector('#workbench-worktree-trash')!
     const cleanup = button('Clean up all', dialog)
     const restore = button('Restore aio/retry', dialog)
     await act(async () => cleanup.click())

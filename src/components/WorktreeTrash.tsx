@@ -1,9 +1,9 @@
-import { ChevronDown, ChevronRight, Folder, FolderOpen } from 'lucide-react'
+import { ChevronDown, ChevronRight, Folder, FolderOpen, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import type { AgentWorktreeTrashClearResult, AgentWorktreeTrashEntry } from '@/types/api'
-import { Modal } from './ui'
+import { IconButton } from './ui'
 import './WorktreeTrash.css'
 
 interface WorktreeTrashProps {
@@ -87,11 +87,13 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
   const close = () => { if (!operation.current) onClose() }
 
   return (
-    <Modal title={t('worktreeTrash.title')} onClose={close} footer={
-      <button type="button" className="button button--danger" disabled={pending !== null || !entries.length} onClick={() => void clear()}>
-        {t(pending === 'clear' ? 'worktreeTrash.clearing' : 'worktreeTrash.clear')}
-      </button>
-    }>
+    <section id="workbench-worktree-trash" className="sidebar worktree-trash-panel" aria-label={t('worktreeTrash.title')} onKeyDown={(event) => {
+      if (event.key === 'Escape') { event.stopPropagation(); close() }
+    }}>
+      <header className="sidebar__titlebar worktree-trash-panel__heading">
+        <h2>{t('worktreeTrash.title')}</h2>
+        <IconButton label={t('common.close')} disabled={pending === 'clear' || pending === 'restore'} onClick={close}><X size={16} /></IconButton>
+      </header>
       <div className="worktree-trash">
         {error ? <p role="alert">{error}</p> : null}
         {result ? <p role="status">{t('worktreeTrash.result', { removed: result.removed.length, retained: result.retained.length })}</p> : null}
@@ -132,6 +134,11 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
           )
         })}
       </div>
-    </Modal>
+      <footer className="worktree-trash-panel__footer">
+        <button type="button" className="button button--danger" disabled={pending !== null || !entries.length} onClick={() => void clear()}>
+          {t(pending === 'clear' ? 'worktreeTrash.clearing' : 'worktreeTrash.clear')}
+        </button>
+      </footer>
+    </section>
   )
 }

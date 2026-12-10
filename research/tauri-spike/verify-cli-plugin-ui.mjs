@@ -1790,7 +1790,7 @@ async function verifyWorktreeTrash(browser, catalog) {
   const page = await openScenario(browser, plugins, undefined, true, { showFileChangesPopup: true })
   const sidebar = page.locator('.sidebar')
   const pane = page.locator('[data-workspace-pane="headless"]')
-  const dialog = page.getByRole('dialog', { name: 'Worktree recycle bin', exact: true })
+  const dialog = page.getByRole('region', { name: 'Worktree recycle bin', exact: true })
   const trashButton = page.locator('.sidebar-rail').getByRole('button', { name: 'Worktree recycle bin', exact: true })
   const clear = dialog.getByRole('button', { name: 'Clean up all', exact: true })
   const group = (name) => dialog.locator('section.project-group').filter({ has: page.getByRole('button', { name, exact: true }) })
@@ -1813,6 +1813,8 @@ async function verifyWorktreeTrash(browser, catalog) {
     assert.ok(trashPosition && gatewayPosition && gatewayPosition.y - trashPosition.y <= 40 && gatewayPosition.y > trashPosition.y)
     await trashButton.click()
     await dialog.waitFor()
+    const [rail, panel] = await Promise.all([page.locator('.sidebar-rail').boundingBox(), dialog.boundingBox()])
+    assert.ok(rail && panel && Math.abs(panel.x - rail.x - rail.width) < 2)
   }
   const createAndTrash = async (provider) => {
     await chooseHeadless(pane, provider)

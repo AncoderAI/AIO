@@ -1,6 +1,24 @@
 .worktree-trash {
-  max-height: min(60vh, 510px);
+  flex: 1;
+  min-height: 0;
   overflow: auto;
+  padding: 8px;
+}
+
+.worktree-trash-panel__heading, .worktree-trash-panel__footer {
+  padding-inline: 12px;
+}
+
+.worktree-trash-panel__heading {
+  justify-content: space-between;
+  border-bottom: var(--border-width) solid var(--border);
+}
+
+.worktree-trash-panel__heading h2 { font-size: 13px; margin: 0; }
+
+.worktree-trash-panel__footer {
+  padding-block: 10px;
+  border-top: var(--border-width) solid var(--border);
 }
 
 .worktree-trash > p {
