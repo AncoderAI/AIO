@@ -16,6 +16,7 @@ const dualOnly = process.argv.includes('--dual-only')
 const terminalTargetOnly = process.argv.includes('--terminal-target')
 const terminalEditOnly = process.argv.includes('--terminal-edit-mode')
 const headlessMemoryOnly = process.argv.includes('--headless-memory')
+const projectHistoryLatency = process.argv.includes('--project-history-latency')
 const headlessImagesOnly = process.argv.includes('--headless-images')
 const rightClickPasteOnly = process.argv.includes('--right-click-paste')
 const dualTyping = process.argv.includes('--dual-typing')
@@ -243,7 +244,11 @@ async function installBridge(page, fixture) {
           if (args[2] === 'More context for the active Bot') job.handledInputIds = [args[1]]
           return true
         }
-        case 'headless:list-sessions': return (window.__AIO_SAVED_HISTORY__ ?? []).filter(({ projectId }) => projectId === args[0])
+        case 'headless:list-sessions': {
+          if (state.projectHistoryDelay) await new Promise((resolve) => setTimeout(resolve, state.projectHistoryDelay))
+          state.lastProjectHistoryRead = args[0]
+          return (window.__AIO_SAVED_HISTORY__ ?? []).filter(({ projectId }) => projectId === args[0])
+        }
         case 'headless:read-session': return (window.__AIO_SAVED_HISTORY__ ?? []).find(({ projectId, id }) => projectId === args[0] && id === args[1]) ?? null
         case 'headless:cancel': {
           const job = state.jobs[args[0]]
@@ -1725,6 +1730,61 @@ async function verifyHeadlessMemory(browser, catalog) {
   }
 }
 
+async function verifyProjectHistoryLatency(browser, catalog) {
+  const plugins = catalog.map((plugin) => ({ ...plugin, installed: true, enabled: true, ready: true }))
+  const page = await openScenario(browser, plugins)
+  try {
+    await page.evaluate(() => {
+      window.__AIO_PLUGIN_TEST__.projectHistoryDelay = 70
+      window.__AIO_SAVED_HISTORY__ = ['project-one', 'project-two'].map((projectId) => ({
+        id: `history-${projectId}`, projectId, pluginId: 'codex', title: `Saved task for ${projectId}`,
+        cwd: `C:\\fixtures\\${projectId === 'project-one' ? 'first' : 'second'}`,
+        updatedAt: '2026-12-10T00:00:00.000Z',
+      }))
+    })
+    const results = {}
+    const sweptRow = page.locator('.project-group').filter({ has: page.getByRole('button', { name: 'Second project', exact: true }) }).locator('.project-row')
+    const sweptRequests = await sweptRow.evaluate(async (row) => {
+      const countReads = () => window.__AIO_PLUGIN_TEST__.calls.filter(({ channel }) => channel === 'headless:list-sessions').length
+      const initialReads = countReads()
+      row.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+      row.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      return countReads() - initialReads
+    })
+    assert.equal(sweptRequests, 0, 'A pointer passing over a project should not start a request')
+    for (const [projectId, name, prefetch] of [['project-two', 'Second project', false], ['project-one', 'First project', true]]) {
+      const group = page.locator('.project-group').filter({ has: page.getByRole('button', { name, exact: true }) })
+      if (prefetch) {
+        await group.locator('.project-row__main').hover()
+        await page.waitForFunction((expected) => window.__AIO_PLUGIN_TEST__.lastProjectHistoryRead === expected, projectId)
+      }
+      const measurement = await group.evaluate((element, sessionId) => new Promise((resolve) => {
+        let showedEmpty = false
+        let showedLoading = false
+        const started = performance.now()
+        element.querySelector('.project-row__collapse').click()
+        const inspect = () => {
+          const elapsed = performance.now() - started
+          showedEmpty ||= !!element.querySelector('.session-row--empty')
+          showedLoading ||= !!element.querySelector('.session-history-loading')
+          if (element.querySelector(`[data-headless-session-id="${sessionId}"]`) || elapsed > 1000) {
+            resolve({ elapsed, showedEmpty, showedLoading })
+          } else requestAnimationFrame(inspect)
+        }
+        requestAnimationFrame(inspect)
+      }), `history-${projectId}`)
+      assert.ok(measurement.elapsed < 200, `${name} took ${measurement.elapsed}ms`)
+      assert.equal(measurement.showedEmpty, false, `${name} briefly showed an empty history`)
+      if (prefetch) assert.equal(measurement.showedLoading, false, `${name} briefly showed a spinner`)
+      results[name] = Math.round(measurement.elapsed)
+    }
+    console.log('Project history click-to-visible (ms):', results)
+  } finally {
+    await page.close()
+  }
+}
+
 async function verifyWorktreeTrash(browser, catalog) {
   const plugins = catalog.map((entry) => ({ ...entry, installed: true, enabled: true, ready: true }))
   const page = await openScenario(browser, plugins, undefined, true, { showFileChangesPopup: true })
@@ -1837,6 +1897,8 @@ try {
 
   if (worktreeTrashOnly) {
     await verifyWorktreeTrash(browser, catalog)
+  } else if (projectHistoryLatency) {
+    await verifyProjectHistoryLatency(browser, catalog)
   } else if (headlessMemoryOnly) {
     await verifyHeadlessMemory(browser, catalog)
   } else if (rightClickPasteOnly) {

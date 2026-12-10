@@ -24,7 +24,7 @@ import {
   Trash2,
   WandSparkles,
 } from 'lucide-react'
-import { memo, useEffect, useMemo, useState, type CSSProperties, type ReactElement } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement } from 'react'
 import type { AppMeta, AppUpdateState, CodingCliPluginStatus, HarnessId, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalAgent, TerminalRestoreEntry, WorkspaceView } from '@/types/api'
 import { formatRelative } from '@/lib/data'
 import { HARNESS_PRODUCT_NAMES, HARNESS_SHORT_NAMES } from '@/lib/harness'
@@ -66,6 +66,8 @@ export interface SidebarProps {
   onUpdateAction?(): void | Promise<void>
   onSelectHarness?(harness: HarnessId): void
   onSelectProject(project: ProjectRecord): void
+  onWarmProjectHistory?(projectId: string): void
+  pendingHistoryProjectId?: string
   onCloseProjects?(projectIds: string[]): void
   onSelectSession(session: SessionRecord): void
   onManageCliPlugin?(pluginId: TerminalAgent): void
@@ -223,7 +225,9 @@ async function copySessionUuid(id: string): Promise<void> {
   if (!copied) throw new Error('Copy is unavailable')
 }
 
-function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, headlessSessions, activeHeadlessSessionId, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, sessionHistoryExpanded, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onCloseProjects, onSelectSession, onManageCliPlugin, onRestoreTerminal, onOpenHeadlessSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, headlessSessions, activeHeadlessSessionId, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, sessionHistoryExpanded, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onWarmProjectHistory, pendingHistoryProjectId, onCloseProjects, onSelectSession, onManageCliPlugin, onRestoreTerminal, onOpenHeadlessSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+  const warmTimer = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(warmTimer.current), [])
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -411,12 +415,20 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
           const displayedHeadless = projectHeadlessSessions.slice(0, sessionLimit)
           const nextSessionCount = Math.min(SIDEBAR_SESSION_LIMIT, projectSessions.length - displayedSessions.length)
             + Math.min(SIDEBAR_SESSION_LIMIT, projectHeadlessSessions.length - displayedHeadless.length)
+          const hasHistory = projectTerminalSessions.length + projectSessions.length + projectHeadlessSessions.length > 0
+          const historyPending = controlledHistory && (catalogLoading || pendingHistoryProjectId === project.id)
           const running = projectSessions.some((session) => session.status === 'running')
           const selected = selectedProjectIds.has(project.id)
           return (
             <div className="project-group" key={project.id} style={row.depth ? { marginLeft: `${row.depth * 14}px` } : undefined}>
               <div
                 className={`project-row${activeProjectId === project.id && activeView === 'session' ? ' is-selected' : ''}${selected ? ' is-multi-selected' : ''}`}
+                onPointerEnter={() => {
+                  window.clearTimeout(warmTimer.current)
+                  warmTimer.current = window.setTimeout(() => onWarmProjectHistory?.(project.id), 75)
+                }}
+                onPointerLeave={() => window.clearTimeout(warmTimer.current)}
+                onFocus={() => onWarmProjectHistory?.(project.id)}
                 onContextMenu={(event) => { event.preventDefault(); setProjectMenu(project.id) }}
               >
                 <button className="project-row__collapse" type="button" aria-expanded={!isCollapsed} aria-label={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} title={t(isCollapsed ? 'sidebar.project.expand' : 'sidebar.project.collapse', { name: project.name })} onClick={() => {
@@ -476,7 +488,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                       </div>
                     </div>
                   })}
-                  {controlledHistory && catalogLoading ? <div className="session-history-loading" role="status"><LoaderCircle className="spin" size={12}/>{t('sidebar.sessionHistory.loading')}</div> : null}
+                  {historyPending && !hasHistory ? <div className="session-history-loading" role="status"><LoaderCircle className="spin" size={12}/>{t('sidebar.sessionHistory.loading')}</div> : null}
                   {displayedHeadless.map((session) => {
                     const selected = session.id === activeHeadlessSessionId && activeView === 'session'
                     const provider = headlessAgentName(cliPluginsById, session)
@@ -521,7 +533,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                     ...current,
                     [project.id]: sessionLimit + SIDEBAR_SESSION_LIMIT,
                   }))}>{t('sidebar.sessionHistory.showMore', { count: nextSessionCount })}</button> : null}
-                  {!catalogLoading && projectTerminalSessions.length === 0 && projectSessions.length === 0 && projectHeadlessSessions.length === 0 ? <button type="button" title={t('sidebar.project.newSessionIn', { name: project.name })} className="session-row session-row--empty" onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={12} /> {t('sidebar.newSession')}</button> : null}
+                  {!catalogLoading && !historyPending && !hasHistory ? <button type="button" title={t('sidebar.project.newSessionIn', { name: project.name })} className="session-row session-row--empty" onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={12} /> {t('sidebar.newSession')}</button> : null}
                 </div>
               ) : null}
             </div>
@@ -611,6 +623,8 @@ export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps)
     && previous.updateState === next.updateState
     && previous.onUpdateAction === next.onUpdateAction
     && previous.onSelectHarness === next.onSelectHarness
+    && previous.onWarmProjectHistory === next.onWarmProjectHistory
+    && previous.pendingHistoryProjectId === next.pendingHistoryProjectId
     && previous.onSelectProject === next.onSelectProject
     && previous.onCloseProjects === next.onCloseProjects
     && previous.onSelectSession === next.onSelectSession
