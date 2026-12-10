@@ -1683,6 +1683,7 @@ export default function App() {
                   renderModelPicker={headlessModelPicker}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
+                  legacyUpdatedAt={activeSession?.updatedAt}
                   legacy={(visible, controls, codexModel, codexReasoningEffort) => <>
                     {workspace.activeSessionId ? ordinaryConversation(controls) : null}
                     <HeadlessBotWorkspace

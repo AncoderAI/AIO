@@ -2,8 +2,9 @@
 
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HeadlessWorkspaceTabs } from '../../src/components/HeadlessWorkspaceTabs'
+import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from '../../src/components/HeadlessWorkspaceOverview'
 import { I18nProvider } from '../../src/lib/i18n'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -17,6 +18,9 @@ interface SeedTab {
   provider: 'omp' | 'claude' | 'codex'
   ordinal: number
   branch: string
+  resume?: string
+  submitted?: boolean
+  lastActivityAt?: number
 }
 
 const sourceATab: SeedTab = {
@@ -25,7 +29,7 @@ const sourceATab: SeedTab = {
 }
 const sourceBTab: SeedTab = {
   id: 'source-b-tab', projectId: 'tree-b', cwd: '/repo/b', ownerProjectId: 'project-a',
-  sourceCwd: '/repo/b', provider: 'omp', ordinal: 2, branch: 'feature/b',
+  sourceCwd: '/repo/b', provider: 'omp', ordinal: 2, branch: 'feature/b', resume: 'resume-b',
 }
 const foreignTab: SeedTab = {
   id: 'foreign-tab', projectId: 'tree-c', cwd: '/repo/c', ownerProjectId: 'project-b',
@@ -55,23 +59,70 @@ describe('HeadlessWorkspaceTabs card overview', () => {
 
   afterEach(() => {
     act(() => root.unmount())
+    vi.useRealTimers()
+    vi.restoreAllMocks()
     container.remove()
     window.localStorage.clear()
     Reflect.deleteProperty(window, 'prime')
   })
 
-  async function render(cardsLayout = false) {
+  async function render(cardsLayout = false, legacyTitle: string | undefined = 'Chat') {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessWorkspaceTabs
           projectId="project-a"
           cwd="/repo/a"
           cardsLayout={cardsLayout}
-          legacyTitle="Chat"
+          legacyTitle={legacyTitle}
           legacy={() => null}
         />
       </I18nProvider>,
     ))
+  }
+
+  async function renderOverview(entries: HeadlessWorkspaceOverviewEntry[], locale = 'en') {
+    await act(async () => root.render(<HeadlessWorkspaceOverview entries={entries} locale={locale} visible />))
+  }
+
+  function pointer(target: Element, type: 'pointerover' | 'pointerout', pointerType = 'mouse') {
+    const event = new MouseEvent(type, { bubbles: true })
+    Object.defineProperty(event, 'pointerType', { value: pointerType })
+    target.dispatchEvent(event)
+  }
+
+  function historyBridge(readSession = vi.fn()) {
+    const listSessions = vi.fn().mockResolvedValue([{
+      id: 'coding:b', projectId: 'project-a', cwd: '/repo/b', pluginId: 'omp',
+      title: 'Restored OMP session', updatedAt: '2026-12-10T13:00:00.000Z', resume: 'resume-b',
+    }])
+    Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { listSessions, readSession } } })
+    return { listSessions, readSession }
+  }
+
+  function cardTitles() {
+    return [...container.querySelectorAll('.headless-workspace-card__title')].map((element) => element.textContent)
+  }
+
+  function seedActivityOrder() {
+    const tab = (id: string, provider: SeedTab['provider'], ordinal: number, lastActivityAt?: number): SeedTab => ({
+      id, provider, ordinal, lastActivityAt,
+      projectId: `tree-${id}`, cwd: `/repo/${id}`, ownerProjectId: 'project-a', sourceCwd: '/repo/a', branch: `feature/${id}`,
+    })
+    window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
+      version: 1,
+      scopes: {
+        'project-a\0/repo/a': {
+          activeId: 'unknown',
+          tabs: [
+            tab('unknown', 'claude', 1),
+            tab('tie-first', 'omp', 2, 200),
+            tab('newest', 'codex', 3, 300),
+            tab('tie-second', 'claude', 4, 200),
+            tab('oldest', 'omp', 5, 100),
+          ],
+        },
+      },
+    }))
   }
 
   it('keeps the bottom tab bar as the default layout', async () => {
@@ -88,6 +139,148 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     expect(container.querySelector('[aria-label="Open session: Claude Code 1"]')).not.toBeNull()
     expect(container.querySelector('[aria-label="Open session: OMP 2"]')).not.toBeNull()
     expect(container.querySelector('[aria-label="Open session: Codex 1"]')).toBeNull()
+  })
+
+  it('orders cards by newest activity and leaves unknown activity last', async () => {
+    seedActivityOrder()
+
+    await render(true, '')
+
+    expect(cardTitles()).toEqual(['Codex 3', 'OMP 2', 'Claude Code 4', 'OMP 5', 'Claude Code 1'])
+  })
+
+  it('keeps the activity order when switching to the list layout', async () => {
+    seedActivityOrder()
+    await render(true, '')
+    const gridOrder = cardTitles()
+
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="List"]')!.click())
+
+    expect(cardTitles()).toEqual(gridOrder)
+  })
+
+  it('keeps cards in place while the pointer is inside the card list', async () => {
+    const first = { id: 'first', title: 'First', onOpen: vi.fn() }
+    const second = { id: 'second', title: 'Second', onOpen: vi.fn() }
+    await renderOverview([first, second])
+    const items = container.querySelector('.headless-workspace-overview__items')!
+    act(() => pointer(items, 'pointerover'))
+
+    await renderOverview([second, { ...first, title: 'First updated' }])
+
+    expect(cardTitles()).toEqual(['First updated', 'Second'])
+    act(() => pointer(items, 'pointerout'))
+    expect(cardTitles()).toEqual(['Second', 'First updated'])
+  })
+
+  it('loads session timestamps for ordering without reading message pages', async () => {
+    const bridge = historyBridge()
+
+    await render(true, '')
+
+    await vi.waitFor(() => expect(bridge.listSessions).toHaveBeenCalledOnce())
+    expect(bridge.readSession).not.toHaveBeenCalled()
+    expect(cardTitles()).toEqual(['OMP 2', 'Claude Code 1'])
+  })
+
+  it('does not label an idle card as opened', async () => {
+    await renderOverview([{ id: 'idle', title: 'Idle task', agent: 'OMP', onOpen: vi.fn() }], 'zh-CN')
+
+    expect(container.querySelector('.headless-workspace-card')?.textContent).not.toContain('已打开')
+  })
+
+  it('describes a new unsent card as ready to send', async () => {
+    await renderOverview([{
+      id: 'new', title: 'New task', agent: 'Codex', unsent: true, onOpen: vi.fn(),
+    }])
+
+    expect(container.querySelector('.headless-workspace-card__status')?.textContent).toBe('Ready to send')
+  })
+
+  it('waits for a deliberate pointer hover before prefetching', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const onPrefetch = vi.fn()
+    await renderOverview([{ id: 'one', title: 'One', onOpen: vi.fn(), onPrefetch }])
+    const card = container.querySelector('.headless-workspace-card__open')!
+
+    act(() => pointer(card, 'pointerover'))
+    await vi.advanceTimersByTimeAsync(149)
+    expect(onPrefetch).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(onPrefetch).toHaveBeenCalledOnce()
+  })
+
+  it('cancels prefetch when the pointer only passes over a card', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const onPrefetch = vi.fn()
+    await renderOverview([{ id: 'one', title: 'One', onOpen: vi.fn(), onPrefetch }])
+    const card = container.querySelector('.headless-workspace-card__open')!
+
+    act(() => {
+      pointer(card, 'pointerover')
+      pointer(card, 'pointerout')
+    })
+    await vi.advanceTimersByTimeAsync(150)
+
+    expect(onPrefetch).not.toHaveBeenCalled()
+  })
+
+  it('prefetches immediately when keyboard focus reaches a card', async () => {
+    const onPrefetch = vi.fn()
+    await renderOverview([{ id: 'one', title: 'One', onOpen: vi.fn(), onPrefetch }])
+    const card = container.querySelector<HTMLButtonElement>('.headless-workspace-card__open')!
+    const matches = card.matches.bind(card)
+    vi.spyOn(card, 'matches').mockImplementation((selector) => selector === ':focus-visible' || matches(selector))
+
+    act(() => card.focus())
+
+    expect(onPrefetch).toHaveBeenCalledOnce()
+  })
+
+  it('reuses the latest-page prefetch when the card is clicked', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let resolveSession!: (session: object) => void
+    const readSession = vi.fn(() => new Promise((resolve) => { resolveSession = resolve }))
+    const bridge = historyBridge(readSession)
+    await render(true)
+    const card = container.querySelector<HTMLButtonElement>('[aria-label="Open session: OMP 2"]')!
+
+    act(() => pointer(card, 'pointerover'))
+    await vi.advanceTimersByTimeAsync(150)
+    await act(async () => Promise.resolve())
+    expect(bridge.readSession).toHaveBeenCalledWith('project-a', 'coding:b')
+
+    act(() => card.click())
+    expect(bridge.readSession).toHaveBeenCalledOnce()
+
+    await act(async () => resolveSession({
+      id: 'coding:b', projectId: 'project-a', cwd: '/repo/b', pluginId: 'omp',
+      title: 'Restored OMP session', updatedAt: '2026-12-10T13:00:00.000Z', resume: 'resume-b', messages: [],
+    }))
+    expect(bridge.listSessions).toHaveBeenCalledOnce()
+  })
+
+  it('retries a failed background prefetch when the card is opened', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const readSession = vi.fn()
+      .mockRejectedValueOnce(new Error('temporary read failure'))
+      .mockResolvedValueOnce({
+        id: 'coding:b', projectId: 'project-a', cwd: '/repo/b', pluginId: 'omp',
+        title: 'Restored OMP session', updatedAt: '2026-12-10T13:00:00.000Z', resume: 'resume-b', messages: [],
+      })
+    historyBridge(readSession)
+    await render(true)
+    const card = container.querySelector<HTMLButtonElement>('[aria-label="Open session: OMP 2"]')!
+
+    act(() => pointer(card, 'pointerover'))
+    await vi.advanceTimersByTimeAsync(150)
+    await act(async () => Promise.resolve())
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+
+    await act(async () => card.click())
+    await act(async () => Promise.resolve())
+    expect(readSession).toHaveBeenCalledTimes(2)
   })
 
   it('opens a session from another workspace scope and returns to the overview', async () => {

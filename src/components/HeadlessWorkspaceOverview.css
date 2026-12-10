@@ -106,7 +106,8 @@
 }
 .headless-workspace-card__status { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .headless-workspace-card__status::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-.headless-workspace-card__status[data-running] { color: var(--accent); }
+.headless-workspace-card__status[data-status='running'] { color: var(--accent); }
+.headless-workspace-card__status[data-status='unsent'] { color: var(--warning); }
 .headless-workspace-card__title {
   display: block;
   margin: 16px 25px 11px 0;

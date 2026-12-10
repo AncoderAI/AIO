@@ -1,7 +1,7 @@
 import { ArrowLeft, Bot, BrainCircuit, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
-import { HeadlessWorkspaceOverview } from './HeadlessWorkspaceOverview'
+import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from './HeadlessWorkspaceOverview'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { errorMessage, isNotGitRepository } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
@@ -9,7 +9,7 @@ import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
 import { useModelCatalog } from '@/hooks/useModelCatalog'
-import type { AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, MessageEnterAction, TerminalAgent } from '@/types/api'
+import type { AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, TerminalAgent } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
 interface HeadlessWorkspaceTab {
@@ -37,6 +37,7 @@ interface HeadlessWorkspaceTab {
   worktreeId?: string
   hydrationError?: string
   submitted?: boolean
+  lastActivityAt?: number
 }
 
 interface TabScope {
@@ -81,8 +82,23 @@ function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab |
     ...(storedText(tab.resume) ? { resume: storedText(tab.resume) } : {}),
     ...(storedText(tab.branch, 255) ? { branch: storedText(tab.branch, 255) } : {}),
     ...(storedText(tab.worktreeId, 256) ? { worktreeId: storedText(tab.worktreeId, 256) } : {}),
-    ...(tab.submitted === true ? { submitted: true } : {}),
+    ...(typeof tab.submitted === 'boolean' ? { submitted: tab.submitted } : {}),
+    ...(typeof tab.lastActivityAt === 'number' && Number.isFinite(tab.lastActivityAt)
+      && tab.lastActivityAt > 0 && tab.lastActivityAt <= 8.64e15 ? { lastActivityAt: tab.lastActivityAt } : {}),
   }
+}
+
+function activityTimestamp(value?: string): number | undefined {
+  const timestamp = Date.parse(value ?? '')
+  return timestamp > 0 ? timestamp : undefined
+}
+
+function tabActivityTime(tab: HeadlessWorkspaceTab): number | undefined {
+  return Math.max(tab.lastActivityAt ?? 0, activityTimestamp(tab.initialSession?.updatedAt) ?? 0) || undefined
+}
+
+function findHistorySession(summaries: HeadlessSessionSummary[], tab: HeadlessWorkspaceTab): HeadlessSessionSummary | undefined {
+  return summaries.find((item) => item.resume === tab.resume && item.pluginId === tab.provider && item.role === tab.role)
 }
 
 function snapshotTab(tab: HeadlessWorkspaceTab) {
@@ -92,7 +108,7 @@ function snapshotTab(tab: HeadlessWorkspaceTab) {
     companionProvider: tab.companionProvider, role: tab.role, botConversationId: tab.botConversationId,
     ordinal: tab.ordinal, codexModel: tab.codexModel, codexReasoningEffort: tab.codexReasoningEffort,
     grokBuildModel: tab.grokBuildModel, resume: tab.resume, branch: tab.branch,
-    worktreeId: tab.worktreeId, submitted: tab.submitted,
+    worktreeId: tab.worktreeId, submitted: tab.submitted, lastActivityAt: tabActivityTime(tab),
   }
 }
 
@@ -195,6 +211,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   cliPlugins?: CodingCliPluginStatus[]
   legacy(visible: boolean, controls: ReactNode, codexModel?: string, codexReasoningEffort?: string): ReactNode
   legacyTitle?: string
+  legacyUpdatedAt?: string
   cardsLayout?: boolean
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
   getModelRoute?(provider: HeadlessProvider): string | undefined
@@ -203,7 +220,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, cardsLayout = false, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, legacyUpdatedAt, cardsLayout = false, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -216,8 +233,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const [reconciledTrash, setReconciledTrash] = useState(() => !window.prime?.projects?.listTrashedAgentWorktrees)
   const backfilledTabs = useRef(new Set<string>())
   const backfillInFlight = useRef(new Set<string>())
-  const hydratedTabs = useRef(new Set<string>())
-  const hydratingTabs = useRef(new Set<string>())
+  const hydratingTabs = useRef(new Map<string, { foreground: boolean }>())
+  const pendingSessionLists = useRef(new Map<string, Promise<HeadlessSessionSummary[]>>())
+  const warmSessionList = useRef<{ projectId: string; summaries: HeadlessSessionSummary[]; expiresAt: number } | undefined>(undefined)
+  const [historyActivity, setHistoryActivity] = useState<{ projectId: string; times: Map<string, number> }>()
   const claimedTabs = useRef(new Set<string>())
   const grokCatalog = useModelCatalog('aio.grok-build.models.v1', grokBuildReady ? grokBuild.email ?? '' : undefined,
     () => window.prime?.grokBuild?.listModels?.() ?? Promise.resolve([]))
@@ -313,6 +332,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         ...(role === 'bot' ? { botConversationId: crypto.randomUUID() } : {}),
         ordinal,
         running: false,
+        submitted: false,
       }
       return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
@@ -342,6 +362,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         const hydrated: HeadlessWorkspaceTab = {
           ...existing,
           initialSession: session,
+          submitted: true,
           ...(existing.resume || !session.resume ? {} : { resume: session.resume }),
           ...(existing.botConversationId || !session.botConversationId ? {} : { botConversationId: session.botConversationId }),
           ...(!existing.worktreeId && worktreeId ? { worktreeId } : {}),
@@ -371,6 +392,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         ordinal: 0,
         running: false,
         initialSession: session,
+        submitted: true,
         resume: session.resume,
         ...(worktreeId ? { worktreeId } : {}),
       }
@@ -395,44 +417,88 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession, restoreWorktreeTab }), [openTab, showConversation, restoreSession, restoreWorktreeTab])
 
-  const hydrateTab = useCallback(async (key: string, tab: HeadlessWorkspaceTab) => {
+  const listProjectSessions = useCallback((ownerProjectId: string) => {
+    const existing = pendingSessionLists.current.get(ownerProjectId)
+    if (existing) return existing
+    const listSessions = window.prime?.headless?.listSessions
+    if (!listSessions) return undefined
+    const pending = listSessions(ownerProjectId).finally(() => pendingSessionLists.current.delete(ownerProjectId))
+    pendingSessionLists.current.set(ownerProjectId, pending)
+    return pending
+  }, [])
+
+  useEffect(() => {
+    if (!overviewVisible || !reconciledTrash || !projectId || historyActivity?.projectId === projectId) return
+    const missing = Object.entries(scopesRef.current).flatMap(([scope, stored]) => stored.tabs
+      .filter((tab) => tab.ownerProjectId === projectId && tab.resume && !tabActivityTime(tab))
+      .map((tab) => ({ scope, tab })))
+    if (!missing.length) return
+    let cancelled = false
+    void listProjectSessions(projectId)?.then((summaries) => {
+      if (cancelled) return
+      warmSessionList.current = { projectId, summaries, expiresAt: Date.now() + 15_000 }
+      const times = new Map<string, number>()
+      for (const { scope, tab } of missing) {
+        const timestamp = activityTimestamp(findHistorySession(summaries, tab)?.updatedAt)
+        if (timestamp !== undefined) times.set(runtimeTabKey(scope, tab.id), timestamp)
+      }
+      setHistoryActivity({ projectId, times })
+    }).catch(() => { /* History can still be read when a card opens. */ })
+    return () => { cancelled = true }
+  }, [historyActivity?.projectId, listProjectSessions, overviewVisible, projectId, reconciledTrash])
+
+  const hydrateTab = useCallback(async (key: string, tab: HeadlessWorkspaceTab, prefetch = false) => {
     if (!tab.resume || tab.initialSession || tab.running || tab.preparing || tab.preparationError || tab.hydrationError) return
     const runtimeKey = runtimeTabKey(key, tab.id)
-    if (hydratedTabs.current.has(runtimeKey) || hydratingTabs.current.has(runtimeKey)) return
-    const listSessions = window.prime?.headless?.listSessions
+    const pending = hydratingTabs.current.get(runtimeKey)
+    if (pending) {
+      if (!prefetch) pending.foreground = true
+      return
+    }
     const readSession = window.prime?.headless?.readSession
-    if (!listSessions || !readSession) return
-    hydratingTabs.current.add(runtimeKey)
+    if (!readSession) return
+    const request = { foreground: !prefetch }
+    hydratingTabs.current.set(runtimeKey, request)
+    const apply = (changes: Partial<HeadlessWorkspaceTab>) => {
+      setScopes((current) => {
+        const scope = current[key]
+        const latest = scope?.tabs.find((candidate) => candidate.id === tab.id)
+        // Discard a result if the tab closed, restored a session or started a new turn.
+        if (!scope || !latest || latest.initialSession || latest.running || latest.resume !== tab.resume
+          || latest.lastActivityAt !== tab.lastActivityAt || latest.projectId !== tab.projectId) return current
+        return { ...current, [key]: { ...scope, tabs: scope.tabs.map((candidate) => candidate === latest ? { ...candidate, ...changes } : candidate) } }
+      })
+    }
     try {
-      const summaries = await listSessions(tab.ownerProjectId)
-      const summary = summaries.find((item) => item.resume === tab.resume
-        && item.pluginId === tab.provider
-        && (item.role ?? undefined) === (tab.role ?? undefined))
-      // A missing summary or transcript is terminal for this tab; recording an
-      // error stops the effect from rescanning sessions on every scope change.
+      const cached = warmSessionList.current
+      let summary = cached?.projectId === tab.ownerProjectId && cached.expiresAt > Date.now()
+        ? findHistorySession(cached.summaries, tab) : undefined
       if (!summary) {
-        updateTab(key, tab.id, { hydrationError: locale === 'zh-CN' ? '未找到这次会话的记录' : 'This conversation is no longer available' })
+        const list = listProjectSessions(tab.ownerProjectId)
+        if (!list) return
+        summary = findHistorySession(await list, tab)
+      }
+      if (!summary) {
+        if (request.foreground) apply({ hydrationError: locale === 'zh-CN' ? '未找到这次会话的记录' : 'This conversation is no longer available' })
         return
       }
       const session = await readSession(tab.ownerProjectId, summary.id)
       if (!session) {
-        updateTab(key, tab.id, { hydrationError: locale === 'zh-CN' ? '这次会话的记录不可用' : 'This conversation is unavailable' })
+        if (request.foreground) apply({ hydrationError: locale === 'zh-CN' ? '这次会话的记录不可用' : 'This conversation is unavailable' })
         return
       }
-      hydratedTabs.current.add(runtimeKey)
-      updateTab(key, tab.id, {
+      apply({
         initialSession: session,
+        submitted: true,
         resume: session.resume ?? tab.resume,
         botConversationId: session.botConversationId ?? tab.botConversationId,
       })
     } catch (error) {
-      // Stop retrying on every render and let the tab show why its transcript
-      // is unavailable; the retry button clears the error for one attempt.
-      updateTab(key, tab.id, { hydrationError: errorMessage(error) })
+      if (request.foreground) apply({ hydrationError: errorMessage(error) })
     } finally {
       hydratingTabs.current.delete(runtimeKey)
     }
-  }, [locale, updateTab])
+  }, [listProjectSessions, locale])
 
   useEffect(() => {
     const list = window.prime?.projects?.listTrashedAgentWorktrees
@@ -529,11 +595,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }
 
   const setRunning = (scope: string, id: string, running: boolean, route?: string) => {
+    const changedAt = Date.now()
     setScopes((current) => {
       const existing = current[scope]
       if (!existing) return current
       return { ...current, [scope]: { ...existing, tabs: existing.tabs.map((tab) => tab.id === id
-        ? { ...tab, running, runningModelRoute: running ? route : undefined }
+        ? { ...tab, running, runningModelRoute: running ? route : undefined,
+          ...(tab.running && !running ? { lastActivityAt: changedAt } : {}),
+        }
         : tab) } }
     })
   }
@@ -748,25 +817,37 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   const projectTabs = cardsLayout && projectId ? allTabs.filter(({ tab }) => tab.ownerProjectId === projectId) : []
   const focusedTitle = selectedTab ? selectedTab.initialSession?.title || tabName(selectedTab) : legacyTitle ?? copy.conversation
+  const orderTimes = historyActivity?.projectId === projectId ? historyActivity?.times : undefined
+  const overviewEntries: HeadlessWorkspaceOverviewEntry[] = [
+    ...(legacyTitle ? [{ id: LEGACY_ID, title: legacyTitle, branch, cwd, lastActivityAt: activityTimestamp(legacyUpdatedAt), onOpen: () => select(LEGACY_ID) }] : []),
+    ...projectTabs.map(({ scope, tab }) => {
+      const id = runtimeTabKey(scope, tab.id)
+      return {
+        id,
+        title: tab.initialSession?.title || tabName(tab),
+        agent: tabName(tab),
+        branch: tab.branch ?? tab.sourceBranch,
+        cwd: tab.cwd,
+        running: tab.running,
+        unsent: tab.submitted === false,
+        lastActivityAt: tabActivityTime(tab) ?? orderTimes?.get(id),
+        onPrefetch: tab.resume && !tab.initialSession ? () => { void hydrateTab(scope, tab, true) } : undefined,
+        onOpen: () => {
+          select(tab.id, scope)
+          void hydrateTab(scope, tab)
+        },
+        onClose: () => { void close(scope, tab.id) },
+      }
+    }),
+  ]
+  overviewEntries.sort((left, right) => (right.lastActivityAt ?? 0) - (left.lastActivityAt ?? 0))
 
   return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs" data-cards-view={cardsLayout ? overviewVisible ? 'overview' : 'detail' : undefined}>
     {cardsLayout && <div className="headless-workspace-tabs__overview" hidden={!overviewVisible}><HeadlessWorkspaceOverview
       key={projectId}
       locale={locale}
       visible={overviewVisible}
-      entries={[
-        ...(legacyTitle ? [{ id: LEGACY_ID, title: legacyTitle, branch, cwd, onOpen: () => select(LEGACY_ID) }] : []),
-        ...projectTabs.map(({ scope, tab }) => ({
-          id: runtimeTabKey(scope, tab.id),
-          title: tab.initialSession?.title || tabName(tab),
-          agent: tabName(tab),
-          branch: tab.branch ?? tab.sourceBranch,
-          cwd: tab.cwd,
-          running: tab.running,
-          onOpen: () => select(tab.id, scope),
-          onClose: () => { void close(scope, tab.id) },
-        })),
-      ]}
+      entries={overviewEntries}
     /></div>}
     {cardsLayout && !overviewVisible && <header className="headless-workspace-tabs__detail">
       <button type="button" className="button button--compact" onClick={() => setDetail(undefined)}>
@@ -809,7 +890,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             else workspaceRefs.current.delete(key)
           }}
           tabId={tab.id}
-          onMessageAccepted={() => updateTab(scope, tab.id, { submitted: true })}
+          onMessageAccepted={() => updateTab(scope, tab.id, { submitted: true, lastActivityAt: Date.now() })}
           preparing={tab.preparing}
           preparationError={tab.preparationError}
           projectId={tab.preparing || tab.preparationError ? undefined : tab.projectId}
