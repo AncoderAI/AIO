@@ -495,9 +495,8 @@ async function recoverDisposedHeadlessWorktree(
   options: HeadlessStartOptions,
   projectId: string,
 ): Promise<void> {
-  if (options.pluginId === 'grok-build') return
   const cwd = resolve(options.cwd)
-  const descriptor = /^(omp|claude|codex|pi)(-bot)?-[0-9a-f]{8}$/.exec(basename(cwd))
+  const descriptor = /^(omp|claude|codex|grok-build|pi)(-bot)?-[0-9a-f]{8}$/.exec(basename(cwd))
   if (!descriptor || descriptor[1] !== options.pluginId || Boolean(descriptor[2]) !== (options.role === 'bot')) return
   if (await stat(cwd).then(() => true, () => false)) return
   const legacyRoot = resolve(context.appDataPath, 'session-worktrees')
@@ -1559,9 +1558,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       .finally(() => { worktreeRetryActive = false })
   }, 30_000)
   worktreeRetryTimer.unref()
-  // A tab that closes while its turn is still running leaves a durable close
-  // intent on the record. Finish those removals here instead of losing them
-  // when the renderer's one-shot request returns while the project is busy.
+    // Finish durable close requests after a busy turn or a partial Git removal.
   let disposalActive = false
   const disposalTimer = setInterval(() => {
     if (disposalActive || context.shuttingDown) return
@@ -1590,8 +1587,6 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
           await store.update((state) => {
             state.projects = state.projects.filter((project) => project.id !== record.projectId)
           })
-        } else {
-          await agentWorktrees.clearDispose(record.id, record.disposeRequestedAt)
         }
       }
     })().catch((error) => diagnostic(`[workbench-service] dispose closed worktrees: ${errorMessage(error)}`))

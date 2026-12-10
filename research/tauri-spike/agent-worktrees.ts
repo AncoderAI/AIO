@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readFile, realpath, rename, rmdir, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 import type {
@@ -17,7 +17,12 @@ import { projectWorktreeDirectory } from './project-worktree-directory'
 
 interface AgentWorktreeState {
   version: 1
-  worktrees: AgentWorktreeRecord[]
+  worktrees: StoredAgentWorktreeRecord[]
+}
+
+interface StoredAgentWorktreeRecord extends AgentWorktreeRecord {
+  /** Commit verified as safe to discard before a potentially partial Git removal. */
+  disposeCommit?: string
 }
 
 interface AgentWorktreeManagerOptions {
@@ -42,16 +47,16 @@ export interface AgentWorktreeRecoveryInput {
 }
 const emptyState = (): AgentWorktreeState => ({ version: 1, worktrees: [] })
 const validAgent = (value: unknown): value is AgentWorktreeCreateOptions['agent'] => (
-  value === 'omp' || value === 'claude' || value === 'codex' || value === 'pi'
+  value === 'omp' || value === 'claude' || value === 'codex' || value === 'grok-build' || value === 'pi'
 )
 
 export function isAgentWorktreeInput(input: unknown): input is AgentWorktreeCreateOptions {
   return isRecord(input) && (input.kind === 'terminal' || input.kind === 'headless') && validAgent(input.agent)
     && (input.role === undefined || input.role === 'bot')
-    && (input.agent !== 'pi' || input.kind === 'headless')
+    && (input.kind === 'headless' || (input.agent !== 'pi' && input.agent !== 'grok-build'))
 }
 
-function parseRecord(value: unknown): AgentWorktreeRecord | undefined {
+function parseRecord(value: unknown): StoredAgentWorktreeRecord | undefined {
   if (!isRecord(value) || !isAgentWorktreeInput(value)
     || typeof value.id !== 'string'
     || typeof value.ownerProjectId !== 'string'
@@ -83,6 +88,8 @@ function parseRecord(value: unknown): AgentWorktreeRecord | undefined {
     released: value.released === true,
     disposeRequestedAt: typeof value.disposeRequestedAt === 'string' && Number.isFinite(Date.parse(value.disposeRequestedAt))
       ? value.disposeRequestedAt : undefined,
+    disposeCommit: typeof value.disposeCommit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.disposeCommit)
+      ? value.disposeCommit : undefined,
     automation: parseAutomation(value.automation),
   }
 }
@@ -125,7 +132,7 @@ export class AgentWorktreeManager {
     this.loaded ??= readFile(this.options.statePath, 'utf8').then((text) => {
       const value: unknown = JSON.parse(text)
       if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.worktrees)) return
-      this.state = { version: 1, worktrees: value.worktrees.map(parseRecord).filter((item): item is AgentWorktreeRecord => Boolean(item)) }
+      this.state = { version: 1, worktrees: value.worktrees.map(parseRecord).filter((item): item is StoredAgentWorktreeRecord => Boolean(item)) }
     }, (error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error
     })
@@ -340,27 +347,67 @@ export class AgentWorktreeManager {
     const record = this.state.worktrees.find((item) => item.id === id && item.ownerProjectId === owner.ownerProjectId)
     if (!record || this.discarding.has(record.projectId)) return false
     if (expectedDispose !== undefined && record.disposeRequestedAt !== expectedDispose) return false
+    let requestedAt = record.disposeRequestedAt
+    const keepWorktree = async () => {
+      if (requestedAt) await this.clearDispose(id, requestedAt)
+      return false
+    }
     this.discarding.add(record.projectId)
     try {
       const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
       const ref = `refs/heads/${record.branch}`
       if (record.released) {
         const branch = await runProcess('git', ['rev-parse', '--verify', `${ref}^{commit}`], { ...options, cwd: owner.cwd })
-        if (branch.code === 0 && branch.stdout.trim() !== record.baseCommit) return false
+        if (branch.code === 0 && branch.stdout.trim() !== record.baseCommit) return keepWorktree()
         if (branch.code === 0) await runProcess('git', ['update-ref', '-d', ref, record.baseCommit], { ...options, cwd: owner.cwd })
         this.state.worktrees = this.state.worktrees.filter((item) => item.id !== id)
         await this.persist()
         return true
       }
-      const linked = (await listGitWorktrees(owner.cwd)).find((tree) => resolve(tree.path) === resolve(record.cwd))
-      if (!linked || linked.branch !== record.branch) return false
-      if (linked.head !== record.baseCommit && !await this.mergedInto(owner.cwd, record, linked.head)) return false
-      const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { ...options, cwd: record.cwd })
-      if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout) return false
-      if (expectedDispose !== undefined && this.state.worktrees.find((item) => item.id === id)?.disposeRequestedAt !== expectedDispose) return false
-      const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', record.cwd], { ...options, cwd: owner.cwd })
-      if (removed.code !== 0 || removed.timedOut) return false
-      await runProcess('git', ['update-ref', '-d', ref, linked.head], { ...options, cwd: owner.cwd })
+      const worktrees = await listGitWorktrees(owner.cwd)
+      const linked = worktrees.find((tree) => relative(tree.path, record.cwd) === '')
+      let commit = record.disposeCommit
+      if (linked) {
+        if (linked.branch !== record.branch || (commit && linked.head !== commit)) return keepWorktree()
+        if (linked.head !== record.baseCommit && !await this.mergedInto(owner.cwd, record, linked.head)) return keepWorktree()
+        const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'], { ...options, cwd: record.cwd })
+        if (status.stdout) return keepWorktree()
+        if (status.code !== 0 || status.outputExceeded || status.timedOut || record.disposeRequestedAt !== requestedAt) return false
+        // Windows Git can unlink the worktree before reporting a directory-in-use error.
+        // Persist the verified commit and close intent before crossing that boundary.
+        if (!requestedAt || !commit) {
+          requestedAt ??= new Date().toISOString()
+          record.disposeRequestedAt = requestedAt
+          record.disposeCommit = linked.head
+          record.updatedAt = new Date().toISOString()
+          await this.persist()
+        }
+        if (record.disposeRequestedAt !== requestedAt) return false
+        commit = linked.head
+        const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', record.cwd], { ...options, cwd: owner.cwd })
+        if (removed.code !== 0 || removed.timedOut) return false
+      } else {
+        if (!requestedAt || !commit || worktrees.some((tree) => tree.branch === record.branch)) return keepWorktree()
+        // An unlinked directory can have been reused. Remove only an empty,
+        // non-redirected directory and leave all files and links intact.
+        try {
+          const entry = await lstat(record.cwd)
+          if (!entry.isDirectory() || entry.isSymbolicLink() || relative(await realpath(record.cwd), record.cwd) !== '') return keepWorktree()
+          if (record.disposeRequestedAt !== requestedAt) return false
+          await rmdir(record.cwd)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code === 'ENOTEMPTY' || code === 'EEXIST') return keepWorktree()
+          if (code !== 'ENOENT') return false
+        }
+      }
+      if (record.disposeRequestedAt !== requestedAt) return false
+      const removedRef = await runProcess('git', ['update-ref', '-d', ref, commit], { ...options, cwd: owner.cwd })
+      if (removedRef.code !== 0 || removedRef.timedOut) {
+        const currentRef = await runProcess('git', ['rev-parse', '--verify', '--quiet', ref], { ...options, cwd: owner.cwd })
+        if (currentRef.timedOut || (currentRef.code !== 0 && currentRef.code !== 1) || currentRef.stdout.trim() === commit) return false
+        // The ref is already gone or moved beyond this close request's authority.
+      }
       this.state.worktrees = this.state.worktrees.filter((item) => item.id !== id)
       await this.persist()
       return true
@@ -452,6 +499,7 @@ export class AgentWorktreeManager {
     const record = this.state.worktrees.find((item) => item.id === id)
     if (!record?.disposeRequestedAt || (requestedAt && record.disposeRequestedAt !== requestedAt)) return
     record.disposeRequestedAt = undefined
+    record.disposeCommit = undefined
     record.updatedAt = new Date().toISOString()
     await this.persist()
   }

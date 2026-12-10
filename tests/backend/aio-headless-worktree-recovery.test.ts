@@ -1,11 +1,12 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentWorktreeRecord } from '../../src/types/api'
 import { HeadlessWorktreeRecovery } from '../../research/tauri-spike/headless-worktree-recovery'
@@ -249,6 +250,20 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 })
 `
 
+const fakeGrokWorker = String.raw`
+const { appendFileSync } = require('node:fs')
+process.on('message', ({ id, method, turn }) => {
+  if (method === 'status') return process.send({ id, event: 'result', value: { status: 'logged-in' } })
+  if (method === 'close') return process.send({ id, event: 'result', value: true }, () => process.disconnect())
+  if (method !== 'run') return
+  appendFileSync(process.env.AIO_TEST_CWD_FILE, turn.cwd + '\n')
+  const nativeId = turn.nativeId ?? 'thread-1'
+  const text = turn.nativeId ? 'RESUMED:' + nativeId : 'STARTED'
+  process.send({ id, event: 'native', value: nativeId })
+  process.send({ id, event: 'result', value: { nativeId, text, finalText: text } })
+})
+`
+
 async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ cwd?: string; status: string; text: string; error?: string; resume?: string }> {
   const deadline = Date.now() + 30_000
   while (Date.now() < deadline) {
@@ -260,7 +275,54 @@ async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ cwd?
 }
 
 describe('headless worktree process recovery', () => {
-  it('recreates a discarded worktree in place when a restored tab resumes its session', async () => {
+  it.skipIf(process.platform !== 'win32')('finishes a closed Bot worktree after Windows releases its directory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-headless-close-'))
+    roots.push(root)
+    const source = join(root, 'source')
+    const profile = join(root, 'profile')
+    await mkdir(source)
+    await git(source, 'init', '-q')
+    await git(source, 'commit', '--allow-empty', '-qm', 'initial')
+    const servicePath = await buildService(root)
+    const service = new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    let holder: ChildProcessWithoutNullStreams | undefined
+    async function stopHolder() {
+      if (!holder || holder.exitCode !== null || holder.signalCode !== null) return
+      const exited = once(holder, 'exit')
+      holder.kill()
+      await exited
+    }
+    try {
+      const project = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', source)
+      const worktree = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', project.primaryFolder, {
+        kind: 'headless', agent: 'claude', role: 'bot',
+      })
+      holder = spawn(process.execPath, ['-e', "process.stdout.write('ready');setInterval(() => {}, 1000)"], {
+        cwd: worktree.cwd, windowsHide: true,
+      })
+      await once(holder.stdout, 'data')
+      expect(await service.request<boolean>('projects:discard-agent-worktree', project.primaryFolder, worktree.id)).toBe(false)
+      await expect(stat(worktree.cwd)).resolves.toBeDefined()
+      expect(await service.request<AgentWorktreeRecord[]>('projects:list-agent-worktrees', source, false)).toMatchObject([
+        { id: worktree.id, disposeRequestedAt: expect.any(String) },
+      ])
+
+      await stopHolder()
+      await vi.waitFor(async () => {
+        expect(await service.request<AgentWorktreeRecord[]>('projects:list-agent-worktrees', source, false)).toEqual([])
+        expect((await service.request<{ id: string }[]>('projects:list')).map((entry) => entry.id)).toEqual([project.id])
+      }, { timeout: 15_000, interval: 200 })
+      await expect(stat(worktree.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect((await git(source, 'branch', '--list', worktree.branch)).stdout.trim()).toBe('')
+    } finally {
+      await stopHolder()
+      await service.close().catch(() => undefined)
+    }
+  }, 45_000)
+
+  it.each(['codex', 'grok-build'] as const)('recreates a discarded %s worktree in place when its tab resumes', async (agent) => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-worktree-process-'))
     roots.push(root)
     const source = join(root, 'source')
@@ -272,7 +334,13 @@ describe('headless worktree process recovery', () => {
     await git(source, 'add', '.')
     await git(source, 'commit', '-qm', 'initial')
     const servicePath = await buildService(root)
-    await configureCodex(profile)
+    if (agent === 'codex') {
+      await configureCodex(profile)
+    } else {
+      const runtime = join(dirname(servicePath), 'grok-build-runtime')
+      await mkdir(runtime)
+      await writeFile(join(runtime, 'grok-build-worker.cjs'), fakeGrokWorker)
+    }
     const cwdLog = join(root, 'cwd.log')
     const service = new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
       stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
@@ -281,11 +349,11 @@ describe('headless worktree process recovery', () => {
     try {
       const project = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', source)
       const worktree = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', project.primaryFolder, {
-        kind: 'headless', agent: 'codex', role: 'bot',
+        kind: 'headless', agent, role: 'bot',
       })
-      expect(worktree.cwd.startsWith(join(root, 'source.worktrees'))).toBe(true)
+      expect(dirname(await realpath(worktree.cwd))).toBe(await realpath(join(root, 'source.worktrees')))
       const first = await service.request<{ id: string }>('headless:start', {
-        pluginId: 'codex', projectId: worktree.projectId, cwd: worktree.cwd,
+        pluginId: agent, projectId: worktree.projectId, cwd: worktree.cwd,
         prompt: 'FIRST TURN', role: 'bot', botConversationId: 'recovery-conversation',
       })
       const firstResult = await waitForJob(service, first.id)
@@ -305,13 +373,13 @@ describe('headless worktree process recovery', () => {
       // project's identity, hide it from the project list and delete its record
       // when the worktree is later discarded.
       await expect(service.request('headless:start', {
-        pluginId: 'codex', projectId: project.id, cwd: worktree.cwd,
+        pluginId: agent, projectId: project.id, cwd: worktree.cwd,
         prompt: 'STOLEN IDENTITY', role: 'bot',
       })).rejects.toThrow('identity is already in use')
       expect((await service.request<{ id: string }[]>('projects:list')).map((entry) => entry.id)).toEqual([project.id])
 
       const resumed = await service.request<{ id: string }>('headless:start', {
-        pluginId: 'codex', projectId: worktree.projectId, cwd: worktree.cwd,
+        pluginId: agent, projectId: worktree.projectId, cwd: worktree.cwd,
         prompt: 'SECOND TURN', resume: firstResult.resume, role: 'bot', botConversationId: 'recovery-conversation',
         worktreeId: worktree.id,
       })
@@ -325,7 +393,7 @@ describe('headless worktree process recovery', () => {
         expect.objectContaining({
           id: worktree.id,
           projectId: worktree.projectId, ownerProjectId: project.id, cwd: worktree.cwd,
-          branch: worktree.branch, kind: 'headless', agent: 'codex', role: 'bot', status: 'ready',
+          branch: worktree.branch, kind: 'headless', agent, role: 'bot', status: 'ready',
         }),
       ])
     } finally {

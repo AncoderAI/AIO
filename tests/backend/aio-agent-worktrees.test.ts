@@ -1,14 +1,15 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import type { GitFileChange, GitStatus, ProjectRecord } from '../../src/types/api'
-import { AgentWorktreeManager } from '../../research/tauri-spike/agent-worktrees'
 import { createGitWorktree } from '../../electron/main/git'
+import { AgentWorktreeManager } from '../../research/tauri-spike/agent-worktrees'
 import { projectWorktreeDirectory } from '../../research/tauri-spike/project-worktree-directory'
+import type { GitFileChange, GitStatus, ProjectRecord } from '../../src/types/api'
 
 const run = promisify(execFile)
 const roots: string[] = []
@@ -339,6 +340,82 @@ describe('AgentWorktreeManager', () => {
     await reloaded.clearDispose(record.id, requestedAt)
     expect((await reloaded.findByProjectId(record.projectId))?.disposeRequestedAt).toBeUndefined()
     expect(await reloaded.requestDispose('missing')).toBe(false)
+  }, 30_000)
+
+  it.skipIf(process.platform !== 'win32')('retries partially removed clean worktrees for every headless Agent and role', async () => {
+    const agents = ['omp', 'claude', 'codex', 'grok-build', 'pi'] as const
+    const roles = [undefined, 'bot'] as const
+
+    for (const agent of agents) {
+      for (const role of roles) {
+        const { root, cwd } = await repository()
+        const profile = `${agent}-${role ?? 'ordinary'}`
+        const manager = managerFor(root, profile)
+        const record = await manager.create(cwd, { kind: 'headless', agent, role })
+        const holder = spawn(process.execPath, ['-e', "process.stdout.write('ready'); setInterval(() => {}, 1000)"], {
+          cwd: record.cwd,
+          stdio: ['ignore', 'pipe', 'ignore'],
+          windowsHide: true,
+        })
+        try {
+          await once(holder.stdout!, 'data')
+          expect(await manager.discardClean(cwd, record.id)).toBe(false)
+          const pending = await manager.findByProjectId(record.projectId)
+          expect(pending?.disposeRequestedAt).toBeTruthy()
+          expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout).not.toContain(record.branch)
+          await expect(stat(record.cwd)).resolves.toBeDefined()
+
+          const stopped = once(holder, 'exit')
+          holder.kill()
+          await stopped
+
+          const reloaded = managerFor(root, profile)
+          expect(await reloaded.discardClean(cwd, record.id, pending!.disposeRequestedAt)).toBe(true)
+          await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+          expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toBe('')
+          expect(await reloaded.findByProjectId(record.projectId)).toBeUndefined()
+        } finally {
+          if (holder.exitCode === null && holder.signalCode === null) {
+            const stopped = once(holder, 'exit')
+            holder.kill()
+            await stopped
+          }
+        }
+      }
+    }
+  }, 60_000)
+
+  it.skipIf(process.platform !== 'win32')('preserves an unlinked worktree directory that gains files before disposal retries', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude', role: 'bot' })
+    const holder = spawn(process.execPath, ['-e', "process.stdout.write('ready'); setInterval(() => {}, 1000)"], {
+      cwd: record.cwd,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+    try {
+      await once(holder.stdout!, 'data')
+      expect(await manager.discardClean(cwd, record.id)).toBe(false)
+      const pending = await manager.findByProjectId(record.projectId)
+      expect(pending?.disposeRequestedAt).toBeTruthy()
+      const stopped = once(holder, 'exit')
+      holder.kill()
+      await stopped
+      await writeFile(join(record.cwd, 'appeared-after-close.txt'), 'keep\n')
+
+      const reloaded = managerFor(root)
+      expect(await reloaded.discardClean(cwd, record.id, pending!.disposeRequestedAt)).toBe(false)
+      expect(await readFile(join(record.cwd, 'appeared-after-close.txt'), 'utf8')).toBe('keep\n')
+      expect((await reloaded.findByProjectId(record.projectId))?.disposeRequestedAt).toBeUndefined()
+      expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toContain(record.branch)
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) {
+        const stopped = once(holder, 'exit')
+        holder.kill()
+        await stopped
+      }
+    }
   }, 30_000)
 
   it('rolls back its generated worktree and branch when project authorization fails', async () => {

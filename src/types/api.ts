@@ -454,7 +454,7 @@ export interface AgentWorktreeAutomationStatus {
 
 export interface AgentWorktreeCreateOptions {
   kind: AgentWorktreeKind
-  agent: CodingCliPluginId
+  agent: HeadlessProvider
   role?: 'bot'
 }
 
@@ -468,7 +468,7 @@ export interface AgentWorktreeRecord {
   baseCommit: string
   targetBranch?: string
   kind: AgentWorktreeKind
-  agent: CodingCliPluginId
+  agent: HeadlessProvider
   role?: 'bot'
   status: AgentWorktreeStatus
   createdAt: string
@@ -477,7 +477,7 @@ export interface AgentWorktreeRecord {
   changeCount: number
   error?: string
   released?: boolean
-  /** Set when a closed tab asked for disposal while the worktree was busy. */
+  /** Durable close request while the worktree is busy or disposal is incomplete. */
   disposeRequestedAt?: string
   automation?: AgentWorktreeAutomationStatus
   recovery?: { phase: 'running' | 'interrupted'; error?: string }

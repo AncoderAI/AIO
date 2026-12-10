@@ -152,7 +152,7 @@ function persistScopes(scopes: Record<string, TabScope>): void {
 interface TabPreparation {
   scope: string
   root: string
-  provider: Exclude<HeadlessProvider, 'grok-build'>
+  provider: HeadlessProvider
   role?: 'bot'
   generation: number
   submitted: boolean
@@ -268,7 +268,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     // Tab ids also scope persisted pending input. A random id prevents a new
     // tab from inheriting a stale queue left by an earlier AIO run.
     const id = crypto.randomUUID()
-    const preparing = !nonGitProject && provider !== 'grok-build'
+    const preparing = !nonGitProject
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const activeTab = scope.tabs.find((candidate) => candidate.id === scope.activeId)
@@ -326,8 +326,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       // A disposed worktree's history is stamped with the owner project id.
       // Reusing it for the recreated worktree would duplicate the owner's
       // identity, so the host gets a fresh id to register the worktree under.
-      const disposedWorktree = !worktreeId && session.projectId === ownerProjectId
-        && /[\\/](?:omp|claude|codex|pi)(?:-bot)?-[0-9a-f]{8}$/.test(session.cwd)
+      const disposedWorktree = !worktreeId && session.projectId === ownerProjectId && session.cwd !== projectCwd
+        && /[\\/](?:omp|claude|codex|grok-build|pi)(?:-bot)?-[0-9a-f]{8}$/.test(session.cwd)
       const tab: HeadlessWorkspaceTab = {
         id: `history-${session.id}`,
         projectId: disposedWorktree ? crypto.randomUUID() : session.projectId,

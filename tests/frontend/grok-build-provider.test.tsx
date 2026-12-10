@@ -25,7 +25,17 @@ describe('Grok Build in AIO', () => {
       return { status: 'waiting', enabled: true }
     })
     const openExternal = vi.fn(async () => true)
-    const createAgentWorktree = vi.fn()
+    let created = 0
+    const createAgentWorktree = vi.fn(async () => {
+      created += 1
+      return {
+        id: `grok-tree-${created}`,
+        projectId: `grok-project-${created}`,
+        cwd: `C:\\repo.worktrees\\grok-build-${created}`,
+        branch: `aio/session/grok-build-${created}`,
+      }
+    })
+    const discardAgentWorktree = vi.fn(async () => true)
     const listModels = vi.fn(async () => [{ id: 'model-a', displayName: 'Fixture A' }, { id: 'model-b', displayName: 'Fixture B' }])
     const run = vi.fn(async () => ({
       id: 'job', cancel: async () => true,
@@ -33,7 +43,10 @@ describe('Grok Build in AIO', () => {
     }))
     Object.defineProperty(window, 'prime', {
       configurable: true,
-      value: { grokBuild: { status, login, listModels }, headless: { run }, app: { openExternal }, projects: { createAgentWorktree } },
+      value: {
+        grokBuild: { status, login, listModels }, headless: { run }, app: { openExternal },
+        projects: { createAgentWorktree, discardAgentWorktree },
+      },
     })
     const container = document.body.appendChild(document.createElement('div'))
     const root = createRoot(container)
@@ -68,11 +81,14 @@ describe('Grok Build in AIO', () => {
       expect(menuItem()?.disabled).toBe(false)
       await act(async () => { menuItem()!.click() })
       expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain('Grok Build Bot')
+      await vi.waitFor(() => expect(container.querySelector('[data-role="bot"]')?.getAttribute('data-worktree-id')).toBe('grok-tree-1'))
+      expect(createAgentWorktree).toHaveBeenLastCalledWith('C:\\repo', { kind: 'headless', agent: 'grok-build', role: 'bot' })
       await click('[data-testid="headless-new-runtime"] button')
       expect(menuItem()?.disabled).toBe(false)
       await act(async () => { menuItem()!.click() })
       expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain('Grok Build')
-      expect(createAgentWorktree).not.toHaveBeenCalled()
+      await vi.waitFor(() => expect(container.querySelector('[data-role="ordinary"]')?.getAttribute('data-worktree-id')).toBe('grok-tree-2'))
+      expect(createAgentWorktree).toHaveBeenLastCalledWith('C:\\repo', { kind: 'headless', agent: 'grok-build', role: undefined })
       expect(listModels).not.toHaveBeenCalled()
 
       const activePage = '[data-headless-tab]:not([hidden])'
@@ -92,7 +108,10 @@ describe('Grok Build in AIO', () => {
         input.dispatchEvent(new Event('input', { bubbles: true }))
       })
       await act(async () => input.form!.requestSubmit())
-      expect(run).toHaveBeenCalledWith(expect.objectContaining({ pluginId: 'grok-build', model: 'model-a' }), expect.any(Function))
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({
+        pluginId: 'grok-build', projectId: 'grok-project-2', cwd: 'C:\\repo.worktrees\\grok-build-2',
+        worktreeId: 'grok-tree-2', model: 'model-a',
+      }), expect.any(Function))
       await click('[role="tab"][aria-label^="Grok Build Bot"]')
       expect(container.querySelector(picker)?.textContent).toContain('AIO default model')
       await click(picker)
@@ -101,6 +120,8 @@ describe('Grok Build in AIO', () => {
       await click('[role="tab"][aria-label^="Grok Build 1"]')
       expect(container.querySelector(picker)?.textContent).toContain('Fixture A')
       expect(listModels).toHaveBeenCalledOnce()
+      await click('[data-role="bot"] .headless-workspace-tab__close')
+      await vi.waitFor(() => expect(discardAgentWorktree).toHaveBeenCalledExactlyOnceWith('C:\\repo', 'grok-tree-1'))
 
       // Simulate reopening the workspace with a stale cache and a pending SDK refresh.
       const cachedAt = Date.now()
@@ -120,6 +141,9 @@ describe('Grok Build in AIO', () => {
       expect(performance.now() - openedAt).toBeLessThan(400)
       await act(async () => completeRefresh([{ id: 'new-model', displayName: 'Updated model' }]))
       expect(container.querySelector('[role="menu"]')?.textContent).toContain('Updated model')
+      await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+      await click('[data-worktree-id="grok-tree-3"] .headless-workspace-tab__close')
+      await vi.waitFor(() => expect(discardAgentWorktree).toHaveBeenLastCalledWith('C:\\repo', 'grok-tree-3'))
     } finally {
       vi.restoreAllMocks()
       await act(async () => root.unmount())
