@@ -76,6 +76,18 @@ describe('AppearanceSettings', () => {
     expect(update).toHaveBeenCalledWith({ interfaceFontScale: 115 })
   })
 
+  it('keeps the current headless tab layout by default and enables tiled cards', () => {
+    const update = vi.fn()
+    act(() => root.render(<AppearanceSettings settings={DEFAULT_SETTINGS} onUpdate={update} />))
+
+    const toggle = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      .find((input) => input.closest('label')?.textContent?.includes('Tiled card layout'))!
+    expect(DEFAULT_SETTINGS.headlessWorkspaceCards).toBe(false)
+    expect(toggle.checked).toBe(false)
+    act(() => toggle.click())
+    expect(update).toHaveBeenCalledWith({ headlessWorkspaceCards: true })
+  })
+
   it('renders Simplified Chinese, translates accessibility text, and persists a locale override', () => {
     const update = vi.fn()
     act(() => root.render(

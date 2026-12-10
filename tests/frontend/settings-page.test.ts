@@ -157,6 +157,7 @@ describe('settings field ownership', () => {
       browserAskForDownloads: 'browser',
       terminalShell: 'terminal',
       reduceMotion: 'appearance',
+      headlessWorkspaceCards: 'appearance',
       showReasoningSummaries: 'agent',
       showToolCalls: 'agent',
       messageEnterAction: 'agent',

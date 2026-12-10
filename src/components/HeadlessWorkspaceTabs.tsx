@@ -1,6 +1,7 @@
-import { Bot, BrainCircuit, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
+import { ArrowLeft, Bot, BrainCircuit, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
+import { HeadlessWorkspaceOverview } from './HeadlessWorkspaceOverview'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { errorMessage, isNotGitRepository } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
@@ -194,6 +195,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   cliPlugins?: CodingCliPluginStatus[]
   legacy(visible: boolean, controls: ReactNode, codexModel?: string, codexReasoningEffort?: string): ReactNode
   legacyTitle?: string
+  cardsLayout?: boolean
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
   getModelRoute?(provider: HeadlessProvider): string | undefined
   resolveModelRoute?(provider: HeadlessProvider, fallback?: string): Promise<string | undefined>
@@ -201,7 +203,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, cardsLayout = false, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -226,6 +228,19 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const activeTabRef = useRef<HTMLButtonElement>(null)
   const currentScope = scopeKey(projectId, cwd)
   const visibleScope = reconciledTrash && currentScope ? scopes[currentScope] ?? { tabs: [], activeId: LEGACY_ID } : { tabs: [], activeId: LEGACY_ID }
+  const [detail, setDetail] = useState<{ projectId: string; scope: string }>()
+  const showDetail = useCallback((ownerProjectId: string, scope: string) => {
+    if (cardsLayout) setDetail({ projectId: ownerProjectId, scope })
+  }, [cardsLayout])
+  useEffect(() => { if (!cardsLayout) setDetail(undefined) }, [cardsLayout])
+  const detailScope = detail && projectId === detail.projectId ? detail.scope : undefined
+  const panelScope = cardsLayout ? detailScope : currentScope
+  const panel = reconciledTrash && panelScope ? scopes[panelScope] : undefined
+  const panelId = panelScope ? panel?.activeId ?? LEGACY_ID : undefined
+  const selectedTab = panel?.tabs.find((tab) => tab.id === panelId)
+  const legacyFocused = cardsLayout && panelId === LEGACY_ID && panelScope === currentScope
+  const overviewVisible = cardsLayout && !legacyFocused && !selectedTab
+  const legacyVisible = cardsLayout ? legacyFocused || overviewVisible : visibleScope.activeId === LEGACY_ID
   const copy = locale === 'zh-CN' ? {
     conversation: '对话', ordinary: '新建无头任务', bot: '新建无头 Bot', close: '关闭 {name}', cancelClose: '取消任务并关闭 {name}', unavailable: '不可用', running: '正在运行',
   } : {
@@ -301,18 +316,20 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       }
       return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
+    showDetail(projectId, key)
     if (preparing) {
       const entry: TabPreparation = { scope: key, root: cwd, provider, role, generation: 0 }
       preparations.current.set(runtimeTabKey(key, id), entry)
       entry.pending = prepareTab(id, entry)
     }
-  }, [branch, cwd, defaultProvider, grokBuildReady, nonGitProject, prepareTab, projectId])
+  }, [branch, cwd, defaultProvider, grokBuildReady, nonGitProject, prepareTab, projectId, showDetail])
 
   const showConversation = useCallback((targetProjectId = projectId, targetCwd = cwd) => {
     const targetScope = scopeKey(targetProjectId, targetCwd)
-    if (!targetScope) return
+    if (!targetScope || !targetProjectId) return
     setScopes((current) => ({ ...current, [targetScope]: { ...(current[targetScope] ?? { tabs: [] }), activeId: LEGACY_ID } }))
-  }, [cwd, projectId])
+    showDetail(targetProjectId, targetScope)
+  }, [cwd, projectId, showDetail])
 
   const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string) => {
     const key = scopeKey(ownerProjectId, projectCwd)!
@@ -359,7 +376,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       }
       return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab], activeId: tab.id } }
     })
-  }, [defaultProvider])
+    showDetail(ownerProjectId, key)
+  }, [defaultProvider, showDetail])
 
   const restoreWorktreeTab = useCallback((snapshot: AgentWorktreeTrashTab, projectCwd: string) => {
     const tab = parseStoredTab(snapshot, snapshot.ordinal)
@@ -372,7 +390,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     persistScopes(next)
     scopesRef.current = next
     setScopes(next)
-  }, [])
+    showDetail(tab.ownerProjectId, key)
+  }, [showDetail])
 
   useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession, restoreWorktreeTab }), [openTab, showConversation, restoreSession, restoreWorktreeTab])
 
@@ -437,11 +456,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }, [onError])
 
   useEffect(() => {
-    if (!currentScope) return
-    const tab = visibleScope.tabs.find((candidate) => candidate.id === visibleScope.activeId)
-    if (!tab) return
-    void hydrateTab(currentScope, tab)
-  }, [currentScope, visibleScope.activeId, visibleScope.tabs, hydrateTab])
+    if (panelScope && selectedTab) void hydrateTab(panelScope, selectedTab)
+  }, [panelScope, selectedTab, hydrateTab])
 
   useEffect(() => {
     const list = window.prime?.projects?.listAgentWorktrees
@@ -506,9 +522,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     }
   }, [scopes, reconciledTrash])
   useEffect(() => { if (reconciledTrash) persistScopes(scopes) }, [scopes, reconciledTrash])
-  const select = (id: string) => {
-    if (!currentScope) return
-    setScopes((current) => ({ ...current, [currentScope]: { ...(current[currentScope] ?? { tabs: [] }), activeId: id } }))
+  const select = (id: string, scope = currentScope) => {
+    if (!scope || !projectId) return
+    setScopes((current) => ({ ...current, [scope]: { ...(current[scope] ?? { tabs: [] }), activeId: id } }))
+    showDetail(projectId, scope)
   }
 
   const setRunning = (scope: string, id: string, running: boolean, route?: string) => {
@@ -606,8 +623,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   useLayoutEffect(() => {
     activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-  }, [currentScope, visibleScope.activeId, visibleScope.tabs.length])
-  const selectedTab = visibleScope.tabs.find((tab) => tab.id === visibleScope.activeId)
+  }, [cardsLayout, currentScope, visibleScope.activeId, visibleScope.tabs.length])
   const activeHistoryId = selectedTab?.initialSession?.id
   useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
 
@@ -730,8 +746,36 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     </div>
   }
 
-  return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs">
-    {legacyTitle || visibleScope.tabs.length ? <header className="headless-workspace-tabs__bar">
+  const projectTabs = cardsLayout && projectId ? allTabs.filter(({ tab }) => tab.ownerProjectId === projectId) : []
+  const focusedTitle = selectedTab ? selectedTab.initialSession?.title || tabName(selectedTab) : legacyTitle ?? copy.conversation
+
+  return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs" data-cards-view={cardsLayout ? overviewVisible ? 'overview' : 'detail' : undefined}>
+    {cardsLayout && <div className="headless-workspace-tabs__overview" hidden={!overviewVisible}><HeadlessWorkspaceOverview
+      key={projectId}
+      locale={locale}
+      visible={overviewVisible}
+      entries={[
+        ...(legacyTitle ? [{ id: LEGACY_ID, title: legacyTitle, branch, cwd, onOpen: () => select(LEGACY_ID) }] : []),
+        ...projectTabs.map(({ scope, tab }) => ({
+          id: runtimeTabKey(scope, tab.id),
+          title: tab.initialSession?.title || tabName(tab),
+          agent: tabName(tab),
+          branch: tab.branch ?? tab.sourceBranch,
+          cwd: tab.cwd,
+          running: tab.running,
+          onOpen: () => select(tab.id, scope),
+          onClose: () => { void close(scope, tab.id) },
+        })),
+      ]}
+    /></div>}
+    {cardsLayout && !overviewVisible && <header className="headless-workspace-tabs__detail">
+      <button type="button" className="button button--compact" onClick={() => setDetail(undefined)}>
+        <ArrowLeft size={14} aria-hidden="true" />
+        {locale === 'zh-CN' ? '返回会话总览' : 'Back to sessions'}
+      </button>
+      <strong title={focusedTitle}>{focusedTitle}</strong>
+    </header>}
+    {!cardsLayout && (legacyTitle || visibleScope.tabs.length) ? <header className="headless-workspace-tabs__bar">
       <div className="headless-workspace-tabs__list" role="tablist" aria-label={copy.conversation}>
         {legacyTitle ? <div className={visibleScope.activeId === LEGACY_ID ? 'headless-workspace-tab is-active' : 'headless-workspace-tab'}>
           <button ref={visibleScope.activeId === LEGACY_ID ? activeTabRef : undefined} type="button" role="tab" aria-selected={visibleScope.activeId === LEGACY_ID} onClick={() => select(LEGACY_ID)}>{legacyTitle}</button>
@@ -744,8 +788,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       </div>
     </header> : null}
     <div className="headless-workspace-tabs__pages">
-      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={visibleScope.activeId !== LEGACY_ID}>{legacy(visibleScope.activeId === LEGACY_ID, creationMenus(), visibleScope.codexModel, visibleScope.codexReasoningEffort)}</div>
-      {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} hidden={scope !== currentScope || visibleScope.activeId !== tab.id} key={`${scope}:${tab.id}`}>
+      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={!legacyVisible}>{legacy(legacyVisible, creationMenus(), visibleScope.codexModel, visibleScope.codexReasoningEffort)}</div>
+      {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} hidden={scope !== panelScope || panelId !== tab.id} key={runtimeTabKey(scope, tab.id)}>
         {tab.preparationError && <button className="button button--compact" type="button" onClick={() => {
           const entry = preparations.current.get(runtimeTabKey(scope, tab.id))
           if (!entry) return
@@ -795,7 +839,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           available={!optionDisabled(tab.provider)}
           unavailableDetail={unavailableDetail(tab.provider)}
           messageEnterAction={messageEnterAction}
-          visible={scope === currentScope && visibleScope.activeId === tab.id}
+          visible={scope === panelScope && panelId === tab.id}
           onRunningChange={(running, route) => setRunning(scope, tab.id, running, route)}
           onOpenFileLink={onOpenFileLink}
         />

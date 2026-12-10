@@ -42,6 +42,7 @@ export class SettingsService {
       terminalOpen: (value) => requireBoolean(value, 'terminalOpen'),
       browserAskForDownloads: (value) => requireBoolean(value, 'browserAskForDownloads'),
       reduceMotion: (value) => requireBoolean(value, 'reduceMotion'),
+      headlessWorkspaceCards: (value) => requireBoolean(value, 'headlessWorkspaceCards'),
       showReasoningSummaries: (value) => requireBoolean(value, 'showReasoningSummaries'),
       showToolCalls: (value) => requireBoolean(value, 'showToolCalls'),
       telemetry: (value) => requireBoolean(value, 'telemetry'),

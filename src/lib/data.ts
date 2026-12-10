@@ -31,6 +31,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   browserAskForDownloads: true,
   terminalShell: '/bin/zsh',
   reduceMotion: false,
+  headlessWorkspaceCards: false,
   showReasoningSummaries: true,
   showToolCalls: true,
   messageEnterAction: 'queue',

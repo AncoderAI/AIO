@@ -90,6 +90,10 @@ export function AppearanceSettings({ settings, onUpdate }: SettingsSectionProps)
         </div>
       </section>
       <section className="settings-group">
+        <h2>{t('appearance.headless.title')}</h2>
+        <SettingsToggle checked={settings.headlessWorkspaceCards} onChange={(headlessWorkspaceCards) => { void onUpdate({ headlessWorkspaceCards }) }} label={t('appearance.headless.cards')} description={t('appearance.headless.description')} />
+      </section>
+      <section className="settings-group">
         <h2>{t('appearance.motion.title')}</h2>
         <SettingsToggle checked={settings.reduceMotion} onChange={(reduceMotion) => { void onUpdate({ reduceMotion }) }} label={t('appearance.motion.reduce')} description={t('appearance.motion.description')} />
       </section>

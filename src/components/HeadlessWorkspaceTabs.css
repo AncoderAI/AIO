@@ -17,3 +17,28 @@
 .headless-workspace-tabs__page :is(.headless-bot-workspace__messages, .conversation-body) { grid-row: 1; }
 .headless-workspace-tabs__page .headless-bot-workspace__queue { grid-row: 2; }
 .headless-workspace-tabs__page :is(.headless-bot-workspace__composer, .conversation-bottom-dock) { grid-row: 4; }
+.headless-workspace-tabs[data-cards-view="detail"] { grid-template-rows: auto minmax(0, 1fr) auto auto auto; }
+.headless-workspace-tabs[data-cards-view="detail"] > .headless-workspace-tabs__pages { grid-row: 2 / -1; }
+.headless-workspace-tabs__overview {
+  grid-area: 1 / 1;
+  z-index: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  background: var(--canvas);
+}
+.headless-workspace-tabs__overview[hidden] { display: none; }
+.headless-workspace-tabs[data-cards-view="overview"] .headless-workspace-tabs__page :is(.headless-bot-workspace__messages, .conversation-body) {
+  visibility: hidden;
+}
+.headless-workspace-tabs__detail {
+  grid-area: 1 / 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 12px;
+  border-bottom: var(--border-width) solid var(--terminal-border);
+}
+.headless-workspace-tabs__detail > button { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.headless-workspace-tabs__detail > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

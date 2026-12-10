@@ -29,6 +29,7 @@ export const SETTINGS_FIELD_SECTIONS = {
   browserAskForDownloads: 'browser',
   terminalShell: 'terminal',
   reduceMotion: 'appearance',
+  headlessWorkspaceCards: 'appearance',
   showReasoningSummaries: 'agent',
   showToolCalls: 'agent',
   messageEnterAction: 'agent',

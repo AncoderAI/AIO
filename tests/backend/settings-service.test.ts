@@ -34,6 +34,7 @@ describe('SettingsService.update', () => {
       browserAskForDownloads: false,
       terminalShell: '/bin/zsh',
       reduceMotion: true,
+      headlessWorkspaceCards: true,
       showReasoningSummaries: false,
       showToolCalls: false,
       messageEnterAction: 'steer',
@@ -55,7 +56,7 @@ describe('SettingsService.update', () => {
     expect(next).toMatchObject({
       theme: 'dark', locale: 'zh-CN', interfaceFontScale: 105, sidebarOpen: false, inspectorOpen: true, showFileChangesPopup: false, keepRunningInBackground: true, launchAtLogin: true, terminalOpen: true,
       defaultInspectorTab: 'changes', browserHome: 'https://example.test/',
-      browserAskForDownloads: false, terminalShell: '/bin/zsh', reduceMotion: true,
+      browserAskForDownloads: false, terminalShell: '/bin/zsh', reduceMotion: true, headlessWorkspaceCards: true,
       showReasoningSummaries: false, showToolCalls: false, messageEnterAction: 'steer',
       runtimePaths: { omp: '/opt/omp' }, enabledHarnesses: ['omp'],
       telemetry: false, askUserEnabled: false, ompDisabledProviders: ['anthropic'],

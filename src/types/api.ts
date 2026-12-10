@@ -822,6 +822,8 @@ export interface AppSettings {
   browserAskForDownloads: boolean
   terminalShell: string
   reduceMotion: boolean
+  /** Show all headless workspace conversations in a project as a tiled overview. */
+  headlessWorkspaceCards: boolean
   showReasoningSummaries: boolean
   showToolCalls: boolean
   messageEnterAction: MessageEnterAction
