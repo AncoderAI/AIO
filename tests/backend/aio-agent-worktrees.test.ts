@@ -425,4 +425,4 @@ describe('AgentWorktreeManager recovery', () => {
       repositoryPath: join(root, 'gone'), branch: 'aio/session/codex-bot-abcdef12', agent: 'codex', role: 'bot',
     })).rejects.toThrow(`Could not recreate the disposed session worktree at ${cwd}`)
   }, 30_000)
- })
+})

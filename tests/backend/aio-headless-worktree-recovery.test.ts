@@ -300,6 +300,16 @@ describe('headless worktree process recovery', () => {
       await expect(stat(worktree.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
       expect(await service.request<AgentWorktreeRecord[]>('projects:list-agent-worktrees', source, false)).toEqual([])
 
+      // A history entry for a disposed worktree is stamped with the source
+      // project id. Recovering under that id would duplicate the source
+      // project's identity, hide it from the project list and delete its record
+      // when the worktree is later discarded.
+      await expect(service.request('headless:start', {
+        pluginId: 'codex', projectId: project.id, cwd: worktree.cwd,
+        prompt: 'STOLEN IDENTITY', role: 'bot',
+      })).rejects.toThrow('identity is already in use')
+      expect((await service.request<{ id: string }[]>('projects:list')).map((entry) => entry.id)).toEqual([project.id])
+
       const resumed = await service.request<{ id: string }>('headless:start', {
         pluginId: 'codex', projectId: worktree.projectId, cwd: worktree.cwd,
         prompt: 'SECOND TURN', resume: firstResult.resume, role: 'bot', botConversationId: 'recovery-conversation',

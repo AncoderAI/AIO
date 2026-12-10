@@ -394,6 +394,15 @@ async function addSelectedProject(context: ServiceContext, pathValue: unknown, p
   const captured = await captureFolder(pathValue)
   const now = new Date().toISOString()
   const project = await context.store.update((state): PersistedProject => {
+    if (id !== undefined) {
+      // A recovered worktree must never take over the id of another project:
+      // listing and disposal key on that id, so a duplicate could hide and then
+      // delete the source repository's project record.
+      const identity = state.projects.find((candidate) => candidate.id === id
+        && resolve(candidate.path) !== captured.path
+        && !candidate.folders.some((folder) => resolve(folder) === captured.path))
+      if (identity) throw new Error('The session worktree project identity is already in use')
+    }
     const existing = state.projects.find((candidate) => candidate.harness === 'omp'
       && (resolve(candidate.path) === captured.path || candidate.folders.some((folder) => resolve(folder) === captured.path)))
     if (existing) {

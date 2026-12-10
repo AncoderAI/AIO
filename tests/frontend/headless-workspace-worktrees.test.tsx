@@ -609,3 +609,68 @@ it('carries the worktree id when opening a previous session', async () => {
     Reflect.deleteProperty(window, 'prime')
   }
 })
+
+it('keeps persisted history tabs unnumbered after a restart', async () => {
+  window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
+    version: 1,
+    scopes: {
+      'source\0/source': {
+        activeId: 'history-a',
+        tabs: [
+          {
+            id: 'history-a', projectId: 'source', cwd: '/source', ownerProjectId: 'source',
+            sourceCwd: '/source', provider: 'claude', resume: 'resume-a', ordinal: 0,
+          },
+          {
+            id: 'tab-b', projectId: 'source', cwd: '/source', ownerProjectId: 'source',
+            sourceCwd: '/source', provider: 'claude', resume: 'resume-b', ordinal: 1,
+          },
+        ],
+      },
+    },
+  }))
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    const labels = [...container.querySelectorAll('[role="tab"]')].map((tab) => tab.getAttribute('aria-label'))
+    expect(labels).toEqual(['Claude Code', 'Claude Code 1'])
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('registers a disposed worktree history tab under a fresh project identity', async () => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
+  Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    await act(async () => ref.current?.restoreSession({
+      id: 'session-2', projectId: 'source', cwd: '/source/FAA.worktrees/omp-bot-af1496dc',
+      pluginId: 'omp', title: 'Disposed worktree', updatedAt: new Date().toISOString(), messages: [], resume: 'resume-2',
+    }, '/source', 'source'))
+    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')
+    if (!input) throw new Error('The restored tab has no prompt input')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'resume the task')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => input.form?.requestSubmit())
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+    expect(run.mock.calls[0][0]).toMatchObject({ cwd: '/source/FAA.worktrees/omp-bot-af1496dc', pluginId: 'omp' })
+    expect(run.mock.calls[0][0].projectId).not.toBe('source')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})

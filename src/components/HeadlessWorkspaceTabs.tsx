@@ -65,7 +65,9 @@ function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab |
   const sourceCwd = storedText(tab.sourceCwd)
   const provider = isHeadlessProvider(tab.provider) ? tab.provider : undefined
   if (!id || !projectId || !cwd || !ownerProjectId || !sourceCwd || !provider) return undefined
-  const storedOrdinal = typeof tab.ordinal === 'number' && Number.isSafeInteger(tab.ordinal) && tab.ordinal > 0 ? tab.ordinal : ordinal
+  // History tabs persist ordinal 0 and must stay unnumbered after a restart;
+  // fall back to the stored position only when the field is missing.
+  const storedOrdinal = typeof tab.ordinal === 'number' && Number.isSafeInteger(tab.ordinal) && tab.ordinal >= 0 ? tab.ordinal : ordinal
   return {
     id, projectId, cwd, ownerProjectId, sourceCwd, provider, ordinal: storedOrdinal, running: false,
     ...(tab.role === 'bot' ? { role: 'bot' as const } : {}),
@@ -311,9 +313,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           tabs: scope.tabs.map((tab) => tab.id === existing.id ? hydrated : tab),
         } }
       }
+      // A disposed worktree's history is stamped with the owner project id.
+      // Reusing it for the recreated worktree would duplicate the owner's
+      // identity, so the host gets a fresh id to register the worktree under.
+      const disposedWorktree = !worktreeId && session.projectId === ownerProjectId
+        && /[\\/](?:omp|claude|codex|pi)(?:-bot)?-[0-9a-f]{8}$/.test(session.cwd)
       const tab: HeadlessWorkspaceTab = {
         id: `history-${session.id}`,
-        projectId: session.projectId,
+        projectId: disposedWorktree ? crypto.randomUUID() : session.projectId,
         cwd: session.cwd,
         ownerProjectId,
         sourceCwd: projectCwd,
@@ -344,9 +351,17 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       const summary = summaries.find((item) => item.resume === tab.resume
         && item.pluginId === tab.provider
         && (item.role ?? undefined) === (tab.role ?? undefined))
-      if (!summary) return
+      // A missing summary or transcript is terminal for this tab; recording an
+      // error stops the effect from rescanning sessions on every scope change.
+      if (!summary) {
+        updateTab(key, tab.id, { hydrationError: locale === 'zh-CN' ? '未找到这次会话的记录' : 'This conversation is no longer available' })
+        return
+      }
       const session = await readSession(tab.ownerProjectId, summary.id)
-      if (!session) return
+      if (!session) {
+        updateTab(key, tab.id, { hydrationError: locale === 'zh-CN' ? '这次会话的记录不可用' : 'This conversation is unavailable' })
+        return
+      }
       hydratedTabs.current.add(tab.id)
       updateTab(key, tab.id, {
         initialSession: session,
@@ -360,7 +375,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     } finally {
       hydratingTabs.current.delete(tab.id)
     }
-  }, [updateTab])
+  }, [locale, updateTab])
 
   useEffect(() => {
     if (!currentScope) return
