@@ -6,7 +6,7 @@
 
 ## English
 
-AIO's design philosophy is **All in One, 0 Friction**. The goal is to use any AI coding agent, personal agent, or LLM on any device, from desktop to mobile, without friction. The current desktop app is built with Tauri for a small memory footprint. It can run OMP, Claude Code, Codex, PI, and Grok Build. Across all projects, automatic headless dispatch can scale beyond 32 concurrent tasks based on CPU and available memory, up to 10,000. Open a repository to chat with agents, use terminals, review Git changes, and manage models from the same window.
+AIO's design philosophy is **All in One, 0 Friction**. The goal is to use any AI coding agent, personal agent, or LLM on any device, from desktop to mobile, without friction. The current desktop app is built with Tauri for a small memory footprint. It can run OMP, Claude Code, Codex, PI, and Grok Build. AIO includes an LLM gateway that connects models through their APIs and can switch between models automatically.
 
 ### What you can do
 
@@ -87,7 +87,7 @@ Use the Tauri build instructions to stage the bundled Node runtime and build the
 
 ## 简体中文
 
-AIO 设计理念是 **All in One, 0 Friction**，在任何端（PC端、移动端），调用任何 AI coding Agent、任何 Personal agent、使用任何 LLM，消除任何摩擦。当前桌面版基于 Tauri，以低内存占用为设计目标，可以调用 OMP、Claude Code、Codex、PI 和 Grok Build，并通过兼容 API 接入模型。所有项目共享无头任务并发额度，当运行和排队任务合计超过 32 个时，自动调度根据 CPU 和可用内存决定是否提高并发，上限为 10,000。打开仓库后，可以在同一个窗口里与智能体对话、操作终端、查看 Git 变更和管理模型。
+AIO 设计理念是 **All in One, 0 Friction**，在任何端（PC端、移动端），调用任何 AI coding Agent、任何 Personal agent、使用任何 LLM，消除任何摩擦。当前桌面版基于 Tauri，以低内存占用为设计目标，可以调用 OMP、Claude Code、Codex、PI 和 Grok Build。AIO提供LLM网关，可将任何LLM API 接入模型，该网关支持智能切换LLM。
 
 ### 主要功能
 
@@ -98,7 +98,7 @@ AIO 设计理念是 **All in One, 0 Friction**，在任何端（PC端、移动�
   <tbody>
     <tr><th scope="row" align="left">项目与会话</th><td>同时打开和分类多个项目，搜索项目与会话，独立展开多个项目的历史列表。可以恢复已保存的会话，蓝点显示正在运行的 Agent，项目行可直接打开对应目录。</td></tr>
     <tr><th scope="row" align="left">Bot 工作区</th><td>发送消息、使用支持图像的 Agent 上传图片附件，查看流式回复与工具活动，并在当前回合执行时排队追加消息。默认使用平铺卡片，最近活动的会话排在前面，可切换为纵向列表。</td></tr>
-    <tr><th scope="row" align="left">终端工作区</th><td>多个 CLI 标签可与Bot 工作区并排使用。支持直接输入或通过底部输入框提交。底部输入框等待就绪时可以取消，确认尚未发送时可以重试，状态不明时先检查终端。支持的终端会话可从历史恢复。</td></tr>
+    <tr><th scope="row" align="left">终端工作区</th><td>多个 CLI 标签可与 Bot 工作区并排使用。支持直接输入或通过底部输入框提交。底部输入框等待就绪时可以取消，确认尚未发送时可以重试，状态不明时先检查终端。支持的终端会话可从历史恢复。</td></tr>
     <tr><th scope="row" align="left">Agent 插件</th><td>独立管理 OMP、Claude Code、Codex、PI 和 Grok Build。可以查看插件就绪状态并重新检测 CLI，已就绪的插件按支持范围提供模型和 Bot 选项。</td></tr>
     <tr><th scope="row" align="left">Bot 派工</th><td>向 Bot 描述目标和验收条件。Bot 可以并行派发命名任务，为每项任务选择可用模型或网关路由，汇总进度并继续已有 Agent 会话。使用网关路由的 Agent 可在任务执行期间自动切换模型。 <a href="assets/aio-skills/aio-bot/SKILL.md">Bot 操作说明</a></td></tr>
     <tr><th scope="row" align="left">Git 审阅</th><td>查看项目状态、文件差异、提交图和提交之间的对比。在工作台中暂存、取消暂存、还原和提交改动。</td></tr>
@@ -137,7 +137,7 @@ AIO 设计理念是 **All in One, 0 Friction**，在任何端（PC端、移动�
 1. 从发布页选择 Windows x64 安装版或便携版。macOS 用户根据芯片选择 Apple Silicon 的 arm64 或 Intel 的 x64。Windows 需要 WebView2 Runtime。发布页提供 SHA-256 校验清单。 [GitHub Releases](https://github.com/AncoderAI/AIO/releases)
 2. 在「项目」中打开仓库目录。Windows 安装版还支持从资源管理器右键菜单选择 **Open with AIO**。
 3. 在「插件」页启用所需 Agent。需要厂商 CLI 的插件，请先安装并登录对应 CLI，然后通过「重新检测」确认可用。
-4. 在Bot 工作区或终端工作区选择 Agent 并发送任务。需要跨 Agent 协作时，选择支持的 Bot 并说明目标和验收条件。 [Bot 命令与进度汇报](assets/aio-skills/aio-bot/SKILL.md)
+4. 在 Bot 工作区或终端工作区选择 Agent 并发送任务。需要跨 Agent 协作时，选择支持的 Bot 并说明目标和验收条件。 [Bot 命令与进度汇报](assets/aio-skills/aio-bot/SKILL.md)
 5. 项目侧栏默认展开，并恢复上次手动收起或展开的状态。可在「设置 → 外观 → 平铺卡片模式」更改会话布局。界面语言默认跟随系统，也可手动选择简体中文或 English。
 
 ### 开发与反馈
