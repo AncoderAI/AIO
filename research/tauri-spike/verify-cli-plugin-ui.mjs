@@ -18,6 +18,7 @@ const terminalEditOnly = process.argv.includes('--terminal-edit-mode')
 const headlessMemoryOnly = process.argv.includes('--headless-memory')
 const projectHistoryLatency = process.argv.includes('--project-history-latency')
 const sidebarScrollbarOnly = process.argv.includes('--sidebar-scrollbar-only')
+const sidebarPersistenceOnly = process.argv.includes('--sidebar-persistence')
 const headlessImagesOnly = process.argv.includes('--headless-images')
 const rightClickPasteOnly = process.argv.includes('--right-click-paste')
 const dualTyping = process.argv.includes('--dual-typing')
@@ -53,7 +54,7 @@ const project = (id, name, path) => ({
 
 const defaultSettings = {
   theme: 'dark', locale: 'en', interfaceFontScale: 110, activeHarness: 'omp', ompApprovalMode: 'inherit',
-  onboardingCompleted: true, sidebarOpen: true, inspectorOpen: false, showFileChangesPopup: false,
+  onboardingCompleted: true, sidebarOpen: true, inspectorOpen: false, showFileChangesPopup: false, headlessWorkspaceCards: false,
   keepRunningInBackground: false, launchAtLogin: false, terminalOpen: false, defaultInspectorTab: 'summary',
   browserHome: 'about:blank', browserAskForDownloads: true, terminalShell: process.platform === 'win32'
     ? 'C:\\Windows\\System32\\cmd.exe' : '/bin/sh', reduceMotion: true, showReasoningSummaries: true,
@@ -279,7 +280,7 @@ async function installBridge(page, fixture) {
   }, fixture)
 }
 
-async function openScenario(browser, plugins, projects, revealSidebar = true, settings = {}) {
+async function openScenario(browser, plugins, projects, revealSidebar = true, settings = {}, sidebarPreference = 'false') {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
   page.on('pageerror', (error) => console.error('Workbench page error:', error))
   page.on('requestfailed', (request) => console.error('Workbench request failed:', request.url(), request.failure()))
@@ -287,6 +288,10 @@ async function openScenario(browser, plugins, projects, revealSidebar = true, se
   fixture.settings = { ...fixture.settings, ...settings }
   if (projects) fixture.projects = projects
   await installBridge(page, fixture)
+  if (sidebarPreference !== null) await page.addInitScript((preference) => {
+    const key = 'aio.sidebar-pinned.v1'
+    if (window.localStorage.getItem(key) === null) window.localStorage.setItem(key, preference)
+  }, sidebarPreference)
   await page.goto(baseUrl)
   await page.locator('.app-shell[data-ready="true"]').waitFor()
   if (revealSidebar) {
@@ -803,6 +808,48 @@ async function verifyToolbarPanelToggles(browser, catalog) {
     await page.close()
   }
   console.log('Tauri toolbar keeps the sidebar open after startup and toggles the inspector')
+}
+
+async function verifySidebarPersistence(browser, catalog) {
+  const plugins = catalog.map((entry) => ({
+    ...entry,
+    installed: entry.id === 'omp',
+    enabled: entry.id === 'omp',
+    ready: entry.id === 'omp',
+  }))
+  const context = await browser.newContext()
+  const page = await openScenario(context, plugins, undefined, false, {}, null)
+  const sidebar = page.locator('.sidebar')
+  const preference = () => page.evaluate(() => window.localStorage.getItem('aio.sidebar-pinned.v1'))
+  const reload = async () => {
+    await page.reload()
+    await page.locator('.app-shell[data-ready="true"]').waitFor()
+  }
+  try {
+    await sidebar.waitFor()
+    await page.mouse.move(640, 400)
+    await page.waitForTimeout(4200)
+    assert.equal(await sidebar.isVisible(), true, 'fresh installs should start with the project sidebar expanded')
+
+    await sidebar.getByRole('button', { name: /Hide sidebar/ }).click()
+    await sidebar.waitFor({ state: 'hidden' })
+    assert.equal(await preference(), 'false', 'collapsing the sidebar should persist the closed preference')
+    await reload()
+    await sidebar.waitFor({ state: 'hidden' })
+
+    await page.getByRole('button', { name: /Show sidebar/ }).click()
+    await sidebar.waitFor()
+    assert.equal(await preference(), 'true', 'expanding the sidebar should persist the open preference')
+    await reload()
+    await sidebar.waitFor()
+    await page.mouse.move(640, 400)
+    await page.waitForTimeout(4200)
+    assert.equal(await sidebar.isVisible(), true, 'the saved open preference should survive reload and remain expanded')
+  } finally {
+    await page.close()
+    await context.close()
+  }
+  console.log('Project sidebar defaults open and restores the last explicit open or closed preference')
 }
 
 async function chooseHeadless(container, id, role) {
@@ -1947,6 +1994,8 @@ try {
 
   if (worktreeTrashOnly) {
     await verifyWorktreeTrash(browser, catalog)
+  } else if (sidebarPersistenceOnly) {
+    await verifySidebarPersistence(browser, catalog)
   } else if (sidebarScrollbarOnly) {
     await verifySidebarScrollbar(browser, catalog)
   } else if (projectHistoryLatency) {

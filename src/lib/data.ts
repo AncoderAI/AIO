@@ -6,6 +6,7 @@ import type {
   SkillRecord,
   TranscriptMessage,
 } from '@/types/api'
+import { HEADLESS_DEFAULT_CONCURRENCY } from '@/lib/headless-limits'
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
@@ -17,7 +18,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   claudeMaxTurnOutputMiB: 256,
   claudeMaxConnections: 4,
   codexMaxRuntimes: 6,
-  headlessMaxActiveJobs: 32,
+  headlessMaxActiveJobs: HEADLESS_DEFAULT_CONCURRENCY,
+  headlessAutoConcurrency: true,
   cliDiagnosticRetentionMiB: 1,
   codingHistoryRetentionSessions: 200,
   sidebarOpen: true,
@@ -31,7 +33,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   browserAskForDownloads: true,
   terminalShell: '/bin/zsh',
   reduceMotion: false,
-  headlessWorkspaceCards: false,
+  headlessWorkspaceCards: true,
   showReasoningSummaries: true,
   showToolCalls: true,
   messageEnterAction: 'queue',

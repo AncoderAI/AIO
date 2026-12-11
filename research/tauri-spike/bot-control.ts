@@ -6,9 +6,10 @@ import type { BotDispatchAgent, BotDispatchModel, BotDispatchSummary, BotDispatc
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
 import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
+import type { CapacityLease } from './adaptive-capacity'
 
 const MAX_BODY_BYTES = 128 * 1024
-const MAX_QUEUE_BODY_BYTES = 8 * 1024 * 1024
+const MAX_QUEUE_BODY_BYTES = 32 * 1024 * 1024
 const CODEX_STATE_DB_FAILURE = 'Codex could not open its local state database (SQLite). Check access to the Codex home directory and state database.'
 
 interface BotSession {
@@ -25,6 +26,7 @@ interface BotSession {
   eventReaderActive: boolean
   inputs?: { offered: Map<string, string>; decided: Map<string, string>; waiters: Set<() => void>; onHandled(id: string): void }
   onDispatchSummary?(summary: BotDispatchSummary): void
+  withYieldedCapacity?<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T>
 }
 
 interface BotAuthorization {
@@ -59,6 +61,7 @@ export interface BotQueueOptions {
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
   namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
+  acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
   catalog?: {
     listAgents(): Promise<BotDispatchAgent[]>
     listModels(agent: HeadlessProvider, cwd: string, projectId?: string): Promise<BotDispatchModel[]>
@@ -78,7 +81,12 @@ interface QueueWorker {
 class QueueConflict extends Error {}
 class BotScopeClosed extends Error {}
 
-async function waitInScope<T>(session: BotSession, response: ServerResponse, wait: (signal: AbortSignal) => Promise<T>): Promise<T> {
+async function waitInScope<T>(
+  session: BotSession,
+  response: ServerResponse,
+  wait: (signal: AbortSignal) => Promise<T>,
+  yieldCapacity = false,
+): Promise<T> {
   const connection = new AbortController()
   const disconnected = () => connection.abort()
   response.once('close', disconnected)
@@ -86,7 +94,9 @@ async function waitInScope<T>(session: BotSession, response: ServerResponse, wai
   const signal = AbortSignal.any([session.closed.signal, connection.signal])
   try {
     signal.throwIfAborted()
-    const result = await wait(signal)
+    const result = yieldCapacity && session.withYieldedCapacity
+      ? await session.withYieldedCapacity(() => wait(signal), signal)
+      : await wait(signal)
     signal.throwIfAborted()
     return result
   } finally {
@@ -98,7 +108,7 @@ async function waitAtInputCheckpoint<T>(
   session: BotSession, response: ServerResponse, wait: (signal: AbortSignal) => Promise<T>, snapshot: () => Promise<T>,
 ): Promise<{ value: T; inputPending?: true }> {
   const inbox = session.inputs
-  if (!inbox) return { value: await waitInScope(session, response, wait) }
+  if (!inbox) return { value: await waitInScope(session, response, wait, true) }
   if (inbox.offered.size) {
     return { value: await waitInScope(session, response, snapshot), inputPending: true }
   }
@@ -107,7 +117,7 @@ async function waitAtInputCheckpoint<T>(
   const wake = () => input.abort(reason)
   inbox.waiters.add(wake)
   try {
-    const value = await waitInScope(session, response, (signal) => wait(AbortSignal.any([signal, input.signal])))
+    const value = await waitInScope(session, response, (signal) => wait(AbortSignal.any([signal, input.signal])), true)
     return { value, ...(input.signal.aborted || inbox.offered.size ? { inputPending: true } : {}) }
   } catch (error) {
     if (error !== reason) throw error
@@ -195,7 +205,11 @@ export class BotControlService {
     ownerId?: string,
     inputHandled?: (id: string) => void,
     onDispatchSummary?: (summary: BotDispatchSummary) => void,
-    options?: { inputsOnly?: boolean },
+    options?: {
+      inputsOnly?: boolean
+      withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>
+    },
+    withYieldedCapacity = options?.withYieldedCapacity,
   ): Promise<{ id: string; env: Record<string, string> }> {
     if (this.stopping) throw new Error('Bot control service is stopping')
     await this.start()
@@ -208,6 +222,7 @@ export class BotControlService {
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
       ...(inputHandled ? { inputs: { offered: new Map(), decided: new Map(), waiters: new Set(), onHandled: inputHandled } } : {}),
       onDispatchSummary,
+      withYieldedCapacity,
     }
     this.sessions.set(session.id, session)
     this.tokens.set(session.token, inputsOnly ? { session, inputsOnly: true } : { session })
@@ -352,6 +367,7 @@ export class BotControlService {
   ): {
     environment: Record<string, string>
     release(): void
+    bindCapacity(lease: CapacityLease): void
   } {
     const ownerId = createHash('sha256').update(JSON.stringify([parent.ownerId, task])).digest('hex')
     const token = randomBytes(32).toString('hex')
@@ -371,6 +387,9 @@ export class BotControlService {
         AIO_BOT_PARENT_TASK: task,
         AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'),
         AIO_BOT_NODE: process.execPath,
+      },
+      bindCapacity: (lease) => {
+        session.withYieldedCapacity = (operation, signal) => lease.runYielded(operation, signal)
       },
       release: () => {
         session.closed.abort(new BotScopeClosed('Bot task scope closed'))
@@ -401,11 +420,6 @@ export class BotControlService {
 
   private async dispatchQueueWorker(session: BotSession, queue: BotTaskQueue, task: BotQueueDispatch): Promise<void> {
     if (this.stopping) throw new Error('Bot control service is stopping')
-    const workspace = task.workspace ?? await this.createQueueWorkspace(session.cwd)
-    if (!task.workspace) await task.saveWorkspace(workspace)
-    const closing = this.workerClosures.get(queue)
-    if (closing) await Promise.all(closing)
-    if (this.stopping || !task.isActive()) return
     const runHeadless = {
       'grok-build': this.queueOptions?.runGrok,
       claude: this.queueOptions?.runClaude,
@@ -416,28 +430,36 @@ export class BotControlService {
       await queue.report(task.id, task.attemptId, 'failed', `Headless queue runner is unavailable for ${task.agent}`)
       return
     }
-    session.onDispatchSummary?.({
-      id: task.attemptId, assignments: [{ task: task.id, agent: task.agent, phase: task.phase }],
-    })
-    const outcomes = task.phase === 'review' ? 'approved, changes_requested, or failed' : 'completed or failed'
-    const prompt = [
-      'Perform this task in the assigned worktree. Keep any file changes within that worktree.',
-      task.workflow === 'single' ? task.originalPrompt : task.prompt,
-      `Deliver your report in your final response. Put the outcome on the first line as AIO status: <status>, using ${outcomes}. Start the next line with your findings or the reason for failure.`,
-      'AIO records this response automatically. Use the final response for the report even if the task mentions the AIO Bot CLI. Avoid a shell command for report delivery.',
-    ].join('\n\n')
-    await this.dispatchHeadlessQueueWorker(session, queue, task, workspace, prompt, runHeadless)
-  }
-
-  private async dispatchHeadlessQueueWorker(session: BotSession, queue: BotTaskQueue, task: BotQueueDispatch, workspace: { cwd: string; projectId: string }, prompt: string, run: HeadlessQueueRunner): Promise<void> {
     const id = randomUUID()
     const token = randomBytes(32).toString('hex')
     const abort = new AbortController()
     this.registerWorker(session, id, token)
     this.trackQueueWorker(id, queue, task, abort)
+    let capacityLease: CapacityLease | undefined
     const provider = task.agent === 'grok-build' ? 'Grok Build' : codingCliAdapter(task.agent).label
     try {
-      const result = await run({ ...workspace, prompt, environment: this.workerEnvironment(token), signal: abort.signal })
+      capacityLease = await this.queueOptions?.acquireCapacity?.({
+        projectId: task.workspace?.projectId ?? session.projectId ?? session.ownerId,
+        ...(session.projectId ? { ownerProjectId: session.projectId } : {}),
+        signal: abort.signal,
+      })
+      if (this.stopping || !task.isActive()) return
+      const workspace = task.workspace ?? await this.createQueueWorkspace(session.cwd)
+      if (!task.workspace) await task.saveWorkspace(workspace)
+      const closing = this.workerClosures.get(queue)
+      if (closing) await Promise.all(closing)
+      if (this.stopping || !task.isActive()) return
+      session.onDispatchSummary?.({
+        id: task.attemptId, assignments: [{ task: task.id, agent: task.agent, phase: task.phase }],
+      })
+      const outcomes = task.phase === 'review' ? 'approved, changes_requested, or failed' : 'completed or failed'
+      const prompt = [
+        'Perform this task in the assigned worktree. Keep any file changes within that worktree.',
+        task.workflow === 'single' ? task.originalPrompt : task.prompt,
+        `Deliver your report in your final response. Put the outcome on the first line as AIO status: <status>, using ${outcomes}. Start the next line with your findings or the reason for failure.`,
+        'AIO records this response automatically. Use the final response for the report even if the task mentions the AIO Bot CLI. Avoid a shell command for report delivery.',
+      ].join('\n\n')
+      const result = await runHeadless({ ...workspace, prompt, environment: this.workerEnvironment(token), signal: abort.signal })
       if (!this.queueWorkers.has(id)) return
       await this.recordHeadlessOutcome(queue, task, result, provider)
     } catch (error) {
@@ -453,6 +475,7 @@ export class BotControlService {
         await queue.report(task.id, task.attemptId, 'failed', summary)
       }
     } finally {
+      capacityLease?.release()
       this.forgetWorker(id)
     }
   }
@@ -599,6 +622,7 @@ export class BotControlService {
           started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
             task, agent, model, prompt, environment: {},
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
+            onCapacityLease: delegated.bindCapacity,
           }))
         } catch (error) {
           delegated.release()
@@ -711,6 +735,7 @@ export class BotControlService {
           const result = await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
             task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), environment: {},
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
+            onCapacityLease: delegated.bindCapacity,
           })
           return json(response, 202, result)
         }
@@ -721,6 +746,7 @@ export class BotControlService {
           const delegated = this.delegatedNamedTaskEnvironment(session, taskRoute[1])
           return json(response, 202, await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
             environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
+            onCapacityLease: delegated.bindCapacity,
           }))
         }
       }

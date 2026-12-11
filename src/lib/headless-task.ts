@@ -21,6 +21,8 @@ export async function runHeadlessTask(
   const publish = (job: HeadlessJob) => {
     if (settled) return
     if (!currentId) {
+      if ((job.projectId && job.projectId !== options.projectId) || job.pluginId !== options.pluginId) return
+      if (pendingBeforeStart.size >= 32 && !pendingBeforeStart.has(job.id)) return
       pendingBeforeStart.set(job.id, job)
       return
     }

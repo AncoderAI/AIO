@@ -20,7 +20,6 @@ const RESOURCE_FIELDS = [
   { key: 'claudeMaxTurnOutputMiB', minimum: 0, maximum: 1024, label: 'settings.agent.resources.claudeOutput.label', description: 'settings.agent.resources.claudeOutput.description' },
   { key: 'claudeMaxConnections', minimum: 1, maximum: 32, label: 'settings.agent.resources.claudeConnections.label', description: 'settings.agent.resources.claudeConnections.description' },
   { key: 'codexMaxRuntimes', minimum: 1, maximum: 32, label: 'settings.agent.resources.codexRuntimes.label', description: 'settings.agent.resources.codexRuntimes.description' },
-  { key: 'headlessMaxActiveJobs', minimum: 1, maximum: 128, label: 'settings.agent.resources.headlessJobs.label', description: 'settings.agent.resources.headlessJobs.description' },
   { key: 'cliDiagnosticRetentionMiB', minimum: 1, maximum: 64, label: 'settings.agent.resources.diagnostics.label', description: 'settings.agent.resources.diagnostics.description' },
   { key: 'codingHistoryRetentionSessions', minimum: 20, maximum: 5000, label: 'settings.agent.resources.history.label', description: 'settings.agent.resources.history.description' },
 ] as const

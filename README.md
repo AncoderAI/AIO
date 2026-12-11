@@ -1,101 +1,127 @@
 # AIO
 
-[简体中文](#zh) · [English](#en) · [GitHub Releases](https://github.com/AncoderAI/AIO/releases)
+**All in One, 0 Friction**
 
-<a id="zh"></a>
-
-## 简体中文
-
-AIO 是一个基于 Tauri 的桌面编程工作台。你可以在同一个界面里打开项目、切换 OMP、Claude Code 和 Codex，或让其中一个 CLI 作为 Bot，协调其他 CLI 完成任务。
-
-### 下载和安装
-
-打开 [GitHub 最新正式版](https://github.com/AncoderAI/AIO/releases/latest)，在 **Assets** 中按系统和架构选文件。
-
-| 平台 | 下载文件 | 操作 |
-| --- | --- | --- |
-| Windows x64 安装版 | `AIO_<版本>_x64-setup.exe` | 运行安装程序，再从开始菜单打开 AIO。需要 Microsoft Edge WebView2 Runtime。 |
-| Windows x64 便携版 | `AIO_<版本>_x64-portable.exe` | 双击直接运行。界面设置保存在当前 Windows 用户的数据目录。 |
-| macOS 13.5 或更新版本 | `AIO_<版本>_macos_arm64.dmg` 或 `AIO_<版本>_macos_x64.dmg` | 在「关于本机」查看芯片类型。Apple Silicon 选 arm64，Intel 选 x64。打开映像，将 AIO 拖到「应用程序」。 |
-
-有需要时可用发布页的 `SHA256SUMS.txt` 检查下载。Windows 使用 `Get-FileHash -Algorithm SHA256 <文件>`，macOS 使用 `shasum -a 256 <文件>`。将输出与清单中的同名条目比较。
-
-当前 macOS 包使用临时签名，尚未通过 Apple 公证。macOS 可能在首次打开时提示验证开发者身份。
-
-### 快速上手
-
-1. **准备 CLI。** 在本机安装并登录你要用的 OMP、Claude Code 或 Codex。三者可独立使用。安装 AIO 插件和安装厂商 CLI 是两个步骤。
-2. **打开项目。** 在 AIO 中使用「项目」页面或文件夹选择器添加工作目录。Windows 安装版也可在资源管理器里用 **Open with AIO** 打开文件夹。
-3. **启用插件。** 在「插件」页安装并启用需要的插件。CLI 未就绪时点「重新检测」，并检查终端中能否运行对应命令。Claude Code 的插件卡片还可选择原生可执行文件。
-4. **选择 CLI 并运行。** 打开项目，在底部输入区域的运行时菜单选择插件。可以从输入框发送任务，也可以在终端标签内直接交互。隐藏终端面板会保留运行中的任务，关闭终端标签会结束该终端的进程。
-5. **切换语言。** 进入「设置 → 外观 → 界面语言」，选择「跟随系统」「简体中文」或「English」。新配置默认跟随系统。
-
-**macOS 的 CLI 路径。** 从 Finder 启动的 AIO 会检查 `PATH`、`~/.local/bin`、Apple Silicon 的 `/opt/homebrew/bin`、Intel Mac 常用的 `/usr/local/bin`，以及 Bun、Volta 和 pnpm 的常见位置。CLI 安装在自定义目录时，可在 Claude Code 插件卡片选择可执行文件，在智能体设置中填写 OMP 可执行文件路径，或在启动 AIO 的环境中用 `AIO_CODEX_BINARY` 指定 Codex 的绝对路径。
-
-### 当前功能
-
-- **独立 CLI 插件**。OMP、Claude Code 和 Codex 分别管理安装、启用、禁用和卸载。各插件负责自己的启动、交互和会话恢复规则。
-- **项目和会话工作台**。可切换项目、查看会话历史、使用多个终端标签，以及查看 Git 状态、差异和已有 worktree。终端恢复使用对应 CLI 的原生会话能力。
-- **Bot 派工**。在底部选择某个 CLI 作为 Bot 后，底部输入会发给 Bot。Bot 可在同一项目下创建工作终端、选择支持的模型、发送任务、收取进度和结果，再决定复查、继续派工或结束。并行写入的 worktree 分配目前属于设计。
-- **技能界面**。工作台提供技能浏览、详情和生成入口。实际发现和执行能力随桌面平台及运行时而异。命令行输出、模型回复和项目文件使用各自的内容语言。
-
-### 使用 Bot
-
-在底部的 Bot 选择器选 **OMP Bot**、**Claude Code Bot** 或 **Codex Bot**，然后输入目标和验收要求。工作终端会在标签中出现，可随时查看。工作 CLI 或其 hook 可主动汇报进度、阻塞或完成，Bot 据此验收或继续派工。结束时可关闭 Bot 及其创建的工作终端。控制命令、Bash 和 PowerShell 示例见 [Bot 技能](assets/aio-skills/aio-bot/SKILL.md)。
-
-### 开发和反馈
-
-- 需要 Node.js 24.15.0 或更新版本和 npm 12.0.2 或更新版本。用 `npm ci` 安装依赖，再按 [Tauri 构建与验证说明](research/tauri-spike/README.md) 准备桌面资源及工具链。
-- 运行 `npm run typecheck`、`npm test` 和 `npm run check`。插件架构和独立启停验收见 [CLI 插件设计](research/tauri-spike/coding-cli-plugin-design.md)。
-- 安全问题请按 [安全政策](.github/SECURITY.md) 报告。
-
-<a id="en"></a>
+[English](#english) · [简体中文](#简体中文) · [GitHub Releases](https://github.com/AncoderAI/AIO/releases)
 
 ## English
 
-AIO is a Tauri desktop workspace for coding with OMP, Claude Code, and Codex. Open a project, switch between the CLIs, or select one CLI as a Bot to coordinate work across the others.
+AIO's design philosophy is **All in One, 0 Friction**. The goal is to use any AI coding agent, personal agent, or LLM on any device, from desktop to mobile, without friction. The current desktop app is built with Tauri for a small memory footprint. It can run OMP, Claude Code, Codex, PI, and Grok Build. Across all projects, automatic headless dispatch uses 100 concurrent tasks as its baseline, adapts to CPU and available memory, and supports a ceiling of 10,000. Open a repository to chat with agents, use terminals, review Git changes, and manage models from the same window.
 
-### Download and install
+### What you can do
 
-Open the [latest GitHub release](https://github.com/AncoderAI/AIO/releases/latest) and choose a file under **Assets** for your platform and architecture.
+| Area | What it does |
+| --- | --- |
+| Projects and sessions | Open multiple repositories, group them into categories, search projects and conversations, and expand several project histories at once. Resume saved sessions and see blue dots for running agents. Open a project's folder directly from its sidebar row. |
+| Headless workspace | Send messages, attach images with supported agents, and follow streaming replies and tool activity. Queue follow-up messages while a turn runs. Tiled cards are on by default and sort open sessions by recent activity. Switch between cards and a vertical list. |
+| Terminal workspace | Keep multiple interactive CLI tabs alongside the headless workspace. Type directly in the CLI or send from the workbench composer. Cancel while the composer waits for the CLI, retry a confirmed unsent message, or inspect the terminal when delivery is uncertain. Resume supported terminals from session history. |
+| Agent plugins | Manage OMP, Claude Code, Codex, PI, and Grok Build independently. Review plugin readiness, re-detect installations, and choose a model or Bot where the plugin supports it. |
+| Bot delegation | Give a Bot a goal and acceptance criteria. It can delegate parallel tasks to named workers, choose an available model or gateway route for each assignment, track progress, and continue a saved worker session. Workers using a gateway route can benefit from automatic model switching during the task. [Bot controls and examples](assets/aio-skills/aio-bot/SKILL.md) |
+| Git review | Inspect project status, file diffs, the commit graph, and comparisons between commits. Stage, unstage, restore, or commit project changes from the workbench. |
+| Worktree isolation | Give supported coding sessions their own Git worktree. Review their changes and use the Worktree Trash panel to restore closed agent worktrees when available. |
+| Files, previews, and IDEs | Browse project files, search paths and code, and preview source or local HTML. Open the repository in a supported installed desktop editor from the toolbar. |
+| LLM gateway | Configure a local OpenAI- and Anthropic-compatible gateway, connect upstream providers, discover models, assign supported agent routes, and inspect request routing. |
+| Activity, skills, and commands | See CLI activity, browse available skills and their details, and use the command palette to reach common workspace actions. Skill availability depends on the runtime. |
+| Workspace preferences | Change the interface language, theme, text size, motion, and headless layout. The project sidebar opens by default and remembers the last manual choice. |
 
-| Platform | File | What to do |
+### LLM gateway and automatic model switching
+
+Open **LLM Gateway** to start or stop the local OpenAI- and Anthropic-compatible endpoint, configure upstream endpoints and credentials, and discover available models. Group candidate models under one route name so supported agents can use the same route as its candidates change.
+
+- **Routing groups** support ordered failover and round robin. Ordered failover tries candidates in the configured order; round robin rotates their priority across requests.
+- **Automatic LLM switching** uses recent gateway results to reorder routes with at least two candidates. Choose Health first, Balanced, or Rotate, and set the evaluation interval and look-back window. The new order applies to subsequent requests.
+- **Automatic switching for Bot workers** applies when the Bot assigns a worker to a gateway route with multiple candidates and auto switch is enabled. As the task runs, later requests can use another upstream model while the worker keeps the same route and session.
+- **Agent integration and tracing** let you apply and restore gateway settings for supported agents and see which upstream and model handled each request. The gateway page also exposes its local endpoint, access token, and last automatic reorder.
+
+### Adaptive headless dispatch
+
+One AIO instance shares its headless task slots across projects. Automatic dispatch uses 100 as its baseline. When active and queued work exceeds that baseline, it uses CPU capacity, CPU usage, and available memory to decide how many more tasks to start in batches. AIO queues the remaining work and pauses new starts under resource pressure.
+
+Under **Settings → Agent**, view the effective limit and running and queued counts, or set a fixed limit. The scheduler accepts a configured ceiling of up to 10,000. Sustainable parallelism depends on the machine, the CLI, and provider limits.
+
+### Install
+
+Choose an artifact from the release assets. Published packages and the checksum manifest are listed on the [GitHub Releases page](https://github.com/AncoderAI/AIO/releases).
+
+| Platform | File | How to start |
 | --- | --- | --- |
-| Windows x64 installer | `AIO_<version>_x64-setup.exe` | Run the installer, then launch AIO from the Start menu. Requires Microsoft Edge WebView2 Runtime. |
-| Windows x64 portable | `AIO_<version>_x64-portable.exe` | Run the executable directly. AIO stores its settings in your Windows user data directory. |
-| macOS 13.5 or later | `AIO_<version>_macos_arm64.dmg` or `AIO_<version>_macos_x64.dmg` | Check **About This Mac** for your chip type. Choose arm64 for Apple Silicon or x64 for Intel, open the disk image, and drag AIO to **Applications**. |
+| Windows x64 | `AIO_<version>_x64-setup.exe` | Run the installer, then open AIO from the Start menu. The app uses Microsoft Edge WebView2 Runtime. |
+| Windows x64 portable | `AIO_<version>_x64-portable.exe` | Run the executable directly. AIO stores settings in the current Windows user's app data. |
+| macOS 13.5+ | `AIO_<version>_macos_arm64.dmg` or `AIO_<version>_macos_x64.dmg` | Choose arm64 for Apple Silicon or x64 for Intel. Open the image and move AIO to Applications. Packages use ad-hoc signing and may trigger a first-launch verification prompt. |
 
-To verify a download against `SHA256SUMS.txt`, run `Get-FileHash -Algorithm SHA256 <file>` on Windows or `shasum -a 256 <file>` on macOS. Compare the result with the line for the downloaded filename.
+Compare the downloaded file's hash with `SHA256SUMS.txt`. Use `Get-FileHash -Algorithm SHA256 <file>` on Windows or `shasum -a 256 <file>` on macOS.
 
-The current macOS builds use ad-hoc signing and have no Apple notarization. macOS may show a developer verification prompt on first launch.
+### Get started
 
-### Quick start
+1. Open a folder from **Projects**. The Windows installer also adds **Open with AIO** to File Explorer.
+2. On the **Plugins** page, enable the agent you want to use and check its readiness. For agents that run a vendor CLI, install the CLI and complete its sign-in first. Use **Redetect** after changing a CLI installation.
+3. Choose an agent in the headless or terminal workspace. Send a task to a single agent, or choose a supported **Bot** when you want it to coordinate several workers. [Bot commands and reporting](assets/aio-skills/aio-bot/SKILL.md)
+4. Review the results in the conversation and inspect edits in the Git or file panels. Use an isolated worktree for tasks that should run in their own checkout.
 
-1. **Set up a CLI.** Install and sign in to OMP, Claude Code, or Codex on your machine. You can use any one independently. Installing an AIO plugin and installing its vendor CLI are separate steps.
-2. **Open a project.** Use the **Projects** page or the folder picker to add a working directory. The Windows installer also adds **Open with AIO** to the File Explorer context menu.
-3. **Enable the plugin.** Install and enable it on the **Plugins** page. If the CLI is unavailable, refresh detection and confirm that the command works in a terminal. The Claude Code plugin also lets you select its native executable.
-4. **Choose and run a CLI.** Use the runtime menu beside the composer. Send a task from the composer or interact directly in a terminal tab. Hiding the terminal panel keeps its tasks running. Closing a tab ends that terminal's process.
-5. **Choose your language.** Go to **Settings → Appearance → Interface language** and select **System default**, **Simplified Chinese**, or **English**. New profiles follow the system language.
+Change the conversation layout under **Settings → Appearance → Tiled card layout**. The interface supports English and Simplified Chinese and follows the system language by default.
 
-**CLI paths on macOS.** When launched from Finder, AIO checks `PATH`, `~/.local/bin`, `/opt/homebrew/bin` on Apple Silicon, `/usr/local/bin` commonly used on Intel Macs, and standard Bun, Volta, and pnpm locations. For a custom installation, select the executable on the Claude Code plugin card, set the OMP executable path in agent settings, or set `AIO_CODEX_BINARY` to the absolute path in the environment that launches AIO.
+### Develop
 
-### Current features
+Use Node.js 24.15.0 or later, npm 12.0.2 or later, and the Rust toolchain for your target. From the repository root, run:
 
-- **Independent CLI plugins.** Install, enable, disable, and uninstall OMP, Claude Code, and Codex separately. Each adapter owns its CLI's launch, interaction, and session recovery rules.
-- **Project and session workspace.** Switch projects, browse session history, open multiple terminal tabs, and view Git status, diffs, and existing worktrees. Terminal recovery uses each CLI's native session capabilities.
-- **Bot delegation.** Select a CLI as a Bot to route composer input to it. The Bot can start workers in the same project, select supported models, send tasks, receive progress and results, and decide whether to review, delegate further, or finish. Worktree allocation for parallel edits is documented as a design.
-- **Skills interface.** Browse skills, inspect details, and open the skill generation form. Skill discovery and execution depend on the desktop platform and runtime. CLI output, model replies, and project files keep their own content languages.
+```sh
+npm ci
+npm run typecheck
+npm test
+npm run check
+```
 
-### Use a Bot
+Use the Tauri build instructions to stage the bundled Node runtime and build the desktop app. The Windows packaging guide covers the installer, portable executable, and checksum verification. The GitHub release workflow defines the published platform matrix. [Tauri build and verification](research/tauri-spike/README.md#本机编译) · [Windows packaging](research/tauri-spike/windows-packaging.md) · [Release workflow](.github/workflows/release-aio-tauri.yml)
 
-Choose **OMP Bot**, **Claude Code Bot**, or **Codex Bot** at the bottom of the workspace, then describe the goal and acceptance criteria. You can inspect the resulting worker tabs. A worker CLI or its hook can report progress, blockers, or completion so the Bot can review or continue the work. You can close the Bot and its worker terminals when finished. See the [AIO Bot skill](assets/aio-skills/aio-bot/SKILL.md) for control commands and Bash and PowerShell examples.
+## 简体中文
 
-### Development and feedback
+AIO 设计理念是 **All in One, 0 Friction**，在任何端（PC端、移动端），调用任何 AI coding Agent、任何 Personal agent、使用任何 LLM，消除任何摩擦。当前桌面版基于 Tauri，以低内存占用为设计目标，可以调用 OMP、Claude Code、Codex、PI 和 Grok Build，并通过兼容 API 接入模型。所有项目共享无头任务并发额度，自动调度以 100 个为基准，根据 CPU 和可用内存调节，上限为 10000。打开仓库后，可以在同一个窗口里与智能体对话、操作终端、查看 Git 变更和管理模型。
 
-- Install Node.js 24.15.0 or later and npm 12.0.2 or later. Run `npm ci`, then follow the [Tauri build and verification guide](research/tauri-spike/README.md) for native tooling and bundled resources.
-- Run `npm run typecheck`, `npm test`, and `npm run check`. See the [CLI plugin design](research/tauri-spike/coding-cli-plugin-design.md) for adapter boundaries and plugin isolation checks.
-- Follow the [security policy](.github/SECURITY.md) to report security issues.
+### 主要功能
 
-## 许可证 · License
+| 功能 | 用途 |
+| --- | --- |
+| 项目与会话 | 同时打开和分类多个项目，搜索项目与会话，独立展开多个项目的历史列表。可以恢复已保存的会话，蓝点显示正在运行的 Agent，项目行可直接打开对应目录。 |
+| 无头工作区 | 发送消息、使用支持图像的 Agent 上传图片附件，查看流式回复与工具活动，并在当前回合执行时排队追加消息。默认使用平铺卡片，最近活动的会话排在前面，可切换为纵向列表。 |
+| 终端工作区 | 多个 CLI 标签可与无头工作区并排使用。支持直接输入或通过底部输入框提交。底部输入框等待就绪时可以取消，确认尚未发送时可以重试，状态不明时先检查终端。支持的终端会话可从历史恢复。 |
+| Agent 插件 | 独立管理 OMP、Claude Code、Codex、PI 和 Grok Build。可以查看插件就绪状态并重新检测 CLI，已就绪的插件按支持范围提供模型和 Bot 选项。 |
+| Bot 派工 | 向 Bot 描述目标和验收条件。Bot 可以并行派发命名任务，为每项任务选择可用模型或网关路由，汇总进度并继续已有 Agent 会话。使用网关路由的 Agent 可在任务执行期间自动切换模型。 [Bot 操作说明](assets/aio-skills/aio-bot/SKILL.md) |
+| Git 审阅 | 查看项目状态、文件差异、提交图和提交之间的对比。在工作台中暂存、取消暂存、还原和提交改动。 |
+| Worktree 隔离 | 支持的编程会话可以在独立 Git worktree 中执行。可以审阅改动，并在 Worktree 回收站中恢复可恢复的已关闭 worktree。 |
+| 文件、预览与 IDE | 浏览项目目录，搜索文件和代码，预览源文件或本地 HTML。通过工具栏在已安装且受支持的桌面编辑器中打开仓库。 |
+| LLM 网关 | 配置本地 OpenAI、Anthropic 兼容网关，接入上游服务、检测模型、为支持的 Agent 配置路由，并查看请求路由过程。 |
+| 活动、技能与命令 | 查看 CLI 活动，浏览可用技能及详情，通过命令面板进入常用工作区操作。可用技能因运行时而异。 |
+| 工作区设置 | 调整界面语言、主题、字体大小、动效和会话布局。项目侧栏默认展开，并记住上次手动选择的状态。 |
 
-MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE.md).
+### LLM 网关与自动切换模型
+
+打开「LLM 网关」即可启动或停止本机 OpenAI、Anthropic 兼容端点，配置上游地址和凭据，并探测可用模型。一个路由组可以包含多个候选模型，支持网关的 Agent 可以使用同一个路由名。
+
+- **路由组**支持顺序故障转移和轮询。顺序故障转移按配置顺序尝试候选，轮询在请求间轮换候选的优先顺序。
+- **自动切换 LLM**根据近期网关调用结果重排至少有两个候选的路由。可以选择健康优先、均衡或轮换，并设置检查间隔与回溯窗口。重排结果用于后续请求。
+- **Bot 派工期间自动切换模型**。Bot 把任务派给使用多候选网关路由的 Agent 后，若网关开启自动切换，该 Agent 的后续请求可以切到其他上游模型，继续使用同一路由和会话。
+- **Agent 接入与路由追踪**支持对兼容的 Agent 应用和恢复网关配置，并查看每次请求所选的上游和模型。网关页面也提供本机端点、访问令牌和最近一次自动重排状态。
+
+### 无头任务自适应派发
+
+同一个 AIO 实例内，所有项目共享无头任务的并发额度。自动调度以 100 个为基准。当运行中和排队任务的总数超过基准时，根据 CPU 核心数、CPU 占用率和可用内存决定每批增加多少任务。其余任务继续排队，资源紧张时暂停新增启动。
+
+在「设置 → 智能体」可以查看有效上限、运行数和排队数，也可以选择固定上限。调度器的配置上限为 10000，实际能稳定运行多少取决于电脑、CLI 和模型服务的限制。
+
+### 安装与上手
+
+1. 从发布页选择 Windows x64 安装版或便携版。macOS 用户根据芯片选择 Apple Silicon 的 arm64 或 Intel 的 x64。Windows 需要 WebView2 Runtime。发布页提供 SHA-256 校验清单。 [GitHub Releases](https://github.com/AncoderAI/AIO/releases)
+2. 在「项目」中打开仓库目录。Windows 安装版还支持从资源管理器右键菜单选择 **Open with AIO**。
+3. 在「插件」页启用所需 Agent。需要厂商 CLI 的插件，请先安装并登录对应 CLI，然后通过「重新检测」确认可用。
+4. 在无头工作区或终端工作区选择 Agent 并发送任务。需要跨 Agent 协作时，选择支持的 Bot 并说明目标和验收条件。 [Bot 命令与进度汇报](assets/aio-skills/aio-bot/SKILL.md)
+5. 项目侧栏默认展开，并恢复上次手动收起或展开的状态。可在「设置 → 外观 → 平铺卡片模式」更改会话布局。界面语言默认跟随系统，也可手动选择简体中文或 English。
+
+### 开发与反馈
+
+使用 Node.js 24.15.0 或更新版本、npm 12.0.2 或更新版本和目标平台的 Rust 工具链。执行 `npm ci` 安装依赖。使用 `npm run typecheck`、`npm test` 和 `npm run check` 验证改动。桌面启动和打包请按 Tauri 指南准备原生资源。 [Tauri 构建与验证](research/tauri-spike/README.md#本机编译) · [Windows 打包](research/tauri-spike/windows-packaging.md)
+
+安全问题请按项目安全政策报告。 [安全政策](.github/SECURITY.md)
+
+## License · 许可证
+
+MIT. [LICENSE](LICENSE) · [NOTICE](NOTICE.md)

@@ -856,8 +856,10 @@ export interface AppSettings {
   claudeMaxConnections: number
   /** Maximum number of warm Codex runtimes retained by the workbench. */
   codexMaxRuntimes: number
-  /** Maximum number of concurrently running Headless Bot jobs. */
+  /** Fixed cap used for headless task admission when automatic concurrency is disabled. */
   headlessMaxActiveJobs: number
+  /** Let AIO derive the effective headless concurrency limit from current machine resources. */
+  headlessAutoConcurrency: boolean
   /** Diagnostic stderr retained per coding CLI process, in MiB. */
   cliDiagnosticRetentionMiB: number
   /** Number of recent coding sessions retained in the live history store. */
@@ -1072,6 +1074,21 @@ export interface HeadlessActiveTurn {
   job?: HeadlessJob
 }
 
+export interface HeadlessDispatchStatus {
+  automatic: boolean
+  configuredLimit: number
+  effectiveLimit: number
+  activeCount: number
+  pendingCount: number
+  projectCount: number
+  pressure: 'none' | 'cpu' | 'memory' | 'cpu-memory' | 'unknown'
+  reason: 'fixed' | 'baseline' | 'adaptive' | 'resource-limited' | 'ramping' | 'cpu-pressure' | 'memory-pressure' | 'cpu-memory-pressure'
+  cpuUtilization?: number
+  parallelism?: number
+  totalMemoryBytes?: number
+  freeMemoryBytes?: number
+}
+
 /** Why a project cannot accept a new headless turn right now. */
 export interface HeadlessProjectState {
   starting: boolean
@@ -1259,13 +1276,15 @@ export interface PrimeWorkApi {
     chooseExecutable(): Promise<string | null>
   }
   headless?: {
-    run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void): Promise<HeadlessTask>
+    run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void, signal?: AbortSignal): Promise<HeadlessTask>
     listCodexModels?(cwd: string): Promise<CodexHeadlessModel[]>
     start(options: HeadlessStartOptions): Promise<HeadlessJob>
     projectState?(projectId: string): Promise<HeadlessProjectState>
     get(id: string): Promise<HeadlessJob>
     /** Turns that currently own a worktree, including host-side start/settle work. */
     active?(projectId?: string): Promise<HeadlessActiveTurn[]>
+    listRunningJobs?(): Promise<HeadlessJob[]>
+    dispatchStatus?(): Promise<HeadlessDispatchStatus>
     cancel(id: string): Promise<boolean>
     steer?(id: string, text: string, images?: readonly PromptImage[]): Promise<boolean>
     offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>
@@ -1387,7 +1406,8 @@ export interface PrimeWorkApi {
     create(options: TerminalSpawnOptions): Promise<{ terminalId: string; shell: string; gatewayRoute?: string }>
     bindSession(terminalId: string, sessionPath: string): Promise<boolean>
     input(terminalId: string, data: string, isTask?: boolean): void | Promise<void>
-    submitTask?(terminalId: string, text: string): Promise<void>
+    submitTask?(terminalId: string, text: string, submissionId?: string): Promise<void>
+    cancelTaskSubmission?(submissionId: string): Promise<boolean>
     switchModel?(terminalId: string, route: string): Promise<void>
     resize(terminalId: string, cols: number, rows: number): void
     setActiveContext(terminalId: string, context: TerminalActiveContext): void

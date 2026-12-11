@@ -563,6 +563,7 @@ describe('HeadlessBotWorkspace', () => {
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'send despite stale pause', resume: 'resume-bot' }),
       expect.any(Function),
+      expect.any(AbortSignal),
     ))
   })
 
@@ -721,7 +722,7 @@ describe('HeadlessBotWorkspace', () => {
         editor.dispatchEvent(new Event('input', { bubbles: true }))
       })
       await act(async () => editor.form!.requestSubmit())
-      expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: 'Revised prompt' }), expect.any(Function))
+      expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: 'Revised prompt' }), expect.any(Function), expect.any(AbortSignal))
       expect(draft.value).toBe('Unsent draft')
       expect(container.textContent).toContain('Original prompt')
     } finally {
@@ -742,7 +743,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="alert"]')).toBeNull()
 
     await typeAndSend('Continue the task')
-    expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ resume: 'claude-session' }), expect.any(Function))
+    expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ resume: 'claude-session' }), expect.any(Function), expect.any(AbortSignal))
     const nextId = 'job-claude-1'
     await act(async () => pending.get(nextId)!.result.resolve({
       id: nextId, pluginId: 'claude', role: 'bot', status: 'failed', text: '', error: 'Connection failed',
@@ -764,7 +765,7 @@ describe('HeadlessBotWorkspace', () => {
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(expect.objectContaining({
       projectId: 'project-a', prompt: 'Describe the attached image or images.',
       images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }],
-    }), expect.any(Function)))
+    }), expect.any(Function), expect.any(AbortSignal)))
     expect(container.querySelector('[aria-label="Remove first.png"]')).toBeNull()
   })
 
@@ -780,7 +781,7 @@ describe('HeadlessBotWorkspace', () => {
     await vi.waitFor(() => expect(run).toHaveBeenLastCalledWith(expect.objectContaining({
       prompt: 'check attached image',
       images: [{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }],
-    }), expect.any(Function)))
+    }), expect.any(Function), expect.any(AbortSignal)))
   })
 
   it('starts a headless Bot turn, streams only its scope and resumes it', async () => {
@@ -788,7 +789,7 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('inspect this')
     expect(run).toHaveBeenCalledWith(expect.objectContaining({
       pluginId: 'claude', projectId: 'project-a', cwd: '/repo', prompt: 'inspect this', role: 'bot', botConversationId: 'conversation-1',
-    }), expect.any(Function))
+    }), expect.any(Function), expect.any(AbortSignal))
     const first = pending.get('job-claude-0')!
     await act(async () => first.update?.({ id: 'job-claude-0', pluginId: 'claude', role: 'bot', status: 'running', text: 'partial' }))
     expect(container.textContent).toContain('partial')
@@ -928,6 +929,7 @@ describe('HeadlessBotWorkspace', () => {
         prompt: 'continue ordinary work', projectId: 'project-a', cwd: '/repo', resume: 'restored-ordinary-resume',
       }),
       expect.any(Function),
+      expect.any(AbortSignal),
     ))
     expect(container.textContent).toContain('continue ordinary work')
   })
@@ -947,6 +949,7 @@ describe('HeadlessBotWorkspace', () => {
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'continue without context' }),
       expect.any(Function),
+      expect.any(AbortSignal),
     ))
   })
 
@@ -986,6 +989,7 @@ describe('HeadlessBotWorkspace', () => {
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'interrupted ordinary task' }),
       expect.any(Function),
+      expect.any(AbortSignal),
     ))
   })
 
@@ -1004,6 +1008,7 @@ describe('HeadlessBotWorkspace', () => {
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'orphan ordinary work', resume: 'orphan-resume' }),
       expect.any(Function),
+      expect.any(AbortSignal),
     ))
   })
 
@@ -1023,6 +1028,7 @@ describe('HeadlessBotWorkspace', () => {
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: 'work from another worktree', resume: 'old-resume' }),
       expect.any(Function),
+      expect.any(AbortSignal),
     ))
   })
 

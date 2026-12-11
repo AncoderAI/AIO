@@ -9,7 +9,10 @@ const dirs: string[] = []
 const testShell = ['/bin/zsh', '/bin/bash', '/bin/sh'].find((shell) => {
   try { accessSync(shell, constants.X_OK); return true } catch { return false }
 }) ?? '/bin/sh'
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+afterEach(() => {
+  vi.useRealTimers()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
 const waitFor = async (predicate: () => boolean, timeout = 4_000) => {
   const started = Date.now()
   while (Date.now() - started < timeout) { if (predicate()) return; await new Promise((resolve) => setTimeout(resolve, 30)) }
@@ -146,6 +149,136 @@ describe('TerminalService', () => {
       await service.kill(owner, terminalId)
     }
   }, 15_000)
+
+  it('starts the readiness timeout after queued submissions and reports the missing signals', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    const owner = { id: 46, isDestroyed: () => false, send: vi.fn() }
+    const service = new TerminalService(async (cwd) => cwd, () => testShell)
+    const terminalId = 'readiness-fixture'
+    let releasePrevious: () => void = () => {}
+    const previous = new Promise<void>((resolve) => { releasePrevious = resolve })
+    const write = vi.fn()
+    const terminal = {
+      terminal: { write, pid: 1234 },
+      owner,
+      ownerId: owner.id,
+      cwd: process.cwd(),
+      shell: testShell,
+      agent: 'omp',
+      taskSubmission: previous,
+      bracketedPasteExpected: true,
+      bracketedPasteMode: true,
+      editorReadyTexts: ['READY'],
+      editorBusyTexts: [],
+      editorReady: false,
+      editorOutputWindow: '',
+      modeScanTail: '',
+      formatSubmission: (text: string) => `${text}\r`,
+      outputWindowStartedAt: 0,
+      outputWindowBytes: 0,
+      pendingOutput: '',
+      pendingOutputBytes: 0,
+      terminating: false,
+      exited: false,
+    }
+    ;(service as unknown as { terminals: Map<string, unknown> }).terminals.set(terminalId, terminal)
+
+    const submission = service.submitTask(owner, terminalId, 'queued task')
+    const submissionFailure = submission.then(() => undefined, (error: Error) => error)
+    let settled = false
+    void submission.then(() => { settled = true }, () => { settled = true })
+    await vi.advanceTimersByTimeAsync(9_000)
+    expect(settled).toBe(false)
+    releasePrevious()
+    await vi.advanceTimersByTimeAsync(7_999)
+    expect(settled).toBe(false)
+    await vi.advanceTimersByTimeAsync(21)
+    const firstFailure = await submissionFailure
+    expect(firstFailure).toBeInstanceOf(Error)
+    if (!(firstFailure instanceof Error)) throw new Error('Expected the queued submission to fail')
+    expect(firstFailure.message).toMatch(/editor prompt was not detected/)
+    expect(firstFailure.message).toMatch(/terminalId=readiness-fixture, agent=omp, queueWaitMs=9000, readyWaitMs=8000/)
+    expect(firstFailure.message).toMatch(/bracketedPasteMode=true, editorReady=false/)
+    expect(write).not.toHaveBeenCalled()
+
+    ;(terminal as { taskSubmission?: Promise<void> }).taskSubmission = undefined
+    terminal.bracketedPasteMode = false
+    terminal.editorReady = false
+    const missingBoth = service.submitTask(owner, terminalId, 'second task')
+    const missingBothFailure = missingBoth.then(() => undefined, (error: Error) => error)
+    await vi.advanceTimersByTimeAsync(8_020)
+    const secondFailure = await missingBothFailure
+    expect(secondFailure).toBeInstanceOf(Error)
+    if (!(secondFailure instanceof Error)) throw new Error('Expected the second submission to fail')
+    expect(secondFailure.message).toMatch(/bracketed paste mode is off and editor prompt was not detected/)
+    expect(secondFailure.message).toMatch(/queueWaitMs=0, readyWaitMs=8000/)
+    expect(secondFailure.message).not.toContain('second task')
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('cancels a queued readiness wait before writing terminal input', async () => {
+    vi.useFakeTimers()
+    const owner = { id: 47, isDestroyed: () => false, send: vi.fn() }
+    const service = new TerminalService(async (cwd) => cwd, () => testShell)
+    const terminalId = 'cancel-readiness-fixture'
+    let releasePrevious: () => void = () => {}
+    const previous = new Promise<void>((resolve) => { releasePrevious = resolve })
+    const write = vi.fn()
+    const terminal = {
+      terminal: { write, pid: 1235 }, owner, ownerId: owner.id, cwd: process.cwd(), shell: testShell, agent: 'omp',
+      taskSubmission: previous,
+      bracketedPasteExpected: true, bracketedPasteMode: false, editorReadyTexts: ['READY'], editorBusyTexts: [], editorReady: false,
+      editorOutputWindow: '', modeScanTail: '', formatSubmission: (text: string) => `${text}\r`, outputWindowStartedAt: 0,
+      outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, terminating: false, exited: false,
+    }
+    ;(service as unknown as { terminals: Map<string, unknown> }).terminals.set(terminalId, terminal)
+    const controller = new AbortController()
+    const submission = service.submitTask(owner, terminalId, 'cancelled task', controller.signal)
+    const failure = submission.then(() => undefined, (error: Error) => error)
+    controller.abort()
+    releasePrevious()
+    await vi.advanceTimersByTimeAsync(0)
+    const error = await failure
+    expect(error).toBeInstanceOf(Error)
+    if (!(error instanceof Error)) throw new Error('Expected cancellation error')
+    expect(error.message).toMatch(/^Terminal submission cancelled/)
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('does not interrupt a send after its first write and marks write failures as uncertain', async () => {
+    vi.useFakeTimers()
+    const owner = { id: 48, isDestroyed: () => false, send: vi.fn() }
+    const service = new TerminalService(async (cwd) => cwd, () => testShell)
+    const terminalId = 'post-write-fixture'
+    const write = vi.fn()
+    const terminal = {
+      terminal: { write, pid: 1236 }, owner, ownerId: owner.id, cwd: process.cwd(), shell: testShell, agent: 'omp',
+      bracketedPasteExpected: true, bracketedPasteMode: true, editorReadyTexts: ['READY'], editorBusyTexts: [], editorReady: true,
+      editorOutputWindow: '', modeScanTail: '', formatSubmission: (text: string) => `${text}\r`, outputWindowStartedAt: 0,
+      outputWindowBytes: 0, pendingOutput: '', pendingOutputBytes: 0, terminating: false, exited: false,
+    }
+    ;(service as unknown as { terminals: Map<string, unknown> }).terminals.set(terminalId, terminal)
+    const controller = new AbortController()
+    const submission = service.submitTask(owner, terminalId, 'submitted task', controller.signal)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(write).toHaveBeenCalledTimes(1)
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(200)
+    await expect(submission).resolves.toBeUndefined()
+    expect(write).toHaveBeenCalledTimes(2)
+
+    ;(terminal as { taskSubmission?: Promise<void> }).taskSubmission = undefined
+    write.mockReset()
+    write.mockImplementationOnce(() => { throw new Error('PTY write failed') })
+    const failed = service.submitTask(owner, terminalId, 'uncertain task')
+    const failedOutcome = failed.then(() => undefined, (error: Error) => error)
+    await vi.advanceTimersByTimeAsync(0)
+    const uncertain = await failedOutcome
+    expect(uncertain).toBeInstanceOf(Error)
+    if (!(uncertain instanceof Error)) throw new Error('Expected uncertain submission error')
+    expect(uncertain.message).toBe('Terminal submission status unknown: PTY write failed')
+  })
 
   it('submits plain text and a separate Enter when bracketed paste is disabled', async () => {
     const cwd = process.cwd()

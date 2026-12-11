@@ -5,4 +5,9 @@
 .terminal-workspace-input__controls > .bot-selector { min-width: 0; max-width: 148px; }
 .terminal-workspace-input__send { margin-left: auto; }
 .terminal-workspace-input__error { margin: 0 7px; color: var(--danger); font-size: 10.5px; overflow-wrap: anywhere; }
+.terminal-workspace-input__status { display: flex; align-items: center; flex-wrap: wrap; column-gap: 8px; margin: 0 7px; color: var(--text-secondary); font-size: 10.5px; overflow-wrap: anywhere; }
+.terminal-workspace-input__status button { padding: 2px; color: inherit; background: transparent; text-decoration: underline; }
+.terminal-workspace-input__diagnostic { position: relative; min-width: 0; }
+.terminal-workspace-input__diagnostic summary { cursor: pointer; }
+.terminal-workspace-input__diagnostic p { position: absolute; z-index: 1; inset-inline-start: 0; bottom: 100%; width: min(360px, 100%); margin: 0 0 4px; padding: 6px 8px; border: var(--border-width) solid var(--border-strong); border-radius: 6px; background: var(--surface-raised); }
 .terminal-workspace-input__edit { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: 11px; white-space: nowrap; }

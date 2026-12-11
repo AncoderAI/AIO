@@ -13,7 +13,7 @@ import { useI18n } from '@/lib/i18n'
 import { IconButton } from './ui'
 import { ResizeHandle } from './ResizeHandle'
 
-export interface TerminalTaskTarget { submit(text: string): Promise<void> }
+export interface TerminalTaskTarget { tabId: string; submit(text: string, signal?: AbortSignal): Promise<void> }
 
 export interface TerminalLaunch {
   cwd: string
@@ -73,17 +73,17 @@ interface TerminalTab {
   launch: TerminalLaunch
 }
 
-interface TerminalViewHandle {
+interface TerminalViewHandle extends TerminalTaskTarget {
   switchGatewayModel(route: string): Promise<void>
   focus(): void
   routeKey(event: KeyboardEvent): boolean
   clear(): void
   clearSelection(): void
   readSelection(): Pick<TerminalPromptContext, 'text' | 'truncated'>
-  submit(text: string): Promise<void>
 }
 
 interface TerminalViewProps {
+  tabId: string
   cwd?: string
   branch?: string
   ownerProjectId?: string
@@ -116,7 +116,7 @@ export interface TerminalDrawerHandle {
   submitToAgent(agent: TerminalAgent, text: string): Promise<void>
   getActiveWorkspaceAgent(agent: TerminalAgent, role?: 'bot'): TerminalTaskTarget | Promise<TerminalTaskTarget> | undefined
   getActiveModelSwitchTarget(agent: TerminalAgent): { tabId: string; switchModel(route: string): Promise<void> } | undefined
-  activateWorkspaceAgent(agent?: TerminalAgent, cwd?: string, role?: 'bot'): Pick<TerminalViewHandle, 'submit'> | undefined
+  activateWorkspaceAgent(agent?: TerminalAgent, cwd?: string, role?: 'bot'): TerminalTaskTarget | undefined
   submitToBot(agent: TerminalAgent, text: string): Promise<void>
   closeBot(): void
 }
@@ -169,7 +169,7 @@ function readTerminalContent(terminal: Terminal): { content: string; contentTrun
   return { content: bounded.text, contentTruncated: bounded.truncated }
 }
 
-const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ cwd, branch, ownerProjectId, sessionPath, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, label, visible, preserveInputFocus, onInteract, onRestoreSettled, onStateChange, onSelectionChange, onTerminated, onError }, ref) {
+const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function TerminalView({ tabId, cwd, branch, ownerProjectId, sessionPath, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, label, visible, preserveInputFocus, onInteract, onRestoreSettled, onStateChange, onSelectionChange, onTerminated, onError }, ref) {
   const { t } = useI18n()
   const [starting, setStarting] = useState(Boolean(agent && cwd && window.prime))
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null)
@@ -202,7 +202,8 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   labelRef.current = label
   tRef.current = t
 
-  const submit = useCallback(async (text: string) => {
+  const submit = useCallback(async (text: string, signal?: AbortSignal) => {
+    if (signal?.aborted) throw new Error('Terminal submission cancelled')
     const terminal = terminalRef.current
     const id = terminalIdRef.current
     if (!terminal || !id || !runningRef.current || !window.prime) {
@@ -215,8 +216,21 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
         throw new Error(tRef.current('terminal.promptControls'))
       }
     }
-    if (window.prime.terminal.submitTask) {
-      await window.prime.terminal.submitTask(id, text)
+    const bridge = window.prime.terminal
+    if (bridge.submitTask) {
+      if (!signal || !bridge.cancelTaskSubmission) {
+        await bridge.submitTask(id, text)
+        return
+      }
+      const submissionId = crypto.randomUUID()
+      const cancel = () => { void bridge.cancelTaskSubmission?.(submissionId).catch(() => undefined) }
+      const pending = bridge.submitTask(id, text, submissionId)
+      signal.addEventListener('abort', cancel, { once: true })
+      try {
+        await pending
+      } finally {
+        signal.removeEventListener('abort', cancel)
+      }
       return
     }
     const bracketed = terminal.modes.bracketedPasteMode
@@ -226,6 +240,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
   }, [])
 
   useImperativeHandle(ref, () => ({
+    tabId,
     switchGatewayModel: async (route) => {
       const id = terminalIdRef.current
       const terminal = window.prime?.terminal
@@ -253,7 +268,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       return terminal ? boundTerminalText(terminal.getSelection(), TERMINAL_SELECTION_MAX_CHARS) : { text: '', truncated: false }
     },
     submit,
-  }), [submit])
+  }), [submit, tabId])
 
   const publishActiveContext = () => {
     const terminal = terminalRef.current
@@ -501,7 +516,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
           announceExit(earlyExit)
           onConnect?.(new Error(tRef.current('terminal.processExited', { code: earlyExit })))
         } else {
-          onConnect?.({ submit })
+          onConnect?.({ tabId, submit })
         }
       }
       const creation = adoptedTerminalId
@@ -566,7 +581,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
       terminalRef.current = null
       fitRef.current = null
     }
-  }, [cwd, branch, ownerProjectId, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, submit])
+  }, [tabId, cwd, branch, ownerProjectId, shell, agent, fresh, projectId, restoreId, role, adoptedTerminalId, adoptedShell, onConnect, submit])
 
   return <>
     <div
@@ -799,6 +814,7 @@ export const TerminalDrawer = forwardRef<TerminalDrawerHandle, TerminalDrawerPro
         {tabs.map((tab) => (
           <TerminalView
             key={tab.id}
+            tabId={tab.id}
             ref={(handle) => { if (handle) viewRefs.current.set(tab.id, handle); else viewRefs.current.delete(tab.id) }}
             cwd={tab.launch.cwd}
             branch={tab.launch.branch}

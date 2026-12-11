@@ -3,6 +3,7 @@ import type { CodingSession } from '../../src/types/coding'
 import type { BotDispatchSummary, HeadlessJob, RuntimeInfo } from '../../src/types/api'
 import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
+import { AdaptiveCapacityController } from '../../research/tauri-spike/adaptive-capacity'
 
 const runningSession = (id = 'coding-session'): CodingSession => ({
   id, provider: 'claude', cwd: '/project', status: 'running', revision: 1,
@@ -10,6 +11,111 @@ const runningSession = (id = 'coding-session'): CodingSession => ({
 })
 
 describe('headless coding CLI service', () => {
+  it('reserves capacity atomically across concurrent asynchronous starts', async () => {
+    let releaseAuthorization!: () => void
+    const authorization = new Promise<void>((resolve) => { releaseAuthorization = resolve })
+    let sessions = 0
+    const capacityController = new AdaptiveCapacityController({
+      getConfiguredLimit: () => 1,
+      getAutomatic: () => false,
+      readResources: () => ({
+        parallelism: 8, cpuUtilization: 0.2,
+        totalMemoryBytes: 16 * 1024 ** 3, freeMemoryBytes: 8 * 1024 ** 3,
+      }),
+    })
+    const startCoding = vi.fn(async () => runningSession('session-' + ++sessions))
+    const service = new HeadlessService({
+      capacityController,
+      authorize: async (_project, cwd) => { if (cwd === '/one') await authorization; return cwd },
+      requireReady: async () => '/bin/claude',
+      startCoding,
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const first = service.start({ pluginId: 'claude', projectId: 'one', cwd: '/one', prompt: 'one' })
+    const second = service.start({ pluginId: 'claude', projectId: 'two', cwd: '/two', prompt: 'two' })
+    await vi.waitFor(() => expect(capacityController.stats()).toMatchObject({ activeCount: 1, pendingCount: 1 }))
+    expect(startCoding).not.toHaveBeenCalled()
+    releaseAuthorization()
+    await first
+    expect(startCoding).toHaveBeenCalledTimes(1)
+    service.onCodingSession({ ...runningSession('session-1'), status: 'idle', revision: 2 })
+    await second
+    expect(startCoding).toHaveBeenCalledTimes(2)
+    service.onCodingSession({ ...runningSession('session-2'), status: 'idle', revision: 2 })
+    expect(capacityController.stats()).toMatchObject({ activeCount: 0, pendingCount: 0 })
+    capacityController.close()
+  })
+
+  it('releases failed starts and yields a Bot slot while its worker runs', async () => {
+    const capacityController = new AdaptiveCapacityController({
+      getConfiguredLimit: () => 1,
+      getAutomatic: () => false,
+      readResources: () => ({
+        parallelism: 8, cpuUtilization: 0.2,
+        totalMemoryBytes: 16 * 1024 ** 3, freeMemoryBytes: 8 * 1024 ** 3,
+      }),
+    })
+    let sessions = 0
+    const service = new HeadlessService({
+      capacityController,
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async (plugin) => {
+        if (plugin === 'pi') throw new Error('missing')
+        return '/bin/claude'
+      },
+      startCoding: async () => runningSession('session-' + ++sessions),
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+      prepareBot: async () => ({ id: 'bot', environment: {}, systemPrompt: 'Bot' }),
+    })
+    await expect(service.start({ pluginId: 'pi', projectId: 'failed', cwd: '/failed', prompt: 'fail' })).rejects.toThrow('missing')
+    expect(capacityController.stats().activeCount).toBe(0)
+    const root = await service.start({ pluginId: 'claude', projectId: 'root', cwd: '/root', prompt: 'root', role: 'bot' })
+    const workerPromise = service.start({ pluginId: 'claude', projectId: 'worker', cwd: '/worker', prompt: 'worker' })
+    await service.withYieldedCapacity(root.id, async () => {
+      const worker = await workerPromise
+      expect(worker.projectId).toBe('worker')
+      service.onCodingSession({ ...runningSession('session-2'), status: 'idle', revision: 2 })
+    })
+    expect(capacityController.stats()).toMatchObject({ activeCount: 1, pendingCount: 0 })
+    service.onCodingSession({ ...runningSession('session-1'), status: 'idle', revision: 2 })
+    expect(capacityController.stats().activeCount).toBe(0)
+    capacityController.close()
+  })
+
+  it('cancels after admission while authorization is in flight without launching or leaking capacity', async () => {
+    let releaseAuthorization!: () => void
+    const authorization = new Promise<void>((resolve) => { releaseAuthorization = resolve })
+    const capacityController = new AdaptiveCapacityController({
+      getConfiguredLimit: () => 1,
+      getAutomatic: () => false,
+      readResources: () => ({
+        parallelism: 8, cpuUtilization: 0.2,
+        totalMemoryBytes: 16 * 1024 ** 3, freeMemoryBytes: 8 * 1024 ** 3,
+      }),
+    })
+    const startCoding = vi.fn(async () => runningSession())
+    const prepareBot = vi.fn(async () => ({ id: 'bot', environment: {}, systemPrompt: 'Bot' }))
+    const service = new HeadlessService({
+      capacityController,
+      authorize: async () => { await authorization; return '/project' },
+      requireReady: async () => '/bin/claude',
+      startCoding,
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(), prepareBot,
+    })
+    const controller = new AbortController()
+    const start = service.start({
+      pluginId: 'claude', projectId: 'project', cwd: '/project', prompt: 'task', role: 'bot',
+    }, undefined, controller.signal)
+    await vi.waitFor(() => expect(capacityController.stats().activeCount).toBe(1))
+    controller.abort()
+    releaseAuthorization()
+    await expect(start).rejects.toMatchObject({ name: 'AbortError' })
+    expect(prepareBot).not.toHaveBeenCalled()
+    expect(startCoding).not.toHaveBeenCalled()
+    expect(capacityController.stats()).toMatchObject({ activeCount: 0, pendingCount: 0 })
+    capacityController.close()
+  })
+
   it('publishes a live dispatch summary and retains it through Bot completion', async () => {
     const publish = vi.fn()
     let summarize: ((summary: BotDispatchSummary) => void) | undefined
@@ -81,6 +187,41 @@ describe('headless coding CLI service', () => {
     expect(service.listActive().map((job) => job.id)).toEqual([first.id, second.id])
     service.onCodingSession({ ...runningSession('session-1'), status: 'idle', revision: 2 })
     expect(service.listActive().map((job) => job.id)).toEqual([second.id])
+  })
+
+  it('pages lightweight running metadata without transcript or activity payloads', async () => {
+    let sessions = 0
+    const service = new HeadlessService({
+      capacityController: new AdaptiveCapacityController({
+        getConfiguredLimit: () => 200,
+        getAutomatic: () => false,
+        baseline: 200,
+        readResources: () => ({ parallelism: 32, cpuUtilization: 0, totalMemoryBytes: 64 * 1024 ** 3, freeMemoryBytes: 48 * 1024 ** 3 }),
+      }),
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async () => ({
+        ...runningSession('page-' + ++sessions),
+        messages: [
+          { role: 'user', text: 'task' },
+          { role: 'assistant', text: 'large transcript', activities: [{ id: 'tool', kind: 'tool', name: 'read', status: 'running' }] },
+        ],
+      }),
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    await Promise.all(Array.from({ length: 130 }, (_, index) => service.start({
+      pluginId: 'claude',
+      projectId: 'page-project-' + index,
+      cwd: '/project',
+      prompt: 'task',
+    })))
+    const first = service.listRunningSummaries()
+    expect(first.jobs).toHaveLength(128)
+    expect(first.next).toBe(first.jobs.at(-1)?.id)
+    expect(first.jobs.every((job) => job.text === '' && !job.tools && !job.activities)).toBe(true)
+    const second = service.listRunningSummaries(first.next)
+    expect(second.jobs).toHaveLength(2)
+    expect(second.next).toBeUndefined()
   })
 
   it('gives an ordinary headless turn a follow-up inbox and accepts its decisions', async () => {
@@ -247,20 +388,26 @@ describe('headless coding CLI service', () => {
     await expect(service.start({ ...request, pluginId: 'claude' })).rejects.toThrow('Invalid Codex reasoning effort')
   })
 
-  it('enforces a configurable active-task limit without consuming history capacity', async () => {
+  it('queues beyond a configurable active-task limit and admits after completion', async () => {
+    let sessions = 0
     const service = new HeadlessService({
       maxActiveJobs: 1,
       authorize: async (_project, cwd) => cwd,
       requireReady: async () => '/bin/claude',
-      startCoding: async () => runningSession(),
+      startCoding: async () => runningSession('limited-' + ++sessions),
       cancelCoding: vi.fn(),
       startOmp: vi.fn(),
       cancelOmp: vi.fn(),
       publish: vi.fn(),
     })
     await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'first' })
-    await expect(service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'second' }))
-      .rejects.toThrow('concurrency limit reached')
+    let secondStarted = false
+    const second = service.start({ pluginId: 'claude', projectId: 'project-2', cwd: '/project', prompt: 'second' })
+      .then((job) => { secondStarted = true; return job })
+    await Promise.resolve()
+    expect(secondStarted).toBe(false)
+    service.onCodingSession({ ...runningSession('limited-1'), status: 'idle', revision: 2 })
+    await expect(second).resolves.toMatchObject({ projectId: 'project-2', status: 'running' })
   })
 
   it('delivers ordinary OMP progress before the first reply and the startup receipt', async () => {

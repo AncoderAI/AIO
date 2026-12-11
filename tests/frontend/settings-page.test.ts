@@ -175,6 +175,7 @@ describe('settings field ownership', () => {
       claudeMaxConnections: 'agent',
       codexMaxRuntimes: 'agent',
       headlessMaxActiveJobs: 'agent',
+      headlessAutoConcurrency: 'agent',
       cliDiagnosticRetentionMiB: 'agent',
       codingHistoryRetentionSessions: 'agent',
     })

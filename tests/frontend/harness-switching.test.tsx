@@ -349,6 +349,32 @@ describe('provider catalog', () => {
 })
 
 describe('harness settings surfaces', () => {
+  it('keeps shared headless concurrency settings available without OMP settings', async () => {
+    const noop = () => undefined
+    const noopAsync = async () => undefined
+    await act(async () => root.render(<SettingsPage
+      showOmpSettings={false}
+      settings={DEFAULT_SETTINGS}
+      meta={meta}
+      providerCatalog={null}
+      initialSection="agent"
+      onUpdate={noop}
+      onResetBrowser={noop}
+      onOpenDocs={noop}
+      onRefreshProviders={noopAsync}
+      onRefreshHarnesses={noopAsync}
+      onSetProviderEnabled={noopAsync}
+      onSetAllProvidersEnabled={noopAsync}
+      onSetAllProvidersDisabled={noopAsync}
+      onSetModelEnabled={noopAsync}
+      onDiagnosticsSummary={async () => ({ directory: '', files: [], totalBytes: 0 })}
+      onExportDiagnostics={async () => ({ ok: false, canceled: true }) as const}
+      onRevealDiagnostics={async () => true}
+    />))
+    expect(container.textContent).toContain('Headless task dispatch')
+    expect(container.textContent).toContain('Automatic headless concurrency')
+  })
+
   it('follows a changed initial section while the settings page stays mounted', async () => {
     const noop = () => undefined
     const noopAsync = async () => undefined

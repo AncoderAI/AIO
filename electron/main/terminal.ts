@@ -91,6 +91,7 @@ const MAX_TERMINAL_CONTEXT_CHARS = 48 * 1024
 const BRACKETED_PASTE_ON = `${String.fromCharCode(27)}[?2004h`
 const BRACKETED_PASTE_OFF = `${String.fromCharCode(27)}[?2004l`
 const WINDOWS_COMMAND_LINE_LIMIT = 32_767
+const TERMINAL_READY_TIMEOUT_MS = 8_000
 
 function windowsArgumentLength(value: string): number {
   if (value && !/[\s"]/.test(value)) return value.length
@@ -296,8 +297,9 @@ export class TerminalService {
     if (isTaskValue && terminal.agent) terminal.taskSummary = taskSummary || undefined
   }
 
-  submitTask(owner: TerminalOwner, idValue: unknown, textValue: unknown): Promise<void> {
-    const terminal = this.owned(owner, idValue)
+  submitTask(owner: TerminalOwner, idValue: unknown, textValue: unknown, signal?: AbortSignal): Promise<void> {
+    const terminalId = requireString(idValue, 'terminalId', { min: 1, max: 128 })
+    const terminal = this.owned(owner, terminalId)
     const text = requireString(textValue, 'terminal task', { min: 1, max: 64 * 1024 })
     const normalized = text.replace(/\r\n?|\n/g, '\r')
     for (const character of normalized) {
@@ -307,11 +309,19 @@ export class TerminalService {
       }
     }
     const summary = summarizeCodingTask(normalized.replaceAll('\r', '\n'))
-    const deadline = Date.now() + 8_000
+    const queuedAt = Date.now()
     const previous = terminal.taskSubmission ?? Promise.resolve()
     const submission = previous.catch(() => undefined).then(async () => {
+      if (signal?.aborted) throw new Error('Terminal submission cancelled before input')
       if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
-      await this.waitForTerminalReady(terminal, deadline)
+      const readyWaitStartedAt = Date.now()
+      await this.waitForTerminalReady(terminal, {
+        terminalId,
+        queueWaitMs: readyWaitStartedAt - queuedAt,
+        readyWaitStartedAt,
+        deadline: readyWaitStartedAt + TERMINAL_READY_TIMEOUT_MS,
+      }, signal)
+      if (signal?.aborted) throw new Error('Terminal submission cancelled before input')
       if (!terminal.bracketedPasteMode && /[\r\t]/.test(normalized)) {
         throw new TypeError('terminal task requires bracketed paste mode for multiline input')
       }
@@ -319,12 +329,17 @@ export class TerminalService {
       const formatted = terminal.formatSubmission(normalized, terminal.bracketedPasteMode)
       // The CLI must finish handling the paste before it receives Enter.
       // Sending both in one PTY write can leave the request as an editor draft.
-      terminal.terminal.write(formatted.slice(0, -1))
-      await new Promise<void>((resolve) => setTimeout(resolve, 100))
-      if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
-      terminal.terminal.write(formatted.slice(-1))
-      terminal.taskSummary = summary || undefined
-      await new Promise<void>((resolve) => setTimeout(resolve, 100))
+      try {
+        terminal.terminal.write(formatted.slice(0, -1))
+        await new Promise<void>((resolve) => setTimeout(resolve, 100))
+        if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
+        terminal.terminal.write(formatted.slice(-1))
+        terminal.taskSummary = summary || undefined
+        await new Promise<void>((resolve) => setTimeout(resolve, 100))
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        throw new Error(`Terminal submission status unknown: ${message}`)
+      }
     })
     const queued = submission.finally(() => {
       if (terminal.taskSubmission === queued) terminal.taskSubmission = undefined
@@ -333,14 +348,23 @@ export class TerminalService {
     return queued
   }
 
-  private async waitForTerminalReady(terminal: OwnedTerminal, deadline: number): Promise<void> {
+  private async waitForTerminalReady(
+    terminal: OwnedTerminal,
+    timing: { terminalId: string; queueWaitMs: number; readyWaitStartedAt: number; deadline: number },
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (terminal.bracketedPasteExpected) {
-      while ((!terminal.bracketedPasteMode || !terminal.editorReady) && !terminal.terminating && !terminal.exited && Date.now() < deadline) {
+      while ((!terminal.bracketedPasteMode || !terminal.editorReady) && !terminal.terminating && !terminal.exited && !signal?.aborted && Date.now() < timing.deadline) {
         await new Promise<void>((resolve) => setTimeout(resolve, 20))
       }
+      if (signal?.aborted) throw new Error('Terminal submission cancelled before input')
       if (!terminal.bracketedPasteMode || !terminal.editorReady) {
         if (terminal.terminating || terminal.exited) throw new Error('Terminal is not running')
-        throw new Error('Coding CLI did not become ready for terminal input')
+        const missing = [
+          !terminal.bracketedPasteMode ? 'bracketed paste mode is off' : undefined,
+          !terminal.editorReady ? 'editor prompt was not detected' : undefined,
+        ].filter(Boolean).join(' and ')
+        throw new Error(`Coding CLI did not become ready for terminal input: ${missing} (terminalId=${timing.terminalId}, agent=${terminal.agent ?? 'unknown'}, queueWaitMs=${timing.queueWaitMs}, readyWaitMs=${Date.now() - timing.readyWaitStartedAt}, bracketedPasteMode=${terminal.bracketedPasteMode}, editorReady=${terminal.editorReady})`)
       }
     }
   }

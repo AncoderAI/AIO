@@ -56,7 +56,7 @@ function boundedInteger(value: unknown, fallback: number, min: number, max: numb
 
 function manifestState(manifest: unknown): State {
   if (!manifest || typeof manifest !== 'object' || !('tasks' in manifest) || !Array.isArray(manifest.tasks)
-    || !manifest.tasks.length || manifest.tasks.length > 1000) throw new TypeError('Queue requires 1 to 1000 tasks')
+    || !manifest.tasks.length || manifest.tasks.length > 10_000) throw new TypeError('Queue requires 1 to 10000 tasks')
   const options = manifest as Partial<State>
   const ids = new Set<string>()
   const tasks = manifest.tasks.map((item: unknown): Task => {

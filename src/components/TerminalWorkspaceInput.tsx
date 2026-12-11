@@ -1,5 +1,5 @@
 import { Send, SquareTerminal } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from 'react'
 import type { CodingCliPluginStatus, TerminalAgent } from '@/types/api'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -21,7 +21,9 @@ export interface TerminalWorkspaceInputProps {
   botPicker: ReactNode
   botModelPicker?: ReactNode
   targetLabel?: string
-  onSend(prompt: string): Promise<void>
+  submissionTarget?: string
+  canCancelSubmission?: boolean
+  onSend(prompt: string, bindTarget: (target: string) => void, signal: AbortSignal): Promise<void>
   messageEnterAction?: 'send' | 'newline'
 }
 
@@ -33,14 +35,23 @@ const agentLabelKeys: Record<TerminalAgent, MessageKey> = {
   pi: 'dualWorkspace.agent.pi',
 }
 
-export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeAvailable, useWorktree = false, onUseWorktreeChange, cliPlugins, onSelect, agentModelPicker, botPicker, botModelPicker, targetLabel, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
+export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeAvailable, useWorktree = false, onUseWorktreeChange, cliPlugins, onSelect, agentModelPicker, botPicker, botModelPicker, targetLabel, submissionTarget = agent, canCancelSubmission = false, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
   const { t } = useI18n()
   const { countSelection, rankOptions } = useChoiceFrequency('terminal-cli')
   const [draft, setDraft] = useState('')
-  const [sending, setSending] = useState(false)
+  const [sendingTargets, setSendingTargets] = useState<ReadonlyMap<string, boolean>>(() => new Map())
   const [attaching, setAttaching] = useState(false)
-  const [error, setError] = useState('')
-  const inFlight = useRef(false)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const inFlight = useRef(new Map<string, AbortController>())
+  const activeTarget = useRef(submissionTarget)
+  const draftRevision = useRef(0)
+  const sending = sendingTargets.has(submissionTarget)
+  const cancelling = sendingTargets.get(submissionTarget) === true
+  const error = errors[submissionTarget]
+  const notSent = error?.startsWith('Coding CLI did not become ready for terminal input')
+    || error === t('terminal.agentNotReady') || error === 'Terminal is not running'
+  const cancelled = error?.startsWith('Terminal submission cancelled')
+  const uncertain = error?.startsWith('Terminal submission status unknown:') || error?.includes('No response from AIO service:')
   const draftRef = useRef<HTMLTextAreaElement>(null)
   const pendingCaret = useRef<number | undefined>(undefined)
   const plugin = cliPlugins?.find(({ id }) => id === agent)
@@ -54,6 +65,16 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
       hint: unavailable ? t('dualWorkspace.agent.unavailable') : undefined,
     }
   }), [cliPlugins, t])
+
+  useLayoutEffect(() => { activeTarget.current = submissionTarget }, [submissionTarget])
+
+  const setTargetError = (target: string, message: string) => {
+    setErrors((current) => ({ ...current, [target]: message }))
+  }
+
+  const updateSendingTargets = () => {
+    setSendingTargets(new Map([...inFlight.current].map(([target, controller]) => [target, controller.signal.aborted])))
+  }
 
   useEffect(() => {
     if (pendingCaret.current === undefined) return
@@ -75,21 +96,22 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
     if (!files.length) return
     const attach = window.prime?.terminal?.attachImage
     if (!attach) {
-      setError(t('dualWorkspace.terminal.imageUnavailable'))
+      setTargetError(submissionTarget, t('dualWorkspace.terminal.imageUnavailable'))
       return
     }
     if (!event.clipboardData.getData('text/plain')) event.preventDefault()
     const caret = event.currentTarget.selectionStart ?? draft.length
     setAttaching(true)
-    setError('')
+    setTargetError(submissionTarget, '')
     try {
       const paths: string[] = []
       for (const file of files) paths.push(await attach(await readPromptImage(file)))
       const insertion = paths.map((path) => `${path} `).join('')
+      draftRevision.current += 1
       setDraft((current) => current.slice(0, caret) + insertion + current.slice(caret))
       pendingCaret.current = caret + insertion.length
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason))
+      setTargetError(submissionTarget, reason instanceof Error ? reason.message : String(reason))
     } finally {
       setAttaching(false)
     }
@@ -98,18 +120,29 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
   const submit = async (event?: FormEvent) => {
     event?.preventDefault()
     const prompt = draft.trim()
-    if (!cwd || !prompt || selectionPending || inFlight.current) return
-    inFlight.current = true
-    setSending(true)
-    setError('')
+    let target = submissionTarget
+    if (!cwd || !prompt || attaching || selectionPending || uncertain || inFlight.current.has(target)) return
+    const revision = draftRevision.current
+    const controller = new AbortController()
+    inFlight.current.set(target, controller)
+    updateSendingTargets()
+    setTargetError(target, '')
     try {
-      await onSend(prompt)
-      setDraft((current) => current === draft ? '' : current)
+      await onSend(prompt, (resolvedTarget) => {
+        if (target === resolvedTarget) return
+        if (inFlight.current.has(resolvedTarget)) throw new Error(t('terminal.agentNotReady'))
+        inFlight.current.delete(target)
+        target = resolvedTarget
+        inFlight.current.set(target, controller)
+        updateSendingTargets()
+        setTargetError(target, '')
+      }, controller.signal)
+      if (activeTarget.current === target && draftRevision.current === revision) setDraft('')
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason))
+      setTargetError(target, reason instanceof Error ? reason.message : String(reason))
     } finally {
-      inFlight.current = false
-      setSending(false)
+      inFlight.current.delete(target)
+      updateSendingTargets()
     }
   }
 
@@ -124,7 +157,10 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
       value={draft}
       disabled={!cwd || sending}
       placeholder={cwd ? t('dualWorkspace.terminal.placeholder', { agent: targetLabel ?? plugin?.name ?? t(agentLabelKeys[agent]) }) : t('dualWorkspace.noProject')}
-      onChange={(event) => setDraft(event.target.value)}
+      onChange={(event) => {
+        draftRevision.current += 1
+        setDraft(event.target.value)
+      }}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.key !== 'Enter' || event.shiftKey || event.altKey) return
         const modified = event.ctrlKey || event.metaKey
@@ -134,7 +170,20 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
         if (!event.repeat) event.currentTarget.form?.requestSubmit()
       }}
     />
-    {error ? <p className="terminal-workspace-input__error" role="alert">{error}</p> : null}
+    {sending ? <div className="terminal-workspace-input__status" role="status">
+      <span>{t(cancelling ? 'dualWorkspace.terminal.cancelling' : 'dualWorkspace.terminal.waitingToSend')}</span>
+      {canCancelSubmission ? <button type="button" disabled={cancelling} onClick={() => {
+        inFlight.current.get(submissionTarget)?.abort()
+        updateSendingTargets()
+      }}>{t('common.cancel')}</button> : null}
+    </div> : notSent || cancelled || uncertain ? <div className="terminal-workspace-input__status" role="status">
+      {cancelled ? <span>{t('dualWorkspace.terminal.submissionCancelled')}</span>
+        : <details className="terminal-workspace-input__diagnostic">
+          <summary>{t(uncertain ? 'dualWorkspace.terminal.submissionUnknown' : 'dualWorkspace.terminal.notSent')}</summary>
+          <p>{error}</p>
+        </details>}
+      {uncertain ? <button type="button" onClick={() => setTargetError(submissionTarget, '')}>{t('dualWorkspace.terminal.confirmChecked')}</button> : null}
+    </div> : error ? <p className="terminal-workspace-input__error" role="alert">{error}</p> : null}
     <div className="terminal-workspace-input__controls">
       <MenuSelect
         compact
@@ -150,7 +199,7 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
       {botPicker}
       {botModelPicker}
       {worktreeAvailable ? <label className="terminal-workspace-input__edit"><input type="checkbox" checked={useWorktree} disabled={!cwd || sending} onChange={(event) => onUseWorktreeChange?.(event.currentTarget.checked)} />{t('dualWorkspace.terminal.editMode')}</label> : null}
-      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t('dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || sending || attaching || selectionPending}><Send size={14} /></button>
+      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t(notSent || cancelled ? 'dualWorkspace.terminal.retry' : 'dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || sending || attaching || selectionPending || uncertain}><Send size={14} /></button>
     </div>
   </form>
 }

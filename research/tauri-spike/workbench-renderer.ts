@@ -130,6 +130,8 @@ function terminalBridgeMethod(property: string): ((...args: never[]) => unknown)
       }
     case 'submitTask':
       return (...args: unknown[]) => request<void>('terminal:submit-task', args)
+    case 'cancelTaskSubmission':
+      return (submissionId: string) => request<boolean>('terminal:cancel-task-submission', [submissionId])
     case 'switchModel':
       return (...args: unknown[]) => request<void>('terminal:switch-model', args)
     case 'input':
@@ -193,9 +195,45 @@ function domainApi(domain: DesktopDomain): object {
           }
         }
       }
+      if (domain === 'headless' && property === 'listRunningJobs') {
+        return async () => {
+          const jobs = new Map<string, HeadlessJob>()
+          let cursor: string | undefined
+          do {
+            const page: { jobs: HeadlessJob[]; next?: string } = await request(
+              'headless:list-running-jobs', cursor === undefined ? [] : [cursor],
+            )
+            for (const job of page.jobs) jobs.set(job.id, job)
+            if (page.next && page.next === cursor) throw new Error('Invalid headless job cursor')
+            cursor = page.next
+          } while (cursor)
+          return [...jobs.values()]
+        }
+      }
       if (domain === 'headless' && property === 'run') {
-        return (options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void) => runHeadlessTask({
-          start: (input) => request('headless:start', [input]),
+        return (options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void, signal?: AbortSignal) => runHeadlessTask({
+          start: async (input) => {
+            signal?.throwIfAborted()
+            const receipt = await request<HeadlessJob | { requestId: string }>('headless:start', [input, true])
+            if (!('requestId' in receipt)) return receipt
+            const { requestId } = receipt
+            const cancel = () => { void request('headless:cancel-start', [requestId]).catch(() => undefined) }
+            if (signal?.aborted) cancel()
+            else signal?.addEventListener('abort', cancel, { once: true })
+            try {
+              for (;;) {
+                const status = await request<{ pending: true } | { job: HeadlessJob } | { error: string }>('headless:read-start', [requestId])
+                if ('job' in status) return status.job
+                if ('error' in status) throw new Error(status.error)
+                await new Promise<void>((resolve) => window.setTimeout(resolve, 500))
+              }
+            } catch (error) {
+              cancel()
+              throw error
+            } finally {
+              signal?.removeEventListener('abort', cancel)
+            }
+          },
           get: (id) => request('headless:get', [id]),
           cancel: (id) => request('headless:cancel', [id]),
           listen: (listener) => tauri.event.listen<DesktopEvent>('desktop-event', ({ payload }) => {

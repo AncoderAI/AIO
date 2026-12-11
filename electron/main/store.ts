@@ -4,6 +4,7 @@ import { open, rename, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { INTERFACE_FONT_SCALES, type AppSettings, type HarnessId, type ProjectRecord, type TerminalRestoreEntry } from '../../src/types/api'
+import { HEADLESS_DEFAULT_CONCURRENCY, HEADLESS_MAX_CONCURRENCY } from '../../src/lib/headless-limits'
 import { noopLogger, type Logger } from './logging'
 import { isRecord } from './validation'
 
@@ -143,7 +144,7 @@ export function defaultSettings(): AppSettings {
     browserAskForDownloads: true,
     terminalShell: defaultShell,
     reduceMotion: false,
-    headlessWorkspaceCards: false,
+    headlessWorkspaceCards: true,
     showReasoningSummaries: true,
     showToolCalls: true,
     messageEnterAction: 'queue',
@@ -160,7 +161,8 @@ export function defaultSettings(): AppSettings {
     claudeMaxTurnOutputMiB: 256,
     claudeMaxConnections: 4,
     codexMaxRuntimes: 6,
-    headlessMaxActiveJobs: 32,
+    headlessMaxActiveJobs: HEADLESS_DEFAULT_CONCURRENCY,
+    headlessAutoConcurrency: true,
     cliDiagnosticRetentionMiB: 1,
     codingHistoryRetentionSessions: 200,
   }
@@ -234,6 +236,9 @@ function parseSettings(value: unknown, legacyState = false): AppSettings {
   const activeHarness = value.activeHarness === 'omp'
     ? value.activeHarness as HarnessId
     : legacyState ? 'omp' : defaults.activeHarness
+  const storedHeadlessLimit = Number.isSafeInteger(value.headlessMaxActiveJobs)
+    && Number(value.headlessMaxActiveJobs) >= 1
+    && Number(value.headlessMaxActiveJobs) <= HEADLESS_MAX_CONCURRENCY
   return {
     theme: value.theme === 'light' || value.theme === 'dark' || value.theme === 'system' ? value.theme : defaults.theme,
     locale: value.locale === 'en' || value.locale === 'zh-CN' || value.locale === 'system' ? value.locale : defaults.locale,
@@ -270,7 +275,12 @@ function parseSettings(value: unknown, legacyState = false): AppSettings {
     claudeMaxTurnOutputMiB: boundedInteger(value.claudeMaxTurnOutputMiB, 0, 1_024, defaults.claudeMaxTurnOutputMiB),
     claudeMaxConnections: boundedInteger(value.claudeMaxConnections, 1, 32, defaults.claudeMaxConnections),
     codexMaxRuntimes: boundedInteger(value.codexMaxRuntimes, 1, 32, defaults.codexMaxRuntimes),
-    headlessMaxActiveJobs: boundedInteger(value.headlessMaxActiveJobs, 1, 128, defaults.headlessMaxActiveJobs),
+    headlessMaxActiveJobs: boundedInteger(value.headlessMaxActiveJobs, 1, HEADLESS_MAX_CONCURRENCY, defaults.headlessMaxActiveJobs),
+    // Older profiles have no mode flag. A stored numeric cap was an explicit
+    // fixed limit, so preserve that behavior across the adaptive-mode upgrade.
+    headlessAutoConcurrency: typeof value.headlessAutoConcurrency === 'boolean'
+      ? value.headlessAutoConcurrency
+      : !storedHeadlessLimit,
     cliDiagnosticRetentionMiB: boundedInteger(value.cliDiagnosticRetentionMiB, 1, 64, defaults.cliDiagnosticRetentionMiB),
     codingHistoryRetentionSessions: boundedInteger(value.codingHistoryRetentionSessions, 20, 5_000, defaults.codingHistoryRetentionSessions),
   }

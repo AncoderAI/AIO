@@ -297,6 +297,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
   const inFlight = useRef(new Set<string>())
+  const startingTasks = useRef(new Map<string, AbortController>())
   const inputOffers = useRef<{
     jobId: string
     steering: Set<string>
@@ -971,12 +972,19 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           messages: updateAssistant(current.messages, job),
         }))
       }
+      const controller = new AbortController()
+      startingTasks.current.set(key, controller)
+      if (pendingCancels.current.has(key)) controller.abort()
       let task: HeadlessTask
       for (;;) {
         try {
-          task = await run(options, onUpdate)
+          task = await run(options, onUpdate, controller.signal)
           break
         } catch (error) {
+          if (controller.signal.aborted) {
+            withdrewWhileWaiting = true
+            throw error
+          }
           if (errorMessage(error) !== HEADLESS_WORKTREE_BUSY_MESSAGE) throw error
           patch(key, (current) => current.waitingForWorktree ? current : {
             ...current,
@@ -1033,6 +1041,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         }
       }
       admitted = true
+      startingTasks.current.delete(key)
       activeJobId = task.id
       tasks.current.set(key, task)
       if (draftProjectId && delivery.persistenceId) {
@@ -1076,6 +1085,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         }
       })
     } catch (error) {
+      if (withdrewWhileWaiting && draftProjectId && delivery.persistenceId) {
+        removePendingInput(window.localStorage, role, draftProjectId, choice, delivery.persistenceId)
+      }
       pendingCancels.current.get(key)?.resolve(withdrewWhileWaiting)
       pendingCancels.current.delete(key)
       // Native delivery is only confirmed by a successful turn. Re-expose
@@ -1105,6 +1117,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         }
       })
     } finally {
+      startingTasks.current.delete(key)
       tasks.current.delete(key)
       inFlight.current.delete(key)
     }
@@ -1203,6 +1216,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       let resolve!: (value: boolean) => void
       const promise = new Promise<boolean>((done) => { resolve = done })
       pendingCancels.current.set(key, { promise, resolve })
+      startingTasks.current.get(key)?.abort()
       return promise
     }
     if (!task) {

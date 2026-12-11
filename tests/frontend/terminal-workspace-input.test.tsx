@@ -66,7 +66,7 @@ describe('TerminalWorkspaceInput', () => {
 
     write('  inspect the repository  ')
     await act(async () => container.querySelector<HTMLButtonElement>('[type="submit"]')!.click())
-    expect(onSend).toHaveBeenCalledWith('inspect the repository')
+    expect(onSend).toHaveBeenCalledWith('inspect the repository', expect.any(Function), expect.any(AbortSignal))
     expect(input().value).toBe('')
   })
 
@@ -90,7 +90,7 @@ describe('TerminalWorkspaceInput', () => {
     expect(checkbox().checked).toBe(false)
     write('update a file')
     await act(async () => input().form!.requestSubmit())
-    expect(onSend).toHaveBeenCalledWith('update a file')
+    expect(onSend).toHaveBeenCalledWith('update a file', expect.any(Function), expect.any(AbortSignal))
 
     await act(async () => checkbox().click())
     expect(onUseWorktreeChange).toHaveBeenLastCalledWith(true)
@@ -131,8 +131,97 @@ describe('TerminalWorkspaceInput', () => {
       input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }))
       await Promise.resolve()
     })
-    expect(onSend).toHaveBeenCalledWith('keep this')
+    expect(onSend).toHaveBeenCalledWith('keep this', expect.any(Function), expect.any(AbortSignal))
     expect(input().value).toBe('keep this')
     expect(container.querySelector('[role="alert"]')?.textContent).toContain('terminal rejected')
+  })
+
+  it('keeps a late error on its originating tab, even between tabs using the same CLI', async () => {
+    let rejectSubmission!: (error: Error) => void
+    const request = new Promise<void>((_resolve, reject) => { rejectSubmission = reject })
+    const sendFirst = vi.fn(() => request)
+    const sendSecond = vi.fn(async () => undefined)
+    await render({ submissionTarget: 'omp-1', onSend: sendFirst })
+    write('original draft')
+    await act(async () => input().form!.requestSubmit())
+
+    await render({ submissionTarget: 'omp-2', onSend: sendSecond })
+    expect(input().disabled).toBe(false)
+    write('second tab draft')
+    await act(async () => rejectSubmission(new Error('Editor did not become ready')))
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(input().value).toBe('second tab draft')
+    expect(sendSecond).not.toHaveBeenCalled()
+
+    await render({ submissionTarget: 'omp-1', onSend: sendFirst })
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('Editor did not become ready')
+    sendFirst.mockResolvedValueOnce(undefined)
+    await act(async () => input().form!.requestSubmit())
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('moves a new terminal submission to the resolved tab and keeps another tab’s draft after success', async () => {
+    let finishSubmission!: () => void
+    const request = new Promise<void>((resolve) => { finishSubmission = resolve })
+    const onSend = vi.fn((_prompt: string, bind: (target: string) => void) => {
+      bind('launched-tab')
+      return request
+    })
+    await render({ submissionTarget: 'new-omp', onSend })
+    write('shared draft')
+    await act(async () => input().form!.requestSubmit())
+
+    await render({ submissionTarget: 'launched-tab', onSend })
+    expect(input().disabled).toBe(true)
+    await render({ submissionTarget: 'other-tab' })
+    expect(input().disabled).toBe(false)
+    await act(async () => finishSubmission())
+    expect(input().value).toBe('shared draft')
+  })
+
+  it('shows waiting and confirmed cancellation without a red error', async () => {
+    let confirmCancellation!: () => void
+    let signal!: AbortSignal
+    const request = new Promise<void>((_resolve, reject) => {
+      confirmCancellation = () => reject(new Error('Terminal submission cancelled'))
+    })
+    await render({ canCancelSubmission: true, onSend: (_prompt, _bind, attempt) => {
+      signal = attempt
+      return request
+    } })
+    write('keep this draft')
+    await act(async () => input().form!.requestSubmit())
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Waiting to send')
+    const cancel = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Cancel')
+    await act(async () => cancel!.click())
+    expect(signal.aborted).toBe(true)
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Cancelling')
+    await act(async () => confirmCancellation())
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Cancelled')
+    expect(input().value).toBe('keep this draft')
+  })
+
+  it('offers retry after a readiness timeout and pauses after an uncertain submission', async () => {
+    const onSend = vi.fn(async () => undefined)
+      .mockRejectedValueOnce(new Error('Coding CLI did not become ready for terminal input: editor prompt was not detected'))
+      .mockRejectedValueOnce(new Error('Terminal submission status unknown: disconnected after paste'))
+    await render({ onSend })
+    write('keep this draft')
+    const sendButton = () => container.querySelector<HTMLButtonElement>('[type="submit"]')!
+    await act(async () => sendButton().click())
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Not sent')
+    expect(sendButton().getAttribute('aria-label')).toBe('Retry sending to terminal')
+
+    await act(async () => sendButton().click())
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Send status unknown')
+    await act(async () => input().form!.requestSubmit())
+    expect(onSend).toHaveBeenCalledTimes(2)
+    expect(input().value).toBe('keep this draft')
+    const acknowledge = [...container.querySelectorAll('button')].find((button) => button.textContent === 'I checked the terminal')
+    await act(async () => acknowledge!.click())
+    expect(sendButton().disabled).toBe(false)
   })
 })

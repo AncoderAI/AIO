@@ -6,6 +6,7 @@ import type { BotRecoveryResult, HeadlessProvider } from '../../src/types/api'
 import { isRecord } from '../../electron/main/validation'
 import { isTerminalAgent } from './cli-plugins/adapters'
 import { assertNamedBotWorkspace, type NamedBotWorkspaceIdentity } from './named-bot-workspace'
+import type { CapacityLease } from './adaptive-capacity'
 
 export type NamedBotTaskAgent = HeadlessProvider
 export type NamedBotTaskStatus = 'running' | 'idle' | 'failed'
@@ -58,8 +59,8 @@ interface RecoveryOptions {
   onResultsChanged?(): void
   reconcile?(input: NamedTaskRecoveryProbe): Promise<{ result?: string; error?: string }>
   restoreEnvironment?(task: { ownerId: string; task: string; cwd: string; projectId?: string }): {
-    environment: Record<string, string>; release(): void
-  } | Promise<{ environment: Record<string, string>; release(): void }>
+    environment: Record<string, string>; release(): void; bindCapacity?(lease: CapacityLease): void
+  } | Promise<{ environment: Record<string, string>; release(): void; bindCapacity?(lease: CapacityLease): void }>
 }
 
 export interface NamedBotTaskRun {
@@ -87,12 +88,18 @@ export interface StartNamedBotTaskInput {
   environment: Record<string, string>
   trustedEnvironment?: Record<string, string>
   onSettled?(): void | Promise<void>
+  onCapacityLease?(lease: CapacityLease): void
 }
 
 export interface ContinueNamedBotTaskOptions {
   environment?: Record<string, string>
   trustedEnvironment?: Record<string, string>
   onSettled?(): void | Promise<void>
+  onCapacityLease?(lease: CapacityLease): void
+}
+
+export interface NamedBotTaskCapacity {
+  acquire(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
 }
 
 const TASK_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
@@ -212,6 +219,7 @@ export class NamedBotTaskService {
     private readonly runners: Record<NamedBotTaskAgent, NamedBotTaskRunner>,
     private readonly resolveWorkspace?: NamedBotWorkspaceResolver,
     private readonly recovery: RecoveryOptions = {},
+    private readonly capacity?: NamedBotTaskCapacity,
   ) {}
 
   async listResults(ownerId: string): Promise<BotRecoveryResult[]> {
@@ -253,7 +261,7 @@ export class NamedBotTaskService {
           task.status = 'running'
           delete task.interrupted
           delete task.error
-          this.launch(task, task.prompt, {}, capability.environment, capability.release)
+          this.launch(task, task.prompt, {}, capability.environment, capability.release, capability.bindCapacity)
           continue
         }
         if (!this.recovery.reconcile || task.phase === 'admitted') continue
@@ -356,7 +364,7 @@ export class NamedBotTaskService {
       this.state.tasks.splice(this.state.tasks.indexOf(task), 1)
       throw error
     }
-    this.launch(task, input.prompt, input.environment, input.trustedEnvironment, input.onSettled)
+    this.launch(task, input.prompt, input.environment, input.trustedEnvironment, input.onSettled, input.onCapacityLease)
     return summary(task)
   }
 
@@ -413,7 +421,7 @@ export class NamedBotTaskService {
       Object.assign(task, saved)
       throw error
     }
-    this.launch(task, prompt, options.environment ?? {}, options.trustedEnvironment, options.onSettled)
+    this.launch(task, prompt, options.environment ?? {}, options.trustedEnvironment, options.onSettled, options.onCapacityLease)
     return summary(task)
   }
 
@@ -442,8 +450,15 @@ export class NamedBotTaskService {
       || [...this.turns.values()].includes(projectId)
   }
 
-  private launch(task: StoredNamedBotTask, prompt: string, environment: Record<string, string>, trustedEnvironment?: Record<string, string>, onSettled?: () => void | Promise<void>): void {
-    const turn = this.run(task, prompt, environment, trustedEnvironment, onSettled)
+  private launch(
+    task: StoredNamedBotTask,
+    prompt: string,
+    environment: Record<string, string>,
+    trustedEnvironment?: Record<string, string>,
+    onSettled?: () => void | Promise<void>,
+    onCapacityLease?: (lease: CapacityLease) => void,
+  ): void {
+    const turn = this.run(task, prompt, environment, trustedEnvironment, onSettled, onCapacityLease)
     this.turns.set(turn, task.projectId)
     void turn.finally(() => this.turns.delete(turn)).catch(() => undefined)
   }
@@ -455,9 +470,17 @@ export class NamedBotTaskService {
     return operation
   }
 
-  private async run(task: StoredNamedBotTask, prompt: string, environment: Record<string, string>, trustedEnvironment?: Record<string, string>, onSettled?: () => void | Promise<void>): Promise<NamedBotTaskSummary> {
+  private async run(
+    task: StoredNamedBotTask,
+    prompt: string,
+    environment: Record<string, string>,
+    trustedEnvironment?: Record<string, string>,
+    onSettled?: () => void | Promise<void>,
+    onCapacityLease?: (lease: CapacityLease) => void,
+  ): Promise<NamedBotTaskSummary> {
     const key = this.key(task.ownerId, task.task)
     const controller = new AbortController()
+    let capacityLease: CapacityLease | undefined
     this.active.set(key, controller)
     const checkpoint = (resume: string): void => {
       if (!resume || task.resume === resume) return
@@ -467,6 +490,12 @@ export class NamedBotTaskService {
       void this.persist().catch(() => undefined)
     }
     try {
+      capacityLease = await this.capacity?.acquire({
+        projectId: task.projectId ?? task.ownerId,
+        ...(task.workspace?.managed?.ownerProjectId ? { ownerProjectId: task.workspace.managed.ownerProjectId } : {}),
+        signal: controller.signal,
+      })
+      if (capacityLease) onCapacityLease?.(capacityLease)
       if (task.phase === 'admitted') {
         // Once this write commits, a restart must reconcile before any replay.
         task.phase = 'dispatched'
@@ -491,6 +520,7 @@ export class NamedBotTaskService {
       task.interrupted = controller.signal.aborted
       task.error = (error instanceof Error ? error.message : String(error)).slice(0, 500)
     } finally {
+      capacityLease?.release()
       this.active.delete(key)
       if (!task.interrupted) delete task.prompt
       task.updatedAt = new Date().toISOString()

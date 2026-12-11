@@ -17,6 +17,7 @@ interface DraftSettingFieldProps {
   normalize?(value: string): string
   onCommit(value: string): Promise<void> | void
   className?: string
+  disabled?: boolean
 }
 
 export function DraftSettingField({
@@ -28,6 +29,7 @@ export function DraftSettingField({
   normalize = (value) => value,
   onCommit,
   className,
+  disabled = false,
 }: DraftSettingFieldProps) {
   const { t } = useI18n()
   const [state, setState] = useState<DraftState>(() => createDraftState(committedValue))
@@ -87,6 +89,7 @@ export function DraftSettingField({
       <input
         id={id}
         className={className}
+        disabled={disabled}
         value={state.value}
         aria-invalid={Boolean(state.error)}
         aria-describedby={state.error ? errorId : undefined}
@@ -98,7 +101,7 @@ export function DraftSettingField({
       <button
         type="button"
         className="button"
-        disabled={!state.dirty || Boolean(state.error) || Boolean(state.pending)}
+        disabled={disabled || !state.dirty || Boolean(state.error) || Boolean(state.pending)}
         onClick={() => { void commit() }}
       >
         {state.pending ? t('settings.draftField.saving') : t('common.save')}

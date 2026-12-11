@@ -408,7 +408,7 @@ export default function App() {
   const terminalVisible = terminalOpen && view === 'session' && !gitGraphVisible && (!dualWorkspaceEnabled || !terminalPaneCollapsed)
   const compactTerminalWorkspace = terminalOpen && !workspace.loadingSession && workspace.messages.length === 0
   const openingTerminalsRef = useRef(new Set<string>())
-  const startingWorkspaceAgents = useRef(new Map<string, Promise<{ submit(text: string): Promise<void> }>>())
+  const startingWorkspaceAgents = useRef(new Map<string, Promise<TerminalTaskTarget>>())
   useEffect(() => { setHiddenTerminalProject(undefined) }, [terminalProjectKey])
   const git = gitStatusForWorkspace(gitSnapshot, activeCwd)
   const nonGitProject = gitSnapshot.cwd === activeCwd && !git.isRepo && (!git.error || isNotGitRepository(git.error))
@@ -428,8 +428,8 @@ export default function App() {
     terminalOpen: terminalVisible, terminalCompact: compactTerminalWorkspace, composerRuntime: codingChoice, view,
   })
   const [sidebarVisibility, setSidebarVisibility] = useState<'hidden' | 'automatic' | 'manual'>(() => {
-    try { if (window.localStorage.getItem('aio.sidebar-pinned.v1') === 'true') return 'manual' } catch {}
-    return 'hidden'
+    try { if (window.localStorage.getItem('aio.sidebar-pinned.v1') === 'false') return 'hidden' } catch {}
+    return 'manual'
   })
   const setSidebarPinnedPreference = useCallback((pinned: boolean) => {
     setSidebarVisibility(pinned ? 'manual' : 'hidden')
@@ -799,16 +799,14 @@ export default function App() {
             pending = true
             // Taking a native folder request also registers it. Apply the
             // registered project even if the event subscription was renewed.
-            const selected = selectProject(project, true)
-            if (autoHidePanels) setSidebarVisibility('manual')
-            await selected
+            await selectProject(project, true)
           } catch (error) { if (!disposed) reportError(error) }
         }
       } finally { running = false }
     }
     const unsubscribe = onOpenFolder(() => { void drain() })
     return () => { disposed = true; unsubscribe() }
-  }, [workspaceReady, bridge, selectProject, reportError, autoHidePanels])
+  }, [workspaceReady, bridge, selectProject, reportError])
   const openWorktree = useCallback(async (worktree: GitWorktree) => {
     if (!bridge || !activeProject?.primaryFolder) return
     try {
@@ -1033,18 +1031,24 @@ export default function App() {
       selectWorkspaceTerminal(choice, 'bot')
     }
   }
-  const submitTerminalWorkspaceInput = async (prompt: string) => {
+  const selectedActiveTerminal = !selectedTerminalDraft && Boolean(terminalAgent)
+    && selectedTerminalTab?.projectKey === terminalProjectKey && selectedTerminalTab?.tabId === activeTerminalGroup?.activeTabId
+  const useActiveTerminalTab = !selectedTerminalDraft
+    && (selectedActiveTerminal || Boolean(activeTerminalGroup?.activeIsolated) === terminalUseWorktree)
+  const terminalTargetAgent = workspaceTerminalRole === 'bot' && workspaceTerminalBot !== 'none' ? workspaceTerminalBot : workspaceTerminalAgent
+  const terminalSubmissionTarget = (useActiveTerminalTab && terminalAgent ? activeTerminalGroup?.activeTabId : undefined)
+    ?? `new:${terminalTargetAgent}:${workspaceTerminalRole ?? 'agent'}:${terminalUseWorktree}`
+  const submitTerminalWorkspaceInput = async (prompt: string, bindTarget: (tabId: string) => void, signal: AbortSignal) => {
     const generation = workspace.workspaceRef.current.generation
-    const selectedActiveTab = !selectedTerminalDraft && Boolean(terminalAgent)
-      && selectedTerminalTab?.projectKey === terminalProjectKey && selectedTerminalTab?.tabId === activeTerminalGroup?.activeTabId
-    const targetAgent = workspaceTerminalRole === 'bot' && workspaceTerminalBot !== 'none' ? workspaceTerminalBot : workspaceTerminalAgent
-    const existing = !selectedTerminalDraft && (selectedActiveTab || Boolean(activeTerminalGroup?.activeIsolated) === terminalUseWorktree)
-      ? terminalDrawerRef.current?.getActiveWorkspaceAgent(targetAgent, workspaceTerminalRole) : undefined
-    if (selectedActiveTab && !existing) throw new Error(t('terminal.agentNotReady'))
+    const existing = useActiveTerminalTab
+      ? terminalDrawerRef.current?.getActiveWorkspaceAgent(terminalTargetAgent, workspaceTerminalRole) : undefined
+    if (selectedActiveTerminal && !existing) throw new Error(t('terminal.agentNotReady'))
     const terminal = await (existing ?? selectedTerminalDraft?.launch
-      ?? ensureWorkspaceAgent(targetAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
+      ?? ensureWorkspaceAgent(terminalTargetAgent, Boolean(selectedTerminalDraft), workspaceTerminalRole))
+    bindTarget(terminal.tabId)
+    if (signal.aborted) throw new Error('Terminal submission cancelled')
     const tabId = existing ? activeTerminalGroup?.activeTabId : undefined
-    if (targetAgent === 'claude') await resolveGatewayRoute('claude')
+    if (terminalTargetAgent === 'claude') await resolveGatewayRoute('claude')
     let pending = tabId ? terminalModelRequests.current.get(tabId) : undefined
     while (tabId && pending) {
       try { await pending } catch (error) {
@@ -1057,7 +1061,7 @@ export default function App() {
     }
     if (workspace.workspaceRef.current.generation !== generation) throw new Error(t('terminal.agentNotReady'))
     setTerminalSelectionDraft((current) => current === selectedTerminalDraft ? undefined : current)
-    await terminal.submit(prompt)
+    await terminal.submit(prompt, signal)
   }
   const startNewSession = useStableCallback(async (project?: ProjectRecord) => {
     if (!workspaceReady) return
@@ -1247,25 +1251,41 @@ export default function App() {
     const headless = bridge?.headless
     if (!headless || !dualWorkspaceEnabled || !workspaceReady) return
     const jobs = new Map<string, HeadlessJob>()
-    let snapshotPending = Boolean(headless.active)
+    let snapshotPending = Boolean(headless.listRunningJobs || headless.active)
     const changed = new Set<string>()
     let disposed = false
+    let frame: number | undefined
+    const publish = () => {
+      if (frame !== undefined) return
+      frame = window.requestAnimationFrame(() => {
+        frame = undefined
+        if (!disposed) setRunningHeadlessJobs([...jobs.values()])
+      })
+    }
     const unsubscribe = headless.onEvent((job) => {
       if (snapshotPending) changed.add(job.id)
       const before = jobs.get(job.id)
       if (job.status === 'running') {
         if (before && before.resume === job.resume && before.botConversationId === job.botConversationId) return
-        jobs.set(job.id, job)
+        const { text: _text, tools: _tools, activities: _activities, dispatchSummaries: _summaries, ...summary } = job
+        jobs.set(job.id, { ...summary, text: '' })
       } else if (!jobs.delete(job.id)) return
-      setRunningHeadlessJobs([...jobs.values()])
+      publish()
       refreshJobHistory(job)
     })
-    void headless.active?.().then((turns) => {
+    const initial = headless.listRunningJobs
+      ? headless.listRunningJobs()
+      : headless.active?.().then((turns) => turns.flatMap(({ job }) => job ? [job] : []))
+    void initial?.then((running) => {
       if (disposed) return
-      for (const { job } of turns) if (job?.status === 'running' && !changed.has(job.id)) jobs.set(job.id, job)
-      setRunningHeadlessJobs([...jobs.values()])
+      for (const job of running) if (job.status === 'running' && !changed.has(job.id)) jobs.set(job.id, job)
+      publish()
     }).catch(() => undefined).finally(() => { snapshotPending = false; changed.clear() })
-    return () => { disposed = true; unsubscribe() }
+    return () => {
+      disposed = true
+      if (frame !== undefined) window.cancelAnimationFrame(frame)
+      unsubscribe()
+    }
   }, [bridge, dualWorkspaceEnabled, refreshJobHistory, workspaceReady])
   useEffect(() => {
     if (!bridge || !workspaceReady) return
@@ -1730,6 +1750,8 @@ export default function App() {
                   botPicker={terminalBotPicker}
                   botModelPicker={terminalBotModelPicker}
                   targetLabel={workspaceTerminalBot !== 'none' ? BOT_AGENT_LABELS[workspaceTerminalBot] : undefined}
+                  submissionTarget={terminalSubmissionTarget}
+                  canCancelSubmission={Boolean(bridge?.terminal.cancelTaskSubmission)}
                   onSend={submitTerminalWorkspaceInput}
                 /></>}
                 headless={<HeadlessWorkspaceTabs

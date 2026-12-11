@@ -47,6 +47,7 @@ export const SETTINGS_FIELD_SECTIONS = {
   claudeMaxConnections: 'agent',
   codexMaxRuntimes: 'agent',
   headlessMaxActiveJobs: 'agent',
+  headlessAutoConcurrency: 'agent',
   cliDiagnosticRetentionMiB: 'agent',
   codingHistoryRetentionSessions: 'agent',
 } as const satisfies Record<keyof AppSettings, SettingsSection>

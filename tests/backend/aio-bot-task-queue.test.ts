@@ -53,6 +53,16 @@ it('persists 1000 tasks, bounds both worker pools and resumes safe pending work'
   expect(reopened.summary()).toMatchObject({ status: 'running', counts: { blocked: 3, developing: 2, reviewing: 1 } })
 })
 
+it('accepts and persists a 10000-task backlog without admitting it before resume', async () => {
+  const { file, launched, dispatch } = await harness()
+  const tasks = Array.from({ length: 10_000 }, (_, index) => ({ id: String(index), prompt: `Backlog task ${index}` }))
+  const queue = await BotTaskQueue.create(file, { tasks }, dispatch)
+  expect(queue.summary()).toMatchObject({ status: 'blocked', counts: { development_pending: 10_000 } })
+  expect(launched).toHaveLength(0)
+  const restored = await BotTaskQueue.load(file, dispatch)
+  expect(restored.summary()).toMatchObject({ status: 'blocked', counts: { development_pending: 10_000 } })
+})
+
 it('keeps one workspace across review and revision and ignores stale or invalid reports', async () => {
   const { file, launched, dispatch } = await harness()
   const queue = await BotTaskQueue.create(file, { tasks: [{ id: 'one', prompt: 'Implement task' }], maxRevisions: 1 }, dispatch)

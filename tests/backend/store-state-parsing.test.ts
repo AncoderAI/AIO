@@ -16,6 +16,12 @@ function loadState(value: unknown): DesktopState {
   return new JsonStateStore(path).snapshot()
 }
 
+it('defaults missing headless layout preferences to cards and preserves explicit tab mode', () => {
+  expect(defaultSettings().headlessWorkspaceCards).toBe(true)
+  expect(loadState({ version: 4, settings: {} }).settings.headlessWorkspaceCards).toBe(true)
+  expect(loadState({ version: 4, settings: { headlessWorkspaceCards: false } }).settings.headlessWorkspaceCards).toBe(false)
+})
+
 describe('persisted project parsing', () => {
   it('keeps well-formed projects and repairs missing optional fields', () => {
     const { projects } = loadState({
@@ -145,6 +151,26 @@ describe('persisted settings parsing', () => {
     expect(loadState({ version: 4, settings: { keepRunningInBackground: 'yes', launchAtLogin: 1 } }).settings).toMatchObject({
       keepRunningInBackground: false,
       launchAtLogin: false,
+    })
+  })
+
+  it('defaults new profiles to adaptive concurrency and preserves legacy numeric caps as manual', () => {
+    expect(defaultSettings()).toMatchObject({ headlessMaxActiveJobs: 100, headlessAutoConcurrency: true })
+    expect(loadState({ version: 4, settings: {} }).settings).toMatchObject({
+      headlessMaxActiveJobs: 100,
+      headlessAutoConcurrency: true,
+    })
+    expect(loadState({ version: 4, settings: { headlessMaxActiveJobs: 32 } }).settings).toMatchObject({
+      headlessMaxActiveJobs: 32,
+      headlessAutoConcurrency: false,
+    })
+    expect(loadState({ version: 4, settings: { headlessMaxActiveJobs: 250, headlessAutoConcurrency: true } }).settings).toMatchObject({
+      headlessMaxActiveJobs: 250,
+      headlessAutoConcurrency: true,
+    })
+    expect(loadState({ version: 4, settings: { headlessMaxActiveJobs: 10_001 } }).settings).toMatchObject({
+      headlessMaxActiveJobs: 100,
+      headlessAutoConcurrency: true,
     })
   })
 

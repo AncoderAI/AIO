@@ -140,7 +140,7 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     })
     expect(run).not.toHaveBeenCalled()
     await act(async () => confirm('route-b'))
-    expect(run).toHaveBeenCalledWith(expect.objectContaining({ model: 'magpie/route-b' }), expect.any(Function))
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ model: 'magpie/route-b' }), expect.any(Function), expect.any(AbortSignal))
   })
 
   it('submits the selected Codex model and reasoning effort on the active tab only', async () => {
@@ -182,7 +182,7 @@ describe('HeadlessWorkspaceTabs model controls', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }))
       input.form!.requestSubmit()
     })
-    expect(run).toHaveBeenCalledWith(expect.objectContaining({ pluginId: 'codex', model: 'codex-b', codexReasoningEffort: 'high' }), expect.any(Function))
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ pluginId: 'codex', model: 'codex-b', codexReasoningEffort: 'high' }), expect.any(Function), expect.any(AbortSignal))
     act(() => ref.current?.openTab('codex'))
     expect(picker().textContent).toContain('Use Codex default')
     expect(effortPicker().disabled).toBe(true)
