@@ -38,31 +38,6 @@ AIO's design philosophy is **All in One, 0 Friction**. The goal is to use any AI
 
 ### LLM gateway and automatic model switching
 
-#### Configure an LLM
-
-1. Open **LLM Gateway → Quick Add**. Paste the API base URL from your model provider, such as `https://api.example.com/v1` for an OpenAI-compatible service. Use the base URL from the provider's documentation and leave out individual endpoint paths such as `/chat/completions`.
-2. Enter the exact **Model ID** and paste the provider's **API key** if required. Choose the matching **API format** or leave it on automatic detection. The display name is optional.
-3. Select **Add and connect**. AIO creates the provider and route and tries to connect OMP and Claude Code. Make sure the gateway is running, then send a short test message and check which provider and model the gateway selected.
-
-For manual setup, open **Providers → Add provider**. Choose the driver, enter the base URL, and enter the API key or the name of its environment variable. Use **Get models** to populate the list, or enter model IDs manually. Save the configuration, then use **Route groups** and **Agent integration** to configure routing and connect supported agents.
-
-##### Verify the connection and troubleshoot
-
-The upstream **API key** authenticates AIO to your provider. The **gateway token** authenticates a client to the local gateway. Keep both out of screenshots, logs you share, and Git commits. When testing, note whether the request appears in the gateway trace and which upstream and model were selected. If no request appears, check the agent connection before changing the upstream configuration.
-
-| Symptom | What to check |
-| --- | --- |
-| Connection refused or port in use | Check that the gateway is running. If the port is in use, change it, restart the gateway, and reconnect the agent. |
-| 401 / 403 | Check whether the error comes from the local gateway token or the upstream API key. Check expiry, environment variable visibility in AIO, and model access. A stored key takes precedence over the environment variable. |
-| 404 / model not found | Check the base URL, API format, and model ID. Keep `/v1` where required and omit the endpoint path. Select the gateway route name in the agent and set the upstream model ID on the route member. |
-| 400 / unsupported request | Check the API format. Test with a short text message, then check the model’s support for images, tools, and the requested context length. |
-| Model discovery is empty or fails | Some providers do not expose a model list or restrict listing permissions. Enter the documented model ID manually, save, and test with a real message. |
-| 429 / quota exceeded | Check upstream rate limits, balance, and quota. Reduce concurrency or wait for the limit window to reset. A route can include a backup provider. |
-| Timeout / 502 / 503 / TLS error | Check DNS, proxy, certificates, and upstream availability. Use a short request to distinguish connectivity from a long-request timeout. Keep certificate verification enabled. |
-| Agent connection fails or still uses old settings | Check that the plugin is installed, the gateway is running, and a route exists. Quit the agent, reconnect it under Agents, then relaunch and check the gateway trace. |
-| No automatic switching | Enable automatic switching and check that the selected route has at least two usable candidates. Inspect the routing trace. Switching applies to subsequent requests. |
-
-
 Open **LLM Gateway** to start or stop the local OpenAI- and Anthropic-compatible endpoint, configure upstream endpoints and credentials, and discover available models. Group candidate models under one route name so supported agents can use the same route as its candidates change.
 
 - **Routing groups** support ordered failover and round robin. Ordered failover tries candidates in the configured order; round robin rotates their priority across requests.
@@ -123,6 +98,30 @@ Compare the downloaded file's hash with `SHA256SUMS.txt`. Use `Get-FileHash -Alg
 
 Change the conversation layout under **Settings → Appearance → Tiled card layout**. The interface supports English and Simplified Chinese and follows the system language by default.
 
+### Configure an LLM
+
+1. Open **LLM Gateway → Quick Add**. Paste the API base URL from your model provider, such as `https://api.example.com/v1` for an OpenAI-compatible service. Use the base URL from the provider's documentation and leave out individual endpoint paths such as `/chat/completions`.
+2. Enter the exact **Model ID** and paste the provider's **API key** if required. Choose the matching **API format** or leave it on automatic detection. The display name is optional.
+3. Select **Add and connect**. AIO creates the provider and route and tries to connect OMP and Claude Code. Make sure the gateway is running, then send a short test message and check which provider and model the gateway selected.
+
+For manual setup, open **Providers → Add provider**. Choose the driver, enter the base URL, and enter the API key or the name of its environment variable. Use **Get models** to populate the list, or enter model IDs manually. Save the configuration, then use **Route groups** and **Agent integration** to configure routing and connect supported agents.
+
+#### Verify the connection and troubleshoot
+
+The upstream **API key** authenticates AIO to your provider. The **gateway token** authenticates a client to the local gateway. Keep both out of screenshots, logs you share, and Git commits. When testing, note whether the request appears in the gateway trace and which upstream and model were selected. If no request appears, check the agent connection before changing the upstream configuration.
+
+| Symptom | What to check |
+| --- | --- |
+| Connection refused or port in use | Check that the gateway is running. If the port is in use, change it, restart the gateway, and reconnect the agent. |
+| 401 / 403 | Check whether the error comes from the local gateway token or the upstream API key. Check expiry, environment variable visibility in AIO, and model access. A stored key takes precedence over the environment variable. |
+| 404 / model not found | Check the base URL, API format, and model ID. Keep `/v1` where required and omit the endpoint path. Select the gateway route name in the agent and set the upstream model ID on the route member. |
+| 400 / unsupported request | Check the API format. Test with a short text message, then check the model’s support for images, tools, and the requested context length. |
+| Model discovery is empty or fails | Some providers do not expose a model list or restrict listing permissions. Enter the documented model ID manually, save, and test with a real message. |
+| 429 / quota exceeded | Check upstream rate limits, balance, and quota. Reduce concurrency or wait for the limit window to reset. A route can include a backup provider. |
+| Timeout / 502 / 503 / TLS error | Check DNS, proxy, certificates, and upstream availability. Use a short request to distinguish connectivity from a long-request timeout. Keep certificate verification enabled. |
+| Agent connection fails or still uses old settings | Check that the plugin is installed, the gateway is running, and a route exists. Quit the agent, reconnect it under Agents, then relaunch and check the gateway trace. |
+| No automatic switching | Enable automatic switching and check that the selected route has at least two usable candidates. Inspect the routing trace. Switching applies to subsequent requests. |
+
 ### Develop
 
 Use Node.js 24.15.0 or later, npm 12.0.2 or later, and the Rust toolchain for your target. From the repository root, run:
@@ -170,31 +169,6 @@ AIO 设计理念是 **All in One, 0 Friction**，在任何端（PC端、移动�
 
 ### LLM 网关与自动切换模型
 
-#### LLM 填写步骤
-
-1. 打开「LLM 网关 → 快速添加」。在「API URL」填写模型服务商提供的 API 基础地址，例如 OpenAI 兼容服务可填写 `https://api.example.com/v1`。以服务商文档为准，地址末尾不用附加 `/chat/completions` 等具体接口路径。
-2. 在「模型 ID」填写服务商提供的完整模型标识。服务商要求鉴权时，在「API Key」粘贴对应密钥。「API 格式」可选自动识别，也可手动选择 OpenAI 兼容或 Anthropic 兼容。显示名称选填。
-3. 点击「添加并接入」。AIO 会创建服务商和路由，并尝试接入 OMP 与 Claude Code。确认网关正在运行后，发送一条简短测试消息，在网关中查看实际使用的服务商和模型。
-
-如需手动配置，在「服务商 → 添加服务商」选择驱动并填写基础 URL。密钥可填写在「API 密钥」，也可通过「密钥环境变量」填写变量名。点击「获取模型」导入模型列表，服务商未返回列表时可手动填写模型 ID。保存配置后，可在「路由组」和「Agent 接入」中指定路由并接入支持的 Agent。
-
-##### 验证与常见异常
-
-上游 **API 密钥**用于 AIO 访问模型服务商，**网关令牌**用于客户端访问本机网关。两种凭据都不要贴到截图、共享日志或 Git 提交中。测试时先在网关里确认是否有请求记录，再查选中的服务商、模型及错误。如果没有请求记录，先检查 Agent 接入。
-
-| 现象 | 检查与处理 |
-| --- | --- |
-| 连接被拒绝或端口占用 | 先确认网关显示运行中。端口被占用时换一个可用端口，重启网关并重新接入 Agent。 |
-| 401 / 403 | 区分本机网关令牌和上游 API 密钥。核对密钥是否过期、变量是否对 AIO 进程可见，以及账号是否有模型权限。同时填写密钥和环境变量时，本机保存的密钥优先。 |
-| 404 / 找不到模型 | 核对基础 URL、API 格式和模型 ID。保留服务商要求的 `/v1`，去掉具体接口路径。Agent 使用网关路由名，路由成员才填写上游模型 ID。 |
-| 400 / 参数不支持 | 核对兼容格式。先用纯文本短消息测试，再检查模型是否支持图片、工具调用或相应的上下文长度。 |
-| 获取模型为空或失败 | 有些服务商不提供模型列表，或密钥没有查询权限。按服务商文档手动填写完整模型 ID，保存后实际发一条消息验证。 |
-| 429 / 额度不足 | 核对上游限流、余额和套餐额度。降低并发或等待限流窗口恢复。多候选路由可配置可用的备用服务商。 |
-| 超时 / 502 / 503 / TLS 错误 | 检查 DNS、代理、证书和上游服务状态。先用短请求区分连通问题和长请求超时。保留证书校验。 |
-| Agent 接入失败或仍走旧配置 | 确认 Agent 插件已安装、网关运行中且已有路由。退出 Agent 后，在「Agent 接入」重新接入，再启动 Agent 并查看网关请求记录。 |
-| 没有自动切换 | 确认已开启自动切换，所选路由至少有两个可用候选，并查看路由追踪。切换作用于后续请求，正在执行的请求不会因此迁移。 |
-
-
 打开「LLM 网关」即可启动或停止本机 OpenAI、Anthropic 兼容端点，配置上游地址和凭据，并探测可用模型。一个路由组可以包含多个候选模型，支持网关的 Agent 可以使用同一个路由名。
 
 - **路由组**支持顺序故障转移和轮询。顺序故障转移按配置顺序尝试候选，轮询在请求间轮换候选的优先顺序。
@@ -241,6 +215,30 @@ AIO 设计理念是 **All in One, 0 Friction**，在任何端（PC端、移动�
 
 4. 在 Bot 工作区或终端工作区选择 Agent 并发送任务。需要跨 Agent 协作时，选择支持的 Bot 并说明目标和验收条件。 [Bot 命令与进度汇报](assets/aio-skills/aio-bot/SKILL.md)
 5. 项目侧栏默认展开，并恢复上次手动收起或展开的状态。可在「设置 → 外观 → 平铺卡片模式」更改会话布局。界面语言默认跟随系统，也可手动选择简体中文或 English。
+
+### LLM 填写步骤
+
+1. 打开「LLM 网关 → 快速添加」。在「API URL」填写模型服务商提供的 API 基础地址，例如 OpenAI 兼容服务可填写 `https://api.example.com/v1`。以服务商文档为准，地址末尾不用附加 `/chat/completions` 等具体接口路径。
+2. 在「模型 ID」填写服务商提供的完整模型标识。服务商要求鉴权时，在「API Key」粘贴对应密钥。「API 格式」可选自动识别，也可手动选择 OpenAI 兼容或 Anthropic 兼容。显示名称选填。
+3. 点击「添加并接入」。AIO 会创建服务商和路由，并尝试接入 OMP 与 Claude Code。确认网关正在运行后，发送一条简短测试消息，在网关中查看实际使用的服务商和模型。
+
+如需手动配置，在「服务商 → 添加服务商」选择驱动并填写基础 URL。密钥可填写在「API 密钥」，也可通过「密钥环境变量」填写变量名。点击「获取模型」导入模型列表，服务商未返回列表时可手动填写模型 ID。保存配置后，可在「路由组」和「Agent 接入」中指定路由并接入支持的 Agent。
+
+#### 验证与常见异常
+
+上游 **API 密钥**用于 AIO 访问模型服务商，**网关令牌**用于客户端访问本机网关。两种凭据都不要贴到截图、共享日志或 Git 提交中。测试时先在网关里确认是否有请求记录，再查选中的服务商、模型及错误。如果没有请求记录，先检查 Agent 接入。
+
+| 现象 | 检查与处理 |
+| --- | --- |
+| 连接被拒绝或端口占用 | 先确认网关显示运行中。端口被占用时换一个可用端口，重启网关并重新接入 Agent。 |
+| 401 / 403 | 区分本机网关令牌和上游 API 密钥。核对密钥是否过期、变量是否对 AIO 进程可见，以及账号是否有模型权限。同时填写密钥和环境变量时，本机保存的密钥优先。 |
+| 404 / 找不到模型 | 核对基础 URL、API 格式和模型 ID。保留服务商要求的 `/v1`，去掉具体接口路径。Agent 使用网关路由名，路由成员才填写上游模型 ID。 |
+| 400 / 参数不支持 | 核对兼容格式。先用纯文本短消息测试，再检查模型是否支持图片、工具调用或相应的上下文长度。 |
+| 获取模型为空或失败 | 有些服务商不提供模型列表，或密钥没有查询权限。按服务商文档手动填写完整模型 ID，保存后实际发一条消息验证。 |
+| 429 / 额度不足 | 核对上游限流、余额和套餐额度。降低并发或等待限流窗口恢复。多候选路由可配置可用的备用服务商。 |
+| 超时 / 502 / 503 / TLS 错误 | 检查 DNS、代理、证书和上游服务状态。先用短请求区分连通问题和长请求超时。保留证书校验。 |
+| Agent 接入失败或仍走旧配置 | 确认 Agent 插件已安装、网关运行中且已有路由。退出 Agent 后，在「Agent 接入」重新接入，再启动 Agent 并查看网关请求记录。 |
+| 没有自动切换 | 确认已开启自动切换，所选路由至少有两个可用候选，并查看路由追踪。切换作用于后续请求，正在执行的请求不会因此迁移。 |
 
 ### 开发与反馈
 
