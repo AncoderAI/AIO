@@ -120,6 +120,10 @@ jobs:
           $resources = (Resolve-Path research/tauri-spike/sidecar).Path
           & $node research/tauri-spike/verify-cli-plugins.mjs --isolation-only $node $service $resources
           if ($LASTEXITCODE -ne 0) { throw 'CLI plugin isolation matrix failed.' }
+      - name: Verify settings toggle focus in Edge
+        env:
+          AIO_TEST_BROWSER_CHANNEL: msedge
+        run: npm exec -- playwright test --config tests/browser/playwright.config.ts
 
   packaging-smoke:
     if: github.event_name == 'pull_request'

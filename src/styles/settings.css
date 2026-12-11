@@ -17,8 +17,11 @@
 .settings-toggle > span, .settings-row > span, .danger-row > span { min-width: 0; display: flex; flex-direction: column; }
 .settings-toggle strong, .settings-row strong, .danger-row strong { font-size: 12px; font-weight: 540; }
 .settings-toggle small, .settings-row small, .danger-row small { margin-top: 2px; color: var(--text-tertiary); font-size: 10.5px; }
-.settings-toggle input { position: absolute; opacity: 0; pointer-events: none; }
-.settings-toggle > i { width: 34px; height: 20px; position: relative; flex: 0 0 auto; border-radius: 10px; background: var(--surface-selected); transition: background 150ms ease-out; }
+.settings-toggle { --switch-width: 34px; --switch-height: 20px; position: relative; }
+/* Keep the focusable checkbox within the visible track in the settings scroller. */
+.settings-toggle > input { position: absolute; inset-block: 0; inset-inline-end: 0; width: var(--switch-width); height: var(--switch-height); margin-block: auto; margin-inline: 0; }
+.settings-toggle > input, .provider-row__toggle > input { opacity: 0; pointer-events: none; }
+.settings-toggle > i { width: var(--switch-width); height: var(--switch-height); position: relative; flex: 0 0 auto; border-radius: 10px; background: var(--surface-selected); transition: background 150ms ease-out; }
 .settings-toggle > i span { position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--surface-raised); box-shadow: 0 1px 2px rgba(0,0,0,.18); transition: transform 150ms ease-out; }
 .settings-toggle input:checked + i { background: var(--accent); }
 .settings-toggle input:checked + i span { transform: translateX(14px); }
@@ -85,7 +88,7 @@
 .provider-list { max-height: 420px; overflow: auto; border-top: var(--border-width) solid var(--border); }
 .provider-row { min-height: 58px; display: flex; align-items: center; gap: 10px; border-bottom: var(--border-width) solid var(--border); }
 .provider-row__toggle { position: relative; flex: 0 0 auto; }
-.provider-row__toggle input { position: absolute; opacity: 0; pointer-events: none; }
+.provider-row__toggle > input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; }
 .provider-row__toggle i { width: 30px; height: 18px; position: relative; display: block; border-radius: 10px; background: var(--surface-selected); transition: background 150ms ease-out; }
 .provider-row__toggle i span { width: 12px; height: 12px; position: absolute; top: 3px; left: 3px; border-radius: 50%; background: var(--surface-raised); box-shadow: 0 1px 2px rgba(0,0,0,.18); transition: transform 150ms ease-out; }
 .provider-row__toggle input:checked + i { background: var(--accent); }
