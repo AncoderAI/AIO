@@ -770,7 +770,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
           active = await context.agentWorktrees.restore(record, repository)
         }
         await context.headlessRecovery.checkpoint(active, options)
-        try { return await context.headless.start(options) }
+        try { return await context.headless.start(options, active.ownerProjectId) }
         catch (error) { await context.headlessRecovery.clearProject(projectId); throw error }
       } finally {
         context.startingWorktreeProjects.delete(projectId)
@@ -959,6 +959,14 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'projects:search-project-files': return context.projectSearch.searchFiles(first, second, third)
     case 'projects:cancel-project-search': return context.projectSearch.cancel(first)
     case 'projects:add-selected': return addSelectedProject(context, first)
+    case 'projects:open-folder': {
+      const id = requireId(first, 'project id')
+      const project = context.store.getProjects().find((candidate) => candidate.id === id)
+      if (!project) throw new Error('Project folder is unavailable')
+      const folder = await authorizedCwd(context, project.primaryFolder, project.id)
+      if (!(await stat(folder)).isDirectory()) throw new Error('Project folder is unavailable')
+      return folder
+    }
     case 'projects:touch': {
       const id = requireString(first, 'project id', { min: 1, max: 128 })
       return context.store.update((state) => {
@@ -1458,7 +1466,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       try {
         let job = await headless.start({ pluginId: record.agent, projectId: project.id, cwd: path, prompt,
           ...(record.agent === 'pi' && record.role === 'bot' ? { role: 'bot' } : {}),
-        })
+        }, record.ownerProjectId)
         const deadline = Date.now() + 10 * 60_000
         while (job.status === 'running' && Date.now() < deadline) {
           await new Promise((resolveWait) => setTimeout(resolveWait, 100))
@@ -1918,13 +1926,13 @@ After context compaction or a restart, use task-list --json to find your existin
           }
           context.recoveringHeadlessProjects.add(pending.projectId)
           try {
-            await context.headless.start(options)
+            await context.headless.start(options, record.ownerProjectId)
           } catch (error) {
             if (!pending.resume || !/no native resume point|session not found|resume token.*(?:missing|not found)/i.test(errorMessage(error))) throw error
             await context.headless.start({
               ...options, resume: undefined,
               prompt: `Continue this interrupted task in the same worktree. Inspect its current files and Git status before repeating any changes.\n\n${pending.prompt}`,
-            })
+            }, record.ownerProjectId)
           } finally {
             context.recoveringHeadlessProjects.delete(pending.projectId)
           }
@@ -1954,7 +1962,7 @@ After context compaction or a restart, use task-list --json to find your existin
     'headless:list-sessions', 'headless:read-session', 'headless:list-bot-results', 'headless:list-codex-models', 'grok-build:list-models', 'terminal:switch-model',
   ])
   // Panel reads must not queue behind checkout or agent startup.
-  const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory',
+  const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder',
     'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'git:status', 'git:diff', 'git:history'])
   lines.on('line', (line) => {
     try {

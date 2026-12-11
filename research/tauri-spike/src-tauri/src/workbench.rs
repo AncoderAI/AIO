@@ -249,6 +249,10 @@ pub async fn desktop_request(
                 Err(format!("No response from AIO service: {err}"))
             }
         }?;
+        if routed_channel == "projects:open-folder" {
+            open_project_folder(result.as_str().ok_or("Missing project folder path")?)?;
+            return Ok(Value::Null);
+        }
         if routed_channel == "projects:preview-html" {
             let path = PathBuf::from(result.as_str().ok_or("Missing HTML preview path")?);
             let url = tauri::Url::from_file_path(&path).map_err(|_| "Invalid HTML preview path")?;
@@ -277,6 +281,67 @@ pub async fn desktop_request(
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+#[cfg(windows)]
+fn open_project_folder(folder: &str) -> Result<(), String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        },
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
+
+    let path: Vec<_> = folder.encode_utf16().chain([0]).collect();
+    let initialized = unsafe {
+        CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    if initialized < 0 {
+        return Err(format!(
+            "Could not initialize Windows Shell ({initialized:#x})"
+        ));
+    }
+    let result = unsafe {
+        let result = ShellExecuteW(
+            null_mut(),
+            null(),
+            path.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+        CoUninitialize();
+        result
+    };
+    if result as usize <= 32 {
+        return Err(format!(
+            "Could not open the project folder (Windows Shell error {})",
+            result as usize
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_project_folder(folder: &str) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let status = Command::new(opener)
+        .arg(folder)
+        .status()
+        .map_err(|error| error.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Could not open the project folder ({status})"))
+    }
 }
 
 #[cfg(windows)]

@@ -24,18 +24,19 @@ describe('headless coding CLI service', () => {
         return { id: 'bot-id', environment: {}, systemPrompt: 'Bot' }
       },
     })
-    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task', role: 'bot' })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task', role: 'bot' }, 'parent-project')
+    expect(service.listActive()).toEqual([expect.objectContaining({ id: job.id, ownerProjectId: 'parent-project' })])
     expect(startCoding).toHaveBeenCalledWith(
       'claude', '/project', 'Bot\n\nUser task:\ntask', undefined, undefined, undefined, expect.any(Function), {}, '/bin/claude', undefined, 'bot',
     )
     const summary = { id: 'plan-a', assignments: [{ task: 'review', agent: 'codex', model: 'check' }] } satisfies BotDispatchSummary
     summarize?.(summary)
     expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({
-      id: job.id, status: 'running', text: '', dispatchSummaries: [summary],
+      id: job.id, ownerProjectId: 'parent-project', status: 'running', text: '', dispatchSummaries: [summary],
     }))
     service.onCodingSession({ ...runningSession(), status: 'idle', revision: 2 })
     summarize?.({ ...summary, id: 'late-plan' })
-    expect(service.get(job.id)).toMatchObject({ status: 'idle', dispatchSummaries: [summary] })
+    expect(service.get(job.id)).toMatchObject({ ownerProjectId: 'parent-project', status: 'idle', dispatchSummaries: [summary] })
   })
 
   it('cancels only the running jobs of a closing worktree project', async () => {

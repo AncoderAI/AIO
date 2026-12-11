@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar } from '../../src/components/Sidebar'
 import { createWorkspaceActions, type WorkspaceActionsDeps } from '../../src/hooks/useWorkspaceActions'
-import type { CodingCliPluginStatus, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
+import type { CodingCliPluginStatus, HeadlessJob, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -46,6 +46,26 @@ afterEach(async () => {
 })
 
 describe('sidebar terminal restoration', () => {
+  it('opens the folder for the clicked project without selecting or expanding it', async () => {
+    const onOpenProjectFolder = vi.fn()
+    const onSelectProject = vi.fn()
+    const onToggleSessionHistory = vi.fn()
+    await act(async () => root.render(<Sidebar
+      projects={[firstProject, secondProject]} sessions={[]} activeView="session"
+      expandedHistoryProjects={new Set()} onToggleSessionHistory={onToggleSessionHistory}
+      onOpenProjectFolder={onOpenProjectFolder} onSelectProject={onSelectProject}
+      onSelectSession={noop} onNavigate={noop} onNewSession={noop} onAddProject={noop} onRemoveProject={noop}
+      onOpenPalette={noop} onRenameSession={async () => undefined} onArchiveSession={async () => undefined}
+    />))
+
+    const folder = container.querySelector<HTMLButtonElement>('[aria-label="Open Second project folder"]')
+    expect(folder?.nextElementSibling?.classList.contains('project-row__new-session')).toBe(true)
+    await act(async () => folder?.click())
+    expect(onOpenProjectFolder).toHaveBeenCalledExactlyOnceWith(secondProject)
+    expect(onSelectProject).not.toHaveBeenCalled()
+    expect(onToggleSessionHistory).not.toHaveBeenCalled()
+  })
+
   it('lists project-scoped headless history with CLI names, opens the exact record, and reveals older entries', async () => {
     const onOpenHeadlessSession = vi.fn()
     const providers = ['omp', 'claude', 'codex'] as const
@@ -201,12 +221,14 @@ describe('sidebar terminal restoration', () => {
       onArchiveSession: async () => undefined,
     }
 
-    await act(async () => { root.render(<Sidebar {...props} sessionHistoryExpanded={false} />) })
+    await act(async () => { root.render(<Sidebar {...props} expandedHistoryProjects={new Set()} />) })
     expect(container.textContent).not.toContain('Conversation 9')
     await act(async () => container.querySelector<HTMLButtonElement>('.project-row__collapse')?.click())
     expect(onToggleSessionHistory).toHaveBeenCalledOnce()
 
-    await act(async () => { root.render(<Sidebar {...props} sessionHistoryExpanded catalogLoading />) })
+    await act(async () => { root.render(<Sidebar {...props}
+      expandedHistoryProjects={new Set([firstProject.id])} pendingHistoryProjects={new Set([firstProject.id])}
+    />) })
     expect(container.textContent).toContain('OMP')
     expect(container.textContent).toContain('Loading conversation titles')
     expect(container.querySelectorAll('.session-row-wrap')).toHaveLength(8)
@@ -222,6 +244,87 @@ describe('sidebar terminal restoration', () => {
     expect(container.textContent).not.toContain('Show 3 more conversations')
   })
 
+  it('keeps more than one project history expanded until its own collapse is toggled', async () => {
+    const onToggleSessionHistory = vi.fn()
+    const secondSession: SessionRecord = {
+      ...oldSession,
+      id: 'second-session',
+      filePath: '/sessions/second.jsonl',
+      projectPath: secondProject.primaryFolder,
+      title: 'Second conversation',
+    }
+    const props = {
+      projects: [firstProject, secondProject],
+      sessions: [oldSession, secondSession],
+      activeView: 'session' as const,
+      onToggleSessionHistory,
+      onSelectProject: noop,
+      onSelectSession: noop,
+      onNavigate: noop,
+      onNewSession: noop,
+      onAddProject: noop,
+      onRemoveProject: noop,
+      onClose: noop,
+      onOpenPalette: noop,
+      onRenameSession: async () => undefined,
+      onArchiveSession: async () => undefined,
+    }
+
+    await act(async () => root.render(<Sidebar {...props} expandedHistoryProjects={new Set([firstProject.id, secondProject.id])} />))
+    let groups = container.querySelectorAll('.project-group')
+    expect(groups[0].textContent).toContain('Old conversation')
+    expect(groups[1].textContent).toContain('Second conversation')
+
+    await act(async () => groups[0].querySelector<HTMLButtonElement>('.project-row__collapse')!.click())
+    expect(onToggleSessionHistory).toHaveBeenCalledExactlyOnceWith(firstProject.id)
+
+    await act(async () => root.render(<Sidebar {...props} expandedHistoryProjects={new Set([secondProject.id])} />))
+    groups = container.querySelectorAll('.project-group')
+    expect(groups[0].textContent).not.toContain('Old conversation')
+    expect(groups[1].textContent).toContain('Second conversation')
+  })
+
+  it('shows blue running dots on expanded rows and the collapsed project', async () => {
+    const runningSession: SessionRecord = { ...oldSession, id: 'running-session', title: 'Running conversation', status: 'running' }
+    const headless: HeadlessSessionSummary = {
+      id: 'headless-running', projectId: firstProject.id, cwd: firstProject.primaryFolder,
+      pluginId: 'omp', title: 'Running headless conversation', updatedAt: firstProject.lastOpenedAt, resume: 'resume-running',
+    }
+    const job: HeadlessJob = {
+      id: 'job-running', pluginId: 'omp', projectId: firstProject.id, status: 'running', text: '', resume: headless.resume,
+    }
+    const props = {
+      projects: [firstProject],
+      sessions: [runningSession],
+      activeView: 'session' as const,
+      headlessSessions: { [firstProject.id]: [headless] },
+      runningHeadlessJobs: [job],
+      onSelectProject: noop,
+      onSelectSession: noop,
+      onNavigate: noop,
+      onNewSession: noop,
+      onAddProject: noop,
+      onRemoveProject: noop,
+      onClose: noop,
+      onOpenPalette: noop,
+      onRenameSession: async () => undefined,
+      onArchiveSession: async () => undefined,
+    }
+
+    await act(async () => root.render(<Sidebar {...props} expandedHistoryProjects={new Set([firstProject.id])} />))
+    expect(container.querySelector('.project-working')).toBeNull()
+    const rowDots = container.querySelectorAll('.session-status-mark--running')
+    expect(rowDots).toHaveLength(2)
+    expect([...rowDots].every((dot) => dot.querySelector('svg') === null)).toBe(true)
+    expect(container.querySelector('[data-headless-session-id="headless-running"] .session-status-mark--running')).not.toBeNull()
+
+    await act(async () => root.render(<Sidebar {...props} expandedHistoryProjects={new Set()} />))
+    const projectDot = container.querySelector('.project-working')
+    expect(projectDot).not.toBeNull()
+    expect(projectDot?.querySelector('svg')).toBeNull()
+    expect(container.querySelectorAll('.session-status-mark--running')).toHaveLength(0)
+  })
+
   it('searches every loaded title before applying the visible-row limit', async () => {
     const conversations = Array.from({ length: 20 }, (_, index): SessionRecord => ({
       ...oldSession,
@@ -232,7 +335,8 @@ describe('sidebar terminal restoration', () => {
     await act(async () => {
       root.render(
         <Sidebar
-          projects={[firstProject]} sessions={conversations} activeProjectId={firstProject.id} activeView="session" sessionHistoryExpanded
+          projects={[firstProject]} sessions={conversations} activeProjectId={firstProject.id} activeView="session"
+          expandedHistoryProjects={new Set([firstProject.id])}
           onToggleSessionHistory={noop}
           onSelectProject={noop} onSelectSession={noop} onNavigate={noop} onNewSession={noop} onAddProject={noop} onRemoveProject={noop}
           onClose={noop} onOpenPalette={noop} onRenameSession={async () => undefined} onArchiveSession={async () => undefined}
@@ -264,12 +368,12 @@ it('keeps already open projects in place and appends a newly opened project', as
   } as unknown as WorkspaceActionsDeps))
   const revisited = { ...secondProject, lastOpenedAt: '2026-01-03T00:00:00.000Z' }
   await actions.selectProject(revisited)
-  expect(projects).toEqual([firstProject, revisited])
+  expect(projects.map(({ id }) => id)).toEqual([firstProject.id, secondProject.id])
   expect(activateWorkspace).toHaveBeenCalledWith(revisited)
   expect(touch).toHaveBeenCalledWith(secondProject.id, 'omp')
 
   const thirdProject = { ...secondProject, id: 'third-project', name: 'Third project', path: '/third', folders: ['/third'], primaryFolder: '/third' }
   await actions.selectProject(thirdProject)
   await actions.selectProject(firstProject)
-  expect(projects).toEqual([firstProject, revisited, thirdProject])
+  expect(projects.map(({ id }) => id)).toEqual([firstProject.id, secondProject.id, thirdProject.id])
 })

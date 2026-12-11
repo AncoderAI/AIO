@@ -109,14 +109,17 @@
 .headless-workspace-card__status[data-status='running'] { color: var(--accent); }
 .headless-workspace-card__status[data-status='unsent'] { color: var(--warning); }
 .headless-workspace-card__title {
-  display: block;
+  display: -webkit-box;
+  min-height: calc(3 * 1.45em);
   margin: 16px 25px 11px 0;
   overflow: hidden;
-  font-size: 14px;
+  font-size: 12.5px;
   font-weight: 650;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 .headless-workspace-card__location {
   min-width: 0;
@@ -160,7 +163,14 @@
   padding: 9px 45px 9px 11px;
 }
 .headless-workspace-overview__items[data-layout='list'] .headless-workspace-card__topline { padding-right: 0; }
-.headless-workspace-overview__items[data-layout='list'] .headless-workspace-card__title { margin: 0; }
+.headless-workspace-overview__items[data-layout='list'] .headless-workspace-card__title {
+  min-height: 0;
+  display: block;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .headless-workspace-overview__items[data-layout='list'] .headless-workspace-card__location { padding: 0; border: 0; }
 .headless-workspace-overview__items[data-layout='list'] .headless-workspace-card__close { place-self: center end; }
 .headless-workspace-overview__empty { margin: 48px auto; color: var(--text-tertiary); text-align: center; }

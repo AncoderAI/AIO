@@ -158,7 +158,7 @@ export class HeadlessService {
       .map(snapshot)
   }
 
-  async start(raw: unknown): Promise<HeadlessJob> {
+  async start(raw: unknown, ownerProjectId?: string): Promise<HeadlessJob> {
     const options = startOptions(raw)
     const requestedResumeKey = options.resume ? `${options.pluginId}\0${options.resume}` : undefined
     if (requestedResumeKey && (this.pendingResumes.has(requestedResumeKey) || this.activeResumes.has(requestedResumeKey))) {
@@ -166,13 +166,13 @@ export class HeadlessService {
     }
     if (requestedResumeKey) this.pendingResumes.add(requestedResumeKey)
     try {
-      return await this.startReserved(options)
+      return await this.startReserved(options, ownerProjectId)
     } finally {
       if (requestedResumeKey) this.pendingResumes.delete(requestedResumeKey)
     }
   }
 
-  private async startReserved(options: HeadlessStartOptions): Promise<HeadlessJob> {
+  private async startReserved(options: HeadlessStartOptions, ownerProjectId?: string): Promise<HeadlessJob> {
     if ([...this.jobs.values()].filter((job) => job.status === 'running').length >= maxActiveJobs(this.dependencies.maxActiveJobs)) {
       throw new Error('Headless task concurrency limit reached')
     }
@@ -231,6 +231,7 @@ export class HeadlessService {
     const prompt = inbox ? `${inbox.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
     const job: HeadlessJob = {
       id: randomUUID(), pluginId: options.pluginId, projectId: options.projectId, cwd,
+      ...(ownerProjectId ? { ownerProjectId } : {}),
       status: 'running', text: '', startedAt: Date.now(), ...(options.role ? { role: options.role } : {}),
       ...(options.botConversationId && options.botConversationId !== botConversationId
         ? { requestedBotConversationId: options.botConversationId }

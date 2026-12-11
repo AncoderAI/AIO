@@ -1027,6 +1027,7 @@ export interface HeadlessJob {
   id: string
   pluginId: HeadlessProvider
   projectId?: string
+  ownerProjectId?: string
   cwd?: string
   /** Bot turns settle to idle so the host does not infer that the Bot's overall task is complete. */
   status: 'running' | 'idle' | 'completed' | 'failed' | 'cancelled'
@@ -1305,6 +1306,7 @@ export interface PrimeWorkApi {
     claimAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>
     diffAgentWorktree?(cwd: string, id: string): Promise<GitDiff>
     openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>
+    openFolder?(projectId: string): Promise<void>
     createWorktree(cwd: string, branch: string, harness?: HarnessId): Promise<ProjectRecord | null>
     add(harness?: HarnessId): Promise<ProjectRecord | null>
     grantInferred(path: string, harness?: HarnessId): Promise<ProjectRecord>

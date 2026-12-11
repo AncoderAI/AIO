@@ -39,7 +39,8 @@
 .project-row__main span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 510; }
 .row-action { opacity: 0; transition: opacity 130ms ease-out; }
 .project-row:hover .row-action, .project-row:focus-within .row-action { opacity: 1; }
-.project-row__new-session { flex: 0 0 auto; color: var(--text-tertiary); }
+.project-row__new-session, .project-row__open-folder { flex: 0 0 auto; color: var(--text-tertiary); }
+.project-row__open-folder { flex-basis: 24px; }
 .project-row__menu { position: absolute; z-index: 120; top: 33px; right: 2px; width: 154px; padding: 4px; border: var(--border-width) solid var(--border); border-radius: 8px; background: var(--surface-raised); box-shadow: var(--shadow-popover); }
 .project-row__menu button { width: 100%; min-height: 29px; display: flex; align-items: center; gap: 7px; padding: 0 7px; border-radius: 5px; color: var(--text-secondary); background: transparent; text-align: left; }
 .project-row__menu button:hover, .project-row__menu button:focus-visible { color: var(--danger); background: var(--danger-soft); }
@@ -74,7 +75,7 @@
 .session-row__meta { color: var(--text-tertiary); font-size: 10.5px; }
 .session-row--empty { min-height: 30px; align-items: center; color: var(--text-tertiary); font-size: 11.5px; }
 .project-working, .session-status-mark { width: 16px; height: 16px; display: inline-grid; place-items: center; flex: 0 0 auto; border-radius: 50%; }
-.project-working, .session-status-mark--running { color: var(--accent); }
+.project-working > span, .session-status-mark--running > span { width: 7px; height: 7px; border-radius: 50%; background: var(--focus); }
 .session-status-mark--waiting, .session-status-mark--complete { color: var(--text-tertiary); }
 .session-status-mark--idle > span, .session-status-mark--unknown > span, .session-status-mark--failed > span { width: 7px; height: 7px; border-radius: 50%; background: var(--text-tertiary); }
 .session-row-wrap.has-attention .session-status-mark--failed > span { background: var(--danger); }

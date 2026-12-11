@@ -3,7 +3,7 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as Re
 import { GitBranch, Network, PanelLeft, Settings, Trash2 } from 'lucide-react'
 import { Sidebar } from '@/components/Sidebar'
 import { WorktreeTrash } from '@/components/WorktreeTrash'
-import type { AgentWorktreeTrashEntry } from '@/types/api'
+import type { AgentWorktreeTrashEntry, HeadlessJob } from '@/types/api'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
 import { IconButton } from '@/components/ui'
@@ -335,14 +335,15 @@ export default function App() {
   const activeProject = useMemo(() => projects.find((project) => project.id === workspace.activeProjectId)
     ?? (!bridge ? findProjectForSession(projects, activeSession) ?? projects[0] : undefined), [bridge, projects, activeSession, workspace.activeProjectId])
   const activeProjectId = activeProject?.id
-  const [expandedHistoryProjectId, setExpandedHistoryProjectId] = useState<string>()
-  const sessionHistoryExpanded = !bridge || (activeProjectId !== undefined && expandedHistoryProjectId === activeProjectId)
-  useEffect(() => {
-    setExpandedHistoryProjectId((expanded) => expanded === activeProjectId ? expanded : undefined)
-  }, [activeProjectId])
-  const toggleSessionHistory = useCallback((projectId = activeProjectId) => {
-    setExpandedHistoryProjectId((expanded) => expanded === projectId ? undefined : projectId)
-  }, [activeProjectId])
+  const [expandedHistoryProjects, setExpandedHistoryProjects] = useState<ReadonlySet<string>>(() => new Set())
+  const sessionHistoryExpanded = !bridge || Boolean(activeProjectId && expandedHistoryProjects.has(activeProjectId))
+  const toggleSessionHistory = useCallback((projectId: string) => {
+    setExpandedHistoryProjects((current) => {
+      const next = new Set(current)
+      if (!next.delete(projectId)) next.add(projectId)
+      return next
+    })
+  }, [])
   const activeCwd = workspaceCwd(activeProject, activeSession)
   const codingSelectorAvailable = typeof window !== 'undefined'
     && Boolean((window as typeof window & { __TAURI__?: unknown }).__TAURI__)
@@ -521,7 +522,7 @@ export default function App() {
   // Shared views stay in place while their harness-scoped data refreshes.
   const { meta, initialized, workspaceReady, refreshHarnesses } = useBootstrap({
     bridge, ready: settingsState.initialized && sidebarPainted, harness: activeHarness, setProjects, setSessions,
-    loadSessionCatalog: sessionHistoryExpanded,
+    loadSessionCatalog: sessionHistoryExpanded || sessions.some((session) => session.status === 'running'),
     recentProjectLimit: codingSelectorAvailable ? MAX_OPEN_PROJECTS : undefined,
     activeProject, workspaceRef: workspace.workspaceRef,
     activateWorkspace: workspace.activateWorkspace,
@@ -1187,6 +1188,9 @@ export default function App() {
     return () => { cancelled = true }
   }, [activeHarness, bridge, reportError, view, workspaceReady])
 
+  const openSidebarProjectFolder = useStableCallback((project: ProjectRecord) => {
+    void bridge?.projects.openFolder?.(project.id).catch(reportError)
+  })
   const sidebarProjects = useMemo(() => codingSelectorAvailable ? projects : activeProject ? [activeProject] : [], [activeProject, codingSelectorAvailable, projects])
   const [terminalRestoreEntries, setTerminalRestoreEntries] = useState<Record<string, TerminalRestoreEntry[]>>({})
   const [restoredTerminals, setRestoredTerminals] = useState<ReadonlySet<string>>(() => new Set())
@@ -1194,6 +1198,10 @@ export default function App() {
   const pendingRestoreRef = useRef(new Set<string>())
   const autoRestoreAttempted = useRef(new Set<string>())
   const [headlessHistory, setHeadlessHistory] = useState<Record<string, HeadlessSessionSummary[]>>({})
+  const [runningHeadlessJobs, setRunningHeadlessJobs] = useState<HeadlessJob[]>([])
+  const [backgroundSidebarSessions, setBackgroundSidebarSessions] = useState<Record<string, SessionRecord[]>>({})
+  const shouldLoadSidebarProject = useStableCallback((id: string) => expandedHistoryProjects.has(id)
+    || backgroundSidebarSessions[id]?.some((session) => session.status === 'running') === true)
   const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
   const historyOpenRequest = useRef(0)
   const historyRequests = useRef(new Map<string, Promise<void>>())
@@ -1214,27 +1222,82 @@ export default function App() {
       || headlessHistory[projectId] !== undefined || historyRequests.current.size > 0) return
     const previousWarm = warmedHistoryProject.current
     warmedHistoryProject.current = projectId
-    if (previousWarm && previousWarm !== projectId) setHeadlessHistory((previous) => {
+    if (previousWarm && previousWarm !== projectId && !expandedHistoryProjects.has(previousWarm)) setHeadlessHistory((previous) => {
       const next = { ...previous }
       delete next[previousWarm]
       return next
     })
     refreshHeadlessHistory(projectId)
   })
-  const pendingHistoryProjectId = activeProjectId && dualWorkspaceEnabled && bridge?.headless?.listSessions
-    && headlessHistory[activeProjectId] === undefined ? activeProjectId : undefined
+  const pendingHistoryProjects = useMemo(() => new Set([...expandedHistoryProjects].filter((id) =>
+    (dualWorkspaceEnabled && Boolean(bridge?.headless?.listSessions) && headlessHistory[id] === undefined)
+    || (id !== activeProjectId && backgroundSidebarSessions[id] === undefined))),
+  [activeProjectId, backgroundSidebarSessions, bridge, dualWorkspaceEnabled, expandedHistoryProjects, headlessHistory])
+  useEffect(() => {
+    for (const id of expandedHistoryProjects) refreshHeadlessHistory(id)
+  }, [expandedHistoryProjects, refreshHeadlessHistory, workspaceReady])
+  const refreshJobHistory = useStableCallback((job: HeadlessJob) => {
+    const id = job.ownerProjectId ?? job.projectId
+    if (!id || !expandedHistoryProjects.has(id)) return
+    const pending = historyRequests.current.get(id)
+    if (pending) void pending.then(() => refreshHeadlessHistory(id))
+    else refreshHeadlessHistory(id)
+  })
   useEffect(() => {
     const headless = bridge?.headless
-    if (!headless?.listSessions || !dualWorkspaceEnabled || !workspaceReady || !sessionHistoryExpanded || !activeProjectId) return
-    if (warmedHistoryProject.current === activeProjectId) warmedHistoryProject.current = undefined
-    refreshHeadlessHistory(activeProjectId)
-    return headless.onEvent((job) => {
-      if (job.status === 'running') return
-      const pending = historyRequests.current.get(activeProjectId)
-      if (pending) void pending.then(() => refreshHeadlessHistory(activeProjectId))
-      else refreshHeadlessHistory(activeProjectId)
+    if (!headless || !dualWorkspaceEnabled || !workspaceReady) return
+    const jobs = new Map<string, HeadlessJob>()
+    let snapshotPending = Boolean(headless.active)
+    const changed = new Set<string>()
+    let disposed = false
+    const unsubscribe = headless.onEvent((job) => {
+      if (snapshotPending) changed.add(job.id)
+      const before = jobs.get(job.id)
+      if (job.status === 'running') {
+        if (before && before.resume === job.resume && before.botConversationId === job.botConversationId) return
+        jobs.set(job.id, job)
+      } else if (!jobs.delete(job.id)) return
+      setRunningHeadlessJobs([...jobs.values()])
+      refreshJobHistory(job)
     })
-  }, [activeProjectId, bridge, dualWorkspaceEnabled, refreshHeadlessHistory, sessionHistoryExpanded, workspaceReady])
+    void headless.active?.().then((turns) => {
+      if (disposed) return
+      for (const { job } of turns) if (job?.status === 'running' && !changed.has(job.id)) jobs.set(job.id, job)
+      setRunningHeadlessJobs([...jobs.values()])
+    }).catch(() => undefined).finally(() => { snapshotPending = false; changed.clear() })
+    return () => { disposed = true; unsubscribe() }
+  }, [bridge, dualWorkspaceEnabled, refreshJobHistory, workspaceReady])
+  useEffect(() => {
+    if (!bridge || !workspaceReady) return
+    let disposed = false
+    let timer: number | undefined
+    let revision = 0
+    const refresh = () => {
+      const request = ++revision
+      for (const project of sidebarProjects) {
+        if (project.id === activeProjectId || !shouldLoadSidebarProject(project.id)) continue
+        const folders = new Set([project.path, ...project.folders])
+        void Promise.all([...folders].map((folder) => bridge.sessions.list(folder, true, project.harness))).then((records) => {
+          if (disposed || request !== revision) return
+          const rows = [...new Map(records.flat().map((row) => [row.id, row])).values()]
+          setBackgroundSidebarSessions((current) => ({ ...current, [project.id]: rows }))
+        }).catch((error) => {
+          if (disposed || request !== revision) return
+          setBackgroundSidebarSessions((current) => current[project.id] ? current : { ...current, [project.id]: [] })
+          reportError(error)
+        })
+      }
+    }
+    const unsubscribe = bridge.sessions.onChanged(() => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(refresh, 80)
+    })
+    refresh()
+    return () => { disposed = true; unsubscribe(); window.clearTimeout(timer) }
+  }, [activeProjectId, bridge, expandedHistoryProjects, reportError, shouldLoadSidebarProject, sidebarProjects, workspaceReady])
+  const sidebarSessions = useMemo(() => [...new Map([
+    ...Object.values(backgroundSidebarSessions).flat(), ...sessions,
+  ].map((session) => [session.id, session])).values()], [backgroundSidebarSessions, sessions])
   const openHeadlessHistory = useStableCallback(async (summary: HeadlessSessionSummary) => {
     const project = projects.find(({ id }) => id === summary.projectId)
     if (!project || !bridge?.headless?.readSession) return
@@ -1282,13 +1345,15 @@ export default function App() {
     setWorktreeTrashOpen(false)
   })
   useEffect(() => {
-    if (!codingSelectorAvailable || !bridge?.terminal.listRestorable || !workspaceReady || !sessionHistoryExpanded || !activeProjectId) return
+    if (!codingSelectorAvailable || !bridge?.terminal.listRestorable || !workspaceReady || !expandedHistoryProjects.size) return
     let cancelled = false
-    void bridge.terminal.listRestorable([activeProjectId]).then((entries) => {
-      if (!cancelled) setTerminalRestoreEntries(entries)
+    void bridge.terminal.listRestorable([...expandedHistoryProjects]).then((entries) => {
+      if (!cancelled) setTerminalRestoreEntries((previous) => ({
+        ...previous, ...Object.fromEntries([...expandedHistoryProjects].map((id) => [id, entries[id] ?? []])),
+      }))
     }).catch((error) => { if (!cancelled) reportError(error) })
     return () => { cancelled = true }
-  }, [activeProjectId, bridge, codingSelectorAvailable, reportError, sessionHistoryExpanded, workspaceReady])
+  }, [bridge, codingSelectorAvailable, expandedHistoryProjects, reportError, workspaceReady])
   const terminalRestoreRows = useMemo(() => Object.fromEntries(Object.entries(terminalRestoreEntries).map(
     ([id, entries]) => [id, entries.filter((entry) => !restoredTerminals.has(entry.id))],
   )), [restoredTerminals, terminalRestoreEntries])
@@ -1619,7 +1684,7 @@ export default function App() {
       <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={view === 'gateway' ? 'is-active' : ''} aria-current={view === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
       <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={view === 'settings' ? 'is-active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>
-    {autoHidePanels || sidebarVisible || worktreeTrashOpen ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} inert={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>{worktreeTrashOpen ? <WorktreeTrash projectNames={worktreeProjectNames} onClose={() => setWorktreeTrashOpen(false)} onRestore={restoreWorktreeTab} /> : <Sidebar onWarmProjectHistory={warmProjectHistory} pendingHistoryProjectId={pendingHistoryProjectId} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} catalogLoading={!initialized} sessionHistoryExpanded={bridge ? sessionHistoryExpanded : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} />}</div> : null}
+    {autoHidePanels || sidebarVisible || worktreeTrashOpen ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} inert={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>{worktreeTrashOpen ? <WorktreeTrash projectNames={worktreeProjectNames} onClose={() => setWorktreeTrashOpen(false)} onRestore={restoreWorktreeTab} /> : <Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} runningHeadlessJobs={runningHeadlessJobs} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} />}</div> : null}
     {!autoHidePanels && (sidebarVisible || worktreeTrashOpen) ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={worktreeTrashOpen ? () => setWorktreeTrashOpen(false) : toggleSidebar} /> : null}
     {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
       <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} previewRequest={filePreviewRequest} /></Suspense>
