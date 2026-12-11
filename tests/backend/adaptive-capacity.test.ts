@@ -23,7 +23,7 @@ describe('AdaptiveCapacityController', () => {
       readResources: sample,
     })
     try {
-      expect(controller.stats().effectiveLimit).toBe(100)
+      expect(controller.stats().effectiveLimit).toBe(32)
       sample.mockImplementation(() => { throw new Error('resource sample unavailable') })
       vi.advanceTimersByTime(500)
       const waiting = controller.acquire({ projectId: 'waiting' }).catch((error: unknown) => error)
@@ -33,6 +33,50 @@ describe('AdaptiveCapacityController', () => {
     } finally {
       controller.close()
       vi.useRealTimers()
+    }
+  })
+
+  it('checks shared resource headroom on the 33rd request and returns to 32 when demand drops', async () => {
+    const controller = new AdaptiveCapacityController({
+      getConfiguredLimit: () => 100,
+      getAutomatic: () => true,
+      readResources: () => healthy({ parallelism: 64 }),
+    })
+    try {
+      const active = await Promise.all(Array.from({ length: 32 }, (_, index) => controller.acquire({ projectId: `project-${index % 2}` })))
+      expect(controller.stats()).toMatchObject({ activeCount: 32, pendingCount: 0, effectiveLimit: 32 })
+      const extra = await controller.acquire({ projectId: 'another-project' })
+      expect(controller.stats()).toMatchObject({ activeCount: 33, pendingCount: 0 })
+      expect(controller.stats().effectiveLimit).toBeGreaterThan(32)
+      extra.release()
+      expect(controller.stats().effectiveLimit).toBe(32)
+      for (const lease of active) lease.release()
+    } finally {
+      controller.close()
+    }
+  })
+
+  it('refreshes the effective limit after a setting changes with no jobs queued', () => {
+    let configuredLimit = 32
+    let automatic = false
+    const controller = new AdaptiveCapacityController({
+      getConfiguredLimit: () => configuredLimit,
+      getAutomatic: () => automatic,
+      readResources: () => healthy({ parallelism: 64 }),
+    })
+    try {
+      expect(controller.stats().effectiveLimit).toBe(32)
+      configuredLimit = 100
+      controller.settingsChanged()
+      expect(controller.stats()).toMatchObject({ automatic: false, effectiveLimit: 100 })
+      automatic = true
+      controller.settingsChanged()
+      expect(controller.stats()).toMatchObject({ automatic: true, configuredLimit: 100, effectiveLimit: 32 })
+      automatic = false
+      controller.settingsChanged()
+      expect(controller.stats()).toMatchObject({ automatic: false, effectiveLimit: 100 })
+    } finally {
+      controller.close()
     }
   })
 
@@ -59,7 +103,7 @@ describe('AdaptiveCapacityController', () => {
   })
 
   it('ramps automatic capacity in sampled steps without resampling on stats reads', () => {
-    const readResources = vi.fn(() => healthy({ parallelism: 100 }))
+    const readResources = vi.fn(() => healthy({ parallelism: 48 }))
     const controller = new AdaptiveCapacityController({
       getConfiguredLimit: () => 100,
       getAutomatic: () => true,
@@ -67,7 +111,7 @@ describe('AdaptiveCapacityController', () => {
     })
     const stats = controller.stats()
     expect(stats.effectiveLimit).toBeGreaterThan(0)
-    expect(stats.effectiveLimit).toBeLessThan(100)
+    expect(stats.effectiveLimit).toBeLessThan(32)
     expect(stats.effectiveLimit).toBeLessThanOrEqual(10_000)
     expect(stats).toMatchObject({ automatic: true, configuredLimit: 100, pressure: 'none', reason: 'ramping' })
     controller.stats()

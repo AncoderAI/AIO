@@ -1,6 +1,6 @@
 import { availableParallelism, cpus, freemem, loadavg, totalmem } from 'node:os'
 import { randomUUID } from 'node:crypto'
-import { HEADLESS_DEFAULT_CONCURRENCY, HEADLESS_MAX_CONCURRENCY } from '../../src/lib/headless-limits'
+import { HEADLESS_ADAPTIVE_THRESHOLD, HEADLESS_DEFAULT_CONCURRENCY, HEADLESS_MAX_CONCURRENCY } from '../../src/lib/headless-limits'
 
 const MIB = 1024 * 1024
 const DEFAULT_MAX_PENDING = 10_000
@@ -107,6 +107,7 @@ function makeResourceReader(): () => CapacityResourceSnapshot {
 
 export class AdaptiveCapacityController {
   private readonly baseline: number
+  private readonly fixedBaseline: number
   private readonly hardMax: number
   private readonly maxPending: number
   private readonly readResources: () => CapacityResourceSnapshot
@@ -125,22 +126,24 @@ export class AdaptiveCapacityController {
   private effectiveLimit: number
   private lastAutomatic: boolean
   private lastConfiguredLimit: number
+  private lastExcessDemand = false
 
   constructor(private readonly options: AdaptiveCapacityOptions) {
     this.hardMax = boundedInteger(options.hardMax ?? HEADLESS_MAX_CONCURRENCY, HEADLESS_MAX_CONCURRENCY, 1, HEADLESS_MAX_CONCURRENCY)
-    this.baseline = boundedInteger(options.baseline ?? HEADLESS_DEFAULT_CONCURRENCY, HEADLESS_DEFAULT_CONCURRENCY, 1, this.hardMax)
+    this.baseline = boundedInteger(options.baseline ?? HEADLESS_ADAPTIVE_THRESHOLD, Math.min(HEADLESS_ADAPTIVE_THRESHOLD, this.hardMax), 1, this.hardMax)
+    this.fixedBaseline = Math.min(HEADLESS_DEFAULT_CONCURRENCY, this.hardMax)
     this.maxPending = boundedInteger(options.maxPending ?? DEFAULT_MAX_PENDING, DEFAULT_MAX_PENDING, 0, HEADLESS_MAX_CONCURRENCY)
     this.readResources = options.readResources ?? makeResourceReader()
     this.resourcesReadAt = Date.now()
     this.lastAutomatic = options.getAutomatic()
-    this.lastConfiguredLimit = boundedInteger(options.getConfiguredLimit(), this.baseline, 1, this.hardMax)
-    this.effectiveLimit = this.lastAutomatic ? 0 : Math.min(this.baseline, this.lastConfiguredLimit)
+    this.lastConfiguredLimit = this.configuredLimit()
+    this.effectiveLimit = this.lastAutomatic ? 0 : Math.min(this.fixedBaseline, this.lastConfiguredLimit)
     this.refreshCapacity(this.resourcesReadAt, true)
   }
 
   stats(): AdaptiveCapacityStats {
     const automatic = this.options.getAutomatic()
-    const configuredLimit = boundedInteger(this.options.getConfiguredLimit(), this.baseline, 1, this.hardMax)
+    const configuredLimit = this.configuredLimit()
     return {
       ...this.resources,
       automatic,
@@ -152,6 +155,14 @@ export class AdaptiveCapacityController {
       pressure: this.pressure,
       reason: this.reason,
     }
+  }
+
+  settingsChanged(): void {
+    this.drain()
+  }
+
+  private configuredLimit(): number {
+    return boundedInteger(this.options.getConfiguredLimit(), this.fixedBaseline, 1, this.hardMax)
   }
 
   acquire(request: CapacityRequest): Promise<CapacityLease> {
@@ -283,7 +294,9 @@ export class AdaptiveCapacityController {
 
   private refreshCapacity(now = Date.now(), force = false): void {
     const automatic = this.options.getAutomatic()
-    const configuredLimit = boundedInteger(this.options.getConfiguredLimit(), this.baseline, 1, this.hardMax)
+    const configuredLimit = this.configuredLimit()
+    const baseline = automatic ? this.baseline : this.fixedBaseline
+    const excessDemand = this.active + this.pending > baseline
     const settingsChanged = automatic !== this.lastAutomatic || configuredLimit !== this.lastConfiguredLimit
     const sampled = now - this.resourcesReadAt >= RESOURCE_SAMPLE_MS
     if (sampled || force) {
@@ -300,9 +313,10 @@ export class AdaptiveCapacityController {
       }
       this.resourcesReadAt = now
     }
-    if (!force && !sampled && !settingsChanged) return
+    if (!force && !sampled && !settingsChanged && excessDemand === this.lastExcessDemand) return
     this.lastAutomatic = automatic
     this.lastConfiguredLimit = configuredLimit
+    this.lastExcessDemand = excessDemand
     if (!this.resourceReadingValid) {
       this.pressure = 'unknown'
       this.effectiveLimit = 0
@@ -322,7 +336,7 @@ export class AdaptiveCapacityController {
         : this.pressure === 'cpu' ? 'cpu-pressure' : 'memory-pressure'
       return
     }
-    if (!automatic && configuredLimit <= this.baseline) {
+    if (!automatic && configuredLimit <= baseline) {
       this.effectiveLimit = configuredLimit
       this.reason = 'fixed'
       return
@@ -331,24 +345,24 @@ export class AdaptiveCapacityController {
     const memoryFloor = Math.max(512 * MIB, this.resources.totalMemoryBytes * 0.05)
     const cpuBaselineSlots = Math.floor(this.resources.parallelism * 8 * cpuHeadroom)
     const memoryBaselineSlots = Math.floor(Math.max(0, this.resources.freeMemoryBytes - memoryFloor) / (128 * MIB))
-    const baselineTarget = Math.min(this.baseline, Math.max(1, Math.min(cpuBaselineSlots, memoryBaselineSlots)))
+    const baselineTarget = Math.min(baseline, Math.max(1, Math.min(cpuBaselineSlots, memoryBaselineSlots)))
     const cpuExtra = Math.floor(this.resources.parallelism * 16 * cpuHeadroom)
     const memoryReserve = Math.max(1024 * MIB, this.resources.totalMemoryBytes * 0.1)
     const memoryExtra = Math.max(0, Math.floor((this.resources.freeMemoryBytes - memoryReserve) / (256 * MIB)))
     const ceiling = automatic ? this.hardMax : configuredLimit
-    const desired = baselineTarget < this.baseline || this.active + this.pending <= this.baseline
+    const desired = baselineTarget < baseline || !excessDemand
       ? baselineTarget
-      : Math.min(ceiling, this.baseline + Math.min(cpuExtra, memoryExtra))
+      : Math.min(ceiling, baseline + Math.min(cpuExtra, memoryExtra))
     if (desired <= this.effectiveLimit) {
       this.effectiveLimit = desired
-      this.reason = desired < this.baseline ? 'resource-limited' : desired > this.baseline ? 'adaptive' : 'baseline'
+      this.reason = desired < baseline ? 'resource-limited' : desired > baseline ? 'adaptive' : 'baseline'
       return
     }
     const expansionStep = Math.max(1, Math.ceil(this.resources.parallelism / 2))
     this.effectiveLimit = Math.min(desired, this.effectiveLimit + expansionStep)
     this.reason = this.effectiveLimit < desired ? 'ramping'
-      : desired < this.baseline ? 'resource-limited'
-        : desired > this.baseline ? 'adaptive' : 'baseline'
+      : desired < baseline ? 'resource-limited'
+        : desired > baseline ? 'adaptive' : 'baseline'
   }
 
   private scheduleRecheck(): void {

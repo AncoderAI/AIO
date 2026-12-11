@@ -25,7 +25,7 @@ interface GroupCardProps {
   onFocused(): void
 }
 
-type TemplateKind = 'smart' | 'thrifty' | 'steady' | 'plan' | 'fast' | 'even'
+type TemplateKind = 'steady' | 'even'
 
 interface TemplateView {
   kind: TemplateKind
@@ -67,12 +67,6 @@ function templateViews(config: LlmGatewayConfig, t: Translate): TemplateView[] {
     ...extra,
   })
   return [
-    view('smart', 'gateway.templates.smart.title', 'gateway.templates.smart.description', {
-      reason: t('gateway.templates.reason.classifier'),
-    }),
-    view('thrifty', 'gateway.templates.thrifty.title', 'gateway.templates.thrifty.description', {
-      reason: t('gateway.templates.reason.cheap'),
-    }),
     view('steady', 'gateway.templates.steady.title', 'gateway.templates.steady.description', steadyCandidates
       ? {
         name: uniqueGroupName('steady', config.routes),
@@ -80,12 +74,6 @@ function templateViews(config: LlmGatewayConfig, t: Translate): TemplateView[] {
         members: steadyCandidates.map((row) => `${gatewayProviderName(config.upstreams, row.provider)}/${row.model}`),
       }
       : { reason: t('gateway.templates.reason.providers') }),
-    view('plan', 'gateway.templates.plan.title', 'gateway.templates.plan.description', {
-      reason: t('gateway.templates.reason.plan'),
-    }),
-    view('fast', 'gateway.templates.fast.title', 'gateway.templates.fast.description', {
-      reason: t('gateway.templates.reason.fast'),
-    }),
     view('even', 'gateway.templates.even.title', 'gateway.templates.even.description', evenCandidates && shared
       ? {
         name: uniqueGroupName(shared[0], config.routes),

@@ -1001,7 +1001,11 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (patch.terminalShell !== undefined && process.platform === 'win32') {
         patch.terminalShell = (await terminalService(context)).validateShell(patch.terminalShell)
       }
-      return context.store.update((state) => Object.assign(state.settings, patch))
+      const saved = await context.store.update((state) => Object.assign(state.settings, patch))
+      if (patch.headlessAutoConcurrency !== undefined || patch.headlessMaxActiveJobs !== undefined) {
+        context.headlessCapacity.settingsChanged()
+      }
+      return saved
     }
     case 'projects:list': return listProjects(context)
     case 'projects:list-initial': {

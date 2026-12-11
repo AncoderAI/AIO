@@ -259,7 +259,15 @@ describe('gateway settings', () => {
     await render(traceEntries, twoProviders)
     await click(tab('Routing groups'))
     expect(container.textContent).toContain('auto-deepseek-chat')
-    const card = [...container.querySelectorAll<HTMLElement>('.gateway-template')].find((item) => item.textContent?.includes('Never stuck'))
+    const cards = [...container.querySelectorAll<HTMLElement>('.gateway-template')]
+    expect(cards).toHaveLength(2)
+    expect(cards.map((item) => item.querySelector('strong')?.textContent)).toEqual(['Failover candidates', 'Round-robin candidates'])
+    expect(container.textContent).not.toContain('Hard to strong')
+    expect(container.textContent).not.toContain('Cheap first')
+    expect(container.textContent).not.toContain('Plan first')
+    expect(container.textContent).not.toContain('Fastest first')
+    expect(saveCalls).toHaveLength(0)
+    const card = cards.find((item) => item.textContent?.includes('Failover candidates'))
     expect(card).toBeDefined()
     const add = [...card!.querySelectorAll<HTMLButtonElement>('button')].find((item) => item.textContent?.trim() === 'Add')
     await click(add!)
@@ -267,6 +275,8 @@ describe('gateway settings', () => {
       { provider: 'deepseek', model: 'deepseek-chat' },
       { provider: 'openai', model: 'deepseek-chat' },
     ])
+    expect(saveCalls.at(-1)?.strategy).toBe(config.strategy)
+    expect(saveCalls.at(-1)?.routes.fast).toEqual(twoProviders.routes.fast)
   })
 
   it('persists routing settings', async () => {

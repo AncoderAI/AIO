@@ -683,15 +683,15 @@ ol.gateway-group__members li {
 }
 .gateway-template-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 .gateway-template {
   display: grid;
   align-content: start;
-  gap: 6px;
-  min-height: 150px;
-  padding: 10px;
+  gap: 9px;
+  min-height: 172px;
+  padding: 14px;
   border: var(--border-width) solid var(--border);
   border-radius: 8px;
   background: var(--surface-subtle);
@@ -707,14 +707,14 @@ ol.gateway-group__members li {
   gap: 6px;
 }
 .gateway-template > header strong {
-  font-size: 11.5px;
-  font-weight: 560;
+  font-size: 13px;
+  font-weight: 620;
 }
 .gateway-template p {
   margin: 0;
   color: var(--text-secondary);
-  font-size: 10px;
-  line-height: 1.55;
+  font-size: 11px;
+  line-height: 1.6;
 }
 .gateway-template__members {
   min-width: 0;
@@ -741,6 +741,11 @@ ol.gateway-group__members li {
   min-height: 25px;
   padding: 0 9px;
   font-size: 10px;
+}
+@media (max-width: 760px) {
+  .gateway-template-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .gateway-group-settings {
   display: grid;
