@@ -32,6 +32,7 @@ import { CodingCliLaunchLedger } from './coding/launch-ledger'
 import type { CodingCliLaunchObserver } from './coding/types'
 import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
+import { AgentCliInstaller, canInstallAgentCli } from './cli-plugins/install-cli'
 import { HeadlessService, parseCodexReasoningEffort } from './headless-service'
 import { HeadlessStartRequests } from './headless-start-requests'
 import { AdaptiveCapacityController, type CapacityRequest } from './adaptive-capacity'
@@ -82,6 +83,7 @@ interface ServiceContext {
   codingCliHistory: CodingActivityHistoryService
   launchLedger: CodingCliLaunchLedger
   codingPlugins: CodingCliPluginRegistry
+  cliInstaller: AgentCliInstaller
   ompHeadless: OmpHeadlessExecution
   grokBuild: ReturnType<typeof grokBuildControl>
   gateway: LlmGatewayService
@@ -760,6 +762,9 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'coding-plugins:set-executable':
       return context.codingPlugins.setExecutable(first, second)
+    case 'coding-plugins:install-cli':
+      if (context.smoke || context.shuttingDown || !canInstallAgentCli()) throw new Error('Automatic CLI installation is unavailable')
+      return context.cliInstaller.install(request.args)
     case 'headless:list-codex-models': {
       const cwd = await authorizedCwd(context, requireString(first, 'cwd', { min: 1, max: 4096 }))
       return codexModels(context, cwd)
@@ -1516,6 +1521,14 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     resolve(appDataPath, 'coding-cli-plugins.json'),
     (id, options) => id === 'pi' ? detectPi() : smoke && !liveCli ? Promise.resolve(process.execPath) : codingCliAdapter(id).detectExecutable(options, executableHost),
   )
+  const cliInstaller = new AgentCliInstaller({
+    detect: async () => {
+      await initialDiscovery
+      await discovery.refresh()
+      return codingPlugins.list(true)
+    },
+    installPlugin: (id) => codingPlugins.set(id, 'install'),
+  })
   const ompHeadless = new OmpHeadlessExecution({
     smoke: smoke && !liveCli,
     agents,
@@ -1743,7 +1756,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 5_000)
   disposalTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, plugins: new PluginService(
+  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
   ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => { clearInterval(worktreeRetryTimer); clearInterval(disposalTimer) }, headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli, appDataPath,
@@ -2062,7 +2075,7 @@ After context compaction or a restart, use task-list --json to find your existin
     'headless:list-sessions', 'headless:read-session', 'headless:list-bot-results', 'headless:list-codex-models', 'grok-build:list-models', 'terminal:switch-model',
   ])
   // Panel reads must not queue behind checkout or agent startup.
-  const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission',
+  const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
     'headless:dispatch-status', 'headless:list-running-jobs',
     'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'git:status', 'git:diff', 'git:history'])

@@ -240,6 +240,7 @@ pub async fn desktop_request(
         };
         let timeout = match routed_channel {
             "terminal:switch-model" | "terminal:submit-task" => Duration::from_secs(920),
+            "coding-plugins:install-cli" => Duration::from_secs(480),
             _ => Duration::from_secs(90),
         };
         let result = match response.recv_timeout(timeout) {

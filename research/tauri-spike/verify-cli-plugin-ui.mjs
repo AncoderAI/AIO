@@ -10,6 +10,7 @@ const activityOnly = process.argv.includes('--activity-only')
 const layoutOnly = process.argv.includes('--layout-only')
 const workspaceOnly = process.argv.includes('--workspace-only')
 const pluginOnly = process.argv.includes('--plugin-only')
+const agentInstallOnly = process.argv.includes('--agent-install-only')
 const sidebarOnly = process.argv.includes('--sidebar-only')
 const worktreeTrashOnly = process.argv.includes('--worktree-trash-only')
 const dualOnly = process.argv.includes('--dual-only')
@@ -83,6 +84,14 @@ async function installBridge(page, fixture) {
       state.calls.push({ channel, args: capturedArgs })
       switch (channel) {
         case 'coding-plugins:list': return structuredClone(state.plugins)
+        case 'coding-plugins:install-cli': {
+          const target = state.plugins.find((entry) => entry.id === args[0])
+          if (!target || args.length !== 1) throw new Error('Unknown agent')
+          if (state.holdCliInstallation) await new Promise((resolve) => { state.releaseCliInstallation = resolve })
+          if (!target.installed) Object.assign(target, { installed: true, enabled: true })
+          Object.assign(target, { available: true, ready: target.enabled })
+          return structuredClone(state.plugins)
+        }
         case 'coding-plugins:set': {
           const [id, action] = args
           const target = state.plugins.find((entry) => entry.id === id)
@@ -602,6 +611,40 @@ async function verifyClaudeExecutableConfiguration(browser, catalog) {
     assert.equal(await restore.isEnabled(), true)
     await restore.click()
     await claudeCard.getByText('Source: Native installation').waitFor()
+  } finally {
+    await page.close()
+  }
+}
+
+async function verifyAgentInstallEntries(browser) {
+  const page = await openScenario(browser, [
+    plugin('omp', 'OMP', { installed: true, enabled: true, ready: true }),
+    plugin('claude', 'Claude Code', { available: false }),
+    plugin('codex', 'Codex', { available: false, installed: true, enabled: true }),
+  ])
+  try {
+    const card = (name) => page.locator('.runtime-card').filter({ has: page.getByText(name, { exact: true }) })
+    const install = (name) => card(name).getByText('Install agent', { exact: true })
+    await page.locator('.sidebar').getByRole('button', { name: 'Plugins', exact: true }).click()
+    await install('Claude Code').waitFor()
+    assert.equal(await install('OMP').count(), 0)
+    await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.holdCliInstallation = true })
+    await install('Claude Code').click()
+    await page.waitForFunction(() => Boolean(window.__AIO_PLUGIN_TEST__.releaseCliInstallation))
+    await page.locator('#workbench-settings-button').click()
+    await page.getByRole('button', { name: 'Harness', exact: true }).click()
+    await card('Claude Code').getByText('Installing…', { exact: true }).waitFor()
+    assert.equal(await install('Codex').isEnabled(), false)
+    await page.evaluate(() => {
+      window.__AIO_PLUGIN_TEST__.holdCliInstallation = false
+      window.__AIO_PLUGIN_TEST__.releaseCliInstallation()
+    })
+    await card('Claude Code').getByText('Ready', { exact: true }).waitFor()
+    await install('Codex').click()
+    await card('Codex').getByText('Ready', { exact: true }).waitFor()
+    const requests = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.filter(({ channel }) => channel === 'coding-plugins:install-cli').map(({ args }) => args))
+    assert.deepEqual(requests, [['claude'], ['codex']])
+    console.log('Agent CLI installation verified in Plugins and Settings, including navigation while installing')
   } finally {
     await page.close()
   }
@@ -1992,7 +2035,9 @@ const browser = await chromium.launch({ executablePath: browserPath, headless: t
 try {
   const catalog = [plugin('omp', 'OMP'), plugin('claude', 'Claude Code'), plugin('codex', 'Codex')]
 
-  if (worktreeTrashOnly) {
+  if (agentInstallOnly) {
+    await verifyAgentInstallEntries(browser)
+  } else if (worktreeTrashOnly) {
     await verifyWorktreeTrash(browser, catalog)
   } else if (sidebarPersistenceOnly) {
     await verifySidebarPersistence(browser, catalog)

@@ -306,13 +306,30 @@ export default function App() {
   const [cliPlugins, setCliPlugins] = useState<CodingCliPluginStatus[]>([])
   const registry = bridge?.codingPlugins
   const registryRevision = useRef(0)
+  const cliInstallRef = useRef<Promise<CodingCliPluginStatus | undefined> | undefined>(undefined)
+  const [installingCliId, setInstallingCliId] = useState<TerminalAgent>()
   const refreshCliPlugins = useCallback(async (detectAgain = false) => {
-    if (!registry) return
+    if (!registry || cliInstallRef.current) return
     const revision = ++registryRevision.current
     const plugins = await registry.list(detectAgain)
     if (registryRevision.current === revision) setCliPlugins(plugins)
   }, [registry])
   const redetectCliPlugins = useCallback(() => refreshCliPlugins(true), [refreshCliPlugins])
+  const installCli = useCallback((id: TerminalAgent) => {
+    if (!registry?.installCli) return Promise.reject(new Error('Agent installation is unavailable on this platform.'))
+    if (cliInstallRef.current) return cliInstallRef.current
+    setInstallingCliId(id)
+    const revision = ++registryRevision.current
+    const operation = registry.installCli(id).then((plugins) => {
+      if (registryRevision.current === revision) setCliPlugins(plugins)
+      return plugins.find((plugin) => plugin.id === id)
+    }).finally(() => {
+      if (cliInstallRef.current === operation) cliInstallRef.current = undefined
+      setInstallingCliId(undefined)
+    })
+    cliInstallRef.current = operation
+    return operation
+  }, [registry])
   const changeCliPlugin = useCallback(async (id: CodingCliPluginStatus['id'], action: CodingCliPluginAction) => {
     if (!registry) return
     const revision = ++registryRevision.current
@@ -1429,6 +1446,7 @@ export default function App() {
   }, [bridge, cliPlugins, dualWorkspaceEnabled, projects, registry, reportError, restoreTerminal, workspaceReady])
   const manageCliPlugins = useCallback(() => { setView('plugins') }, [setView])
   const cliSettings = registry ? <CodingCliPluginsSettings plugins={cliPlugins} onChange={changeCliPlugin} onRefresh={redetectCliPlugins}
+    onInstallCli={registry.installCli ? installCli : undefined} installingCliId={installingCliId}
     onSetExecutable={setCliPluginExecutable} onChooseExecutable={() => registry.chooseExecutable()} executableConfiguration={platform === 'win32'} /> : null
   const page = view === 'projects' ? <ProjectsPage projects={bridge ? projectLibrary : projects} onAdd={() => void addProject()} onOpen={selectProject} onRemove={async (project) => {
     if (await removeProject(project)) setProjectLibrary((items) => items.filter((item) => item.id !== project.id))

@@ -66,7 +66,17 @@ Compare the downloaded file's hash with `SHA256SUMS.txt`. Use `Get-FileHash -Alg
 ### Get started
 
 1. Open a folder from **Projects**. The Windows installer also adds **Open with AIO** to File Explorer.
-2. On the **Plugins** page, enable the agent you want to use and check its readiness. For agents that run a vendor CLI, install the CLI and complete its sign-in first. Use **Redetect** after changing a CLI installation.
+2. In **Plugins** or **Settings → Harness**, click **Install agent** beside an agent whose CLI is missing. AIO runs the official installer and checks for the CLI when it finishes. For manual installation and first-time sign-in, use the commands below. Use **Redetect** after a manual installation.
+
+   | Agent | Install command | First use | Official instructions |
+   | --- | --- | --- | --- |
+   | OMP (Oh My Pi) | Windows PowerShell `irm https://omp.sh/install.ps1 \| iex`<br>macOS / Linux `curl -fsSL https://omp.sh/install \| sh` | Run `omp` and use `/login` for providers that require sign-in. | [Oh My Pi installation](https://github.com/can1357/oh-my-pi#install) |
+   | Claude Code | Windows `winget install --id Anthropic.ClaudeCode --exact`<br>macOS / Linux `curl -fsSL https://claude.ai/install.sh \| bash` | Run `claude` and follow the sign-in prompts. | [Claude Code setup](https://code.claude.com/docs/en/setup#install-claude-code) |
+   | Codex CLI | `npm install -g @openai/codex` | Run `codex` and follow the sign-in prompts. | [Codex CLI installation](https://github.com/openai/codex#installing-and-running-codex-cli) |
+   | Pi | `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` | Run `pi`, then use `/login` to connect a provider. | [Pi installation](https://github.com/earendil-works/pi#getting-started) |
+   | Grok Build | Optional standalone CLI `npm install -g @xai-official/grok` | In AIO, go to **Settings → Providers → Grok Build** and sign in with your browser. The standalone CLI uses its own `grok` sign-in. | [Grok CLI installation](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/npm/grok/README.md#install) |
+
+   Manual `npm` commands require Node.js and npm in your terminal. Pi's manual npm installation requires Node.js 22.19 or later. AIO can prepare a temporary, checksum-verified Node.js toolchain for Pi when needed. If a newly installed command is missing, reopen your terminal and verify it is on `PATH`, then restart AIO and use **Redetect** again.
 3. Choose an agent in the headless or terminal workspace. Send a task to a single agent, or choose a supported **Bot** when you want it to coordinate several workers. [Bot commands and reporting](assets/aio-skills/aio-bot/SKILL.md)
 4. Review the results in the conversation and inspect edits in the Git or file panels. Use an isolated worktree for tasks that should run in their own checkout.
 
@@ -136,7 +146,17 @@ AIO 设计理念是 **All in One, 0 Friction**，在任何端（PC端、移动�
 
 1. 从发布页选择 Windows x64 安装版或便携版。macOS 用户根据芯片选择 Apple Silicon 的 arm64 或 Intel 的 x64。Windows 需要 WebView2 Runtime。发布页提供 SHA-256 校验清单。 [GitHub Releases](https://github.com/AncoderAI/AIO/releases)
 2. 在「项目」中打开仓库目录。Windows 安装版还支持从资源管理器右键菜单选择 **Open with AIO**。
-3. 在「插件」页启用所需 Agent。需要厂商 CLI 的插件，请先安装并登录对应 CLI，然后通过「重新检测」确认可用。
+3. 在「插件」或「设置 → 运行环境」中，点击缺少 CLI 的 Agent 旁边的「一键安装 Agent」。AIO 会运行官方安装程序，并在结束后自动检测。手动安装和首次登录可参考下表。手动安装后，点击「重新检测」确认可用。
+
+   | Agent | 安装命令 | 首次使用 | 官方说明 |
+   | --- | --- | --- | --- |
+   | OMP（Oh My Pi） | Windows PowerShell `irm https://omp.sh/install.ps1 \| iex`<br>macOS / Linux `curl -fsSL https://omp.sh/install \| sh` | 运行 `omp`，对需要登录的服务商使用 `/login`。 | [Oh My Pi 官方安装](https://github.com/can1357/oh-my-pi#install) |
+   | Claude Code | Windows `winget install --id Anthropic.ClaudeCode --exact`<br>macOS / Linux `curl -fsSL https://claude.ai/install.sh \| bash` | 运行 `claude`，按提示登录。 | [Claude Code 官方安装](https://code.claude.com/docs/en/setup#install-claude-code) |
+   | Codex CLI | `npm install -g @openai/codex` | 运行 `codex`，按提示登录。 | [Codex CLI 官方安装](https://github.com/openai/codex#installing-and-running-codex-cli) |
+   | Pi | `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` | 运行 `pi`，用 `/login` 接入模型服务商。 | [Pi 官方安装](https://github.com/earendil-works/pi#getting-started) |
+   | Grok Build | 可选的独立 CLI `npm install -g @xai-official/grok` | 在 AIO 内使用时，到「设置 → 服务商 → Grok Build」点击「浏览器登录」，无需单独安装 CLI。独立 CLI 则运行 `grok` 登录。 | [Grok CLI 官方安装](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/npm/grok/README.md#install) |
+
+   手动执行 `npm` 命令需安装 Node.js 和 npm。手动通过 npm 安装 Pi 需要 Node.js 22.19 或更新版本。通过 AIO 安装 Pi 时，缺少依赖会自动准备经过校验的临时 Node.js 工具链。如果新命令无法找到，请重新打开终端并确认命令已在 `PATH` 中，再重启 AIO 并点击「重新检测」。
 4. 在 Bot 工作区或终端工作区选择 Agent 并发送任务。需要跨 Agent 协作时，选择支持的 Bot 并说明目标和验收条件。 [Bot 命令与进度汇报](assets/aio-skills/aio-bot/SKILL.md)
 5. 项目侧栏默认展开，并恢复上次手动收起或展开的状态。可在「设置 → 外观 → 平铺卡片模式」更改会话布局。界面语言默认跟随系统，也可手动选择简体中文或 English。
 

@@ -1272,6 +1272,7 @@ export interface PrimeWorkApi {
   codingPlugins?: {
     list(detectAgain?: boolean): Promise<CodingCliPluginStatus[]>
     set(id: CodingCliPluginId, action: CodingCliPluginAction): Promise<CodingCliPluginStatus[]>
+    installCli?(id: TerminalAgent): Promise<CodingCliPluginStatus[]>
     setExecutable(id: TerminalAgent, path: string | null): Promise<CodingCliPluginStatus[]>
     chooseExecutable(): Promise<string | null>
   }

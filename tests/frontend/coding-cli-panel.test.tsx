@@ -251,6 +251,34 @@ describe('CodingCliPanel', () => {
     await click('Detect again')
     expect(refresh).toHaveBeenCalledOnce()
   })
+
+  it('offers one-click CLI installation only for compatible missing agents', async () => {
+    const installCli = vi.fn(async (id: CodingCliPluginStatus['id']) => ({
+      id, name: 'Codex', version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true,
+    } satisfies CodingCliPluginStatus))
+    const plugins: CodingCliPluginStatus[] = [
+      { id: 'codex', name: 'Codex', version: '1', installed: true, enabled: true, compatible: true, available: false, ready: false },
+      { id: 'claude', name: 'Claude Code', version: '1', installed: true, enabled: true, compatible: false, available: false, ready: false },
+    ]
+    await act(async () => root.render(<I18nProvider preference="en"><CodingCliPluginsSettings plugins={plugins}
+      onChange={vi.fn(async () => undefined)} onInstallCli={installCli} /></I18nProvider>))
+    const install = [...container.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent?.includes('Install agent'))
+    expect(install).toBeDefined()
+    expect([...container.querySelectorAll('button')].filter((button) => button.textContent?.includes('Install agent'))).toHaveLength(1)
+    await act(async () => install?.click())
+    expect(installCli).toHaveBeenCalledWith('codex')
+    expect(container.textContent).toContain('Installation finished and detection was refreshed.')
+  })
+
+  it('explains when a one-click installer finishes without detecting the CLI', async () => {
+    const plugin: CodingCliPluginStatus = {
+      id: 'pi', name: 'PI', version: '1', installed: true, enabled: true, compatible: true, available: false, ready: false,
+    }
+    await act(async () => root.render(<I18nProvider preference="en"><CodingCliPluginsSettings plugins={[plugin]}
+      onChange={vi.fn(async () => undefined)} onInstallCli={vi.fn(async () => plugin)} /></I18nProvider>))
+    await act(async () => container.querySelector<HTMLButtonElement>('button')?.click())
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Reopen AIO')
+  })
 })
 
 describe('applyCodingDelta', () => {
