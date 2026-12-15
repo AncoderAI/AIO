@@ -1,0 +1,11 @@
+.markdown-formula { position: relative; display: inline-block; max-width: 100%; vertical-align: middle; }
+.markdown-formula.is-display { display: block; margin: .6em 0; }
+.markdown-formula-content { display: block; overflow-x: auto; padding: .12em 0; }
+.markdown-formula .katex-display { width: max-content; min-width: 100%; margin: .35em 0; }
+.markdown-formula > button {
+  position: absolute; right: 0; top: -.85em; opacity: 0; pointer-events: none;
+  background: var(--surface-subtle); color: var(--text); border: 1px solid var(--border);
+  padding: 1px 5px; border-radius: 4px; cursor: pointer; font-size: 13px;
+}
+.markdown-formula.is-display > button { top: 0; }
+.markdown-formula:hover > button, .markdown-formula > button:focus-visible { opacity: 1; pointer-events: auto; }

@@ -1,0 +1,17 @@
+.markdown-svg {
+  max-width: 100%;
+  margin: 0 0 11px;
+  overflow: auto;
+  border: var(--border-width) solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  color-scheme: light;
+}
+
+.markdown-svg__image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: auto;
+  background: transparent;
+}

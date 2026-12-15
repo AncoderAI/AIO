@@ -2,6 +2,9 @@ import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, 
 import type { Components } from 'react-markdown'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { chatMathRemarkPlugins } from '@/lib/markdown-math'
+import { MarkdownFormula } from './MarkdownFormula'
+import { fenceStandaloneSvg, isSvgCodeClassName, isRenderableSvg, MarkdownSvg, MAX_INLINE_SVG_LENGTH } from './MarkdownSvg'
 import { openExternalUrl } from '@/lib/desktop-actions'
 import { parseFilePreviewLink, type FilePreviewLink } from '@/lib/file-preview-link'
 import { useI18n } from '@/lib/i18n'
@@ -38,6 +41,7 @@ function openMarkdownLink(event: MouseEvent<HTMLAnchorElement>, href?: string): 
 }
 
 const markdownPlugins = [remarkGfm]
+const mathPlugins = [remarkGfm, ...chatMathRemarkPlugins]
 const MarkdownLink: Components['a'] = ({ node: _node, href, children, ...props }) => {
   const { t } = useI18n()
   const openFileLink = useContext(OpenFileLinkContext)
@@ -56,6 +60,21 @@ const MarkdownImage: Components['img'] = ({ alt }) => {
 const markdownComponents: Components = {
   a: MarkdownLink,
   img: MarkdownImage,
+  pre({ node, children, ...props }) {
+    const code = node?.children[0]
+    if (code?.type === 'element' && code.tagName === 'code' &&
+      isSvgCodeClassName(String(code.properties.className)) && code.children[0]?.type === 'text') {
+      return <MarkdownSvg source={code.children[0].value.replace(/\n$/, '')} />
+    }
+    return <pre {...props}>{children}</pre>
+  },
+  span({ node, children, ...props }) {
+    const source = node?.properties.dataMathSource
+    if (typeof source === 'string' && typeof children === 'string') {
+      return <MarkdownFormula source={source} tex={children} display={node?.properties.dataMathDisplay === 'true'} />
+    }
+    return <span {...props}>{children}</span>
+  },
 }
 
 export const STREAMING_PARSE_INTERVAL_MS = 100
@@ -90,9 +109,14 @@ export function advanceStreamingParse(
 
 /** Render model-authored Markdown without enabling raw HTML or remote images. */
 export const MarkdownText = memo(function MarkdownText(props: MarkdownTextProps) {
-  return props.text.length > MAX_MARKDOWN_RENDER_UNITS
-    ? <PagedMessageText text={props.text} streaming={props.streaming} />
-    : <FormattedMarkdown {...props} />
+  if (props.text.length <= MAX_MARKDOWN_RENDER_UNITS) return <FormattedMarkdown {...props} />
+  // Large standalone diagrams can bypass Markdown without increasing its parse budget.
+  if (!props.streaming && props.text.length <= MAX_INLINE_SVG_LENGTH) {
+    const text = props.text.trim()
+    const source = /^(`{3}|~{3})svg[ \t]*\r?\n([\s\S]+)\r?\n\1$/i.exec(text)?.[2] ?? text
+    if (isRenderableSvg(source)) return <MarkdownSvg source={source} />
+  }
+  return <PagedMessageText text={props.text} streaming={props.streaming} />
 })
 
 function FormattedMarkdown({ text, streaming = false, onOpenFileLink }: MarkdownTextProps) {
@@ -130,9 +154,9 @@ function FormattedMarkdown({ text, streaming = false, onOpenFileLink }: Markdown
   // jump onto separate lines while tokens are still arriving.
   const previewEnabled = Boolean(onOpenFileLink)
   const markdown = useMemo(
-    () => <ReactMarkdown remarkPlugins={markdownPlugins} skipHtml components={markdownComponents}
+    () => <ReactMarkdown remarkPlugins={/[$\\]/.test(parsedText) ? mathPlugins : markdownPlugins} skipHtml components={markdownComponents}
       urlTransform={previewEnabled ? (url, key) => key === 'href' && parseFilePreviewLink(url) ? url : defaultUrlTransform(url) : undefined}>
-      {parsedText}
+      {fenceStandaloneSvg(parsedText)}
     </ReactMarkdown>,
     [parsedText, previewEnabled],
   )

@@ -1,5 +1,6 @@
 import { Check, Laptop, Moon, Sun } from 'lucide-react'
 import type { KeyboardEvent } from 'react'
+import { useMathRenderingEnabled } from '@/hooks/useMathRenderingEnabled'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import type { InterfaceFontScale, LocalePreference, ThemeMode } from '@/types/api'
 import type { SettingsSectionProps } from './contracts'
@@ -34,6 +35,7 @@ function nextScaleIndex(key: string, current: number, count: number): number | n
 
 export function AppearanceSettings({ settings, onUpdate }: SettingsSectionProps) {
   const { t } = useI18n()
+  const [mathRenderingEnabled, setMathRenderingEnabled] = useMathRenderingEnabled()
   const selectedScale = Math.max(0, fontScales.findIndex((option) => option.value === settings.interfaceFontScale))
   const onScaleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const next = nextScaleIndex(event.key, selectedScale, fontScales.length)
@@ -88,6 +90,10 @@ export function AppearanceSettings({ settings, onUpdate }: SettingsSectionProps)
             ))}
           </div>
         </div>
+      </section>
+      <section className="settings-group">
+        <h2>{t('appearance.content.title')}</h2>
+        <SettingsToggle checked={mathRenderingEnabled} onChange={setMathRenderingEnabled} label={t('appearance.content.math')} description={t('appearance.content.mathDescription')} />
       </section>
       <section className="settings-group">
         <h2>{t('appearance.headless.title')}</h2>

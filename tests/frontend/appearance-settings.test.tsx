@@ -13,6 +13,7 @@ describe('AppearanceSettings', () => {
   let root: Root
 
   beforeEach(() => {
+    window.localStorage.clear()
     container = document.createElement('div')
     document.body.appendChild(container)
     root = createRoot(container)
@@ -88,6 +89,19 @@ describe('AppearanceSettings', () => {
     expect(update).toHaveBeenCalledWith({ headlessWorkspaceCards: false })
   })
 
+  it('enables math rendering by default and persists the preference locally', () => {
+    const update = vi.fn()
+    act(() => root.render(<AppearanceSettings settings={DEFAULT_SETTINGS} onUpdate={update} />))
+
+    const toggle = [...container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      .find((input) => input.closest('label')?.textContent?.includes('Render mathematical formulas'))!
+    expect(toggle.checked).toBe(true)
+    act(() => toggle.click())
+    expect(toggle.checked).toBe(false)
+    expect(window.localStorage.getItem('aio.math-rendering-enabled.v1')).toBe('false')
+    expect(update).not.toHaveBeenCalled()
+  })
+
   it('renders Simplified Chinese, translates accessibility text, and persists a locale override', () => {
     const update = vi.fn()
     act(() => root.render(
@@ -99,6 +113,7 @@ describe('AppearanceSettings', () => {
     expect(container.querySelector('h1')?.textContent).toBe('外观')
     expect(container.querySelector('[role="radiogroup"]')?.getAttribute('aria-label')).toBe('界面文本大小')
     expect(container.textContent).toContain('支持 2 种语言')
+    expect(container.textContent).toContain('显示数学公式')
     const locale = container.querySelector<HTMLSelectElement>('select')!
     expect([...locale.options].map((option) => option.textContent)).toEqual(['跟随系统', '英语', '简体中文'])
     act(() => {
