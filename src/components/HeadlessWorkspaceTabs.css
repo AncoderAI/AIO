@@ -2,7 +2,11 @@
 .headless-workspace-tabs__bar { grid-area: 3 / 1; z-index: 1; min-width: 0; height: 37px; display: flex; align-items: center; border-block: var(--border-width) solid var(--terminal-border); background: var(--surface-subtle); }
 .headless-workspace-tabs__list { height: 100%; min-width: 0; flex: 1; display: flex; align-items: center; gap: 2px; padding-left: 7px; overflow-x: auto; scrollbar-width: none; }
 .headless-workspace-tabs__list::-webkit-scrollbar { display: none; }
-.headless-workspace-tab > [role="tab"] { white-space: nowrap; }
+.headless-workspace-tab { position: relative; }
+.headless-workspace-tab > [role="tab"] { white-space: nowrap; cursor: pointer; }
+/* Extend the tab target into the gaps around the separate close control. */
+.headless-workspace-tab > [role="tab"]::after { content: ''; position: absolute; inset: 0; }
+.headless-workspace-tab__close { position: relative; z-index: 1; }
 .headless-workspace-tabs__list > .headless-workspace-tab > [role="tab"]:only-child { padding-right: 8px; }
 .headless-workspace-tab__running { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
 .headless-workspace-tabs__menus { display: flex; flex: 0 0 auto; gap: 5px; }
@@ -17,8 +21,12 @@
 .headless-workspace-tabs__page :is(.headless-bot-workspace__messages, .conversation-body) { grid-row: 1; }
 .headless-workspace-tabs__page .headless-bot-workspace__queue { grid-row: 2; }
 .headless-workspace-tabs__page :is(.headless-bot-workspace__composer, .conversation-bottom-dock) { grid-row: 4; }
-.headless-workspace-tabs[data-cards-view="detail"] { grid-template-rows: auto minmax(0, 1fr) auto auto auto; }
-.headless-workspace-tabs[data-cards-view="detail"] > .headless-workspace-tabs__pages { grid-row: 2 / -1; }
+.headless-workspace-tabs[data-cards-view="detail"],
+.headless-workspace-tabs:has(> .headless-workspace-overview__actions) { grid-template-rows: auto minmax(0, 1fr) auto auto auto; }
+.headless-workspace-tabs[data-cards-view="detail"] > .headless-workspace-tabs__pages,
+.headless-workspace-tabs > .headless-workspace-overview__actions ~ .headless-workspace-tabs__pages { grid-row: 2 / -1; }
+.headless-workspace-tabs > .headless-workspace-overview__actions { grid-area: 1 / 1; }
+.headless-workspace-tabs > .headless-workspace-overview__actions ~ .headless-workspace-tabs__bar { grid-row: 4; }
 .headless-workspace-tabs__overview {
   grid-area: 1 / 1;
   z-index: 1;

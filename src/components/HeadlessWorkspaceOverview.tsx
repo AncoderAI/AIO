@@ -1,4 +1,4 @@
-import { GitBranch, Grid2X2, List, X } from 'lucide-react'
+import { GitBranch, X } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import './HeadlessWorkspaceOverview.css'
 
@@ -24,7 +24,6 @@ interface HeadlessWorkspaceOverviewProps {
 }
 
 export function HeadlessWorkspaceOverview({ entries, locale, children, visible }: HeadlessWorkspaceOverviewProps) {
-  const [layout, setLayout] = useState<'grid' | 'list'>('grid')
   const [lockedOrder, setLockedOrder] = useState<string[]>()
   const wasVisible = useRef(visible)
   const lastOpened = useRef<HTMLButtonElement | null>(null)
@@ -33,7 +32,6 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
   const pointerInsideItems = useRef(false)
   const focusInsideItems = useRef(false)
   const chinese = locale.startsWith('zh')
-  const running = entries.filter((entry) => entry.running).length
   const entriesById = new Map(entries.map((entry) => [entry.id, entry]))
   const orderedEntries = lockedOrder
     ? [
@@ -93,28 +91,10 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
 
   return (
     <section className="headless-workspace-overview" hidden={!visible} aria-label={chinese ? '无头工作区会话' : 'Headless workspace sessions'}>
-      <header className="headless-workspace-overview__header">
-        <div>
-          <strong>{chinese ? '无头工作区' : 'Headless workspace'}</strong>
-          <span>{chinese
-            ? `${entries.length} 个会话${running ? ` · ${running} 个运行中` : ''}`
-            : `${entries.length} ${entries.length === 1 ? 'session' : 'sessions'}${running ? ` · ${running} running` : ''}`}</span>
-        </div>
-        <div className="headless-workspace-overview__actions">
-          <div className="headless-workspace-overview__layout" role="group" aria-label={chinese ? '会话布局' : 'Session layout'}>
-            <button type="button" aria-label={chinese ? '平铺' : 'Grid'} aria-pressed={layout === 'grid'} title={chinese ? '平铺' : 'Grid'} onClick={() => setLayout('grid')}>
-              <Grid2X2 size={14} />
-            </button>
-            <button type="button" aria-label={chinese ? '列表' : 'List'} aria-pressed={layout === 'list'} title={chinese ? '列表' : 'List'} onClick={() => setLayout('list')}>
-              <List size={15} />
-            </button>
-          </div>
-          {children}
-        </div>
-      </header>
+      <div className="headless-workspace-overview__actions">{children}</div>
       <div className="headless-workspace-overview__scroll">
         {entries.length ? (
-          <div ref={itemsRef} className="headless-workspace-overview__items" data-layout={layout}
+          <div ref={itemsRef} className="headless-workspace-overview__items"
             onPointerEnter={(event) => {
               if (event.pointerType !== 'mouse' && event.pointerType !== 'pen') return
               pointerInsideItems.current = true

@@ -1775,6 +1775,7 @@ export default function App() {
                 headless={<HeadlessWorkspaceTabs
                   ref={headlessTabsRef}
                   cardsLayout={settingsState.settings.headlessWorkspaceCards}
+                  onCardsLayoutChange={(headlessWorkspaceCards) => { void settingsState.updateSettings({ headlessWorkspaceCards }) }}
                   onError={reportError}
                   onOpenFileLink={bridge ? openTranscriptFile : undefined}
                   nonGitProject={nonGitProject}

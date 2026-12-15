@@ -66,13 +66,14 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     Reflect.deleteProperty(window, 'prime')
   })
 
-  async function render(cardsLayout = false, legacyTitle: string | undefined = 'Chat') {
+  async function render(cardsLayout = false, legacyTitle: string | undefined = 'Chat', onCardsLayoutChange?: (cards: boolean) => void) {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessWorkspaceTabs
           projectId="project-a"
           cwd="/repo/a"
           cardsLayout={cardsLayout}
+          onCardsLayoutChange={onCardsLayoutChange}
           legacyTitle={legacyTitle}
           legacy={() => null}
         />
@@ -149,14 +150,38 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     expect(cardTitles()).toEqual(['Codex 3', 'OMP 2', 'Claude Code 4', 'OMP 5', 'Claude Code 1'])
   })
 
-  it('keeps the activity order when switching to the list layout', async () => {
+  it('switches between the card overview and existing bottom tabs without changing the active session', async () => {
     seedActivityOrder()
-    await render(true, '')
+    const change = vi.fn()
+    await render(true, '', change)
     const gridOrder = cardTitles()
-
-    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="List"]')!.click())
-
+    expect(container.querySelector('.headless-workspace-overview__header')).toBeNull()
+    expect(container.querySelector('.headless-workspace-overview__actions')?.textContent).toBe('')
+    expect(container.querySelector('[aria-label="List"]')).toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Tabs"]')?.click())
+    expect(change).toHaveBeenCalledWith(false)
+    await render(false, '', change)
+    expect(container.querySelector('.headless-workspace-overview')).toBeNull()
+    expect(container.querySelector('.headless-workspace-tabs > .headless-workspace-overview__actions [aria-label="Grid"]')).not.toBeNull()
+    expect(container.querySelector('.headless-workspace-tabs__bar [aria-label="Grid"]')).toBeNull()
+    expect(container.querySelector('.headless-workspace-tabs__bar [role="tab"][aria-selected="true"]')?.getAttribute('aria-label')).toBe('Claude Code 1')
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Grid"]')?.click())
+    expect(change).toHaveBeenLastCalledWith(true)
+    await render(true, '', change)
     expect(cardTitles()).toEqual(gridOrder)
+  })
+
+  it('opens an inactive session from its branch label and keeps close separate', async () => {
+    seedActivityOrder()
+    await render(false, '')
+    const tab = container.querySelector('[role="tab"][aria-label="Codex 3"]')
+    expect(tab?.getAttribute('aria-selected')).toBe('false')
+    const branch = tab?.parentElement?.querySelector('small')
+    expect(branch?.textContent).toBe('newest')
+    await act(async () => branch?.click())
+    expect(tab?.getAttribute('aria-selected')).toBe('true')
+    expect(container.querySelector('[data-headless-tab="newest"]')?.hasAttribute('hidden')).toBe(false)
+    expect(tab?.nextElementSibling?.classList.contains('headless-workspace-tab__close')).toBe(true)
   })
 
   it('keeps cards in place while the pointer is inside the card list', async () => {

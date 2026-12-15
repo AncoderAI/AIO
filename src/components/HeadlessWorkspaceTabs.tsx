@@ -1,4 +1,4 @@
-import { ArrowLeft, Bot, BrainCircuit, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
+import { ArrowLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from './HeadlessWorkspaceOverview'
@@ -213,6 +213,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   legacyTitle?: string
   legacyUpdatedAt?: string
   cardsLayout?: boolean
+  onCardsLayoutChange?(cards: boolean): void
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
   getModelRoute?(provider: HeadlessProvider): string | undefined
   resolveModelRoute?(provider: HeadlessProvider, fallback?: string): Promise<string | undefined>
@@ -220,7 +221,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, legacyUpdatedAt, cardsLayout = false, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, legacyUpdatedAt, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -842,13 +843,26 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   ]
   overviewEntries.sort((left, right) => (right.lastActivityAt ?? 0) - (left.lastActivityAt ?? 0))
 
+  const gridLabel = locale === 'zh-CN' ? '平铺卡片' : 'Grid'
+  const tabsLabel = locale === 'zh-CN' ? '底部标签' : 'Tabs'
+  const layoutSwitch = onCardsLayoutChange && (
+    <div className="headless-workspace-overview__layout" role="group" aria-label={locale === 'zh-CN' ? '会话布局' : 'Session layout'}>
+      <button type="button" aria-label={gridLabel} title={gridLabel} aria-pressed={cardsLayout} onClick={() => !cardsLayout && onCardsLayoutChange(true)}>
+        <Grid2X2 size={14} />
+      </button>
+      <button type="button" aria-label={tabsLabel} title={tabsLabel} aria-pressed={!cardsLayout} onClick={() => cardsLayout && onCardsLayoutChange(false)}>
+        <PanelBottom size={15} />
+      </button>
+    </div>
+  )
+
   return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs" data-cards-view={cardsLayout ? overviewVisible ? 'overview' : 'detail' : undefined}>
     {cardsLayout && <div className="headless-workspace-tabs__overview" hidden={!overviewVisible}><HeadlessWorkspaceOverview
       key={projectId}
       locale={locale}
       visible={overviewVisible}
       entries={overviewEntries}
-    /></div>}
+    >{layoutSwitch}</HeadlessWorkspaceOverview></div>}
     {cardsLayout && !overviewVisible && <header className="headless-workspace-tabs__detail">
       <button type="button" className="button button--compact" onClick={() => setDetail(undefined)}>
         <ArrowLeft size={14} aria-hidden="true" />
@@ -856,14 +870,18 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       </button>
       <strong title={focusedTitle}>{focusedTitle}</strong>
     </header>}
+    {!cardsLayout && layoutSwitch && <div className="headless-workspace-overview__actions">{layoutSwitch}</div>}
     {!cardsLayout && (legacyTitle || visibleScope.tabs.length) ? <header className="headless-workspace-tabs__bar">
       <div className="headless-workspace-tabs__list" role="tablist" aria-label={copy.conversation}>
         {legacyTitle ? <div className={visibleScope.activeId === LEGACY_ID ? 'headless-workspace-tab is-active' : 'headless-workspace-tab'}>
           <button ref={visibleScope.activeId === LEGACY_ID ? activeTabRef : undefined} type="button" role="tab" aria-selected={visibleScope.activeId === LEGACY_ID} onClick={() => select(LEGACY_ID)}>{legacyTitle}</button>
         </div> : null}
         {visibleScope.tabs.map((tab) => <div className={visibleScope.activeId === tab.id ? 'headless-workspace-tab is-active' : 'headless-workspace-tab'} key={tab.id} data-provider={tab.provider} data-role={tab.role ?? 'ordinary'} data-worktree-id={tab.worktreeId}>
-          <button ref={visibleScope.activeId === tab.id ? activeTabRef : undefined} type="button" role="tab" aria-label={tabName(tab)} title={[tab.branch, tab.cwd, tab.worktreeId ? `worktree ${tab.worktreeId}` : undefined].filter(Boolean).join(' | ') || undefined} aria-selected={visibleScope.activeId === tab.id} onClick={() => select(tab.id)}>{tabName(tab)}{tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}</button>
-          {tab.branch ? <small>{tab.branch.split('/').at(-1)}</small> : null}
+          <button ref={visibleScope.activeId === tab.id ? activeTabRef : undefined} type="button" role="tab" aria-label={tabName(tab)} title={[tab.branch, tab.cwd, tab.worktreeId ? `worktree ${tab.worktreeId}` : undefined].filter(Boolean).join(' | ') || undefined} aria-selected={visibleScope.activeId === tab.id} onClick={() => select(tab.id)}>
+            {tabName(tab)}
+            {tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}
+            {tab.branch ? <small>{tab.branch.split('/').at(-1)}</small> : null}
+          </button>
           <button type="button" className="headless-workspace-tab__close" aria-label={(tab.running ? copy.cancelClose : copy.close).replace('{name}', tabName(tab))} onClick={() => void close(currentScope!, tab.id)}><X size={11} /></button>
         </div>)}
       </div>
