@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { resolveLocale, translate } from '../../src/lib/i18n'
 
 describe('i18n', () => {
+  it('keeps the file tree search placeholder compact', () => {
+    expect(translate('zh-CN', 'inspector.files.unifiedSearchPlaceholder')).toBe('搜索')
+    expect(translate('en', 'inspector.files.unifiedSearchPlaceholder')).toBe('Search')
+  })
+
   it('detects Simplified Chinese system locales without treating Traditional Chinese as Simplified', () => {
     expect(resolveLocale('system', ['zh-CN'])).toBe('zh-CN')
     expect(resolveLocale('system', ['zh-Hans-US'])).toBe('zh-CN')
