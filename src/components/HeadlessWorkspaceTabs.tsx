@@ -694,6 +694,20 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   useLayoutEffect(() => {
     activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }, [cardsLayout, currentScope, visibleScope.activeId, visibleScope.tabs.length])
+  const hoverTimer = useRef<number | undefined>(undefined)
+  const cancelTabPrefetch = useCallback(() => {
+    window.clearTimeout(hoverTimer.current)
+    hoverTimer.current = undefined
+  }, [])
+  useEffect(() => cancelTabPrefetch, [cancelTabPrefetch, currentScope, cardsLayout, visibleScope.activeId])
+
+  const prefetchTab = (tab: HeadlessWorkspaceTab, delay = 0) => {
+    cancelTabPrefetch()
+    if (!currentScope || tab.id === visibleScope.activeId || !tab.resume || tab.initialSession) return
+    const load = () => { void hydrateTab(currentScope, tab, true) }
+    if (delay) hoverTimer.current = window.setTimeout(load, delay)
+    else load()
+  }
   const activeHistoryId = selectedTab?.initialSession?.id
   useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
 
@@ -877,7 +891,11 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           <button ref={visibleScope.activeId === LEGACY_ID ? activeTabRef : undefined} type="button" role="tab" aria-selected={visibleScope.activeId === LEGACY_ID} onClick={() => select(LEGACY_ID)}>{legacyTitle}</button>
         </div> : null}
         {visibleScope.tabs.map((tab) => <div className={visibleScope.activeId === tab.id ? 'headless-workspace-tab is-active' : 'headless-workspace-tab'} key={tab.id} data-provider={tab.provider} data-role={tab.role ?? 'ordinary'} data-worktree-id={tab.worktreeId}>
-          <button ref={visibleScope.activeId === tab.id ? activeTabRef : undefined} type="button" role="tab" aria-label={tabName(tab)} title={[tab.branch, tab.cwd, tab.worktreeId ? `worktree ${tab.worktreeId}` : undefined].filter(Boolean).join(' | ') || undefined} aria-selected={visibleScope.activeId === tab.id} onClick={() => select(tab.id)}>
+          <button ref={visibleScope.activeId === tab.id ? activeTabRef : undefined} type="button" role="tab" aria-label={tabName(tab)} title={[tab.branch, tab.cwd, tab.worktreeId ? `worktree ${tab.worktreeId}` : undefined].filter(Boolean).join(' | ') || undefined} aria-selected={visibleScope.activeId === tab.id}
+            onPointerEnter={(event) => { if (event.pointerType === 'mouse' || event.pointerType === 'pen') prefetchTab(tab, 60) }}
+            onPointerLeave={cancelTabPrefetch}
+            onFocus={() => prefetchTab(tab)}
+            onClick={() => select(tab.id)}>
             {tabName(tab)}
             {tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}
             {tab.branch ? <small>{tab.branch.split('/').at(-1)}</small> : null}

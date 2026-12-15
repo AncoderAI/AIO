@@ -222,6 +222,36 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     expect(container.querySelector('.headless-workspace-card__status')?.textContent).toBe('Ready to send')
   })
 
+  it('prefetches a hovered bottom tab without selecting it and reuses the read on click', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const readSession = vi.fn(() => new Promise(() => {}))
+    const bridge = historyBridge(readSession)
+    window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
+      version: 1,
+      scopes: {
+        'project-a\0/repo/a': {
+          activeId: sourceATab.id,
+          tabs: [sourceATab, { ...sourceBTab, sourceCwd: '/repo/a' }],
+        },
+      },
+    }))
+    await render(false)
+    const tab = container.querySelector<HTMLButtonElement>('[role="tab"][aria-label="OMP 2"]')
+    if (!tab) throw new Error('Missing restored tab')
+    act(() => pointer(tab, 'pointerover'))
+    act(() => pointer(tab, 'pointerout'))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(bridge.listSessions).not.toHaveBeenCalled()
+    act(() => pointer(tab, 'pointerover'))
+    await vi.advanceTimersByTimeAsync(60)
+    expect(readSession).toHaveBeenCalledWith('project-a', 'coding:b')
+    expect(tab.getAttribute('aria-selected')).toBe('false')
+    await act(async () => tab.click())
+    expect(tab.getAttribute('aria-selected')).toBe('true')
+    expect(readSession).toHaveBeenCalledOnce()
+    expect(bridge.listSessions).toHaveBeenCalledOnce()
+  })
+
   it('waits for a deliberate pointer hover before prefetching', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const onPrefetch = vi.fn()
