@@ -1225,22 +1225,28 @@ export default function App() {
     || backgroundSidebarSessions[id]?.some((session) => session.status === 'running') === true)
   const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
   const historyOpenRequest = useRef(0)
-  const historyRequests = useRef(new Map<string, Promise<void>>())
+  const historyRequests = useRef(new Map<string, Promise<HeadlessSessionSummary[]>>())
   const warmedHistoryProject = useRef<string | undefined>(undefined)
   const refreshHeadlessHistory = useStableCallback((projectId: string) => {
     const headless = bridge?.headless
-    if (!headless?.listSessions || !dualWorkspaceEnabled || !workspaceReady || historyRequests.current.has(projectId)) return
-    const pending = headless.listSessions(projectId).then((entries) => {
+    if (!headless?.listSessions || !dualWorkspaceEnabled || !workspaceReady) return
+    const existing = historyRequests.current.get(projectId)
+    if (existing) return existing
+    const pending = headless.listSessions(projectId).finally(() => { historyRequests.current.delete(projectId) })
+    historyRequests.current.set(projectId, pending)
+    void pending.then((entries) => {
+      if (warmedHistoryProject.current !== projectId && !shouldLoadSidebarProject(projectId)) return
       setHeadlessHistory((previous) => ({ ...previous, [projectId]: entries }))
     }).catch((error) => {
       setHeadlessHistory((previous) => previous[projectId] === undefined ? { ...previous, [projectId]: [] } : previous)
       reportError(error)
-    }).finally(() => { historyRequests.current.delete(projectId) })
-    historyRequests.current.set(projectId, pending)
+    })
+    return pending
   })
   const warmProjectHistory = useStableCallback((projectId: string) => {
-    if (!bridge?.headless?.listSessions || !dualWorkspaceEnabled || !workspaceReady
-      || headlessHistory[projectId] !== undefined || historyRequests.current.size > 0) return
+    if (!bridge?.headless?.listSessions || !dualWorkspaceEnabled || !workspaceReady) return
+    const project = sidebarProjects.find((item) => item.id === projectId)
+    if (!project) return
     const previousWarm = warmedHistoryProject.current
     warmedHistoryProject.current = projectId
     if (previousWarm && previousWarm !== projectId && !expandedHistoryProjects.has(previousWarm)) setHeadlessHistory((previous) => {
@@ -1248,7 +1254,9 @@ export default function App() {
       delete next[previousWarm]
       return next
     })
-    refreshHeadlessHistory(projectId)
+    const entries = headlessHistory[projectId]
+    const list = historyRequests.current.get(projectId) ?? (entries ? Promise.resolve(entries) : refreshHeadlessHistory(projectId))
+    if (list && projectId !== activeProjectId) headlessTabsRef.current?.prefetchProject(projectId, project.primaryFolder, list)
   })
   const pendingHistoryProjects = useMemo(() => new Set([...expandedHistoryProjects].filter((id) =>
     (dualWorkspaceEnabled && Boolean(bridge?.headless?.listSessions) && headlessHistory[id] === undefined)
@@ -1261,8 +1269,9 @@ export default function App() {
     const id = job.ownerProjectId ?? job.projectId
     if (!id || !expandedHistoryProjects.has(id)) return
     const pending = historyRequests.current.get(id)
-    if (pending) void pending.then(() => refreshHeadlessHistory(id))
-    else refreshHeadlessHistory(id)
+    const refresh = () => { refreshHeadlessHistory(id) }
+    if (pending) void pending.then(refresh, refresh)
+    else refresh()
   })
   useEffect(() => {
     const headless = bridge?.headless

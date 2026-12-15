@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 
-import { act } from 'react'
+import { act, createRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { HeadlessWorkspaceTabs } from '../../src/components/HeadlessWorkspaceTabs'
+import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
 import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from '../../src/components/HeadlessWorkspaceOverview'
 import { I18nProvider } from '../../src/lib/i18n'
 
@@ -220,6 +220,27 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     }])
 
     expect(container.querySelector('.headless-workspace-card__status')?.textContent).toBe('Ready to send')
+  })
+
+  it.each([false, true])('shares sidebar history across project switches with cards=%s', async (cardsLayout) => {
+    const ref = createRef<HeadlessWorkspaceTabsHandle>()
+    const bridge = historyBridge(vi.fn(() => new Promise(() => {})))
+    const show = (projectId: string, cwd: string) => act(async () => root.render(
+      <HeadlessWorkspaceTabs ref={ref} projectId={projectId} cwd={cwd} cardsLayout={cardsLayout} legacy={() => null} />,
+    ))
+    await show('project-b', '/repo/c')
+    const sidebarList = bridge.listSessions()
+    await act(async () => ref.current?.prefetchProject('project-a', '/repo/b', sidebarList))
+    expect(bridge.readSession).toHaveBeenCalledTimes(cardsLayout ? 0 : 1)
+    expect(container.querySelector('[data-headless-tab="source-b-tab"]')?.hasAttribute('hidden')).toBe(true)
+    await show('project-a', '/repo/b')
+    expect(bridge.listSessions).toHaveBeenCalledOnce()
+    if (cardsLayout) {
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Open session: OMP 2"]')?.click())
+    }
+    expect(bridge.readSession).toHaveBeenCalledWith('project-a', 'coding:b')
+    expect(bridge.readSession).toHaveBeenCalledOnce()
+    expect(bridge.listSessions).toHaveBeenCalledOnce()
   })
 
   it('prefetches a hovered bottom tab without selecting it and reuses the read on click', async () => {

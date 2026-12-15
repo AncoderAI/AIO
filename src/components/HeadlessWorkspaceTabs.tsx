@@ -181,6 +181,7 @@ interface TabPreparation {
 }
 
 export interface HeadlessWorkspaceTabsHandle {
+  prefetchProject(projectId: string, cwd: string, summaries: Promise<HeadlessSessionSummary[]>): void
   openTab(provider: HeadlessProvider, role?: 'bot'): void
   showConversation(projectId?: string, cwd?: string): void
   restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string): void
@@ -416,11 +417,11 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     showDetail(tab.ownerProjectId, key)
   }, [showDetail])
 
-  useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession, restoreWorktreeTab }), [openTab, showConversation, restoreSession, restoreWorktreeTab])
-
-  const listProjectSessions = useCallback((ownerProjectId: string) => {
+  const listProjectSessions = useCallback((ownerProjectId: string, useWarmList = false) => {
     const existing = pendingSessionLists.current.get(ownerProjectId)
     if (existing) return existing
+    const warm = warmSessionList.current
+    if (useWarmList && warm?.projectId === ownerProjectId && warm.expiresAt > Date.now()) return Promise.resolve(warm.summaries)
     const listSessions = window.prime?.headless?.listSessions
     if (!listSessions) return undefined
     const pending = listSessions(ownerProjectId).finally(() => pendingSessionLists.current.delete(ownerProjectId))
@@ -435,7 +436,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       .map((tab) => ({ scope, tab })))
     if (!missing.length) return
     let cancelled = false
-    void listProjectSessions(projectId)?.then((summaries) => {
+    void listProjectSessions(projectId, true)?.then((summaries) => {
       if (cancelled) return
       warmSessionList.current = { projectId, summaries, expiresAt: Date.now() + 15_000 }
       const times = new Map<string, number>()
@@ -500,6 +501,25 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       hydratingTabs.current.delete(runtimeKey)
     }
   }, [listProjectSessions, locale])
+
+  const prefetchProject = useCallback((id: string, folder: string, summaries: Promise<HeadlessSessionSummary[]>) => {
+    const pending = pendingSessionLists.current
+    if (!pending.has(id)) {
+      pending.set(id, summaries)
+      void summaries.then((entries) => {
+        warmSessionList.current = { projectId: id, summaries: entries, expiresAt: Date.now() + 15_000 }
+      }, () => { /* A foreground selection can retry. */ }).finally(() => pending.delete(id))
+    }
+    if (cardsLayout || !reconciledTrash) return
+    const key = scopeKey(id, folder)
+    if (!key) return
+    const scope = scopesRef.current[key]
+    const tab = scope?.tabs.find((item) => item.id === scope.activeId)
+    if (tab) void hydrateTab(key, tab, true)
+  }, [cardsLayout, hydrateTab, reconciledTrash])
+
+  useImperativeHandle(forwardedRef, () => ({ openTab, showConversation, restoreSession, restoreWorktreeTab, prefetchProject }),
+    [openTab, showConversation, restoreSession, restoreWorktreeTab, prefetchProject])
 
   useEffect(() => {
     const list = window.prime?.projects?.listTrashedAgentWorktrees
