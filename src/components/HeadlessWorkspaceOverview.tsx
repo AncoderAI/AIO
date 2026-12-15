@@ -11,6 +11,7 @@ export interface HeadlessWorkspaceOverviewEntry {
   running?: boolean
   unsent?: boolean
   lastActivityAt?: number
+  preview?: string
   onPrefetch?(): void
   onOpen(): void
   onClose?(): void
@@ -29,6 +30,8 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
   const lastOpened = useRef<HTMLButtonElement | null>(null)
   const itemsRef = useRef<HTMLDivElement | null>(null)
   const prefetchTimer = useRef<number | undefined>(undefined)
+  const previewTimer = useRef<number | undefined>(undefined)
+  const [previewId, setPreviewId] = useState<string>()
   const pointerInsideItems = useRef(false)
   const focusInsideItems = useRef(false)
   const chinese = locale.startsWith('zh')
@@ -50,6 +53,24 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
     if (prefetchTimer.current === undefined) return
     window.clearTimeout(prefetchTimer.current)
     prefetchTimer.current = undefined
+  }
+
+  const clearPreviewTimer = () => {
+    window.clearTimeout(previewTimer.current)
+    previewTimer.current = undefined
+  }
+
+  const cancelPreview = () => {
+    clearPreviewTimer()
+    setPreviewId(undefined)
+  }
+
+  const schedulePreview = (id: string) => {
+    cancelPreview()
+    previewTimer.current = window.setTimeout(() => {
+      previewTimer.current = undefined
+      setPreviewId(id)
+    }, 1_000)
   }
 
   const prefetch = (entry: HeadlessWorkspaceOverviewEntry, delay = 0) => {
@@ -76,11 +97,15 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
   useEffect(() => {
     if (!visible) {
       cancelPrefetch()
+      cancelPreview()
       pointerInsideItems.current = false
       focusInsideItems.current = false
       setLockedOrder(undefined)
     }
-    return cancelPrefetch
+    return () => {
+      cancelPrefetch()
+      clearPreviewTimer()
+    }
   }, [visible])
 
   useEffect(() => {
@@ -124,7 +149,14 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
                   ? { label: chinese ? '待发送' : 'Ready to send', title: undefined, kind: 'unsent' }
                   : activity
               return (
-                <article className="headless-workspace-card" key={entry.id}>
+                <article className="headless-workspace-card" key={entry.id}
+                  onPointerEnter={(event) => {
+                    if (event.pointerType === 'mouse' || event.pointerType === 'pen') schedulePreview(entry.id)
+                  }}
+                  onPointerLeave={(event) => {
+                    if (event.pointerType === 'mouse' || event.pointerType === 'pen') cancelPreview()
+                  }}
+                  onPointerCancel={cancelPreview}>
                   <button className="headless-workspace-card__open" type="button" aria-label={(chinese ? '打开会话：' : 'Open session: ') + entry.title}
                     onPointerEnter={(event) => { if (event.pointerType === 'mouse' || event.pointerType === 'pen') prefetch(entry, 150) }}
                     onPointerLeave={cancelPrefetch}
@@ -142,7 +174,7 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
                       </span>
                       {status ? <span className="headless-workspace-card__status" data-status={status.kind} title={status.title} aria-label={status.title}>{status.label}</span> : null}
                     </span>
-                    <strong className="headless-workspace-card__title">{entry.title}</strong>
+                    <CardText title={entry.title} preview={entry.preview} active={previewId === entry.id} />
                     {location ? <span className="headless-workspace-card__location" title={entry.cwd || entry.branch}>
                       <GitBranch size={12} aria-hidden="true" />
                       {location}
@@ -159,6 +191,43 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
       </div>
     </section>
   )
+}
+
+function CardText({ title, preview, active }: { title: string; preview?: string; active: boolean }) {
+  const content = active && preview?.trim() ? preview.trim() : title
+  const scrolling = active && Boolean(preview?.trim())
+  const textRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    const element = textRef.current
+    if (!element) return
+    element.scrollTop = 0
+    if (!scrolling || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+    let timer: number | undefined
+    let cancelled = false
+    const step = () => {
+      if (cancelled) return
+      const end = Math.max(0, element.scrollHeight - element.clientHeight)
+      if (!end) return
+      if (element.scrollTop >= end) {
+        timer = window.setTimeout(() => {
+          element.scrollTop = 0
+          timer = window.setTimeout(step, 600)
+        }, 1_000)
+        return
+      }
+      element.scrollTop = Math.min(end, element.scrollTop + 1)
+      timer = window.setTimeout(step, 40)
+    }
+    step()
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      element.scrollTop = 0
+    }
+  }, [content, scrolling])
+
+  return <strong ref={textRef} className={scrolling ? 'headless-workspace-card__title is-preview' : 'headless-workspace-card__title'}>{content}</strong>
 }
 
 function activityLabel(timestamp: number, locale: string) {

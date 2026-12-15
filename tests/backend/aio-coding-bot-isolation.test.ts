@@ -71,7 +71,9 @@ describe('coding Bot session isolation', () => {
     try {
       await writeFile(file, JSON.stringify([
         { id: 'plain', provider: 'codex', cwd, status: 'idle', revision: 2, nativeId: 'native-private',
-          messages: [{ role: 'user', text: 'Open history' }, { role: 'assistant', text: 'Prior result' }] },
+          messages: [{ role: 'user', text: 'Open history' }, { role: 'assistant', text: 'Older result' },
+            { role: 'user', text: 'Next question', timestamp: 1700000000000 },
+            { role: 'assistant', text: 'Prior result', timestamp: 1700000001000 }] },
         { id: 'bot', provider: 'claude', cwd, status: 'idle', revision: 2, role: 'bot',
           messages: [{ role: 'user', text: 'You are the AIO Bot for this workspace.\nInternal help\nAIO Bot conversation ID: conversation-1\n\nUser task:\nReview tests' }] },
         { id: 'other', provider: 'claude', cwd: other, status: 'idle', revision: 2,
@@ -83,7 +85,9 @@ describe('coding Bot session isolation', () => {
       expect(history.map(({ id }) => id)).toEqual(['coding:bot', 'coding:plain'])
       expect(history[0]).toMatchObject({ pluginId: 'claude', role: 'bot', title: 'Review tests', botConversationId: 'conversation-1' })
       expect(history[0]).not.toHaveProperty('resume')
-      expect(history[1]).toMatchObject({ pluginId: 'codex', resume: 'plain' })
+      expect(history[0]).toMatchObject({ lastUserInput: 'Review tests', updatedAt: '' })
+      expect(history[1]).toMatchObject({ pluginId: 'codex', resume: 'plain', title: 'Open history',
+        lastUserInput: 'Next question', updatedAt: new Date(1700000001000).toISOString() })
       await expect(reopened.readHeadlessHistory('project-1', 'other', ownsCwd)).resolves.toBeNull()
       const bot = await reopened.readHeadlessHistory('project-1', 'bot', ownsCwd)
       expect(bot?.messages).toEqual([{ role: 'user', text: 'Review tests' }])

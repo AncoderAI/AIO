@@ -98,6 +98,7 @@ function createAccumulator(filePath: string, fileStat: Stats): MetadataAccumulat
 
 /** The subset of accumulator state that `message` records update, shared by every session dialect. */
 export interface MessageActivityAccumulator {
+  lastUserInput?: string
   createdAt: string
   lastUserMessageAt?: string
   firstUser: string
@@ -113,6 +114,7 @@ export function ingestMessageActivity(state: MessageActivityAccumulator, record:
   if (typeof message.stopReason === 'string') state.stopReason = message.stopReason
   const text = textFromContent(message.content, 4_096)
   if (message.role === 'user') {
+    if (text) state.lastUserInput = text
     if (!state.firstUser && text) state.firstUser = text
     state.lastUserMessageAt = validTimestamp(message.timestamp, validTimestamp(record.timestamp, state.lastUserMessageAt ?? state.createdAt))
   }

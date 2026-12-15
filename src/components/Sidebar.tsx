@@ -527,7 +527,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                       {running ? <span className="session-status-mark session-status-mark--running" title={t('sidebar.status.running')}><span /></span> : null}
                       <span className="session-row__text">
                         <span className="session-row__title">{session.title}</span>
-                        <span className="session-row__meta">{provider} · {formatRelative(session.updatedAt)}</span>
+                        <span className="session-row__meta">{provider}{session.updatedAt && ` · ${formatRelative(session.updatedAt)}`}</span>
                       </span>
                     </button>
                   })}

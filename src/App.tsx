@@ -1799,6 +1799,7 @@ export default function App() {
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacyUpdatedAt={activeSession?.updatedAt}
+                  legacyMessages={workspace.messages}
                   legacy={(visible, controls, codexModel, codexReasoningEffort) => <>
                     {workspace.activeSessionId ? ordinaryConversation(controls) : null}
                     <HeadlessBotWorkspace

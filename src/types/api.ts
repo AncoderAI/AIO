@@ -87,6 +87,7 @@ export interface SessionRecord {
   /** Lifecycle revision that authored the current status; absent when the catalog owns it. */
   statusEventRevision?: number
   preview?: string
+  lastUserInput?: string
   archived?: boolean
   syncRevision?: number
   /** Present while this session is being driven by an unattended long-run task; absent for ordinary interactive sessions. */
@@ -1097,6 +1098,7 @@ export interface HeadlessProjectState {
 }
 
 export interface HeadlessSessionSummary {
+  lastUserInput?: string
   id: string
   projectId: string
   cwd: string

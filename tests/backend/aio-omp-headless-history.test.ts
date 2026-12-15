@@ -15,7 +15,8 @@ describe('OMP headless history', () => {
       status: 'idle' as const,
       depth: 0,
     }
-    const summary = ompHeadlessSummary('project-one', session)
+    const summary = ompHeadlessSummary('project-one', { ...session, lastUserInput: 'Latest input', preview: 'Assistant response' })
+    expect(summary.lastUserInput).toBe('Latest input')
     expect(summary).toMatchObject({
       projectId: 'project-one',
       pluginId: 'omp',

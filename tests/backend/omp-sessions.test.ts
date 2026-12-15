@@ -138,6 +138,7 @@ describe('OMP metadata reader', () => {
       createdAt: '2026-08-08T02:12:49.414Z',
       updatedAt: '2026-08-08T02:16:02.495Z',
       lastUserMessageAt: new Date(1786155361373).toISOString(),
+      lastUserInput: 'first prompt',
       status: 'complete',
       model: 'gpt-5.6-sol',
       provider: 'openai-codex',

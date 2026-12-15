@@ -95,6 +95,7 @@ export interface BucketedMetadataAccumulator {
   /** Harness-reported session title; falls back to the first user prompt. */
   displayName?: string
   firstUser: string
+  lastUserInput?: string
   preview: string
   lastRole?: string
   stopReason?: string
@@ -138,6 +139,7 @@ function bucketedMetadataFromAccumulator(state: BucketedMetadataAccumulator, fil
     pinned: false,
     unread: false,
     preview: compactText(state.preview || state.firstUser),
+    ...(state.lastUserInput ? { lastUserInput: state.lastUserInput } : {}),
   }
 }
 

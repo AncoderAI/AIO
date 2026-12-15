@@ -151,6 +151,7 @@ function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): Head
 
 export interface HeadlessBotWorkspaceHandle {
   cancel(): Promise<boolean>
+  latestMessages(): readonly HeadlessBotMessage[]
 }
 
 const PROVIDER_NAMES = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' } as const
@@ -249,7 +250,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   onResumeChange?(resume: string): void
   onRunningChange?(running: boolean, route?: string): void
   onDraftContentChange?(hasContent: boolean): void
-  onMessageAccepted?(): void
+  onMessageAccepted?(text: string): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
 }>(function HeadlessBotWorkspace({
   tabId,
@@ -387,20 +388,24 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   // that runs in the same worktree with the same provider. Adopting anything
   // broader made every composer in a project wait for an unrelated turn.
   const ownsJob = useStableCallback((job: HeadlessJob): boolean => {
-    // A host job without metadata can only be judged by the identity the
-    // renderer recorded for it, so only reject a conflicting project id.
     if (job.projectId !== undefined && job.projectId !== projectId) return false
+    const knownJob = scope?.job?.id === job.id || scope?.restoredJobId === job.id || scope?.adoptedJobId === job.id
     if (role === 'bot') {
+      if (job.role !== 'bot') return knownJob
       if (job.botConversationId && conversationId) {
         return job.botConversationId === conversationId
           || (job.projectId === projectId && job.pluginId === choice && sameCwd(job.cwd, cwd)
             && job.requestedBotConversationId === conversationId)
       }
-      if (job.role !== undefined) return job.role === 'bot'
-      return sameCwd(job.cwd, cwd)
+      return knownJob || Boolean(conversationId && job.requestedBotConversationId === conversationId)
     }
     if (job.role === 'bot' || job.pluginId !== choice) return false
-    return job.cwd && cwd ? sameCwd(job.cwd, cwd) : true
+    if (job.cwd && cwd && !sameCwd(job.cwd, cwd)) return false
+    if (scope?.resume && job.resume) return job.resume === scope.resume
+    // Before a provider assigns its resume token, only the renderer that
+    // already recorded this job ID can claim it. CWD + provider is shared by
+    // every root tab and made them all appear to be running.
+    return knownJob
   })
   // Host preparation and settlement reserve the worktree even before a job ID exists.
   const blocksWorktree = (turn: HeadlessActiveTurn) => turn.projectId === projectId
@@ -888,7 +893,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     setHistoryPage(undefined)
     const id = ++queueSequence.current
     if (hasDraft) {
-      onMessageAccepted?.()
+      onMessageAccepted?.(scope?.draft.trim() || t('composer.images.describe'))
       if (canDispatch && hostReconciledKey === key && !busy && !queuedCount
         && !scope?.waitingForWorktree && !scope?.restoredJobId && !inFlight.current.has(key) && scope) {
         const text = scope.draft.trim() || t('composer.images.describe')
@@ -1276,7 +1281,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     })
   }
 
-  useImperativeHandle(forwardedRef, () => ({ cancel }), [cancel])
+  const latestMessages = useStableCallback(() => scope?.messages ?? [])
+  useImperativeHandle(forwardedRef, () => ({ cancel, latestMessages }), [cancel, latestMessages])
   useEffect(() => { runningChangeRef.current?.(busy, scope?.modelRoute) }, [busy, scope?.modelRoute])
   const reportResume = useStableCallback((resume: string) => onResumeChange?.(resume))
   const reportBotConversationId = useStableCallback((id: string) => onBotConversationIdChange?.(id))

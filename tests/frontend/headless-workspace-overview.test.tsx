@@ -229,6 +229,34 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     expect(cardTitles()).toEqual(['OMP 2', 'Claude Code 1'])
   })
 
+  it('uses the latest input before loading history and previews only its reply after one second', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const summary = {
+      id: 'coding:b', projectId: 'project-a', cwd: '/repo/b', pluginId: 'omp',
+      title: 'Original title', lastUserInput: 'Latest question', resume: 'resume-b', updatedAt: '2026-12-10T13:00:00.000Z',
+    }
+    const bridge = historyBridge(vi.fn().mockResolvedValue({
+      ...summary, messages: [
+        { role: 'user', text: 'First question' }, { role: 'assistant', text: 'First answer' },
+        { role: 'user', text: 'Latest question' }, { role: 'assistant', text: 'Latest answer' },
+      ],
+    }))
+    bridge.listSessions.mockResolvedValue([summary])
+    await render(true, '')
+    expect(cardTitles()[0]).toBe('Latest question')
+    expect(bridge.readSession).not.toHaveBeenCalled()
+    const button = container.querySelector('[aria-label="Open session: Latest question"]')
+    if (!button) throw new Error('Missing latest input')
+    act(() => pointer(button, 'pointerover'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(999) })
+    expect(bridge.readSession).toHaveBeenCalledOnce()
+    expect(cardTitles()[0]).toBe('Latest question')
+    act(() => vi.advanceTimersByTime(1))
+    expect(cardTitles()[0]).toBe('Latest question\n\nLatest answer')
+    act(() => pointer(button, 'pointerout'))
+    expect(cardTitles()[0]).toBe('Latest question')
+  })
+
   it('does not label an idle card as opened', async () => {
     await renderOverview([{ id: 'idle', title: 'Idle task', agent: 'OMP', onOpen: vi.fn() }], 'zh-CN')
 

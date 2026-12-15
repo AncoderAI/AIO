@@ -211,9 +211,14 @@ describe('HeadlessBotWorkspace', () => {
   })
 
   it('adopts a running host turn and sends the queued input when it ends', async () => {
+    role = 'ordinary'
+    const initialSession: HeadlessSession = {
+      id: 'session-holder', projectId: 'project-a', cwd: '/repo', pluginId: 'claude',
+      title: 'Holder', updatedAt: '2026-12-08T00:00:00.000Z', resume: 'resume-holder', messages: [],
+    }
     const holder: HeadlessJob = {
       id: 'job-holder', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
-      status: 'running', text: 'working',
+      status: 'running', text: 'working', resume: 'resume-holder',
     }
     let emit: ((job: HeadlessJob) => void) | undefined
     const active = vi.fn(async () => [{
@@ -223,7 +228,7 @@ describe('HeadlessBotWorkspace', () => {
       active,
       onEvent: (listener: (job: HeadlessJob) => void) => { emit = listener; return () => { emit = undefined } },
     })
-    await render()
+    await render('project-a', '/repo', 'conversation-1', initialSession)
     await act(async () => { await Promise.resolve() })
     expect(active).toHaveBeenCalledWith('project-a')
     expect(container.querySelector('[data-testid="headless-bot-cancel"]')).not.toBeNull()
@@ -239,9 +244,14 @@ describe('HeadlessBotWorkspace', () => {
   })
 
   it('cancels an adopted host turn through the host API', async () => {
+    role = 'ordinary'
+    const initialSession: HeadlessSession = {
+      id: 'session-holder', projectId: 'project-a', cwd: '/repo', pluginId: 'claude',
+      title: 'Holder', updatedAt: '2026-12-08T00:00:00.000Z', resume: 'resume-holder', messages: [],
+    }
     const holder: HeadlessJob = {
       id: 'job-holder', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
-      status: 'running', text: 'working',
+      status: 'running', text: 'working', resume: 'resume-holder',
     }
     const cancelJob = vi.fn(async () => true)
     Object.assign(window.prime!.headless!, {
@@ -250,7 +260,7 @@ describe('HeadlessBotWorkspace', () => {
       }]),
       cancel: cancelJob,
     })
-    await render()
+    await render('project-a', '/repo', 'conversation-1', initialSession)
     await act(async () => { await Promise.resolve() })
     const stop = container.querySelector<HTMLButtonElement>('[data-testid="headless-bot-cancel"]')
     expect(stop).not.toBeNull()
@@ -291,7 +301,7 @@ describe('HeadlessBotWorkspace', () => {
   it('turns a busy start into an adopted turn instead of a failed send', async () => {
     const holder: HeadlessJob = {
       id: 'job-holder', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
-      status: 'running', text: 'working',
+      role: 'bot', botConversationId: 'conversation-1', status: 'running', text: 'working',
     }
     let emit: ((job: HeadlessJob) => void) | undefined
     let activeCalls = 0
@@ -1232,6 +1242,61 @@ describe('HeadlessBotWorkspace', () => {
     await typeAndSend('OMP work')
     expect(run).toHaveBeenCalledTimes(1)
     expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'OMP work', pluginId: 'omp' })
+  })
+
+  it('does not mark every root tab running from an unbound ordinary host turn', async () => {
+    role = 'ordinary'
+    const holder: HeadlessJob = {
+      id: 'job-other-tab', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
+      status: 'running', text: 'another root tab',
+    }
+    Object.assign(window.prime!.headless!, {
+      active: vi.fn(async () => [{
+        projectId: 'project-a', state: 'running' as const, jobId: holder.id,
+        pluginId: 'claude' as const, cwd: '/repo', job: holder,
+      }]),
+    })
+    await render()
+    expect(container.querySelector('[data-testid="headless-bot-cancel"]')).toBeNull()
+    expect(container.textContent).not.toContain('another root tab')
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.disabled).toBe(false)
+  })
+
+  it('does not adopt an ordinary turn from another resume identity', async () => {
+    role = 'ordinary'
+    const initialSession: HeadlessSession = {
+      id: 'session-mine', projectId: 'project-a', cwd: '/repo', pluginId: 'claude',
+      title: 'Mine', updatedAt: '2026-12-08T00:00:00.000Z', resume: 'resume-mine', messages: [],
+    }
+    const holder: HeadlessJob = {
+      id: 'job-other-session', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
+      status: 'running', text: 'other session', resume: 'resume-other',
+    }
+    Object.assign(window.prime!.headless!, {
+      active: vi.fn(async () => [{
+        projectId: 'project-a', state: 'running' as const, jobId: holder.id,
+        pluginId: 'claude' as const, cwd: '/repo', job: holder,
+      }]),
+    })
+    await render('project-a', '/repo', 'conversation-1', initialSession)
+    expect(container.querySelector('[data-testid="headless-bot-cancel"]')).toBeNull()
+    expect(container.textContent).not.toContain('other session')
+  })
+
+  it('does not let a Bot adopt an ordinary host turn in the same worktree', async () => {
+    const holder: HeadlessJob = {
+      id: 'job-ordinary', pluginId: 'claude', projectId: 'project-a', cwd: '/repo',
+      status: 'running', text: 'ordinary work',
+    }
+    Object.assign(window.prime!.headless!, {
+      active: vi.fn(async () => [{
+        projectId: 'project-a', state: 'running' as const, jobId: holder.id,
+        pluginId: 'claude' as const, cwd: '/repo', job: holder,
+      }]),
+    })
+    await render()
+    expect(container.querySelector('[data-testid="headless-bot-cancel"]')).toBeNull()
+    expect(container.textContent).not.toContain('ordinary work')
   })
 
   it('keeps composing while the provider is unavailable and sends once it returns', async () => {

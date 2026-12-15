@@ -99,7 +99,7 @@
 .headless-workspace-card__status[data-status='unsent'] { color: var(--warning); }
 .headless-workspace-card__title {
   display: -webkit-box;
-  min-height: calc(3 * 1.45em);
+  height: calc(3 * 1.45em);
   margin: 16px 25px 11px 0;
   overflow: hidden;
   font-size: 12.5px;
@@ -109,6 +109,11 @@
   word-break: break-word;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
+}
+.headless-workspace-card__title.is-preview {
+  display: block;
+  white-space: pre-wrap;
+  -webkit-line-clamp: unset;
 }
 .headless-workspace-card__location {
   min-width: 0;

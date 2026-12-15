@@ -104,6 +104,7 @@ export function ompHeadlessConversationId(messages: TranscriptMessage[]): string
 }
 
 export function ompHeadlessSummary(projectId: string, session: SessionRecord): HeadlessSessionSummary {
+  const lastUserInput = visibleHeadlessPrompt(session.lastUserInput ?? '').trim().slice(0, 512)
   const bot = isAioBotPrompt(session.title) || isAioBotPrompt(session.preview ?? '')
   return {
     id: 'omp:' + createHash('sha256').update(session.filePath).digest('hex'),
@@ -112,6 +113,7 @@ export function ompHeadlessSummary(projectId: string, session: SessionRecord): H
     pluginId: 'omp',
     ...(bot ? { role: 'bot' as const } : {}),
     title: visibleHeadlessPrompt(session.title) || (bot ? 'OMP Bot' : 'OMP'),
+    ...(lastUserInput ? { lastUserInput } : {}),
     updatedAt: session.updatedAt,
     resume: session.filePath,
   }

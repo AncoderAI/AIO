@@ -149,7 +149,6 @@ export class CodingCliService {
   private readonly deltas = new Map<string, PendingDelta>()
   private readonly activityDeltas = new Map<string, PendingActivity>()
   private readonly streamed = new Set<string>()
-  private historyFileUpdatedAt = '1970-01-01T00:00:00.000Z'
   private readonly run: Record<CodingProvider, CodingRunner>
   private readonly pools: CodingHeadlessRunnerPool[] = []
   private writeQueue = Promise.resolve()
@@ -194,7 +193,6 @@ export class CodingCliService {
     try {
       const info = await stat(this.file)
       if (info.size > MAX_PROFILE_LOAD_BYTES) throw new Error('Coding CLI history exceeds its safe load limit')
-      this.historyFileUpdatedAt = info.mtime.toISOString()
       raw = await readFile(this.file, 'utf8')
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
@@ -270,6 +268,14 @@ export class CodingCliService {
 
   private historySummary(projectId: string, session: StoredSession): HeadlessSessionSummary {
     const prompt = session.messages.find((message) => message.role === 'user')?.text ?? ''
+    // The profile mtime changes for every conversation whenever any one is saved.
+    let updatedAt = session.updatedAt && Number.isFinite(Date.parse(session.updatedAt)) ? session.updatedAt : ''
+    let lastUserInput = ''
+    for (let index = session.messages.length - 1; index >= 0 && (!updatedAt || !lastUserInput); index--) {
+      const { timestamp, role, text } = session.messages[index]
+      if (!updatedAt && timestamp && timestamp > 0 && timestamp <= 8.64e15) updatedAt = new Date(timestamp).toISOString()
+      if (!lastUserInput && role === 'user') lastUserInput = visibleHeadlessPrompt(text).trim().slice(0, 512)
+    }
     return {
       id: 'coding:' + session.id,
       projectId,
@@ -278,7 +284,8 @@ export class CodingCliService {
       ...(session.role ? { role: session.role } : {}),
       ...(session.role === 'bot' && aioBotConversationId(prompt) ? { botConversationId: aioBotConversationId(prompt) } : {}),
       title: summarizeCodingTask(visibleHeadlessPrompt(prompt)) || 'Conversation',
-      updatedAt: session.updatedAt ?? this.historyFileUpdatedAt,
+      ...(lastUserInput ? { lastUserInput } : {}),
+      updatedAt,
       ...(session.nativeId ? { resume: session.id } : {}),
     }
   }

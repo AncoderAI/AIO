@@ -9,8 +9,19 @@ import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
 import { useModelCatalog } from '@/hooks/useModelCatalog'
-import type { AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, TerminalAgent } from '@/types/api'
+import type { AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, TerminalAgent, TranscriptMessage } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
+
+function latestExchange(messages?: readonly ({ role: string; text: string } | TranscriptMessage)[]) {
+  if (!messages?.length) return
+  let start = messages.length - 1
+  while (start >= 0 && messages[start].role !== 'user') start--
+  if (start < 0) return
+  const texts = messages.slice(start)
+    .filter((message) => ['user', 'assistant', 'agent'].includes(message.role))
+    .map((message) => ('text' in message ? message.text : message.parts.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')).trim())
+  return { input: texts[0], preview: texts.filter(Boolean).join('\n\n') }
+}
 
 interface HeadlessWorkspaceTab {
   id: string
@@ -30,6 +41,7 @@ interface HeadlessWorkspaceTab {
   codexReasoningEffort?: string
   grokBuildModel?: string
   initialSession?: HeadlessSession
+  lastUserInput?: string
   resume?: string
   branch?: string
   preparing?: boolean
@@ -214,6 +226,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   legacy(visible: boolean, controls: ReactNode, codexModel?: string, codexReasoningEffort?: string): ReactNode
   legacyTitle?: string
   legacyUpdatedAt?: string
+  legacyMessages?: TranscriptMessage[]
   cardsLayout?: boolean
   onCardsLayoutChange?(cards: boolean): void
   messageEnterAction?: MessageEnterAction | 'send' | 'newline'
@@ -223,7 +236,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, legacyUpdatedAt, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -239,7 +252,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const hydratingTabs = useRef(new Map<string, { foreground: boolean }>())
   const pendingSessionLists = useRef(new Map<string, Promise<HeadlessSessionSummary[]>>())
   const warmSessionList = useRef<{ projectId: string; summaries: HeadlessSessionSummary[]; expiresAt: number } | undefined>(undefined)
-  const [historyActivity, setHistoryActivity] = useState<{ projectId: string; times: Map<string, number> }>()
+  const [historyActivity, setHistoryActivity] = useState<{ projectId: string; summaries: Map<string, HeadlessSessionSummary> }>()
+  const [hoveredExchange, setHoveredExchange] = useState<{ id: string; input: string; preview: string }>()
   const claimedTabs = useRef(new Set<string>())
   const grokCatalog = useModelCatalog('aio.grok-build.models.v1', grokBuildReady ? grokBuild.email ?? '' : undefined,
     () => window.prime?.grokBuild?.listModels?.() ?? Promise.resolve([]))
@@ -433,19 +447,19 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   useEffect(() => {
     if (!overviewVisible || !reconciledTrash || !projectId || historyActivity?.projectId === projectId) return
     const missing = Object.entries(scopesRef.current).flatMap(([scope, stored]) => stored.tabs
-      .filter((tab) => tab.ownerProjectId === projectId && tab.resume && !tabActivityTime(tab))
+      .filter((tab) => tab.ownerProjectId === projectId && tab.resume && (!tab.initialSession || !tabActivityTime(tab)))
       .map((tab) => ({ scope, tab })))
     if (!missing.length) return
     let cancelled = false
     void listProjectSessions(projectId, true)?.then((summaries) => {
       if (cancelled) return
       warmSessionList.current = { projectId, summaries, expiresAt: Date.now() + 15_000 }
-      const times = new Map<string, number>()
+      const byTab = new Map<string, HeadlessSessionSummary>()
       for (const { scope, tab } of missing) {
-        const timestamp = activityTimestamp(findHistorySession(summaries, tab)?.updatedAt)
-        if (timestamp !== undefined) times.set(runtimeTabKey(scope, tab.id), timestamp)
+        const summary = findHistorySession(summaries, tab)
+        if (summary) byTab.set(runtimeTabKey(scope, tab.id), summary)
       }
-      setHistoryActivity({ projectId, times })
+      setHistoryActivity({ projectId, summaries: byTab })
     }).catch(() => { /* History can still be read when a card opens. */ })
     return () => { cancelled = true }
   }, [historyActivity?.projectId, listProjectSessions, overviewVisible, projectId, reconciledTrash])
@@ -853,21 +867,31 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   const projectTabs = cardsLayout && projectId ? allTabs.filter(({ tab }) => tab.ownerProjectId === projectId) : []
   const focusedTitle = selectedTab ? selectedTab.initialSession?.title || tabName(selectedTab) : legacyTitle ?? copy.conversation
-  const orderTimes = historyActivity?.projectId === projectId ? historyActivity?.times : undefined
+  const history = historyActivity?.projectId === projectId ? historyActivity?.summaries : undefined
+  const legacyExchange = overviewVisible && legacyTitle ? latestExchange(legacyMessages) : undefined
   const overviewEntries: HeadlessWorkspaceOverviewEntry[] = [
-    ...(legacyTitle ? [{ id: LEGACY_ID, title: legacyTitle, branch, cwd, lastActivityAt: activityTimestamp(legacyUpdatedAt), onOpen: () => select(LEGACY_ID) }] : []),
+    ...(legacyTitle ? [{ id: LEGACY_ID, title: legacyExchange?.input || legacyTitle, preview: legacyExchange?.preview, branch, cwd, lastActivityAt: activityTimestamp(legacyUpdatedAt), onOpen: () => select(LEGACY_ID) }] : []),
     ...projectTabs.map(({ scope, tab }) => {
       const id = runtimeTabKey(scope, tab.id)
+      const summary = history?.get(id)
+      const exchange = latestExchange(tab.initialSession?.messages)
+      const input = tab.lastUserInput || exchange?.input || tab.initialSession?.lastUserInput || summary?.lastUserInput
+      const live = hoveredExchange?.id === id && hoveredExchange.input === input ? hoveredExchange.preview : undefined
       return {
         id,
-        title: tab.initialSession?.title || tabName(tab),
+        title: input || tab.initialSession?.title || tabName(tab),
+        preview: live || (exchange?.input === input ? exchange?.preview : input),
         agent: tabName(tab),
         branch: tab.branch ?? tab.sourceBranch,
         cwd: tab.cwd,
         running: tab.running,
         unsent: tab.submitted === false,
-        lastActivityAt: tabActivityTime(tab) ?? orderTimes?.get(id),
-        onPrefetch: tab.resume && !tab.initialSession ? () => { void hydrateTab(scope, tab, true) } : undefined,
+        lastActivityAt: tabActivityTime(tab) ?? activityTimestamp(summary?.updatedAt),
+        onPrefetch: () => {
+          const current = latestExchange(workspaceRefs.current.get(id)?.latestMessages())
+          if (current) setHoveredExchange({ id, ...current })
+          if (!current && tab.resume && !tab.initialSession) void hydrateTab(scope, tab, true)
+        },
         onOpen: () => {
           select(tab.id, scope)
           void hydrateTab(scope, tab)
@@ -954,7 +978,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             else workspaceRefs.current.delete(key)
           }}
           tabId={tab.id}
-          onMessageAccepted={() => updateTab(scope, tab.id, { submitted: true, lastActivityAt: Date.now() })}
+          onMessageAccepted={(lastUserInput) => updateTab(scope, tab.id, { submitted: true, lastActivityAt: Date.now(), lastUserInput })}
           preparing={tab.preparing}
           preparationError={tab.preparationError}
           projectId={tab.preparing || tab.preparationError ? undefined : tab.projectId}
