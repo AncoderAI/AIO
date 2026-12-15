@@ -189,6 +189,7 @@ export interface HeadlessWorkspaceTabsHandle {
 }
 
 const LEGACY_ID = 'conversation'
+const LAYOUT_SWITCH_STARTUP_MS = 30_000
 const PROVIDER_NAMES: Record<HeadlessProvider, string> = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' }
 const EFFORT_LABELS: Record<string, [string, string]> = {
   none: ['关闭', 'None'], minimal: ['极低', 'Minimal'], low: ['低', 'Low'], medium: ['中', 'Medium'],
@@ -879,7 +880,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   const gridLabel = locale === 'zh-CN' ? '平铺卡片' : 'Grid'
   const tabsLabel = locale === 'zh-CN' ? '底部标签' : 'Tabs'
-  const layoutSwitch = onCardsLayoutChange && (
+  // The WebView clock survives project changes and workspace remounts.
+  const [showLayoutSwitch, setShowLayoutSwitch] = useState(() => performance.now() < LAYOUT_SWITCH_STARTUP_MS)
+  useEffect(() => {
+    if (!showLayoutSwitch) return
+    const timer = window.setTimeout(() => setShowLayoutSwitch(false), Math.ceil(LAYOUT_SWITCH_STARTUP_MS - performance.now()))
+    return () => window.clearTimeout(timer)
+  }, [showLayoutSwitch])
+  const layoutSwitch = showLayoutSwitch && onCardsLayoutChange && (
     <div className="headless-workspace-overview__layout" role="group" aria-label={locale === 'zh-CN' ? '会话布局' : 'Session layout'}>
       <button type="button" aria-label={gridLabel} title={gridLabel} aria-pressed={cardsLayout} onClick={() => !cardsLayout && onCardsLayoutChange(true)}>
         <Grid2X2 size={14} />

@@ -151,6 +151,7 @@ describe('HeadlessWorkspaceTabs card overview', () => {
   })
 
   it('switches between the card overview and existing bottom tabs without changing the active session', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] })
     seedActivityOrder()
     const change = vi.fn()
     await render(true, '', change)
@@ -169,6 +170,26 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     expect(change).toHaveBeenLastCalledWith(true)
     await render(true, '', change)
     expect(cardTitles()).toEqual(gridOrder)
+  })
+
+  it.each([true, false])('hides the layout switch 30 seconds after startup, even across remounts (cards=%s)', async (cards) => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+    const change = vi.fn()
+    const actions = () => container.querySelector('.headless-workspace-overview__actions')
+    await render(!cards, 'Chat', change)
+    expect(actions()).not.toBeNull()
+    act(() => vi.advanceTimersByTime(12_000))
+    act(() => root.render(null))
+    await render(cards, 'Chat', change)
+    act(() => vi.advanceTimersByTime(17_999))
+    expect(actions()).not.toBeNull()
+    act(() => vi.advanceTimersByTime(1))
+    expect(actions()).toBeNull()
+    expect(container.querySelector(cards ? '.headless-workspace-card' : '[role="tab"]')).not.toBeNull()
+    act(() => root.render(null))
+    await render(!cards, 'Chat', change)
+    expect(actions()).toBeNull()
+    expect(change).not.toHaveBeenCalled()
   })
 
   it('opens an inactive session from its branch label and keeps close separate', async () => {

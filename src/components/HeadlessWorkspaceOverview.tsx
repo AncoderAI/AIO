@@ -91,7 +91,7 @@ export function HeadlessWorkspaceOverview({ entries, locale, children, visible }
 
   return (
     <section className="headless-workspace-overview" hidden={!visible} aria-label={chinese ? '无头工作区会话' : 'Headless workspace sessions'}>
-      <div className="headless-workspace-overview__actions">{children}</div>
+      {children && <div className="headless-workspace-overview__actions">{children}</div>}
       <div className="headless-workspace-overview__scroll">
         {entries.length ? (
           <div ref={itemsRef} className="headless-workspace-overview__items"

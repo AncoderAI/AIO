@@ -31,6 +31,7 @@
 .headless-workspace-overview__layout button:hover { color: var(--text); background: var(--surface-hover); }
 .headless-workspace-overview__layout button[aria-pressed='true'] { color: var(--text); background: var(--surface-selected); }
 .headless-workspace-overview__scroll {
+  grid-row: 2;
   min-height: 0;
   padding: 6px 14px 14px;
   overflow: auto;
