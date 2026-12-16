@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   continueSessionIntegration,
+  discardSessionIntegration,
   finalizeSessionIntegration,
   integrateSessionWorktrees,
   type SessionDelivery,
@@ -153,6 +154,29 @@ describe('session worktree automatic integration', () => {
     expect(result.status).toBe('verification_failed')
     expect(result.status === 'verification_failed' && result.reason).toContain('test suite failed')
     expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+  }, 30_000)
+
+  it('keeps a retained integration when it has user changes', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'protected-retained', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'protected-retained',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => { throw new Error('retain') },
+    })
+    if (result.status !== 'verification_failed') throw new Error(`Unexpected status ${result.status}`)
+    writeFileSync(join(result.integrationPath, 'notes.txt'), 'keep me\n')
+
+    expect(await discardSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      integrationBranch: result.integrationBranch,
+      integrationPath: result.integrationPath,
+      expectedCommit: result.integratedCommit,
+    })).toBe(false)
+    expect(readFileSync(join(result.integrationPath, 'notes.txt'), 'utf8')).toBe('keep me\n')
   }, 30_000)
 
   it('rejects a verifier that changes files or commits after inspecting the integration', async () => {

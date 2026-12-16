@@ -403,8 +403,10 @@ export class AgentWorktreeManager {
       if (record.released) {
         const branch = await runProcess('git', ['rev-parse', '--verify', `${ref}^{commit}`], { ...options, cwd: owner.cwd })
         if (branch.code === 0 && branch.stdout.trim() !== record.baseCommit) return keepWorktree()
+        const worktrees = expectedTrash ? await listGitWorktrees(owner.cwd) : []
         if (expectedTrash && (branch.timedOut || branch.outputExceeded || (branch.code !== 0 && branch.code !== 1 && branch.code !== 128)
-          || (await listGitWorktrees(owner.cwd)).some((tree) => relative(tree.path, record.cwd) === '' || tree.branch === record.branch))) return false
+          || worktrees.some((tree) => relative(tree.path, record.cwd) === '' || tree.branch === record.branch)
+          || !await this.discardIntegration(owner.cwd, record, worktrees, options))) return false
         if (branch.code === 0) {
           const removed = await runProcess('git', ['update-ref', '-d', ref, record.baseCommit], { ...options, cwd: owner.cwd })
           if (expectedTrash && (removed.code !== 0 || removed.timedOut)) return false
@@ -433,10 +435,12 @@ export class AgentWorktreeManager {
         }
         if (record.disposeRequestedAt !== requestedAt) return false
         commit = linked.head
+        if (expectedTrash && !await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
         const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', ...(expectedTrash ? [] : ['--force']), '--', record.cwd], { ...options, cwd: owner.cwd })
         if (removed.code !== 0 || removed.timedOut) return false
       } else {
         if (!requestedAt || !commit || worktrees.some((tree) => tree.branch === record.branch)) return keepWorktree()
+        if (expectedTrash && !await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
         // An unlinked directory can have been reused. Remove only an empty,
         // non-redirected directory and leave all files and links intact.
         try {
@@ -463,6 +467,69 @@ export class AgentWorktreeManager {
     } finally {
       this.discarding.delete(record.projectId)
     }
+  }
+
+  /** Removes the retained integration paired with an archived session only after proving it is still AIO-owned and clean. */
+  private async discardIntegration(
+    repositoryPath: string,
+    record: StoredAgentWorktreeRecord,
+    worktrees: Awaited<ReturnType<typeof listGitWorktrees>>,
+    options: { timeoutMs: number; maxBytes: number },
+  ): Promise<boolean> {
+    const integrationPathValue = record.automation?.integrationPath
+    const integrationBranch = record.automation?.integrationBranch
+    if (!integrationPathValue && !integrationBranch) return true
+    if (!integrationPathValue || !integrationBranch) return false
+    const integrationPath = resolve(integrationPathValue)
+    const managedRoot = await projectWorktreeDirectory(repositoryPath)
+    const integrationId = basename(integrationPath)
+    if (dirname(integrationPath) !== managedRoot || integrationBranch !== `aio/integration/${integrationId}`
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(integrationId)) return false
+    const ref = `refs/heads/${integrationBranch}`
+    const linked = worktrees.find((tree) => relative(tree.path, integrationPath) === '')
+    const branch = await runProcess('git', ['rev-parse', '--verify', `${ref}^{commit}`], { ...options, cwd: repositoryPath })
+    if (branch.code !== 0 || branch.timedOut || branch.outputExceeded) {
+      if (linked || branch.timedOut || branch.outputExceeded || (branch.code !== 1 && branch.code !== 128)) return false
+      try {
+        const entry = await lstat(integrationPath)
+        if (!entry.isDirectory() || entry.isSymbolicLink() || relative(await realpath(integrationPath), integrationPath) !== '') return false
+        await rmdir(integrationPath)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOTEMPTY' || code === 'EEXIST') return false
+        if (code !== 'ENOENT') return false
+      }
+      return true
+    }
+    const head = branch.stdout.trim()
+    const recordedHead = record.automation?.verifiedCommit ?? record.automation?.integrationCommit
+    if (!recordedHead || head !== recordedHead) return false
+    if (linked) {
+      if (linked.branch !== integrationBranch || linked.head !== head) return false
+      const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], {
+        ...options, cwd: integrationPath,
+      })
+      if (status.code !== 0 || status.timedOut || status.outputExceeded || status.stdout) return false
+      const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', integrationPath], {
+        ...options, cwd: repositoryPath,
+      })
+      if (removed.code !== 0 || removed.timedOut) return false
+    } else {
+      if (worktrees.some((tree) => tree.branch === integrationBranch)) return false
+      try {
+        const entry = await lstat(integrationPath)
+        if (!entry.isDirectory() || entry.isSymbolicLink() || relative(await realpath(integrationPath), integrationPath) !== '') return false
+        await rmdir(integrationPath)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOTEMPTY' || code === 'EEXIST') return false
+        if (code !== 'ENOENT') return false
+      }
+    }
+    const removedRef = await runProcess('git', ['update-ref', '-d', ref, head], { ...options, cwd: repositoryPath })
+    if (removedRef.code === 0 && !removedRef.timedOut) return true
+    const currentRef = await runProcess('git', ['rev-parse', '--verify', '--quiet', ref], { ...options, cwd: repositoryPath })
+    return !currentRef.timedOut && (currentRef.code === 1 || (currentRef.code === 0 && currentRef.stdout.trim() !== head))
   }
 
   private async mergedInto(ownerCwd: string, record: AgentWorktreeRecord, head: string): Promise<boolean> {

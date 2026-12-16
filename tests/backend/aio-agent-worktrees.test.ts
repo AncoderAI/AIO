@@ -34,6 +34,14 @@ async function status(cwd: string): Promise<GitStatus> {
   return { isRepo: true, branch: 'test', files }
 }
 
+async function retainedIntegration(cwd: string, id = '11111111-1111-4111-8111-111111111111') {
+  const path = join(await projectWorktreeDirectory(cwd), id)
+  const branch = `aio/integration/${id}`
+  await git(cwd, 'worktree', 'add', '-q', '-b', branch, path, 'HEAD')
+  const head = (await git(path, 'rev-parse', 'HEAD')).stdout.trim()
+  return { path, branch, head }
+}
+
 function managerFor(root: string, profile = 'profile') {
   return new AgentWorktreeManager({
     statePath: join(root, profile, 'agent-worktrees-v1.json'),
@@ -93,6 +101,77 @@ describe('AgentWorktreeManager', () => {
     expect(await manager.listTrash()).toEqual([])
     if (restored.status === 'fulfilled') await expect(stat(record.cwd)).resolves.toBeDefined()
     else await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+  }, 30_000)
+
+  it('keeps a retained integration linked while its archived session can be restored', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    const integration = await retainedIntegration(cwd)
+    await manager.updateAutomation(record.id, {
+      phase: 'blocked', deliveryCommit: record.baseCommit,
+      integrationPath: integration.path, integrationBranch: integration.branch,
+      baselineCommit: record.baseCommit, integrationCommit: integration.head,
+      reason: 'verification failed',
+    })
+    expect(await manager.trash(cwd, record.id, {
+      id: 'closed-tab', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })).toBe(true)
+    expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout.replaceAll('/', '\\')).toContain(integration.path)
+    expect(await manager.restoreTrash(cwd, record.id)).toMatchObject({ id: record.id })
+    expect((await git(cwd, 'branch', '--list', integration.branch)).stdout).toContain(integration.branch)
+  }, 30_000)
+
+  it('discards a clean retained integration only when permanently clearing its archived session', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    const integration = await retainedIntegration(cwd)
+    await manager.updateAutomation(record.id, {
+      phase: 'blocked', deliveryCommit: record.baseCommit,
+      integrationPath: integration.path, integrationBranch: integration.branch,
+      baselineCommit: record.baseCommit, integrationCommit: integration.head,
+      reason: 'verification failed',
+    })
+    await manager.trash(cwd, record.id, {
+      id: 'closed-tab', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })
+    const [entry] = await manager.listTrash()
+    expect(entry).toBeDefined()
+    if (!entry) throw new Error('Archived session was not listed')
+
+    expect(await manager.discardClean(cwd, record.id, undefined, entry.trashedAt)).toBe(true)
+    await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    await expect(stat(integration.path)).rejects.toHaveProperty('code', 'ENOENT')
+    expect((await git(cwd, 'branch', '--list', record.branch, integration.branch)).stdout).toBe('')
+  }, 30_000)
+
+  it('preserves both archived worktrees when the retained integration has local files', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    const integration = await retainedIntegration(cwd)
+    await writeFile(join(integration.path, 'keep.txt'), 'keep\n')
+    await manager.updateAutomation(record.id, {
+      phase: 'blocked', deliveryCommit: record.baseCommit,
+      integrationPath: integration.path, integrationBranch: integration.branch,
+      baselineCommit: record.baseCommit, integrationCommit: integration.head,
+      reason: 'verification failed',
+    })
+    await manager.trash(cwd, record.id, {
+      id: 'closed-tab', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })
+    const [entry] = await manager.listTrash()
+    expect(entry).toBeDefined()
+    if (!entry) throw new Error('Archived session was not listed')
+
+    expect(await manager.discardClean(cwd, record.id, undefined, entry.trashedAt)).toBe(false)
+    expect(await readFile(join(integration.path, 'keep.txt'), 'utf8')).toBe('keep\n')
+    await expect(stat(record.cwd)).resolves.toBeDefined()
+    expect(await manager.listTrash()).toMatchObject([{ id: record.id }])
   }, 30_000)
 
   it('suppresses legacy disposal and automatic release once a worktree is archived', async () => {

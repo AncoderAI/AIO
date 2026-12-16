@@ -128,6 +128,17 @@ describe('automatic session delivery', () => {
   }, 30_000)
 
 
+  it.each([
+    ['valid\n', 'merged'],
+    ['trailing space \n', 'blocked'],
+  ])('checks non-npm delivery %j with Git', async (content, phase) => {
+    const record = session('non-npm')
+    const update = vi.fn(async (_record: AgentWorktreeRecord, _status: AgentWorktreeAutomationStatus) => undefined)
+    await writeFile(join(record.cwd, 'delivery.txt'), content)
+    await new SessionWorktreeAutomation({ update }).deliver(record, repo)
+    expect(update.mock.lastCall?.[1].phase).toBe(phase)
+  }, 30_000)
+
   it('runs the original npm verification on the integrated worktree before landing', async () => {
     await writeFile(join(repo, 'package.json'), JSON.stringify({
       scripts: { test: 'node --check result.js' },
@@ -192,6 +203,116 @@ describe('automatic session delivery', () => {
     expect(await reopened.recover('latest-terminal', pendingTask!)).toBeUndefined()
     expect(deliver).toHaveBeenCalledTimes(1)
     await reopened.detach('latest-terminal')
+  }, 30_000)
+
+  it('reuses a retained integration when verification is retried', async () => {
+    const record = session('verification-retry')
+    try {
+      await writeFile(join(record.cwd, 'result.txt'), 'result')
+      const verify = vi.fn(async () => { throw new Error('still failing') })
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify,
+      })
+      await automation.deliver(record, repo)
+      const retainedPath = record.automation?.integrationPath
+      expect(record.automation).toMatchObject({ phase: 'blocked', reason: 'still failing' })
+      expect(retainedPath).toBeDefined()
+
+      await automation.deliver(record, repo)
+
+      expect(record.automation?.integrationPath).toBe(retainedPath)
+      expect(verify).toHaveBeenCalledTimes(2)
+      expect(git(repo, 'worktree', 'list', '--porcelain').match(/aio\/integration\//g)).toHaveLength(1)
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
+  it('removes a superseded integration before retrying an advanced target', async () => {
+    const record = session('target-advance-retry')
+    try {
+      await writeFile(join(record.cwd, 'result.txt'), 'result')
+      const integrationPaths = new Set<string>()
+      let verifications = 0
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => {
+          record.automation = status
+          if (status.integrationPath) integrationPaths.add(status.integrationPath)
+        },
+        verify: async () => {
+          if (verifications++ > 0) return
+          await writeFile(join(repo, 'advanced.txt'), 'advanced')
+          git(repo, 'add', 'advanced.txt')
+          git(repo, 'commit', '-m', 'advance target during verification')
+        },
+      })
+
+      await automation.deliver(record, repo)
+
+      expect(record.automation).toMatchObject({ phase: 'merged' })
+      expect(verifications).toBe(2)
+      expect(integrationPaths.size).toBe(2)
+      for (const integrationPath of integrationPaths) expect(existsSync(integrationPath)).toBe(false)
+      expect(git(repo, 'branch', '--list', 'aio/integration/*')).toBe('')
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
+  it('replaces a clean retained integration when a newer delivery is published', async () => {
+    const record = session('newer-delivery')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'first')
+      let shouldFail = true
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify: async () => { if (shouldFail) throw new Error('retry later') },
+      })
+      await automation.deliver(record, repo)
+      const previousPath = record.automation?.integrationPath
+      if (!previousPath) throw new Error('Expected a retained integration path')
+      shouldFail = false
+      await writeFile(join(record.cwd, 'second.txt'), 'second')
+
+      await automation.deliver(record, repo)
+
+      expect(record.automation).toMatchObject({ phase: 'merged' })
+      expect(existsSync(previousPath)).toBe(false)
+      expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('second')
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
+  it('retains an advanced integration when its recorded commit has changed', async () => {
+    const record = session('changed-integration')
+    try {
+      await writeFile(join(record.cwd, 'result.txt'), 'result')
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify: async () => undefined,
+      })
+      await writeFile(join(repo, 'local.txt'), 'dirty')
+      await automation.deliver(record, repo)
+      const integrationPath = record.automation?.integrationPath
+      if (!integrationPath) throw new Error('Expected a retained integration path')
+      await rm(join(repo, 'local.txt'))
+      await writeFile(join(integrationPath, 'user.txt'), 'preserve')
+      git(integrationPath, 'add', 'user.txt')
+      git(integrationPath, 'commit', '-m', 'user integration change')
+      await writeFile(join(repo, 'advanced.txt'), 'advanced')
+      git(repo, 'add', 'advanced.txt')
+      git(repo, 'commit', '-m', 'advance target')
+
+      await automation.resume(record, repo)
+
+      expect(record.automation).toMatchObject({ phase: 'blocked' })
+      expect(existsSync(integrationPath)).toBe(true)
+      expect(await readFile(join(integrationPath, 'user.txt'), 'utf8')).toBe('preserve')
+    } finally {
+      await dispose(record)
+    }
   }, 30_000)
 
   it('resumes pinned delivery after restart and never advances a dirty target', async () => {

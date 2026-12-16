@@ -6,7 +6,7 @@ import { runVerifyCommand } from '../../electron/main/long-run/verify'
 import type { AgentWorktreeAutomationStatus, AgentWorktreeRecord } from '../../src/types/api'
 import { projectWorktreeDirectory } from './project-worktree-directory'
 import {
-  continueSessionIntegration, integrateSessionWorktrees,
+  continueSessionIntegration, discardSessionIntegration, integrateSessionWorktrees,
   type SessionDelivery, type SessionIntegrationHooks, type SessionIntegrationResult,
 } from './session-worktree-merge'
 
@@ -35,6 +35,11 @@ async function npmCommand(): Promise<string[]> {
 }
 
 async function verifyProject(cwd: string, repo: string, baseCommit: string): Promise<void> {
+  if (!await git(repo, ['ls-tree', '--name-only', baseCommit, '--', 'package.json'])) {
+    // Check only the changes introduced by this merge against the target tip.
+    await git(cwd, ['diff', '--check', 'HEAD^1', 'HEAD', '--'])
+    return
+  }
   let test: unknown
   try {
     test = JSON.parse(await git(repo, ['show', `${baseCommit}:package.json`])).scripts?.test
@@ -135,7 +140,21 @@ export class SessionWorktreeAutomation {
       if (!record.targetBranch) throw new Error('The project was opened on a detached HEAD and has no target branch')
       if (status?.deliveryCommit !== deliveryCommit || !status
         || !(status.phase === 'queued' || status.phase === 'integrating' || (status.phase === 'blocked' && status.retryWhenClean))) {
-        await this.update(record, { phase: 'queued', deliveryCommit })
+        if (status?.deliveryCommit !== deliveryCommit && status?.integrationBranch && status.integrationPath) {
+          if (status.phase !== 'merged' && (!status.integrationCommit || !await this.discardIntegration(
+            repositoryPath, status.integrationPath, status.integrationBranch, status.integrationCommit,
+          ))) throw new Error('The previous integration contains changes and was retained for recovery')
+        }
+        await this.update(record, {
+          phase: 'queued', deliveryCommit,
+          ...(status?.deliveryCommit !== deliveryCommit ? {
+            integrationBranch: undefined,
+            integrationPath: undefined,
+            integrationCommit: undefined,
+            baselineCommit: undefined,
+            verifiedCommit: undefined,
+          } : {}),
+        })
       }
       const common = await git(repositoryPath, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
       const key = `${resolve(common)}\0${record.targetBranch}`
@@ -145,7 +164,9 @@ export class SessionWorktreeAutomation {
       try { await next } finally { if (this.targets.get(key) === next) this.targets.delete(key) }
     } catch (error) {
       await this.update(record, {
-        phase: 'blocked', deliveryCommit,
+        phase: 'blocked',
+        // Never associate a retained worktree with a newer, unprocessed delivery.
+        deliveryCommit: record.automation?.integrationPath ? record.automation.deliveryCommit : deliveryCommit,
         reason: (error instanceof Error ? error.message : String(error)).slice(0, 500),
       })
     }
@@ -182,15 +203,20 @@ export class SessionWorktreeAutomation {
       return
     }
     const status = record.automation
-    if (status?.deliveryCommit === deliveryCommit && status.integrationBranch && status.integrationPath && status.baselineCommit
-      && (status.phase === 'integrating' || (status.phase === 'blocked' && status.retryWhenClean))) {
+    if (status?.deliveryCommit === deliveryCommit && status.integrationBranch && status.integrationPath && status.baselineCommit) {
       const retained = await this.resumeRetained(record, repositoryPath, targetBranch, deliveryCommit, {
         integrationBranch: status.integrationBranch,
         integrationPath: status.integrationPath,
         baselineCommit: status.baselineCommit,
         verifiedCommit: status.verifiedCommit,
-      }).catch(() => undefined)
-      if (retained && retained.status !== 'target_advanced') {
+      })
+      if (retained?.status === 'target_advanced') {
+        if (!status.integrationCommit || retained.integratedCommit !== status.integrationCommit
+          || !await this.discardIntegration(repositoryPath, retained.integrationPath, retained.integrationBranch, status.integrationCommit)) {
+          await this.settle(record, repositoryPath, retained, deliveryCommit)
+          return
+        }
+      } else if (retained) {
         await this.settle(record, repositoryPath, retained, deliveryCommit)
         return
       }
@@ -218,7 +244,13 @@ export class SessionWorktreeAutomation {
         resolveConflict: this.options.startResolver ? (path, files, delivery) => this.options.startResolver!(record, path, files, delivery) : undefined,
         hooks,
       })
-      if (result.status === 'target_advanced' && attempt < 2) continue
+      if (result.status === 'target_advanced' && attempt < 2) {
+        if (!await this.discardIntegration(repositoryPath, result.integrationPath, result.integrationBranch, result.integratedCommit)) {
+          await this.settle(record, repositoryPath, result, deliveryCommit)
+          return
+        }
+        continue
+      }
       await this.settle(record, repositoryPath, result, deliveryCommit)
       return
     }
@@ -256,13 +288,14 @@ export class SessionWorktreeAutomation {
         conflictedPaths: undefined,
         retryWhenClean: undefined,
       })
-      await this.discardIntegration(repositoryPath, result.integrationPath, result.integrationBranch)
+      await this.discardIntegration(repositoryPath, result.integrationPath, result.integrationBranch, result.integratedCommit)
       return
     }
     await this.update(record, {
       phase: 'blocked', deliveryCommit,
       integrationBranch: result.integrationBranch,
       integrationPath: result.integrationPath,
+      integrationCommit: result.status === 'conflict' ? undefined : result.integratedCommit,
       baselineCommit: result.baselineCommit,
       reason: result.status === 'conflict' ? 'Conflicts could not be resolved automatically' : result.reason,
       conflictedPaths: result.status === 'conflict' ? result.conflictedPaths : undefined,
@@ -271,10 +304,7 @@ export class SessionWorktreeAutomation {
     })
   }
 
-  private async discardIntegration(repositoryPath: string, integrationPath: string, integrationBranch: string): Promise<void> {
-    try { await git(repositoryPath, ['worktree', 'remove', '--force', integrationPath]) }
-    catch { /* The workspace may already be gone after a previous successful delivery. */ }
-    try { await git(repositoryPath, ['branch', '-D', integrationBranch]) }
-    catch { /* The target branch already contains the integration commit. */ }
+  private async discardIntegration(repositoryPath: string, integrationPath: string, integrationBranch: string, expectedCommit: string): Promise<boolean> {
+    return discardSessionIntegration({ repositoryPath, integrationPath, integrationBranch, expectedCommit }).catch(() => false)
   }
 }

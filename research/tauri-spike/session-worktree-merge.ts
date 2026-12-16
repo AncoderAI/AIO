@@ -1,5 +1,5 @@
 import { lstat } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { runWorktreeGit } from '../../electron/main/git'
 
 const GIT_TIMEOUT_MS = 120_000
@@ -44,6 +44,13 @@ export interface ResumeSessionIntegrationOptions {
   verify(worktreePath: string): Promise<void>
 }
 
+export interface DiscardSessionIntegrationOptions {
+  repositoryPath: string
+  integrationBranch: string
+  integrationPath: string
+  expectedCommit: string
+}
+
 export type SessionIntegrationResult = {
   status: 'completed'
   targetBranch: string
@@ -66,6 +73,7 @@ export type SessionIntegrationResult = {
   baselineCommit: string
   integrationBranch: string
   integrationPath: string
+  integratedCommit: string
   includedCommits: string[]
   reason: string
 }
@@ -205,22 +213,22 @@ async function landIntegration(options: LandIntegrationOptions, root: string): P
   const includedCommits = [...options.includedCommits]
   const unmerged = await git(integrationPath, ['diff', '--name-only', '--diff-filter=U'], 'Conflict inspection')
   if (unmerged) return conflictResult(integrationPath, targetBranch, baselineCommit, integrationBranch, includedCommits)
+  const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
   const dirtyIntegration = await git(integrationPath, ['status', '--porcelain=v1'], 'Integration worktree status inspection')
   if (dirtyIntegration) {
-    return { status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits, reason: 'Integration worktree has uncommitted changes' }
+    return { status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits, reason: 'Integration worktree has uncommitted changes' }
   }
-  const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
   if (!options.skipVerification) {
     try {
       await options.verify(integrationPath)
     } catch (error) {
-      return { status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits, reason: error instanceof Error ? error.message : String(error) }
+      return { status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits, reason: error instanceof Error ? error.message : String(error) }
     }
     const verifiedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
     const postVerificationStatus = await git(integrationPath, ['status', '--porcelain=v1', '--untracked-files=all'], 'Post-verification worktree inspection')
     if (verifiedCommit !== integratedCommit || postVerificationStatus) {
       return {
-        status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits,
+        status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits,
         reason: 'Verification modified the integration commit or worktree',
       }
     }
@@ -228,19 +236,37 @@ async function landIntegration(options: LandIntegrationOptions, root: string): P
   }
   const currentTarget = await refCommit(root, `refs/heads/${targetBranch}`)
   if (currentTarget !== baselineCommit) {
-    return { status: 'target_advanced', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits, reason: `Target advanced from ${baselineCommit} to ${currentTarget}` }
+    return { status: 'target_advanced', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits, reason: `Target advanced from ${baselineCommit} to ${currentTarget}` }
   }
   const targetWorktree = (await worktrees(root)).find((entry) => entry.branch === targetBranch)
   if (targetWorktree) {
     const dirtyTarget = await git(targetWorktree.path, ['status', '--porcelain=v1', '--untracked-files=all'], 'Target worktree status inspection')
     if (dirtyTarget) {
-      return { status: 'target_dirty', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits, reason: `Target worktree has uncommitted changes: ${targetWorktree.path}` }
+      return { status: 'target_dirty', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits, reason: `Target worktree has uncommitted changes: ${targetWorktree.path}` }
     }
     await git(targetWorktree.path, ['merge', '--ff-only', integratedCommit], 'Target branch update')
   } else {
     await git(root, ['update-ref', `refs/heads/${targetBranch}`, integratedCommit, baselineCommit], 'Target branch update')
   }
   return { status: 'completed', targetBranch, baselineCommit, integratedCommit, integrationBranch, integrationPath, includedCommits }
+}
+
+/** Removes an obsolete integration only while it is still the clean machine-built revision. */
+export async function discardSessionIntegration(options: DiscardSessionIntegrationOptions): Promise<boolean> {
+  const root = await repositoryRoot(options.repositoryPath)
+  const integrationBranch = await validateBranch(root, options.integrationBranch)
+  const prefix = 'aio/integration/'
+  if (!integrationBranch.startsWith(prefix) || basename(options.integrationPath) !== integrationBranch.slice(prefix.length)) return false
+  if (!isAbsolute(options.integrationPath)) return false
+  const integrationPath = resolve(options.integrationPath)
+  const entry = (await worktrees(root)).find((candidate) => candidate.path === integrationPath && candidate.branch === integrationBranch)
+  if (!entry) return false
+  if (await git(integrationPath, ['status', '--porcelain=v1', '--untracked-files=all'], 'Integration worktree status inspection')) return false
+  const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
+  if (integratedCommit !== options.expectedCommit) return false
+  await git(root, ['worktree', 'remove', '--', integrationPath], 'Integration worktree removal')
+  await git(root, ['update-ref', '-d', `refs/heads/${integrationBranch}`, options.expectedCommit], 'Integration branch removal')
+  return true
 }
 
 /**
@@ -291,7 +317,8 @@ export async function integrateSessionWorktrees(options: SessionIntegrationOptio
           await git(integrationPath, ['add', '--all', '--', ...conflictedPaths], 'Conflict resolution staging')
         } catch (error) {
           return {
-            status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, includedCommits,
+            status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath,
+            integratedCommit: previousHead, includedCommits,
             reason: error instanceof Error ? error.message : String(error),
           }
         }
