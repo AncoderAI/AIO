@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { listUnassignedIntegrations, releaseUnassignedIntegration } from './unassigned-integrations'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { createInterface } from 'node:readline'
@@ -122,14 +123,14 @@ const MAX_PROJECT_FILE_ENTRIES = 50_000
 const MAX_PROJECT_DIRECTORY_ENTRIES = 5_000
 const IGNORED_PROJECT_DIRECTORIES = new Set(['.git', 'node_modules', 'vendor', 'out', 'dist', 'build', 'release', 'coverage', '.next', '.venv'])
 const diagnostic = (...values: unknown[]): void => {
-  process.stderr.write(values.map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' ') + '\n')
+  process.stderr.write(`${values.map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' ')}\n`)
 }
 console.log = diagnostic
 console.info = diagnostic
 console.warn = diagnostic
 console.error = diagnostic
 
-function emit(value: unknown): void { process.stdout.write(JSON.stringify(value) + '\n') }
+function emit(value: unknown): void { process.stdout.write(`${JSON.stringify(value)}\n`) }
 let activeBotControl: BotControlService | undefined
 let activeTerminalDelivery: TerminalWorktreeDelivery | undefined
 const terminalModelSwitches = new Map<string, OmpTerminalModelSwitch>()
@@ -142,7 +143,9 @@ function pruneCancelledTerminalSubmissions(now = Date.now()): void {
     if (expiresAt <= now) earlyCancelledTerminalSubmissions.delete(id)
   }
   while (earlyCancelledTerminalSubmissions.size > 256) {
-    earlyCancelledTerminalSubmissions.delete(earlyCancelledTerminalSubmissions.keys().next().value!)
+    const oldest = earlyCancelledTerminalSubmissions.keys().next()
+    if (oldest.done) break
+    earlyCancelledTerminalSubmissions.delete(oldest.value)
   }
 }
 
@@ -185,7 +188,7 @@ const terminalOwner: TerminalOwner = {
 function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/[\r\n\t]+/g, ' ').slice(0, 500) || 'Unknown service error'
 }
-function unavailable(channel: string): never { throw new Error(channel + ' is not available in the Tauri workbench yet') }
+function unavailable(channel: string): never { throw new Error(`${channel} is not available in the Tauri workbench yet`) }
 
 async function visibleProjectChildren(directory: string) {
   try {
@@ -252,7 +255,7 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 
 declare const AIO_BOT_SKILL_TEXT: string
 declare const AIO_OMP_MODEL_SWITCH_EXTENSION: string
-const BOT_SYSTEM_PROMPT = 'You are the AIO Bot for this workspace. Follow the bundled skill below.\n' + AIO_BOT_SKILL_TEXT
+const BOT_SYSTEM_PROMPT = `You are the AIO Bot for this workspace. Follow the bundled skill below.\n${AIO_BOT_SKILL_TEXT}`
 const FOLLOW_UP_SYSTEM_PROMPT = `${AIO_FOLLOW_UP_INTRO} AIO may deliver follow-up user inputs while you are working.
 
 Before starting work, after lengthy operations, and before your final reply, run the AIO input command with the shell syntax for this environment:
@@ -607,21 +610,21 @@ function validateSettingsPatch(current: AppSettings, raw: unknown): Partial<AppS
   if (!isRecord(raw)) throw new TypeError('settings patch must be an object')
   const next: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(raw)) {
-    if (!(key in current)) throw new TypeError('Unknown setting: ' + key)
+    if (!(key in current)) throw new TypeError(`Unknown setting: ${key}`)
     const enumValues = enumSettings[key as keyof AppSettings]
-    if (enumValues && !enumValues.includes(value)) throw new TypeError('Invalid setting: ' + key)
+    if (enumValues && !enumValues.includes(value)) throw new TypeError(`Invalid setting: ${key}`)
     const existing = current[key as keyof AppSettings]
     if (Array.isArray(existing)) {
-      if (!Array.isArray(value) || value.length > 512 || value.some((item) => typeof item !== 'string')) throw new TypeError('Invalid setting: ' + key)
+      if (!Array.isArray(value) || value.length > 512 || value.some((item) => typeof item !== 'string')) throw new TypeError(`Invalid setting: ${key}`)
     } else if (isRecord(existing)) {
-      if (!isRecord(value) || Object.values(value).some((item) => typeof item !== 'string')) throw new TypeError('Invalid setting: ' + key)
-    } else if (typeof value !== typeof existing) throw new TypeError('Invalid setting: ' + key)
+      if (!isRecord(value) || Object.values(value).some((item) => typeof item !== 'string')) throw new TypeError(`Invalid setting: ${key}`)
+    } else if (typeof value !== typeof existing) throw new TypeError(`Invalid setting: ${key}`)
     const bounds: Partial<Record<keyof AppSettings, readonly [number, number]>> = {
       claudeMaxTurnOutputMiB: [0, 1_024], claudeMaxConnections: [1, 32], codexMaxRuntimes: [1, 32],
       headlessMaxActiveJobs: [1, HEADLESS_MAX_CONCURRENCY], cliDiagnosticRetentionMiB: [1, 64], codingHistoryRetentionSessions: [20, 5_000],
     }
     const range = bounds[key as keyof AppSettings]
-    if (range && (!Number.isSafeInteger(value) || Number(value) < range[0] || Number(value) > range[1])) throw new TypeError('Invalid setting: ' + key)
+    if (range && (!Number.isSafeInteger(value) || Number(value) < range[0] || Number(value) > range[1])) throw new TypeError(`Invalid setting: ${key}`)
     next[key] = value
   }
   return next as Partial<AppSettings>
@@ -670,7 +673,7 @@ function grokBuildControl(provider: GrokBuildProvider, enabled: boolean, disable
           const parsed = new URL(candidate)
           const host = parsed.hostname.toLowerCase()
           if (parsed.protocol === 'https:' && !parsed.username && !parsed.password
-            && ['cursor.com', 'grok.com'].some((domain) => host === domain || host.endsWith('.' + domain))) url = parsed.href
+            && ['cursor.com', 'grok.com'].some((domain) => host === domain || host.endsWith(`.${domain}`))) url = parsed.href
         }).catch((error) => { failure = errorMessage(error) }).finally(() => { login = undefined; url = undefined })
       }
       return status()
@@ -747,7 +750,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'coding-plugins:list':
       if (first === true && !context.smoke) {
         await context.initialDiscovery
-        await context.discovery.refresh().catch((error) => diagnostic('[workbench-service] OMP discovery: ' + errorMessage(error)))
+        await context.discovery.refresh().catch((error) => diagnostic(`[workbench-service] OMP discovery: ${errorMessage(error)}`))
       }
       return context.codingPlugins.list(first === true)
     case 'coding-plugins:set': {
@@ -851,7 +854,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         } while (cursor)
       }
       const turns: HeadlessActiveTurn[] = jobs.map((job) => ({
-        projectId: job.projectId!,
+        projectId: requireId(job.projectId ?? projectId, 'active project id'),
         state: 'running',
         jobId: job.id,
         pluginId: job.pluginId,
@@ -943,7 +946,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         throw new TypeError('Bot result workspace does not belong to this project')
       }
       const resultProjectId = worktree?.projectId ?? projectId
-      const rows = (await context.namedTasks!.listResults(botConversationOwnerId(resultProjectId, cwd, conversationId))).slice(offset)
+      if (!context.namedTasks) throw new Error('Bot task service is unavailable')
+      const rows = (await context.namedTasks.listResults(botConversationOwnerId(resultProjectId, cwd, conversationId))).slice(offset)
       const page = [] as typeof rows
       let bytes = 0
       for (const row of rows) {
@@ -1131,6 +1135,42 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     }
     case 'projects:list-trashed-agent-worktrees':
       return context.agentWorktrees.listTrash()
+    case 'projects:list-unassigned-integrations': {
+      const rows = []
+      const records = await context.agentWorktrees.all()
+      const managed = new Set(records.map(record => record.projectId))
+      const seen = new Set<string>()
+      for (const project of context.store.getProjects()) {
+        if (project.harness !== 'omp' || managed.has(project.id)) continue
+        const repository = resolve(project.primaryFolder)
+        if (seen.has(repository)) continue
+        seen.add(repository)
+        if (!await lstat(`${repository}.worktrees`).then(entry => entry.isDirectory(), () => false)) continue
+        try {
+          rows.push(...await listUnassignedIntegrations(project.id, repository, records))
+        } catch (error) {
+          diagnostic(`[workbench-service] inspect integrations: ${errorMessage(error)}`)
+        }
+      }
+      return rows
+    }
+    case 'projects:release-unassigned-integration': {
+      if (!isRecord(first)) throw new TypeError('Expected an integration checkout')
+      const ownerProjectId = requireId(first.ownerProjectId, 'owner project id')
+      const owner = context.store.getProjects().find(project => project.id === ownerProjectId && project.harness === 'omp')
+      if (!owner) return false
+      const records = await context.agentWorktrees.all()
+      if (records.some(record => record.projectId === ownerProjectId)) return false
+      const cwd = requireString(first.cwd, 'cwd', { min: 1, max: 4096 })
+      if (context.store.getProjects().some(project => project.folders.some(folder =>
+        isPathWithin(resolve(cwd), resolve(folder))))) return false
+      return releaseUnassignedIntegration({
+        ownerProjectId,
+        branch: requireString(first.branch, 'branch', { min: 1, max: 128 }),
+        cwd,
+        head: requireString(first.head, 'head', { min: 40, max: 64 }),
+      }, owner.primaryFolder, records)
+    }
     case 'projects:restore-trashed-agent-worktree': {
       const id = requireId(first, 'worktree id')
       const entry = (await context.agentWorktrees.listTrash()).find((item) => item.id === id)
@@ -1207,7 +1247,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'gateway:save-config': return context.gateway.saveConfig(first)
     case 'gateway:start': {
       const status = await context.gateway.start()
-      if (status.phase === 'running') await context.gatewayAgents.refresh().catch((error) => diagnostic('[workbench-service] gateway agent refresh: ' + errorMessage(error)))
+      if (status.phase === 'running') await context.gatewayAgents.refresh().catch((error) => diagnostic(`[workbench-service] gateway agent refresh: ${errorMessage(error)}`))
       return status
     }
     case 'gateway:stop': return context.gateway.stop()
@@ -1405,7 +1445,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const discovery = new HarnessDiscoveryService(() => ({ omp: smoke ? '' : store.getSettings().runtimePaths.omp }))
   const initialDiscovery = smoke ? Promise.resolve() : discovery.refresh().then(
     () => undefined,
-    (error) => diagnostic('[workbench-service] OMP discovery: ' + errorMessage(error)),
+    (error) => diagnostic(`[workbench-service] OMP discovery: ${errorMessage(error)}`),
   )
   const executable = () => discovery.executable('omp')
   const metadataPool = createOmpMetadataPool(createOmpSessionMetadataReader())
@@ -1462,7 +1502,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       onDelta('streamed reply')
       return { nativeId: nativeId ?? randomUUID(), text: 'AIO smoke streamed reply' }
     }
-    return { nativeId: nativeId ?? randomUUID(), text: 'AIO smoke reply: ' + prompt }
+    return { nativeId: nativeId ?? randomUUID(), text: `AIO smoke reply: ${prompt}` }
   }
   let headless!: HeadlessService
   const coding = new CodingCliService(resolve(appDataPath, 'coding-sessions.json'),
@@ -1841,7 +1881,7 @@ async function main(): Promise<void> {
     smoke: context.smoke,
     gateway: context.gateway,
     agents: context.gatewayAgents,
-    onError: (message) => diagnostic('[workbench-service] gateway auto-start: ' + message),
+    onError: (message) => diagnostic(`[workbench-service] gateway auto-start: ${message}`),
   })
   const onLaunch: CodingCliLaunchObserver = async (launch) => { await context.launchLedger.record(launch) }
   const codexRunnerOptions = () => ({
@@ -1944,8 +1984,10 @@ After context compaction or a restart, use task-list --json to find your existin
       startedAt: input.startedAt,
     }),
     restoreEnvironment: async (task) => {
-      await context.botControl!.start()
-      return context.botControl!.restoreNamedTaskEnvironment(task)
+      const control = context.botControl
+      if (!control) throw new Error('Bot control is unavailable')
+      await control.start()
+      return control.restoreNamedTaskEnvironment(task)
     },
   }, { acquire: acquireCapacity })
   context.namedTasks = namedTasks
@@ -2126,9 +2168,9 @@ After context compaction or a restart, use task-list --json to find your existin
         const pendingTerminalSelection = request.channel === 'terminal:submit-task' && typeof request.args[0] === 'string'
           && terminalModelSwitches.get(request.args[0])?.switching
         return backgroundRequests.has(request.channel) || pendingTerminalSelection ? startBackgroundRequest() : reply()
-      }).catch((error) => diagnostic('[workbench-service] ' + errorMessage(error)))
+      }).catch((error) => diagnostic(`[workbench-service] ${errorMessage(error)}`))
     } catch (error) {
-      diagnostic('[workbench-service] ' + errorMessage(error))
+      diagnostic(`[workbench-service] ${errorMessage(error)}`)
     }
   })
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
@@ -2159,7 +2201,7 @@ After context compaction or a restart, use task-list --json to find your existin
       restored: context.restoredTerminalIds,
       projects,
     })
-  }).catch((error) => diagnostic('[workbench-service] terminal restore: ' + errorMessage(error)))
+  }).catch((error) => diagnostic(`[workbench-service] terminal restore: ${errorMessage(error)}`))
   context.projectSearch.cancelAll()
   context.stopWorktreeRetry()
   context.terminalWorktreeDelivery.stop()
@@ -2177,5 +2219,5 @@ After context compaction or a restart, use task-list --json to find your existin
 
 void main().then(
   () => process.exit(0),
-  (error) => { diagnostic('[workbench-service] ' + errorMessage(error)); process.exit(1) },
+  (error) => { diagnostic(`[workbench-service] ${errorMessage(error)}`); process.exit(1) },
 )

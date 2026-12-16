@@ -217,10 +217,12 @@ export class SessionWorktreeAutomation {
           } : {}),
         })
       }
+      const targetBranch = record.targetBranch
+      if (!targetBranch) throw new Error('The project was opened on a detached HEAD and has no target branch')
       const common = await git(repositoryPath, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
-      const key = `${resolve(common)}\0${record.targetBranch}`
+      const key = `${resolve(common)}\0${targetBranch}`
       const pending = this.targets.get(key) ?? Promise.resolve()
-      const next = pending.catch(() => undefined).then(() => this.integrate(record, repositoryPath, record.targetBranch!, deliveryCommit))
+      const next = pending.catch(() => undefined).then(() => this.integrate(record, repositoryPath, targetBranch, deliveryCommit))
       this.targets.set(key, next)
       try { await next } finally { if (this.targets.get(key) === next) this.targets.delete(key) }
     } catch (error) {
@@ -329,10 +331,11 @@ export class SessionWorktreeAutomation {
         conflictedPaths: undefined,
         retryWhenClean: undefined,
       })
+      const startResolver = this.options.startResolver
       const result = await integrateSessionWorktrees({
         repositoryPath, targetBranch, integrationId: randomUUID(), managedRoot, deliveries: [delivery],
         verify: (cwd) => verify(cwd, repositoryPath, record.baseCommit),
-        resolveConflict: this.options.startResolver ? (path, files, delivery) => this.options.startResolver!(record, path, files, delivery) : undefined,
+        resolveConflict: startResolver ? (path, files, delivery) => startResolver(record, path, files, delivery) : undefined,
         hooks,
       })
       if (result.status === 'target_advanced' && attempt < 2) {
@@ -443,8 +446,10 @@ export class SessionWorktreeAutomation {
         integrationPath: status.integrationPath, integrationBranch: status.integrationBranch, integrationCommit: expectedCommit,
       })
     }
+    const current = record.automation
+    if (!current) return
     await this.update(record, {
-      phase: record.automation!.phase, deliveryCommit: record.automation!.deliveryCommit,
+      phase: current.phase, deliveryCommit: current.deliveryCommit,
       integrationPath: undefined, integrationBranch: undefined, integrationCommit: undefined,
       baselineCommit: undefined, verifiedCommit: undefined,
     })

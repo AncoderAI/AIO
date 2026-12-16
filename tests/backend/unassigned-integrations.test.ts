@@ -1,0 +1,106 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import {
+  listUnassignedIntegrations,
+  releaseUnassignedIntegration,
+} from '../../research/tauri-spike/unassigned-integrations'
+import type { AgentWorktreeRecord } from '../../src/types/api'
+
+const roots: string[] = []
+const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim()
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'aio-unassigned-'))
+  roots.push(root)
+  const repository = join(root, 'repo')
+  const managedRoot = `${repository}.worktrees`
+  const id = '11111111-1111-4111-8111-111111111111'
+  const cwd = join(managedRoot, id)
+  const branch = `aio/integration/${id}`
+  git(root, 'init', '-q', '-b', 'main', repository)
+  git(repository, 'config', 'user.name', 'AIO Test')
+  git(repository, 'config', 'user.email', 'aio@example.invalid')
+  writeFileSync(join(repository, '.gitignore'), '*.local\n')
+  writeFileSync(join(repository, 'base.txt'), 'base\n')
+  git(repository, 'add', '.')
+  git(repository, 'commit', '-qm', 'base')
+  git(repository, 'worktree', 'add', '-q', '-b', branch, cwd, 'HEAD')
+  return { repository, cwd, branch, head: git(cwd, 'rev-parse', 'HEAD') }
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+})
+
+describe('unassigned integrations', () => {
+  it('lists strict managed integrations and excludes durable associations', async () => {
+    const current = fixture()
+    await expect(listUnassignedIntegrations('owner', current.repository, [])).resolves.toEqual([
+      { ownerProjectId: 'owner', cwd: current.cwd, branch: current.branch, head: current.head },
+    ])
+    const record = { automation: { retainedIntegrations: [{
+      integrationPath: current.cwd, integrationBranch: current.branch, integrationCommit: current.head,
+    }] } } as AgentWorktreeRecord
+    await expect(listUnassignedIntegrations('owner', current.repository, [record])).resolves.toEqual([])
+    const branchOnly = { automation: { integrationBranch: current.branch } } as AgentWorktreeRecord
+    await expect(listUnassignedIntegrations('owner', current.repository, [branchOnly])).resolves.toEqual([])
+    const active = { cwd: current.cwd } as AgentWorktreeRecord
+    await expect(listUnassignedIntegrations('owner', current.repository, [active])).resolves.toEqual([])
+  })
+
+  it('releases only a clean exact checkout and preserves its branch', async () => {
+    const current = fixture()
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toBe(true)
+    expect(existsSync(current.cwd)).toBe(false)
+    expect(git(current.repository, 'rev-parse', current.branch)).toBe(current.head)
+  })
+
+  it.each([
+    ['untracked', 'note.txt'],
+    ['ignored', 'note.local'],
+  ])('preserves %s files', async (_kind, name) => {
+    const current = fixture()
+    writeFileSync(join(current.cwd, name), 'keep')
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toBe(false)
+    expect(existsSync(join(current.cwd, name))).toBe(true)
+  })
+
+  it('rejects stale identity and keeps the checkout', async () => {
+    const current = fixture()
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    await expect(releaseUnassignedIntegration({ ...entry, head: '0'.repeat(40) }, current.repository, [])).resolves.toBe(false)
+    expect(existsSync(current.cwd)).toBe(true)
+  })
+
+  it.each(['locked', 'changed', 'staged', 'committed'])('rechecks a %s checkout after listing', async state => {
+    const current = fixture()
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    if (state === 'locked') git(current.repository, 'worktree', 'lock', current.cwd)
+    else {
+      writeFileSync(join(current.cwd, 'base.txt'), 'changed\n')
+      if (state !== 'changed') git(current.cwd, 'add', 'base.txt')
+      if (state === 'committed') git(current.cwd, 'commit', '-qm', 'manual')
+    }
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toBe(false)
+    expect(existsSync(current.cwd)).toBe(true)
+  }, 30_000)
+
+  it('excludes missing checkouts and preserves an in-progress Git operation', async () => {
+    const missing = fixture()
+    rmSync(missing.cwd, { recursive: true, force: true })
+    await expect(listUnassignedIntegrations('owner', missing.repository, [])).resolves.toEqual([])
+
+    const current = fixture()
+    const marker = git(current.cwd, 'rev-parse', '--git-path', 'MERGE_HEAD')
+    writeFileSync(marker, current.head)
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toBe(false)
+    expect(existsSync(current.cwd)).toBe(true)
+  })
+})

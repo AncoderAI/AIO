@@ -55,7 +55,10 @@ function managerFor(root: string, profile = 'profile') {
 }
 
 afterEach(async () => {
-  while (roots.length) await rm(roots.pop()!, { recursive: true, force: true, maxRetries: 3 })
+  while (roots.length) {
+    const root = roots.pop()
+    if (root) await rm(root, { recursive: true, force: true, maxRetries: 3 })
+  }
 })
 
 describe('AgentWorktreeManager', () => {
@@ -106,9 +109,10 @@ describe('AgentWorktreeManager', () => {
       sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
     })).toBe(true)
     const [entry] = await manager.listTrash()
+    if (!entry) throw new Error('Expected a trashed worktree')
     const [restored, removed] = await Promise.allSettled([
       manager.restoreTrash(cwd, record.id),
-      manager.discardClean(cwd, record.id, undefined, entry!.trashedAt),
+      manager.discardClean(cwd, record.id, undefined, entry.trashedAt),
     ])
     expect(removed.status).toBe('fulfilled')
     expect(removed.status === 'fulfilled' && removed.value).toBe(restored.status === 'rejected')
@@ -380,7 +384,7 @@ describe('AgentWorktreeManager', () => {
   it.skipIf(process.platform !== 'win32')('checks out long paths without changing repository Git configuration', async () => {
     const { root, cwd } = await repository()
     const file = join('a'.repeat(75), 'b'.repeat(75), 'source.c')
-    const target = join(root, 'worktree-' + 'c'.repeat(120))
+    const target = join(root, `worktree-${'c'.repeat(120)}`)
     const source = join(cwd, file)
     expect(join(target, file).length).toBeGreaterThan(260)
     await mkdir(dirname(source), { recursive: true })
@@ -417,7 +421,7 @@ describe('AgentWorktreeManager', () => {
     const { root, cwd } = await repository()
     const outside = join(root, 'redirected')
     await mkdir(outside)
-    await symlink(outside, cwd + '.worktrees', 'junction')
+    await symlink(outside, `${cwd}.worktrees`, 'junction')
     await expect(projectWorktreeDirectory(cwd)).rejects.toThrow('must be a sibling on the same volume')
   }, 30_000)
 
@@ -552,7 +556,8 @@ describe('AgentWorktreeManager', () => {
           windowsHide: true,
         })
         try {
-          await once(holder.stdout!, 'data')
+          if (!holder.stdout) throw new Error('Expected child process output')
+          await once(holder.stdout, 'data')
           expect(await manager.discardClean(cwd, record.id)).toBe(false)
           const pending = await manager.findByProjectId(record.projectId)
           expect(pending?.disposeRequestedAt).toBeTruthy()
@@ -564,7 +569,8 @@ describe('AgentWorktreeManager', () => {
           await stopped
 
           const reloaded = managerFor(root, profile)
-          expect(await reloaded.discardClean(cwd, record.id, pending!.disposeRequestedAt)).toBe(true)
+          if (!pending?.disposeRequestedAt) throw new Error('Expected a pending cleanup request')
+          expect(await reloaded.discardClean(cwd, record.id, pending.disposeRequestedAt)).toBe(true)
           await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
           expect((await git(cwd, 'rev-parse', record.branch)).stdout.trim()).toBe(record.baseCommit)
           expect(await reloaded.findByProjectId(record.projectId)).toMatchObject({ released: true })
@@ -589,7 +595,8 @@ describe('AgentWorktreeManager', () => {
       windowsHide: true,
     })
     try {
-      await once(holder.stdout!, 'data')
+      if (!holder.stdout) throw new Error('Expected child process output')
+      await once(holder.stdout, 'data')
       expect(await manager.discardClean(cwd, record.id)).toBe(false)
       const pending = await manager.findByProjectId(record.projectId)
       expect(pending?.disposeRequestedAt).toBeTruthy()
@@ -599,7 +606,8 @@ describe('AgentWorktreeManager', () => {
       await writeFile(join(record.cwd, 'appeared-after-close.txt'), 'keep\n')
 
       const reloaded = managerFor(root)
-      expect(await reloaded.discardClean(cwd, record.id, pending!.disposeRequestedAt)).toBe(false)
+      if (!pending?.disposeRequestedAt) throw new Error('Expected a pending cleanup request')
+      expect(await reloaded.discardClean(cwd, record.id, pending.disposeRequestedAt)).toBe(false)
       expect(await readFile(join(record.cwd, 'appeared-after-close.txt'), 'utf8')).toBe('keep\n')
       expect((await reloaded.findByProjectId(record.projectId))?.disposeRequestedAt).toBeUndefined()
       expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toContain(record.branch)
@@ -692,7 +700,8 @@ describe('AgentWorktreeManager recovery', () => {
     expect(retained).toMatchObject({
       id: original.id, released: true, baseCommit: original.baseCommit, targetBranch: original.targetBranch,
     })
-    const restored = await restarted.restore(retained!, cwd)
+    if (!retained) throw new Error('Expected retained recovery metadata')
+    const restored = await restarted.restore(retained, cwd)
     expect(restored).toMatchObject({
       id: original.id, released: false, baseCommit: original.baseCommit, targetBranch: original.targetBranch,
     })

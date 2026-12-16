@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, Folder, FolderOpen, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { useI18n, type MessageKey } from '@/lib/i18n'
-import type { AgentWorktreeTrashClearResult, AgentWorktreeTrashEntry } from '@/types/api'
+import type { AgentWorktreeTrashClearResult, AgentWorktreeTrashEntry, UnassignedIntegration } from '@/types/api'
 import { IconButton } from './ui'
 import './WorktreeTrash.css'
 
@@ -22,10 +22,11 @@ const retainedLabels = new Map<string, MessageKey>([
 export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTrashProps) {
   const { t } = useI18n()
   const [entries, setEntries] = useState<AgentWorktreeTrashEntry[]>([])
+  const [unassigned, setUnassigned] = useState<UnassignedIntegration[]>([])
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
   const [error, setError] = useState<string>()
   const [result, setResult] = useState<AgentWorktreeTrashClearResult>()
-  const [pending, setPending] = useState<'load' | 'restore' | 'clear' | null>('load')
+  const [pending, setPending] = useState<'load' | 'restore' | 'clear' | 'release' | null>('load')
   const operation = useRef(false)
   const unavailable = t('worktreeTrash.unavailable')
 
@@ -36,7 +37,8 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
         const list = window.prime?.projects.listTrashedAgentWorktrees
         if (!list) throw new Error(unavailable)
         const rows = await list()
-        if (active) setEntries(rows)
+        if (!active) return
+        setEntries(rows)
       } catch (failure) {
         if (active) setError(errorMessage(failure))
       } finally {
@@ -44,10 +46,17 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
       }
     }
     void load()
+    const scan = window.prime?.projects.listUnassignedIntegrations
+    if (scan) {
+      void Promise.resolve().then(() => scan()).then(
+        rows => { if (active) setUnassigned(rows) },
+        failure => { if (active) setError(errorMessage(failure)) },
+      )
+    }
     return () => { active = false }
   }, [unavailable])
 
-  const run = async (kind: 'restore' | 'clear', action: () => Promise<void>) => {
+  const run = async (kind: 'restore' | 'clear' | 'release', action: () => Promise<void>) => {
     if (operation.current) return
     operation.current = true
     setPending(kind)
@@ -77,6 +86,13 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
     setEntries((current) => current.filter((row) => row.id !== entry.id))
   })
 
+  const release = (entry: UnassignedIntegration) => run('release', async () => {
+    const releaseIntegration = window.prime?.projects.releaseUnassignedIntegration
+    if (!releaseIntegration) throw new Error(unavailable)
+    if (!await releaseIntegration(entry)) throw new Error(t('worktreeTrash.historicalUnsafe'))
+    setUnassigned((current) => current.filter((row) => row.cwd !== entry.cwd || row.branch !== entry.branch))
+  })
+
   const groups = new Map<string, AgentWorktreeTrashEntry[]>()
   for (const entry of entries) {
     const group = groups.get(entry.ownerProjectId)
@@ -92,12 +108,12 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
     }}>
       <header className="sidebar__titlebar worktree-trash-panel__heading">
         <h2>{t('worktreeTrash.title')}</h2>
-        <IconButton label={t('common.close')} disabled={pending === 'clear' || pending === 'restore'} onClick={close}><X size={16} /></IconButton>
+        <IconButton label={t('common.close')} disabled={pending !== null} onClick={close}><X size={16} /></IconButton>
       </header>
       <div className="worktree-trash">
         {error ? <p role="alert">{error}</p> : null}
         {result ? <p role="status">{t('worktreeTrash.result', { removed: result.removed.length, retained: result.retained.length })}</p> : null}
-        {pending === 'load' ? <p role="status">{t('common.loading')}</p> : !entries.length && !error ? <p>{t('worktreeTrash.empty')}</p> : null}
+        {pending === 'load' ? <p role="status">{t('common.loading')}</p> : !entries.length && !unassigned.length && !error ? <p>{t('worktreeTrash.empty')}</p> : null}
         {[...groups].map(([id, group]) => {
           const name = projectNames?.get(id) ?? group[0].tab.sourceCwd ?? id
           const isCollapsed = collapsed.has(id)
@@ -133,6 +149,22 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
             </section>
           )
         })}
+        {unassigned.length ? <section className="worktree-trash__historical" aria-label={t('worktreeTrash.historicalTitle')}>
+          <h3>{t('worktreeTrash.historicalTitle')}</h3>
+          <p>{t('worktreeTrash.historicalDescription')}</p>
+          <ul className="worktree-trash__entries">
+            {unassigned.map((entry) => <li key={`${entry.ownerProjectId}\0${entry.cwd}\0${entry.branch}`}>
+              <div className="worktree-trash__entry">
+                <strong>{entry.branch}</strong>
+                <code title={entry.cwd}>{entry.cwd}</code>
+              </div>
+              <button type="button" className="button button--compact" aria-label={t('worktreeTrash.releaseAria', { branch: entry.branch })}
+                disabled={pending !== null} onClick={() => void release(entry)}>
+                {t('worktreeTrash.release')}
+              </button>
+            </li>)}
+          </ul>
+        </section> : null}
       </div>
       <footer className="worktree-trash-panel__footer">
         <button type="button" className="button button--danger" disabled={pending !== null || !entries.length} onClick={() => void clear()}>

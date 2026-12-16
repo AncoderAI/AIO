@@ -60,3 +60,24 @@
 .worktree-trash__entry strong {
   color: var(--text);
 }
+
+.worktree-trash__historical {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: var(--border-width) solid var(--border);
+}
+
+.worktree-trash__historical h3 {
+  margin: 0 0 4px;
+  font-size: 12px;
+}
+
+.worktree-trash__historical > p {
+  margin: 0 0 8px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.worktree-trash__historical .worktree-trash__entries {
+  margin-left: 0;
+}

@@ -436,6 +436,13 @@ export interface GitWorktree {
   detached: boolean
 }
 
+export interface UnassignedIntegration {
+  ownerProjectId: string
+  cwd: string
+  branch: string
+  head: string
+}
+
 export type AgentWorktreeKind = 'terminal' | 'headless'
 export type AgentWorktreeStatus = 'ready' | 'missing' | 'failed'
 
@@ -1331,6 +1338,8 @@ export interface PrimeWorkApi {
     listTrashedAgentWorktrees?(): Promise<AgentWorktreeTrashEntry[]>
     restoreTrashedAgentWorktree?(id: string): Promise<AgentWorktreeTrashEntry>
     clearAgentWorktreeTrash?(): Promise<AgentWorktreeTrashClearResult>
+    listUnassignedIntegrations?(): Promise<UnassignedIntegration[]>
+    releaseUnassignedIntegration?(entry: UnassignedIntegration): Promise<boolean>
     createAgentWorktree?(cwd: string, options: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord>
     discardAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>
     claimAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>

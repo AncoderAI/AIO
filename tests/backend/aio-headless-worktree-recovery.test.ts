@@ -27,7 +27,10 @@ async function git(cwd: string, ...args: string[]): Promise<{ stdout: string; st
 const roots: string[] = []
 
 afterEach(async () => {
-  while (roots.length) await rm(roots.pop()!, { recursive: true, force: true, maxRetries: 3 })
+  while (roots.length) {
+    const root = roots.pop()
+    if (root) await rm(root, { recursive: true, force: true, maxRetries: 3 })
+  }
 })
 
 const record = (cwd: string): AgentWorktreeRecord => ({
@@ -407,6 +410,43 @@ describe('headless worktree process recovery', () => {
       await service.close().catch(() => undefined)
     }
   }, 45_000)
+
+  it('keeps historical integrations separate from trash across service restarts', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-history-'))
+    roots.push(root)
+    const source = join(root, 'source')
+    const id = '11111111-1111-4111-8111-111111111111'
+    const branch = `aio/integration/${id}`
+    const path = join(root, 'source.worktrees', id)
+    await mkdir(source)
+    await git(source, 'init', '-q')
+    await git(source, 'commit', '--allow-empty', '-qm', 'initial')
+    await git(source, 'worktree', 'add', '-b', branch, path)
+    const servicePath = await buildService(root)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [servicePath, join(root, 'profile'), root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    let service = start()
+    try {
+      const owner = await service.request<{ id: string }>('projects:add-selected', source)
+      await service.close()
+      service = start()
+      const rows = await service.request<{ head: string }[]>('projects:list-unassigned-integrations')
+      expect(rows).toMatchObject([{ ownerProjectId: owner.id, branch }])
+      await service.request('projects:clear-agent-worktree-trash')
+      await expect(stat(path)).resolves.toBeDefined()
+      expect(await service.request('projects:release-unassigned-integration', rows[0])).toBe(true)
+      expect(await service.request('projects:list-unassigned-integrations')).toEqual([])
+      expect((await git(source, 'rev-parse', branch)).stdout.trim()).toBe(rows[0].head)
+      await git(source, 'worktree', 'add', path, branch)
+      const [reopened] = await service.request<unknown[]>('projects:list-unassigned-integrations')
+      await service.request('projects:add-selected', path)
+      expect(await service.request('projects:release-unassigned-integration', reopened)).toBe(false)
+      await expect(stat(path)).resolves.toBeDefined()
+    } finally {
+      await service.close()
+    }
+  }, 60_000)
 
   it.skipIf(process.platform !== 'win32')('finishes a closed Bot worktree after Windows releases its directory', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-close-'))
