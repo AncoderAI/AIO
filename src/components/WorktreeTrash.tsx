@@ -103,9 +103,12 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
     if (status !== 'refused') {
       setUnassigned((current) => current.filter((row) => row.cwd !== entry.cwd || row.branch !== entry.branch))
     }
+    if (status === 'released-unverified') {
+      const warning = t('worktreeTrash.historicalUnverified')
+      throw new Error(scanFailure ? `${warning} ${errorMessage(scanFailure)}` : warning)
+    }
     if (scanFailure) throw scanFailure
     if (status === 'refused') throw new Error(t('worktreeTrash.historicalUnsafe'))
-    if (status === 'released-unverified') throw new Error(t('worktreeTrash.historicalUnverified'))
   })
 
   const groups = new Map<string, AgentWorktreeTrashEntry[]>()

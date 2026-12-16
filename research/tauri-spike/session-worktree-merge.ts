@@ -251,10 +251,20 @@ async function landIntegration(options: LandIntegrationOptions, root: string): P
   const targetWorktree = (await worktrees(root)).find((entry) => entry.branch === targetBranch)
   if (targetWorktree) {
     const dirtyTarget = await git(targetWorktree.path, ['status', '--porcelain=v1', '--untracked-files=all'], 'Target worktree status inspection')
-    if (dirtyTarget) {
+    if (dirtyTarget || await hasProtectedIndexEntries(targetWorktree.path)) {
       return { status: 'target_dirty', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits, reason: `Target worktree has uncommitted changes: ${targetWorktree.path}` }
     }
-    await git(targetWorktree.path, ['merge', '--ff-only', integratedCommit], 'Target branch update')
+    // Git normally overwrites ignored files while checking out a fast-forward.
+    // Those files are local data, so make any collision a safe, retained block.
+    const merged = await gitResult(targetWorktree.path, ['merge', '--ff-only', '--no-overwrite-ignore', integratedCommit])
+    if (merged.timedOut) throw new Error('Target branch update timed out')
+    if (merged.outputExceeded) throw new Error('Target branch update produced too much output')
+    if (merged.code !== 0) {
+      return {
+        status: 'target_dirty', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits,
+        reason: `Target worktree could not be updated without overwriting local files: ${targetWorktree.path}`,
+      }
+    }
   } else {
     await git(root, ['update-ref', `refs/heads/${targetBranch}`, integratedCommit, baselineCommit], 'Target branch update')
   }

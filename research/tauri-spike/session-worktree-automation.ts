@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { access, mkdtemp, rm } from 'node:fs/promises'
+import { access, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
@@ -7,12 +7,15 @@ import { detectVerifyCommand } from '../../electron/main/long-run/detect-verify'
 import { parseVerifyCommand, runVerifyCommand } from '../../electron/main/long-run/verify'
 import type { AgentWorktreeAutomationStatus, AgentWorktreeRecord } from '../../src/types/api'
 import { projectWorktreeDirectory } from './project-worktree-directory'
+import { createVerificationScratch } from './verification-scratch'
+import { hasProtectedIndexEntries } from './worktree-removal-safety'
 import {
   continueSessionIntegration, discardSessionIntegration, integrateSessionWorktrees,
   type SessionDelivery, type SessionIntegrationHooks, type SessionIntegrationResult,
 } from './session-worktree-merge'
 
 interface AutomationOptions {
+  scratchRoot?: string
   update(record: AgentWorktreeRecord, status: AgentWorktreeAutomationStatus): Promise<unknown>
   startResolver?(record: AgentWorktreeRecord, path: string, files: readonly string[], delivery: SessionDelivery): Promise<void>
   verify?(cwd: string, repository: string, baseCommit: string): Promise<void>
@@ -90,23 +93,30 @@ export async function verifyProject(cwd: string, repo: string, _sessionBase: str
 // outside the integration checkout, where ignored files may belong to the user.
 async function verifySnapshot(
   integration: string, repository: string, base: string, verify: NonNullable<AutomationOptions['verify']>,
+  scratchRoot = join(tmpdir(), 'aio-delivery-checks'),
 ): Promise<void> {
   const commit = await git(integration, ['rev-parse', 'HEAD'])
-  const scratch = await mkdtemp(join(tmpdir(), 'aio-delivery-check-'))
+  const directory = await createVerificationScratch(scratchRoot)
+  const scratch = join(directory, 'checkout')
   try {
     await git(integration, ['clone', '--quiet', '--shared', '--no-checkout', '--', integration, scratch])
     await git(scratch, ['checkout', '--quiet', '--detach', commit])
     await verify(scratch, repository, base)
     if (await git(scratch, ['rev-parse', 'HEAD']) !== commit
+      || await hasProtectedIndexEntries(scratch)
       || await git(scratch, ['status', '--porcelain=v1', '--untracked-files=all'])) {
       throw new Error('Verification modified the checked revision')
     }
   } finally {
-    await rm(scratch, { recursive: true, force: true, maxRetries: 3 })
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 })
   }
 }
 
 export class SessionWorktreeAutomation {
+  private readonly deliveryPins = new Map<string, {
+    record: AgentWorktreeRecord
+    tail: Promise<void>
+  }>()
   private readonly active = new Map<string, {
     record: AgentWorktreeRecord
     done: Promise<void>
@@ -131,7 +141,19 @@ export class SessionWorktreeAutomation {
   }
 
   async pinDelivery(input: AgentWorktreeRecord, commit: string): Promise<void> {
-    const record = this.active.get(input.id)?.record ?? input
+    let state = this.deliveryPins.get(input.id)
+    if (!state) {
+      state = { record: this.active.get(input.id)?.record ?? input, tail: Promise.resolve() }
+      this.deliveryPins.set(input.id, state)
+    }
+    const pinState = state
+    const operation = pinState.tail.then(() => this.pinDeliveryNow(pinState.record, commit))
+    // A rejected stale/divergent pin must not poison later valid completions.
+    state.tail = operation.catch(() => undefined)
+    await operation
+  }
+
+  private async pinDeliveryNow(record: AgentWorktreeRecord, commit: string): Promise<void> {
     if (commit === record.baseCommit || record.automation?.pendingDeliveryCommit === commit) return
     const status = record.automation
     const current = status?.pendingDeliveryCommit ?? status?.deliveryCommit
@@ -185,8 +207,9 @@ export class SessionWorktreeAutomation {
   }
 
   private start(record: AgentWorktreeRecord, repositoryPath: string, commit?: string): Promise<void> {
+    const canonical = this.deliveryPins.get(record.id)?.record ?? record
     const running = {
-      record,
+      record: canonical,
       done: Promise.resolve(),
       accepting: Promise.resolve(),
       queued: undefined as string | undefined,
@@ -195,13 +218,13 @@ export class SessionWorktreeAutomation {
     running.done = (async () => {
       try {
         if (commit) {
-          await this.pinDelivery(record, commit)
-          const selected = record.automation?.pendingDeliveryCommit
-            ?? record.automation?.deliveryCommit
+          await this.pinDelivery(canonical, commit)
+          const selected = canonical.automation?.pendingDeliveryCommit
+            ?? canonical.automation?.deliveryCommit
             ?? commit
-          await this.runPinned(record, repositoryPath, selected)
+          await this.runPinned(canonical, repositoryPath, selected)
         }
-        else await this.resumePinned(record, repositoryPath)
+        else await this.resumePinned(canonical, repositoryPath)
         while (true) {
           const accepting = running.accepting
           await accepting
@@ -209,7 +232,7 @@ export class SessionWorktreeAutomation {
           const next = running.queued
           if (!next) break
           running.queued = undefined
-          await this.runPinned(record, repositoryPath, next)
+          await this.runPinned(canonical, repositoryPath, next)
         }
       } finally {
         this.active.delete(record.id)
@@ -405,7 +428,7 @@ export class SessionWorktreeAutomation {
       const startResolver = this.options.startResolver
       const result = await integrateSessionWorktrees({
         repositoryPath, targetBranch, integrationId: randomUUID(), managedRoot, deliveries: [delivery],
-        verify: (cwd) => verifySnapshot(cwd, repositoryPath, record.baseCommit, verify),
+        verify: (cwd) => verifySnapshot(cwd, repositoryPath, record.baseCommit, verify, this.options.scratchRoot),
         resolveConflict: startResolver ? (path, files, delivery) => startResolver(record, path, files, delivery) : undefined,
         hooks,
       })
@@ -437,7 +460,7 @@ export class SessionWorktreeAutomation {
       includedCommits: [deliveryCommit],
       expectedCommit: retained.integrationCommit,
       verifiedCommit: retained.verifiedCommit,
-      verify: (cwd) => verifySnapshot(cwd, repositoryPath, record.baseCommit, verify),
+      verify: (cwd) => verifySnapshot(cwd, repositoryPath, record.baseCommit, verify, this.options.scratchRoot),
       hooks: this.hooks(record, deliveryCommit),
     })
   }

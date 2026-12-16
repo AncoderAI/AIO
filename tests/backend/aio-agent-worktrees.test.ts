@@ -62,6 +62,32 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it.each(['ignored-file', 'commit'] as const)('preserves %s created during failed project registration', async mutation => {
+    const { root, cwd } = await repository()
+    await writeFile(join(cwd, '.gitignore'), '*.local\n')
+    await git(cwd, 'add', '.gitignore')
+    await git(cwd, 'commit', '-qm', 'ignore local files')
+    let target = ''
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async directory => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async directory => {
+        target = directory
+        const name = mutation === 'ignored-file' ? 'settings.local' : 'registered.txt'
+        await writeFile(join(directory, name), 'keep\n')
+        if (mutation === 'commit') {
+          await git(directory, 'add', name)
+          await git(directory, 'commit', '-qm', 'registration side effect')
+        }
+        throw new Error('registration failed')
+      },
+      status,
+    })
+    await expect(manager.create(cwd, { kind: 'headless', agent: 'codex' })).rejects.toThrow('registration failed')
+    expect(await readFile(join(target, mutation === 'ignored-file' ? 'settings.local' : 'registered.txt'), 'utf8')).toBe('keep\n')
+    expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout.replaceAll('\\', '/')).toContain(target.replaceAll('\\', '/'))
+  }, 30_000)
+
   it('keeps ignored local files during release and deferred close', async () => {
     const { root, cwd } = await repository()
     await writeFile(join(cwd, '.gitignore'), '*.local\n')
@@ -321,6 +347,33 @@ describe('AgentWorktreeManager', () => {
     await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
     expect((await git(cwd, 'rev-parse', record.branch)).stdout.trim()).toBe(record.baseCommit)
     expect(await manager.findByProjectId(record.projectId)).toMatchObject({ released: true })
+  }, 30_000)
+
+  it('preserves files created by failed restore registration', async () => {
+    const { root, cwd } = await repository()
+    await writeFile(join(cwd, '.gitignore'), '*.local\n')
+    await git(cwd, 'add', '.gitignore')
+    await git(cwd, 'commit', '-qm', 'ignore local files')
+    let fail = false
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async directory => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async directory => {
+        if (fail) {
+          await writeFile(join(directory, 'restore.local'), 'keep\n')
+          throw new Error('restore registration failed')
+        }
+        return { id: directory, path: directory, folders: [directory], primaryFolder: directory,
+          name: 'Worktree', harness: 'omp', pinned: false, createdAt: '', lastOpenedAt: '', sessionCount: 0 }
+      },
+      status,
+    })
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    expect(await manager.release(record, cwd)).toBe(true)
+    fail = true
+    await expect(manager.restore(record, cwd)).rejects.toThrow('restore registration failed')
+    expect(await readFile(join(record.cwd, 'restore.local'), 'utf8')).toBe('keep\n')
+    expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout.replaceAll('\\', '/')).toContain(record.cwd.replaceAll('\\', '/'))
   }, 30_000)
 
   it('restores a worktree recorded as ready after its directory vanished', async () => {
@@ -653,6 +706,31 @@ async function readFileAt(cwd: string): Promise<string> {
 }
 
 describe('AgentWorktreeManager recovery', () => {
+  it('preserves files created by failed recovery registration', async () => {
+    const { root, cwd } = await repository()
+    await writeFile(join(cwd, '.gitignore'), '*.local\n')
+    await git(cwd, 'add', '.gitignore')
+    await git(cwd, 'commit', '-qm', 'ignore local files')
+    const original = await managerFor(root).create(cwd, { kind: 'headless', agent: 'codex' })
+    await git(cwd, 'worktree', 'remove', '--force', original.cwd)
+    const manager = new AgentWorktreeManager({
+      statePath: join(root, 'recovery-profile', 'agent-worktrees-v1.json'),
+      authorizeOwner: async directory => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
+      registerProject: async directory => {
+        await writeFile(join(directory, 'recovery.local'), 'keep\n')
+        throw new Error('recovery registration failed')
+      },
+      status,
+    })
+    await expect(manager.recover({
+      id: original.id, projectId: original.projectId, ownerProjectId: original.ownerProjectId,
+      cwd: original.cwd, repositoryPath: cwd, branch: original.branch,
+      agent: original.agent, baseCommit: original.baseCommit, targetBranch: original.targetBranch,
+    })).rejects.toThrow('recovery registration failed')
+    expect(await readFile(join(original.cwd, 'recovery.local'), 'utf8')).toBe('keep\n')
+    expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout.replaceAll('\\', '/')).toContain(original.cwd.replaceAll('\\', '/'))
+  }, 30_000)
+
   it('recreates a disposed worktree from its recorded base commit', async () => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)

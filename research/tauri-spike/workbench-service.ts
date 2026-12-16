@@ -58,6 +58,7 @@ import { OmpTerminalModelSwitch } from './omp-terminal-model-switch'
 import { runOmpQueueTask } from './cli-plugins/omp/queue-runner'
 import { AgentWorktreeManager, isAgentWorktreeInput } from './agent-worktrees'
 import { SessionWorktreeAutomation } from './session-worktree-automation'
+import { recoverVerificationScratch } from './verification-scratch'
 import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 import { systemProxyEnvironment } from './system-proxy'
@@ -1589,7 +1590,11 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const ownerRepository = (record: import('../../src/types/api').AgentWorktreeRecord): string | undefined => (
     context.store.getProjects().find((project) => project.id === record.ownerProjectId)?.primaryFolder
   )
+  const scratchRoot = join(appDataPath, 'delivery-checks')
+  void recoverVerificationScratch(scratchRoot)
+    .catch(error => diagnostic(`[workbench-service] verification cleanup: ${errorMessage(error)}`))
   const worktreeAutomation = new SessionWorktreeAutomation({
+    scratchRoot,
     update: (record, status) => agentWorktrees.updateAutomation(record.id, status),
     startResolver: async (record, path, files, delivery) => {
       const existed = context.store.getProjects().some((project) => resolve(project.primaryFolder) === resolve(path))

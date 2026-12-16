@@ -12,7 +12,7 @@ import type {
   GitDiff,
   ProjectRecord,
 } from '../../src/types/api'
-import { attachGitWorktree, createGitWorktree, listGitWorktrees } from '../../electron/main/git'
+import { attachGitWorktree, createGitWorktree, listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
 import { errorMessage, isRecord } from '../../electron/main/validation'
 import { runProcess } from '../../electron/main/process-utils'
 import { projectWorktreeDirectory } from './project-worktree-directory'
@@ -27,6 +27,30 @@ interface StoredAgentWorktreeRecord extends AgentWorktreeRecord {
   trash?: { trashedAt: string; tab: AgentWorktreeTrashTab }
   /** Commit verified as safe to discard before a potentially partial Git removal. */
   disposeCommit?: string
+}
+
+async function rollbackCreatedWorktree(
+  repositoryPath: string,
+  cwd: string,
+  branch: string,
+  expectedHead: string,
+  removeBranch: boolean,
+): Promise<boolean> {
+  const options = { timeoutMs: 30_000, maxBytes: 4 * 1024 * 1024 }
+  const linked = (await listGitWorktrees(repositoryPath)).find(tree => relative(tree.path, cwd) === '')
+  if (!linked || linked.branch !== branch || linked.head !== expectedHead || await hasProtectedIndexEntries(cwd)) return false
+  const status = await runWorktreeGit(cwd, [
+    'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
+  ], options)
+  if (status.code !== 0 || status.timedOut || status.outputExceeded || status.stdout) return false
+  const current = (await listGitWorktrees(repositoryPath)).find(tree => relative(tree.path, cwd) === '')
+  if (!current || current.branch !== branch || current.head !== expectedHead || await hasProtectedIndexEntries(cwd)) return false
+  const removed = await runWorktreeGit(repositoryPath, ['worktree', 'remove', '--', cwd], options)
+  if (removed.code !== 0 || removed.timedOut || removed.outputExceeded) return false
+  if (removeBranch) {
+    await runWorktreeGit(repositoryPath, ['update-ref', '-d', `refs/heads/${branch}`, expectedHead], options)
+  }
+  return true
 }
 
 interface AgentWorktreeManagerOptions {
@@ -228,12 +252,7 @@ export class AgentWorktreeManager {
     try {
       project = await this.options.registerProject(target)
     } catch (error) {
-      if (!await hasProtectedIndexEntries(target)) {
-        const removed = await runProcess('git', ['worktree', 'remove', '--force', '--', target], { cwd: current.path, timeoutMs: 60_000, maxBytes: 512 * 1024 }).catch(() => undefined)
-        if (removed?.code === 0 && !removed.timedOut) {
-          await runProcess('git', ['branch', '-D', '--', branch], { cwd: current.path, timeoutMs: 15_000, maxBytes: 512 * 1024 }).catch(() => undefined)
-        }
-      }
+      await rollbackCreatedWorktree(current.path, target, branch, current.head, true).catch(() => false)
       throw error
     }
     const now = new Date().toISOString()
@@ -319,9 +338,7 @@ export class AgentWorktreeManager {
       const project = await this.options.registerProject(stored.cwd, stored.projectId)
       if (project.id !== stored.projectId) throw new Error('The session worktree project was recreated with a different identity')
     } catch (error) {
-      if (missing && !await hasProtectedIndexEntries(stored.cwd)) {
-        await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', stored.cwd], { ...options, cwd: repositoryPath }).catch(() => undefined)
-      }
+      if (missing) await rollbackCreatedWorktree(repositoryPath, stored.cwd, stored.branch, stored.baseCommit, false).catch(() => false)
       throw error
     }
     stored.released = false
@@ -378,12 +395,8 @@ export class AgentWorktreeManager {
         const project = await this.options.registerProject(cwd, input.projectId)
         if (project.id !== input.projectId) throw new Error('The session worktree project was recreated with a different identity')
       } catch (error) {
-        if (!await hasProtectedIndexEntries(cwd)) {
-          const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', cwd], { ...options, cwd: input.repositoryPath }).catch(() => undefined)
-          if (!existingBranch && removed?.code === 0 && !removed.timedOut) {
-            await runProcess('git', ['branch', '-D', '--', input.branch], { ...options, cwd: input.repositoryPath }).catch(() => undefined)
-          }
-        }
+        const expectedHead = existingBranch ?? baseCommit
+        await rollbackCreatedWorktree(input.repositoryPath, cwd, input.branch, expectedHead, !existingBranch).catch(() => false)
         throw error
       }
       const now = new Date().toISOString()

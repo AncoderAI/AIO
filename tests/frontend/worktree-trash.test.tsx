@@ -175,14 +175,15 @@ it('lists historical integrations separately and releases only the selected fold
   }
 })
 
-it('removes a released row and warns when branch verification is inconclusive', async () => {
+it.each([false, true])('reports an unverified release even if refresh fails (%s)', async refreshFails => {
   const historical: UnassignedIntegration = {
     ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-two',
     branch: 'aio/integration/integration-two', head: 'b'.repeat(40),
   }
   const scan = vi.fn()
     .mockResolvedValueOnce([historical])
-    .mockResolvedValueOnce([])
+  if (refreshFails) scan.mockRejectedValueOnce(new Error('Refresh failed'))
+  else scan.mockResolvedValueOnce([])
   const previous = Object.getOwnPropertyDescriptor(window, 'prime')
   Object.defineProperty(window, 'prime', { configurable: true, value: { projects: {
     listTrashedAgentWorktrees: async () => [],
@@ -198,6 +199,7 @@ it('removes a released row and warns when branch verification is inconclusive', 
     expect(scan).toHaveBeenCalledTimes(2)
     expect(node.textContent).not.toContain(historical.branch)
     expect(node.querySelector('[role="alert"]')?.textContent).toContain('folder was released')
+    if (refreshFails) expect(node.querySelector('[role="alert"]')?.textContent).toContain('Refresh failed')
     expect(node.querySelector('[role="alert"]')?.textContent).not.toContain('was kept')
   } finally {
     await act(async () => root.unmount())

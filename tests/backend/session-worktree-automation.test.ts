@@ -175,6 +175,48 @@ describe('automatic session delivery', () => {
     }
   }, 30_000)
 
+  it('serializes production pre-pins and publishes from the authoritative record', async () => {
+    const record = session('concurrent-pre-pin')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'one')
+      const firstCommit = await new SessionWorktreeAutomation({ update: async () => undefined }).snapshot(record)
+      record.automation = { phase: 'integrating', deliveryCommit: firstCommit }
+      await writeFile(join(record.cwd, 'second.txt'), 'two')
+      const secondCommit = await new SessionWorktreeAutomation({ update: async () => undefined }).snapshot(record)
+      const original = { ...record, automation: { ...record.automation } }
+      let release!: () => void
+      const held = new Promise<void>((resolve) => { release = resolve })
+      let started!: () => void
+      const writing = new Promise<void>((resolve) => { started = resolve })
+      const persisted: AgentWorktreeAutomationStatus[] = []
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => {
+          persisted.push({ ...status })
+          if (status.pendingDeliveryCommit === secondCommit && persisted.length === 1) {
+            started()
+            await held
+          }
+        },
+        verify: async () => undefined,
+      })
+
+      const newer = automation.pinDelivery({ ...original, automation: { ...original.automation } }, secondCommit)
+      await writing
+      const stale = automation.pinDelivery({ ...original, automation: { ...original.automation } }, firstCommit)
+      release()
+      await Promise.all([newer, stale])
+
+      expect(persisted).toHaveLength(1)
+      expect(persisted[0]).toMatchObject({ deliveryCommit: firstCommit, pendingDeliveryCommit: secondCommit })
+      await automation.publish(original, repo, firstCommit)
+      expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('two')
+      expect(persisted.at(-1)).toMatchObject({ phase: 'merged', deliveryCommit: secondCommit })
+      expect(persisted.at(-1)?.pendingDeliveryCommit).toBeUndefined()
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
   it('reuses a verified integration after the target becomes clean and skips re-verification', async () => {
     const record = session('retained')
     try {
@@ -481,6 +523,24 @@ describe('automatic session delivery', () => {
       expect(existsSync(integrationPath)).toBe(false)
     } finally { await dispose(record) }
   }, 30_000)
+
+  it.each(['assume-unchanged', 'skip-worktree'])('rejects verifier changes hidden with %s', async flag => {
+    const record = session('hidden-check')
+    try {
+      await writeFile(join(record.cwd, 'base.txt'), 'delivery')
+      const automation = new SessionWorktreeAutomation({
+        update: async () => undefined,
+        verify: async cwd => {
+          git(cwd, 'update-index', `--${flag}`, 'base.txt')
+          await writeFile(join(cwd, 'base.txt'), 'different data')
+        },
+      })
+      await automation.deliver(record, repo)
+      expect(record.automation?.phase).toBe('blocked')
+      expect(record.automation?.reason).toContain('Verification modified')
+      expect(git(repo, 'rev-parse', 'HEAD')).toBe(base)
+    } finally { await dispose(record) }
+  }, 60_000)
 
   it('isolates generated caches across deliveries and cleans verification failures', async () => {
     await writeFile(join(repo, '.gitignore'), '*.cache\n')

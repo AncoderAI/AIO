@@ -315,6 +315,50 @@ describe('session worktree automatic integration', () => {
     expect(readFileSync(join(current.repositoryPath, 'local.txt'), 'utf8')).toBe('uncommitted\n')
   }, 30_000)
 
+  it('does not overwrite an ignored target file with a delivered tracked file', async () => {
+    const current = fixture()
+    writeFileSync(join(current.repositoryPath, '.gitignore'), 'settings.local\n')
+    git(current.repositoryPath, 'add', '.gitignore')
+    git(current.repositoryPath, 'commit', '-qm', 'ignore local settings')
+    current.baseline = git(current.repositoryPath, 'rev-parse', 'HEAD')
+    writeFileSync(join(current.repositoryPath, 'settings.local'), 'owner local settings\n')
+    const candidate = delivery(current.root, current.repositoryPath, 'ignored-target', (path) => {
+      writeFileSync(join(path, 'settings.local'), 'delivered settings\n')
+      git(path, 'add', '-f', 'settings.local')
+    })
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'ignored-target',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => undefined,
+    })
+    expect(result).toMatchObject({ status: 'target_dirty' })
+    expect(readFileSync(join(current.repositoryPath, 'settings.local'), 'utf8')).toBe('owner local settings\n')
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+  }, 30_000)
+
+  it.each(['assume-unchanged', 'skip-worktree'])('does not touch target edits hidden by %s', async flag => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, `hidden-target-${flag}`, (path) => {
+      writeFileSync(join(path, 'candidate.txt'), 'candidate\n')
+    })
+    git(current.repositoryPath, 'update-index', `--${flag}`, 'shared.txt')
+    writeFileSync(join(current.repositoryPath, 'shared.txt'), 'owner local edit\n')
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: flag === 'assume-unchanged' ? 'hidden-assume-target' : 'hidden-skip-target',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => undefined,
+    })
+    expect(result).toMatchObject({ status: 'target_dirty' })
+    expect(readFileSync(join(current.repositoryPath, 'shared.txt'), 'utf8')).toBe('owner local edit\n')
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+  }, 30_000)
+
   it('serializes integrations for the same target branch', async () => {
     const current = fixture()
     const candidate = delivery(current.root, current.repositoryPath, 'serialized', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
