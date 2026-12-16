@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SessionWorktreeAutomation } from '../../research/tauri-spike/session-worktree-automation'
@@ -63,8 +63,7 @@ describe('automatic session delivery', () => {
       })
       await Promise.all([automation.deliver(one, repo), automation.deliver(two, repo)])
       expect(states.get('one')).toEqual(expect.objectContaining({ phase: 'merged' }))
-      expect(existsSync(states.get('one')!.integrationPath!)).toBe(false)
-      expect(dirname(states.get('one')!.integrationPath!)).toBe(repo + '.worktrees')
+      expect(states.get('one')!.integrationPath).toBeUndefined()
       expect(states.get('two')).toEqual(expect.objectContaining({ phase: 'merged' }))
       expect(await readFile(join(repo, 'first.txt'), 'utf8')).toBe('one')
       expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('two')
@@ -93,10 +92,16 @@ describe('automatic session delivery', () => {
       const first = automation.deliver(record, repo)
       await verifying
       await writeFile(join(record.cwd, 'second.txt'), 'two')
-      const second = automation.deliver(record, repo)
+      const commit = await automation.snapshot(record)
+      let acknowledged = false
+      const second = automation.publish({ ...record }, repo, commit).then(() => { acknowledged = true })
+      await Promise.resolve()
+      expect(record.automation?.pendingDeliveryCommit).toBe(commit)
+      expect(acknowledged).toBe(false)
       release()
       await Promise.all([first, second])
       expect(runs).toBe(2)
+      expect(record.automation?.pendingDeliveryCommit).toBeUndefined()
       expect(await readFile(join(repo, 'first.txt'), 'utf8')).toBe('one')
       expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('two')
     } finally {
@@ -362,5 +367,80 @@ describe('automatic session delivery', () => {
     } finally {
       await dispose(record)
     }
+  }, 30_000)
+
+  it('persists a newer pinned delivery and publishes it after restart', async () => {
+    const record = session('pending-restart')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'first')
+      const first = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify: async () => { throw new Error('retry later') },
+      })
+      await first.deliver(record, repo)
+      const retainedPath = record.automation?.integrationPath
+      if (!retainedPath) throw new Error('Expected retained integration')
+      await writeFile(join(record.cwd, 'second.txt'), 'second')
+      const pending = await first.snapshot(record)
+      await first.pinDelivery(record, pending)
+      expect(record.automation?.pendingDeliveryCommit).toBe(pending)
+
+      await new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status }, verify: async () => undefined,
+      }).resume(record, repo)
+
+      expect(record.automation).toMatchObject({ phase: 'merged', deliveryCommit: pending })
+      expect(record.automation?.pendingDeliveryCommit).toBeUndefined()
+      expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('second')
+      expect(existsSync(retainedPath)).toBe(false)
+    } finally { await dispose(record) }
+  }, 30_000)
+
+  it('recovers an integration interrupted immediately after worktree creation', async () => {
+    const record = session('creation-restart')
+    try {
+      await writeFile(join(record.cwd, 'result.txt'), 'result')
+      const deliveryCommit = await new SessionWorktreeAutomation({ update: async () => undefined }).snapshot(record)
+      const id = '11111111-1111-4111-8111-111111111111'
+      const integrationPath = join(`${repo}.worktrees`, id)
+      const integrationBranch = `aio/integration/${id}`
+      git(repo, 'worktree', 'add', '-b', integrationBranch, integrationPath, base)
+      record.automation = { phase: 'integrating', deliveryCommit, integrationPath, integrationBranch, baselineCommit: base }
+      await new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status }, verify: async () => undefined,
+      }).resume(record, repo)
+      expect(record.automation).toMatchObject({ phase: 'merged', deliveryCommit })
+      expect(await readFile(join(repo, 'result.txt'), 'utf8')).toBe('result')
+      expect(existsSync(integrationPath)).toBe(false)
+    } finally { await dispose(record) }
+  }, 30_000)
+
+  it('keeps failed cleanup records across restart and still publishes newer work', async () => {
+    await writeFile(join(repo, '.gitignore'), '*.cache\n')
+    git(repo, 'add', '.gitignore')
+    git(repo, 'commit', '-m', 'ignore cache')
+    base = git(repo, 'rev-parse', 'HEAD')
+    const record = session('cleanup-restart')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'first')
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify: async (cwd) => { await writeFile(join(cwd, 'build.cache'), 'keep') },
+      })
+      await automation.deliver(record, repo)
+      const retained = record.automation?.retainedIntegrations?.[0]
+      if (!retained) throw new Error('Expected retained cleanup record')
+      expect(existsSync(join(retained.integrationPath, 'build.cache'))).toBe(true)
+      await writeFile(join(record.cwd, 'second.txt'), 'second')
+      const pending = await automation.snapshot(record)
+      await automation.pinDelivery(record, pending)
+      await new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status }, verify: async () => undefined,
+      }).resume(record, repo)
+      expect(record.automation).toMatchObject({ phase: 'merged', deliveryCommit: pending })
+      expect(record.automation?.retainedIntegrations).toEqual(expect.arrayContaining([retained]))
+      expect(existsSync(join(retained.integrationPath, 'build.cache'))).toBe(true)
+      expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('second')
+    } finally { await dispose(record) }
   }, 30_000)
 })

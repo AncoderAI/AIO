@@ -451,6 +451,14 @@ export interface AgentWorktreeAutomationStatus {
   reason?: string
   conflictedPaths?: string[]
   retryWhenClean?: boolean
+  /** Newest completed session commit waiting to be published after a retained integration settles. */
+  pendingDeliveryCommit?: string
+  /** Integration worktrees that could not be removed and must remain tracked across restarts. */
+  retainedIntegrations?: Array<{
+    integrationPath: string
+    integrationBranch: string
+    integrationCommit: string
+  }>
 }
 
 export interface AgentWorktreeCreateOptions {

@@ -35,22 +35,27 @@ async function npmCommand(): Promise<string[]> {
   throw new Error('npm is unavailable on PATH for project verification')
 }
 
-export async function verifyProject(cwd: string, repo: string, baseCommit: string): Promise<void> {
+export async function verifyProject(cwd: string, repo: string, _sessionBase: string): Promise<void> {
+  // The first parent of the integration merge is the target tip at delivery time.
+  const baseCommit = await git(cwd, ['rev-parse', 'HEAD^1'])
   if (!await git(repo, ['ls-tree', '--name-only', baseCommit, '--', 'package.json'])) {
     // Check only the changes introduced by this merge against the target tip.
     await git(cwd, ['diff', '--check', 'HEAD^1', 'HEAD', '--'])
     const markers = ['Cargo.toml', 'go.mod', 'pyproject.toml', 'pytest.ini', 'tox.ini', 'Makefile', 'makefile']
     const original = await git(repo, ['ls-tree', '--name-only', baseCommit, '--', ...markers])
+    const current = await git(cwd, ['ls-tree', '--name-only', 'HEAD', '--', ...markers, 'package.json'])
+    if (original !== current) throw new Error('Project verification configuration changed. Review the integration before merging.')
     if (!original) return
     const detected = await detectVerifyCommand(cwd)
-    // Match the original tracked project before running a command from the merged tree.
-    const expected = await detectVerifyCommand(repo)
-    if (!detected && !expected && original.split('\n').every(name => name.toLowerCase() === 'makefile')) {
+    // The owner checkout may be on a different branch when resuming after restart.
+    const files = original.split('\n')
+    const source = files.includes('Cargo.toml') ? 'cargo' : files.includes('go.mod') ? 'go'
+      : files.some(name => name.toLowerCase() !== 'makefile') ? 'python' : 'make'
+    if (!detected && source === 'make') {
       await git(cwd, ['diff', '--exit-code', baseCommit, 'HEAD', '--', 'Makefile', 'makefile'])
       return
     }
-    if (!detected || detected.source === 'package.json' || detected.command !== expected?.command
-      || original !== await git(cwd, ['ls-tree', '--name-only', 'HEAD', '--', ...markers])) {
+    if (!detected || detected.source !== source) {
       throw new Error('Project verification configuration changed. Review the integration before merging.')
     }
     if (detected.source === 'make') {
@@ -81,9 +86,8 @@ export async function verifyProject(cwd: string, repo: string, baseCommit: strin
 }
 
 export class SessionWorktreeAutomation {
-  private readonly active = new Set<string>()
+  private readonly active = new Map<string, { record: AgentWorktreeRecord; done: Promise<void>; queued?: string }>()
   private readonly targets = new Map<string, Promise<void>>()
-  private readonly queued = new Map<string, { record: AgentWorktreeRecord; repositoryPath: string; commit: string }>()
 
   constructor(private readonly options: AutomationOptions) {}
 
@@ -100,12 +104,16 @@ export class SessionWorktreeAutomation {
     return git(record.cwd, ['rev-parse', 'HEAD'])
   }
 
-  async pinDelivery(record: AgentWorktreeRecord, commit: string): Promise<void> {
-    if (commit === record.baseCommit || record.automation?.deliveryCommit === commit) return
-    // A retained integration describes an older delivery and must remain paired
-    // with that commit until publish can safely inspect and replace it.
-    if (record.automation?.integrationPath || record.automation?.integrationBranch) return
-    await this.update(record, { phase: 'queued', deliveryCommit: commit })
+  async pinDelivery(input: AgentWorktreeRecord, commit: string): Promise<void> {
+    const record = this.active.get(input.id)?.record ?? input
+    if (commit === record.baseCommit || record.automation?.deliveryCommit === commit
+      || record.automation?.pendingDeliveryCommit === commit) return
+    const status = record.automation
+    if (status && (status.phase === 'integrating' || status.integrationPath || status.integrationBranch || status.phase === 'merged')) {
+      await this.update(record, { phase: status.phase, deliveryCommit: status.deliveryCommit, pendingDeliveryCommit: commit })
+      return
+    }
+    await this.update(record, { phase: 'queued', deliveryCommit: commit, pendingDeliveryCommit: undefined })
   }
 
   async deliver(record: AgentWorktreeRecord, repositoryPath: string): Promise<void> {
@@ -117,33 +125,57 @@ export class SessionWorktreeAutomation {
   }
 
   async publish(record: AgentWorktreeRecord, repositoryPath: string, commit: string): Promise<void> {
-    if (this.active.has(record.id)) {
-      // Commits on a session branch are cumulative, so only the newest queued delivery matters.
-      this.queued.set(record.id, { record, repositoryPath, commit })
-      return
-    }
-    this.active.add(record.id)
-    try {
-      let delivery: { record: AgentWorktreeRecord; repositoryPath: string; commit: string } | undefined = { record, repositoryPath, commit }
-      while (delivery) {
-        await this.runPinned(delivery.record, delivery.repositoryPath, delivery.commit)
-        delivery = this.queued.get(record.id)
-        this.queued.delete(record.id)
-      }
-    } finally {
-      this.active.delete(record.id)
-      this.queued.delete(record.id)
-    }
+    const running = this.active.get(record.id)
+    if (!running) return this.start(record, repositoryPath, commit)
+    // A session's commits are cumulative. Keep the newest one on the same
+    // record as the active delivery, even when the caller has a stale copy.
+    running.queued = commit
+    await this.pinDelivery(running.record, commit)
+    await running.done
   }
 
   async resume(record: AgentWorktreeRecord, repositoryPath: string): Promise<void> {
+    if (!this.active.has(record.id)) await this.start(record, repositoryPath)
+  }
+
+  private start(record: AgentWorktreeRecord, repositoryPath: string, commit?: string): Promise<void> {
+    const running = { record, done: Promise.resolve(), queued: undefined as string | undefined }
+    this.active.set(record.id, running)
+    running.done = (async () => {
+      try {
+        if (commit) await this.runPinned(record, repositoryPath, commit)
+        else await this.resumePinned(record, repositoryPath)
+        while (running.queued) {
+          const next = running.queued
+          running.queued = undefined
+          await this.runPinned(record, repositoryPath, next)
+        }
+      } finally {
+        this.active.delete(record.id)
+      }
+    })()
+    return running.done
+  }
+
+  private async resumePinned(record: AgentWorktreeRecord, repositoryPath: string): Promise<void> {
+    await this.cleanupRetained(record, repositoryPath)
     const status = record.automation
-    if (!status || this.active.has(record.id)) return
+    if (!status) return
+    if (status.pendingDeliveryCommit) {
+      await this.runPinned(record, repositoryPath, status.pendingDeliveryCommit)
+      return
+    }
+    if (status.phase === 'merged') {
+      await this.cleanupActiveIntegration(record, repositoryPath)
+      const pending = record.automation?.pendingDeliveryCommit
+      if (pending) await this.runPinned(record, repositoryPath, pending)
+      return
+    }
     if (status.phase === 'blocked' && status.retryWhenClean && record.targetBranch) {
       const target = (await listGitWorktrees(repositoryPath)).find((candidate) => candidate.branch === record.targetBranch)
       if (target && await git(target.path, ['status', '--porcelain=v1', '--untracked-files=all'])) return
     } else if (status.phase !== 'queued' && status.phase !== 'integrating') return
-    await this.publish(record, repositoryPath, status.deliveryCommit)
+    await this.runPinned(record, repositoryPath, status.deliveryCommit)
   }
 
   private async update(record: AgentWorktreeRecord, patch: Partial<AgentWorktreeAutomationStatus> & {
@@ -159,17 +191,23 @@ export class SessionWorktreeAutomation {
     try {
       if (deliveryCommit === record.baseCommit) return
       const status = record.automation
-      if (status?.phase === 'merged' && status.deliveryCommit === deliveryCommit) return
+      if (status?.phase === 'merged' && status.deliveryCommit === deliveryCommit && !status.pendingDeliveryCommit) {
+        await this.cleanupActiveIntegration(record, repositoryPath)
+        return
+      }
       if (!record.targetBranch) throw new Error('The project was opened on a detached HEAD and has no target branch')
       if (status?.deliveryCommit !== deliveryCommit || !status
         || !(status.phase === 'queued' || status.phase === 'integrating' || (status.phase === 'blocked' && status.retryWhenClean))) {
         if (status?.deliveryCommit !== deliveryCommit && status?.integrationBranch && status.integrationPath) {
-          if (status.phase !== 'merged' && (!status.integrationCommit || !await this.discardIntegration(
-            repositoryPath, status.integrationPath, status.integrationBranch, status.integrationCommit,
-          ))) throw new Error('The previous integration contains changes and was retained for recovery')
+          const expectedCommit = status.integrationCommit ?? status.baselineCommit
+          const discarded = expectedCommit ? await this.discardIntegration(
+            repositoryPath, status.integrationPath, status.integrationBranch, expectedCommit,
+          ) : false
+          if (!discarded) throw new Error('The previous integration contains changes and was preserved for recovery')
         }
         await this.update(record, {
           phase: 'queued', deliveryCommit,
+          pendingDeliveryCommit: record.automation?.pendingDeliveryCommit === deliveryCommit ? undefined : record.automation?.pendingDeliveryCommit,
           ...(status?.deliveryCommit !== deliveryCommit ? {
             integrationBranch: undefined,
             integrationPath: undefined,
@@ -190,6 +228,8 @@ export class SessionWorktreeAutomation {
         phase: 'blocked',
         // Never associate a retained worktree with a newer, unprocessed delivery.
         deliveryCommit: record.automation?.integrationPath ? record.automation.deliveryCommit : deliveryCommit,
+        pendingDeliveryCommit: record.automation?.integrationPath && record.automation.deliveryCommit !== deliveryCommit
+          ? deliveryCommit : record.automation?.pendingDeliveryCommit,
         reason: (error instanceof Error ? error.message : String(error)).slice(0, 500),
       })
     }
@@ -197,6 +237,16 @@ export class SessionWorktreeAutomation {
 
   private hooks(record: AgentWorktreeRecord, deliveryCommit: string): SessionIntegrationHooks {
     return {
+      allocated: async (integration) => {
+        await this.update(record, {
+          phase: 'integrating', deliveryCommit,
+          integrationBranch: integration.integrationBranch,
+          integrationPath: integration.integrationPath,
+          baselineCommit: integration.baselineCommit,
+          integrationCommit: undefined,
+          verifiedCommit: undefined,
+        })
+      },
       prepared: async (integration) => {
         await this.update(record, {
           phase: 'integrating', deliveryCommit,
@@ -208,6 +258,8 @@ export class SessionWorktreeAutomation {
           reason: undefined,
           conflictedPaths: undefined,
           retryWhenClean: undefined,
+          pendingDeliveryCommit: record.automation?.pendingDeliveryCommit === deliveryCommit
+            ? undefined : record.automation?.pendingDeliveryCommit,
         })
       },
       verified: async (integratedCommit) => {
@@ -222,28 +274,42 @@ export class SessionWorktreeAutomation {
     })
     if (alreadyMerged.code === 0 && !alreadyMerged.timedOut && !alreadyMerged.outputExceeded) {
       const integratedCommit = await git(repositoryPath, ['rev-parse', `refs/heads/${targetBranch}`])
-      await this.update(record, { phase: 'merged', deliveryCommit, integratedCommit })
+      await this.cleanupActiveIntegration(record, repositoryPath)
+      await this.update(record, {
+        phase: 'merged', deliveryCommit, integratedCommit,
+        pendingDeliveryCommit: record.automation?.pendingDeliveryCommit === deliveryCommit ? undefined : record.automation?.pendingDeliveryCommit,
+      })
       return
     }
     const status = record.automation
     if (status?.deliveryCommit === deliveryCommit && status.integrationBranch && status.integrationPath && status.baselineCommit) {
-      if (!status.integrationCommit) throw new Error('The retained integration has no recorded commit and was preserved for recovery')
-      const retained = await this.resumeRetained(record, repositoryPath, targetBranch, deliveryCommit, {
-        integrationBranch: status.integrationBranch,
-        integrationPath: status.integrationPath,
-        baselineCommit: status.baselineCommit,
-        integrationCommit: status.integrationCommit,
-        verifiedCommit: status.verifiedCommit,
-      })
-      if (retained?.status === 'target_advanced') {
-        if (!status.integrationCommit || retained.integratedCommit !== status.integrationCommit
-          || !await this.discardIntegration(repositoryPath, retained.integrationPath, retained.integrationBranch, status.integrationCommit)) {
+      if (!status.integrationCommit) {
+        if (!await this.discardIntegration(repositoryPath, status.integrationPath, status.integrationBranch, status.baselineCommit)) {
+          throw new Error('Integration creation was interrupted and its worktree was preserved for recovery')
+        }
+        await this.update(record, {
+          phase: 'integrating', deliveryCommit,
+          integrationBranch: undefined, integrationPath: undefined, baselineCommit: undefined,
+          integrationCommit: undefined, verifiedCommit: undefined,
+        })
+      } else {
+        const retained = await this.resumeRetained(record, repositoryPath, targetBranch, deliveryCommit, {
+          integrationBranch: status.integrationBranch,
+          integrationPath: status.integrationPath,
+          baselineCommit: status.baselineCommit,
+          integrationCommit: status.integrationCommit,
+          verifiedCommit: status.verifiedCommit,
+        })
+        if (retained?.status === 'target_advanced') {
+          if (!status.integrationCommit || retained.integratedCommit !== status.integrationCommit
+            || !await this.discardIntegration(repositoryPath, retained.integrationPath, retained.integrationBranch, status.integrationCommit)) {
+            await this.settle(record, repositoryPath, retained, deliveryCommit)
+            return
+          }
+        } else if (retained) {
           await this.settle(record, repositoryPath, retained, deliveryCommit)
           return
         }
-      } else if (retained) {
-        await this.settle(record, repositoryPath, retained, deliveryCommit)
-        return
       }
     }
     await this.update(record, { phase: 'integrating', deliveryCommit })
@@ -304,17 +370,23 @@ export class SessionWorktreeAutomation {
 
   private async settle(record: AgentWorktreeRecord, repositoryPath: string, result: SessionIntegrationResult, deliveryCommit: string): Promise<void> {
     if (result.status === 'completed') {
+      const discarded = await this.discardIntegration(repositoryPath, result.integrationPath, result.integrationBranch, result.integratedCommit)
+      if (!discarded) await this.retainIntegration(record, {
+        integrationPath: result.integrationPath, integrationBranch: result.integrationBranch, integrationCommit: result.integratedCommit,
+      })
       await this.update(record, {
         phase: 'merged', deliveryCommit,
-        integrationBranch: result.integrationBranch,
-        integrationPath: result.integrationPath,
-        baselineCommit: result.baselineCommit,
+        integrationBranch: undefined,
+        integrationPath: undefined,
+        integrationCommit: undefined,
+        baselineCommit: undefined,
+        verifiedCommit: undefined,
         integratedCommit: result.integratedCommit,
         reason: undefined,
         conflictedPaths: undefined,
         retryWhenClean: undefined,
+        pendingDeliveryCommit: record.automation?.pendingDeliveryCommit === deliveryCommit ? undefined : record.automation?.pendingDeliveryCommit,
       })
-      await this.discardIntegration(repositoryPath, result.integrationPath, result.integrationBranch, result.integratedCommit)
       return
     }
     await this.update(record, {
@@ -336,5 +408,45 @@ export class SessionWorktreeAutomation {
       const managedRoot = await projectWorktreeDirectory(repositoryRoot)
       return discardSessionIntegration({ repositoryPath, managedRoot, integrationPath, integrationBranch, expectedCommit })
     })().catch(() => false)
+  }
+
+  private async retainIntegration(record: AgentWorktreeRecord, retained: NonNullable<AgentWorktreeAutomationStatus['retainedIntegrations']>[number]): Promise<void> {
+    const current = record.automation
+    if (!current) return
+    const retainedIntegrations = [...(current.retainedIntegrations ?? [])]
+    if (!retainedIntegrations.some((entry) => entry.integrationPath === retained.integrationPath)) retainedIntegrations.push(retained)
+    await this.update(record, { phase: current.phase, deliveryCommit: current.deliveryCommit, retainedIntegrations })
+  }
+
+  private async cleanupRetained(record: AgentWorktreeRecord, repositoryPath: string): Promise<void> {
+    const status = record.automation
+    if (!status?.retainedIntegrations?.length) return
+    const retainedIntegrations = []
+    for (const retained of status.retainedIntegrations) {
+      if (!await this.discardIntegration(repositoryPath, retained.integrationPath, retained.integrationBranch, retained.integrationCommit)) {
+        retainedIntegrations.push(retained)
+      }
+    }
+    await this.update(record, {
+      phase: status.phase, deliveryCommit: status.deliveryCommit,
+      retainedIntegrations: retainedIntegrations.length ? retainedIntegrations : undefined,
+    })
+  }
+
+  private async cleanupActiveIntegration(record: AgentWorktreeRecord, repositoryPath: string): Promise<void> {
+    const status = record.automation
+    if (!status?.integrationPath || !status.integrationBranch) return
+    const expectedCommit = status.integrationCommit ?? status.integratedCommit ?? status.baselineCommit
+    if (!expectedCommit) return
+    if (!await this.discardIntegration(repositoryPath, status.integrationPath, status.integrationBranch, expectedCommit)) {
+      await this.retainIntegration(record, {
+        integrationPath: status.integrationPath, integrationBranch: status.integrationBranch, integrationCommit: expectedCommit,
+      })
+    }
+    await this.update(record, {
+      phase: record.automation!.phase, deliveryCommit: record.automation!.deliveryCommit,
+      integrationPath: undefined, integrationBranch: undefined, integrationCommit: undefined,
+      baselineCommit: undefined, verifiedCommit: undefined,
+    })
   }
 }

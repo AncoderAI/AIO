@@ -448,7 +448,7 @@ describe('headless worktree process recovery', () => {
         expect((await service.request<{ id: string }[]>('projects:list')).map((entry) => entry.id)).toEqual([project.id])
       }, { timeout: 15_000, interval: 200 })
       await expect(stat(worktree.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
-      expect((await git(source, 'branch', '--list', worktree.branch)).stdout.trim()).toBe('')
+      expect((await git(source, 'rev-parse', worktree.branch)).stdout.trim()).toBe(worktree.baseCommit)
     } finally {
       await stopHolder()
       await service.close().catch(() => undefined)
@@ -475,10 +475,11 @@ describe('headless worktree process recovery', () => {
       await writeFile(join(runtime, 'grok-build-worker.cjs'), fakeGrokWorker)
     }
     const cwdLog = join(root, 'cwd.log')
-    const service = new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
+    const startService = () => new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
       stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       env: { ...process.env, AIO_TEST_CWD_FILE: cwdLog },
     }))
+    let service = startService()
     try {
       const project = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', source)
       const worktree = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', project.primaryFolder, {
@@ -494,12 +495,14 @@ describe('headless worktree process recovery', () => {
       expect(firstResult.text).toContain('STARTED')
       expect(firstResult.resume).toBeTruthy()
 
-      // This is the state the disposal sweep leaves behind: directory, branch,
-      // ledger record and project grant all removed while the persisted tab
-      // still carries the old project id and cwd.
+      // Closing releases the checkout while preserving its private branch and recovery metadata.
       expect(await service.request<boolean>('projects:discard-agent-worktree', project.primaryFolder, worktree.id)).toBe(true)
       await expect(stat(worktree.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
       expect(await service.request<AgentWorktreeRecord[]>('projects:list-agent-worktrees', source, false)).toEqual([])
+
+      await service.close()
+      await git(source, 'switch', '-c', 'different-target')
+      service = startService()
 
       // A history entry for a disposed worktree is stamped with the source
       // project id. Recovering under that id would duplicate the source
@@ -526,7 +529,7 @@ describe('headless worktree process recovery', () => {
         expect.objectContaining({
           id: worktree.id,
           projectId: worktree.projectId, ownerProjectId: project.id, cwd: worktree.cwd,
-          branch: worktree.branch, kind: 'headless', agent, role: 'bot', status: 'ready',
+          branch: worktree.branch, targetBranch: worktree.targetBranch, kind: 'headless', agent, role: 'bot', status: 'ready',
         }),
       ])
     } finally {

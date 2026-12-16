@@ -14,6 +14,11 @@ export interface SessionDelivery {
 }
 
 export interface SessionIntegrationHooks {
+  allocated?(integration: {
+    integrationBranch: string
+    integrationPath: string
+    baselineCommit: string
+  }): Promise<void>
   prepared?(integration: {
     integrationBranch: string
     integrationPath: string
@@ -266,8 +271,16 @@ export async function discardSessionIntegration(options: DiscardSessionIntegrati
   if (!isAbsolute(options.integrationPath)) return false
   const integrationPath = resolve(options.integrationPath)
   if (integrationPath !== managedIntegrationPath(options.managedRoot, integrationId)) return false
-  const entry = (await worktrees(root)).find((candidate) => candidate.path === integrationPath && candidate.branch === integrationBranch)
-  if (!entry) return false
+  const linked = await worktrees(root)
+  const entry = linked.find((candidate) => candidate.path === integrationPath && candidate.branch === integrationBranch)
+  if (!entry) {
+    const ref = await gitResult(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${integrationBranch}`])
+    const pathExists = await lstat(integrationPath).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return false
+      throw error
+    })
+    return !pathExists && ref.code === 1 && !ref.timedOut && !ref.outputExceeded
+  }
   if (await git(integrationPath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'], 'Integration worktree status inspection')) return false
   const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
   if (integratedCommit !== options.expectedCommit) return false
@@ -292,6 +305,7 @@ export async function integrateSessionWorktrees(options: SessionIntegrationOptio
     await validateBranch(root, integrationBranch)
     const integrationPath = managedIntegrationPath(options.managedRoot, integrationId)
     await ensureAbsent(integrationPath)
+    await options.hooks?.allocated?.({ integrationBranch, integrationPath, baselineCommit })
     await git(root, ['worktree', 'add', '-b', integrationBranch, '--', integrationPath, baselineCommit], 'Integration worktree creation')
     const includedCommits: string[] = []
     for (const delivery of deliveries) {

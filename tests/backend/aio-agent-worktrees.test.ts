@@ -59,6 +59,20 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it('keeps ignored local files during release and deferred close', async () => {
+    const { root, cwd } = await repository()
+    await writeFile(join(cwd, '.gitignore'), '*.local\n')
+    await git(cwd, 'add', '.gitignore')
+    await git(cwd, 'commit', '-qm', 'ignore local data')
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    const path = join(record.cwd, 'settings.local')
+    await writeFile(path, 'keep')
+    expect(await manager.release(record, cwd)).toBe(false)
+    expect(await manager.discardClean(cwd, record.id)).toBe(false)
+    expect(await readFile(path, 'utf8')).toBe('keep')
+  }, 30_000)
+
   it('remounts a released checkout when restoring its archived tab', async () => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)
@@ -148,6 +162,43 @@ describe('AgentWorktreeManager', () => {
     expect((await git(cwd, 'branch', '--list', record.branch, integration.branch)).stdout).toBe('')
   }, 30_000)
 
+  it('persists every retained integration and clears the archive only when all are clean', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'claude' })
+    const first = await retainedIntegration(cwd, '11111111-1111-4111-8111-111111111111')
+    const second = await retainedIntegration(cwd, '22222222-2222-4222-8222-222222222222')
+    await manager.updateAutomation(record.id, {
+      phase: 'merged', deliveryCommit: record.baseCommit, pendingDeliveryCommit: 'pending-commit',
+      retainedIntegrations: [
+        { integrationPath: first.path, integrationBranch: first.branch, integrationCommit: first.head },
+        { integrationPath: second.path, integrationBranch: second.branch, integrationCommit: second.head },
+      ],
+    })
+    await writeFile(join(second.path, 'keep.txt'), 'keep\n')
+    await manager.trash(cwd, record.id, {
+      id: 'closed-tab', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })
+    const [entry] = await manager.listTrash()
+    if (!entry) throw new Error('Archived session was not listed')
+
+    const restarted = managerFor(root)
+    const stored = await restarted.findByProjectId(record.projectId)
+    expect(stored?.automation).toMatchObject({ pendingDeliveryCommit: 'pending-commit' })
+    expect(stored?.automation?.retainedIntegrations).toHaveLength(2)
+    stored?.automation?.retainedIntegrations?.pop()
+    expect((await restarted.findByProjectId(record.projectId))?.automation?.retainedIntegrations).toHaveLength(2)
+    expect(await restarted.discardClean(cwd, record.id, undefined, entry.trashedAt)).toBe(false)
+    await expect(stat(first.path)).resolves.toBeDefined()
+    await expect(readFile(join(second.path, 'keep.txt'), 'utf8')).resolves.toBe('keep\n')
+
+    await rm(join(second.path, 'keep.txt'))
+    expect(await restarted.discardClean(cwd, record.id, undefined, entry.trashedAt)).toBe(true)
+    await expect(stat(first.path)).rejects.toHaveProperty('code', 'ENOENT')
+    await expect(stat(second.path)).rejects.toHaveProperty('code', 'ENOENT')
+  }, 30_000)
+
   it('preserves both archived worktrees when the retained integration has local files', async () => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)
@@ -213,7 +264,8 @@ describe('AgentWorktreeManager', () => {
     expect(await reloaded.discardClean(cwd, clean.id)).toBe(true)
     expect(await reloaded.discardClean(cwd, dirty.id)).toBe(false)
     await expect(stat(clean.cwd)).rejects.toHaveProperty('code', 'ENOENT')
-    expect((await git(cwd, 'branch', '--list', clean.branch)).stdout).toBe('')
+    expect((await git(cwd, 'rev-parse', clean.branch)).stdout.trim()).toBe(clean.baseCommit)
+    expect(await reloaded.findByProjectId(clean.projectId)).toMatchObject({ released: true })
     expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
   })
 
@@ -252,8 +304,8 @@ describe('AgentWorktreeManager', () => {
 
     expect(await manager.discardClean(cwd, record.id)).toBe(true)
     await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
-    expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toBe('')
-    expect(await manager.all()).toEqual([])
+    expect((await git(cwd, 'rev-parse', record.branch)).stdout.trim()).toBe(record.baseCommit)
+    expect(await manager.findByProjectId(record.projectId)).toMatchObject({ released: true })
   }, 30_000)
 
   it('restores a worktree recorded as ready after its directory vanished', async () => {
@@ -321,8 +373,8 @@ describe('AgentWorktreeManager', () => {
 
     expect(await manager.discardClean(cwd, record.id)).toBe(true)
     await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
-    expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toBe('')
-    expect(await manager.all()).toEqual([])
+    expect((await git(cwd, 'rev-parse', record.branch)).stdout.trim()).toBe((await git(cwd, 'rev-parse', 'HEAD')).stdout.trim())
+    expect(await manager.findByProjectId(record.projectId)).toMatchObject({ released: true })
   }, 30_000)
 
   it.skipIf(process.platform !== 'win32')('checks out long paths without changing repository Git configuration', async () => {
@@ -514,8 +566,8 @@ describe('AgentWorktreeManager', () => {
           const reloaded = managerFor(root, profile)
           expect(await reloaded.discardClean(cwd, record.id, pending!.disposeRequestedAt)).toBe(true)
           await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
-          expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toBe('')
-          expect(await reloaded.findByProjectId(record.projectId)).toBeUndefined()
+          expect((await git(cwd, 'rev-parse', record.branch)).stdout.trim()).toBe(record.baseCommit)
+          expect(await reloaded.findByProjectId(record.projectId)).toMatchObject({ released: true })
         } finally {
           if (holder.exitCode === null && holder.signalCode === null) {
             const stopped = once(holder, 'exit')
@@ -591,10 +643,10 @@ describe('AgentWorktreeManager recovery', () => {
     await git(cwd, 'add', 'later.txt')
     await git(cwd, 'commit', '-qm', 'later')
 
-    const recovered = await manager.recover({
+    const recovered = await managerFor(root, 'fresh-profile').recover({
       id: original.id, projectId: original.projectId, ownerProjectId: 'owner',
       cwd: original.cwd, repositoryPath: cwd, branch: original.branch,
-      agent: 'codex', role: 'bot', baseCommit: original.baseCommit,
+      agent: 'codex', role: 'bot', baseCommit: original.baseCommit, targetBranch: original.targetBranch,
     })
     expect(recovered).toMatchObject({
       id: original.id, projectId: original.projectId, cwd: original.cwd,
@@ -619,11 +671,41 @@ describe('AgentWorktreeManager recovery', () => {
     const recovered = await managerFor(root, 'fresh-profile').recover({
       id: original.id, projectId: original.projectId, ownerProjectId: 'owner',
       cwd: original.cwd, repositoryPath: cwd, branch: original.branch,
-      agent: 'claude', baseCommit: original.baseCommit,
+      agent: 'claude', baseCommit: original.baseCommit, targetBranch: original.targetBranch,
     })
-    expect(recovered.baseCommit).toBe(head)
+    expect(recovered.baseCommit).toBe(original.baseCommit)
+    expect(recovered.automation).toMatchObject({ phase: 'queued', deliveryCommit: head })
     expect(await readFile(join(recovered.cwd, 'work.txt'), 'utf8')).toBe('work\n')
     expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout.replaceAll('\\', '/')).toContain(recovered.cwd.replaceAll('\\', '/'))
+  }, 30_000)
+
+  it('keeps original recovery metadata when a clean closed tab is reopened after restart', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const original = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    expect(await manager.discardClean(cwd, original.id)).toBe(true)
+    expect(await manager.discardClean(cwd, original.id)).toBe(true)
+    await git(cwd, 'checkout', '-qb', 'other')
+
+    const restarted = managerFor(root)
+    const retained = await restarted.findByProjectId(original.projectId)
+    expect(retained).toMatchObject({
+      id: original.id, released: true, baseCommit: original.baseCommit, targetBranch: original.targetBranch,
+    })
+    const restored = await restarted.restore(retained!, cwd)
+    expect(restored).toMatchObject({
+      id: original.id, released: false, baseCommit: original.baseCommit, targetBranch: original.targetBranch,
+    })
+    expect((await git(restored.cwd, 'branch', '--show-current')).stdout.trim()).toBe(original.branch)
+  }, 30_000)
+
+  it('refuses legacy recovery without authoritative branch metadata', async () => {
+    const { root, cwd } = await repository()
+    const target = join(root, 'project.worktrees', 'codex-abcdef12')
+    await expect(managerFor(root).recover({
+      projectId: 'legacy', ownerProjectId: 'owner', cwd: target, repositoryPath: cwd,
+      branch: 'aio/session/codex-abcdef12', agent: 'codex',
+    })).rejects.toThrow('base commit is unavailable')
   }, 30_000)
 
   it('refuses a path that is already occupied', async () => {

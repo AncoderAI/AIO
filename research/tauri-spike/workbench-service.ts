@@ -546,6 +546,7 @@ async function recoverDisposedHeadlessWorktree(
   if (!owner) {
     throw new Error('The session worktree directory is missing and its source repository is not tracked by this workspace')
   }
+  if (projectId === owner.id) throw new Error('The session worktree project identity is already in use')
   await context.agentWorktrees.recover({
     ...(options.worktreeId === undefined ? {} : { id: requireId(options.worktreeId, 'worktree id') }),
     projectId,
@@ -1776,12 +1777,37 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     await mkdir(project, { recursive: true })
     await addSelectedProject(context, project)
   } else {
-    for (const record of await agentWorktrees.all()) {
-      if (record.trash) continue
+    const startupRecords = await agentWorktrees.all()
+    const owners = new Set<string>()
+    for (const record of startupRecords) {
       const repository = ownerRepository(record)
+      if (repository) owners.add(repository)
+      if (record.trash) continue
       if (repository) void worktreeAutomation.resume(record, repository)
         .catch((error) => diagnostic(`[workbench-service] resume worktree integration: ${errorMessage(error)}`))
     }
+    // Inspect legacy integrations serially in the background. A Git branch name
+    // alone cannot establish which session owns a checkout or authorize deletion.
+    void (async () => {
+      for (const repository of owners) {
+        try {
+          const trees = await listGitWorktrees(repository)
+          const records = await agentWorktrees.all()
+          for (const tree of trees) {
+            if (!tree.branch?.startsWith('aio/integration/')) continue
+            const known = records.some(({ automation }) => automation && (
+              (automation.integrationPath && relative(automation.integrationPath, tree.path) === '')
+              || automation.retainedIntegrations?.some(entry => relative(entry.integrationPath, tree.path) === '')
+            ))
+            if (known) continue
+            const exists = await lstat(tree.path).then(() => true, () => false)
+            diagnostic(`[workbench-service] unassigned integration (${exists ? 'preserved' : 'unavailable'}): ${tree.path}`)
+          }
+        } catch (error) {
+          diagnostic(`[workbench-service] inspect integrations: ${errorMessage(error)}`)
+        }
+      }
+    })()
   }
   void codingPlugins.initialize(async () => {
     if (smoke && !liveCli) return [...CODING_CLI_IDS]

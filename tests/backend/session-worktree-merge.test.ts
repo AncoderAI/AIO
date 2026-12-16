@@ -55,6 +55,27 @@ const delivery = (
 }
 
 describe('session worktree automatic integration', () => {
+  it('journals the allocated integration before creating its worktree', async () => {
+    const current = fixture()
+    const first = delivery(current.root, current.repositoryPath, 'journal-first', (path) => writeFileSync(join(path, 'first.txt'), 'one\n'))
+    let allocatedPath: string | undefined
+    await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'journal-run',
+      managedRoot: current.managedRoot,
+      deliveries: [first],
+      hooks: {
+        allocated: async ({ integrationPath }) => {
+          allocatedPath = integrationPath
+          expect(() => readFileSync(join(integrationPath, '.git'))).toThrow()
+        },
+      },
+      verify: async () => undefined,
+    })
+    expect(allocatedPath).toBe(join(current.managedRoot, 'journal-run'))
+  }, 30_000)
+
   it('merges completed session branches in an isolated worktree, verifies, and advances a clean target', async () => {
     const current = fixture()
     const first = delivery(current.root, current.repositoryPath, 'first', (path) => writeFileSync(join(path, 'first.txt'), 'one\n'))

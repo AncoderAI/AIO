@@ -23,10 +23,11 @@ it.each([
   ], { cwd, encoding: 'utf8' }).trim()
   try {
     git('init', '-q')
+    git('commit', '--allow-empty', '-qm', 'session start')
+    const base = git('rev-parse', 'HEAD')
     await writeFile(join(cwd, marker), marker === 'Makefile' ? 'check:\n' : '')
     git('add', '.')
     git('commit', '-qm', 'baseline')
-    const base = git('rev-parse', 'HEAD')
     git('commit', '--allow-empty', '-qm', 'delivery')
     await expect(verifyProject(cwd, cwd, base)).rejects.toThrow('test failure')
     expect(runVerifyCommand).toHaveBeenLastCalledWith(cwd, argv, expect.any(Number))
