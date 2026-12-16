@@ -7,6 +7,20 @@ import { MarkdownText } from '../../src/components/MarkdownText'
 import { setMathRenderingEnabled } from '../../src/hooks/useMathRenderingEnabled'
 
 const equation = String.raw`\[ |L(j\omega)|=1,\qquad \angle L(j\omega)=-360^\circ \]`
+
+it('keeps Markdown after a wrapped display formula and copies its original delimiters', async () => {
+  const source = String.raw`$$s=\frac{2}{T}\frac{z-1}{z+1},\qquad
+H(e^{j2\pi fT})=H\!\left(j\frac{2}{T}\tan\frac{\pi f}{f_s}\right)$$`
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  act(() => root.render(<MarkdownText text={`${source}\n\n- $f_N$\n\n## Next\n\n**Text**`} />))
+  expect(container.querySelector('h2')?.textContent).toBe('Next')
+  expect(container.querySelector('strong')?.textContent).toBe('Text')
+  await vi.waitFor(() => expect(container.querySelector('li .katex')).toBeTruthy())
+  expect(container.querySelector('.katex-display annotation')?.textContent).toBe(source.slice(2, -2))
+  await act(async () => container.querySelector('button')?.click())
+  expect(writeText).toHaveBeenCalledWith(source)
+})
 let container: HTMLDivElement
 let root: ReturnType<typeof createRoot>
 
