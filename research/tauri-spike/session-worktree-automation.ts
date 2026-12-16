@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { access } from 'node:fs/promises'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
-import { runVerifyCommand } from '../../electron/main/long-run/verify'
+import { detectVerifyCommand } from '../../electron/main/long-run/detect-verify'
+import { parseVerifyCommand, runVerifyCommand } from '../../electron/main/long-run/verify'
 import type { AgentWorktreeAutomationStatus, AgentWorktreeRecord } from '../../src/types/api'
 import { projectWorktreeDirectory } from './project-worktree-directory'
 import {
@@ -34,10 +35,29 @@ async function npmCommand(): Promise<string[]> {
   throw new Error('npm is unavailable on PATH for project verification')
 }
 
-async function verifyProject(cwd: string, repo: string, baseCommit: string): Promise<void> {
+export async function verifyProject(cwd: string, repo: string, baseCommit: string): Promise<void> {
   if (!await git(repo, ['ls-tree', '--name-only', baseCommit, '--', 'package.json'])) {
     // Check only the changes introduced by this merge against the target tip.
     await git(cwd, ['diff', '--check', 'HEAD^1', 'HEAD', '--'])
+    const markers = ['Cargo.toml', 'go.mod', 'pyproject.toml', 'pytest.ini', 'tox.ini', 'Makefile', 'makefile']
+    const original = await git(repo, ['ls-tree', '--name-only', baseCommit, '--', ...markers])
+    if (!original) return
+    const detected = await detectVerifyCommand(cwd)
+    // Match the original tracked project before running a command from the merged tree.
+    const expected = await detectVerifyCommand(repo)
+    if (!detected && !expected && original.split('\n').every(name => name.toLowerCase() === 'makefile')) {
+      await git(cwd, ['diff', '--exit-code', baseCommit, 'HEAD', '--', 'Makefile', 'makefile'])
+      return
+    }
+    if (!detected || detected.source === 'package.json' || detected.command !== expected?.command
+      || original !== await git(cwd, ['ls-tree', '--name-only', 'HEAD', '--', ...markers])) {
+      throw new Error('Project verification configuration changed. Review the integration before merging.')
+    }
+    if (detected.source === 'make') {
+      await git(cwd, ['diff', '--exit-code', baseCommit, 'HEAD', '--', 'Makefile', 'makefile'])
+    }
+    const result = await runVerifyCommand(cwd, parseVerifyCommand(detected.command), 10 * 60_000)
+    if (!result.ok) throw new Error(`${detected.command} failed: ${result.output.slice(-500)}`)
     return
   }
   let test: unknown
@@ -82,6 +102,9 @@ export class SessionWorktreeAutomation {
 
   async pinDelivery(record: AgentWorktreeRecord, commit: string): Promise<void> {
     if (commit === record.baseCommit || record.automation?.deliveryCommit === commit) return
+    // A retained integration describes an older delivery and must remain paired
+    // with that commit until publish can safely inspect and replace it.
+    if (record.automation?.integrationPath || record.automation?.integrationBranch) return
     await this.update(record, { phase: 'queued', deliveryCommit: commit })
   }
 
@@ -204,10 +227,12 @@ export class SessionWorktreeAutomation {
     }
     const status = record.automation
     if (status?.deliveryCommit === deliveryCommit && status.integrationBranch && status.integrationPath && status.baselineCommit) {
+      if (!status.integrationCommit) throw new Error('The retained integration has no recorded commit and was preserved for recovery')
       const retained = await this.resumeRetained(record, repositoryPath, targetBranch, deliveryCommit, {
         integrationBranch: status.integrationBranch,
         integrationPath: status.integrationPath,
         baselineCommit: status.baselineCommit,
+        integrationCommit: status.integrationCommit,
         verifiedCommit: status.verifiedCommit,
       })
       if (retained?.status === 'target_advanced') {
@@ -261,7 +286,7 @@ export class SessionWorktreeAutomation {
     repositoryPath: string,
     targetBranch: string,
     deliveryCommit: string,
-    retained: { integrationBranch: string; integrationPath: string; baselineCommit: string; verifiedCommit?: string },
+    retained: { integrationBranch: string; integrationPath: string; baselineCommit: string; integrationCommit: string; verifiedCommit?: string },
   ): Promise<SessionIntegrationResult | undefined> {
     const verify = this.options.verify ?? verifyProject
     return continueSessionIntegration({
@@ -270,6 +295,7 @@ export class SessionWorktreeAutomation {
       integrationPath: retained.integrationPath,
       baselineCommit: retained.baselineCommit,
       includedCommits: [deliveryCommit],
+      expectedCommit: retained.integrationCommit,
       verifiedCommit: retained.verifiedCommit,
       verify: (cwd) => verify(cwd, repositoryPath, record.baseCommit),
       hooks: this.hooks(record, deliveryCommit),
@@ -305,6 +331,10 @@ export class SessionWorktreeAutomation {
   }
 
   private async discardIntegration(repositoryPath: string, integrationPath: string, integrationBranch: string, expectedCommit: string): Promise<boolean> {
-    return discardSessionIntegration({ repositoryPath, integrationPath, integrationBranch, expectedCommit }).catch(() => false)
+    return (async () => {
+      const repositoryRoot = await git(repositoryPath, ['rev-parse', '--show-toplevel'])
+      const managedRoot = await projectWorktreeDirectory(repositoryRoot)
+      return discardSessionIntegration({ repositoryPath, managedRoot, integrationPath, integrationBranch, expectedCommit })
+    })().catch(() => false)
   }
 }

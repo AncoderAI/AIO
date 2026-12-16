@@ -285,6 +285,37 @@ describe('automatic session delivery', () => {
     }
   }, 30_000)
 
+  it('keeps a retained integration paired with its delivery while a newer delivery is pinned', async () => {
+    const record = session('pinned-newer-delivery')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'first')
+      let shouldFail = true
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify: async () => { if (shouldFail) throw new Error('retry later') },
+      })
+      await automation.deliver(record, repo)
+      const previousDelivery = record.automation?.deliveryCommit
+      const previousPath = record.automation?.integrationPath
+      if (!previousDelivery || !previousPath) throw new Error('Expected a retained integration')
+
+      shouldFail = false
+      await writeFile(join(record.cwd, 'second.txt'), 'second')
+      const nextDelivery = await automation.snapshot(record)
+      await automation.pinDelivery(record, nextDelivery)
+      expect(record.automation).toMatchObject({ deliveryCommit: previousDelivery, integrationPath: previousPath })
+
+      await automation.publish(record, repo, nextDelivery)
+
+      expect(record.automation).toMatchObject({ phase: 'merged', deliveryCommit: nextDelivery })
+      expect(git(repo, 'merge-base', '--is-ancestor', nextDelivery, 'main')).toBe('')
+      expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('second')
+      expect(existsSync(previousPath)).toBe(false)
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
   it('retains an advanced integration when its recorded commit has changed', async () => {
     const record = session('changed-integration')
     try {

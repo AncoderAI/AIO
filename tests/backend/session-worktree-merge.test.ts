@@ -162,7 +162,7 @@ describe('session worktree automatic integration', () => {
     const result = await integrateSessionWorktrees({
       repositoryPath: current.repositoryPath,
       targetBranch: 'main',
-      integrationId: 'protected-retained',
+      integrationId: '11111111-1111-4111-8111-111111111111',
       managedRoot: current.managedRoot,
       deliveries: [candidate],
       verify: async () => { throw new Error('retain') },
@@ -172,11 +172,47 @@ describe('session worktree automatic integration', () => {
 
     expect(await discardSessionIntegration({
       repositoryPath: current.repositoryPath,
+      managedRoot: current.managedRoot,
       integrationBranch: result.integrationBranch,
       integrationPath: result.integrationPath,
       expectedCommit: result.integratedCommit,
     })).toBe(false)
     expect(readFileSync(join(result.integrationPath, 'notes.txt'), 'utf8')).toBe('keep me\n')
+  }, 30_000)
+
+  it('keeps ignored recovery files and integrations outside the managed root', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'ignored-retained', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: '22222222-2222-4222-8222-222222222222',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => { throw new Error('retain') },
+    })
+    if (result.status !== 'verification_failed') throw new Error(`Unexpected status ${result.status}`)
+    writeFileSync(join(result.integrationPath, '.gitignore'), '*.recovery\n')
+    git(result.integrationPath, 'add', '.gitignore')
+    git(result.integrationPath, 'commit', '-qm', 'ignore recovery files')
+    const expectedCommit = git(result.integrationPath, 'rev-parse', 'HEAD')
+    writeFileSync(join(result.integrationPath, 'notes.recovery'), 'keep me\n')
+
+    expect(await discardSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      managedRoot: current.managedRoot,
+      integrationBranch: result.integrationBranch,
+      integrationPath: result.integrationPath,
+      expectedCommit,
+    })).toBe(false)
+    expect(readFileSync(join(result.integrationPath, 'notes.recovery'), 'utf8')).toBe('keep me\n')
+    expect(await discardSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      managedRoot: join(current.root, 'different-root'),
+      integrationBranch: result.integrationBranch,
+      integrationPath: result.integrationPath,
+      expectedCommit,
+    })).toBe(false)
   }, 30_000)
 
   it('rejects a verifier that changes files or commits after inspecting the integration', async () => {
@@ -298,6 +334,7 @@ describe('session worktree automatic integration', () => {
       integrationPath: first.integrationPath,
       baselineCommit: first.baselineCommit,
       includedCommits: first.includedCommits,
+      expectedCommit: verified,
       verifiedCommit: verified,
       verify,
     })
@@ -316,7 +353,66 @@ describe('session worktree automatic integration', () => {
       integrationPath: join(current.managedRoot, 'missing'),
       baselineCommit: current.baseline,
       includedCommits: [candidate.commit],
+      expectedCommit: candidate.commit,
       verify: async () => undefined,
     })).toBeUndefined()
+  }, 30_000)
+
+  it('does not resume when the retained integration commit changed', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'changed-retained', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    const first = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'changed-retained',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => { writeFileSync(join(current.repositoryPath, 'local.txt'), 'dirty\n') },
+    })
+    if (first.status !== 'target_dirty') throw new Error(`Unexpected status ${first.status}`)
+    rmSync(join(current.repositoryPath, 'local.txt'))
+    writeFileSync(join(first.integrationPath, 'manual.txt'), 'manual\n')
+    git(first.integrationPath, 'add', 'manual.txt')
+    git(first.integrationPath, 'commit', '-qm', 'manual integration change')
+
+    await expect(continueSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationBranch: first.integrationBranch,
+      integrationPath: first.integrationPath,
+      baselineCommit: first.baselineCommit,
+      includedCommits: first.includedCommits,
+      expectedCommit: first.integratedCommit,
+      verify: async () => undefined,
+    })).rejects.toThrow(/commit changed/)
+    expect(readFileSync(join(first.integrationPath, 'manual.txt'), 'utf8')).toBe('manual\n')
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
+  }, 30_000)
+
+  it('does not land a retained integration that omits a delivered commit', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'included', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    const omitted = delivery(current.root, current.repositoryPath, 'omitted', (path) => writeFileSync(join(path, 'omitted.txt'), 'omitted\n'))
+    const first = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'missing-delivery',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => { writeFileSync(join(current.repositoryPath, 'local.txt'), 'dirty\n') },
+    })
+    if (first.status !== 'target_dirty') throw new Error(`Unexpected status ${first.status}`)
+    rmSync(join(current.repositoryPath, 'local.txt'))
+
+    await expect(finalizeSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationBranch: first.integrationBranch,
+      integrationPath: first.integrationPath,
+      baselineCommit: first.baselineCommit,
+      includedCommits: [candidate.commit, omitted.commit],
+      verify: async () => undefined,
+    })).rejects.toThrow(/no longer contains delivered commit/)
+    expect(git(current.repositoryPath, 'rev-parse', 'main')).toBe(current.baseline)
   }, 30_000)
 })

@@ -46,6 +46,7 @@ export interface ResumeSessionIntegrationOptions {
 
 export interface DiscardSessionIntegrationOptions {
   repositoryPath: string
+  managedRoot: string
   integrationBranch: string
   integrationPath: string
   expectedCommit: string
@@ -214,6 +215,9 @@ async function landIntegration(options: LandIntegrationOptions, root: string): P
   const unmerged = await git(integrationPath, ['diff', '--name-only', '--diff-filter=U'], 'Conflict inspection')
   if (unmerged) return conflictResult(integrationPath, targetBranch, baselineCommit, integrationBranch, includedCommits)
   const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
+  for (const commit of includedCommits) {
+    if (!await isAncestor(root, commit, integratedCommit)) throw new Error(`Integration no longer contains delivered commit ${commit}`)
+  }
   const dirtyIntegration = await git(integrationPath, ['status', '--porcelain=v1'], 'Integration worktree status inspection')
   if (dirtyIntegration) {
     return { status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits, reason: 'Integration worktree has uncommitted changes' }
@@ -256,12 +260,15 @@ export async function discardSessionIntegration(options: DiscardSessionIntegrati
   const root = await repositoryRoot(options.repositoryPath)
   const integrationBranch = await validateBranch(root, options.integrationBranch)
   const prefix = 'aio/integration/'
-  if (!integrationBranch.startsWith(prefix) || basename(options.integrationPath) !== integrationBranch.slice(prefix.length)) return false
+  const integrationId = integrationBranch.slice(prefix.length)
+  if (!integrationBranch.startsWith(prefix) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(integrationId)
+    || basename(options.integrationPath) !== integrationId) return false
   if (!isAbsolute(options.integrationPath)) return false
   const integrationPath = resolve(options.integrationPath)
+  if (integrationPath !== managedIntegrationPath(options.managedRoot, integrationId)) return false
   const entry = (await worktrees(root)).find((candidate) => candidate.path === integrationPath && candidate.branch === integrationBranch)
   if (!entry) return false
-  if (await git(integrationPath, ['status', '--porcelain=v1', '--untracked-files=all'], 'Integration worktree status inspection')) return false
+  if (await git(integrationPath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'], 'Integration worktree status inspection')) return false
   const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
   if (integratedCommit !== options.expectedCommit) return false
   await git(root, ['worktree', 'remove', '--', integrationPath], 'Integration worktree removal')
@@ -361,7 +368,7 @@ export async function finalizeSessionIntegration(options: ResumeSessionIntegrati
  * already-built commit and skips verification when that commit was verified before.
  */
 export async function continueSessionIntegration(
-  options: ResumeSessionIntegrationOptions & { verifiedCommit?: string; hooks?: SessionIntegrationHooks },
+  options: ResumeSessionIntegrationOptions & { expectedCommit: string; verifiedCommit?: string; hooks?: SessionIntegrationHooks },
 ): Promise<SessionIntegrationResult | undefined> {
   const root = await repositoryRoot(options.repositoryPath)
   const targetBranch = await validateBranch(root, options.targetBranch)
@@ -372,6 +379,7 @@ export async function continueSessionIntegration(
   if (!entry) return undefined
   return withTargetLock(root, targetBranch, async () => {
     const integratedCommit = await refCommit(root, `refs/heads/${options.integrationBranch}`)
+    if (integratedCommit !== options.expectedCommit) throw new Error('Integration commit changed after it was retained')
     return landIntegration({
       ...options,
       repositoryPath: root,
