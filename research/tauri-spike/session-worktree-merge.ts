@@ -1,6 +1,7 @@
 import { lstat } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { runWorktreeGit } from '../../electron/main/git'
+import { hasProtectedIndexEntries } from './worktree-removal-safety'
 
 const GIT_TIMEOUT_MS = 120_000
 const GIT_OUTPUT_LIMIT = 2 * 1024 * 1024
@@ -281,9 +282,11 @@ export async function discardSessionIntegration(options: DiscardSessionIntegrati
     })
     return !pathExists && ref.code === 1 && !ref.timedOut && !ref.outputExceeded
   }
+  if (await hasProtectedIndexEntries(integrationPath)) return false
   if (await git(integrationPath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'], 'Integration worktree status inspection')) return false
   const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
   if (integratedCommit !== options.expectedCommit) return false
+  if (await hasProtectedIndexEntries(integrationPath)) return false
   await git(root, ['worktree', 'remove', '--', integrationPath], 'Integration worktree removal')
   await git(root, ['update-ref', '-d', `refs/heads/${integrationBranch}`, options.expectedCommit], 'Integration branch removal')
   return true

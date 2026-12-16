@@ -443,6 +443,10 @@ export interface UnassignedIntegration {
   head: string
 }
 
+export interface UnassignedIntegrationReleaseResult {
+  status: 'refused' | 'released' | 'released-unverified'
+}
+
 export type AgentWorktreeKind = 'terminal' | 'headless'
 export type AgentWorktreeStatus = 'ready' | 'missing' | 'failed'
 
@@ -1339,7 +1343,7 @@ export interface PrimeWorkApi {
     restoreTrashedAgentWorktree?(id: string): Promise<AgentWorktreeTrashEntry>
     clearAgentWorktreeTrash?(): Promise<AgentWorktreeTrashClearResult>
     listUnassignedIntegrations?(): Promise<UnassignedIntegration[]>
-    releaseUnassignedIntegration?(entry: UnassignedIntegration): Promise<boolean>
+    releaseUnassignedIntegration?(entry: UnassignedIntegration): Promise<boolean | UnassignedIntegrationReleaseResult>
     createAgentWorktree?(cwd: string, options: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord>
     discardAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>
     claimAgentWorktree?(ownerCwd: string, id: string): Promise<boolean>

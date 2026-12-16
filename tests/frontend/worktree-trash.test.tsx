@@ -174,3 +174,35 @@ it('lists historical integrations separately and releases only the selected fold
     else Reflect.deleteProperty(window, 'prime')
   }
 })
+
+it('removes a released row and warns when branch verification is inconclusive', async () => {
+  const historical: UnassignedIntegration = {
+    ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-two',
+    branch: 'aio/integration/integration-two', head: 'b'.repeat(40),
+  }
+  const scan = vi.fn()
+    .mockResolvedValueOnce([historical])
+    .mockResolvedValueOnce([])
+  const previous = Object.getOwnPropertyDescriptor(window, 'prime')
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: {
+    listTrashedAgentWorktrees: async () => [],
+    listUnassignedIntegrations: scan,
+    releaseUnassignedIntegration: async () => ({ status: 'released-unverified' as const }),
+  } } })
+  const node = document.createElement('div')
+  document.body.append(node)
+  const root = createRoot(node)
+  try {
+    await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
+    await act(async () => button('Release folder for aio/integration/integration-two', node).click())
+    expect(scan).toHaveBeenCalledTimes(2)
+    expect(node.textContent).not.toContain(historical.branch)
+    expect(node.querySelector('[role="alert"]')?.textContent).toContain('folder was released')
+    expect(node.querySelector('[role="alert"]')?.textContent).not.toContain('was kept')
+  } finally {
+    await act(async () => root.unmount())
+    node.remove()
+    if (previous) Object.defineProperty(window, 'prime', previous)
+    else Reflect.deleteProperty(window, 'prime')
+  }
+})

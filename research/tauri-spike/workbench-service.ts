@@ -1158,12 +1158,12 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       if (!isRecord(first)) throw new TypeError('Expected an integration checkout')
       const ownerProjectId = requireId(first.ownerProjectId, 'owner project id')
       const owner = context.store.getProjects().find(project => project.id === ownerProjectId && project.harness === 'omp')
-      if (!owner) return false
+      if (!owner) return { status: 'refused' }
       const records = await context.agentWorktrees.all()
-      if (records.some(record => record.projectId === ownerProjectId)) return false
+      if (records.some(record => record.projectId === ownerProjectId)) return { status: 'refused' }
       const cwd = requireString(first.cwd, 'cwd', { min: 1, max: 4096 })
       if (context.store.getProjects().some(project => project.folders.some(folder =>
-        isPathWithin(resolve(cwd), resolve(folder))))) return false
+        isPathWithin(resolve(cwd), resolve(folder))))) return { status: 'refused' }
       return releaseUnassignedIntegration({
         ownerProjectId,
         branch: requireString(first.branch, 'branch', { min: 1, max: 128 }),

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -55,7 +55,7 @@ describe('unassigned integrations', () => {
   it('releases only a clean exact checkout and preserves its branch', async () => {
     const current = fixture()
     const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
-    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toBe(true)
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toEqual({ status: 'released' })
     expect(existsSync(current.cwd)).toBe(false)
     expect(git(current.repository, 'rev-parse', current.branch)).toBe(current.head)
   })
@@ -67,14 +67,14 @@ describe('unassigned integrations', () => {
     const current = fixture()
     writeFileSync(join(current.cwd, name), 'keep')
     const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
-    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toBe(false)
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toEqual({ status: 'refused' })
     expect(existsSync(join(current.cwd, name))).toBe(true)
   })
 
   it('rejects stale identity and keeps the checkout', async () => {
     const current = fixture()
     const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
-    await expect(releaseUnassignedIntegration({ ...entry, head: '0'.repeat(40) }, current.repository, [])).resolves.toBe(false)
+    await expect(releaseUnassignedIntegration({ ...entry, head: '0'.repeat(40) }, current.repository, [])).resolves.toEqual({ status: 'refused' })
     expect(existsSync(current.cwd)).toBe(true)
   })
 
@@ -87,9 +87,29 @@ describe('unassigned integrations', () => {
       if (state !== 'changed') git(current.cwd, 'add', 'base.txt')
       if (state === 'committed') git(current.cwd, 'commit', '-qm', 'manual')
     }
-    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toBe(false)
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toEqual({ status: 'refused' })
     expect(existsSync(current.cwd)).toBe(true)
   }, 30_000)
+
+  it.each(['assume-unchanged', 'skip-worktree'])('preserves files hidden by %s', async flag => {
+    const current = fixture()
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    git(current.cwd, 'update-index', `--${flag}`, 'base.txt')
+    writeFileSync(join(current.cwd, 'base.txt'), 'local data\n')
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toEqual({ status: 'refused' })
+    expect(existsSync(current.cwd)).toBe(true)
+    expect(readFileSync(join(current.cwd, 'base.txt'), 'utf8')).toBe('local data\n')
+  })
+
+  it('preserves files with both hidden index flags', async () => {
+    const current = fixture()
+    const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
+    git(current.cwd, 'update-index', '--assume-unchanged', 'base.txt')
+    git(current.cwd, 'update-index', '--skip-worktree', 'base.txt')
+    writeFileSync(join(current.cwd, 'base.txt'), 'local data\n')
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toEqual({ status: 'refused' })
+    expect(readFileSync(join(current.cwd, 'base.txt'), 'utf8')).toBe('local data\n')
+  })
 
   it('excludes missing checkouts and preserves an in-progress Git operation', async () => {
     const missing = fixture()
@@ -100,7 +120,7 @@ describe('unassigned integrations', () => {
     const marker = git(current.cwd, 'rev-parse', '--git-path', 'MERGE_HEAD')
     writeFileSync(marker, current.head)
     const [entry] = await listUnassignedIntegrations('owner', current.repository, [])
-    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toBe(false)
+    await expect(releaseUnassignedIntegration(entry, current.repository, [])).resolves.toEqual({ status: 'refused' })
     expect(existsSync(current.cwd)).toBe(true)
   })
 })

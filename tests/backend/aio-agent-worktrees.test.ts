@@ -76,6 +76,17 @@ describe('AgentWorktreeManager', () => {
     expect(await readFile(path, 'utf8')).toBe('keep')
   }, 30_000)
 
+  it.each(['assume-unchanged', 'skip-worktree'])('keeps files hidden by %s during release and close', async flag => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    await git(record.cwd, 'update-index', `--${flag}`, 'shared.txt')
+    await writeFile(join(record.cwd, 'shared.txt'), 'local data\n')
+    expect(await manager.release(record, cwd)).toBe(false)
+    expect(await manager.discardClean(cwd, record.id)).toBe(false)
+    expect(await readFile(join(record.cwd, 'shared.txt'), 'utf8')).toBe('local data\n')
+  }, 30_000)
+
   it('remounts a released checkout when restoring its archived tab', async () => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)

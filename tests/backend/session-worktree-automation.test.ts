@@ -95,14 +95,80 @@ describe('automatic session delivery', () => {
       const commit = await automation.snapshot(record)
       let acknowledged = false
       const second = automation.publish({ ...record }, repo, commit).then(() => { acknowledged = true })
-      await Promise.resolve()
-      expect(record.automation?.pendingDeliveryCommit).toBe(commit)
       expect(acknowledged).toBe(false)
+      await vi.waitFor(() => expect(record.automation?.pendingDeliveryCommit).toBe(commit))
       release()
       await Promise.all([first, second])
       expect(runs).toBe(2)
       expect(record.automation?.pendingDeliveryCommit).toBeUndefined()
       expect(await readFile(join(repo, 'first.txt'), 'utf8')).toBe('one')
+      expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('two')
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
+  it('ignores an older publish that arrives after a newer queued delivery', async () => {
+    const record = session('out-of-order')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'one')
+      const firstCommit = await new SessionWorktreeAutomation({ update: async () => undefined }).snapshot(record)
+      let release!: () => void
+      const held = new Promise<void>((resolve) => { release = resolve })
+      let started!: () => void
+      const verifying = new Promise<void>((resolve) => { started = resolve })
+      let runs = 0
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify: async () => {
+          runs += 1
+          if (runs === 1) { started(); await held }
+        },
+      })
+      const first = automation.publish(record, repo, firstCommit)
+      await verifying
+      await writeFile(join(record.cwd, 'second.txt'), 'two')
+      const secondCommit = await automation.snapshot(record)
+      const newer = automation.publish({ ...record }, repo, secondCommit)
+      await expect(automation.publish({ ...record }, repo, '0'.repeat(40))).rejects.toThrow(
+        'Could not compare concurrent session deliveries',
+      )
+      const stale = automation.publish({ ...record }, repo, firstCommit)
+      release()
+      await Promise.all([first, newer, stale])
+
+      expect(record.automation).toMatchObject({ phase: 'merged', deliveryCommit: secondCommit })
+      expect(record.automation?.pendingDeliveryCommit).toBeUndefined()
+      expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('two')
+      expect(git(repo, 'merge-base', '--is-ancestor', secondCommit, 'main')).toBe('')
+      expect(runs).toBe(2)
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
+  it('does not replace a newer pinned delivery with an older commit', async () => {
+    const record = session('stale-pin')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'one')
+      const firstCommit = await new SessionWorktreeAutomation({ update: async () => undefined }).snapshot(record)
+      record.automation = { phase: 'integrating', deliveryCommit: firstCommit }
+      await writeFile(join(record.cwd, 'second.txt'), 'two')
+      const secondCommit = await new SessionWorktreeAutomation({ update: async () => undefined }).snapshot(record)
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+      })
+
+      await automation.pinDelivery(record, secondCommit)
+      await automation.pinDelivery({ ...record }, firstCommit)
+
+      expect(record.automation).toMatchObject({
+        phase: 'integrating',
+        deliveryCommit: firstCommit,
+        pendingDeliveryCommit: secondCommit,
+      })
+      await automation.publish({ ...record }, repo, firstCommit)
+      expect(record.automation).toMatchObject({ phase: 'merged', deliveryCommit: secondCommit })
       expect(await readFile(join(repo, 'second.txt'), 'utf8')).toBe('two')
     } finally {
       await dispose(record)
@@ -416,6 +482,36 @@ describe('automatic session delivery', () => {
     } finally { await dispose(record) }
   }, 30_000)
 
+  it('isolates generated caches across deliveries and cleans verification failures', async () => {
+    await writeFile(join(repo, '.gitignore'), '*.cache\n')
+    git(repo, 'add', '.gitignore')
+    git(repo, 'commit', '-m', 'ignore generated cache')
+    base = git(repo, 'rev-parse', 'HEAD')
+    const record = session('isolated-cache')
+    const verified: string[] = []
+    try {
+      for (const turn of ['first', 'second', 'third', 'failure']) {
+        await writeFile(join(record.cwd, 'result.txt'), turn)
+        const automation = new SessionWorktreeAutomation({
+          update: async () => undefined,
+          verify: async cwd => {
+            verified.push(cwd)
+            expect(await readFile(join(cwd, 'result.txt'), 'utf8')).toBe(turn)
+            await writeFile(join(cwd, 'build.cache'), 'generated')
+            if (turn === 'failure') throw new Error('verification failed')
+          },
+        })
+        await automation.deliver(record, repo)
+        expect(record.automation?.phase).toBe(turn === 'failure' ? 'blocked' : 'merged')
+        expect(record.automation?.retainedIntegrations).toBeUndefined()
+        expect(verified.some(path => existsSync(path))).toBe(false)
+        if (turn !== 'failure') expect(git(repo, 'branch', '--list', 'aio/integration/*')).toBe('')
+      }
+      expect(verified).toHaveLength(4)
+      expect(await readFile(join(repo, 'result.txt'), 'utf8')).toBe('third')
+    } finally { await dispose(record) }
+  }, 90_000)
+
   it('keeps failed cleanup records across restart and still publishes newer work', async () => {
     await writeFile(join(repo, '.gitignore'), '*.cache\n')
     git(repo, 'add', '.gitignore')
@@ -426,7 +522,11 @@ describe('automatic session delivery', () => {
       await writeFile(join(record.cwd, 'first.txt'), 'first')
       const automation = new SessionWorktreeAutomation({
         update: async (_record, status) => { record.automation = status },
-        verify: async (cwd) => { await writeFile(join(cwd, 'build.cache'), 'keep') },
+        verify: async () => {
+          const path = record.automation?.integrationPath
+          if (!path) throw new Error('Missing integration checkout')
+          await writeFile(join(path, 'build.cache'), 'keep')
+        },
       })
       await automation.deliver(record, repo)
       const retained = record.automation?.retainedIntegrations?.[0]

@@ -29,6 +29,13 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
   const [pending, setPending] = useState<'load' | 'restore' | 'clear' | 'release' | null>('load')
   const operation = useRef(false)
   const unavailable = t('worktreeTrash.unavailable')
+  const scanHistorical = async () => {
+    const scan = window.prime?.projects.listUnassignedIntegrations
+    if (!scan) return []
+    const rows = await scan()
+    setUnassigned(rows)
+    return rows
+  }
 
   useEffect(() => {
     let active = true
@@ -89,8 +96,16 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
   const release = (entry: UnassignedIntegration) => run('release', async () => {
     const releaseIntegration = window.prime?.projects.releaseUnassignedIntegration
     if (!releaseIntegration) throw new Error(unavailable)
-    if (!await releaseIntegration(entry)) throw new Error(t('worktreeTrash.historicalUnsafe'))
-    setUnassigned((current) => current.filter((row) => row.cwd !== entry.cwd || row.branch !== entry.branch))
+    const response = await releaseIntegration(entry)
+    const status = typeof response === 'boolean' ? (response ? 'released' : 'refused') : response.status
+    let scanFailure: unknown
+    try { await scanHistorical() } catch (failure) { scanFailure = failure }
+    if (status !== 'refused') {
+      setUnassigned((current) => current.filter((row) => row.cwd !== entry.cwd || row.branch !== entry.branch))
+    }
+    if (scanFailure) throw scanFailure
+    if (status === 'refused') throw new Error(t('worktreeTrash.historicalUnsafe'))
+    if (status === 'released-unverified') throw new Error(t('worktreeTrash.historicalUnverified'))
   })
 
   const groups = new Map<string, AgentWorktreeTrashEntry[]>()

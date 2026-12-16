@@ -201,6 +201,34 @@ describe('session worktree automatic integration', () => {
     expect(readFileSync(join(result.integrationPath, 'notes.txt'), 'utf8')).toBe('keep me\n')
   }, 30_000)
 
+  it.each(['assume-unchanged', 'skip-worktree'])('keeps integration files hidden by %s', async flag => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, `hidden-${flag}`, path => {
+      writeFileSync(join(path, 'candidate.txt'), 'candidate\n')
+    })
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: flag === 'assume-unchanged'
+        ? '33333333-3333-4333-8333-333333333333'
+        : '44444444-4444-4444-8444-444444444444',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => { throw new Error('retain') },
+    })
+    if (result.status !== 'verification_failed') throw new Error(`Unexpected status ${result.status}`)
+    git(result.integrationPath, 'update-index', `--${flag}`, 'candidate.txt')
+    writeFileSync(join(result.integrationPath, 'candidate.txt'), 'local data\n')
+    expect(await discardSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      managedRoot: current.managedRoot,
+      integrationBranch: result.integrationBranch,
+      integrationPath: result.integrationPath,
+      expectedCommit: result.integratedCommit,
+    })).toBe(false)
+    expect(readFileSync(join(result.integrationPath, 'candidate.txt'), 'utf8')).toBe('local data\n')
+  }, 30_000)
+
   it('keeps ignored recovery files and integrations outside the managed root', async () => {
     const current = fixture()
     const candidate = delivery(current.root, current.repositoryPath, 'ignored-retained', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))

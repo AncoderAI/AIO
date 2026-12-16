@@ -16,6 +16,7 @@ import { attachGitWorktree, createGitWorktree, listGitWorktrees } from '../../el
 import { errorMessage, isRecord } from '../../electron/main/validation'
 import { runProcess } from '../../electron/main/process-utils'
 import { projectWorktreeDirectory } from './project-worktree-directory'
+import { hasProtectedIndexEntries } from './worktree-removal-safety'
 
 interface AgentWorktreeState {
   version: 1
@@ -227,8 +228,12 @@ export class AgentWorktreeManager {
     try {
       project = await this.options.registerProject(target)
     } catch (error) {
-      await runProcess('git', ['worktree', 'remove', '--force', '--', target], { cwd: current.path, timeoutMs: 60_000, maxBytes: 512 * 1024 }).catch(() => undefined)
-      await runProcess('git', ['branch', '-D', '--', branch], { cwd: current.path, timeoutMs: 15_000, maxBytes: 512 * 1024 }).catch(() => undefined)
+      if (!await hasProtectedIndexEntries(target)) {
+        const removed = await runProcess('git', ['worktree', 'remove', '--force', '--', target], { cwd: current.path, timeoutMs: 60_000, maxBytes: 512 * 1024 }).catch(() => undefined)
+        if (removed?.code === 0 && !removed.timedOut) {
+          await runProcess('git', ['branch', '-D', '--', branch], { cwd: current.path, timeoutMs: 15_000, maxBytes: 512 * 1024 }).catch(() => undefined)
+        }
+      }
       throw error
     }
     const now = new Date().toISOString()
@@ -262,11 +267,13 @@ export class AgentWorktreeManager {
     const linked = (await listGitWorktrees(repositoryPath)).find((tree) => resolve(tree.path) === resolve(stored.cwd))
     if (!linked || linked.branch !== stored.branch || linked.head !== stored.baseCommit) return false
     const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
+    if (await hasProtectedIndexEntries(stored.cwd)) return false
     const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], { ...options, cwd: stored.cwd })
     if (status.code !== 0 || status.outputExceeded || status.timedOut || status.stdout || stored.trash
       || this.discarding.has(stored.projectId) || !this.state.worktrees.includes(stored)) return false
     this.discarding.add(stored.projectId)
     try {
+      if (await hasProtectedIndexEntries(stored.cwd)) return false
       const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', stored.cwd], { ...options, cwd: repositoryPath })
       if (removed.code !== 0 || removed.timedOut) return false
       stored.released = true
@@ -312,7 +319,9 @@ export class AgentWorktreeManager {
       const project = await this.options.registerProject(stored.cwd, stored.projectId)
       if (project.id !== stored.projectId) throw new Error('The session worktree project was recreated with a different identity')
     } catch (error) {
-      if (missing) await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', stored.cwd], { ...options, cwd: repositoryPath }).catch(() => undefined)
+      if (missing && !await hasProtectedIndexEntries(stored.cwd)) {
+        await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', stored.cwd], { ...options, cwd: repositoryPath }).catch(() => undefined)
+      }
       throw error
     }
     stored.released = false
@@ -369,8 +378,12 @@ export class AgentWorktreeManager {
         const project = await this.options.registerProject(cwd, input.projectId)
         if (project.id !== input.projectId) throw new Error('The session worktree project was recreated with a different identity')
       } catch (error) {
-        await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', cwd], { ...options, cwd: input.repositoryPath }).catch(() => undefined)
-        if (!existingBranch) await runProcess('git', ['branch', '-D', '--', input.branch], { ...options, cwd: input.repositoryPath }).catch(() => undefined)
+        if (!await hasProtectedIndexEntries(cwd)) {
+          const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--force', '--', cwd], { ...options, cwd: input.repositoryPath }).catch(() => undefined)
+          if (!existingBranch && removed?.code === 0 && !removed.timedOut) {
+            await runProcess('git', ['branch', '-D', '--', input.branch], { ...options, cwd: input.repositoryPath }).catch(() => undefined)
+          }
+        }
         throw error
       }
       const now = new Date().toISOString()
@@ -454,6 +467,7 @@ export class AgentWorktreeManager {
       if (linked) {
         if (linked.branch !== record.branch || (commit && linked.head !== commit)) return keepWorktree()
         if (linked.head !== record.baseCommit && !await this.mergedInto(owner.cwd, record, linked.head)) return keepWorktree()
+        if (await hasProtectedIndexEntries(record.cwd)) return keepWorktree()
         const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], { ...options, cwd: record.cwd })
         if (status.stdout) return keepWorktree()
         if (status.code !== 0 || status.outputExceeded || status.timedOut || record.disposeRequestedAt !== requestedAt) return false
@@ -469,6 +483,7 @@ export class AgentWorktreeManager {
         if (record.disposeRequestedAt !== requestedAt) return false
         commit = linked.head
         if (expectedTrash && !await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
+        if (await hasProtectedIndexEntries(record.cwd)) return keepWorktree()
         const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', record.cwd], { ...options, cwd: owner.cwd })
         if (removed.code !== 0 || removed.timedOut) return false
       } else {
@@ -580,11 +595,13 @@ export class AgentWorktreeManager {
     if (head !== retained.integrationCommit) return false
     if (linked) {
       if (linked.branch !== integrationBranch || linked.head !== head) return false
+      if (await hasProtectedIndexEntries(integrationPath)) return false
       const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], {
         ...options, cwd: integrationPath,
       })
       if (status.code !== 0 || status.timedOut || status.outputExceeded || status.stdout) return false
       if (!remove) return true
+      if (await hasProtectedIndexEntries(integrationPath)) return false
       const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', integrationPath], {
         ...options, cwd: repositoryPath,
       })

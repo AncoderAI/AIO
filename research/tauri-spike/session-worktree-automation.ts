@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { access } from 'node:fs/promises'
+import { access, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
 import { detectVerifyCommand } from '../../electron/main/long-run/detect-verify'
@@ -85,8 +86,33 @@ export async function verifyProject(cwd: string, repo: string, _sessionBase: str
   if (!result.ok) throw new Error(`npm test failed: ${result.output.slice(-500)}`)
 }
 
+// A verifier can create ignored files (node_modules, target, etc.). Keep them
+// outside the integration checkout, where ignored files may belong to the user.
+async function verifySnapshot(
+  integration: string, repository: string, base: string, verify: NonNullable<AutomationOptions['verify']>,
+): Promise<void> {
+  const commit = await git(integration, ['rev-parse', 'HEAD'])
+  const scratch = await mkdtemp(join(tmpdir(), 'aio-delivery-check-'))
+  try {
+    await git(integration, ['clone', '--quiet', '--shared', '--no-checkout', '--', integration, scratch])
+    await git(scratch, ['checkout', '--quiet', '--detach', commit])
+    await verify(scratch, repository, base)
+    if (await git(scratch, ['rev-parse', 'HEAD']) !== commit
+      || await git(scratch, ['status', '--porcelain=v1', '--untracked-files=all'])) {
+      throw new Error('Verification modified the checked revision')
+    }
+  } finally {
+    await rm(scratch, { recursive: true, force: true, maxRetries: 3 })
+  }
+}
+
 export class SessionWorktreeAutomation {
-  private readonly active = new Map<string, { record: AgentWorktreeRecord; done: Promise<void>; queued?: string }>()
+  private readonly active = new Map<string, {
+    record: AgentWorktreeRecord
+    done: Promise<void>
+    accepting: Promise<void>
+    queued?: string
+  }>()
   private readonly targets = new Map<string, Promise<void>>()
 
   constructor(private readonly options: AutomationOptions) {}
@@ -106,9 +132,13 @@ export class SessionWorktreeAutomation {
 
   async pinDelivery(input: AgentWorktreeRecord, commit: string): Promise<void> {
     const record = this.active.get(input.id)?.record ?? input
-    if (commit === record.baseCommit || record.automation?.deliveryCommit === commit
-      || record.automation?.pendingDeliveryCommit === commit) return
+    if (commit === record.baseCommit || record.automation?.pendingDeliveryCommit === commit) return
     const status = record.automation
+    const current = status?.pendingDeliveryCommit ?? status?.deliveryCommit
+    if (current === commit || (current && await this.contains(record.cwd, commit, current))) return
+    if (current && !await this.contains(record.cwd, current, commit)) {
+      throw new Error('Concurrent deliveries are not on the same session history')
+    }
     if (status && (status.phase === 'integrating' || status.integrationPath || status.integrationBranch || status.phase === 'merged')) {
       await this.update(record, { phase: status.phase, deliveryCommit: status.deliveryCommit, pendingDeliveryCommit: commit })
       return
@@ -127,10 +157,26 @@ export class SessionWorktreeAutomation {
   async publish(record: AgentWorktreeRecord, repositoryPath: string, commit: string): Promise<void> {
     const running = this.active.get(record.id)
     if (!running) return this.start(record, repositoryPath, commit)
-    // A session's commits are cumulative. Keep the newest one on the same
-    // record as the active delivery, even when the caller has a stale copy.
-    running.queued = commit
-    await this.pinDelivery(running.record, commit)
+    const accepted = running.accepting.then(async () => {
+      const pending = running.record.automation?.pendingDeliveryCommit
+      const current = running.queued
+        ?? pending
+        ?? running.record.automation?.deliveryCommit
+      if (current === commit) {
+        if (!running.queued && pending === commit) running.queued = commit
+        return
+      }
+      if (current && await this.contains(repositoryPath, commit, current)) return
+      if (current && !await this.contains(repositoryPath, current, commit)) {
+        throw new Error('Concurrent deliveries are not on the same session history')
+      }
+      // Persist the accepted delivery before exposing it to the in-memory queue.
+      await this.pinDelivery(running.record, commit)
+      running.queued = commit
+    })
+    // One rejected publication must not prevent later valid deliveries.
+    running.accepting = accepted.catch(() => undefined)
+    await accepted
     await running.done
   }
 
@@ -139,14 +185,29 @@ export class SessionWorktreeAutomation {
   }
 
   private start(record: AgentWorktreeRecord, repositoryPath: string, commit?: string): Promise<void> {
-    const running = { record, done: Promise.resolve(), queued: undefined as string | undefined }
+    const running = {
+      record,
+      done: Promise.resolve(),
+      accepting: Promise.resolve(),
+      queued: undefined as string | undefined,
+    }
     this.active.set(record.id, running)
     running.done = (async () => {
       try {
-        if (commit) await this.runPinned(record, repositoryPath, commit)
+        if (commit) {
+          await this.pinDelivery(record, commit)
+          const selected = record.automation?.pendingDeliveryCommit
+            ?? record.automation?.deliveryCommit
+            ?? commit
+          await this.runPinned(record, repositoryPath, selected)
+        }
         else await this.resumePinned(record, repositoryPath)
-        while (running.queued) {
+        while (true) {
+          const accepting = running.accepting
+          await accepting
+          if (accepting !== running.accepting) continue
           const next = running.queued
+          if (!next) break
           running.queued = undefined
           await this.runPinned(record, repositoryPath, next)
         }
@@ -155,6 +216,16 @@ export class SessionWorktreeAutomation {
       }
     })()
     return running.done
+  }
+
+  private async contains(repositoryPath: string, ancestor: string, descendant: string): Promise<boolean> {
+    const result = await runWorktreeGit(repositoryPath, ['merge-base', '--is-ancestor', ancestor, descendant], {
+      timeoutMs: 30_000, maxBytes: 64 * 1024,
+    })
+    if (result.code === 0 && !result.timedOut && !result.outputExceeded) return true
+    if (result.code === 1 && !result.timedOut && !result.outputExceeded) return false
+    throw new Error('Could not compare concurrent session deliveries: '
+      + (result.stderr || result.stdout).trim().slice(-500))
   }
 
   private async resumePinned(record: AgentWorktreeRecord, repositoryPath: string): Promise<void> {
@@ -334,7 +405,7 @@ export class SessionWorktreeAutomation {
       const startResolver = this.options.startResolver
       const result = await integrateSessionWorktrees({
         repositoryPath, targetBranch, integrationId: randomUUID(), managedRoot, deliveries: [delivery],
-        verify: (cwd) => verify(cwd, repositoryPath, record.baseCommit),
+        verify: (cwd) => verifySnapshot(cwd, repositoryPath, record.baseCommit, verify),
         resolveConflict: startResolver ? (path, files, delivery) => startResolver(record, path, files, delivery) : undefined,
         hooks,
       })
@@ -366,7 +437,7 @@ export class SessionWorktreeAutomation {
       includedCommits: [deliveryCommit],
       expectedCommit: retained.integrationCommit,
       verifiedCommit: retained.verifiedCommit,
-      verify: (cwd) => verify(cwd, repositoryPath, record.baseCommit),
+      verify: (cwd) => verifySnapshot(cwd, repositoryPath, record.baseCommit, verify),
       hooks: this.hooks(record, deliveryCommit),
     })
   }
