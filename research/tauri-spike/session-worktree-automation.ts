@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { access, rm } from 'node:fs/promises'
+import { access, lstat, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
@@ -15,6 +15,7 @@ import {
 } from './session-worktree-merge'
 
 interface AutomationOptions {
+  reload?(projectId: string): Promise<AgentWorktreeRecord | undefined>
   scratchRoot?: string
   update(record: AgentWorktreeRecord, status: AgentWorktreeAutomationStatus): Promise<unknown>
   startResolver?(record: AgentWorktreeRecord, path: string, files: readonly string[], delivery: SessionDelivery): Promise<void>
@@ -27,6 +28,43 @@ async function git(cwd: string, args: readonly string[], expected = 0): Promise<
     throw new Error(`Git ${args[0]} failed: ${(result.stderr || result.stdout).trim().slice(-500)}`)
   }
   return result.stdout.trim()
+}
+
+// A clean status can still hide files that --no-overwrite-ignore will reject.
+// Only inspect paths the retained merge would add, including rename destinations.
+async function hasCheckoutCollision(cwd: string, commit: string): Promise<boolean> {
+  const result = await runWorktreeGit(cwd, [
+    'diff', '--name-only', '--no-renames', '--diff-filter=A', '-z', 'HEAD', commit, '--',
+  ], { timeoutMs: 30_000, maxBytes: 4 * 1024 * 1024 })
+  if (result.code !== 0 || result.timedOut || result.outputExceeded) return true
+  const directories = new Set<string>()
+  const absent = new Set<string>()
+  for (const path of result.stdout.split('\0')) {
+    if (!path) continue
+    const parts = path.split('/')
+    for (let i = 1; i <= parts.length; i++) {
+      const prefix = parts.slice(0, i).join('/')
+      if (absent.has(prefix)) break
+      if (directories.has(prefix)) continue
+      const entry = await lstat(join(cwd, prefix)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+        return undefined
+      })
+      if (!entry) {
+        absent.add(prefix)
+        break
+      }
+      if (!entry.isDirectory()) {
+        // A tracked file can legitimately become a directory in this delivery.
+        if (i === parts.length || !await git(cwd, ['ls-files', '--', `:(literal)${prefix}`])) return true
+        absent.add(prefix)
+        break
+      }
+      directories.add(prefix)
+      if (i === parts.length && await git(cwd, ['ls-files', '--others', '--', `:(literal)${prefix}`])) return true
+    }
+  }
+  return false
 }
 
 async function npmCommand(): Promise<string[]> {
@@ -116,6 +154,7 @@ export class SessionWorktreeAutomation {
   private readonly deliveryPins = new Map<string, {
     record: AgentWorktreeRecord
     tail: Promise<void>
+    cleanup?: ReturnType<typeof setTimeout>
   }>()
   private readonly active = new Map<string, {
     record: AgentWorktreeRecord
@@ -142,15 +181,47 @@ export class SessionWorktreeAutomation {
 
   async pinDelivery(input: AgentWorktreeRecord, commit: string): Promise<void> {
     let state = this.deliveryPins.get(input.id)
+    const firstPin = !state
     if (!state) {
       state = { record: this.active.get(input.id)?.record ?? input, tail: Promise.resolve() }
       this.deliveryPins.set(input.id, state)
     }
+    if (state.cleanup) clearTimeout(state.cleanup)
     const pinState = state
-    const operation = pinState.tail.then(() => this.pinDeliveryNow(pinState.record, commit))
+    const operation = pinState.tail.then(async () => {
+      const record = pinState.record
+      if (firstPin && this.options.reload) {
+        const latest = await this.options.reload(record.projectId)
+        if (!latest || latest.id !== record.id || latest.cwd !== record.cwd || latest.branch !== record.branch) {
+          throw new Error('Session worktree identity changed before delivery')
+        }
+        record.automation = latest.automation
+        record.baseCommit = latest.baseCommit
+        record.targetBranch = latest.targetBranch
+      }
+      await this.pinDeliveryNow(record, commit)
+    })
     // A rejected stale/divergent pin must not poison later valid completions.
     state.tail = operation.catch(() => undefined)
-    await operation
+    try { await operation }
+    finally { this.scheduleDeliveryPinCleanup(input.id, pinState) }
+  }
+
+  private scheduleDeliveryPinCleanup(id: string, state: NonNullable<ReturnType<typeof this.deliveryPins.get>>): void {
+    if (state.cleanup) clearTimeout(state.cleanup)
+    const tail = state.tail
+    // A preceding pin can finish while a later pin is still queued on `tail`.
+    // Arm cleanup only after that exact chain settles, then leave one event-loop
+    // turn for the immediate publish call to claim the authoritative record.
+    void tail.finally(() => {
+      if (this.deliveryPins.get(id) !== state || state.tail !== tail || this.active.has(id)) return
+      state.cleanup = setTimeout(() => {
+        if (this.deliveryPins.get(id) === state && state.tail === tail && !this.active.has(id)) {
+          this.deliveryPins.delete(id)
+        }
+      })
+      state.cleanup.unref?.()
+    })
   }
 
   private async pinDeliveryNow(record: AgentWorktreeRecord, commit: string): Promise<void> {
@@ -236,6 +307,8 @@ export class SessionWorktreeAutomation {
         }
       } finally {
         this.active.delete(record.id)
+        const pinState = this.deliveryPins.get(record.id)
+        if (pinState) this.scheduleDeliveryPinCleanup(record.id, pinState)
       }
     })()
     return running.done
@@ -267,7 +340,12 @@ export class SessionWorktreeAutomation {
     }
     if (status.phase === 'blocked' && status.retryWhenClean && record.targetBranch) {
       const target = (await listGitWorktrees(repositoryPath)).find((candidate) => candidate.branch === record.targetBranch)
-      if (target && await git(target.path, ['status', '--porcelain=v1', '--untracked-files=all'])) return
+      if (target) {
+        if (await git(target.path, ['status', '--porcelain=v1', '--untracked-files=all'])
+          || await hasProtectedIndexEntries(target.path)) return
+        if (status.integrationCommit && target.head === status.baselineCommit
+          && await hasCheckoutCollision(target.path, status.integrationCommit)) return
+      }
     } else if (status.phase !== 'queued' && status.phase !== 'integrating') return
     await this.runPinned(record, repositoryPath, status.deliveryCommit)
   }
@@ -524,10 +602,12 @@ export class SessionWorktreeAutomation {
         retainedIntegrations.push(retained)
       }
     }
-    await this.update(record, {
-      phase: status.phase, deliveryCommit: status.deliveryCommit,
-      retainedIntegrations: retainedIntegrations.length ? retainedIntegrations : undefined,
-    })
+    if (retainedIntegrations.length !== status.retainedIntegrations.length) {
+      await this.update(record, {
+        phase: status.phase, deliveryCommit: status.deliveryCommit,
+        retainedIntegrations: retainedIntegrations.length ? retainedIntegrations : undefined,
+      })
+    }
   }
 
   private async cleanupActiveIntegration(record: AgentWorktreeRecord, repositoryPath: string): Promise<void> {

@@ -1595,6 +1595,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     .catch(error => diagnostic(`[workbench-service] verification cleanup: ${errorMessage(error)}`))
   const worktreeAutomation = new SessionWorktreeAutomation({
     scratchRoot,
+    reload: projectId => agentWorktrees.findByProjectId(projectId),
     update: (record, status) => agentWorktrees.updateAutomation(record.id, status),
     startResolver: async (record, path, files, delivery) => {
       const existed = context.store.getProjects().some((project) => resolve(project.primaryFolder) === resolve(path))

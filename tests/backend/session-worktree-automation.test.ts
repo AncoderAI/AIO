@@ -217,6 +217,55 @@ describe('automatic session delivery', () => {
     }
   }, 30_000)
 
+  it('reloads a persisted newer pin when delayed publication outlives the cache', async () => {
+    const record = session('delayed-pin')
+    try {
+      let saved: AgentWorktreeAutomationStatus | undefined
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { saved = { ...status } },
+        reload: async () => ({ ...record, automation: saved }),
+        verify: async () => undefined,
+      })
+      await writeFile(join(record.cwd, 'result.txt'), 'first')
+      const first = await automation.snapshot(record)
+      await writeFile(join(record.cwd, 'result.txt'), 'second')
+      const second = await automation.snapshot(record)
+      await automation.pinDelivery({ ...record }, second)
+      await vi.waitFor(() => expect(Reflect.get(automation, 'deliveryPins').size).toBe(0))
+      await automation.publish(record, repo, first)
+      expect(saved).toMatchObject({ phase: 'merged', deliveryCommit: second })
+      expect(await readFile(join(repo, 'result.txt'), 'utf8')).toBe('second')
+    } finally { await dispose(record) }
+  }, 60_000)
+
+  it('evicts idle delivery pins and uses refreshed lifecycle fields after reopen', async () => {
+    const record = session('pin-lifecycle')
+    try {
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { _record.automation = status },
+        verify: async () => undefined,
+      })
+      await writeFile(join(record.cwd, 'result.txt'), 'first')
+      await automation.deliver(record, repo)
+      await vi.waitFor(() => {
+        const pins = Reflect.get(automation, 'deliveryPins') as Map<string, unknown>
+        expect(pins.size).toBe(0)
+      })
+
+      record.targetBranch = 'missing-target'
+      await writeFile(join(record.cwd, 'result.txt'), 'second')
+      const delivery = await automation.snapshot(record)
+      if (!record.automation) throw new Error('Expected completed automation state')
+      const reopened = { ...record, targetBranch: 'main', automation: { ...record.automation } }
+      await automation.publish(reopened, repo, delivery)
+
+      expect(reopened.automation).toMatchObject({ phase: 'merged', deliveryCommit: delivery })
+      expect(await readFile(join(repo, 'result.txt'), 'utf8')).toBe('second')
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
   it('reuses a verified integration after the target becomes clean and skips re-verification', async () => {
     const record = session('retained')
     try {
