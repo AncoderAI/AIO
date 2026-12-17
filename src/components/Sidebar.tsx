@@ -92,6 +92,41 @@ const statusLabelKey: Record<SessionRecord['status'], MessageKey> = {
 }
 
 export const SIDEBAR_SESSION_LIMIT = 7
+export const SIDEBAR_HISTORY_STATE_KEY = 'aio.sidebar-history.v1'
+
+interface SidebarHistoryState {
+  expandedProjectIds: string[]
+  visibleSessionLimits: Record<string, number>
+}
+
+const EMPTY_SIDEBAR_HISTORY_STATE: SidebarHistoryState = { expandedProjectIds: [], visibleSessionLimits: {} }
+
+export function readSidebarHistoryState(): SidebarHistoryState {
+  if (typeof window === 'undefined') return EMPTY_SIDEBAR_HISTORY_STATE
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(SIDEBAR_HISTORY_STATE_KEY) ?? 'null')
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return EMPTY_SIDEBAR_HISTORY_STATE
+    const value = parsed as Record<string, unknown>
+    const expandedProjectIds = Array.isArray(value.expandedProjectIds)
+      ? [...new Set(value.expandedProjectIds.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 512))].slice(0, 500)
+      : []
+    const limits = value.visibleSessionLimits
+    const visibleSessionLimits = limits && typeof limits === 'object' && !Array.isArray(limits)
+      ? Object.fromEntries(Object.entries(limits).filter(([id, limit]) => id.length > 0 && id.length <= 512
+        && typeof limit === 'number' && Number.isSafeInteger(limit) && limit >= SIDEBAR_SESSION_LIMIT && limit <= 10_000).slice(0, 500))
+      : {}
+    return { expandedProjectIds, visibleSessionLimits }
+  } catch {
+    return EMPTY_SIDEBAR_HISTORY_STATE
+  }
+}
+
+export function writeSidebarHistoryState(update: Partial<SidebarHistoryState>): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(SIDEBAR_HISTORY_STATE_KEY, JSON.stringify({ ...readSidebarHistoryState(), ...update }))
+  } catch {}
+}
 
 export interface SidebarIndexStats {
   projectPaths: number
@@ -248,7 +283,8 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
-  const [visibleSessionLimits, setVisibleSessionLimits] = useState<Record<string, number>>({})
+  const [visibleSessionLimits, setVisibleSessionLimits] = useState<Record<string, number>>(() => readSidebarHistoryState().visibleSessionLimits)
+  useEffect(() => writeSidebarHistoryState({ visibleSessionLimits }), [visibleSessionLimits])
   const [searchOpen, setSearchOpen] = useState(false)
   const sidebarRef = useFocusTrap<HTMLElement>(overlay, onClose)
   const [projectMenu, setProjectMenu] = useState<string | null>(null)
