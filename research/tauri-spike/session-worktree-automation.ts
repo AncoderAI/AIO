@@ -151,6 +151,7 @@ async function verifySnapshot(
 }
 
 export class SessionWorktreeAutomation {
+  private closing = false
   private readonly deliveryPins = new Map<string, {
     record: AgentWorktreeRecord
     tail: Promise<void>
@@ -169,6 +170,11 @@ export class SessionWorktreeAutomation {
 
   isRunning(id: string): boolean {
     return this.active.has(id)
+  }
+
+  /** Stops new delivery admission while persisted work remains restartable. */
+  closeAdmission(): void {
+    this.closing = true
   }
 
   /** Waits for work already admitted before shutdown. Durable state remains restartable on timeout. */
@@ -206,6 +212,7 @@ export class SessionWorktreeAutomation {
   }
 
   async pinDelivery(input: AgentWorktreeRecord, commit: string): Promise<void> {
+    if (this.closing) throw new Error('Worktree delivery is closing and will resume after restart')
     let state = this.deliveryPins.get(input.id)
     const firstPin = !state
     if (!state) {
@@ -270,14 +277,17 @@ export class SessionWorktreeAutomation {
   }
 
   async deliver(record: AgentWorktreeRecord, repositoryPath: string): Promise<void> {
+    if (this.closing) throw new Error('Worktree delivery is closing and will resume after restart')
     await this.publish(record, repositoryPath, await this.snapshot(record))
   }
 
   async deliverCommit(record: AgentWorktreeRecord, repositoryPath: string, commit: string): Promise<void> {
+    if (this.closing) throw new Error('Worktree delivery is closing and will resume after restart')
     await this.publish(record, repositoryPath, commit)
   }
 
   async publish(record: AgentWorktreeRecord, repositoryPath: string, commit: string): Promise<void> {
+    if (this.closing) throw new Error('Worktree delivery is closing and will resume after restart')
     const running = this.active.get(record.id)
     if (!running) return this.start(record, repositoryPath, commit)
     const accepted = running.accepting.then(async () => {
@@ -304,6 +314,7 @@ export class SessionWorktreeAutomation {
   }
 
   async resume(record: AgentWorktreeRecord, repositoryPath: string): Promise<void> {
+    if (this.closing) return
     if (!this.active.has(record.id)) await this.start(record, repositoryPath)
   }
 

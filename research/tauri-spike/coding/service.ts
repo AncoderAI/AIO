@@ -12,7 +12,7 @@ import { runProcess } from '../../../electron/main/process-utils'
 import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
 import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
-import { recoverNativeHistory } from './native-recovery'
+import { recoverNativeHistory, transcriptUnchanged, type TranscriptStamp } from './native-recovery'
 import { aioBotConversationId, offsetHeadlessCursor, paginateHeadlessMessages, visibleHeadlessPrompt } from '../headless-history'
 
 const MAX_SESSIONS = 200
@@ -186,6 +186,7 @@ export class CodingCliService {
   private readonly active = new Map<string, ActiveTurn>()
   private readonly admitting = new Set<string>()
   private readonly repairs = new Map<string, Promise<void>>()
+  private readonly historyChecks = new Map<string, { revision: number; stamp: TranscriptStamp }>()
   private readonly deltas = new Map<string, PendingDelta>()
   private readonly activityDeltas = new Map<string, PendingActivity>()
   private readonly streamed = new Set<string>()
@@ -324,7 +325,7 @@ export class CodingCliService {
     await this.restore()
     const session = await this.findSession(id)
     if (!session || session.cwd !== cwd || session.role === 'bot') throw new Error('Coding session was not found')
-    if (!before) await this.recoverMissingReplies(session)
+    await this.recoverMissingReplies(session)
     if (session.status === 'running') {
       return snapshot(session)
     }
@@ -350,10 +351,25 @@ export class CodingCliService {
   }
 
   private async repairHistory(session: StoredSession): Promise<void> {
+    const cached = this.historyChecks.get(session.id)
+    if (cached?.revision === session.revision && await transcriptUnchanged(cached.stamp)) return
+    let checked: TranscriptStamp | undefined
+    const remember = (revision: number) => {
+      if (!checked) return
+      this.historyChecks.delete(session.id)
+      if (this.historyChecks.size >= MAX_SESSIONS) {
+        const oldest = this.historyChecks.keys().next()
+        if (!oldest.done) this.historyChecks.delete(oldest.value)
+      }
+      this.historyChecks.set(session.id, { revision, stamp: checked })
+    }
     const copy = { ...session, messages: session.messages.map((message) => ({ ...message })) }
     // The provider may still be writing its transcript. Coalesce concurrent
     // reads, but allow the next open to repair remaining gaps.
-    if (!await recoverNativeHistory(copy).catch(() => false)) return
+    if (!await recoverNativeHistory(copy, { onChecked: stamp => { checked = stamp } }).catch(() => false)) {
+      remember(copy.revision)
+      return
+    }
     const revision = copy.revision
     copy.revision++
     let applied = false
@@ -368,6 +384,7 @@ export class CodingCliService {
       applied = true
     })
     if (applied && this.sessions.get(session.id) === session) await this.persist()
+    if (applied) remember(copy.revision)
   }
 
   private historySummary(projectId: string, session: StoredSession): HeadlessSessionSummary {
@@ -406,7 +423,7 @@ export class CodingCliService {
     await this.restore()
     const session = await this.findSession(id)
     if (!session || !await ownsCwd(session.cwd)) return null
-    if (!before) await this.recoverMissingReplies(session)
+    await this.recoverMissingReplies(session)
     return { ...this.historySummary(projectId, session), ...await this.historyPage(session, before, true) }
   }
 

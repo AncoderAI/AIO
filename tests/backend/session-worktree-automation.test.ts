@@ -133,6 +133,26 @@ describe('automatic session delivery', () => {
     }
   }, 30_000)
 
+  it('rejects late delivery admission after shutdown starts', async () => {
+    const record = session('shutdown-admission')
+    try {
+      await writeFile(join(record.cwd, 'result.txt'), 'result')
+      const automation = new SessionWorktreeAutomation({
+        update: async (_record, status) => { record.automation = status },
+        verify: async () => undefined,
+      })
+      const commit = await automation.snapshot(record)
+      automation.closeAdmission()
+      await expect(automation.pinDelivery(record, commit)).rejects.toThrow('will resume after restart')
+      await expect(automation.publish(record, repo, commit)).rejects.toThrow('will resume after restart')
+      await automation.resume(record, repo)
+      expect(record.automation).toBeUndefined()
+      expect(git(repo, 'rev-parse', 'HEAD')).toBe(base)
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
   it('ignores an older publish that arrives after a newer queued delivery', async () => {
     const record = session('out-of-order')
     try {

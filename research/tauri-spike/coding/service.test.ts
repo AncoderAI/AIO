@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -246,7 +247,16 @@ test('retries an unavailable transcript on the next read without a restart', asy
     { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inspect' }] } },
     { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'found' }] } },
   ].map(entry => JSON.stringify(entry)).join('\n'))
+  const stream = t.mock.method(fs, 'createReadStream')
+  const transcript = join(directory, 'rollout-delayed-log.jsonl')
+  const reads = () => stream.mock.calls.filter(call => call.arguments[0] === transcript).length
+  assert.equal((await service.read(harness.cwd, id, '2')).messages[1].text, 'found')
   assert.equal((await service.read(harness.cwd, id)).messages[1].text, 'found')
+  assert.equal(reads(), 1)
+  await writeFile(transcript, (await readFile(transcript, 'utf8')).replace('found', 'found later'))
+  const recovered = await service.readHeadlessHistory('project', id, async () => true, '2')
+  assert.equal(recovered?.messages.at(-1)?.text, 'found later')
+  assert.equal(reads(), 2)
 })
 
 test('archives message-count overflow and pages the complete history after restart', async (t) => {

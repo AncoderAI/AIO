@@ -25,6 +25,21 @@ export interface RecoverableNativeSession {
 export interface NativeRecoveryOptions {
   codexRoot?: string
   claudeRoot?: string
+  onChecked?(stamp: TranscriptStamp): void
+}
+
+export interface TranscriptStamp {
+  path: string
+  version: string
+}
+
+async function transcriptVersion(path: string): Promise<string | undefined> {
+  const info = await stat(path, { bigint: true }).catch(() => undefined)
+  return info?.isFile() ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':') : undefined
+}
+
+export async function transcriptUnchanged(stamp: TranscriptStamp): Promise<boolean> {
+  return await transcriptVersion(stamp.path) === stamp.version
 }
 
 interface NativeTurn {
@@ -136,36 +151,39 @@ function codexTurns(values: unknown[], nativeId: string, cwd: string): NativeTur
   if (metadataId !== nativeId || typeof payload?.cwd !== 'string' || !samePath(payload.cwd, cwd)) return undefined
 
   const turns: NativeTurn[] = []
-  let pendingPrompt: string | undefined
+  let pendingPrompts: string[] = []
   let current: { output: string[]; prompts: string[]; startedAt?: number; completedAt?: number } | undefined
   for (const raw of values) {
     const entry = record(raw)
     const item = record(entry?.payload)
     if (entry?.type === 'response_item' && item?.type === 'message' && item.role === 'user') {
       const prompt = contentText(item, 'input_text')
-      if (prompt) {
-        if (current) current.prompts.push(prompt)
-        else pendingPrompt = prompt
-      }
+      if (prompt) pendingPrompts.push(prompt)
     }
     if (entry?.type === 'event_msg' && item?.type === 'task_started') {
       if (current) turns.push({
         text: current.output.join('\n\n'), prompts: current.prompts,
         startedAt: current.startedAt, completedAt: time(entry.timestamp),
       })
-      current = { output: [], prompts: pendingPrompt ? [pendingPrompt] : [], startedAt: time(entry.timestamp) }
-      pendingPrompt = undefined
+      current = { output: [], prompts: pendingPrompts, startedAt: time(entry.timestamp) }
+      pendingPrompts = []
       continue
     }
     if (entry?.type === 'event_msg' && (item?.type === 'task_complete' || item?.type === 'turn_aborted')) {
       if (current) turns.push({
-        text: current.output.join('\n\n'), prompts: current.prompts,
+        text: current.output.join('\n\n'), prompts: [...current.prompts, ...pendingPrompts],
         startedAt: current.startedAt, completedAt: time(entry.timestamp),
       })
       current = undefined
+      pendingPrompts = []
       continue
     }
     if (!current || entry?.type !== 'response_item' || item?.type !== 'message' || item.role !== 'assistant') continue
+    // A reply before another task_started confirms these are inputs to this turn.
+    if (pendingPrompts.length) {
+      current.prompts = current.prompts.concat(pendingPrompts)
+      pendingPrompts = []
+    }
     const text = contentText(item, 'output_text')
     if (text) current.output.push(text)
   }
@@ -275,50 +293,41 @@ function sameTurn(stored: StoredTurn, native: NativeTurn): boolean {
 }
 
 function applyRecoveredTurns(session: RecoverableNativeSession, turns: NativeTurn[]): boolean {
-  const stored = storedTurns(session.messages)
-  const claimed = new Set<number>()
+  // A provider log may cover only part of the local history. A missing prompt
+  // rules out a turn only if every native turn actually supplies its prompts.
+  const prompts = turns.every(turn => turn.prompts.length)
+    ? new Set(turns.flatMap(turn => turn.prompts))
+    : undefined
+  const stored = storedTurns(session.messages).filter(turn =>
+    !prompts || !turn.prompts.length || turn.prompts.some(prompt => prompts.has(prompt)))
   let changed = false
-  // Complete local replies establish ownership first. This prevents one native
-  // reply from being copied into another missing turn with the same prompt.
-  for (let storedIndex = 0; storedIndex < stored.length; storedIndex++) {
+  const compatible = (storedIndex: number, nativeIndex: number) => {
     const item = stored[storedIndex]
-    if (!item.message.text || item.message.timestamp === undefined) continue
-    let candidates = turns.flatMap((turn, index) =>
-      !claimed.has(index) && sameTurn(item, turn) && turn.text.startsWith(item.message.text) ? [index] : [])
-    const exact = candidates.filter((index) => turns[index].text === item.message.text)
-    if (exact.length) candidates = exact
-    if (candidates.length > 1 && storedIndex + 1 < stored.length) {
-      const next = stored[storedIndex + 1]
-      let latestNext = -1
-      for (let index = turns.length - 1; index >= 0; index--) {
-        if (!claimed.has(index) && sameTurn(next, turns[index])) {
-          latestNext = index
-          break
-        }
-      }
-      if (latestNext >= 0) candidates = candidates.filter((candidate) => candidate < latestNext)
-    }
-    if (candidates.length === 1) claimed.add(candidates[0])
+    const turn = turns[nativeIndex]
+    if (!sameTurn(item, turn)) return false
+    return !item.message.text || turn.text.startsWith(item.message.text)
   }
-  const incomplete = stored.filter((item) => item.message.timestamp === undefined || !item.message.text)
-  // Store only a unique candidate per gap. Repeated prompts can otherwise
-  // allocate a quadratic number of indexes in a large transcript.
-  const candidateOwners = new Uint32Array(turns.length)
-  const candidates = incomplete.map((item) => {
-    let candidate = -1
-    turns.forEach((turn, index) => {
-      if (claimed.has(index) || !sameTurn(item, turn)) return
-      candidateOwners[index]++
-      candidate = candidate === -1 ? index : -2
-    })
-    return candidate
-  })
-  for (let itemIndex = 0; itemIndex < incomplete.length; itemIndex++) {
-    const item = incomplete[itemIndex]
-    const match = candidates[itemIndex]
-    // Repeated commands such as "continue" can refer to different answers.
-    // Leave the gap visible when the native record cannot identify one turn.
-    if (match < 0 || candidateOwners[match] !== 1) continue
+  // Earliest and latest monotonic alignments bound every valid assignment.
+  // A gap is safe to repair only when both bounds select the same native turn.
+  const earliest = new Int32Array(stored.length).fill(-1)
+  let nextNative = 0
+  for (let index = 0; index < stored.length; index++) {
+    while (nextNative < turns.length && !compatible(index, nextNative)) nextNative++
+    if (nextNative >= turns.length) return false
+    earliest[index] = nextNative++
+  }
+  const latest = new Int32Array(stored.length).fill(-1)
+  nextNative = turns.length - 1
+  for (let index = stored.length - 1; index >= 0; index--) {
+    while (nextNative >= 0 && !compatible(index, nextNative)) nextNative--
+    if (nextNative < 0) return false
+    latest[index] = nextNative--
+  }
+  for (let itemIndex = 0; itemIndex < stored.length; itemIndex++) {
+    const item = stored[itemIndex]
+    if (item.message.timestamp !== undefined && item.message.text) continue
+    const match = earliest[itemIndex]
+    if (match !== latest[itemIndex]) continue
     const recovered = turns[match].text
     if (!recovered || Buffer.byteLength(recovered) > MAX_RECOVERED_MESSAGE_BYTES) continue
     if (item.message.text !== recovered && recovered.startsWith(item.message.text)) {
@@ -341,12 +350,16 @@ export async function recoverNativeHistory(
     : options.claudeRoot ?? join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects')
   const transcripts = await findTranscripts(root, `${nativeId}.jsonl`, session.provider === 'codex')
   for (const transcript of transcripts) {
+    const version = transcripts.length === 1 && options.onChecked ? await transcriptVersion(transcript) : undefined
     const values = await readJsonLines(transcript)
     if (!values) continue
     const turns = session.provider === 'codex'
       ? codexTurns(values, nativeId, session.cwd)
       : claudeTurns(values, nativeId, session.cwd)
-    if (turns && applyRecoveredTurns(session, turns)) return true
+    if (!turns) continue
+    const changed = applyRecoveredTurns(session, turns)
+    if (version && version === await transcriptVersion(transcript)) options.onChecked?.({ path: transcript, version })
+    if (changed) return true
   }
   return false
 }

@@ -122,6 +122,8 @@ interface ServiceContext {
 const MAX_WIRE_LINE_BYTES = 8 * 1024 * 1024
 const MAX_PROJECT_FILE_ENTRIES = 50_000
 const MAX_PROJECT_DIRECTORY_ENTRIES = 5_000
+// The desktop host force-stops this service after nine seconds.
+const SHUTDOWN_BUDGET_MS = 8_000
 const IGNORED_PROJECT_DIRECTORIES = new Set(['.git', 'node_modules', 'vendor', 'out', 'dist', 'build', 'release', 'coverage', '.next', '.venv'])
 const diagnostic = (...values: unknown[]): void => {
   process.stderr.write(`${values.map((value) => typeof value === 'string' ? value : JSON.stringify(value)).join(' ')}\n`)
@@ -1742,7 +1744,15 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         void headlessRecovery.updateResume(job.projectId, job.resume)
           .catch((error) => diagnostic(`[workbench-service] checkpoint headless resume: ${errorMessage(error)}`))
       }
-      if (job.status === 'completed' && job.role !== 'bot' && job.projectId) {
+      if (job.status === 'completed' && job.role !== 'bot' && job.projectId && context.shuttingDown) {
+        const projectId = job.projectId
+        const checkpoint = headlessRecovery.markCompleted(projectId)
+          .catch((error) => diagnostic(`[workbench-service] checkpoint completed worktree during shutdown: ${errorMessage(error)}`))
+          .finally(() => {
+            if (settlingWorktreeProjects.get(projectId) === checkpoint) settlingWorktreeProjects.delete(projectId)
+          })
+        settlingWorktreeProjects.set(projectId, checkpoint)
+      } else if (job.status === 'completed' && job.role !== 'bot' && job.projectId) {
         const projectId = job.projectId
         const settling = settleCompletedHeadlessWorktree(projectId)
           .catch((error) => diagnostic(`[workbench-service] automatic worktree delivery: ${errorMessage(error)}`))
@@ -2185,14 +2195,44 @@ After context compaction or a restart, use task-list --json to find your existin
     }
   })
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
+  const shutdownDeadline = Date.now() + SHUTDOWN_BUDGET_MS
+  const operationalDeadline = shutdownDeadline - 2_000
+  const waitForShutdown = async (
+    label: string, task: Promise<unknown>, maximumMs = SHUTDOWN_BUDGET_MS, deadline = operationalDeadline,
+  ): Promise<boolean> => {
+    // Observe rejection even when the shared deadline was already exhausted.
+    const observed = task.then(() => true, (error) => {
+      diagnostic(`[workbench-service] ${label}: ${errorMessage(error)}`)
+      return false
+    })
+    const remaining = Math.min(maximumMs, deadline - Date.now())
+    if (remaining <= 0) {
+      diagnostic(`[workbench-service] shutdown deadline reached before ${label}`)
+      return false
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const completed = await Promise.race([
+      observed,
+      new Promise<boolean>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout(false), remaining)
+        timer.unref?.()
+      }),
+    ])
+    if (timer) clearTimeout(timer)
+    if (!completed) diagnostic(`[workbench-service] shutdown deadline reached during ${label}`)
+    return completed
+  }
   context.shuttingDown = true
   context.stopWorktreeRetry()
+  context.worktreeAutomation.closeAdmission()
   context.headlessStarts.close()
   context.headlessCapacity.close()
   // Save streamed text before pending requests or plugin discovery consume the host's exit deadline.
-  await context.coding.checkpointBeforeShutdown().catch((error) => diagnostic(`[workbench-service] history checkpoint: ${errorMessage(error)}`))
-  await queue
-  if (!await context.worktreeAutomation.drain(2_000)) {
+  await waitForShutdown('history checkpoint', context.coding.checkpointBeforeShutdown(), 750)
+  await waitForShutdown('request queue', queue, 500)
+  await waitForShutdown('worktree settlement', Promise.allSettled([...context.settlingWorktreeProjects.values()]), 500)
+  const deliveryBudget = Math.max(0, Math.min(750, operationalDeadline - Date.now()))
+  if (!await context.worktreeAutomation.drain(deliveryBudget)) {
     diagnostic('[workbench-service] worktree delivery will resume after restart')
   }
   const running = context.terminals?.runningTerminalIds()
@@ -2201,7 +2241,8 @@ After context compaction or a restart, use task-list --json to find your existin
   let pluginStatusTimeout: ReturnType<typeof setTimeout> | undefined
   try {
     const timeout = new Promise<never>((_resolve, reject) => {
-      pluginStatusTimeout = setTimeout(() => reject(new Error('Coding CLI plugin status timed out')), 2_000)
+      pluginStatusTimeout = setTimeout(() => reject(new Error('Coding CLI plugin status timed out')),
+        Math.max(1, Math.min(250, operationalDeadline - Date.now())))
       pluginStatusTimeout.unref()
     })
     for (const plugin of await Promise.race([context.codingPlugins.list(), timeout])) {
@@ -2209,7 +2250,7 @@ After context compaction or a restart, use task-list --json to find your existin
     }
   } catch { for (const id of CODING_CLI_IDS) unavailablePlugins.add(id) }
   finally { if (pluginStatusTimeout) clearTimeout(pluginStatusTimeout) }
-  await context.store.update((state) => {
+  await waitForShutdown('terminal restore checkpoint', context.store.update((state) => {
     const projects = new Set(state.projects.map(({ id }) => id))
     state.terminalRestores = reconcileTerminalRestores({
       saved: state.terminalRestores ?? [],
@@ -2218,19 +2259,32 @@ After context compaction or a restart, use task-list --json to find your existin
       restored: context.restoredTerminalIds,
       projects,
     })
-  }).catch((error) => diagnostic(`[workbench-service] terminal restore: ${errorMessage(error)}`))
+  }), 500)
   context.projectSearch.cancelAll()
   context.terminalWorktreeDelivery.stop()
-  await context.botControl?.stop()
+  await waitForShutdown('Bot control stop', context.botControl?.stop() ?? Promise.resolve(), 500)
   activeBotControl = undefined
-  await Promise.all([context.agents.stopAll(), context.coding.stopAll(), context.terminals?.killAll(), context.codeReader.closeAll(), context.gateway.dispose(), context.initialDiscovery, ...backgroundReplies])
-  await context.grokBuild.provider.close()
-  await recovery
-  await context.headlessRecovery.flush()
-  await context.botConversations.flush()
-  await context.launchLedger.close()
-  await context.store.beginShutdown()
-  await context.flushOmpMetadata()
+  const codingStop = context.coding.stopAll()
+  await waitForShutdown('runtime stop', Promise.all([context.agents.stopAll(), codingStop, context.terminals?.killAll(), context.codeReader.closeAll(), context.gateway.dispose(), context.initialDiscovery, ...backgroundReplies]), 1_000)
+  await waitForShutdown('Grok Build stop', context.grokBuild.provider.close(), 250)
+  await waitForShutdown('recovery checkpoint', recovery, 250)
+  const finishHeadless = async () => {
+    await Promise.allSettled([...context.settlingWorktreeProjects.values()])
+    await context.headlessRecovery.flush()
+  }
+  const finishCoding = async () => {
+    await codingStop
+    await context.coding.checkpointBeforeShutdown()
+  }
+  const results = await Promise.all([
+    waitForShutdown('headless checkpoint', finishHeadless(), 1_200, shutdownDeadline),
+    waitForShutdown('coding checkpoint', finishCoding(), 1_200, shutdownDeadline),
+    waitForShutdown('Bot conversation checkpoint', context.botConversations.flush(), 1_200, shutdownDeadline),
+    waitForShutdown('launch ledger close', context.launchLedger.close(), 1_200, shutdownDeadline),
+    waitForShutdown('OMP metadata checkpoint', context.flushOmpMetadata(), 1_200, shutdownDeadline),
+  ])
+  const closed = await waitForShutdown('workspace store shutdown', context.store.beginShutdown(), 600, shutdownDeadline)
+  if (!closed || results.includes(false)) throw new Error('Shutdown ended with incomplete persistence')
 }
 
 void main().then(

@@ -138,6 +138,61 @@ test('recovers the last of three repeated prompts after exact prefix owners are 
   ])
 })
 
+test('preserves global order when repeated replies cross exact and prefix matches', async () => {
+  const codexRoot = await root()
+  const now = Date.now()
+  const value = session({ messages: [
+    { role: 'user', text: 'continue', timestamp: now }, { role: 'assistant', text: 'a', timestamp: now + 1 },
+    { role: 'user', text: 'continue', timestamp: now + 2 }, { role: 'assistant', text: 'a', timestamp: now + 3 },
+    { role: 'user', text: 'continue', timestamp: now + 4 }, { role: 'assistant', text: '' },
+  ] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('continue', ['a']), ...codexTurn('continue', ['ab']), ...codexTurn('continue', ['a']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.equal(value.messages.at(-1)?.text, 'a')
+})
+
+test('a missing earlier transcript segment does not hide an identifiable later reply', async () => {
+  const codexRoot = await root()
+  const value = session()
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('two', ['partial restored']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.deepEqual(value.messages.filter(message => message.role === 'assistant').map(message => message.text),
+    ['complete', 'partial restored', ''])
+})
+
+test('recovers the third reply after two identical complete replies', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [
+    { role: 'user', text: 'go' }, { role: 'assistant', text: 'OK', timestamp: 1000 },
+    { role: 'user', text: 'go' }, { role: 'assistant', text: 'OK', timestamp: 2000 },
+    { role: 'user', text: 'go' }, { role: 'assistant', text: '' },
+  ] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('go', ['OK']), ...codexTurn('go', ['OK']), ...codexTurn('go', ['third']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.equal(value.messages.at(-1)?.text, 'third')
+})
+
+test('keeps a prompt after an unterminated turn with the next native turn', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [{ role: 'user', text: 'second' }, { role: 'assistant', text: '' }] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('first', ['first answer']).slice(0, -1),
+    ...codexTurn('second', ['second answer']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.equal(value.messages[1].text, 'second answer')
+})
+
 test('does not guess which of two missing repeated prompts owns one native reply', async () => {
   const codexRoot = await root()
   const value = session({ messages: [
