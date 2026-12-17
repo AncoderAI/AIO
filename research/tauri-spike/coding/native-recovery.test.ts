@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import test from 'node:test'
+import { recoverNativeHistory, type RecoverableNativeSession } from './native-recovery'
+
+const roots: string[] = []
+
+async function root(): Promise<string> {
+  const value = await mkdtemp(join(tmpdir(), 'aio-native-recovery-'))
+  roots.push(value)
+  return value
+}
+
+test.after(async () => {
+  await Promise.all(roots.map((value) => rm(value, { recursive: true, force: true })))
+})
+
+async function jsonl(path: string, values: unknown[]): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, `${values.map((value) => JSON.stringify(value)).join('\n')}\n`)
+}
+
+function session(overrides: Partial<RecoverableNativeSession> = {}): RecoverableNativeSession {
+  return {
+    provider: 'codex',
+    nativeId: 'native-123',
+    cwd: join(tmpdir(), 'project'),
+    messages: [
+      { role: 'user', text: 'one' },
+      { role: 'assistant', text: 'complete' },
+      { role: 'user', text: 'two' },
+      { role: 'assistant', text: 'partial' },
+      { role: 'user', text: 'three' },
+      { role: 'assistant', text: '' },
+    ],
+    ...overrides,
+  }
+}
+
+function codexTurn(prompt: string, texts: string[], terminal: 'task_complete' | 'turn_aborted' | undefined = 'task_complete'): unknown[] {
+  return [
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] } },
+    { type: 'event_msg', payload: { type: 'task_started' } },
+    ...texts.map((text, index) => ({
+      type: 'response_item',
+      payload: { type: 'message', role: 'assistant', phase: index === texts.length - 1 ? 'final_answer' : 'commentary', content: [{ type: 'output_text', text }] },
+    })),
+    ...(terminal ? [{ type: 'event_msg', payload: { type: terminal } }] : []),
+  ]
+}
+
+test('recovers empty and prefix-truncated Codex turns, including an aborted turn', async () => {
+  const codexRoot = await root()
+  const value = session()
+  const file = join(codexRoot, '2026', '12', '17', `rollout-${value.nativeId}.jsonl`)
+  await jsonl(file, [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('one', ['complete']),
+    ...codexTurn('two', ['partial', 'restored'], undefined),
+    ...codexTurn('three', ['progress before interruption'], 'turn_aborted'),
+  ])
+
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.deepEqual(value.messages.filter((message) => message.role === 'assistant').map((message) => message.text), [
+    'complete', 'partial\n\nrestored', 'progress before interruption',
+  ])
+})
+
+test('refuses ambiguous repeated prompts instead of copying an earlier reply', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [{ role: 'user', text: 'continue' }, { role: 'assistant', text: '' }] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('continue', ['first']),
+    ...codexTurn('continue', ['second']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), false)
+  assert.equal(value.messages[1].text, '')
+})
+
+test('refuses Codex logs with a different identity or workspace', async () => {
+  for (const mismatch of ['identity', 'cwd'] as const) {
+    const codexRoot = await root()
+    const value = session({ messages: [{ role: 'assistant', text: '' }] })
+    await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+      { type: 'session_meta', payload: {
+        id: mismatch === 'identity' ? 'other-native' : value.nativeId,
+        cwd: mismatch === 'cwd' ? join(tmpdir(), 'other-project') : value.cwd,
+      } },
+      ...codexTurn('one', ['must not cross sessions']),
+    ])
+    assert.equal(await recoverNativeHistory(value, { codexRoot }), false)
+    assert.equal(value.messages[0].text, '')
+  }
+})
+
+test('does not overwrite divergent assistant text', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [{ role: 'assistant', text: 'locally complete answer' }] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('one', ['different native answer']),
+  ])
+
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), false)
+  assert.equal(value.messages[0].text, 'locally complete answer')
+})
+
+test('does not recover an empty message by position alone', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [{ role: 'user', text: 'unrelated' }, { role: 'assistant', text: '' }] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('different prompt', ['different turn']),
+  ])
+
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), false)
+  assert.equal(value.messages[1].text, '')
+})
+
+test('uses the native turn time window when prompt text is unavailable', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [{ role: 'assistant', text: '', timestamp: Date.parse('2026-12-17T01:00:05Z') }] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    { type: 'event_msg', timestamp: '2026-12-17T01:00:00Z', payload: { type: 'task_started' } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'timed turn' }] } },
+    { type: 'event_msg', timestamp: '2026-12-17T01:00:10Z', payload: { type: 'task_complete' } },
+  ])
+
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.equal(value.messages[0].text, 'timed turn')
+})
+
+test('recovers only root Claude text and ignores tool results and sidechains', async () => {
+  const claudeRoot = await root()
+  const value = session({
+    provider: 'claude', nativeId: 'claude-456',
+    messages: [
+      { role: 'user', text: 'one' }, { role: 'assistant', text: 'first' },
+      { role: 'user', text: 'two' }, { role: 'assistant', text: '' },
+    ],
+  })
+  const common = { sessionId: value.nativeId, cwd: value.cwd, isSidechain: false }
+  await jsonl(join(claudeRoot, 'encoded-project', `${value.nativeId}.jsonl`), [
+    { ...common, type: 'user', message: { role: 'user', content: 'one' } },
+    { ...common, type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'first' }] } },
+    { ...common, type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'ignored' }] } },
+    { ...common, type: 'user', message: { role: 'user', content: 'two' } },
+    { ...common, type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'progress' }, { type: 'tool_use' }] } },
+    { ...common, type: 'assistant', isSidechain: true, message: { role: 'assistant', content: [{ type: 'text', text: 'child' }] } },
+    { ...common, type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'finished' }] } },
+  ])
+
+  assert.equal(await recoverNativeHistory(value, { claudeRoot }), true)
+  assert.deepEqual(value.messages.filter((message) => message.role === 'assistant').map((message) => message.text), [
+    'first', 'progress\n\nfinished',
+  ])
+})
+
+test('returns safely for unsupported sessions and malformed transcripts', async () => {
+  const codexRoot = await root()
+  const invalid = session({ nativeId: '../escape', messages: [{ role: 'assistant', text: '' }] })
+  assert.equal(await recoverNativeHistory(invalid, { codexRoot }), false)
+
+  const malformed = session({ messages: [{ role: 'assistant', text: '' }] })
+  await writeFile(join(codexRoot, `rollout-${malformed.nativeId}.jsonl`), '{bad json\n')
+  assert.equal(await recoverNativeHistory(malformed, { codexRoot }), false)
+  assert.equal(malformed.messages[0].text, '')
+})

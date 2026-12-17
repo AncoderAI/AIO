@@ -962,7 +962,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'coding:list':
       return context.coding.list(first)
     case 'coding:list-summaries': return context.coding.listSummaries(first, second)
-    case 'coding:read': return context.coding.read(first, second)
+    case 'coding:read': return context.coding.read(first, second,
+      third === undefined ? undefined : requireString(third, 'coding history cursor', { min: 1, max: 64 }))
     case 'coding:send':
       if (!isRecord(first) || (first.provider !== 'claude' && first.provider !== 'codex')) throw new TypeError('Invalid coding CLI provider')
       return context.coding.send(first, undefined, await context.codingPlugins.requireReady(first.provider))
@@ -2109,6 +2110,8 @@ After context compaction or a restart, use task-list --json to find your existin
   context.shuttingDown = true
   context.headlessStarts.close()
   context.headlessCapacity.close()
+  // Save streamed text before pending requests or plugin discovery consume the host's exit deadline.
+  await context.coding.checkpointBeforeShutdown().catch((error) => diagnostic('[workbench-service] history checkpoint: ' + errorMessage(error)))
   await queue
   const running = context.terminals?.runningTerminalIds()
   const runningEntries = [...context.terminalRestores].filter(([id]) => running?.has(id)).map(([, entry]) => entry)

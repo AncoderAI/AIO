@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, realpath, rm, rmdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -26,9 +26,66 @@ const testService = async (run: CodingRunner, opts: { available?: boolean } = {}
     deltas.push(delta)
     timeline.push('delta:' + delta.chunk)
   })
-  const cleanup = async () => { await rm(file, { force: true }); await rmdir(directory) }
+  const cleanup = async () => { await rm(directory, { recursive: true, force: true }) }
   return { file, directory, cwd, updates, deltas, timeline, terminal, make, cleanup }
 }
+
+test('checkpoints a streaming turn and flushes newer text before runner shutdown', async (t) => {
+  let emit!: (text: string) => void
+  const harness = await testService(async (turn) => {
+    emit = turn.onDelta
+    emit('partial')
+    await new Promise<void>((resolve) => turn.signal.addEventListener('abort', () => resolve(), { once: true }))
+    return { nativeId: 'interrupted', text: '', finalText: '' }
+  })
+  const service = harness.make()
+  t.after(async () => { await service.stopAll(); await harness.cleanup() })
+  const started = await service.send({ cwd: harness.cwd, provider: 'codex', prompt: 'stream' })
+  const savedText = async () => JSON.parse(await readFile(harness.file, 'utf8'))[0].messages.at(-1).text
+  for (let attempt = 0; attempt < 60 && !await savedText(); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  assert.equal(await savedText(), 'partial')
+  const interrupted = await harness.make().read(harness.cwd, started.id)
+  assert.equal(interrupted.status, 'failed')
+  assert.equal(interrupted.messages.at(-1)?.text, 'partial')
+  emit(' plus latest')
+  await service.checkpointBeforeShutdown()
+  assert.equal(await savedText(), 'partial plus latest')
+  await service.stopAll()
+  assert.equal(await savedText(), 'partial plus latest')
+})
+
+test('recovered interrupted text survives a second restart without the provider log', async (t) => {
+  const harness = await testService(async () => { throw new Error('Unexpected launch') })
+  const original = process.env.CODEX_HOME
+  process.env.CODEX_HOME = harness.directory
+  t.after(async () => {
+    if (original === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = original
+    await harness.cleanup()
+  })
+  const id = 'restart-test'
+  const nativeId = 'restart-native'
+  await writeFile(harness.file, JSON.stringify([{
+    id, nativeId, cwd: harness.cwd, provider: 'codex', status: 'running', revision: 2,
+    messages: [{ role: 'user', text: 'inspect' }, { role: 'assistant', text: 'part' }],
+  }]))
+  const directory = join(harness.directory, 'sessions')
+  await mkdir(directory)
+  const transcript = join(directory, 'rollout-restart-native.jsonl')
+  await writeFile(transcript, [
+    { type: 'session_meta', payload: { id: nativeId, cwd: harness.cwd } },
+    { type: 'event_msg', payload: { type: 'task_started' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inspect' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'partial response' }] } },
+  ].map((entry) => JSON.stringify(entry)).join('\n'))
+  await harness.make().restore()
+  await rm(transcript)
+  const session = await harness.make().read(harness.cwd, id)
+  assert.equal(session.messages.at(-1)?.text, 'partial response')
+  assert.equal(session.status, 'failed')
+})
 
 test('validates an explicitly configured native CLI with its version command', async () => {
   const detected = await detectCodingExecutable('claude', { explicitPath: process.execPath })
@@ -101,6 +158,88 @@ test('persists complete long replies and more than sixteen historic messages', a
   assert.doesNotMatch(await readFile(harness.file, 'utf8'), /truncated/i)
 })
 
+test('archives message-count overflow and pages the complete history after restart', async (t) => {
+  const harness = await testService(async () => ({ nativeId: 'resume-test', text: 'continued', finalText: 'continued' }))
+  t.after(harness.cleanup)
+  const id = 'overflow-session'
+  const messages = Array.from({ length: 10_402 }, (_, index) => ({
+    role: index % 2 ? 'assistant' : 'user',
+    text: `message-${index}`,
+  }))
+  await writeFile(harness.file, JSON.stringify([{
+    id,
+    provider: 'codex',
+    nativeId: 'resume-test',
+    cwd: harness.cwd,
+    status: 'idle',
+    revision: 1,
+    messages,
+  }]), 'utf8')
+
+  const service = harness.make()
+  await service.restore()
+  const finished = harness.terminal()
+  await service.send({ cwd: harness.cwd, sessionId: id, provider: 'codex', prompt: 'continue' })
+  const completed = await finished
+  assert.ok('olderCursor' in completed && completed.olderCursor)
+  messages.push({ role: 'user', text: 'continue' }, { role: 'assistant', text: 'continued' })
+  const restored = harness.make()
+  await restored.restore()
+  let cursor: string | undefined
+  const read: typeof messages = []
+  do {
+    const page = await restored.readHeadlessHistory('project', id, async () => true, cursor)
+    assert.ok(page)
+    read.unshift(...page.messages)
+    cursor = page.olderCursor
+  } while (cursor)
+
+  assert.equal(read.length, messages.length)
+  assert.deepEqual(read.map(({ role, text }) => ({ role, text })), messages)
+  let ordinary = await restored.read(harness.cwd, id)
+  const ordinaryText = ordinary.messages.map((message) => message.text)
+  let pages = 1
+  while (ordinary.olderCursor) {
+    ordinary = await restored.read(harness.cwd, id, ordinary.olderCursor)
+    ordinaryText.unshift(...ordinary.messages.map((message) => message.text))
+    pages++
+  }
+  assert.ok(pages >= 4)
+  assert.deepEqual(ordinaryText, messages.map((message) => message.text))
+  assert.match(await readFile(harness.file, 'utf8'), /archivedMessageCount/)
+})
+
+test('archives byte overflow and restores it through headless history', async (t) => {
+  const harness = await testService(async () => { throw new Error('Unexpected launch') })
+  t.after(harness.cleanup)
+  const id = 'byte-overflow-session'
+  const large = 'x'.repeat(8 * 1024 * 1024 - 1_024)
+  await writeFile(harness.file, JSON.stringify([{
+    id,
+    provider: 'claude',
+    cwd: harness.cwd,
+    status: 'idle',
+    revision: 1,
+    messages: [
+      { role: 'user', text: 'first prompt' },
+      { role: 'assistant', text: large },
+      { role: 'user', text: large },
+    ],
+  }]), 'utf8')
+
+  const service = harness.make()
+  await service.restore()
+  let cursor: string | undefined
+  const text: string[] = []
+  do {
+    const page = await service.readHeadlessHistory('project', id, async () => true, cursor)
+    assert.ok(page)
+    text.unshift(...page.messages.map((message) => message.text))
+    cursor = page.olderCursor
+  } while (cursor)
+  assert.equal(text.join(''), 'first prompt' + large + large)
+})
+
 test('excludes ungranted projects and cancels only the owning turn', async (t) => {
   const harness = await testService((turn) => new Promise((_resolve, reject) => {
     turn.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
@@ -163,7 +302,11 @@ test('lists lightweight provider summaries and reads one selected conversation',
     title: 'Inspect startup history loading',
   }])
   assert.equal('messages' in summaries[0], false)
-  assert.deepEqual((await service.read(harness.cwd, codex.id)).messages, [
+  const { messages } = await service.read(harness.cwd, codex.id)
+  assert.equal(typeof messages[0].timestamp, 'number')
+  assert.equal(typeof messages[1].timestamp, 'number')
+  assert.equal(typeof messages[1].durationMs, 'number')
+  assert.deepEqual(messages.map(({ role, text }) => ({ role, text })), [
     { role: 'user', text: 'Inspect startup history loading' },
     { role: 'assistant', text: 'reply' },
   ])

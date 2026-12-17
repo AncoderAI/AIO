@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { Plus } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 import { CLAUDE_TURN_TIMEOUT_MESSAGE, errorMessage } from '@/lib/errors'
-import type { CodingActivityDelta, CodingAvailability, CodingDelta, CodingProvider, CodingSession } from '@/types/coding'
+import type { CodingActivityDelta, CodingAvailability, CodingDelta, CodingMessage, CodingProvider, CodingSession } from '@/types/coding'
 import type { CodingCliPluginStatus, TerminalAgent } from '@/types/api'
 import { applyCodingActivityUpdates } from '@/lib/coding-activities'
 import { AssistantReply } from './CodingActivityList'
@@ -20,6 +20,13 @@ interface PendingTurn {
   cwd: string
   prompt: string
   sessionId?: string
+}
+type CodingHistoryPage = CodingSession & { olderCursor?: string }
+interface LoadedCodingHistory {
+  messages: CodingMessage[]
+  olderCursor?: string
+  revision: number
+  loading?: boolean
 }
 interface CodingCliPanelProps {
   enabled?: boolean
@@ -136,6 +143,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   const [availability, setAvailability] = useState<CodingAvailability>({ codex: { available: false }, claude: { available: false } })
   const [availabilityReady, setAvailabilityReady] = useState(false)
   const [sessions, setSessions] = useState<CodingSession[]>([])
+  const [loadedHistory, setLoadedHistory] = useState<Record<string, LoadedCodingHistory>>({})
   const [activeId, setActiveId] = useState<string | null>(null)
   const [prompt, setPrompt] = useState('')
   const [loading, setLoading] = useState(false)
@@ -192,14 +200,56 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
     if (!provider || !cwd) return
     const requestId = ++sessionReadRef.current
     try {
-      const session = await request<CodingSession>('coding:read', [cwd, id])
+      const session = await request<CodingHistoryPage>('coding:read', [cwd, id])
       if (currentScope.current !== scope || sessionReadRef.current !== requestId || session.id !== id) return
       rememberPath(session.id, cwd)
+      setLoadedHistory((current) => {
+        const existing = current[id]
+        if (existing?.revision === session.revision && existing.olderCursor === session.olderCursor) return current
+        if (!session.olderCursor) {
+          if (!existing) return current
+          const next = { ...current }
+          delete next[id]
+          return next
+        }
+        return { ...current, [id]: { messages: [], olderCursor: session.olderCursor, revision: session.revision } }
+      })
       setSessions((current) => replaceSession(current, session))
     } catch (error) {
       if (currentScope.current === scope && sessionReadRef.current === requestId) onError(error)
     }
   }, [cwd, onError, provider, rememberPath, scope])
+
+  const loadOlderHistory = useCallback(async () => {
+    if (!active || !cwd) return
+    const history = loadedHistory[active.id]
+    if (!history?.olderCursor || history.loading) return
+    const requestId = sessionReadRef.current
+    const cursor = history.olderCursor
+    setLoadedHistory((current) => current[active.id]?.olderCursor === cursor
+      ? { ...current, [active.id]: { ...current[active.id], loading: true } }
+      : current)
+    try {
+      const page = await request<CodingHistoryPage>('coding:read', [cwd, active.id, cursor])
+      if (currentScope.current !== scope || sessionReadRef.current !== requestId || page.id !== active.id) return
+      setLoadedHistory((current) => {
+        const latest = current[active.id]
+        if (!latest || latest.olderCursor !== cursor || latest.revision !== active.revision) return current
+        return { ...current, [active.id]: {
+          messages: [...page.messages, ...latest.messages],
+          olderCursor: page.olderCursor,
+          revision: latest.revision,
+        } }
+      })
+    } catch (error) {
+      if (currentScope.current === scope && sessionReadRef.current === requestId) {
+        setLoadedHistory((current) => current[active.id]
+          ? { ...current, [active.id]: { ...current[active.id], loading: false } }
+          : current)
+        onError(error)
+      }
+    }
+  }, [active, cwd, loadedHistory, onError, scope])
 
   useEffect(() => { void refreshAvailability() }, [refreshAvailability])
   useEffect(() => {
@@ -221,6 +271,13 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
           const result = applyCodingDelta(current, delta)
           catchUp = result.needsRefresh
           return result.sessions
+        })
+        setLoadedHistory((current) => {
+          const delta = payload.payload as CodingDelta
+          if (!current[delta.id] || current[delta.id].revision === delta.revision) return current
+          const next = { ...current }
+          delete next[delta.id]
+          return next
         })
         if (catchUp && activeIdRef.current === (payload.payload as CodingDelta).id) {
           queueMicrotask(() => { if (!disposed) void readSession((payload.payload as CodingDelta).id) })
@@ -249,7 +306,17 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
         return
       }
       if (payload.event !== 'coding:changed' || !isCodingSession(payload.payload)) return
-      const session = payload.payload
+      const session: CodingHistoryPage = payload.payload
+      setLoadedHistory((current) => {
+        if (session.olderCursor && session.status !== 'running'
+          && (!current[session.id] || current[session.id].revision < session.revision)) {
+          return { ...current, [session.id]: { messages: [], olderCursor: session.olderCursor, revision: session.revision } }
+        }
+        if (!current[session.id] || current[session.id].revision === session.revision) return current
+        const next = { ...current }
+        delete next[session.id]
+        return next
+      })
       const pending = pendingTurnRef.current
       if (pending && matchesPendingTurn(session, pending)) {
         rememberPath(session.id, pending.cwd)
@@ -269,8 +336,16 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
     setRequestError('')
     setPendingTurn(undefined)
     pendingTurnRef.current = undefined
+    setLoadedHistory({})
   }, [scope])
-  useEffect(() => { followMessages.current = true }, [activeId])
+  useEffect(() => {
+    followMessages.current = true
+    sessionReadRef.current += 1
+    setLoadedHistory((current) => {
+      if (!Object.values(current).some(({ loading }) => loading)) return current
+      return Object.fromEntries(Object.entries(current).map(([id, history]) => [id, { ...history, loading: false }]))
+    })
+  }, [activeId])
   useEffect(() => {
     const messages = messagesRef.current
     if (messages && followMessages.current) messages.scrollTop = messages.scrollHeight
@@ -299,6 +374,12 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
     if (submitting.current || rpcRunning) return
     submitting.current = true
     const submitted: PendingTurn = { cwd, provider, sessionId: active?.id, prompt: prompt.trim() }
+    if (active) setLoadedHistory((current) => {
+      if (!current[active.id]) return current
+      const next = { ...current }
+      delete next[active.id]
+      return next
+    })
     pendingTurnRef.current = submitted
     setPendingTurn(submitted)
     setLoading(true)
@@ -369,6 +450,8 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   if (registryMode && !registeredPlugin) return <div className="coding-cli-panel__empty">{picker}</div>
 
   const timedOut = active?.error === CLAUDE_TURN_TIMEOUT_MESSAGE
+  const history = active ? loadedHistory[active.id] : undefined
+  const displayedMessages = active ? [...(history?.messages ?? []), ...active.messages] : []
 
   return <>
     {renderOmp(provider ? null : picker, !provider)}
@@ -382,10 +465,13 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
           const messages = event.currentTarget
           followMessages.current = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
         }}>
-          {active?.messages.map((message, index) => <article key={active.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active.status === 'running' ? ' is-streaming' : '')}>
+          {history?.olderCursor ? <button type="button" className="button button--compact" disabled={history.loading} onClick={() => void loadOlderHistory()}>
+            {history.loading ? locale === 'zh-CN' ? '正在加载…' : 'Loading…' : locale === 'zh-CN' ? '加载更早内容' : 'Load earlier output'}
+          </button> : null}
+          {displayedMessages.map((message, index) => <article key={active!.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active!.status === 'running' && index === displayedMessages.length - 1 ? ' is-streaming' : '')}>
             <strong>{message.role === 'user' ? 'You' : pluginName(selected)}</strong>
             {message.role === 'assistant'
-              ? <AssistantReply message={message} streaming={active.status === 'running' && index === active.messages.length - 1} />
+              ? <AssistantReply message={message} streaming={active!.status === 'running' && index === displayedMessages.length - 1} />
               : <p>{message.text}</p>}
           </article>)}
           {!active && pendingTurn ? <>
