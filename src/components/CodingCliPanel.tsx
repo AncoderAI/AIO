@@ -470,6 +470,9 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
           </button> : null}
           {displayedMessages.map((message, index) => <article key={active!.id + ':' + index} className={'coding-cli-message is-' + message.role + (message.role === 'assistant' && active!.status === 'running' && index === displayedMessages.length - 1 ? ' is-streaming' : '')}>
             <strong>{message.role === 'user' ? 'You' : pluginName(selected)}</strong>
+            {message.images?.map((image, imageIndex) =>
+              <img key={imageIndex} loading="lazy" alt={`Attachment ${imageIndex + 1}`}
+                style={{ maxWidth: '100%', maxHeight: 320 }} src={`data:${image.mimeType};base64,${image.data}`} />)}
             {message.role === 'assistant'
               ? <AssistantReply message={message} streaming={active!.status === 'running' && index === displayedMessages.length - 1} />
               : <p>{message.text}</p>}

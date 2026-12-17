@@ -6,7 +6,9 @@ export const AIO_FOLLOW_UP_INTRO = 'You are running as an AIO headless coding ag
 const HEADLESS_PROMPT_INTROS = [BOT_INTRO, AIO_FOLLOW_UP_INTRO]
 const BOT_PROMPT_BOUNDARY = '\n\nUser task:\n'
 const BOT_CONVERSATION = /(?:^|\n)AIO Bot conversation ID: ([A-Za-z0-9_.:@-]{1,256})(?:\n|$)/
-const MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
+// A stored message is bounded to 8 MiB. Leave enough room for its bounded
+// activities while staying comfortably below the 32 MiB desktop frame limit.
+const MAX_TRANSCRIPT_BYTES = 30 * 1024 * 1024
 const MAX_TRANSCRIPT_MESSAGES = 200
 
 interface HeadlessMessagePage {
@@ -27,13 +29,21 @@ function pageCursor(value: string | undefined, length: number): { index: number;
   return { index, ...(charEnd === undefined ? {} : { charEnd }) }
 }
 
-function tailWithinBytes(text: string, byteLimit: number): string {
+function tailWithinEntry<T extends { text: string }>(entry: T, byteLimit: number): string {
   if (byteLimit <= 0) return ''
-  const encoded = Buffer.from(text)
-  if (encoded.byteLength <= byteLimit) return text
-  let start = encoded.byteLength - byteLimit
-  while (start < encoded.byteLength && (encoded[start] & 0xc0) === 0x80) start++
-  return encoded.subarray(start).toString('utf8')
+  let low = 0
+  let high = entry.text.length
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2)
+    const candidate = { ...entry, text: entry.text.slice(middle) }
+    if (Buffer.byteLength(JSON.stringify(candidate)) + 1 <= byteLimit) high = middle
+    else low = middle + 1
+  }
+  // Keep UTF-16 surrogate pairs together. The skipped pair remains in the
+  // preceding fragment, so concatenating pages reconstructs the exact text.
+  if (low < entry.text.length && /[\uDC00-\uDFFF]/.test(entry.text[low])) low++
+  const text = entry.text.slice(low)
+  return Buffer.byteLength(JSON.stringify({ ...entry, text })) + 1 <= byteLimit ? text : ''
 }
 
 export function paginateHeadlessMessages(
@@ -50,18 +60,19 @@ export function paginateHeadlessMessages(
     const messageIndex = charEnd === undefined ? --index : index
     const source = messages[messageIndex]
     const end = Math.min(charEnd ?? source.text.length, source.text.length)
-    const candidate = { ...source, text: source.text.slice(0, end) }
+    // Activities describe the completed message and belong on its newest
+    // fragment only. Repeating them on older text fragments duplicates tools.
+    const candidate = charEnd === undefined || end === source.text.length
+      ? { ...source, text: source.text.slice(0, end) }
+      : { ...source, text: source.text.slice(0, end), activities: undefined }
     let entry = candidate
     let bytes = Buffer.byteLength(JSON.stringify(entry)) + 1
-    if (bytes > remaining && candidate.activities?.length) {
-      const { activities: _activities, ...withoutActivities } = candidate
-      entry = withoutActivities
-      bytes = Buffer.byteLength(JSON.stringify(entry)) + 1
-    }
     if (bytes > remaining) {
-      const base = { ...entry, text: '' }
-      const text = tailWithinBytes(entry.text, remaining - Buffer.byteLength(JSON.stringify(base)) - 1)
-      if (!text) break
+      // Do not split an otherwise valid older message just to fill the tail of
+      // this page. The next request can return that message intact.
+      if (page.length) break
+      const text = tailWithinEntry(entry, remaining)
+      if (!text) throw new Error('Headless history message exceeds the desktop transport limit')
       entry = { ...entry, text }
       bytes = Buffer.byteLength(JSON.stringify(entry)) + 1
     }
@@ -76,6 +87,15 @@ export function paginateHeadlessMessages(
     olderCursor = messageIndex > 0 ? String(messageIndex) : undefined
   }
   return { messages: page, ...(olderCursor ? { olderCursor } : {}) }
+}
+
+/** Translate a page-local opaque cursor into a stable conversation position. */
+export function offsetHeadlessCursor(cursor: string, offset: number): string {
+  const match = /^(\d+)(?::(\d+))?$/.exec(cursor)
+  if (!match || !Number.isSafeInteger(offset) || offset < 0) throw new TypeError('Invalid headless history cursor')
+  const index = Number(match[1]) + offset
+  if (!Number.isSafeInteger(index)) throw new TypeError('Invalid headless history cursor')
+  return `g${index}${match[2] === undefined ? '' : ':' + match[2]}`
 }
 
 export function isAioBotPrompt(text: string): boolean {

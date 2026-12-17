@@ -196,7 +196,8 @@ describe('CodingCliPanel', () => {
         reads.push(args)
         if (args[2] === 'older-1') return {
           ...tail, olderCursor: undefined,
-          messages: [{ role: 'user', text: 'old prompt' }, { role: 'assistant', text: 'old answer' }],
+          messages: [{ role: 'user', text: 'old prompt', images: [{ type: 'image', mimeType: 'image/png', data: 'YWJj' }] },
+            { role: 'assistant', text: 'old answer' }],
         }
         return tail
       }
@@ -226,6 +227,7 @@ describe('CodingCliPanel', () => {
     expect(reads).toEqual([['C:/project', tail.id]])
     await act(async () => loadEarlier()!.click())
     await vi.waitFor(() => expect(container.textContent).toContain('old answer'))
+    expect(container.querySelector('.coding-cli-message img')?.getAttribute('src')).toBe('data:image/png;base64,YWJj')
     expect(reads).toEqual([['C:/project', tail.id], ['C:/project', tail.id, 'older-1']])
     expect(container.textContent).toContain('latest answer')
     expect(container.textContent).not.toContain('Load earlier output')
