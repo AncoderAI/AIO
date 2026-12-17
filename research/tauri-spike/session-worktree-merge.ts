@@ -1,7 +1,7 @@
 import { lstat } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { runWorktreeGit } from '../../electron/main/git'
-import { hasProtectedIndexEntries } from './worktree-removal-safety'
+import { hasGitOperation, hasProtectedIndexEntries } from './worktree-removal-safety'
 
 const GIT_TIMEOUT_MS = 120_000
 const GIT_OUTPUT_LIMIT = 2 * 1024 * 1024
@@ -221,6 +221,12 @@ async function landIntegration(options: LandIntegrationOptions, root: string): P
   const unmerged = await git(integrationPath, ['diff', '--name-only', '--diff-filter=U'], 'Conflict inspection')
   if (unmerged) return conflictResult(integrationPath, targetBranch, baselineCommit, integrationBranch, includedCommits)
   const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
+  if (await hasGitOperation(integrationPath)) {
+    return {
+      status: 'verification_failed', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits,
+      reason: 'Integration worktree has an unfinished Git operation',
+    }
+  }
   for (const commit of includedCommits) {
     if (!await isAncestor(root, commit, integratedCommit)) throw new Error(`Integration no longer contains delivered commit ${commit}`)
   }
@@ -250,6 +256,12 @@ async function landIntegration(options: LandIntegrationOptions, root: string): P
   }
   const targetWorktree = (await worktrees(root)).find((entry) => entry.branch === targetBranch)
   if (targetWorktree) {
+    if (await hasGitOperation(targetWorktree.path)) {
+      return {
+        status: 'target_dirty', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits,
+        reason: `Target worktree has an unfinished Git operation: ${targetWorktree.path}`,
+      }
+    }
     const dirtyTarget = await git(targetWorktree.path, ['status', '--porcelain=v1', '--untracked-files=all'], 'Target worktree status inspection')
     if (dirtyTarget || await hasProtectedIndexEntries(targetWorktree.path)) {
       return { status: 'target_dirty', targetBranch, baselineCommit, integrationBranch, integrationPath, integratedCommit, includedCommits, reason: `Target worktree has uncommitted changes: ${targetWorktree.path}` }
@@ -292,11 +304,11 @@ export async function discardSessionIntegration(options: DiscardSessionIntegrati
     })
     return !pathExists && ref.code === 1 && !ref.timedOut && !ref.outputExceeded
   }
-  if (await hasProtectedIndexEntries(integrationPath)) return false
+  if (await hasGitOperation(integrationPath) || await hasProtectedIndexEntries(integrationPath)) return false
   if (await git(integrationPath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none'], 'Integration worktree status inspection')) return false
   const integratedCommit = await refCommit(root, `refs/heads/${integrationBranch}`)
   if (integratedCommit !== options.expectedCommit) return false
-  if (await hasProtectedIndexEntries(integrationPath)) return false
+  if (await hasGitOperation(integrationPath) || await hasProtectedIndexEntries(integrationPath)) return false
   await git(root, ['worktree', 'remove', '--', integrationPath], 'Integration worktree removal')
   await git(root, ['update-ref', '-d', `refs/heads/${integrationBranch}`, options.expectedCommit], 'Integration branch removal')
   return true

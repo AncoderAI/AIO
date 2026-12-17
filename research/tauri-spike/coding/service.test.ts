@@ -1,3 +1,4 @@
+import { interleaveSteeredInputs } from '../../../src/lib/steered-inputs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
@@ -194,6 +195,34 @@ test('streams replies and resumes the original provider session after restart', 
   await restored.send({ cwd: harness.cwd, provider: 'codex', sessionId: started.id, prompt: 'next' })
   assert.equal((await settled).messages.length, 4)
   assert.deepEqual(inputs, [undefined, 'native-id'])
+})
+
+test('persists steered input between the reply text streamed before and after it', async (t) => {
+  let finish!: () => void
+  const harness = await testService(async (turn) => {
+    turn.onDelta('before ')
+    turn.onSteerReady(async () => {
+      turn.onDelta('after')
+      finish()
+      return true
+    })
+    await new Promise<void>((resolve) => { finish = resolve })
+    return { nativeId: 'steered-native', text: 'before after', finalText: 'before after' }
+  })
+  t.after(harness.cleanup)
+  const service = harness.make()
+  const settled = harness.terminal()
+  const started = await service.send({ cwd: harness.cwd, provider: 'codex', prompt: 'start' })
+  await assert.doesNotReject(service.steer(started.id, 'more context'))
+  const result = await settled
+  assert.equal(result.messages.at(-1)?.text, 'before after')
+  assert.deepEqual(interleaveSteeredInputs(result.messages).map(message => [message.role, message.text]), [
+    ['user', 'start'], ['assistant', 'before '], ['user', 'more context'], ['assistant', 'after'],
+  ])
+  const restored = await harness.make().read(harness.cwd, started.id)
+  assert.deepEqual(interleaveSteeredInputs(restored.messages).map(message => [message.role, message.text]), [
+    ['user', 'start'], ['assistant', 'before '], ['user', 'more context'], ['assistant', 'after'],
+  ])
 })
 
 test('persists complete long replies and more than sixteen historic messages', async (t) => {

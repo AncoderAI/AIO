@@ -113,6 +113,17 @@ describe('AgentWorktreeManager', () => {
     expect(await readFile(join(record.cwd, 'shared.txt'), 'utf8')).toBe('local data\n')
   }, 30_000)
 
+  it('keeps a worktree while a Git operation is unfinished', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    const marker = (await git(record.cwd, 'rev-parse', '--git-path', 'MERGE_HEAD')).stdout.trim()
+    await writeFile(marker, record.baseCommit)
+    expect(await manager.release(record, cwd)).toBe(false)
+    expect(await manager.discardClean(cwd, record.id)).toBe(false)
+    expect(await readFile(marker, 'utf8')).toBe(record.baseCommit)
+  }, 30_000)
+
   it('remounts a released checkout when restoring its archived tab', async () => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)

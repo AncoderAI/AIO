@@ -172,6 +172,8 @@ function storedSession(value: unknown): value is StoredSession {
       && typeof message.text === 'string' && Buffer.byteLength(message.text) <= MAX_MESSAGE_BYTES
       && (message.timestamp === undefined || typeof message.timestamp === 'number' && Number.isFinite(message.timestamp))
       && (message.durationMs === undefined || typeof message.durationMs === 'number' && Number.isFinite(message.durationMs) && message.durationMs >= 0)
+      && (message.assistantOffset === undefined || typeof message.assistantOffset === 'number'
+        && Number.isSafeInteger(message.assistantOffset) && message.assistantOffset >= 0)
       && (message.imageRefs === undefined || Array.isArray(message.imageRefs) && message.imageRefs.length <= 8
         && message.imageRefs.every((image) => isRecord(image)
           && typeof image.sha256 === 'string' && /^[a-f0-9]{64}$/.test(image.sha256)
@@ -565,12 +567,15 @@ export class CodingCliService {
     const session = this.sessions.get(sessionId)
     if (!active?.steer || active.steerPending || active.controller.signal.aborted || session?.status !== 'running') return false
     this.trimMessages(session, 1)
+    const answer = session.messages.at(-1)
+    if (!answer || answer.role !== 'assistant') return false
+    const assistantOffset = answer.text.length
     const request = active.steer(text).then((accepted) => {
       if (!accepted) return false
       this.flushDelta(sessionId)
       // Keep the active assistant object intact so arriving text deltas
       // continue to append to it after inserting the supplementary input.
-      session.messages.splice(session.messages.length - 1, 0, { role: 'user', text })
+      session.messages.splice(session.messages.length - 1, 0, { role: 'user', text, assistantOffset })
       this.scheduleCheckpoint()
       if (session.status === 'running') {
         session.revision += 1

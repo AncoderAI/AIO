@@ -36,6 +36,8 @@ export type CodingActivityUpdate =
   | { type: 'command-output'; id: string; delta: string }
 
 export interface CodingMessage {
+  /** Text already streamed when a follow-up was submitted. */
+  assistantOffset?: number
   role: 'user' | 'assistant'
   text: string
   /** Validated source images attached to this user turn. */

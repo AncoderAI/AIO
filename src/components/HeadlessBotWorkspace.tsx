@@ -1,3 +1,4 @@
+import { interleaveSteeredInputs } from '../lib/steered-inputs'
 import { Square, Send, X } from 'lucide-react'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import type { BotChoice } from './BotSelector'
@@ -29,6 +30,7 @@ import { HeadlessMessageActions } from './HeadlessMessageActions'
 import './HeadlessBotWorkspace.css'
 
 interface HeadlessBotMessage {
+  assistantOffset?: number
   role: 'user' | 'assistant'
   text: string
   images?: MessageImage[]
@@ -37,8 +39,14 @@ interface HeadlessBotMessage {
   timestamp?: number
   durationMs?: number
   textStartOffset?: number
-  continuedFrom?: { textEnd: number; activityIds: ReadonlySet<string> }
+  continuedFrom?: {
+    textEnd: number
+    activityIds: ReadonlySet<string>
+    dispatchSummaryIds: ReadonlySet<string>
+  }
   splitJobId?: string
+  /** A queued input already placed at its live transcript position. */
+  queuedMessageId?: number
 }
 
 interface DraftImage {
@@ -105,6 +113,8 @@ interface QueuedMessage {
   deliveryUncertain?: boolean
   /** Accepted by the running provider's native steering channel. */
   steered?: boolean
+  /** The running job whose assistant bubble was split around this input. */
+  embeddedJobId?: string
 }
 
 interface HeadlessBotScope {
@@ -213,7 +223,9 @@ function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): Head
   }
   const value: HeadlessBotMessage = {
     role: 'assistant', text: job.text.slice(skip),
-    dispatchSummaries: job.dispatchSummaries ?? last?.dispatchSummaries,
+    dispatchSummaries: (continuedFrom
+      ? job.dispatchSummaries?.filter(({ id }) => !continuedFrom.dispatchSummaryIds.has(id))
+      : job.dispatchSummaries) ?? (continuedFrom ? undefined : last?.dispatchSummaries),
     continuedFrom,
     textStartOffset: Math.max(0, startOffset - (continuedFrom?.textEnd ?? 0)) || undefined,
     activities: (continuedFrom && activities
@@ -226,6 +238,65 @@ function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): Head
   if (last?.role === 'assistant') next[next.length - 1] = value
   else next.push(value)
   return next
+}
+
+function insertLiveFollowUp(
+  messages: HeadlessBotMessage[],
+  message: QueuedMessage,
+  job: HeadlessJob | undefined,
+): { messages: HeadlessBotMessage[]; message: QueuedMessage } {
+  const last = messages.at(-1)
+  if (job?.status !== 'running' || last?.role !== 'assistant') return { messages, message }
+  const activities = job.activities ?? job.tools
+  const continuedFrom = {
+    textEnd: (job.textStartOffset ?? 0) + job.text.length,
+    activityIds: new Set(activities?.map(({ id }) => id) ?? []),
+    dispatchSummaryIds: new Set(job.dispatchSummaries?.map(({ id }) => id) ?? []),
+  }
+  return {
+    message: { ...message, embeddedJobId: job.id },
+    messages: [
+      ...messages.slice(0, -1),
+      { ...last, splitJobId: job.id },
+      {
+        role: 'user', text: message.text, images: message.images,
+        timestamp: message.submittedAt, queuedMessageId: message.id,
+      },
+      { role: 'assistant', text: '', continuedFrom, splitJobId: job.id },
+    ],
+  }
+}
+
+function removeLiveFollowUp(messages: HeadlessBotMessage[], queuedMessageId: number): HeadlessBotMessage[] {
+  const index = messages.findIndex((message) => message.queuedMessageId === queuedMessageId)
+  const before = messages[index - 1]
+  const after = messages[index + 1]
+  if (index < 1 || before?.role !== 'assistant' || after?.role !== 'assistant') {
+    return messages.filter((message) => message.queuedMessageId !== queuedMessageId)
+  }
+  const activityIds = new Set(before.activities?.map(({ id }) => id))
+  const activities = [
+    ...(before.activities ?? []),
+    ...(after.activities ?? []).filter(({ id }) => !activityIds.has(id)).map((activity) => ({
+      ...activity,
+      textOffset: activity.textOffset === undefined ? undefined : before.text.length + activity.textOffset,
+    })),
+  ]
+  const dispatchSummaryIds = new Set(before.dispatchSummaries?.map(({ id }) => id))
+  const dispatchSummaries = [
+    ...(before.dispatchSummaries ?? []),
+    ...(after.dispatchSummaries ?? []).filter(({ id }) => !dispatchSummaryIds.has(id)),
+  ]
+  const merged: HeadlessBotMessage = {
+    ...after,
+    text: before.text + after.text,
+    activities: activities.length ? activities : undefined,
+    dispatchSummaries: dispatchSummaries.length ? dispatchSummaries : undefined,
+    textStartOffset: before.textStartOffset,
+    continuedFrom: before.continuedFrom,
+    splitJobId: before.splitJobId ?? after.splitJobId,
+  }
+  return [...messages.slice(0, index - 1), merged, ...messages.slice(index + 2)]
 }
 
 export interface HeadlessBotWorkspaceHandle {
@@ -549,12 +620,18 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     patch(target, (current) => {
       if (current.adoptedJobId !== job.id && current.restoredJobId !== job.id) return current
       const adopted = current.adoptedJobId === job.id
+      const messages = adopted
+        ? updateAssistant(current.messages, { ...job, completedAt: job.completedAt ?? Date.now() })
+        : current.messages
+      const missing = (current.queued ?? []).filter(({ persistenceId, embeddedJobId }) =>
+        persistenceId && handled.has(persistenceId) && !embeddedJobId)
+      if (adopted && missing.length) messages.splice(messages.length - 1, 0, ...missing.map((entry): HeadlessBotMessage => ({
+        role: 'user', text: entry.text, images: entry.images, timestamp: entry.submittedAt,
+      })))
       return {
         ...current,
         job,
-        ...(adopted
-          ? { messages: updateAssistant(current.messages, { ...job, completedAt: job.completedAt ?? Date.now() }) }
-          : {}),
+        ...(adopted ? { messages } : {}),
         processing: false,
         restoredJobId: undefined,
         adoptedJobId: undefined,
@@ -998,12 +1075,16 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       const text = current.draft.trim() || (images?.length ? t('composer.images.describe') : '')
       if (!text) return { ...current, queuePaused: false }
       const queued = current.queued ?? []
-      const message = { id, persistenceId: crypto.randomUUID(), text, images, submittedAt }
+      const placement = insertLiveFollowUp(current.messages, {
+        id, persistenceId: crypto.randomUUID(), text, images, submittedAt,
+      }, current.job)
+      const message = placement.message
       savePendingNow([...(current.pendingDelivery ? [current.pendingDelivery] : []), ...queued, message], false)
       return {
         ...current,
         draft: '',
         images: undefined,
+        messages: placement.messages,
         queued: !preparing && current.error && !images?.length ? [message, ...queued] : [...queued, message],
         queuePaused: false,
       }
@@ -1034,7 +1115,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       modelRoute: undefined,
       processing: true,
       error: undefined,
-      messages: [...current.messages, { role: 'user', text: prompt, images: message.images, timestamp: message.submittedAt ?? startedAt }, { role: 'assistant', text: '' }],
+      messages: message.embeddedJobId
+        ? [...current.messages, { role: 'assistant', text: '' }]
+        : [...current.messages, { role: 'user', text: prompt, images: message.images, timestamp: message.submittedAt ?? startedAt }, { role: 'assistant', text: '' }],
     }))
     try {
       const run = window.prime?.headless?.run
@@ -1165,7 +1248,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       patch(key, (current) => {
         const adopted = (current.queued ?? []).filter(({ persistenceId }) => persistenceId && handled.has(persistenceId))
         const messages = updateAssistant(current.messages, { ...final, startedAt: final.startedAt ?? startedAt, completedAt: final.completedAt ?? Date.now() })
-        if (adopted.length) messages.splice(messages.length - 1, 0, ...adopted.map((entry): HeadlessBotMessage => ({
+        const missing = adopted.filter(({ embeddedJobId }) => !embeddedJobId)
+        if (missing.length) messages.splice(messages.length - 1, 0, ...missing.map((entry): HeadlessBotMessage => ({
           role: 'user', text: entry.text, images: entry.images, timestamp: entry.submittedAt,
         })))
         const remaining = adopted.length ? current.queued?.filter((entry) => !adopted.includes(entry)) : current.queued
@@ -1384,17 +1468,18 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (role === 'bot' && canonicalBotConversationId) reportBotConversationId(canonicalBotConversationId)
   }, [canonicalBotConversationId, reportBotConversationId, role])
 
-  const historyLength = scope?.messages.length ?? 0
+  const historyMessages = useMemo(() => interleaveSteeredInputs(scope?.messages ?? []), [scope?.messages])
+  const historyLength = historyMessages.length
   // Keep every queued follow-up in the transcript as a pending user message.
   // A separate queue banner duplicates the same text and hides it from the
   // conversation the user is reading.
   const displayedMessages = useMemo<HeadlessBotMessage[]>(() => {
-    const messages = scope?.messages ?? []
-    const queued = scope?.queued ?? []
+    const messages = historyMessages
+    const queued = scope?.queued?.filter(({ embeddedJobId }) => !embeddedJobId) ?? []
     return queued.length ? [...messages, ...queued.map((message): HeadlessBotMessage => ({
       role: 'user', text: message.text, images: message.images, timestamp: message.submittedAt,
     }))] : messages
-  }, [scope?.messages, scope?.queued])
+  }, [historyMessages, scope?.queued])
   const historyAnchors = useMemo(() => {
     const keys = displayedMessages.map(historyMessageKey)
     const occurrenceFromEnd = new Array<number>(keys.length)
@@ -1605,7 +1690,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         const showDate = isUser && date && (previousUserDate !== date.toDateString()
           || (previousUserTime !== undefined && date.getTime() - previousUserTime >= 30 * 60_000))
         if (isUser && date) { previousUserDate = date.toDateString(); previousUserTime = time }
-        const pendingInput = index >= historyLength ? scope?.queued?.[index - historyLength] : undefined
+        const pendingInput = message.queuedMessageId === undefined
+          ? index >= historyLength ? scope?.queued?.filter(({ embeddedJobId }) => !embeddedJobId)[index - historyLength] : undefined
+          : scope?.queued?.find(({ id }) => id === message.queuedMessageId)
         const isPending = Boolean(pendingInput)
         const editableImages = message.images?.every(isDraftImage) ? message.images : undefined
         const editingAllowed = !isPending && isUser && Boolean(key && canSend && (message.text || editableImages?.length))
@@ -1655,7 +1742,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
               : (locale === 'zh-CN' ? '重试发送' : 'Retry sending')}</button>
         </> : null}
         {isPending && (role !== 'bot' || !busy) ? <IconButton size="small" label={t('composer.queue.deleteAria', { text: message.text })} onClick={() => {
-          if (key) patch(key, (current) => ({ ...current, queued: current.queued?.filter(({ id }) => id !== pendingInput?.id) }))
+          if (key && pendingInput) patch(key, (current) => ({
+            ...current,
+            messages: pendingInput.embeddedJobId ? removeLiveFollowUp(current.messages, pendingInput.id) : current.messages,
+            queued: current.queued?.filter(({ id }) => id !== pendingInput.id),
+          }))
         }}><X size={12} /></IconButton> : (isUser || !busy || index < displayedMessages.length - 1) ? <HeadlessMessageActions
           role={message.role} text={message.text} timestamp={time}
           onError={(error) => { if (key) setActionError({ key, message: errorMessage(error) }) }}

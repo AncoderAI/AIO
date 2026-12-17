@@ -1,3 +1,4 @@
+import { interleaveSteeredInputs } from '../lib/steered-inputs'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Plus } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
@@ -451,7 +452,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
 
   const timedOut = active?.error === CLAUDE_TURN_TIMEOUT_MESSAGE
   const history = active ? loadedHistory[active.id] : undefined
-  const displayedMessages = active ? [...(history?.messages ?? []), ...active.messages] : []
+  const displayedMessages = active ? interleaveSteeredInputs([...(history?.messages ?? []), ...active.messages]) : []
 
   return <>
     {renderOmp(provider ? null : picker, !provider)}

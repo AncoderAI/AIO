@@ -99,7 +99,7 @@ interface ServiceContext {
   settlingWorktreeProjects: Map<string, Promise<void>>
   startingWorktreeProjects: Set<string>
   recoveringHeadlessProjects: Set<string>
-  stopWorktreeRetry(): void
+  stopWorktreeRetry(): Promise<void>
   headlessRecovery: HeadlessWorktreeRecovery
   botConversations: BotConversationIndex
   shuttingDown: boolean
@@ -1186,6 +1186,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'projects:clear-agent-worktree-trash': {
       const result: AgentWorktreeTrashClearResult = { removed: [], retained: [] }
       for (const entry of await context.agentWorktrees.listTrash()) {
+        if (context.shuttingDown) {
+          result.retained.push({ id: entry.id, reason: 'busy' })
+          continue
+        }
         const owner = context.store.getProjects().find((project) => project.id === entry.ownerProjectId)
         const { projectId } = entry.tab
         const busy = context.startingWorktreeProjects.has(projectId) || context.settlingWorktreeProjects.has(projectId)
@@ -1780,11 +1784,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 30_000)
   worktreeRetryTimer.unref()
     // Finish durable close requests after a busy turn or a partial Git removal.
-  let disposalActive = false
+  let disposalTask: Promise<void> | undefined
   const disposalTimer = setInterval(() => {
-    if (disposalActive || context.shuttingDown) return
-    disposalActive = true
-    void (async () => {
+    if (disposalTask || context.shuttingDown) return
+    disposalTask = (async () => {
       for (const snapshot of await agentWorktrees.all()) {
         if (snapshot.trash || !snapshot.disposeRequestedAt || context.shuttingDown) continue
         // Re-read before acting: a restored tab claims its worktree before it
@@ -1811,7 +1814,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         }
       }
     })().catch((error) => diagnostic(`[workbench-service] dispose closed worktrees: ${errorMessage(error)}`))
-      .finally(() => { disposalActive = false })
+      .finally(() => { disposalTask = undefined })
   }, 5_000)
   disposalTimer.unref()
   let sessionChangesStarted = false
@@ -1821,6 +1824,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => {
     clearInterval(worktreeRetryTimer)
     clearInterval(disposalTimer)
+    return disposalTask ?? Promise.resolve()
   }, headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli, appDataPath,
     headlessStarts: new HeadlessStartRequests(),
     headlessCapacity,
@@ -2186,6 +2190,10 @@ After context compaction or a restart, use task-list --json to find your existin
       }
       if (panelReads.has(request.channel)) startBackgroundRequest()
       else queue = queue.then(() => {
+        if (context.shuttingDown) {
+          emit({ id: request.id, error: 'Workbench closed before this request started' })
+          return
+        }
         const pendingTerminalSelection = request.channel === 'terminal:submit-task' && typeof request.args[0] === 'string'
           && terminalModelSwitches.get(request.args[0])?.switching
         return backgroundRequests.has(request.channel) || pendingTerminalSelection ? startBackgroundRequest() : reply()
@@ -2223,13 +2231,15 @@ After context compaction or a restart, use task-list --json to find your existin
     return completed
   }
   context.shuttingDown = true
-  context.stopWorktreeRetry()
+  const admittedWrites = Promise.all([queue, context.stopWorktreeRetry()])
   context.worktreeAutomation.closeAdmission()
   context.headlessStarts.close()
   context.headlessCapacity.close()
   // Save streamed text before pending requests or plugin discovery consume the host's exit deadline.
   await waitForShutdown('history checkpoint', context.coding.checkpointBeforeShutdown(), 750)
-  await waitForShutdown('request queue', queue, 500)
+  // Finish an in-flight mutation before closing its store. Leave the final
+  // two seconds for checkpoints, and never report a timed-out write as saved.
+  const writesFinished = await waitForShutdown('request queue and worktree disposal', admittedWrites)
   await waitForShutdown('worktree settlement', Promise.allSettled([...context.settlingWorktreeProjects.values()]), 500)
   const deliveryBudget = Math.max(0, Math.min(750, operationalDeadline - Date.now()))
   if (!await context.worktreeAutomation.drain(deliveryBudget)) {
@@ -2284,7 +2294,7 @@ After context compaction or a restart, use task-list --json to find your existin
     waitForShutdown('OMP metadata checkpoint', context.flushOmpMetadata(), 1_200, shutdownDeadline),
   ])
   const closed = await waitForShutdown('workspace store shutdown', context.store.beginShutdown(), 600, shutdownDeadline)
-  if (!closed || results.includes(false)) throw new Error('Shutdown ended with incomplete persistence')
+  if (!writesFinished || !closed || results.includes(false)) throw new Error('Shutdown ended with incomplete persistence')
 }
 
 void main().then(

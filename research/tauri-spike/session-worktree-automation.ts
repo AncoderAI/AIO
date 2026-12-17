@@ -8,7 +8,7 @@ import { parseVerifyCommand, runVerifyCommand } from '../../electron/main/long-r
 import type { AgentWorktreeAutomationStatus, AgentWorktreeRecord } from '../../src/types/api'
 import { projectWorktreeDirectory } from './project-worktree-directory'
 import { createVerificationScratch } from './verification-scratch'
-import { hasProtectedIndexEntries } from './worktree-removal-safety'
+import { hasGitOperation, hasProtectedIndexEntries } from './worktree-removal-safety'
 import {
   continueSessionIntegration, discardSessionIntegration, integrateSessionWorktrees,
   type SessionDelivery, type SessionIntegrationHooks, type SessionIntegrationResult,
@@ -382,7 +382,8 @@ export class SessionWorktreeAutomation {
     if (status.phase === 'blocked' && status.retryWhenClean && record.targetBranch) {
       const target = (await listGitWorktrees(repositoryPath)).find((candidate) => candidate.branch === record.targetBranch)
       if (target) {
-        if (await git(target.path, ['status', '--porcelain=v1', '--untracked-files=all'])
+        if (await hasGitOperation(target.path)
+          || await git(target.path, ['status', '--porcelain=v1', '--untracked-files=all'])
           || await hasProtectedIndexEntries(target.path)) return
         if (status.integrationCommit && target.head === status.baselineCommit
           && await hasCheckoutCollision(target.path, status.integrationCommit)) return

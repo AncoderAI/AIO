@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -434,6 +434,37 @@ describe('session worktree automatic integration', () => {
     expect(resumed?.status).toBe('completed')
     expect(verify).not.toHaveBeenCalled()
     expect(readFileSync(join(current.repositoryPath, 'candidate.txt'), 'utf8').replaceAll('\r\n', '\n')).toBe('candidate\n')
+  }, 30_000)
+
+  it('blocks target landing and integration cleanup during unfinished Git operations', async () => {
+    const current = fixture()
+    const candidate = delivery(current.root, current.repositoryPath, 'operation', (path) => writeFileSync(join(path, 'candidate.txt'), 'candidate\n'))
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: '11111111-1111-4111-8111-111111111111',
+      managedRoot: current.managedRoot,
+      deliveries: [candidate],
+      verify: async () => {
+        writeFileSync(resolve(current.repositoryPath, git(current.repositoryPath, 'rev-parse', '--git-path', 'MERGE_HEAD')), current.baseline)
+      },
+    })
+    expect(result).toMatchObject({ status: 'target_dirty', reason: expect.stringContaining('unfinished Git operation') })
+    if (result.status !== 'target_dirty') throw new Error(`Unexpected status ${result.status}`)
+    expect(git(current.repositoryPath, 'status', '--porcelain')).toBe('')
+    const integrationMarker = resolve(result.integrationPath, git(result.integrationPath, 'rev-parse', '--git-path', 'MERGE_HEAD'))
+    writeFileSync(integrationMarker, result.integratedCommit)
+    const cleanup = () => discardSessionIntegration({
+      repositoryPath: current.repositoryPath,
+      managedRoot: current.managedRoot,
+      integrationBranch: result.integrationBranch,
+      integrationPath: result.integrationPath,
+      expectedCommit: result.integratedCommit,
+    })
+    expect(await cleanup()).toBe(false)
+    expect(readFileSync(integrationMarker, 'utf8')).toBe(result.integratedCommit)
+    rmSync(integrationMarker)
+    expect(await cleanup()).toBe(true)
   }, 30_000)
 
   it('ignores a retained integration that is no longer linked to its branch', async () => {

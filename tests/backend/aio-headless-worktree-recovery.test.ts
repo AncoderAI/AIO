@@ -411,6 +411,51 @@ describe('headless worktree process recovery', () => {
     }
   }, 45_000)
 
+  it('finishes an admitted trash write before exiting even when persistence takes over 500 ms', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-close-write-'))
+    roots.push(root)
+    const source = join(root, 'source')
+    const profile = join(root, 'profile')
+    await mkdir(source)
+    await git(source, 'init', '-q')
+    await git(source, 'commit', '--allow-empty', '-qm', 'initial')
+    const servicePath = await buildService(root)
+    const delay = join(root, 'delay.cjs')
+    const started = join(root, 'writing')
+    await writeFile(delay, `
+      const fs = require('node:fs/promises')
+      const rename = fs.rename
+      fs.rename = async (from, to) => {
+        if (String(to).endsWith('agent-worktrees-v1.json') && (await fs.readFile(from, 'utf8')).includes('"trashedAt"')) {
+          await fs.writeFile(process.env.AIO_TEST_WRITING, 'started')
+          await new Promise(resolve => setTimeout(resolve, 1500))
+        }
+        return rename(from, to)
+      }
+    `)
+    const child = spawn(process.execPath, ['--require', delay, servicePath, profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, AIO_TEST_WRITING: started },
+    })
+    const service = new WorkbenchProcess(child)
+    try {
+      const owner = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', source)
+      const record = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', owner.primaryFolder, {
+        kind: 'headless', agent: 'codex',
+      })
+      const write = service.request('projects:trash-agent-worktree', owner.primaryFolder, record.id, {
+        id: 'closing', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: owner.id,
+        sourceCwd: owner.primaryFolder, provider: record.agent, worktreeId: record.id,
+      })
+      await vi.waitFor(async () => expect(await readFile(started, 'utf8')).toBe('started'), { timeout: 10_000 })
+      await service.close()
+      const state = JSON.parse(await readFile(join(profile, 'agent-worktrees-v1.json'), 'utf8'))
+      expect(state.worktrees[0].trash?.tab.id).toBe('closing')
+      expect(await write).toBe(true)
+    } finally {
+      if (child.exitCode === null) child.kill()
+    }
+  }, 60_000)
+
   it('keeps historical integrations separate from trash across service restarts', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-history-'))
     roots.push(root)

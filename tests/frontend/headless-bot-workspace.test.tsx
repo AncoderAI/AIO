@@ -130,7 +130,7 @@ describe('HeadlessBotWorkspace', () => {
       const text = transcript.textContent ?? ''
       expect(text).toContain('child output')
       expect(text.indexOf('child output')).toBeLessThan(text.indexOf('latest queued input'))
-      expect(transcript.querySelector('.headless-bot-workspace__message-content')?.lastElementChild?.textContent)
+      expect([...transcript.querySelectorAll('.headless-bot-message.is-user')].at(-1)?.textContent)
         .toContain('latest queued input')
       notifyResize?.()
       expect(transcript.scrollTop).toBe(1000)
@@ -505,6 +505,56 @@ describe('HeadlessBotWorkspace', () => {
     expect(window.localStorage.getItem(key)).toBeNull()
   })
 
+  it('reopens multiple follow-ups at their saved positions in the reply', async () => {
+    await render('project-a', '/repo', 'conversation-1', {
+      id: 'saved-order', projectId: 'project-a', cwd: '/repo', pluginId: 'codex',
+      title: 'Saved order', updatedAt: '2026-12-17T00:00:00.000Z', resume: 'resume-order',
+      messages: [
+        { role: 'user', text: 'original request' },
+        { role: 'user', text: 'first addition', assistantOffset: 6 },
+        { role: 'user', text: 'second addition', assistantOffset: 12 },
+        { role: 'assistant', text: 'beforemiddleafter' },
+      ],
+    })
+    const text = document.body.textContent ?? ''
+    const positions = ['original request', 'before', 'first addition', 'middle', 'second addition', 'after']
+      .map(part => text.indexOf(part))
+    expect(positions.every((position, index) => position >= 0 && (!index || position > positions[index - 1]))).toBe(true)
+  })
+
+  it('keeps a steered follow-up between the assistant text visible before and after submission', async () => {
+    steer.mockResolvedValue(true)
+    await render()
+    await typeAndSend('original task')
+    const active = pending.get('job-claude-0')
+    if (!active) throw new Error('Missing active job')
+    await act(async () => active.update?.({
+      id: 'job-claude-0', pluginId: 'claude', status: 'running', text: 'before submission',
+    }))
+    await typeAndSend('follow-up requirement')
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledWith('job-claude-0', 'follow-up requirement'))
+    await act(async () => active.update?.({
+      id: 'job-claude-0', pluginId: 'claude', status: 'running', text: 'before submission after submission',
+    }))
+    const transcript = () => [...container.querySelectorAll('.headless-bot-message')].map((row) => ({
+      role: row.classList.contains('is-user') ? 'user' : 'assistant',
+      text: row.querySelector('p')?.textContent ?? row.textContent ?? '',
+    }))
+    expect(transcript()).toEqual([
+      expect.objectContaining({ role: 'user', text: 'original task' }),
+      expect.objectContaining({ role: 'assistant', text: expect.stringContaining('before submission') }),
+      expect.objectContaining({ role: 'user', text: 'follow-up requirement' }),
+      expect.objectContaining({ role: 'assistant', text: expect.stringContaining('after submission') }),
+    ])
+    await act(async () => active.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed',
+      text: 'before submission after submission complete', resume: 'resume-order',
+    }))
+    expect(transcript().map(({ role }) => role)).toEqual(['user', 'assistant', 'user', 'assistant'])
+    expect(transcript().filter(({ role }) => role === 'user').map(({ text }) => text))
+      .toEqual(['original task', 'follow-up requirement'])
+  })
+
   it('consumes several queued follow-ups that native steering merged into one turn', async () => {
     const offerBotInput = vi.fn(async () => true)
     Object.assign(window.prime!.headless!, { offerBotInput })
@@ -575,6 +625,8 @@ describe('HeadlessBotWorkspace', () => {
     // becomes the next Bot turn instead of disappearing.
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
     expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'steer then fail' })
+    expect([...container.querySelectorAll('.headless-bot-message.is-user p')].map(({ textContent }) => textContent))
+      .toEqual(['original task', 'steer then fail'])
   })
 
   it('does not let an unconfirmed input block later queued inputs', async () => {
