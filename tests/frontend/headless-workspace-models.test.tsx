@@ -38,7 +38,7 @@ describe('HeadlessWorkspaceTabs model controls', () => {
           ref={ref}
           projectId="project"
           cwd="C:\\repo"
-          nonGitProject
+          sessionWorktreeUnavailable
           defaultProvider="omp"
           getModelRoute={(provider) => gatewayRoutes[provider]}
           renderModelPicker={(provider, role, disabled, route) => (
@@ -91,7 +91,7 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     }))
     Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
     const view = () => <I18nProvider preference="en"><HeadlessWorkspaceTabs
-      ref={ref} projectId="project" cwd="C:\\repo" nonGitProject defaultProvider="claude"
+      ref={ref} projectId="project" cwd="C:\\repo" sessionWorktreeUnavailable defaultProvider="claude"
       getModelRoute={() => gatewayRoute}
       renderModelPicker={(_provider, role, _disabled, route) => <span data-testid={`${role}-model`}>{route ?? gatewayRoute}</span>}
       legacy={(_visible, controls) => controls}
@@ -126,7 +126,7 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     }))
     Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
-      ref={ref} projectId="project" cwd="C:\\repo" nonGitProject defaultProvider="omp"
+      ref={ref} projectId="project" cwd="C:\\repo" sessionWorktreeUnavailable defaultProvider="omp"
       getModelRoute={() => 'route-a'}
       resolveModelRoute={() => selection}
       legacy={(_visible, controls) => controls}
@@ -158,7 +158,7 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     }))
     Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { listCodexModels, run } } })
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
-      ref={ref} projectId="project" cwd={cwd} nonGitProject defaultProvider="omp"
+      ref={ref} projectId="project" cwd={cwd} sessionWorktreeUnavailable defaultProvider="omp"
       legacy={(_visible, controls) => controls}
     /></I18nProvider>))
     const picker = () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-codex-model-picker"] button')!

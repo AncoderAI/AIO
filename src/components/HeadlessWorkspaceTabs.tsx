@@ -3,7 +3,7 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffec
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from './HeadlessWorkspaceOverview'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
-import { errorMessage, isNotGitRepository } from '@/lib/errors'
+import { errorMessage, isWorktreeBaseUnavailable } from '@/lib/errors'
 import { useI18n } from '@/lib/i18n'
 import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
@@ -235,7 +235,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   projectId?: string
   cwd?: string
   branch?: string
-  nonGitProject?: boolean
+  sessionWorktreeUnavailable?: boolean
   defaultProvider?: TerminalAgent
   cliPlugins?: CodingCliPluginStatus[]
   legacy(visible: boolean, controls: ReactNode, codexModel?: string, codexReasoningEffort?: string): ReactNode
@@ -251,7 +251,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, nonGitProject, defaultProvider, cliPlugins, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -348,7 +348,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       }
     } catch (error) {
       if (!current()) return
-      if (isNotGitRepository(error)) {
+      if (isWorktreeBaseUnavailable(error)) {
         preparations.current.delete(runtimeKey)
         updateTab(entry.scope, id, { preparing: false, cwd: entry.root })
       } else {
@@ -365,7 +365,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     // Tab ids also scope persisted pending input. A random id prevents a new
     // tab from inheriting a stale queue left by an earlier AIO run.
     const id = crypto.randomUUID()
-    const preparing = !nonGitProject
+    const preparing = !sessionWorktreeUnavailable
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const activeTab = scope.tabs.find((candidate) => candidate.id === scope.activeId)
@@ -394,7 +394,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       preparations.current.set(runtimeTabKey(key, id), entry)
       entry.pending = prepareTab(id, entry)
     }
-  }, [branch, cwd, defaultProvider, grokBuildReady, nonGitProject, prepareTab, projectId, showDetail])
+  }, [branch, cwd, defaultProvider, grokBuildReady, prepareTab, projectId, sessionWorktreeUnavailable, showDetail])
 
   const showConversation = useCallback((targetProjectId = projectId, targetCwd = cwd) => {
     const targetScope = scopeKey(targetProjectId, targetCwd)

@@ -4,6 +4,7 @@ import { act, createRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
+import { WORKTREE_NO_COMMITS_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
 import type { AgentWorktreeTrashTab, HeadlessJob, HeadlessSession, HeadlessSessionSummary, HeadlessStartOptions } from '../../src/types/api'
 
@@ -48,7 +49,7 @@ it.each([undefined, 'bot'] as const)('opens PI from the %s headless menu and rou
 
 function deferred<T>() {
   let resolve!: (value: T) => void
-  let reject!: (error: Error) => void
+  let reject!: (error: unknown) => void
   const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
   return { promise, resolve, reject }
 }
@@ -173,7 +174,7 @@ it('closes a non-Git tab without creating or recycling a worktree', async () => 
   } } })
   try {
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
-      projectId="source" cwd="/source" nonGitProject legacy={() => null} /></I18nProvider>))
+      projectId="source" cwd="/source" sessionWorktreeUnavailable legacy={() => null} /></I18nProvider>))
     await act(async () => ref.current!.openTab('claude'))
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
     expect(create).not.toHaveBeenCalled()
@@ -186,7 +187,7 @@ it('closes a non-Git tab without creating or recycling a worktree', async () => 
   }
 })
 
-it.each(['retry', 'close'] as const)('handles %s while a prompt is waiting for a worktree', async (action) => {
+it.each(['retry', 'close', 'unborn branch'] as const)('handles %s while a prompt is waiting for a worktree', async (action) => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
@@ -216,6 +217,12 @@ it.each(['retry', 'close'] as const)('handles %s while a prompt is waiting for a
       await act(async () => retry.click())
       expect(run).toHaveBeenCalledTimes(1)
       expect(run.mock.calls[0][0]).toMatchObject({ role: 'bot', projectId: 'isolated', cwd: '/isolated', prompt: 'retained prompt' })
+    } else if (action === 'unborn branch') {
+      await act(async () => waiting.reject(WORKTREE_NO_COMMITS_MESSAGE))
+      expect(input.disabled).toBe(false)
+      expect(run).toHaveBeenCalledOnce()
+      expect(run.mock.calls[0][0]).toMatchObject({ role: 'bot', projectId: 'source', cwd: '/source', prompt: 'retained prompt' })
+      expect(run.mock.calls[0][0].worktreeId).toBeUndefined()
     } else {
       await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
       await act(async () => waiting.resolve(target))
@@ -529,7 +536,7 @@ it('persists the canonical Bot conversation id reported by the host', async () =
   Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
   try {
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
-      projectId="source" cwd="/source" nonGitProject legacy={() => null} /></I18nProvider>))
+      projectId="source" cwd="/source" sessionWorktreeUnavailable legacy={() => null} /></I18nProvider>))
     await act(async () => ref.current?.openTab('claude', 'bot'))
     const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')
     if (!input) throw new Error('The Bot tab has no prompt input')

@@ -181,8 +181,11 @@ function parseNumstat(output: string, maxEntries = GIT_STATUS_ENTRY_LIMIT): Pars
 
 function parseBranch(header: string, status: GitStatus): void {
   let value = header.slice(3)
-  if (value.startsWith('No commits yet on ')) value = value.slice('No commits yet on '.length)
-  if (value.startsWith('Initial commit on ')) value = value.slice('Initial commit on '.length)
+  const unborn = /^(?:No commits yet|Initial commit) on /.exec(value)
+  if (unborn) {
+    status.unborn = true
+    value = value.slice(unborn[0].length)
+  }
   const detailIndex = value.indexOf(' [')
   const details = detailIndex >= 0 ? value.slice(detailIndex + 2, -1) : ''
   const name = detailIndex >= 0 ? value.slice(0, detailIndex) : value

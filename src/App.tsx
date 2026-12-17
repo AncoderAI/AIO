@@ -26,7 +26,7 @@ import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
 import { createAppKeydownHandler, isOverlayOpen } from '@/lib/app-shortcuts'
 import { detectRendererPlatform, shortcutLabel } from '@/lib/platform-shortcuts'
 import { readClearedAttention, sessionCompanionNotificationSignature } from '@/app/session-attention'
-import { errorMessage, isNotGitRepository } from '@/lib/errors'
+import { errorMessage, isNotGitRepository, isWorktreeBaseUnavailable } from '@/lib/errors'
 import { absoluteProjectPath, type FilePreviewLink, type FilePreviewRequest } from '@/lib/file-preview-link'
 import { resolveProjectPath } from '@/lib/long-run-intent'
 import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
@@ -430,6 +430,7 @@ export default function App() {
   useEffect(() => { setHiddenTerminalProject(undefined) }, [terminalProjectKey])
   const git = gitStatusForWorkspace(gitSnapshot, activeCwd)
   const nonGitProject = gitSnapshot.cwd === activeCwd && !git.isRepo && (!git.error || isNotGitRepository(git.error))
+  const sessionWorktreeUnavailable = nonGitProject || git.unborn === true
   useEffect(() => { setChangesCardDismissed(false) }, [activeCwd])
   useEffect(() => {
     if (!git.files.length || !settingsState.settings.showFileChangesPopup) setChangesCardDismissed(false)
@@ -634,7 +635,7 @@ export default function App() {
     : 'none'
   const [terminalWorktreeGeneration, setTerminalWorktreeGeneration] = useState<number>()
   const [selectedTerminalTab, setSelectedTerminalTab] = useState<{ projectKey: string; tabId: string }>()
-  const terminalUseWorktree = !nonGitProject && terminalWorktreeGeneration === workspace.workspaceGeneration
+  const terminalUseWorktree = !sessionWorktreeUnavailable && terminalWorktreeGeneration === workspace.workspaceGeneration
   const ompTerminalActive = terminalOpen && terminalAgent === 'omp'
   const sendComposerToTerminal = useCallback(async (prompt: string) => {
     if (!terminalDrawerRef.current || !terminalAgent) throw new Error(t('terminal.agentNotReady'))
@@ -980,15 +981,15 @@ export default function App() {
     if (!selectedProject || !createAgentWorktree) throw new Error('Session worktree creation is unavailable')
     const cwd = workspace.workspaceRef.current.cwd ?? selectedProject.primaryFolder
     const ownerProject = selectedProject.inferred ? await grantProject(selectedProject) : selectedProject
-    if (nonGitProject) return { ownerProject, cwd }
+    if (sessionWorktreeUnavailable) return { ownerProject, cwd }
     try {
       const worktree: AgentWorktreeRecord = await createAgentWorktree(cwd, { kind: 'terminal', agent, role })
       return { ownerProject, targetProjectId: worktree.projectId, cwd: worktree.cwd, branch: worktree.branch }
     } catch (error) {
-      if (isNotGitRepository(error)) return { ownerProject, cwd }
+      if (isWorktreeBaseUnavailable(error)) return { ownerProject, cwd }
       throw error
     }
-  }, [activeProject, bridge, grantProject, nonGitProject, workspace.workspaceRef])
+  }, [activeProject, bridge, grantProject, sessionWorktreeUnavailable, workspace.workspaceRef])
   const ensureWorkspaceAgent = (agent: TerminalAgent, fresh = false, role?: 'bot') => {
     if (!terminalProjectKey || !activeCwd) return Promise.reject(new Error(t('terminal.noProject')))
     const projectKey = terminalProjectKey
@@ -1766,7 +1767,7 @@ export default function App() {
                   key={`${terminalProjectKey ?? ''}\0${activeCwd ?? ''}`}
                   cwd={activeCwd}
                   agent={workspaceTerminalAgent}
-                  worktreeAvailable={!nonGitProject}
+                  worktreeAvailable={!sessionWorktreeUnavailable}
                   useWorktree={terminalUseWorktree}
                   onUseWorktreeChange={(enabled) => {
                     setSelectedTerminalTab(undefined)
@@ -1788,7 +1789,7 @@ export default function App() {
                   onCardsLayoutChange={(headlessWorkspaceCards) => { void settingsState.updateSettings({ headlessWorkspaceCards }) }}
                   onError={reportError}
                   onOpenFileLink={bridge ? openTranscriptFile : undefined}
-                  nonGitProject={nonGitProject}
+                  sessionWorktreeUnavailable={sessionWorktreeUnavailable}
                   projectId={activeProject?.id}
                   cwd={activeCwd}
                   branch={git.branch ?? activeProject?.gitBranch}

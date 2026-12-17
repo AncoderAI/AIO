@@ -548,6 +548,7 @@ export interface GitFileChange {
 export interface GitStatus {
   isRepo: boolean
   branch?: string
+  unborn?: boolean
   upstream?: string
   ahead?: number
   behind?: number

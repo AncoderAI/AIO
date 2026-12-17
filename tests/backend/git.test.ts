@@ -79,6 +79,7 @@ describe('GitService', () => {
     expect(spawnSync('git', ['ls-files', '--', 'first.txt'], { cwd, encoding: 'utf8' }).stdout).toBe('')
     expect(readFileSync(join(cwd, 'first.txt'), 'utf8')).toBe('working version\n')
     const status = await service.status(cwd)
+    expect(status).toMatchObject({ isRepo: true, unborn: true })
     expect(status.files.find((file) => file.path === 'first.txt')).toMatchObject({ staged: false, status: '??' })
   })
 

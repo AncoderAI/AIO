@@ -13,6 +13,7 @@ import type {
   ProjectRecord,
 } from '../../src/types/api'
 import { attachGitWorktree, createGitWorktree, listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
+import { WORKTREE_NO_COMMITS_MESSAGE } from '../../src/lib/errors'
 import { errorMessage, isRecord } from '../../electron/main/validation'
 import { runProcess } from '../../electron/main/process-utils'
 import { projectWorktreeDirectory } from './project-worktree-directory'
@@ -243,7 +244,7 @@ export class AgentWorktreeManager {
     const current = worktrees.filter((item) => contains(item.path, owner.cwd)).sort((left, right) => right.path.length - left.path.length)[0]
     if (!current) throw new Error('The current project is not a linked Git worktree')
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(current.head) || /^0+$/.test(current.head)) {
-      throw new Error('This branch has no commits. Create the first commit in the project checkout before starting a Worktree session.')
+      throw new Error(WORKTREE_NO_COMMITS_MESSAGE)
     }
     const id = randomUUID()
     const descriptor = `${input.agent}${input.role === 'bot' ? '-bot' : ''}-${id.slice(0, 8)}`
