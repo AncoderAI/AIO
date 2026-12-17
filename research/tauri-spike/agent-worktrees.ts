@@ -483,10 +483,19 @@ export class AgentWorktreeManager {
       if (linked) {
         if (linked.branch !== record.branch || (commit && linked.head !== commit)) return keepWorktree()
         if (linked.head !== record.baseCommit && !await this.mergedInto(owner.cwd, record, linked.head)) return keepWorktree()
-        if (await hasGitOperation(record.cwd) || await hasProtectedIndexEntries(record.cwd)) return keepWorktree()
-        const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], { ...options, cwd: record.cwd })
-        if (status.stdout) return keepWorktree()
-        if (status.code !== 0 || status.outputExceeded || status.timedOut || record.disposeRequestedAt !== requestedAt) return false
+        // A pruned checkout keeps its Git link but has no directory to inspect.
+        // Removing its stale registration is safe once the branch tip is known.
+        const checkout = await lstat(record.cwd).then(
+          (entry) => entry.isDirectory() && !entry.isSymbolicLink() ? 'present' as const : 'occupied' as const,
+          (error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? 'missing' as const : 'unknown' as const,
+        )
+        if (checkout === 'occupied' || checkout === 'unknown') return keepWorktree()
+        if (checkout === 'present' && (await hasGitOperation(record.cwd) || await hasProtectedIndexEntries(record.cwd))) return keepWorktree()
+        if (checkout === 'present') {
+          const status = await runProcess('git', ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none', '--ignored=matching'], { ...options, cwd: record.cwd })
+          if (status.stdout) return keepWorktree()
+          if (status.code !== 0 || status.outputExceeded || status.timedOut || record.disposeRequestedAt !== requestedAt) return false
+        }
         // Windows Git can unlink the worktree before reporting a directory-in-use error.
         // Persist the verified commit and close intent before crossing that boundary.
         if (!requestedAt || !commit) {
@@ -499,7 +508,7 @@ export class AgentWorktreeManager {
         if (record.disposeRequestedAt !== requestedAt) return false
         commit = linked.head
         if (expectedTrash && !await this.discardIntegration(owner.cwd, record, worktrees, options)) return false
-        if (await hasGitOperation(record.cwd) || await hasProtectedIndexEntries(record.cwd)) return keepWorktree()
+        if (checkout === 'present' && (await hasGitOperation(record.cwd) || await hasProtectedIndexEntries(record.cwd))) return keepWorktree()
         const removed = await runProcess('git', ['-c', 'core.longpaths=true', 'worktree', 'remove', '--', record.cwd], { ...options, cwd: owner.cwd })
         if (removed.code !== 0 || removed.timedOut) return false
       } else {

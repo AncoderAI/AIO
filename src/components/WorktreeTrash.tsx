@@ -19,6 +19,9 @@ const retainedLabels = new Map<string, MessageKey>([
   ['cleanup-failed', 'worktreeTrash.failed'],
 ])
 
+const historicalKey = (entry: UnassignedIntegration) =>
+  `${entry.ownerProjectId}\0${entry.cwd}\0${entry.branch}`
+
 export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTrashProps) {
   const { t } = useI18n()
   const [entries, setEntries] = useState<AgentWorktreeTrashEntry[]>([])
@@ -26,8 +29,12 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
   const [error, setError] = useState<string>()
   const [result, setResult] = useState<AgentWorktreeTrashClearResult>()
-  const [pending, setPending] = useState<'load' | 'restore' | 'clear' | 'release' | null>('load')
+  const [releaseResult, setReleaseResult] = useState<{ released: number; retained: number }>()
+  const [historicalReasons, setHistoricalReasons] = useState<ReadonlyMap<string, MessageKey>>(new Map())
+  const [pending, setPending] = useState<'load' | 'restore' | 'clear' | 'releaseAll' | null>('load')
+  const [releasing, setReleasing] = useState<ReadonlySet<string>>(new Set())
   const operation = useRef(false)
+  const releasingRef = useRef(new Set<string>())
   const unavailable = t('worktreeTrash.unavailable')
   const scanHistorical = async () => {
     const scan = window.prime?.projects.listUnassignedIntegrations
@@ -63,7 +70,7 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
     return () => { active = false }
   }, [unavailable])
 
-  const run = async (kind: 'restore' | 'clear' | 'release', action: () => Promise<void>) => {
+  const run = async (kind: 'restore' | 'clear' | 'releaseAll', action: () => Promise<void>) => {
     if (operation.current) return
     operation.current = true
     setPending(kind)
@@ -78,38 +85,108 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
     }
   }
 
-  const clear = () => run('clear', async () => {
-    setResult(undefined)
-    const clearTrash = window.prime?.projects.clearAgentWorktreeTrash
-    if (!clearTrash) throw new Error(unavailable)
-    const summary = await clearTrash()
-    setResult(summary)
-    const removed = new Set(summary.removed)
-    setEntries((current) => current.filter((entry) => !removed.has(entry.id)))
-  })
+  const releaseHistorical = async () => {
+    setReleaseResult(undefined)
+    setHistoricalReasons(new Map())
+    const rows = await scanHistorical()
+    if (!rows.length) return
+    const releaseIntegration = window.prime?.projects.releaseUnassignedIntegration
+    if (!releaseIntegration) throw new Error(unavailable)
+    const reasons = new Map<string, MessageKey>()
+    const remaining = new Set(rows.map(historicalKey))
+    let released = 0
+    let unverified = false
+    for (const entry of rows) {
+      try {
+        const response = await releaseIntegration(entry)
+        const status = typeof response === 'boolean' ? (response ? 'released' : 'refused') : response.status
+        if (status === 'refused') {
+          reasons.set(historicalKey(entry), 'worktreeTrash.historicalUnsafe')
+          continue
+        }
+        released += 1
+        remaining.delete(historicalKey(entry))
+        if (status === 'released-unverified') unverified = true
+      } catch {
+        reasons.set(historicalKey(entry), 'worktreeTrash.failed')
+      }
+    }
+    setHistoricalReasons(reasons)
+    setReleaseResult({ released, retained: reasons.size })
+    setUnassigned((current) => current.filter((entry) => remaining.has(historicalKey(entry))))
+    if (unverified) throw new Error(t('worktreeTrash.historicalUnverified'))
+  }
+
+  const clear = () => {
+    if (releasingRef.current.size) return
+    return run('clear', async () => {
+      setResult(undefined)
+      setReleaseResult(undefined)
+      setHistoricalReasons(new Map())
+      const clearTrash = window.prime?.projects.clearAgentWorktreeTrash
+      if (!clearTrash) throw new Error(unavailable)
+      const summary = await clearTrash()
+      setResult(summary)
+      const removed = new Set(summary.removed)
+      setEntries((current) => current.filter((entry) => !removed.has(entry.id)))
+      await releaseHistorical()
+    })
+  }
+
+  const releaseAll = () => {
+    if (releasingRef.current.size) return
+    return run('releaseAll', releaseHistorical)
+  }
 
   const restore = (entry: AgentWorktreeTrashEntry) => run('restore', async () => {
     await onRestore(entry)
     setEntries((current) => current.filter((row) => row.id !== entry.id))
   })
 
-  const release = (entry: UnassignedIntegration) => run('release', async () => {
-    const releaseIntegration = window.prime?.projects.releaseUnassignedIntegration
-    if (!releaseIntegration) throw new Error(unavailable)
-    const response = await releaseIntegration(entry)
-    const status = typeof response === 'boolean' ? (response ? 'released' : 'refused') : response.status
-    let scanFailure: unknown
-    try { await scanHistorical() } catch (failure) { scanFailure = failure }
-    if (status !== 'refused') {
-      setUnassigned((current) => current.filter((row) => row.cwd !== entry.cwd || row.branch !== entry.branch))
-    }
-    if (status === 'released-unverified') {
-      const warning = t('worktreeTrash.historicalUnverified')
-      throw new Error(scanFailure ? `${warning} ${errorMessage(scanFailure)}` : warning)
-    }
-    if (scanFailure) throw scanFailure
-    if (status === 'refused') throw new Error(t('worktreeTrash.historicalUnsafe'))
-  })
+  const globalBusy = pending === 'restore' || pending === 'clear' || pending === 'releaseAll'
+
+  const release = (entry: UnassignedIntegration) => {
+    const key = historicalKey(entry)
+    if (operation.current || globalBusy || releasingRef.current.has(key)) return
+    releasingRef.current.add(key)
+    setReleasing(new Set(releasingRef.current))
+    setError(undefined)
+    setHistoricalReasons((current) => {
+      if (!current.has(key)) return current
+      const next = new Map(current)
+      next.delete(key)
+      return next
+    })
+    void (async () => {
+      try {
+        const releaseIntegration = window.prime?.projects.releaseUnassignedIntegration
+        if (!releaseIntegration) throw new Error(unavailable)
+        const response = await releaseIntegration(entry)
+        const status = typeof response === 'boolean' ? (response ? 'released' : 'refused') : response.status
+        let scanFailure: unknown
+        if (status === 'released-unverified') {
+          try { await scanHistorical() } catch (failure) { scanFailure = failure }
+        }
+        if (status !== 'refused') {
+          setUnassigned((current) => current.filter((row) => historicalKey(row) !== key))
+        }
+        if (status === 'released-unverified') {
+          const warning = t('worktreeTrash.historicalUnverified')
+          setError(scanFailure ? `${warning} ${errorMessage(scanFailure)}` : warning)
+        }
+        if (status === 'refused') {
+          setHistoricalReasons((current) => new Map(current).set(key, 'worktreeTrash.historicalUnsafe'))
+          setError(t('worktreeTrash.historicalUnsafe'))
+        }
+      } catch (failure) {
+        setHistoricalReasons((current) => new Map(current).set(key, 'worktreeTrash.failed'))
+        setError(errorMessage(failure))
+      } finally {
+        releasingRef.current.delete(key)
+        setReleasing(new Set(releasingRef.current))
+      }
+    })()
+  }
 
   const groups = new Map<string, AgentWorktreeTrashEntry[]>()
   for (const entry of entries) {
@@ -118,7 +195,7 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
     else groups.set(entry.ownerProjectId, [entry])
   }
   const retained = new Map(result?.retained.map(({ id, reason }) => [id, reason]))
-  const close = () => { if (!operation.current) onClose() }
+  const close = () => { if (!operation.current && !releasingRef.current.size) onClose() }
 
   return (
     <section id="workbench-worktree-trash" className="sidebar worktree-trash-panel" aria-label={t('worktreeTrash.title')} onKeyDown={(event) => {
@@ -126,11 +203,12 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
     }}>
       <header className="sidebar__titlebar worktree-trash-panel__heading">
         <h2>{t('worktreeTrash.title')}</h2>
-        <IconButton label={t('common.close')} disabled={pending !== null} onClick={close}><X size={16} /></IconButton>
+        <IconButton label={t('common.close')} disabled={pending !== null || releasing.size > 0} onClick={close}><X size={16} /></IconButton>
       </header>
       <div className="worktree-trash">
         {error ? <p role="alert">{error}</p> : null}
         {result ? <p role="status">{t('worktreeTrash.result', { removed: result.removed.length, retained: result.retained.length })}</p> : null}
+        {releaseResult ? <p role="status">{t('worktreeTrash.historicalResult', releaseResult)}</p> : null}
         {pending === 'load' ? <p role="status">{t('common.loading')}</p> : !entries.length && !unassigned.length && !error ? <p>{t('worktreeTrash.empty')}</p> : null}
         {[...groups].map(([id, group]) => {
           const name = projectNames?.get(id) ?? group[0].tab.sourceCwd ?? id
@@ -171,13 +249,14 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
           <h3>{t('worktreeTrash.historicalTitle')}</h3>
           <p>{t('worktreeTrash.historicalDescription')}</p>
           <ul className="worktree-trash__entries">
-            {unassigned.map((entry) => <li key={`${entry.ownerProjectId}\0${entry.cwd}\0${entry.branch}`}>
+            {unassigned.map((entry) => <li key={historicalKey(entry)}>
               <div className="worktree-trash__entry">
                 <strong>{entry.branch}</strong>
                 <code title={entry.cwd}>{entry.cwd}</code>
+                {historicalReasons.get(historicalKey(entry)) ? <span>{t(historicalReasons.get(historicalKey(entry)) ?? 'worktreeTrash.failed')}</span> : null}
               </div>
               <button type="button" className="button button--compact" aria-label={t('worktreeTrash.releaseAria', { branch: entry.branch })}
-                disabled={pending !== null} onClick={() => void release(entry)}>
+                disabled={globalBusy || releasing.has(historicalKey(entry))} onClick={() => void release(entry)}>
                 {t('worktreeTrash.release')}
               </button>
             </li>)}
@@ -185,7 +264,10 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
         </section> : null}
       </div>
       <footer className="worktree-trash-panel__footer">
-        <button type="button" className="button button--danger" disabled={pending !== null || !entries.length} onClick={() => void clear()}>
+        {unassigned.length ? <button type="button" className="button button--compact" disabled={pending !== null || releasing.size > 0} onClick={() => void releaseAll()}>
+          {t(pending === 'releaseAll' ? 'worktreeTrash.releasingAll' : 'worktreeTrash.releaseAll')}
+        </button> : null}
+        <button type="button" className="button button--danger" disabled={pending !== null || releasing.size > 0 || (!entries.length && !unassigned.length)} onClick={() => void clear()}>
           {t(pending === 'clear' ? 'worktreeTrash.clearing' : 'worktreeTrash.clear')}
         </button>
       </footer>

@@ -17,8 +17,14 @@
 .worktree-trash-panel__heading h2 { font-size: 13px; margin: 0; }
 
 .worktree-trash-panel__footer {
+  display: flex;
+  gap: 8px;
   padding-block: 10px;
   border-top: var(--border-width) solid var(--border);
+}
+
+.worktree-trash-panel__footer .button {
+  flex: 1;
 }
 
 .worktree-trash > p {

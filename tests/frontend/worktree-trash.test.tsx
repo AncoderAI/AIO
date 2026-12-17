@@ -156,10 +156,12 @@ it('lists historical integrations separately and releases only the selected fold
     const dialog = element('#workbench-worktree-trash')
     expect(dialog.textContent).toContain('Historical integration worktrees')
     expect(dialog.textContent).toContain('Git branch and commits are kept')
-    expect(button('Clean up all', dialog).disabled).toBe(true)
+    expect(button('Clean up all', dialog).disabled).toBe(false)
     const releaseButton = button('Release folder for aio/integration/integration-one', dialog)
     await act(async () => releaseButton.click())
     expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('It was kept')
+    const refusedRow = [...dialog.querySelectorAll('li')].find(row => row.textContent?.includes(historical.branch))
+    expect(refusedRow?.textContent).toContain('The folder contains local data')
     expect(releaseButton.disabled).toBe(false)
 
     release.mockResolvedValueOnce(true)
@@ -167,6 +169,164 @@ it('lists historical integrations separately and releases only the selected fold
     expect(dialog.querySelector('[role="alert"]')).toBeNull()
     expect(dialog.textContent).not.toContain(historical.branch)
     expect(clear).not.toHaveBeenCalled()
+  } finally {
+    await act(async () => root.unmount())
+    node.remove()
+    if (previous) Object.defineProperty(window, 'prime', previous)
+    else Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('cleans archived worktrees and releases clean historical folders together', async () => {
+  const row = entry('bulk', 'alpha')
+  const released: UnassignedIntegration = {
+    ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-clean',
+    branch: 'aio/integration/integration-clean', head: 'c'.repeat(40),
+  }
+  const kept: UnassignedIntegration = {
+    ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-kept',
+    branch: 'aio/integration/integration-kept', head: 'd'.repeat(40),
+  }
+  const clear = vi.fn(async () => ({ removed: [row.id], retained: [] }))
+  const release = vi.fn(async (candidate: UnassignedIntegration) =>
+    candidate.branch === released.branch ? { status: 'released' as const } : { status: 'refused' as const })
+  const previous = Object.getOwnPropertyDescriptor(window, 'prime')
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: {
+    listTrashedAgentWorktrees: async () => [row],
+    listUnassignedIntegrations: async () => [released, kept],
+    releaseUnassignedIntegration: release,
+    clearAgentWorktreeTrash: clear,
+  } } })
+  const node = document.createElement('div')
+  document.body.append(node)
+  const root = createRoot(node)
+  try {
+    await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
+    await act(async () => button('Clean up all', node).click())
+    expect(clear).toHaveBeenCalledOnce()
+    expect(release).toHaveBeenCalledTimes(2)
+    expect(node.textContent).not.toContain(row.branch)
+    expect(node.textContent).not.toContain(released.branch)
+    expect(node.textContent).toContain(kept.branch)
+    expect(node.textContent).toContain('The folder contains local data')
+    expect(node.textContent).toContain('Released 1 historical folders. Kept 1.')
+    expect(node.querySelector('[role="alert"]')).toBeNull()
+  } finally {
+    await act(async () => root.unmount())
+    node.remove()
+    if (previous) Object.defineProperty(window, 'prime', previous)
+    else Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('releases a historical folder while the trash list is still loading', async () => {
+  const historical: UnassignedIntegration = {
+    ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-loading',
+    branch: 'aio/integration/integration-loading', head: '3'.repeat(40),
+  }
+  const release = vi.fn(async () => ({ status: 'released' as const }))
+  const previous = Object.getOwnPropertyDescriptor(window, 'prime')
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: {
+    listTrashedAgentWorktrees: () => new Promise(() => undefined),
+    listUnassignedIntegrations: async () => [historical],
+    releaseUnassignedIntegration: release,
+  } } })
+  const node = document.createElement('div')
+  document.body.append(node)
+  const root = createRoot(node)
+  try {
+    await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
+    await act(async () => { await Promise.resolve() })
+    const releaseButton = button(`Release folder for ${historical.branch}`, node)
+    expect(releaseButton.disabled).toBe(false)
+    await act(async () => {
+      releaseButton.click()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(release).toHaveBeenCalledOnce()
+    expect(node.textContent).not.toContain(historical.branch)
+  } finally {
+    await act(async () => root.unmount())
+    node.remove()
+    if (previous) Object.defineProperty(window, 'prime', previous)
+    else Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('releases every historical folder from the panel footer', async () => {
+  const rows: UnassignedIntegration[] = [
+    {
+      ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-many-a',
+      branch: 'aio/integration/integration-many-a', head: '1'.repeat(40),
+    },
+    {
+      ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-many-b',
+      branch: 'aio/integration/integration-many-b', head: '2'.repeat(40),
+    },
+  ]
+  const release = vi.fn(async () => ({ status: 'released' as const }))
+  const previous = Object.getOwnPropertyDescriptor(window, 'prime')
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: {
+    listTrashedAgentWorktrees: async () => [],
+    listUnassignedIntegrations: async () => rows,
+    releaseUnassignedIntegration: release,
+  } } })
+  const node = document.createElement('div')
+  document.body.append(node)
+  const root = createRoot(node)
+  try {
+    await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
+    const releaseAll = button('Release all', node)
+    expect(releaseAll.closest('footer')).not.toBeNull()
+    await act(async () => releaseAll.click())
+    expect(release).toHaveBeenCalledTimes(2)
+    expect(node.textContent).not.toContain(rows[0].branch)
+    expect(node.textContent).not.toContain(rows[1].branch)
+    expect(node.querySelector('[role="status"]')?.textContent).toContain('Released 2 historical folders. Kept 0.')
+    expect(node.querySelector('[role="alert"]')).toBeNull()
+  } finally {
+    await act(async () => root.unmount())
+    node.remove()
+    if (previous) Object.defineProperty(window, 'prime', previous)
+    else Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it('releases one historical folder without disabling the others', async () => {
+  const first: UnassignedIntegration = {
+    ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-first',
+    branch: 'aio/integration/integration-first', head: 'e'.repeat(40),
+  }
+  const second: UnassignedIntegration = {
+    ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-second',
+    branch: 'aio/integration/integration-second', head: 'f'.repeat(40),
+  }
+  let finish!: (value: { status: 'released' }) => void
+  const release = vi.fn(() => new Promise<{ status: 'released' }>((resolve) => { finish = resolve }))
+  const previous = Object.getOwnPropertyDescriptor(window, 'prime')
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: {
+    listTrashedAgentWorktrees: async () => [],
+    listUnassignedIntegrations: async () => [first, second],
+    releaseUnassignedIntegration: release,
+  } } })
+  const node = document.createElement('div')
+  document.body.append(node)
+  const root = createRoot(node)
+  try {
+    await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
+    const firstButton = button(`Release folder for ${first.branch}`, node)
+    const secondButton = button(`Release folder for ${second.branch}`, node)
+    act(() => { firstButton.click() })
+    expect(firstButton.disabled).toBe(true)
+    expect(secondButton.disabled).toBe(false)
+
+    await act(async () => {
+      finish({ status: 'released' })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(node.textContent).not.toContain(first.branch)
+    expect(node.textContent).toContain(second.branch)
+    expect(secondButton.disabled).toBe(false)
   } finally {
     await act(async () => root.unmount())
     node.remove()

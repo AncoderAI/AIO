@@ -148,6 +148,43 @@ describe('AgentWorktreeManager', () => {
     expect(await restarted.listTrash()).toEqual([])
   }, 30_000)
 
+  it('clears an archived worktree whose checkout was removed outside AIO', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    expect(await manager.trash(cwd, record.id, {
+      id: 'missing-tab', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })).toBe(true)
+    const [entry] = await manager.listTrash()
+    if (!entry) throw new Error('Expected a trashed worktree')
+    await rm(record.cwd, { recursive: true, force: true })
+    expect(await manager.discardClean(cwd, record.id, undefined, entry.trashedAt)).toBe(true)
+    expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout.replaceAll('\\', '/'))
+      .not.toContain(record.cwd.replaceAll('\\', '/'))
+    expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toBe('')
+    expect(await manager.listTrash()).toEqual([])
+  }, 30_000)
+
+  it('retains a missing checkout with unmerged commits', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const record = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    await writeFile(join(record.cwd, 'unmerged.txt'), 'keep\n')
+    await git(record.cwd, 'add', 'unmerged.txt')
+    await git(record.cwd, 'commit', '-qm', 'unmerged work')
+    expect(await manager.trash(cwd, record.id, {
+      id: 'unmerged-tab', ordinal: 1, projectId: record.projectId, cwd: record.cwd, ownerProjectId: record.ownerProjectId,
+      sourceCwd: cwd, provider: record.agent, worktreeId: record.id,
+    })).toBe(true)
+    const [entry] = await manager.listTrash()
+    if (!entry) throw new Error('Expected a trashed worktree')
+    await rm(record.cwd, { recursive: true, force: true })
+    expect(await manager.discardClean(cwd, record.id, undefined, entry.trashedAt)).toBe(false)
+    expect((await git(cwd, 'branch', '--list', record.branch)).stdout).toContain(record.branch)
+    expect(await manager.listTrash()).toMatchObject([{ id: record.id }])
+  }, 30_000)
+
   it('allows either restore or cleanup to win for the same archived worktree', async () => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)
