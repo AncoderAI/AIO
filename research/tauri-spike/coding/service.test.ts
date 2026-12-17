@@ -6,7 +6,7 @@ import test from 'node:test'
 import type { CodingDelta, CodingSession } from '../../../src/types/coding'
 import { CodingCliService, detectCodingExecutable, type CodingRunner } from './service'
 
-const testService = async (run: CodingRunner, opts: { available?: boolean } = {}) => {
+const testService = async (run: CodingRunner, opts: { available?: boolean; retention?: number } = {}) => {
   const directory = await mkdtemp(join(tmpdir(), 'aio-coding-'))
   const file = join(directory, 'history.json')
   const cwd = join(directory, 'project')
@@ -25,7 +25,7 @@ const testService = async (run: CodingRunner, opts: { available?: boolean } = {}
   }, async (provider) => opts.available === false ? undefined : provider, { codex: run, claude: run }, (delta) => {
     deltas.push(delta)
     timeline.push('delta:' + delta.chunk)
-  })
+  }, undefined, undefined, undefined, () => opts.retention ?? 200)
   const cleanup = async () => { await rm(directory, { recursive: true, force: true }) }
   return { file, directory, cwd, updates, deltas, timeline, terminal, make, cleanup }
 }
@@ -265,6 +265,45 @@ test('reports unavailable CLIs and preserves an unreadable history', async (t) =
   await writeFile(harness.file, '{invalid', 'utf8')
   await assert.rejects(service.restore())
   assert.equal(await readFile(harness.file, 'utf8'), '{invalid')
+})
+
+test('persists interrupted status normalization without a native recovery log', async (t) => {
+  const harness = await testService(async () => { throw new Error('Unexpected launch') })
+  t.after(harness.cleanup)
+  await writeFile(harness.file, JSON.stringify([{
+    id: 'interrupted', provider: 'codex', cwd: harness.cwd, status: 'running', revision: 4,
+    messages: [{ role: 'user', text: 'prompt' }, { role: 'assistant', text: 'partial' }],
+  }]))
+
+  await harness.make().restore()
+  const [saved] = JSON.parse(await readFile(harness.file, 'utf8'))
+  assert.equal(saved.status, 'failed')
+  assert.equal(saved.revision, 5)
+  assert.match(saved.error, /closed before the turn completed/)
+})
+
+test('separates an incomplete archive tail before displacing another session', async (t) => {
+  const harness = await testService(async () => { throw new Error('Unexpected launch') }, { retention: 20 })
+  t.after(harness.cleanup)
+  const sessions = Array.from({ length: 21 }, (_, index) => ({
+    id: `session-${index}`, provider: 'codex', cwd: harness.cwd, status: 'idle', revision: index + 1,
+    messages: [{ role: 'user', text: `prompt-${index}` }, { role: 'assistant', text: `reply-${index}` }],
+  }))
+  await writeFile(harness.file, JSON.stringify(sessions))
+  const archive = harness.file + '.archive'
+  await mkdir(archive)
+  const existing = { ...sessions[20], id: 'already-archived' }
+  await writeFile(join(archive, 'page-000001.jsonl'), `${JSON.stringify(existing)}\n{"id":"partial`)
+
+  await harness.make().restore()
+  const raw = await readFile(join(archive, 'page-000001.jsonl'), 'utf8')
+  assert.ok(raw.endsWith('\n'))
+  const lines = raw.trim().split('\n')
+  assert.equal(JSON.parse(lines[0]).id, 'already-archived')
+  assert.throws(() => JSON.parse(lines[1]))
+  assert.equal(JSON.parse(lines[2]).id, 'session-0')
+  assert.equal(JSON.parse(await readFile(harness.file, 'utf8')).length, 20)
+  assert.ok((await harness.make().listSummaries(harness.cwd, 'codex')).some(({ id }) => id === 'session-0'))
 })
 
 test('does not read or rewrite coding history until history is accessed', async (t) => {

@@ -170,3 +170,17 @@ test('returns safely for unsupported sessions and malformed transcripts', async 
   assert.equal(await recoverNativeHistory(malformed, { codexRoot }), false)
   assert.equal(malformed.messages[0].text, '')
 })
+
+test('recovers complete native records before an unterminated crash fragment', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [{ role: 'user', text: 'recover me' }, { role: 'assistant', text: '' }] })
+  const file = join(codexRoot, `rollout-${value.nativeId}.jsonl`)
+  const records = [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('recover me', ['durable streamed output'], undefined),
+  ]
+  await writeFile(file, `${records.map((entry) => JSON.stringify(entry)).join('\n')}\n{"type":"response_item"`)
+
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.equal(value.messages[1].text, 'durable streamed output')
+})
