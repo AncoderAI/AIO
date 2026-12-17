@@ -55,6 +55,7 @@ interface HeadlessWorkspaceTab {
 interface TabScope {
   tabs: HeadlessWorkspaceTab[]
   activeId: string
+  detailActive?: boolean
   codexModel?: string
   codexReasoningEffort?: string
 }
@@ -109,8 +110,14 @@ function tabActivityTime(tab: HeadlessWorkspaceTab): number | undefined {
   return Math.max(tab.lastActivityAt ?? 0, activityTimestamp(tab.initialSession?.updatedAt) ?? 0) || undefined
 }
 
+function historyId(tab: HeadlessWorkspaceTab): string | undefined {
+  return tab.initialSession?.id ?? (tab.id.startsWith('history-') ? tab.id.slice('history-'.length) : undefined)
+}
+
 function findHistorySession(summaries: HeadlessSessionSummary[], tab: HeadlessWorkspaceTab): HeadlessSessionSummary | undefined {
-  return summaries.find((item) => item.resume === tab.resume && item.pluginId === tab.provider && item.role === tab.role)
+  // Interrupted first turns may have persisted output before the provider assigned a resume token.
+  return summaries.find((item) => item.pluginId === tab.provider && item.role === tab.role
+    && (tab.resume ? item.resume === tab.resume : item.id === historyId(tab)))
 }
 
 function snapshotTab(tab: HeadlessWorkspaceTab) {
@@ -151,6 +158,7 @@ function loadScopes(): Record<string, TabScope> {
       scopes[key] = {
         tabs,
         activeId: activeId && (activeId === LEGACY_ID || tabs.some((tab) => tab.id === activeId)) ? activeId : tabs[0].id,
+        ...(entry.detailActive === true ? { detailActive: true } : {}),
         ...(codexModel ? { codexModel } : {}),
         ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
       }
@@ -170,6 +178,7 @@ function persistScopes(scopes: Record<string, TabScope>): void {
       if (!tabs.length) return []
       return [[key, {
         activeId: scope.activeId,
+        ...(scope.detailActive ? { detailActive: true } : {}),
         tabs: tabs.map(snapshotTab),
         ...(scope.codexModel ? { codexModel: scope.codexModel } : {}),
         ...(scope.codexReasoningEffort ? { codexReasoningEffort: scope.codexReasoningEffort } : {}),
@@ -180,6 +189,12 @@ function persistScopes(scopes: Record<string, TabScope>): void {
   } catch {
     // A renderer without writable storage keeps tabs for this run only.
   }
+}
+
+function persistedDetailScope(projectId: string | undefined, scopes: Record<string, TabScope>): string | undefined {
+  if (!projectId) return undefined
+  return Object.entries(scopes).find(([, scope]) => scope.detailActive
+    && scope.tabs.some((tab) => tab.ownerProjectId === projectId))?.[0]
 }
 
 interface TabPreparation {
@@ -264,11 +279,31 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const activeTabRef = useRef<HTMLButtonElement>(null)
   const currentScope = scopeKey(projectId, cwd)
   const visibleScope = reconciledTrash && currentScope ? scopes[currentScope] ?? { tabs: [], activeId: LEGACY_ID } : { tabs: [], activeId: LEGACY_ID }
-  const [detail, setDetail] = useState<{ projectId: string; scope: string }>()
+  const [detail, setDetail] = useState<{ projectId: string; scope: string } | undefined>(() => {
+    const scope = persistedDetailScope(projectId, scopes)
+    return projectId && scope ? { projectId, scope } : undefined
+  })
   const showDetail = useCallback((ownerProjectId: string, scope: string) => {
-    if (cardsLayout) setDetail({ projectId: ownerProjectId, scope })
+    if (!cardsLayout) return
+    setScopes((current) => Object.fromEntries(Object.entries(current).map(([key, value]) => [key, {
+      ...value,
+      detailActive: key === scope ? true : value.tabs.some((tab) => tab.ownerProjectId === ownerProjectId) ? undefined : value.detailActive,
+    }])))
+    setDetail({ projectId: ownerProjectId, scope })
   }, [cardsLayout])
   useEffect(() => { if (!cardsLayout) setDetail(undefined) }, [cardsLayout])
+  useEffect(() => {
+    if (!cardsLayout || !projectId) return
+    const scope = persistedDetailScope(projectId, scopes)
+    setDetail(scope ? { projectId, scope } : undefined)
+  }, [cardsLayout, projectId, scopes])
+  const showOverview = useCallback(() => {
+    if (!projectId) return
+    setScopes((current) => Object.fromEntries(Object.entries(current).map(([key, value]) => [key,
+      value.tabs.some((tab) => tab.ownerProjectId === projectId) ? { ...value, detailActive: undefined } : value,
+    ])))
+    setDetail(undefined)
+  }, [projectId])
   const detailScope = detail && projectId === detail.projectId ? detail.scope : undefined
   const panelScope = cardsLayout ? detailScope : currentScope
   const panel = reconciledTrash && panelScope ? scopes[panelScope] : undefined
@@ -372,7 +407,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const key = scopeKey(ownerProjectId, projectCwd)!
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
-      const existing = scope.tabs.find((tab) => (worktreeId && tab.worktreeId === worktreeId) || tab.initialSession?.id === session.id || (
+      const existing = scope.tabs.find((tab) => (worktreeId && tab.worktreeId === worktreeId) || historyId(tab) === session.id || (
         session.resume && tab.resume === session.resume && tab.provider === session.pluginId && tab.role === session.role
       ))
       if (existing) {
@@ -447,7 +482,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   useEffect(() => {
     if (!overviewVisible || !reconciledTrash || !projectId || historyActivity?.projectId === projectId) return
     const missing = Object.entries(scopesRef.current).flatMap(([scope, stored]) => stored.tabs
-      .filter((tab) => tab.ownerProjectId === projectId && tab.resume && (!tab.initialSession || !tabActivityTime(tab)))
+      .filter((tab) => tab.ownerProjectId === projectId && (tab.resume || historyId(tab)) && (!tab.initialSession || !tabActivityTime(tab)))
       .map((tab) => ({ scope, tab })))
     if (!missing.length) return
     let cancelled = false
@@ -465,7 +500,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }, [historyActivity?.projectId, listProjectSessions, overviewVisible, projectId, reconciledTrash])
 
   const hydrateTab = useCallback(async (key: string, tab: HeadlessWorkspaceTab, prefetch = false) => {
-    if (!tab.resume || tab.initialSession || tab.running || tab.preparing || tab.preparationError || tab.hydrationError) return
+    if ((!tab.resume && !historyId(tab)) || tab.initialSession || tab.running || tab.preparing || tab.preparationError || tab.hydrationError) return
     const runtimeKey = runtimeTabKey(key, tab.id)
     const pending = hydratingTabs.current.get(runtimeKey)
     if (pending) {
@@ -676,7 +711,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       if (index < 0) return
       const tabs = latest.tabs.filter((candidate) => candidate.id !== id)
       const activeId = latest.activeId === id ? latest.tabs[index + 1]?.id ?? latest.tabs[index - 1]?.id ?? LEGACY_ID : latest.activeId
-      const next = { ...current, [scopeKeyValue]: { ...latest, tabs, activeId } }
+      const next = { ...current, [scopeKeyValue]: { ...latest, tabs, activeId,
+        ...(tabs.length ? {} : { detailActive: undefined }) } }
       preparations.current.delete(runtimeKey)
       persistScopes(next)
       scopesRef.current = next
@@ -743,7 +779,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     if (delay) hoverTimer.current = window.setTimeout(load, delay)
     else load()
   }
-  const activeHistoryId = selectedTab?.initialSession?.id
+  const activeHistoryId = selectedTab && historyId(selectedTab)
   useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
 
   const menuOptions = (bot: boolean) => {
@@ -930,7 +966,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       entries={overviewEntries}
     >{layoutSwitch}</HeadlessWorkspaceOverview></div>}
     {cardsLayout && !overviewVisible && <header className="headless-workspace-tabs__detail">
-      <button type="button" className="button button--compact" onClick={() => setDetail(undefined)}>
+      <button type="button" className="button button--compact" onClick={showOverview}>
         <ArrowLeft size={14} aria-hidden="true" />
         {locale === 'zh-CN' ? '返回会话总览' : 'Back to sessions'}
       </button>

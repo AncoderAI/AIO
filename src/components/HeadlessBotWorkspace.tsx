@@ -901,10 +901,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     })
   }
 
+  const pendingHistoryPages = useRef(new Set<string>())
   const loadOlderHistory = useStableCallback(async () => {
-    if (!key || !projectId || !initialSession || !scope?.olderCursor || scope.loadingOlder) return
+    if (!key || !projectId || !initialSession || !scope?.olderCursor || scope.loadingOlder) return false
     const readSession = window.prime?.headless?.readSession
-    if (!readSession) return
+    if (!readSession) return false
+    // Scroll and button events can arrive before React commits loadingOlder.
+    const requestKey = JSON.stringify([key, initialSession.id, scope.olderCursor])
+    if (pendingHistoryPages.current.has(requestKey)) return true
+    pendingHistoryPages.current.add(requestKey)
     const messages = messagesRef.current
     if (!restoringHistoryPosition.current && messages) {
       preserveOlderScroll.current = { height: messages.scrollHeight, top: messages.scrollTop }
@@ -913,14 +918,20 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     try {
       const page = await readSession(projectId, initialSession.id, scope.olderCursor)
       if (page?.messages.length) followMessages.current = false
-      patch(key, (current) => page ? {
+      patch(key, (current) => current.olderCursor !== scope.olderCursor ? current : page ? {
         ...current,
         messages: [...page.messages, ...current.messages],
         olderCursor: page.olderCursor,
         loadingOlder: false,
       } : { ...current, olderCursor: undefined, loadingOlder: false })
+      failedHistoryPositionLoad.current = undefined
+      return true
     } catch (error) {
+      preserveOlderScroll.current = undefined
       patch(key, (current) => ({ ...current, loadingOlder: false, error: errorMessage(error) }))
+      return false
+    } finally {
+      pendingHistoryPages.current.delete(requestKey)
     }
   })
 
@@ -1350,11 +1361,21 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const preserveOlderScroll = useRef<{ height: number; top: number } | undefined>(undefined)
   const restoringHistoryPosition = useRef(false)
   const restoredHistoryPosition = useRef<string | undefined>(undefined)
+  const failedHistoryPositionLoad = useRef<string | undefined>(undefined)
   const [showLatestMessages, setShowLatestMessages] = useState(false)
   const historyPositionKey = projectId && initialSession
     ? `${HISTORY_POSITION_PREFIX}${encodeURIComponent(projectId)}:${encodeURIComponent(initialSession.id)}`
     : undefined
-  useLayoutEffect(() => { followMessages.current = true }, [key, visible])
+  useLayoutEffect(() => {
+    followMessages.current = true
+    restoringHistoryPosition.current = false
+    failedHistoryPositionLoad.current = undefined
+  }, [key])
+  // Hidden workspaces render without their transcript node. Reapply any saved
+  // anchor when the tab becomes visible and the scroll container is recreated.
+  useLayoutEffect(() => {
+    if (visible) restoredHistoryPosition.current = undefined
+  }, [historyPositionKey, visible])
   const followLatestMessage = useStableCallback(() => {
     const messages = messagesRef.current
     if (visible && messages && followMessages.current && !restoringHistoryPosition.current) {
@@ -1379,24 +1400,40 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       restoredHistoryPosition.current = historyPositionKey
       return
     }
+    if (failedHistoryPositionLoad.current === historyPositionKey) return
     restoringHistoryPosition.current = true
     followMessages.current = false
+    // A restored tab can receive its transcript after this component mounts.
+    // Keep the restore pending until there is content to match against.
+    if (!displayedMessages.length) return
     const matchingIndexes = displayedMessages.flatMap((message, index) => historyMessageKey(message) === position.anchor ? [index] : [])
     const index = matchingIndexes.at(-(position.occurrenceFromEnd + 1)) ?? -1
     if (index < 0 && scope?.olderCursor) {
-      restoringHistoryPosition.current = true
-      void loadOlderHistory()
+      if (scope.loadingOlder || failedHistoryPositionLoad.current === historyPositionKey) return
+      void loadOlderHistory().then((loaded) => {
+        if (!loaded) {
+          failedHistoryPositionLoad.current = historyPositionKey
+          restoringHistoryPosition.current = false
+          followMessages.current = true
+          followLatestMessage()
+        }
+      })
       return
     }
     restoredHistoryPosition.current = historyPositionKey
     restoringHistoryPosition.current = false
-    if (index < 0) return
+    if (index < 0) {
+      saveHistoryReadingPosition(window.localStorage, historyPositionKey)
+      followMessages.current = true
+      followLatestMessage()
+      return
+    }
     const article = messagesRef.current?.querySelectorAll<HTMLElement>('.headless-bot-message')[index]
     if (!article || !messagesRef.current) return
     followMessages.current = false
     messagesRef.current.scrollTop = article.offsetTop + position.offset
     setShowLatestMessages(true)
-  }, [displayedMessages, historyPositionKey, loadOlderHistory, scope?.olderCursor, visible])
+  }, [displayedMessages, followLatestMessage, historyPositionKey, loadOlderHistory, scope?.loadingOlder, scope?.olderCursor, visible])
   useLayoutEffect(() => {
     const messages = messagesRef.current
     const content = messageContentRef.current
@@ -1431,7 +1468,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         followMessages.current = atLatest
         setShowLatestMessages(!atLatest)
       }
-      if (messages.scrollTop < 48 && scope?.olderCursor && !scope.loadingOlder) void loadOlderHistory()
+      if (messages.scrollTop < 48 && scope?.olderCursor && !scope.loadingOlder && !restoringHistoryPosition.current) void loadOlderHistory()
       if (historyPositionKey && !atLatest && !restoringHistoryPosition.current) {
         const articles = [...messages.querySelectorAll<HTMLElement>('.headless-bot-message')]
         const anchor = articles.find((article) => article.offsetTop + article.offsetHeight > messages.scrollTop) ?? articles.at(-1)

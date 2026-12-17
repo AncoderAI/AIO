@@ -217,19 +217,20 @@ export class CodingCliService {
     if (!Array.isArray(stored) || !stored.every(storedSession)) {
       throw new Error('Coding CLI history has an unsupported format')
     }
-    let recovered = false
+    let normalized = false
     for (const session of stored) {
       if (session.status === 'running') {
-        if (await recoverNativeHistory(session).catch(() => false)) recovered = true
+        await recoverNativeHistory(session).catch(() => false)
         session.status = 'failed'
         session.error = 'The previous AIO process closed before the turn completed.'
         session.revision += 1
+        normalized = true
       }
       this.trimMessages(session)
       this.trimSessionBytes(session)
       this.sessions.set(session.id, session)
     }
-    if (recovered || this.pendingMessageArchives.size || this.sessions.size > this.retentionSessionLimit() || Buffer.byteLength(raw) > MAX_PROFILE_BYTES) await this.persist()
+    if (normalized || this.pendingMessageArchives.size || this.sessions.size > this.retentionSessionLimit() || Buffer.byteLength(raw) > MAX_PROFILE_BYTES) await this.persist()
   }
 
   async status(): Promise<CodingAvailability> {
@@ -838,7 +839,9 @@ export class CodingCliService {
     const files = await this.archiveFiles()
     let pageNumber = files.length ? Number(/page-(\d{6})\.jsonl$/.exec(files.at(-1)!)?.[1]) : 0
     let page = files.at(-1)
+    if (page) await this.separateArchiveTail(page)
     let pageBytes = page ? (await stat(page)).size : 0
+    const written = new Map<string, StoredSession[]>()
     for (const session of sessions) {
       const line = JSON.stringify(session) + '\n'
       const lineBytes = Buffer.byteLength(line)
@@ -849,7 +852,26 @@ export class CodingCliService {
       }
       await appendFile(page, line, { encoding: 'utf8', flush: true })
       pageBytes += lineBytes
+      const pageSessions = written.get(page) ?? []
+      pageSessions.push(session)
+      written.set(page, pageSessions)
     }
+    for (const [file, expected] of written) {
+      const archived = await this.readArchivePage(file)
+      for (const session of expected) {
+        if (!archived.some(({ id, revision }) => id === session.id && revision === session.revision)) {
+          throw new Error('Coding CLI session archive verification failed')
+        }
+      }
+    }
+  }
+
+  private async separateArchiveTail(file: string): Promise<void> {
+    const raw = await readFile(file, 'utf8')
+    if (!raw || raw.endsWith('\n')) return
+    // Keep any existing bytes for forensic recovery. The separator prevents a
+    // retry from merging a crash fragment with the replacement JSON record.
+    await appendFile(file, '\n', { encoding: 'utf8', flush: true })
   }
 
   private async readArchivePage(file: string): Promise<StoredSession[]> {

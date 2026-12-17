@@ -80,10 +80,18 @@ async function readJsonLines(path: string): Promise<unknown[] | undefined> {
     if (!info.isFile() || info.size <= 0 || info.size > MAX_TRANSCRIPT_BYTES) return undefined
     const source = await readFile(path, 'utf8')
     const values: unknown[] = []
-    for (const line of source.split('\n')) {
+    const lines = source.split('\n')
+    const unterminatedTail = source.endsWith('\n') ? undefined : lines.pop()
+    for (const line of lines) {
       if (!line.trim()) continue
       if (Buffer.byteLength(line) > MAX_LINE_BYTES) return undefined
       values.push(JSON.parse(line))
+    }
+    // A hard kill can leave the last JSONL record partially written. Preserve a
+    // complete final record, but ignore only a malformed unterminated fragment.
+    if (unterminatedTail) {
+      if (Buffer.byteLength(unterminatedTail) > MAX_LINE_BYTES) return undefined
+      try { values.push(JSON.parse(unterminatedTail)) } catch { /* crash fragment */ }
     }
     return values
   } catch {

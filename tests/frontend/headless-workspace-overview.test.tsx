@@ -126,6 +126,24 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     }))
   }
 
+  it('reopens the exact history tab when several sessions have no resume token', async () => {
+    const id = 'history-coding:target'
+    window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
+      version: 1,
+      scopes: { ['project-a\0/repo/a']: {
+        activeId: id, detailActive: true,
+        tabs: [{ id, projectId: 'project-a', ownerProjectId: 'project-a', sourceCwd: '/repo/a', cwd: '/repo/a', provider: 'codex', ordinal: 0 }],
+      } },
+    }))
+    const { listSessions, readSession } = historyBridge()
+    const summary = { id: 'coding:target', projectId: 'project-a', cwd: '/repo/a', pluginId: 'codex', title: 'Partial reply' }
+    listSessions.mockResolvedValue([{ ...summary, id: 'coding:unrelated' }, summary])
+    readSession.mockResolvedValue({ ...summary, messages: [{ role: 'assistant', text: 'Recovered partial output' }] })
+    await render(true)
+    await vi.waitFor(() => expect(readSession).toHaveBeenCalledWith('project-a', 'coding:target'))
+    expect(readSession).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps the bottom tab bar as the default layout', async () => {
     await render()
 
@@ -418,6 +436,31 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tabs__detail button')!.click())
     expect(container.querySelector('[data-cards-view="overview"]')).not.toBeNull()
     expect(container.querySelector('[aria-label="Open session: OMP 2"]')).not.toBeNull()
+  })
+
+  it('restores the last opened card but preserves an intentional return to the overview', async () => {
+    const bridge = historyBridge(vi.fn().mockResolvedValue({
+      id: 'coding:b', projectId: 'project-a', cwd: '/repo/b', pluginId: 'omp',
+      title: 'Restored OMP session', updatedAt: '2026-12-10T13:00:00.000Z', resume: 'resume-b', messages: [],
+    }))
+    const onActiveHistoryChange = vi.fn()
+    const view = (key: string) => <HeadlessWorkspaceTabs key={key} projectId="project-a" cwd="/repo/a"
+      cardsLayout onActiveHistoryChange={onActiveHistoryChange} legacy={() => null} />
+
+    await act(async () => root.render(view('first')))
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Open session: OMP 2"]')!.click())
+    await vi.waitFor(() => expect(bridge.readSession).toHaveBeenCalledWith('project-a', 'coding:b'))
+    expect(container.querySelector('[data-cards-view="detail"]')).not.toBeNull()
+    expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toContain('detailActive')
+
+    await act(async () => root.render(view('restart')))
+    expect(container.querySelector('[data-cards-view="detail"]')).not.toBeNull()
+    await vi.waitFor(() => expect(onActiveHistoryChange).toHaveBeenCalledWith('coding:b'))
+
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tabs__detail button')!.click())
+    await act(async () => root.render(view('overview-restart')))
+    expect(container.querySelector('[data-cards-view="overview"]')).not.toBeNull()
+    expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).not.toContain('detailActive')
   })
 
   it('closes only the selected workspace card', async () => {
