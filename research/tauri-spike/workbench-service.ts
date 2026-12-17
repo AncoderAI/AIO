@@ -1756,10 +1756,11 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   })
   let worktreeRetryActive = false
   const worktreeRetryTimer = setInterval(() => {
-    if (worktreeRetryActive) return
+    if (worktreeRetryActive || context.shuttingDown) return
     worktreeRetryActive = true
     void (async () => {
       for (const record of await agentWorktrees.all()) {
+        if (context.shuttingDown) break
         if (record.trash || record.automation?.phase !== 'blocked' || record.automation.retryWhenClean !== true) continue
         const repository = ownerRepository(record)
         if (repository) await worktreeAutomation.resume(record, repository)
@@ -1807,7 +1808,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
-  ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => { clearInterval(worktreeRetryTimer); clearInterval(disposalTimer) }, headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli, appDataPath,
+  ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => {
+    clearInterval(worktreeRetryTimer)
+    clearInterval(disposalTimer)
+  }, headlessRecovery, botConversations, shuttingDown: false, smoke, liveCli, appDataPath,
     headlessStarts: new HeadlessStartRequests(),
     headlessCapacity,
     startSessionChanges: () => {
@@ -2182,11 +2186,15 @@ After context compaction or a restart, use task-list --json to find your existin
   })
   await new Promise<void>((resolveEnd) => lines.once('close', resolveEnd))
   context.shuttingDown = true
+  context.stopWorktreeRetry()
   context.headlessStarts.close()
   context.headlessCapacity.close()
   // Save streamed text before pending requests or plugin discovery consume the host's exit deadline.
-  await context.coding.checkpointBeforeShutdown().catch((error) => diagnostic('[workbench-service] history checkpoint: ' + errorMessage(error)))
+  await context.coding.checkpointBeforeShutdown().catch((error) => diagnostic(`[workbench-service] history checkpoint: ${errorMessage(error)}`))
   await queue
+  if (!await context.worktreeAutomation.drain(2_000)) {
+    diagnostic('[workbench-service] worktree delivery will resume after restart')
+  }
   const running = context.terminals?.runningTerminalIds()
   const runningEntries = [...context.terminalRestores].filter(([id]) => running?.has(id)).map(([, entry]) => entry)
   const unavailablePlugins = new Set<TerminalAgent>()
@@ -2212,7 +2220,6 @@ After context compaction or a restart, use task-list --json to find your existin
     })
   }).catch((error) => diagnostic(`[workbench-service] terminal restore: ${errorMessage(error)}`))
   context.projectSearch.cancelAll()
-  context.stopWorktreeRetry()
   context.terminalWorktreeDelivery.stop()
   await context.botControl?.stop()
   activeBotControl = undefined

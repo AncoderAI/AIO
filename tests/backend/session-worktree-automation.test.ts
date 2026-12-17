@@ -108,6 +108,31 @@ describe('automatic session delivery', () => {
     }
   }, 30_000)
 
+  it('drains admitted delivery work with a bounded shutdown wait', async () => {
+    const record = session('shutdown-drain')
+    try {
+      await writeFile(join(record.cwd, 'first.txt'), 'one')
+      let release!: () => void
+      const held = new Promise<void>((resolve) => { release = resolve })
+      let started!: () => void
+      const verifying = new Promise<void>((resolve) => { started = resolve })
+      const automation = new SessionWorktreeAutomation({
+        update: async () => undefined,
+        verify: async () => { started(); await held },
+      })
+      const delivery = automation.deliver(record, repo)
+      await verifying
+      expect(await automation.drain(5)).toBe(false)
+      expect(record.automation).toMatchObject({ phase: 'integrating' })
+      release()
+      await delivery
+      expect(await automation.drain(1_000)).toBe(true)
+      expect(record.automation).toMatchObject({ phase: 'merged' })
+    } finally {
+      await dispose(record)
+    }
+  }, 30_000)
+
   it('ignores an older publish that arrives after a newer queued delivery', async () => {
     const record = session('out-of-order')
     try {

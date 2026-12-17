@@ -222,6 +222,33 @@ test('persists complete long replies and more than sixteen historic messages', a
   assert.doesNotMatch(await readFile(harness.file, 'utf8'), /truncated/i)
 })
 
+test('retries an unavailable transcript on the next read without a restart', async (t) => {
+  const harness = await testService(async () => { throw new Error('Unexpected launch') })
+  const original = process.env.CODEX_HOME
+  process.env.CODEX_HOME = harness.directory
+  t.after(async () => {
+    if (original === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = original
+    await harness.cleanup()
+  })
+  const service = harness.make()
+  const id = 'delayed-log'
+  await writeFile(harness.file, JSON.stringify([{
+    id, nativeId: id, cwd: harness.cwd, provider: 'codex', status: 'failed', revision: 1,
+    messages: [{ role: 'user', text: 'inspect' }, { role: 'assistant', text: '' }],
+  }]))
+  assert.equal((await service.read(harness.cwd, id)).messages[1].text, '')
+  const directory = join(harness.directory, 'sessions')
+  await mkdir(directory)
+  await writeFile(join(directory, 'rollout-delayed-log.jsonl'), [
+    { type: 'session_meta', payload: { id, cwd: harness.cwd } },
+    { type: 'event_msg', payload: { type: 'task_started' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inspect' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'found' }] } },
+  ].map(entry => JSON.stringify(entry)).join('\n'))
+  assert.equal((await service.read(harness.cwd, id)).messages[1].text, 'found')
+})
+
 test('archives message-count overflow and pages the complete history after restart', async (t) => {
   const harness = await testService(async () => ({ nativeId: 'resume-test', text: 'continued', finalText: 'continued' }))
   t.after(harness.cleanup)
@@ -245,7 +272,10 @@ test('archives message-count overflow and pages the complete history after resta
   const finished = harness.terminal()
   await service.send({ cwd: harness.cwd, sessionId: id, provider: 'codex', prompt: 'continue' })
   const completed = await finished
-  assert.ok('olderCursor' in completed && completed.olderCursor)
+  assert.ok('olderCursor' in completed && typeof completed.olderCursor === 'string')
+  const prior = await service.read(harness.cwd, id, completed.olderCursor)
+  const boundary = messages.length + 2 - completed.messages.length
+  assert.equal(prior.messages.at(-1)?.text, messages[boundary - 1].text)
   messages.push({ role: 'user', text: 'continue' }, { role: 'assistant', text: 'continued' })
   const restored = harness.make()
   await restored.restore()

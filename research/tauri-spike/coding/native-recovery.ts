@@ -280,11 +280,25 @@ function applyRecoveredTurns(session: RecoverableNativeSession, turns: NativeTur
   let changed = false
   // Complete local replies establish ownership first. This prevents one native
   // reply from being copied into another missing turn with the same prompt.
-  for (const item of stored) {
+  for (let storedIndex = 0; storedIndex < stored.length; storedIndex++) {
+    const item = stored[storedIndex]
     if (!item.message.text || item.message.timestamp === undefined) continue
-    turns.forEach((turn, index) => {
-      if (sameTurn(item, turn) && turn.text.startsWith(item.message.text)) claimed.add(index)
-    })
+    let candidates = turns.flatMap((turn, index) =>
+      !claimed.has(index) && sameTurn(item, turn) && turn.text.startsWith(item.message.text) ? [index] : [])
+    const exact = candidates.filter((index) => turns[index].text === item.message.text)
+    if (exact.length) candidates = exact
+    if (candidates.length > 1 && storedIndex + 1 < stored.length) {
+      const next = stored[storedIndex + 1]
+      let latestNext = -1
+      for (let index = turns.length - 1; index >= 0; index--) {
+        if (!claimed.has(index) && sameTurn(next, turns[index])) {
+          latestNext = index
+          break
+        }
+      }
+      if (latestNext >= 0) candidates = candidates.filter((candidate) => candidate < latestNext)
+    }
+    if (candidates.length === 1) claimed.add(candidates[0])
   }
   const incomplete = stored.filter((item) => item.message.timestamp === undefined || !item.message.text)
   // Store only a unique candidate per gap. Repeated prompts can otherwise

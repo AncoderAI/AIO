@@ -162,12 +162,38 @@ export class SessionWorktreeAutomation {
     accepting: Promise<void>
     queued?: string
   }>()
+  private readonly pendingPins = new Set<Promise<void>>()
   private readonly targets = new Map<string, Promise<void>>()
 
   constructor(private readonly options: AutomationOptions) {}
 
   isRunning(id: string): boolean {
     return this.active.has(id)
+  }
+
+  /** Waits for work already admitted before shutdown. Durable state remains restartable on timeout. */
+  async drain(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + Math.max(0, timeoutMs)
+    while (this.active.size || this.pendingPins.size || this.targets.size) {
+      const pending = [
+        ...[...this.active.values()].map(({ done }) => done.catch(() => undefined)),
+        ...[...this.pendingPins].map((pin) => pin.catch(() => undefined)),
+        ...[...this.targets.values()].map((target) => target.catch(() => undefined)),
+      ]
+      if (!pending.length) return true
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timedOut = await Promise.race([
+        Promise.all(pending).then(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), remaining)
+        }),
+      ])
+      if (timer) clearTimeout(timer)
+      if (timedOut) return false
+    }
+    return true
   }
 
   async snapshot(record: AgentWorktreeRecord): Promise<string> {
@@ -201,10 +227,14 @@ export class SessionWorktreeAutomation {
       }
       await this.pinDeliveryNow(record, commit)
     })
+    this.pendingPins.add(operation)
     // A rejected stale/divergent pin must not poison later valid completions.
     state.tail = operation.catch(() => undefined)
     try { await operation }
-    finally { this.scheduleDeliveryPinCleanup(input.id, pinState) }
+    finally {
+      this.pendingPins.delete(operation)
+      this.scheduleDeliveryPinCleanup(input.id, pinState)
+    }
   }
 
   private scheduleDeliveryPinCleanup(id: string, state: NonNullable<ReturnType<typeof this.deliveryPins.get>>): void {

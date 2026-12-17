@@ -190,7 +190,6 @@ export class CodingCliService {
   private readonly activityDeltas = new Map<string, PendingActivity>()
   private readonly streamed = new Set<string>()
   private readonly pendingMessageArchives = new Map<string, PendingMessageArchive[]>()
-  private readonly checkedHistory = new WeakSet<StoredSession>()
   private readonly run: Record<CodingProvider, CodingRunner>
   private readonly pools: CodingHeadlessRunnerPool[] = []
   private writeQueue = Promise.resolve()
@@ -325,7 +324,7 @@ export class CodingCliService {
     await this.restore()
     const session = await this.findSession(id)
     if (!session || session.cwd !== cwd || session.role === 'bot') throw new Error('Coding session was not found')
-    await this.recoverMissingReplies(session)
+    if (!before) await this.recoverMissingReplies(session)
     if (session.status === 'running') {
       return snapshot(session)
     }
@@ -334,7 +333,7 @@ export class CodingCliService {
   }
 
   private async recoverMissingReplies(session: StoredSession): Promise<void> {
-    if (session.status === 'running' || !session.nativeId || this.checkedHistory.has(session)
+    if (session.status === 'running' || !session.nativeId
       || !session.messages.some((message) => message.role === 'assistant' && (!message.timestamp || !message.text))) return
     // Existing profiles may contain an unfinished turn followed by successful turns.
     // A missing or unreadable provider log must never prevent opening AIO history.
@@ -352,22 +351,23 @@ export class CodingCliService {
 
   private async repairHistory(session: StoredSession): Promise<void> {
     const copy = { ...session, messages: session.messages.map((message) => ({ ...message })) }
-    if (!await recoverNativeHistory(copy).catch(() => false)) {
-      this.checkedHistory.add(session)
-      return
-    }
+    // The provider may still be writing its transcript. Coalesce concurrent
+    // reads, but allow the next open to repair remaining gaps.
+    if (!await recoverNativeHistory(copy).catch(() => false)) return
+    const revision = copy.revision
     copy.revision++
+    let applied = false
     // Recheck identity under the same write queue as profile eviction. An old
     // archive read must never replace a newer turn admitted during log discovery.
     await this.enqueueWrite(async () => {
       const latest = await this.findSession(session.id)
-      if (!latest || latest.revision !== session.revision || latest.status === 'running') return
+      if (!latest || latest.revision !== revision || latest.status === 'running') return
       if (!this.sessions.has(session.id)) await this.archiveSessions([copy])
       else if (latest !== session) return
       Object.assign(session, copy)
-      this.checkedHistory.add(session)
+      applied = true
     })
-    if (this.sessions.get(session.id) === session && this.checkedHistory.has(session)) await this.persist()
+    if (applied && this.sessions.get(session.id) === session) await this.persist()
   }
 
   private historySummary(projectId: string, session: StoredSession): HeadlessSessionSummary {
@@ -719,7 +719,7 @@ export class CodingCliService {
       const finished = snapshot(session)
       if (session.archivedMessageCount) {
         finished.messages = finished.messages.slice(1)
-        Object.assign(finished, { olderCursor: 'a' + session.archivedMessageCount })
+        Object.assign(finished, { olderCursor: `g${session.archivedMessageCount + 1}` })
       }
       this.publish(finished)
     }
@@ -1039,8 +1039,8 @@ export class CodingCliService {
     if (!sessions.length) return
     await mkdir(this.archiveDirectory(), { recursive: true })
     const files = await this.archiveFiles()
-    let pageNumber = files.length ? Number(/page-(\d{6})\.jsonl$/.exec(files.at(-1)!)?.[1]) : 0
     let page = files.at(-1)
+    let pageNumber = page ? Number(/page-(\d{6})\.jsonl$/.exec(page)?.[1]) : 0
     if (page) await this.separateArchiveTail(page)
     let pageBytes = page ? (await stat(page)).size : 0
     const written = new Map<string, string[]>()

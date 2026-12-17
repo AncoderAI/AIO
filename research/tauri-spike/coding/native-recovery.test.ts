@@ -95,6 +95,49 @@ test('does not reuse a native reply already owned by a completed repeated prompt
   assert.equal(value.messages[3].text, 'only answer')
 })
 
+test('uses stored turn order when repeated prompts have prefix-related replies', async () => {
+  const codexRoot = await root()
+  const now = Date.now()
+  const value = session({ messages: [
+    { role: 'user', text: 'continue', timestamp: now },
+    { role: 'assistant', text: 'OK', timestamp: now + 1_000 },
+    { role: 'user', text: 'continue', timestamp: now + 30_000 },
+    { role: 'assistant', text: '' },
+  ] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('continue', ['OK']),
+    ...codexTurn('continue', ['OK more']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.deepEqual(value.messages.filter(({ role }) => role === 'assistant').map(({ text }) => text), [
+    'OK', 'OK more',
+  ])
+})
+
+test('recovers the last of three repeated prompts after exact prefix owners are claimed', async () => {
+  const codexRoot = await root()
+  const now = Date.now()
+  const value = session({ messages: [
+    { role: 'user', text: 'continue', timestamp: now },
+    { role: 'assistant', text: 'OK', timestamp: now + 1_000 },
+    { role: 'user', text: 'continue', timestamp: now + 30_000 },
+    { role: 'assistant', text: 'OK more', timestamp: now + 31_000 },
+    { role: 'user', text: 'continue', timestamp: now + 60_000 },
+    { role: 'assistant', text: '' },
+  ] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('continue', ['OK']),
+    ...codexTurn('continue', ['OK more']),
+    ...codexTurn('continue', ['OK more again']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.deepEqual(value.messages.filter(({ role }) => role === 'assistant').map(({ text }) => text), [
+    'OK', 'OK more', 'OK more again',
+  ])
+})
+
 test('does not guess which of two missing repeated prompts owns one native reply', async () => {
   const codexRoot = await root()
   const value = session({ messages: [
