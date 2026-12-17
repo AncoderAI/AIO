@@ -80,6 +80,63 @@ test('refuses ambiguous repeated prompts instead of copying an earlier reply', a
   assert.equal(value.messages[1].text, '')
 })
 
+test('does not reuse a native reply already owned by a completed repeated prompt', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [
+    { role: 'user', text: 'continue' }, { role: 'assistant', text: '' },
+    { role: 'user', text: 'continue' }, { role: 'assistant', text: 'only answer', timestamp: Date.now() },
+  ] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('continue', ['only answer']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), false)
+  assert.equal(value.messages[1].text, '')
+  assert.equal(value.messages[3].text, 'only answer')
+})
+
+test('does not guess which of two missing repeated prompts owns one native reply', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [
+    { role: 'user', text: 'continue' }, { role: 'assistant', text: '' },
+    { role: 'user', text: 'continue' }, { role: 'assistant', text: '' },
+  ] })
+  await jsonl(join(codexRoot, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('continue', ['only answer']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), false)
+  assert.deepEqual(value.messages.filter(({ role }) => role === 'assistant').map(({ text }) => text), ['', ''])
+})
+
+test('streams recovery from transcripts larger than the former 64 MiB limit', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [{ role: 'user', text: 'large log' }, { role: 'assistant', text: '' }] })
+  const padding = 'x'.repeat(1024 * 1024)
+  const file = join(codexRoot, `rollout-${value.nativeId}.jsonl`)
+  await mkdir(dirname(file), { recursive: true })
+  const records = [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...Array.from({ length: 65 }, (_, index) => ({ type: 'irrelevant', index, padding })),
+    ...codexTurn('large log', ['recovered']),
+  ]
+  await writeFile(file, `${records.map((entry) => JSON.stringify(entry)).join('\n')}\n`)
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.equal(value.messages[1].text, 'recovered')
+})
+
+test('discovers a matching transcript below deeply nested provider directories', async () => {
+  const codexRoot = await root()
+  const value = session({ messages: [{ role: 'user', text: 'deep log' }, { role: 'assistant', text: '' }] })
+  const directory = Array.from({ length: 16 }, (_, index) => `level-${index}`).reduce((current, part) => join(current, part), codexRoot)
+  await jsonl(join(directory, `rollout-${value.nativeId}.jsonl`), [
+    { type: 'session_meta', payload: { id: value.nativeId, cwd: value.cwd } },
+    ...codexTurn('deep log', ['found']),
+  ])
+  assert.equal(await recoverNativeHistory(value, { codexRoot }), true)
+  assert.equal(value.messages[1].text, 'found')
+})
+
 test('refuses Codex logs with a different identity or workspace', async () => {
   for (const mismatch of ['identity', 'cwd'] as const) {
     const codexRoot = await root()

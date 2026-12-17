@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -85,6 +85,70 @@ test('recovered interrupted text survives a second restart without the provider 
   const session = await harness.make().read(harness.cwd, id)
   assert.equal(session.messages.at(-1)?.text, 'partial response')
   assert.equal(session.status, 'failed')
+})
+
+test('keeps repaired archive history after deleting the native log and restarting twice', async (t) => {
+  const harness = await testService(async () => { throw new Error('Unexpected launch') })
+  const original = process.env.CODEX_HOME
+  process.env.CODEX_HOME = harness.directory
+  t.after(async () => {
+    if (original === undefined) delete process.env.CODEX_HOME
+    else process.env.CODEX_HOME = original
+    await harness.cleanup()
+  })
+  const record = { id: 'archive', nativeId: 'archived-native', cwd: harness.cwd, provider: 'codex', status: 'idle',
+    revision: 7, messages: [{ role: 'user', text: 'inspect' }, { role: 'assistant', text: '' }] }
+  const archive = harness.file + '.archive'
+  await mkdir(archive)
+  await writeFile(join(archive, 'page-000001.jsonl'), JSON.stringify(record) + '\n')
+  const directory = join(harness.directory, 'sessions')
+  await mkdir(directory)
+  await writeFile(join(directory, 'rollout-archived-native.jsonl'), [
+    { type: 'session_meta', payload: { id: record.nativeId, cwd: harness.cwd } },
+    { type: 'event_msg', payload: { type: 'task_started' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inspect' }] } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'recovered' }] } },
+  ].map((entry) => JSON.stringify(entry)).join('\n'))
+  const service = harness.make()
+  const both = await Promise.all([service.read(harness.cwd, record.id), service.read(harness.cwd, record.id)])
+  for (const session of both) assert.equal(session.messages[1].text, 'recovered')
+  await rm(directory, { recursive: true })
+  const again = await harness.make().readHeadlessHistory('project', record.id, async () => true)
+  assert.equal(again?.messages[1].text, 'recovered')
+  assert.equal((await harness.make().read(harness.cwd, record.id)).revision, 8)
+})
+
+test('isolates damaged records without discarding their original content', async (t) => {
+  const harness = await testService(async () => { throw new Error('Unexpected launch') })
+  t.after(harness.cleanup)
+  const good = { id: 'good', cwd: harness.cwd, provider: 'codex', status: 'running', revision: 1,
+    messages: [{ role: 'user', text: 'valid' }] }
+  const broken = { ...good, id: 'bad', messages: [{ role: 'assistant', text: null }] }
+  await writeFile(harness.file, JSON.stringify([broken, good]))
+  const session = await harness.make().read(harness.cwd, good.id)
+  assert.equal(session.messages[0].text, 'valid')
+  const rejected = (await readdir(harness.directory)).find((name) => name.includes('.rejected-'))
+  assert.ok(rejected)
+  assert.deepEqual(JSON.parse(await readFile(join(harness.directory, rejected), 'utf8')), [broken])
+  assert.equal((await harness.make().read(harness.cwd, good.id)).status, 'failed')
+})
+
+test('admits only one simultaneous resume of an archived session', async (t) => {
+  const harness = await testService(async () => ({ nativeId: 'native', text: 'done', finalText: 'done' }))
+  t.after(harness.cleanup)
+  const archive = harness.file + '.archive'
+  await mkdir(archive)
+  await writeFile(join(archive, 'page-000001.jsonl'), JSON.stringify({
+    id: 'race', nativeId: 'native', provider: 'codex', cwd: harness.cwd, status: 'idle', revision: 1,
+    messages: [{ role: 'user', text: 'before' }],
+  }) + '\n')
+  const service = harness.make()
+  const done = harness.terminal()
+  const results = await Promise.allSettled(['first', 'second'].map((prompt) =>
+    service.send({ provider: 'codex', cwd: harness.cwd, sessionId: 'race', prompt })))
+  assert.deepEqual(results.map((result) => result.status), ['fulfilled', 'rejected'])
+  await done
+  assert.deepEqual((await harness.make().read(harness.cwd, 'race')).messages.map((m) => m.text), ['before', 'first', 'done'])
 })
 
 test('validates an explicitly configured native CLI with its version command', async () => {

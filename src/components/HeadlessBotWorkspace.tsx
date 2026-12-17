@@ -22,7 +22,7 @@ import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/ri
 import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
-import type { BotDispatchSummary, BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction } from '@/types/api'
+import type { BotDispatchSummary, BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction, PromptImage } from '@/types/api'
 import type { CodingActivity } from '@/types/coding'
 import { AssistantReply } from './CodingActivityList'
 import { HeadlessMessageActions } from './HeadlessMessageActions'
@@ -31,7 +31,7 @@ import './HeadlessBotWorkspace.css'
 interface HeadlessBotMessage {
   role: 'user' | 'assistant'
   text: string
-  images?: DraftImage[]
+  images?: MessageImage[]
   activities?: CodingActivity[]
   dispatchSummaries?: BotDispatchSummary[]
   timestamp?: number
@@ -47,15 +47,48 @@ interface DraftImage {
   name: string
 }
 
-function ImagePreview({ image, onRemove }: { image: DraftImage; onRemove?(): void }) {
+interface RestoredImage {
+  id: string
+  name: string
+  prompt: PromptImage
+}
+
+type MessageImage = DraftImage | RestoredImage
+
+function isDraftImage(image: MessageImage): image is DraftImage {
+  return 'file' in image
+}
+
+function restoredMessages(messages: HeadlessSession['messages']): HeadlessBotMessage[] {
+  return messages.map((message, messageIndex) => {
+    const { images, ...content } = message
+    return {
+      ...content,
+      ...(images?.length ? { images: images.map((prompt, imageIndex): RestoredImage => {
+        const extension = prompt.mimeType.toLowerCase().split('/')[1] || 'image'
+        return {
+          id: `restored-${message.timestamp ?? messageIndex}-${imageIndex}`,
+          name: `image-${imageIndex + 1}.${extension}`,
+          prompt,
+        }
+      }) } : {}),
+    }
+  })
+}
+
+function ImagePreview({ image, onRemove }: { image: MessageImage; onRemove?(): void }) {
   const { t } = useI18n()
   const [url, setUrl] = useState('')
   useEffect(() => {
+    if (!isDraftImage(image)) {
+      setUrl(`data:${image.prompt.mimeType};base64,${image.prompt.data}`)
+      return
+    }
     if (typeof URL.createObjectURL !== 'function') return
     const preview = URL.createObjectURL(image.file)
     setUrl(preview)
     return () => URL.revokeObjectURL(preview)
-  }, [image.file])
+  }, [image])
   return <span className="headless-image-preview" title={image.name}>
     {url ? <img src={url} alt={image.name} /> : <span>{image.name}</span>}
     {onRemove ? <IconButton size="small" label={t('composer.attachments.removeNamed', { name: image.name })} onClick={onRemove}><X size={12} /></IconButton> : null}
@@ -106,14 +139,19 @@ interface HistoryReadingPosition {
 }
 
 const HISTORY_POSITION_PREFIX = 'aio:headless-history-position:v1:'
+const historyMessageKeyCache = new WeakMap<HeadlessBotMessage, string>()
 
 function historyMessageKey(message: HeadlessBotMessage): string {
+  const cached = historyMessageKeyCache.get(message)
+  if (cached !== undefined) return cached
   const sample = message.text.length > 2_048
     ? `${message.text.slice(0, 1_024)}${message.text.slice(-1_024)}`
     : message.text
   let hash = 2_166_136_261
   for (let index = 0; index < sample.length; index++) hash = Math.imul(hash ^ sample.charCodeAt(index), 16_777_619)
-  return `${message.role}:${message.timestamp ?? ''}:${message.text.length}:${(hash >>> 0).toString(36)}`
+  const key = `${message.role}:${message.timestamp ?? ''}:${message.text.length}:${(hash >>> 0).toString(36)}`
+  historyMessageKeyCache.set(message, key)
+  return key
 }
 
 function loadHistoryReadingPosition(storage: Storage, key: string): HistoryReadingPosition | undefined {
@@ -131,8 +169,10 @@ function loadHistoryReadingPosition(storage: Storage, key: string): HistoryReadi
 
 function saveHistoryReadingPosition(storage: Storage, key: string, position?: HistoryReadingPosition): void {
   try {
-    if (position) storage.setItem(key, JSON.stringify(position))
-    else storage.removeItem(key)
+    if (position) {
+      const serialized = JSON.stringify(position)
+      if (storage.getItem(key) !== serialized) storage.setItem(key, serialized)
+    } else if (storage.getItem(key) !== null) storage.removeItem(key)
   } catch {
     // Browsing history remains usable when private storage is unavailable.
   }
@@ -332,7 +372,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const [hostReconciledKey, setHostReconciledKey] = useState<string>()
   const [recoveryCandidates, setRecoveryCandidates] = useState<PendingInputCandidate[]>([])
   const [scopes, setScopes] = useState<ScopeMap>(() => key && (initialSession || initialResume)
-    ? { [key]: { draft: '', messages: initialSession?.messages ?? [], resume: initialSession?.resume ?? initialResume, botConversationId: initialSession?.botConversationId, olderCursor: initialSession?.olderCursor } }
+    ? { [key]: { draft: '', messages: initialSession ? restoredMessages(initialSession.messages) : [], resume: initialSession?.resume ?? initialResume, botConversationId: initialSession?.botConversationId, olderCursor: initialSession?.olderCursor } }
     : {})
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
@@ -385,7 +425,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         ...current,
         [key]: {
           ...(existing ?? { draft: '' }),
-          messages: initialSession.messages,
+          messages: restoredMessages(initialSession.messages),
           resume: initialSession.resume ?? existing?.resume,
           botConversationId: initialSession.botConversationId ?? existing?.botConversationId,
           olderCursor: initialSession.olderCursor,
@@ -920,7 +960,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       if (page?.messages.length) followMessages.current = false
       patch(key, (current) => current.olderCursor !== scope.olderCursor ? current : page ? {
         ...current,
-        messages: [...page.messages, ...current.messages],
+        messages: [...restoredMessages(page.messages), ...current.messages],
         olderCursor: page.olderCursor,
         loadingOlder: false,
       } : { ...current, olderCursor: undefined, loadingOlder: false })
@@ -1355,17 +1395,70 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       role: 'user', text: message.text, images: message.images, timestamp: message.submittedAt,
     }))] : messages
   }, [scope?.messages, scope?.queued])
+  const historyAnchors = useMemo(() => {
+    const keys = displayedMessages.map(historyMessageKey)
+    const occurrenceFromEnd = new Array<number>(keys.length)
+    const indexes = new Map<string, number[]>()
+    const counts = new Map<string, number>()
+    for (let index = keys.length - 1; index >= 0; index--) {
+      const anchor = keys[index]
+      occurrenceFromEnd[index] = counts.get(anchor) ?? 0
+      counts.set(anchor, occurrenceFromEnd[index] + 1)
+      const matching = indexes.get(anchor)
+      if (matching) matching.push(index)
+      else indexes.set(anchor, [index])
+    }
+    return { keys, occurrenceFromEnd, indexes }
+  }, [displayedMessages])
   const messagesRef = useRef<HTMLDivElement>(null)
   const messageContentRef = useRef<HTMLDivElement>(null)
+  const messageElements = useRef<Array<HTMLElement | null>>([])
   const followMessages = useRef(true)
   const preserveOlderScroll = useRef<{ height: number; top: number } | undefined>(undefined)
   const restoringHistoryPosition = useRef(false)
   const restoredHistoryPosition = useRef<string | undefined>(undefined)
   const failedHistoryPositionLoad = useRef<string | undefined>(undefined)
   const [showLatestMessages, setShowLatestMessages] = useState(false)
+  const pendingHistoryWrite = useRef<{ key: string; position?: HistoryReadingPosition } | undefined>(undefined)
+  const historyWriteFrame = useRef<number | undefined>(undefined)
+  const historyWriteTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const historyPositionKey = projectId && initialSession
     ? `${HISTORY_POSITION_PREFIX}${encodeURIComponent(projectId)}:${encodeURIComponent(initialSession.id)}`
     : undefined
+  const flushHistoryPosition = useStableCallback(() => {
+    if (historyWriteFrame.current !== undefined) {
+      window.cancelAnimationFrame(historyWriteFrame.current)
+      historyWriteFrame.current = undefined
+    }
+    if (historyWriteTimer.current !== undefined) {
+      clearTimeout(historyWriteTimer.current)
+      historyWriteTimer.current = undefined
+    }
+    const pending = pendingHistoryWrite.current
+    pendingHistoryWrite.current = undefined
+    if (pending) saveHistoryReadingPosition(window.localStorage, pending.key, pending.position)
+  })
+  const scheduleHistoryPosition = useStableCallback((storageKey: string, position?: HistoryReadingPosition) => {
+    pendingHistoryWrite.current = { key: storageKey, position }
+    if (historyWriteFrame.current !== undefined || historyWriteTimer.current !== undefined) return
+    const commit = () => {
+      historyWriteFrame.current = undefined
+      historyWriteTimer.current = undefined
+      const pending = pendingHistoryWrite.current
+      pendingHistoryWrite.current = undefined
+      if (pending) saveHistoryReadingPosition(window.localStorage, pending.key, pending.position)
+    }
+    if (typeof window.requestAnimationFrame === 'function') historyWriteFrame.current = window.requestAnimationFrame(commit)
+    else historyWriteTimer.current = setTimeout(commit, 0)
+  })
+  useEffect(() => {
+    window.addEventListener('pagehide', flushHistoryPosition)
+    return () => {
+      window.removeEventListener('pagehide', flushHistoryPosition)
+      flushHistoryPosition()
+    }
+  }, [flushHistoryPosition])
+  useLayoutEffect(() => { messageElements.current.length = displayedMessages.length }, [displayedMessages.length])
   useLayoutEffect(() => {
     followMessages.current = true
     restoringHistoryPosition.current = false
@@ -1406,8 +1499,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     // A restored tab can receive its transcript after this component mounts.
     // Keep the restore pending until there is content to match against.
     if (!displayedMessages.length) return
-    const matchingIndexes = displayedMessages.flatMap((message, index) => historyMessageKey(message) === position.anchor ? [index] : [])
-    const index = matchingIndexes.at(-(position.occurrenceFromEnd + 1)) ?? -1
+    const matchingIndexes = historyAnchors.indexes.get(position.anchor) ?? []
+    const index = matchingIndexes[position.occurrenceFromEnd] ?? -1
     if (index < 0 && scope?.olderCursor) {
       if (scope.loadingOlder || failedHistoryPositionLoad.current === historyPositionKey) return
       void loadOlderHistory().then((loaded) => {
@@ -1428,12 +1521,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       followLatestMessage()
       return
     }
-    const article = messagesRef.current?.querySelectorAll<HTMLElement>('.headless-bot-message')[index]
+    const article = messageElements.current[index]
     if (!article || !messagesRef.current) return
     followMessages.current = false
     messagesRef.current.scrollTop = article.offsetTop + position.offset
     setShowLatestMessages(true)
-  }, [displayedMessages, followLatestMessage, historyPositionKey, loadOlderHistory, scope?.loadingOlder, scope?.olderCursor, visible])
+  }, [displayedMessages, followLatestMessage, historyAnchors, historyPositionKey, loadOlderHistory, scope?.loadingOlder, scope?.olderCursor, visible])
   useLayoutEffect(() => {
     const messages = messagesRef.current
     const content = messageContentRef.current
@@ -1470,17 +1563,25 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
       if (messages.scrollTop < 48 && scope?.olderCursor && !scope.loadingOlder && !restoringHistoryPosition.current) void loadOlderHistory()
       if (historyPositionKey && !atLatest && !restoringHistoryPosition.current) {
-        const articles = [...messages.querySelectorAll<HTMLElement>('.headless-bot-message')]
-        const anchor = articles.find((article) => article.offsetTop + article.offsetHeight > messages.scrollTop) ?? articles.at(-1)
-        const anchorIndex = anchor ? articles.indexOf(anchor) : -1
+        let low = 0
+        let high = messageElements.current.length - 1
+        let anchorIndex = high
+        while (low <= high) {
+          const middle = (low + high) >>> 1
+          const article = messageElements.current[middle]
+          if (!article || article.offsetTop + article.offsetHeight > messages.scrollTop) {
+            anchorIndex = middle
+            high = middle - 1
+          } else low = middle + 1
+        }
+        const anchor = messageElements.current[anchorIndex]
         const message = anchorIndex >= 0 ? displayedMessages[anchorIndex] : undefined
-        if (anchor && message) saveHistoryReadingPosition(window.localStorage, historyPositionKey, {
-          anchor: historyMessageKey(message), offset: messages.scrollTop - anchor.offsetTop,
-          occurrenceFromEnd: displayedMessages.slice(anchorIndex + 1)
-            .filter((candidate) => historyMessageKey(candidate) === historyMessageKey(message)).length,
+        if (anchor && message) scheduleHistoryPosition(historyPositionKey, {
+          anchor: historyAnchors.keys[anchorIndex], offset: messages.scrollTop - anchor.offsetTop,
+          occurrenceFromEnd: historyAnchors.occurrenceFromEnd[anchorIndex],
         })
       } else if (historyPositionKey && atLatest && !restoringHistoryPosition.current) {
-        saveHistoryReadingPosition(window.localStorage, historyPositionKey)
+        scheduleHistoryPosition(historyPositionKey)
       }
     }}>
       <div className="headless-bot-workspace__message-content" ref={messageContentRef}>
@@ -1506,8 +1607,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         if (isUser && date) { previousUserDate = date.toDateString(); previousUserTime = time }
         const pendingInput = index >= historyLength ? scope?.queued?.[index - historyLength] : undefined
         const isPending = Boolean(pendingInput)
-        const editingAllowed = !isPending && isUser && Boolean(key && canSend && (message.text || message.images?.length))
-        return <article className={`headless-bot-message is-${message.role}`} key={`${key}:${message.role}:${index}`}>
+        const editableImages = message.images?.every(isDraftImage) ? message.images : undefined
+        const editingAllowed = !isPending && isUser && Boolean(key && canSend && (message.text || editableImages?.length))
+        return <article ref={(element) => { messageElements.current[index] = element }} data-message-index={index} className={`headless-bot-message is-${message.role}`} key={`${key}:${message.role}:${index}`}>
         {showDate && date ? <time className="headless-message-date" dateTime={date.toISOString()}>
           {date.toDateString() === today ? t('headlessBot.today') : date.toLocaleDateString(locale, { dateStyle: 'medium' })} {formatTime(date.getTime())}
         </time> : null}
@@ -1561,14 +1663,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         /> : null}
         {isEditing && key ? <form className="headless-message-edit" onSubmit={(event) => {
           event.preventDefault()
-          const text = isEditing.text.trim() || (message.images?.length ? t('composer.images.describe') : '')
+          const text = isEditing.text.trim() || (editableImages?.length ? t('composer.images.describe') : '')
           if (!text || !canSend) return
           followMessages.current = true
           setShowLatestMessages(false)
           const id = ++queueSequence.current
           patch(key, (current) => ({
             ...current, queuePaused: false, queued: [...(current.queued ?? []), {
-              id, persistenceId: crypto.randomUUID(), text, images: message.images,
+              id, persistenceId: crypto.randomUUID(), text, images: editableImages,
             }],
           }))
           setEditing(undefined)
@@ -1577,7 +1679,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
             onChange={(event) => setEditing({ ...isEditing, text: event.target.value })} />
           <footer>
             <button type="button" className="button button--compact" onClick={() => setEditing(undefined)}>{t('common.cancel')}</button>
-            <button type="submit" className="button button--compact" disabled={!canSend || (!isEditing.text.trim() && !message.images?.length)}>{t('headlessBot.sendEdited')}</button>
+            <button type="submit" className="button button--compact" disabled={!canSend || (!isEditing.text.trim() && !editableImages?.length)}>{t('headlessBot.sendEdited')}</button>
           </footer>
         </form> : null}
       </article>

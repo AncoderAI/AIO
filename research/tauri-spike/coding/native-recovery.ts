@@ -1,12 +1,11 @@
-import { stat, readFile, readdir } from 'node:fs/promises'
+import { createReadStream } from 'node:fs'
+import { stat, readdir } from 'node:fs/promises'
 import type { Dirent } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve, win32 } from 'node:path'
 
 const NATIVE_ID = /^[A-Za-z0-9_.:@-]{1,128}$/
-const MAX_DISCOVERY_ENTRIES = 20_000
-const MAX_DISCOVERY_DEPTH = 6
-const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
+const MAX_TRANSCRIPT_RECORDS = 1_000_000
 const MAX_LINE_BYTES = 8 * 1024 * 1024
 const MAX_RECOVERED_MESSAGE_BYTES = 8 * 1024 * 1024
 
@@ -50,25 +49,21 @@ function samePath(left: string, right: string): boolean {
 }
 
 async function findTranscripts(root: string, fileName: string, prefixed = false): Promise<string[]> {
-  const pending = [{ directory: root, depth: 0 }]
+  const pending = [root]
   const matches: string[] = []
-  let visited = 0
-  while (pending.length && visited < MAX_DISCOVERY_ENTRIES) {
-    const current = pending.shift()!
+  for (let pendingIndex = 0; pendingIndex < pending.length; pendingIndex++) {
+    const current = pending[pendingIndex]
     let entries: Dirent[]
     try {
-      entries = await readdir(current.directory, { withFileTypes: true })
+      entries = await readdir(current, { withFileTypes: true })
     } catch {
       continue
     }
-    visited += entries.length
     for (const entry of entries) {
       if (entry.isFile() && (entry.name === fileName || prefixed && entry.name.endsWith(`-${fileName}`))) {
-        matches.push(join(current.directory, entry.name))
+        matches.push(join(current, entry.name))
       }
-      if (entry.isDirectory() && current.depth < MAX_DISCOVERY_DEPTH) {
-        pending.push({ directory: join(current.directory, entry.name), depth: current.depth + 1 })
-      }
+      if (entry.isDirectory()) pending.push(join(current, entry.name))
     }
   }
   return matches
@@ -77,26 +72,46 @@ async function findTranscripts(root: string, fileName: string, prefixed = false)
 async function readJsonLines(path: string): Promise<unknown[] | undefined> {
   try {
     const info = await stat(path)
-    if (!info.isFile() || info.size <= 0 || info.size > MAX_TRANSCRIPT_BYTES) return undefined
-    const source = await readFile(path, 'utf8')
+    if (!info.isFile() || info.size <= 0) return undefined
     const values: unknown[] = []
-    const lines = source.split('\n')
-    const unterminatedTail = source.endsWith('\n') ? undefined : lines.pop()
-    for (const line of lines) {
-      if (!line.trim()) continue
-      if (Buffer.byteLength(line) > MAX_LINE_BYTES) return undefined
-      values.push(JSON.parse(line))
+    let pending = Buffer.alloc(0)
+    for await (const chunk of createReadStream(path, { highWaterMark: 256 * 1024 })) {
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk
+      let newline = pending.indexOf(0x0a)
+      while (newline >= 0) {
+        const line = pending.subarray(0, newline)
+        pending = pending.subarray(newline + 1)
+        if (line.length > MAX_LINE_BYTES || values.length >= MAX_TRANSCRIPT_RECORDS) return undefined
+        const text = line.toString('utf8')
+        if (text.trim()) {
+          const value: unknown = JSON.parse(text)
+          if (recoveryRecord(value)) values.push(value)
+        }
+        newline = pending.indexOf(0x0a)
+      }
+      if (pending.length > MAX_LINE_BYTES) return undefined
     }
     // A hard kill can leave the last JSONL record partially written. Preserve a
     // complete final record, but ignore only a malformed unterminated fragment.
-    if (unterminatedTail) {
-      if (Buffer.byteLength(unterminatedTail) > MAX_LINE_BYTES) return undefined
-      try { values.push(JSON.parse(unterminatedTail)) } catch { /* crash fragment */ }
+    if (pending.length) {
+      try {
+        const value: unknown = JSON.parse(pending.toString('utf8'))
+        if (recoveryRecord(value)) values.push(value)
+      } catch { /* crash fragment */ }
     }
     return values
   } catch {
     return undefined
   }
+}
+
+function recoveryRecord(value: unknown): boolean {
+  const item = record(value)
+  if (!item) return false
+  if (item.type === 'session_meta' || item.type === 'user' || item.type === 'assistant') return true
+  const payload = record(item.payload)
+  return item.type === 'response_item' && payload?.type === 'message'
+    || item.type === 'event_msg' && ['task_started', 'task_complete', 'turn_aborted'].includes(String(payload?.type))
 }
 
 function contentText(payload: Record<string, unknown>, type: 'input_text' | 'output_text'): string {
@@ -261,14 +276,36 @@ function sameTurn(stored: StoredTurn, native: NativeTurn): boolean {
 
 function applyRecoveredTurns(session: RecoverableNativeSession, turns: NativeTurn[]): boolean {
   const stored = storedTurns(session.messages)
+  const claimed = new Set<number>()
   let changed = false
+  // Complete local replies establish ownership first. This prevents one native
+  // reply from being copied into another missing turn with the same prompt.
   for (const item of stored) {
-    if (item.message.timestamp !== undefined && item.message.text) continue
-    const matches = turns.filter((turn) => sameTurn(item, turn))
+    if (!item.message.text || item.message.timestamp === undefined) continue
+    turns.forEach((turn, index) => {
+      if (sameTurn(item, turn) && turn.text.startsWith(item.message.text)) claimed.add(index)
+    })
+  }
+  const incomplete = stored.filter((item) => item.message.timestamp === undefined || !item.message.text)
+  // Store only a unique candidate per gap. Repeated prompts can otherwise
+  // allocate a quadratic number of indexes in a large transcript.
+  const candidateOwners = new Uint32Array(turns.length)
+  const candidates = incomplete.map((item) => {
+    let candidate = -1
+    turns.forEach((turn, index) => {
+      if (claimed.has(index) || !sameTurn(item, turn)) return
+      candidateOwners[index]++
+      candidate = candidate === -1 ? index : -2
+    })
+    return candidate
+  })
+  for (let itemIndex = 0; itemIndex < incomplete.length; itemIndex++) {
+    const item = incomplete[itemIndex]
+    const match = candidates[itemIndex]
     // Repeated commands such as "continue" can refer to different answers.
     // Leave the gap visible when the native record cannot identify one turn.
-    if (matches.length !== 1) continue
-    const recovered = matches[0].text
+    if (match < 0 || candidateOwners[match] !== 1) continue
+    const recovered = turns[match].text
     if (!recovered || Buffer.byteLength(recovered) > MAX_RECOVERED_MESSAGE_BYTES) continue
     if (item.message.text !== recovered && recovered.startsWith(item.message.text)) {
       item.message.text = recovered
