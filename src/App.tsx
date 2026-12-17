@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
 import { GitBranch, Network, PanelLeft, Settings, Trash2 } from 'lucide-react'
-import { Sidebar } from '@/components/Sidebar'
+import { readSidebarHistoryState, Sidebar, writeSidebarHistoryState } from '@/components/Sidebar'
 import { WorktreeTrash } from '@/components/WorktreeTrash'
 import type { AgentWorktreeTrashEntry, HeadlessJob } from '@/types/api'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
@@ -352,7 +352,8 @@ export default function App() {
   const activeProject = useMemo(() => projects.find((project) => project.id === workspace.activeProjectId)
     ?? (!bridge ? findProjectForSession(projects, activeSession) ?? projects[0] : undefined), [bridge, projects, activeSession, workspace.activeProjectId])
   const activeProjectId = activeProject?.id
-  const [expandedHistoryProjects, setExpandedHistoryProjects] = useState<ReadonlySet<string>>(() => new Set())
+  const [expandedHistoryProjects, setExpandedHistoryProjects] = useState<ReadonlySet<string>>(() => new Set(readSidebarHistoryState().expandedProjectIds))
+  useEffect(() => writeSidebarHistoryState({ expandedProjectIds: [...expandedHistoryProjects] }), [expandedHistoryProjects])
   const sessionHistoryExpanded = !bridge || Boolean(activeProjectId && expandedHistoryProjects.has(activeProjectId))
   const toggleSessionHistory = useCallback((projectId: string) => {
     setExpandedHistoryProjects((current) => {

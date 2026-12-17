@@ -3,7 +3,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Sidebar } from '../../src/components/Sidebar'
+import { readSidebarHistoryState, SIDEBAR_HISTORY_STATE_KEY, Sidebar, writeSidebarHistoryState } from '../../src/components/Sidebar'
 import { createWorkspaceActions, type WorkspaceActionsDeps } from '../../src/hooks/useWorkspaceActions'
 import type { CodingCliPluginStatus, HeadlessJob, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
 
@@ -34,6 +34,7 @@ let container: HTMLDivElement
 let root: Root
 
 beforeEach(() => {
+  window.localStorage.clear()
   container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
@@ -46,6 +47,64 @@ afterEach(async () => {
 })
 
 describe('sidebar terminal restoration', () => {
+  it('validates and persists expanded projects and visible history limits', async () => {
+    window.localStorage.setItem(SIDEBAR_HISTORY_STATE_KEY, JSON.stringify({
+      expandedProjectIds: [firstProject.id, firstProject.id, '', 42],
+      visibleSessionLimits: { [firstProject.id]: 14, invalid: 2, huge: 100_000 },
+    }))
+    expect(readSidebarHistoryState()).toEqual({
+      expandedProjectIds: [firstProject.id],
+      visibleSessionLimits: { [firstProject.id]: 14 },
+    })
+
+    writeSidebarHistoryState({ expandedProjectIds: [secondProject.id] })
+    expect(readSidebarHistoryState()).toEqual({
+      expandedProjectIds: [secondProject.id],
+      visibleSessionLimits: { [firstProject.id]: 14 },
+    })
+
+    window.localStorage.setItem(SIDEBAR_HISTORY_STATE_KEY, '{broken')
+    expect(readSidebarHistoryState()).toEqual({ expandedProjectIds: [], visibleSessionLimits: {} })
+  })
+
+  it('restores the number of visible conversations after remounting', async () => {
+    const history = Array.from({ length: 16 }, (_, index): HeadlessSessionSummary => ({
+      id: `persisted-${index}`, projectId: firstProject.id, cwd: firstProject.path, pluginId: 'codex',
+      title: `Persisted conversation ${index}`, updatedAt: firstProject.lastOpenedAt, resume: `resume-${index}`,
+    }))
+    const props = {
+      projects: [firstProject], sessions: [], activeView: 'session' as const,
+      headlessSessions: { [firstProject.id]: history }, onSelectProject: noop, onSelectSession: noop,
+      onNavigate: noop, onNewSession: noop, onAddProject: noop, onRemoveProject: noop, onOpenPalette: noop,
+      onRenameSession: async () => undefined, onArchiveSession: async () => undefined,
+    }
+    await act(async () => root.render(<Sidebar {...props} />))
+    expect(container.querySelectorAll('[data-headless-session-id]')).toHaveLength(7)
+    await act(async () => container.querySelector<HTMLButtonElement>('.session-list__show-more')?.click())
+    expect(container.querySelectorAll('[data-headless-session-id]')).toHaveLength(14)
+    expect(readSidebarHistoryState().visibleSessionLimits[firstProject.id]).toBe(14)
+
+    await act(async () => root.unmount())
+    root = createRoot(container)
+    await act(async () => root.render(<Sidebar {...props} />))
+    expect(container.querySelectorAll('[data-headless-session-id]')).toHaveLength(14)
+  })
+
+  it('restores expanded project history from persisted state', async () => {
+    writeSidebarHistoryState({ expandedProjectIds: [secondProject.id] })
+    await act(async () => root.render(<Sidebar
+      projects={[firstProject, secondProject]} sessions={[]} activeView="session"
+      expandedHistoryProjects={new Set(readSidebarHistoryState().expandedProjectIds)}
+      onToggleSessionHistory={noop} onSelectProject={noop} onSelectSession={noop} onNavigate={noop}
+      onNewSession={noop} onAddProject={noop} onRemoveProject={noop} onOpenPalette={noop}
+      onRenameSession={async () => undefined} onArchiveSession={async () => undefined}
+    />))
+
+    const groups = container.querySelectorAll('.project-group')
+    expect(groups[0].querySelector('.project-row__collapse')?.getAttribute('aria-expanded')).toBe('false')
+    expect(groups[1].querySelector('.project-row__collapse')?.getAttribute('aria-expanded')).toBe('true')
+  })
+
   it('opens the folder for the clicked project without selecting or expanding it', async () => {
     const onOpenProjectFolder = vi.fn()
     const onSelectProject = vi.fn()

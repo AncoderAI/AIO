@@ -38,6 +38,8 @@ export type CodingActivityUpdate =
 export interface CodingMessage {
   role: 'user' | 'assistant'
   text: string
+  /** Validated source images attached to this user turn. */
+  images?: Array<{ type: 'image'; mimeType: string; data: string }>
   timestamp?: number
   durationMs?: number
   activities?: CodingActivity[]

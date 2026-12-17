@@ -58,11 +58,12 @@ describe('HeadlessBotWorkspace', () => {
   })
 
   const render = async (
-    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession,
+    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true,
   ) => {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
+          visible={visible}
           initialSession={initialSession}
           botConversationId={role === 'bot' ? conversationId : undefined} botPicker={<span>Picker</span>} />
       </I18nProvider>,
@@ -400,7 +401,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('The queue is paused')
   })
 
-  it('returns to the live edge when sending after paging through history', async () => {
+  it('renders loaded history continuously and returns to the live edge when sending', async () => {
     role = 'ordinary'
     const initialSession: HeadlessSession = {
       id: 'session-1', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
@@ -411,15 +412,42 @@ describe('HeadlessBotWorkspace', () => {
       })),
     }
     await render('project-a', '/repo', 'conversation-1', initialSession)
-    const older = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Older messages')
-    expect(older).toBeDefined()
-    await act(async () => older!.click())
-    expect(container.textContent).not.toContain('history 19')
+    expect(container.querySelectorAll('.headless-bot-message')).toHaveLength(20)
+    expect(container.textContent).toContain('history 0')
+    expect(container.textContent).toContain('history 19')
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    Object.defineProperties(transcript, {
+      scrollHeight: { value: 1_000 },
+      clientHeight: { value: 200 },
+    })
+    transcript.scrollTop = 200
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    expect(container.textContent).toContain('Latest messages')
     await typeAndSend('live follow-up')
-    // Sending snaps back to the newest page, so both the existing tail and the
-    // new input are visible instead of the input landing outside the page.
+    // Sending snaps back to the newest edge while the full loaded transcript
+    // remains mounted.
     expect(container.textContent).toContain('history 19')
     expect(container.textContent).toContain('live follow-up')
+  })
+
+  it('renders a persisted image after restoring historical messages', async () => {
+    role = 'ordinary'
+    const image = {
+      type: 'image' as const,
+      mimeType: 'image/png',
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    }
+    await render('project-a', '/repo', 'conversation-images', {
+      id: 'session-images', projectId: 'project-a', cwd: '/repo', pluginId: 'codex', title: 'Images',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+      messages: [{ role: 'user', text: 'look', images: [image] }],
+    })
+    const preview = container.querySelector<HTMLImageElement>('.headless-image-preview img')
+    expect(preview?.src).toBe(`data:image/png;base64,${image.data}`)
+    expect(preview?.alt).toBe('image-1.png')
+    // A restored image has no browser File object, so editing cannot silently
+    // resend a text-only version of the historical turn.
+    expect(container.querySelector('[aria-label="Edit message: look"]')).toBeNull()
   })
 
   it.each(['omp', 'claude', 'codex', 'grok-build', 'pi'] as const)(
@@ -662,10 +690,214 @@ describe('HeadlessBotWorkspace', () => {
         />
       </I18nProvider>,
     ))
-    const load = Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'Load earlier output')!
-    await act(async () => load.click())
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    transcript.scrollTop = 0
+    await act(async () => {
+      transcript.dispatchEvent(new Event('scroll'))
+      transcript.dispatchEvent(new Event('scroll'))
+    })
+    expect(readSession).toHaveBeenCalledTimes(1)
     expect(readSession).toHaveBeenCalledWith('project-a', 'coding:session-1', '1')
+    expect(container.querySelectorAll('.headless-bot-message')).toHaveLength(2)
     expect(container.querySelector('.headless-bot-message.is-user')?.textContent).toContain('older prompt')
+  })
+
+  it('restores the reading anchor after remounting a historical session', async () => {
+    role = 'ordinary'
+    const initialSession: HeadlessSession = {
+      id: 'session-reading-position', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z', resume: 'resume-history',
+      messages: Array.from({ length: 4 }, () => ({ role: 'user', text: '继续' })),
+    }
+    const offsetTop = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetTop')
+    Object.defineProperty(HTMLElement.prototype, 'offsetTop', { configurable: true, get() {
+      if (!(this instanceof HTMLElement) || !this.classList.contains('headless-bot-message')) return 0
+      return [...this.parentElement!.querySelectorAll('.headless-bot-message')].indexOf(this) * 100
+    } })
+    try {
+      await render('project-a', '/repo', 'conversation-1', initialSession)
+      let transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+      Object.defineProperties(transcript, {
+        scrollHeight: { configurable: true, value: 1_000 },
+        clientHeight: { configurable: true, value: 200 },
+      })
+      for (const article of transcript.querySelectorAll<HTMLElement>('.headless-bot-message')) {
+        Object.defineProperty(article, 'offsetHeight', { configurable: true, value: 100 })
+      }
+      transcript.scrollTop = 225
+      await act(async () => transcript.dispatchEvent(new Event('scroll')))
+      expect(container.textContent).toContain('Latest messages')
+      await vi.waitFor(() => expect(Object.keys(window.localStorage)
+        .some((key) => key.startsWith('aio:headless-history-position:v1:'))).toBe(true))
+      const storedEntry = Object.entries(window.localStorage)
+        .find(([key]) => key.startsWith('aio:headless-history-position:v1:'))
+      const storedPosition = storedEntry?.[1]
+      expect(storedPosition).toBeDefined()
+      expect(storedPosition).not.toContain('继续')
+      expect(JSON.parse(storedPosition!)).toMatchObject({ occurrenceFromEnd: 1, offset: 25 })
+
+      await act(async () => root.unmount())
+      root = createRoot(container)
+      const readSession = vi.fn(async () => ({
+        ...initialSession,
+        olderCursor: undefined,
+        messages: initialSession.messages.slice(0, 3),
+      }))
+      Object.assign(window.prime!.headless!, { readSession })
+      await render('project-a', '/repo', 'conversation-1', {
+        ...initialSession,
+        olderCursor: undefined,
+        messages: [],
+      })
+      expect(container.querySelectorAll('.headless-bot-message')).toHaveLength(0)
+      await render('project-a', '/repo', 'conversation-1', {
+        ...initialSession,
+        olderCursor: '3',
+        messages: initialSession.messages.slice(-1),
+      })
+      await vi.waitFor(() => expect(readSession).toHaveBeenCalledWith('project-a', 'session-reading-position', '3'))
+      transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+      expect(transcript.querySelectorAll('.headless-bot-message')).toHaveLength(4)
+      expect(transcript.scrollTop).toBe(225)
+      expect(container.textContent).toContain('Latest messages')
+      expect(storedPosition).toBe(window.localStorage.getItem(storedEntry![0]))
+
+      await render('project-a', '/repo', 'conversation-1', initialSession, false)
+      expect(container.querySelector('.headless-bot-workspace__messages')).toBeNull()
+      await render('project-a', '/repo', 'conversation-1', initialSession)
+      transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+      expect(transcript.scrollTop).toBe(225)
+    } finally {
+      if (offsetTop) Object.defineProperty(HTMLElement.prototype, 'offsetTop', offsetTop)
+    }
+  })
+
+  it('coalesces long-history position writes without scanning every message on scroll', async () => {
+    role = 'ordinary'
+    const session: HeadlessSession = {
+      id: 'session-long-scroll', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'Long history',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+      messages: Array.from({ length: 400 }, (_, index) => ({ role: index % 2 ? 'assistant' : 'user', text: `message ${index}` })),
+    }
+    await render('project-a', '/repo', 'conversation-1', session)
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    const querySelectorAll = vi.spyOn(transcript, 'querySelectorAll')
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    const offsetTop = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetTop')
+    const offsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    Object.defineProperties(HTMLElement.prototype, {
+      offsetTop: { configurable: true, get() { return Number((this as HTMLElement).dataset.messageIndex ?? 0) * 40 } },
+      offsetHeight: { configurable: true, get() { return 40 } },
+    })
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 16_000 },
+      clientHeight: { configurable: true, value: 400 },
+    })
+    try {
+      await act(async () => {
+        for (const top of [4_000, 4_040, 4_080, 4_120, 4_160]) {
+          transcript.scrollTop = top
+          transcript.dispatchEvent(new Event('scroll'))
+        }
+      })
+      await vi.waitFor(() => expect(setItem).toHaveBeenCalledTimes(1))
+      expect(querySelectorAll).not.toHaveBeenCalled()
+    } finally {
+      if (offsetTop) Object.defineProperty(HTMLElement.prototype, 'offsetTop', offsetTop)
+      if (offsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', offsetHeight)
+    }
+  })
+
+  it('flushes a pending reading position when the window closes before the next frame', async () => {
+    role = 'ordinary'
+    const requestAnimationFrame = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(17)
+    const cancelAnimationFrame = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined)
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+    await render('project-a', '/repo', 'conversation-1', {
+      id: 'session-pagehide', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z', messages: [{ role: 'user', text: 'first' }, { role: 'assistant', text: 'second' }],
+    })
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    const articles = [...transcript.querySelectorAll<HTMLElement>('.headless-bot-message')]
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 600 },
+      clientHeight: { configurable: true, value: 200 },
+    })
+    for (const [index, article] of articles.entries()) {
+      Object.defineProperties(article, {
+        offsetTop: { configurable: true, value: index * 200 },
+        offsetHeight: { configurable: true, value: 200 },
+      })
+    }
+    transcript.scrollTop = 100
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    expect(requestAnimationFrame).toHaveBeenCalledTimes(1)
+    expect(setItem).not.toHaveBeenCalled()
+    window.dispatchEvent(new Event('pagehide'))
+    expect(cancelAnimationFrame).toHaveBeenCalledWith(17)
+    expect(setItem).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a saved anchor retryable when loading older history fails', async () => {
+    role = 'ordinary'
+    const session: HeadlessSession = {
+      id: 'session-retry-position', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+      messages: [{ role: 'user', text: 'older anchor' }, { role: 'assistant', text: 'latest reply' }],
+    }
+    const offsetTop = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetTop')
+    Object.defineProperty(HTMLElement.prototype, 'offsetTop', { configurable: true, get() {
+      if (!(this instanceof HTMLElement) || !this.classList.contains('headless-bot-message')) return 0
+      return [...this.parentElement!.querySelectorAll('.headless-bot-message')].indexOf(this) * 100
+    } })
+    try {
+      await render('project-a', '/repo', 'conversation-1', session)
+      let transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+      Object.defineProperties(transcript, {
+        scrollHeight: { configurable: true, value: 1_000 },
+        clientHeight: { configurable: true, value: 200 },
+      })
+      for (const article of transcript.querySelectorAll<HTMLElement>('.headless-bot-message')) {
+        Object.defineProperty(article, 'offsetHeight', { configurable: true, value: 100 })
+      }
+      transcript.scrollTop = 25
+      await act(async () => transcript.dispatchEvent(new Event('scroll')))
+      const storedKey = Object.keys(window.localStorage).find((key) => key.startsWith('aio:headless-history-position:v1:'))!
+      const storedPosition = window.localStorage.getItem(storedKey)
+
+      await act(async () => root.unmount())
+      root = createRoot(container)
+      const readSession = vi.fn()
+        .mockRejectedValueOnce(new Error('temporary history failure'))
+        .mockResolvedValue({ ...session, messages: session.messages.slice(0, 1) })
+      Object.assign(window.prime!.headless!, { readSession })
+      await render('project-a', '/repo', 'conversation-1', {
+        ...session, olderCursor: '1', messages: session.messages.slice(-1),
+      })
+      await vi.waitFor(() => expect(readSession).toHaveBeenCalledTimes(1))
+      expect(window.localStorage.getItem(storedKey)).toBe(storedPosition)
+      expect(container.textContent).toContain('temporary history failure')
+
+      await act(async () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__messages > div > button')!.click())
+      await vi.waitFor(() => expect(readSession).toHaveBeenCalledTimes(2))
+      transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+      expect(transcript.querySelectorAll('.headless-bot-message')).toHaveLength(2)
+      expect(transcript.scrollTop).toBe(25)
+    } finally {
+      if (offsetTop) Object.defineProperty(HTMLElement.prototype, 'offsetTop', offsetTop)
+    }
+  })
+
+  it('discards a stale reading anchor after a complete history loads', async () => {
+    role = 'ordinary'
+    const key = 'aio:headless-history-position:v1:project-a:stale-position'
+    window.localStorage.setItem(key, JSON.stringify({ anchor: 'missing', offset: 25, occurrenceFromEnd: 0 }))
+    await render('project-a', '/repo', 'conversation-1', {
+      id: 'stale-position', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z', messages: [{ role: 'assistant', text: 'complete history' }],
+    })
+    expect(window.localStorage.getItem(key)).toBeNull()
+    expect(container.textContent).not.toContain('Latest messages')
   })
 
   it('expands search details and presents empty activity rows as status only', async () => {

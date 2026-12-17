@@ -15,7 +15,9 @@ const output = await mkdtemp(join(target, 'coding-'))
 const [mode, ...cliPaths] = process.argv.slice(2)
 const live = mode === '--live'
 if (mode && (!live || cliPaths.length !== 2)) throw new Error('Usage: verify-coding.mjs [--live <codex> <claude>]')
-const tests = live ? ['live-check.ts'] : ['service.test.ts']
+const tests = live ? ['live-check.ts'] : [
+  'service.test.ts', 'native-recovery.test.ts', 'pagination.test.ts', 'images.test.ts',
+]
 await esbuild.build({
   entryPoints: tests.map((name) => join(sources, name)),
   outdir: output,

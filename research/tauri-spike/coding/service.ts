@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, appendFile, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import type { CodingActivityDelta, CodingActivityUpdate, CodingAvailability, CodingDelta, CodingProvider, CodingSessionProvider, CodingSession, CodingSessionSummary } from '../../../src/types/coding'
 import type { HeadlessSession, HeadlessSessionSummary, TerminalAgent } from '../../../src/types/api'
 import { isPathWithin, isRecord, requireString } from '../../../electron/main/validation'
@@ -12,7 +12,8 @@ import { runProcess } from '../../../electron/main/process-utils'
 import { CODING_CLI_IDS, codingServiceAdapter, isCodingServiceProvider } from '../cli-plugins/adapters'
 import type { CodingCliExecutableDetection, CodingCliExecutableOptions, CodingHeadlessRunnerPool } from '../cli-plugins/adapter'
 import type { CodingCliLaunchObserver, CodingReceipt, CodingTurn } from './types'
-import { aioBotConversationId, paginateHeadlessMessages, visibleHeadlessPrompt } from '../headless-history'
+import { recoverNativeHistory } from './native-recovery'
+import { aioBotConversationId, offsetHeadlessCursor, paginateHeadlessMessages, visibleHeadlessPrompt } from '../headless-history'
 
 const MAX_SESSIONS = 200
 const MAX_MESSAGES_PER_SESSION = 10_000
@@ -25,13 +26,35 @@ const MAX_PROFILE_BYTES = 24 * 1024 * 1024
 // active without making the retention target a lifetime failure threshold.
 const MAX_PROFILE_LOAD_BYTES = 256 * 1024 * 1024
 const MAX_SESSION_HISTORY_BYTES = 16 * 1024 * 1024
+const MAX_MESSAGE_ARCHIVE_LOAD_BYTES = 256 * 1024 * 1024
 const MAX_ARCHIVE_PAGE_BYTES = 24 * 1024 * 1024
+const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
 const DELTA_COALESCE_MS = 16
+const IMAGE_MIME = /^image\/(png|jpeg|gif|webp)$/i
 
 interface StoredSession extends CodingSession {
   nativeId?: string
   updatedAt?: string
+  archivedMessageCount?: number
+  messages: StoredMessage[]
 }
+
+interface StoredImageReference {
+  sha256: string
+  mimeType: string
+}
+
+interface StoredMessage extends Omit<CodingSession['messages'][number], 'images'> {
+  /** Content-addressed attachments stored outside the bounded profile JSON. */
+  imageRefs?: StoredImageReference[]
+}
+
+interface PendingMessageArchive {
+  offset: number
+  messages: StoredMessage[]
+}
+
+const liveMessageImages = new WeakMap<StoredMessage, NonNullable<CodingSession['messages'][number]['images']>>()
 
 interface ActiveTurn {
   controller: AbortController
@@ -62,6 +85,10 @@ export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<
 
 function isProvider(value: unknown): value is CodingSessionProvider {
   return value === 'pi' || value === 'grok-build' || isCodingServiceProvider(value)
+}
+
+function attachmentDigest(mimeType: string, bytes: Uint8Array): string {
+  return createHash('sha256').update(mimeType.toLowerCase()).update('\0').update(bytes).digest('hex')
 }
 
 async function findExecutable(provider: CodingProvider): Promise<string | undefined> {
@@ -111,13 +138,18 @@ export async function detectCodingExecutable(
 }
 
 function snapshot(session: StoredSession): CodingSession {
-  const { nativeId: _nativeId, updatedAt: _updatedAt, ...publicSession } = session
+  const { nativeId: _nativeId, updatedAt: _updatedAt, archivedMessageCount: _archivedMessageCount, ...publicSession } = session
   return {
     ...publicSession,
-    messages: session.messages.map(({ activities, ...message }) => ({
-      ...message,
-      ...(activities?.length ? { activities: activities.map((activity) => ({ ...activity })) } : {}),
-    })),
+    messages: session.messages.map((storedMessage) => {
+      const { activities, imageRefs: _imageRefs, ...message } = storedMessage
+      const images = liveMessageImages.get(storedMessage)
+      return {
+        ...message,
+        ...(images?.length ? { images } : {}),
+        ...(activities?.length ? { activities: activities.map((activity) => ({ ...activity })) } : {}),
+      }
+    }),
   }
 }
 
@@ -131,6 +163,8 @@ function storedSession(value: unknown): value is StoredSession {
     && (value.error === undefined || typeof value.error === 'string')
     && (value.nativeId === undefined || typeof value.nativeId === 'string')
     && (value.updatedAt === undefined || typeof value.updatedAt === 'string')
+    && (value.archivedMessageCount === undefined || typeof value.archivedMessageCount === 'number'
+      && Number.isSafeInteger(value.archivedMessageCount) && value.archivedMessageCount >= 0)
     && (value.role === undefined || value.role === 'bot')
     && Array.isArray(value.messages)
     && value.messages.every((message) => isRecord(message)
@@ -138,6 +172,10 @@ function storedSession(value: unknown): value is StoredSession {
       && typeof message.text === 'string' && Buffer.byteLength(message.text) <= MAX_MESSAGE_BYTES
       && (message.timestamp === undefined || typeof message.timestamp === 'number' && Number.isFinite(message.timestamp))
       && (message.durationMs === undefined || typeof message.durationMs === 'number' && Number.isFinite(message.durationMs) && message.durationMs >= 0)
+      && (message.imageRefs === undefined || Array.isArray(message.imageRefs) && message.imageRefs.length <= 8
+        && message.imageRefs.every((image) => isRecord(image)
+          && typeof image.sha256 === 'string' && /^[a-f0-9]{64}$/.test(image.sha256)
+          && typeof image.mimeType === 'string' && IMAGE_MIME.test(image.mimeType)))
       && (message.activities === undefined || (Array.isArray(message.activities)
         && message.activities.length <= MAX_CODING_ACTIVITIES
         && message.activities.every(isCodingActivity))))
@@ -146,12 +184,19 @@ function storedSession(value: unknown): value is StoredSession {
 export class CodingCliService {
   private readonly sessions = new Map<string, StoredSession>()
   private readonly active = new Map<string, ActiveTurn>()
+  private readonly admitting = new Set<string>()
+  private readonly repairs = new Map<string, Promise<void>>()
   private readonly deltas = new Map<string, PendingDelta>()
   private readonly activityDeltas = new Map<string, PendingActivity>()
   private readonly streamed = new Set<string>()
+  private readonly pendingMessageArchives = new Map<string, PendingMessageArchive[]>()
+  private readonly checkedHistory = new WeakSet<StoredSession>()
   private readonly run: Record<CodingProvider, CodingRunner>
   private readonly pools: CodingHeadlessRunnerPool[] = []
   private writeQueue = Promise.resolve()
+  private checkpointTimer?: ReturnType<typeof setTimeout>
+  private checkpointPending = false
+  private dirty = false
   private restoreRequest?: Promise<void>
   private closing = false
 
@@ -199,20 +244,36 @@ export class CodingCliService {
       throw error
     }
     const stored: unknown = JSON.parse(raw)
-    if (!Array.isArray(stored) || !stored.every(storedSession)) {
+    if (!Array.isArray(stored)) {
       throw new Error('Coding CLI history has an unsupported format')
     }
-    for (const session of stored) {
+    const valid = stored.filter(storedSession)
+    if (valid.length !== stored.length) {
+      if (!valid.length) throw new Error('Coding CLI history has an unsupported format')
+      // Preserve unsupported records outside the active profile before any rewrite.
+      const rejected = JSON.stringify(stored.filter((entry) => !storedSession(entry)))
+      const digest = createHash('sha256').update(rejected).digest('hex')
+      const backup = this.file + '.rejected-' + digest + '.json'
+      try {
+        await writeFile(backup, rejected, { flag: 'wx', mode: 0o600, flush: true })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || await readFile(backup, 'utf8') !== rejected) throw error
+      }
+    }
+    let normalized = false
+    for (const session of valid) {
       if (session.status === 'running') {
+        await recoverNativeHistory(session).catch(() => false)
         session.status = 'failed'
         session.error = 'The previous AIO process closed before the turn completed.'
         session.revision += 1
+        normalized = true
       }
       this.trimMessages(session)
       this.trimSessionBytes(session)
       this.sessions.set(session.id, session)
     }
-    if (this.sessions.size > this.retentionSessionLimit() || Buffer.byteLength(raw) > MAX_PROFILE_BYTES) await this.persist()
+    if (normalized || this.pendingMessageArchives.size || this.sessions.size > this.retentionSessionLimit() || Buffer.byteLength(raw) > MAX_PROFILE_BYTES) await this.persist()
   }
 
   async status(): Promise<CodingAvailability> {
@@ -231,7 +292,8 @@ export class CodingCliService {
   async list(path: unknown): Promise<CodingSession[]> {
     const cwd = await this.requireCwd(path)
     await this.restore()
-    return [...this.sessions.values()].filter((session) => session.cwd === cwd && session.role !== 'bot').reverse().map(snapshot)
+    const sessions = [...this.sessions.values()].filter((session) => session.cwd === cwd && session.role !== 'bot').reverse()
+    return sessions.map(snapshot)
   }
 
   async listSummaries(path: unknown, providerValue: unknown): Promise<CodingSessionSummary[]> {
@@ -257,13 +319,55 @@ export class CodingCliService {
       })
   }
 
-  async read(path: unknown, idValue: unknown): Promise<CodingSession> {
+  async read(path: unknown, idValue: unknown, before?: string): Promise<CodingSession & { olderCursor?: string }> {
     const cwd = await this.requireCwd(path)
     const id = requireString(idValue, 'coding session id', { min: 1, max: 128 })
     await this.restore()
     const session = await this.findSession(id)
     if (!session || session.cwd !== cwd || session.role === 'bot') throw new Error('Coding session was not found')
-    return snapshot(session)
+    await this.recoverMissingReplies(session)
+    if (session.status === 'running') {
+      return snapshot(session)
+    }
+    const page = await this.historyPage(session, before, false)
+    return { ...snapshot({ ...session, messages: page.messages }), olderCursor: page.olderCursor }
+  }
+
+  private async recoverMissingReplies(session: StoredSession): Promise<void> {
+    if (session.status === 'running' || !session.nativeId || this.checkedHistory.has(session)
+      || !session.messages.some((message) => message.role === 'assistant' && (!message.timestamp || !message.text))) return
+    // Existing profiles may contain an unfinished turn followed by successful turns.
+    // A missing or unreadable provider log must never prevent opening AIO history.
+    const pending = this.repairs.get(session.id)
+    if (pending) {
+      await pending
+      const latest = await this.findSession(session.id)
+      if (latest && latest.revision > session.revision && latest.status !== 'running') Object.assign(session, latest)
+      return
+    }
+    const repair = this.repairHistory(session)
+    this.repairs.set(session.id, repair)
+    try { await repair } finally { this.repairs.delete(session.id) }
+  }
+
+  private async repairHistory(session: StoredSession): Promise<void> {
+    const copy = { ...session, messages: session.messages.map((message) => ({ ...message })) }
+    if (!await recoverNativeHistory(copy).catch(() => false)) {
+      this.checkedHistory.add(session)
+      return
+    }
+    copy.revision++
+    // Recheck identity under the same write queue as profile eviction. An old
+    // archive read must never replace a newer turn admitted during log discovery.
+    await this.enqueueWrite(async () => {
+      const latest = await this.findSession(session.id)
+      if (!latest || latest.revision !== session.revision || latest.status === 'running') return
+      if (!this.sessions.has(session.id)) await this.archiveSessions([copy])
+      else if (latest !== session) return
+      Object.assign(session, copy)
+      this.checkedHistory.add(session)
+    })
+    if (this.sessions.get(session.id) === session && this.checkedHistory.has(session)) await this.persist()
   }
 
   private historySummary(projectId: string, session: StoredSession): HeadlessSessionSummary {
@@ -302,19 +406,62 @@ export class CodingCliService {
     await this.restore()
     const session = await this.findSession(id)
     if (!session || !await ownsCwd(session.cwd)) return null
+    if (!before) await this.recoverMissingReplies(session)
+    return { ...this.historySummary(projectId, session), ...await this.historyPage(session, before, true) }
+  }
+
+  private async historyPage(session: StoredSession, before: string | undefined, headless: boolean) {
+    const segment = await this.historySegment(session, before)
+    const parts = segment.localCursor?.match(/^(\d+)(:\d+)?$/)
+    if (segment.localCursor !== undefined && !parts) throw new TypeError('Invalid history cursor')
+    const index = parts ? Number(parts[1]) : segment.messages.length
+    const end = index + (parts?.[2] ? 1 : 0)
+    if (!Number.isSafeInteger(end) || end > segment.messages.length) throw new TypeError('Invalid history cursor')
+    // Decode attachments newest first. Avoid retaining all earlier image bytes
+    // in the live profile, even after reading hundreds of pages.
+    const messages: CodingSession['messages'] = []
+    let start = end
+    let imageBytes = 0
+    while (start > 0 && messages.length < 200 && imageBytes < 30 * 1024 * 1024) {
+      const source = segment.messages[--start]
+      const { imageRefs, ...content } = source
+      const images = imageRefs?.length ? await this.readImages(imageRefs) : undefined
+      for (const image of images ?? []) imageBytes += image.data.length
+      messages.unshift({
+        ...content,
+        text: headless && content.role === 'user' ? visibleHeadlessPrompt(content.text) : content.text,
+        ...(images?.length ? { images } : {}),
+      })
+    }
+    const page = paginateHeadlessMessages(messages, String(index - start) + (parts?.[2] ?? ''))
+    const base = segment.cursorBase + start
     return {
-      ...this.historySummary(projectId, session),
-      ...paginateHeadlessMessages(session.messages.map(({ role, text, timestamp, durationMs, activities }) => ({
-        role,
-        text: role === 'user' ? visibleHeadlessPrompt(text) : text,
-        ...(timestamp !== undefined ? { timestamp } : {}),
-        ...(durationMs !== undefined ? { durationMs } : {}),
-        ...(activities?.length ? { activities: activities.map((activity) => ({ ...activity })) } : {}),
-      })), before),
+      messages: page.messages,
+      olderCursor: page.olderCursor ? offsetHeadlessCursor(page.olderCursor, base)
+        : start ? 'g' + base : segment.olderCursor,
     }
   }
 
   async send(
+    request: unknown,
+    onAdmitted?: (session: CodingSession) => void,
+    resolvedExecutable?: string,
+    trusted?: TrustedCodingOptions,
+  ): Promise<CodingSession> {
+    const id = isRecord(request) && typeof request.sessionId === 'string' ? request.sessionId : undefined
+    if (!id) return this.admit(request, onAdmitted, resolvedExecutable, trusted)
+    // Reserve before the first await, including the asynchronous archive lookup.
+    if (this.admitting.has(id) || this.active.has(id)) throw new Error('A turn is already running for this session')
+    this.admitting.add(id)
+    try {
+      await this.repairs.get(id)
+      return await this.admit(request, onAdmitted, resolvedExecutable, trusted)
+    } finally {
+      this.admitting.delete(id)
+    }
+  }
+
+  private async admit(
     request: unknown,
     onAdmitted?: (session: CodingSession) => void,
     resolvedExecutable?: string,
@@ -338,22 +485,31 @@ export class CodingCliService {
       ? randomUUID()
       : requireString(request.sessionId, 'session id', { min: 1, max: 128 })
     const previous = request.sessionId == null ? undefined : await this.findSession(id)
+    if (this.closing) throw new Error('Coding CLI service is shutting down')
     const role = trusted?.role
     if (request.sessionId != null && (!previous || previous.cwd !== cwd || previous.provider !== provider || previous.role !== role)) {
       throw new Error('This coding session belongs to a different project or provider')
     }
     if (this.active.has(id) || previous?.status === 'running') throw new Error('A turn is already running for this session')
     if (previous && !previous.nativeId) throw new Error('This session has no native resume point. Start a new session.')
+    if (previous) await this.recoverMissingReplies(previous)
     if (previous) this.trimMessages(previous, 2)
+    const imageRefs = images?.length ? await this.storeImageAttachments(images) : undefined
+    const userMessage: StoredMessage = {
+      role: 'user', text: prompt, timestamp: Date.now(),
+      ...(imageRefs?.length ? { imageRefs } : {}),
+    }
+    if (images?.length) liveMessageImages.set(userMessage, images)
     const session: StoredSession = {
       id, provider, cwd, ...(role ? { role } : {}),
       status: 'running',
       nativeId: previous?.nativeId,
+      archivedMessageCount: previous?.archivedMessageCount,
       revision: (previous?.revision ?? 0) + 1,
       updatedAt: new Date().toISOString(),
       messages: [
         ...(previous?.messages ?? []),
-        { role: 'user', text: prompt, timestamp: Date.now() },
+        userMessage,
         { role: 'assistant', text: '', activities: [] },
       ],
     }
@@ -366,6 +522,11 @@ export class CodingCliService {
       throw error
     }
     const controller = new AbortController()
+    if (this.closing) {
+      session.status = 'cancelled'
+      await this.persist()
+      throw new Error('Coding CLI service is shutting down')
+    }
     try { onAdmitted?.(snapshot(session)) } catch { /* Admission observers cannot break an accepted turn. */ }
     this.publish(snapshot(session))
     const done = Promise.resolve().then(() => this.execute(session, executable, prompt, images, model, controller.signal, trusted))
@@ -393,6 +554,7 @@ export class CodingCliService {
       // Keep the active assistant object intact so arriving text deltas
       // continue to append to it after inserting the supplementary input.
       session.messages.splice(session.messages.length - 1, 0, { role: 'user', text })
+      this.scheduleCheckpoint()
       if (session.status === 'running') {
         session.revision += 1
         this.publish(snapshot(session))
@@ -417,11 +579,38 @@ export class CodingCliService {
     await Promise.all(turns.map(({ done }) => done))
   }
 
-  async stopAll(): Promise<void> {
+  private scheduleCheckpoint(): void {
+    this.dirty = true
+    if (this.checkpointTimer || this.checkpointPending || this.closing) return
+    // One bounded write for all streaming sessions. Never queue a write per token.
+    this.checkpointTimer = setTimeout(async () => {
+      this.checkpointTimer = undefined
+      if (!this.active.size) return
+      this.checkpointPending = true
+      this.dirty = false
+      try { await this.persist() }
+      catch { this.dirty = true }
+      finally {
+        this.checkpointPending = false
+        if (this.dirty && this.active.size) this.scheduleCheckpoint()
+      }
+    }, 2_000)
+    this.checkpointTimer.unref()
+  }
+
+  async checkpointBeforeShutdown(): Promise<void> {
     this.closing = true
+    clearTimeout(this.checkpointTimer)
+    if (this.active.size) await this.persist()
+    await this.writeQueue
+  }
+
+  async stopAll(): Promise<void> {
+    const checkpoint = this.checkpointBeforeShutdown().catch(() => undefined)
     const turns = [...this.active.values()]
     for (const turn of turns) turn.controller.abort()
-    await Promise.all(turns.map(({ done }) => done))
+    await Promise.all([checkpoint, ...turns.map(({ done }) => done)])
+    await this.writeQueue
     await Promise.all(this.pools.map((pool) => pool.close()))
   }
 
@@ -472,7 +661,10 @@ export class CodingCliService {
           const offset = answer.text.length
           const deltaBytes = Buffer.byteLength(delta)
           if (answerBytes + deltaBytes > MAX_MESSAGE_BYTES) throw new Error('Assistant reply exceeds the 8 MiB message limit')
+          const firstOutput = !answer.text
           answer.text += delta
+          if (firstOutput) void this.persist().catch(() => this.scheduleCheckpoint())
+          this.scheduleCheckpoint()
           answerBytes += deltaBytes
           this.queueDelta(session, session.messages.length - 1, offset, delta)
         },
@@ -488,6 +680,7 @@ export class CodingCliService {
             if (textOffset) update = { ...update, activity: { ...activity, textOffset } }
           }
           message.activities = applyCodingActivityUpdate(message.activities ?? [], update)
+          this.scheduleCheckpoint()
           this.queueActivity(session, messageIndex, update)
         },
       })
@@ -521,7 +714,14 @@ export class CodingCliService {
       try { await this.persist() }
       catch { session.error = 'AIO could not save this coding CLI session.'; session.status = 'failed' }
       this.active.delete(session.id)
-      this.publish(snapshot(session))
+      // While streaming, delta indexes address the complete live snapshot.
+      // Once finished, expose the same tail and archive cursor as coding:read.
+      const finished = snapshot(session)
+      if (session.archivedMessageCount) {
+        finished.messages = finished.messages.slice(1)
+        Object.assign(finished, { olderCursor: 'a' + session.archivedMessageCount })
+      }
+      this.publish(finished)
     }
   }
 
@@ -601,21 +801,30 @@ export class CodingCliService {
   }
 
   private trimMessages(session: StoredSession, reserve = 0): void {
+    if (this.active.has(session.id)) return
     const overflow = session.messages.length + reserve - MAX_MESSAGES_PER_SESSION
     if (overflow <= 0) return
-    // Keep the first prompt for stable history titles. The Claude/Codex native
-    // transcript identified by nativeId remains the complete resume/context
-    // source, so this bounded AIO display cache can drop its oldest messages.
     const removable = Math.min(session.messages.length - 1, overflow)
-    session.messages.splice(1, removable)
+    this.queueMessageArchive(session, session.messages.splice(1, removable))
   }
 
   private trimSessionBytes(session: StoredSession): void {
+    if (this.active.has(session.id)) return
     let bytes = Buffer.byteLength(JSON.stringify(session))
     while (bytes > MAX_SESSION_HISTORY_BYTES && session.messages.length > 2) {
       const removed = session.messages.splice(1, 1)[0]
+      this.queueMessageArchive(session, [removed])
       bytes -= Buffer.byteLength(JSON.stringify(removed)) + 1
     }
+  }
+
+  private queueMessageArchive(session: StoredSession, messages: StoredMessage[]): void {
+    if (!messages.length) return
+    const offset = session.archivedMessageCount ?? 0
+    session.archivedMessageCount = offset + messages.length
+    const pending = this.pendingMessageArchives.get(session.id) ?? []
+    pending.push({ offset, messages })
+    this.pendingMessageArchives.set(session.id, pending)
   }
 
   private persistenceSnapshot(): { data: string; displaced: StoredSession[] } {
@@ -649,6 +858,171 @@ export class CodingCliService {
     return this.file + '.archive'
   }
 
+  private attachmentDirectory(): string {
+    return this.file + '.attachments'
+  }
+
+  private async storeImageAttachments(images: NonNullable<CodingSession['messages'][number]['images']>): Promise<StoredImageReference[]> {
+    const directory = this.attachmentDirectory()
+    await mkdir(directory, { recursive: true })
+    const refs: StoredImageReference[] = []
+    for (const image of images) {
+      const mimeType = image.mimeType.toLowerCase()
+      const bytes = Buffer.from(image.data, 'base64')
+      const sha256 = attachmentDigest(mimeType, bytes)
+      const file = join(directory, sha256)
+      let existing: Buffer | undefined
+      try { existing = await readFile(file) }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      if (existing) {
+        if (attachmentDigest(mimeType, existing) !== sha256) throw new Error('Coding image attachment failed integrity validation')
+      } else {
+        const temp = file + '.' + randomUUID() + '.tmp'
+        try {
+          await writeFile(temp, bytes, { flag: 'wx', mode: 0o600, flush: true })
+          try { await rename(temp, file) }
+          catch (error) {
+            if (!['EEXIST', 'EPERM'].includes(String((error as NodeJS.ErrnoException).code))) throw error
+            const raced = await readFile(file)
+            if (attachmentDigest(mimeType, raced) !== sha256) throw error
+            await unlink(temp).catch(() => undefined)
+          }
+        } catch (error) {
+          await unlink(temp).catch(() => undefined)
+          throw error
+        }
+      }
+      refs.push({ sha256, mimeType })
+    }
+    return refs
+  }
+
+  private async readImages(refs: StoredImageReference[]) {
+    const images: NonNullable<CodingSession['messages'][number]['images']> = []
+    for (const ref of refs) {
+      try {
+        const file = join(this.attachmentDirectory(), ref.sha256)
+        const info = await stat(file)
+        if (!info.isFile() || info.size <= 0 || info.size > MAX_ATTACHMENT_BYTES) continue
+        const bytes = await readFile(file)
+        if (attachmentDigest(ref.mimeType, bytes) !== ref.sha256) continue
+        images.push({ type: 'image', mimeType: ref.mimeType, data: bytes.toString('base64') })
+      } catch { /* A missing/corrupt attachment must not hide the transcript. */ }
+    }
+    return images
+  }
+
+  private messageArchiveFile(id: string): string {
+    const hash = createHash('sha256').update(id).digest('hex')
+    return join(this.archiveDirectory(), `messages-${hash}.json`)
+  }
+
+  private async readMessageArchive(file: string): Promise<StoredMessage[]> {
+    const info = await stat(file)
+    if (info.size > MAX_MESSAGE_ARCHIVE_LOAD_BYTES) throw new Error('Coding CLI message archive exceeds its safe load limit')
+    const value: unknown = JSON.parse(await readFile(file, 'utf8'))
+    return Array.isArray(value) ? value as StoredMessage[] : []
+  }
+
+  // Each immutable chunk is addressed by its exclusive end offset. Walking
+  // backwards only needs the current chunk and the count in the main profile.
+  private async historySegment(session: StoredSession, before?: string) {
+    const count = session.archivedMessageCount ?? 0
+    const tail = count ? session.messages.slice(1) : session.messages
+    const tailBase = count ? count + 1 : 0
+    const global = before?.match(/^g(\d+)(?::(\d+))?$/)
+    if (!global) return {
+      messages: tail,
+      localCursor: before,
+      cursorBase: tailBase,
+      olderCursor: count ? `g${tailBase}` : undefined,
+    }
+    const absolute = Number(global[1])
+    const charEnd = global[2]
+    const total = tailBase + tail.length
+    if (!Number.isSafeInteger(absolute) || absolute < 0 || absolute > total) throw new TypeError('Invalid archive cursor')
+    if (absolute > tailBase || charEnd !== undefined && absolute >= tailBase) return {
+      messages: tail,
+      localCursor: `${absolute - tailBase}${charEnd === undefined ? '' : ':' + charEnd}`,
+      cursorBase: tailBase,
+      olderCursor: count ? `g${tailBase}` : undefined,
+    }
+    if (!count || absolute <= 1) return {
+      messages: session.messages.slice(0, 1),
+      localCursor: absolute ? '1' : '0',
+      cursorBase: 0,
+      olderCursor: undefined,
+    }
+    const requestedArchiveEnd = charEnd === undefined ? absolute - 1 : absolute
+    const base = this.messageArchiveFile(session.id)
+    const chunkEnds = (await readdir(this.archiveDirectory()))
+      .flatMap((name) => name.startsWith(basename(base) + '.')
+        && /^\d+$/.test(name.slice(name.lastIndexOf('.') + 1)) ? [Number(name.slice(name.lastIndexOf('.') + 1))] : [])
+      .filter((end) => end >= requestedArchiveEnd)
+      .sort((left, right) => left - right)
+    const end = chunkEnds[0] ?? requestedArchiveEnd
+    if (!Number.isSafeInteger(end) || end < 1 || end > count) throw new TypeError('Invalid archive cursor')
+    let messages: StoredMessage[]
+    try {
+      messages = await this.readMessageArchive(base + '.' + end)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      // Profiles written by the first trial used a single per-session file.
+      const legacy = await this.readMessageArchive(base)
+      messages = legacy.slice(Math.max(0, end - 200), end)
+      if (!messages.length || legacy.length < end) throw new Error('Incomplete coding history archive')
+    }
+    if (!messages.length || messages.length > end || !storedSession({ ...session, messages })) {
+      throw new Error('Invalid coding history archive')
+    }
+    const start = end - messages.length
+    const cursorBase = start + 1
+    const localIndex = absolute - cursorBase
+    if (localIndex < 0 || localIndex > messages.length) throw new TypeError('Invalid archive cursor')
+    return {
+      messages,
+      localCursor: `${localIndex}${charEnd === undefined ? '' : ':' + charEnd}`,
+      cursorBase,
+      olderCursor: `g${cursorBase}`,
+    }
+  }
+
+  private async archivePendingMessages(pendingArchives: ReadonlyMap<string, readonly PendingMessageArchive[]>): Promise<void> {
+    if (!pendingArchives.size) return
+    await mkdir(this.archiveDirectory(), { recursive: true })
+    for (const [id, batches] of pendingArchives) {
+      let end = batches[0].offset
+      let chunk: string[] = []
+      let bytes = 0
+      const flush = async () => {
+        if (!chunk.length) return
+        const file = this.messageArchiveFile(id) + '.' + end
+        const temp = file + '.' + randomUUID() + '.tmp'
+        try {
+          await writeFile(temp, '[' + chunk.join(',') + ']', { flag: 'wx', mode: 0o600, flush: true })
+          await rename(temp, file)
+        } catch (error) {
+          await unlink(temp).catch(() => undefined)
+          throw error
+        }
+        chunk = []
+        bytes = 0
+      }
+      for (const batch of batches) {
+        if (batch.offset !== end) throw new Error('Inconsistent coding history archive offsets')
+        for (const message of batch.messages) {
+          const encoded = JSON.stringify(message)
+          const size = Buffer.byteLength(encoded) + 1
+          if (chunk.length >= 200 || bytes + size > MAX_SESSION_HISTORY_BYTES) await flush()
+          chunk.push(encoded)
+          bytes += size
+          end++
+        }
+      }
+      await flush()
+    }
+  }
+
   private async archiveFiles(): Promise<string[]> {
     try {
       return (await readdir(this.archiveDirectory()))
@@ -667,7 +1041,9 @@ export class CodingCliService {
     const files = await this.archiveFiles()
     let pageNumber = files.length ? Number(/page-(\d{6})\.jsonl$/.exec(files.at(-1)!)?.[1]) : 0
     let page = files.at(-1)
+    if (page) await this.separateArchiveTail(page)
     let pageBytes = page ? (await stat(page)).size : 0
+    const written = new Map<string, string[]>()
     for (const session of sessions) {
       const line = JSON.stringify(session) + '\n'
       const lineBytes = Buffer.byteLength(line)
@@ -678,7 +1054,22 @@ export class CodingCliService {
       }
       await appendFile(page, line, { encoding: 'utf8', flush: true })
       pageBytes += lineBytes
+      const pageSessions = written.get(page) ?? []
+      pageSessions.push(line)
+      written.set(page, pageSessions)
     }
+    for (const [file, expected] of written) {
+      const archived = await readFile(file, 'utf8')
+      if (!archived.endsWith(expected.join(''))) throw new Error('Coding CLI session archive verification failed')
+    }
+  }
+
+  private async separateArchiveTail(file: string): Promise<void> {
+    const raw = await readFile(file, 'utf8')
+    if (!raw || raw.endsWith('\n')) return
+    // Keep any existing bytes for forensic recovery. The separator prevents a
+    // retry from merging a crash fragment with the replacement JSON record.
+    await appendFile(file, '\n', { encoding: 'utf8', flush: true })
   }
 
   private async readArchivePage(file: string): Promise<StoredSession[]> {
@@ -711,21 +1102,35 @@ export class CodingCliService {
       const sessions = await this.readArchivePage(file)
       const archived = sessions.reverse().find((session) => session.id === id)
       if (!archived) continue
-      this.trimMessages(archived)
-      this.trimSessionBytes(archived)
+      // Archived snapshots are immutable. Only queue overflow on resume,
+      // when the updated archive count will also be written to the profile.
       return archived
     }
     return undefined
   }
 
+  private enqueueWrite(write: () => Promise<void>): Promise<void> {
+    const next = this.writeQueue.then(write)
+    this.writeQueue = next.catch(() => undefined)
+    return next
+  }
+
   private persist(): Promise<void> {
-    const next = this.writeQueue.then(async () => {
+    return this.enqueueWrite(async () => {
       const { data, displaced } = this.persistenceSnapshot()
+      const pendingArchives = new Map([...this.pendingMessageArchives].map(([id, batches]) => [id, batches.slice()]))
+      await this.archivePendingMessages(pendingArchives)
       await this.archiveSessions(displaced)
       const temp = this.file + '.' + randomUUID() + '.tmp'
       try {
         await writeFile(temp, data, { flag: 'wx', mode: 0o600, flush: true })
         await rename(temp, this.file)
+        for (const [id, flushed] of pendingArchives) {
+          const pending = this.pendingMessageArchives.get(id)
+          if (!pending || !flushed.every((batch, index) => pending[index] === batch)) continue
+          pending.splice(0, flushed.length)
+          if (!pending.length) this.pendingMessageArchives.delete(id)
+        }
         for (const session of displaced) {
           if (this.sessions.get(session.id) === session) this.sessions.delete(session.id)
         }
@@ -734,7 +1139,5 @@ export class CodingCliService {
         throw error
       }
     })
-    this.writeQueue = next.catch(() => undefined)
-    return next
   }
 }

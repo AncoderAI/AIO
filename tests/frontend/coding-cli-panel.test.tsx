@@ -151,15 +151,17 @@ describe('CodingCliPanel', () => {
     const newer: CodingSession = { ...connecting, progress: undefined, revision: 3, messages: [{ role: 'user', text: 'Review this' }, { role: 'assistant', text: 'first ' }] }
     const firstDelta = { id: newer.id, provider: newer.provider, cwd: newer.cwd, revision: 3, messageIndex: 1, offset: 0, chunk: 'first ' }
     await act(async () => admittedListener?.({ payload: { event: 'coding:delta', payload: firstDelta } }))
-    expect(container.textContent).toContain('first ')
+    // Markdown trims trailing whitespace in the DOM. The next delta at offset 6
+    // verifies that the underlying message retained the space.
+    expect(container.textContent).toContain('first')
     expect(container.textContent).toContain('Claude Code is responding')
-    expect(container.querySelector('.coding-cli-message.is-assistant.is-streaming p')?.textContent).toBe('first ')
+    expect(container.querySelector('.coding-cli-message.is-assistant.is-streaming p')?.textContent?.trimEnd()).toBe('first')
     const secondDelta: CodingSession = { ...newer, revision: 4, messages: [{ role: 'user', text: 'Review this' }, { role: 'assistant', text: 'first second' }] }
     await act(async () => {
       eventHandler?.({ payload: { event: 'coding:delta', payload: firstDelta } })
       eventHandler?.({ payload: { event: 'coding:delta', payload: { ...firstDelta, revision: 4, offset: 6, chunk: 'second' } } })
     })
-    expect(container.textContent).toContain('first second')
+    await vi.waitFor(() => expect(container.textContent).toContain('first second'))
     expect(invoke.mock.calls.some((call) => (call[1] as { channel?: string })?.channel === 'coding:send')).toBe(true)
     await act(async () => resolveSend({ ...newer, revision: 1, messages: [{ role: 'assistant', text: 'stale result' }] }))
     expect(container.textContent).toContain('first second')
@@ -177,6 +179,64 @@ describe('CodingCliPanel', () => {
     expect(sendCalls()).toHaveLength(2)
     expect(container.querySelector('.coding-cli-composer [role="alert"]')?.textContent).toBe('Project authorization failed')
     expect(textarea.value).toBe('Retry')
+  })
+
+  it('loads older ordinary CLI history without shifting live delta indexes', async () => {
+    const reads: unknown[][] = []
+    const tail: CodingSession & { olderCursor?: string } = {
+      id: 'claude-history', provider: 'claude', cwd: 'C:/project', status: 'idle', revision: 2,
+      olderCursor: 'older-1',
+      messages: [{ role: 'user', text: 'latest prompt' }, { role: 'assistant', text: 'latest answer' }],
+    }
+    const invoke = vi.fn(async (_command: string, input?: Record<string, unknown>) => {
+      if (input?.channel === 'coding:status') return { claude: { available: true }, codex: { available: false } }
+      if (input?.channel === 'coding:send') return { ...tail, revision: 1, olderCursor: undefined }
+      if (input?.channel === 'coding:read') {
+        const args = input.args as unknown[]
+        reads.push(args)
+        if (args[2] === 'older-1') return {
+          ...tail, olderCursor: undefined,
+          messages: [{ role: 'user', text: 'old prompt', images: [{ type: 'image', mimeType: 'image/png', data: 'YWJj' }] },
+            { role: 'assistant', text: 'old answer' }],
+        }
+        return tail
+      }
+      throw new Error('Unexpected channel ' + input?.channel)
+    })
+    ;(window as typeof window & { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke },
+      event: { listen: vi.fn(async (_name: string, handler: (event: { payload: unknown }) => void) => {
+        eventHandler = handler
+        return () => undefined
+      }) },
+    }
+    await act(async () => root.render(<I18nProvider preference="en"><CodingCliPanel cwd="C:/project" selected="claude"
+      onSelect={vi.fn()} renderOmp={(picker, visible) => <div hidden={!visible}>{picker}</div>} onError={vi.fn()} /></I18nProvider>))
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(textarea, 'latest prompt')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => textarea.form!.requestSubmit())
+    await act(async () => eventHandler?.({ payload: { event: 'coding:delta', payload: {
+      id: tail.id, provider: tail.provider, cwd: tail.cwd, revision: 2, messageIndex: 1, offset: 99, chunk: 'gap',
+    } } }))
+    const loadEarlier = () => [...container.querySelectorAll<HTMLButtonElement>('button')]
+      .find((button) => button.textContent?.includes('Load earlier output'))
+    await vi.waitFor(() => expect(loadEarlier()).toBeDefined())
+    expect(reads).toEqual([['C:/project', tail.id]])
+    await act(async () => loadEarlier()!.click())
+    await vi.waitFor(() => expect(container.textContent).toContain('old answer'))
+    expect(container.querySelector('.coding-cli-message img')?.getAttribute('src')).toBe('data:image/png;base64,YWJj')
+    expect(reads).toEqual([['C:/project', tail.id], ['C:/project', tail.id, 'older-1']])
+    expect(container.textContent).toContain('latest answer')
+    expect(container.textContent).not.toContain('Load earlier output')
+
+    await act(async () => eventHandler?.({ payload: { event: 'coding:delta', payload: {
+      id: tail.id, provider: tail.provider, cwd: tail.cwd, revision: 3, messageIndex: 1, offset: 13, chunk: ' updated',
+    } } }))
+    expect(container.textContent).not.toContain('old answer')
+    expect(container.textContent).toContain('latest answer updated')
   })
 
   it('shows enabled plugins, marks unavailable executables, and supports an empty registry', async () => {
