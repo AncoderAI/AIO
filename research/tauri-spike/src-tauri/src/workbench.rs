@@ -254,6 +254,10 @@ pub async fn desktop_request(
             open_project_folder(result.as_str().ok_or("Missing project folder path")?)?;
             return Ok(Value::Null);
         }
+        if routed_channel == "app:reveal-path" {
+            open_project_folder(result.as_str().ok_or("Missing reveal folder path")?)?;
+            return Ok(Value::Bool(true));
+        }
         if routed_channel == "projects:preview-html" {
             let path = PathBuf::from(result.as_str().ok_or("Missing HTML preview path")?);
             let url = tauri::Url::from_file_path(&path).map_err(|_| "Invalid HTML preview path")?;

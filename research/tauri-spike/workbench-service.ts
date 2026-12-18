@@ -995,6 +995,11 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         return false
       }
     }
+    case 'app:reveal-path': {
+      const path = await authorizedCwd(context, requireString(first, 'path', { min: 1, max: 4096 }))
+      if (!(await stat(path)).isDirectory()) throw new TypeError('Only folders can be opened')
+      return path
+    }
     case 'app:list-desktop-ides': return context.desktopIdes.list()
     case 'app:open-desktop-ide': return context.desktopIdes.open(first, second)
     case 'app:list-coding-cli-history': return context.codingCliHistory.list()
