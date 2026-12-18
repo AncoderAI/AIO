@@ -677,12 +677,11 @@ export function FilesPanel({
       </>}>
 
       <div className="file-tree scroll-area">
-        <div className="file-tree__root-row">
+        <div className="file-tree__root-row" onContextMenu={(event) => openContextMenu(event, project.primaryFolder)}>
           <button
             type="button"
             className="tree-root"
             onClick={() => onReveal(project.primaryFolder)}
-            onContextMenu={(event) => openContextMenu(event, project.primaryFolder)}
             title={project.primaryFolder}
           >
             <Folder size={14} />
@@ -727,15 +726,14 @@ export function FilesPanel({
 
               if (isDirectory) {
                 return (
-                  <div className="file-tree__row" key={node.id}>
+                  <div className="file-tree__row" key={node.id} onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path))}>
                     <button
                       type="button"
                       className="file-tree__item is-directory"
-                      style={{ paddingLeft: `${8 + node.depth * 14}px` }}
+                      style={{ '--file-tree-depth': node.depth } as CSSProperties}
                       title={nodeError ? `${node.path || node.name}\n${nodeError}` : node.path || node.name}
                       aria-expanded={isExpanded}
                       onClick={() => toggleExpand(node)}
-                      onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path))}
                       onDoubleClick={(e) => {
                         e.stopPropagation()
                         onReveal(node.fullPath)
@@ -792,7 +790,7 @@ export function FilesPanel({
                   type="button"
                   key={node.id}
                   className={preview?.path === node.fullPath ? 'file-tree__item is-file is-previewed' : 'file-tree__item is-file'}
-                  style={{ paddingLeft: `${8 + node.depth * 14}px` }}
+                  style={{ '--file-tree-depth': node.depth } as CSSProperties}
                   title={node.path}
                   aria-current={preview?.path === node.fullPath ? 'true' : undefined}
                   onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path), true)}

@@ -69,13 +69,41 @@ describe('FilesPanel interactions', () => {
     expect(rootAction.getAttribute('aria-label')).toBe('Open folder')
     const directoryRow = [...container.querySelectorAll('.file-tree__row')].find((row) => row.textContent?.includes('src'))!
     const directoryAction = directoryRow.querySelector<HTMLButtonElement>('.file-tree__open-folder')!
-    const fileRow = [...container.querySelectorAll('.file-tree__row')].find((row) => row.textContent?.includes('README.md'))
-    expect(fileRow).toBeUndefined()
+    const fileItem = [...container.querySelectorAll<HTMLButtonElement>('.file-tree__item.is-file')].find((item) => item.textContent?.includes('README.md'))!
+    expect(fileItem).toBeDefined()
+    expect(fileItem.closest('.file-tree__row')).toBeNull()
+    expect(fileItem.querySelector('.file-tree__open-folder')).toBeNull()
 
     await act(async () => rootAction.click())
     expect(onReveal).toHaveBeenLastCalledWith('/repo')
     await act(async () => directoryAction.click())
     expect(onReveal).toHaveBeenLastCalledWith('/repo/src')
+  })
+
+  it('opens the copy-path menu from folder action buttons', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    await render({
+      listDirectory: vi.fn(async () => ({ entries: [{ path: 'src', type: 'directory' }, { path: 'README.md', type: 'file' }], skipped: 0, truncated: false })),
+    })
+
+    const openMenu = async (action: HTMLButtonElement) => {
+      await act(async () => action.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 40, clientY: 50 })))
+      return document.querySelector<HTMLButtonElement>('[data-testid="copy-path-menu-item"]')
+    }
+    const rootAction = container.querySelector<HTMLButtonElement>('.file-tree__root-row > .file-tree__open-folder')!
+    const readmeAction = await openMenu(rootAction)
+    expect(readmeAction).not.toBeNull()
+    await act(async () => readmeAction!.click())
+    expect(writeText).toHaveBeenLastCalledWith('/repo')
+
+    const directoryAction = [...container.querySelectorAll<HTMLButtonElement>('.file-tree__row')]
+      .find((row) => row.textContent?.includes('src'))!
+      .querySelector<HTMLButtonElement>('.file-tree__open-folder')!
+    const srcAction = await openMenu(directoryAction)
+    expect(srcAction).not.toBeNull()
+    await act(async () => srcAction!.click())
+    expect(writeText).toHaveBeenLastCalledWith('/repo/src')
   })
 
   it('opens HTML from the right-click menu and keeps the action off other entries', async () => {

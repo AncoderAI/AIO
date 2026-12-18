@@ -290,9 +290,9 @@ describe('FilesPanel component', () => {
       'README.md',
     ])
 
-    // Indentation on top-level
+    // Indentation depth feeds the CSS calc for top-level rows
     const srcButton = initialItems[0]
-    expect(srcButton.style.paddingLeft).toBe('8px') // depth 0
+    expect(srcButton.style.getPropertyValue('--file-tree-depth')).toBe('0')
     expect(srcButton.querySelector('.file-tree__icon svg')).not.toBeNull()
     expect(initialItems.slice(1).every((item) => !item.querySelector('svg'))).toBe(true)
 
@@ -313,7 +313,7 @@ describe('FilesPanel component', () => {
     ])
 
     const componentsButton = afterSrcItems[1]
-    expect(componentsButton.style.paddingLeft).toBe('22px') // depth 1
+    expect(componentsButton.style.getPropertyValue('--file-tree-depth')).toBe('1')
 
     // Clicking 'components' fetches and expands it -> chat, layout, terminal appear
     await act(async () => {
@@ -334,7 +334,7 @@ describe('FilesPanel component', () => {
     ])
 
     const chatButton = afterComponentsItems[2]
-    expect(chatButton.style.paddingLeft).toBe('36px') // depth 2
+    expect(chatButton.style.getPropertyValue('--file-tree-depth')).toBe('2')
 
     // Clicking 'chat' fetches and expands it -> AgentProgress.tsx, ChatPanel.tsx appear
     await act(async () => {
@@ -345,7 +345,7 @@ describe('FilesPanel component', () => {
     const afterChatItems = [...container.querySelectorAll<HTMLButtonElement>('.file-tree__item')]
     const agentProgressButton = afterChatItems[3]
     expect(agentProgressButton.querySelector('.file-tree__name')?.textContent).toBe('AgentProgress.tsx')
-    expect(agentProgressButton.style.paddingLeft).toBe('50px') // depth 3
+    expect(agentProgressButton.style.getPropertyValue('--file-tree-depth')).toBe('3')
     expect(agentProgressButton.querySelector('svg')).toBeNull()
 
     // Double clicking file reveals it in the system file manager. A single click is reserved for preview.

@@ -989,6 +989,12 @@ async function verifyFileTreeActions(browser, catalog) {
       { path: 'tests', type: 'directory' },
       { path: 'README.md', type: 'file' },
     ],
+    'C:\\fixtures\\first/tests': [
+      { path: 'tests/nested', type: 'directory' },
+    ],
+    'C:\\fixtures\\first/tests/nested': [
+      { path: 'tests/nested/deeper', type: 'directory' },
+    ],
   })
   try {
     await page.locator('#workbench-files-button').click()
@@ -1019,8 +1025,35 @@ async function verifyFileTreeActions(browser, catalog) {
     await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'app:reveal-path').length === 2)
     const directoryReveal = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'app:reveal-path').at(-1).args)
     assert.deepEqual(directoryReveal, ['C:\\fixtures\\first/tests'])
+    const readme = tree.locator('.file-tree__item.is-file').filter({ hasText: 'README.md' })
+    assert.equal(await readme.count(), 1)
     assert.equal(await tree.locator('.file-tree__row').filter({ hasText: 'README.md' }).count(), 0)
-    assert.equal(await tree.locator('.file-tree__item.is-file').filter({ hasText: 'README.md' }).locator('.file-tree__open-folder').count(), 0)
+    assert.equal(await readme.locator('.file-tree__open-folder').count(), 0)
+
+    await testsRow.hover()
+    await testsAction.click({ button: 'right' })
+    const contextMenu = page.locator('.file-tree-context-menu')
+    await contextMenu.waitFor()
+    assert.equal(await contextMenu.getByTestId('copy-path-menu-item').count(), 1)
+    await page.keyboard.press('Escape')
+    await contextMenu.waitFor({ state: 'detached' })
+
+    await testsRow.locator('.file-tree__item').click()
+    const nestedRow = tree.locator('.file-tree__row').filter({ hasText: 'nested' })
+    await nestedRow.waitFor()
+    await nestedRow.locator('.file-tree__item').click()
+    const deeperRow = tree.locator('.file-tree__row').filter({ hasText: 'deeper' })
+    await deeperRow.waitFor()
+    await page.evaluate(() => {
+      const left = document.querySelector('.files-panel__left')
+      left.style.width = '120px'
+      left.style.flex = '0 0 120px'
+    })
+    await page.waitForFunction(() => Math.abs(document.querySelector('.files-panel__left').getBoundingClientRect().width - 120) < 1)
+    const deeperItem = deeperRow.locator('.file-tree__item')
+    assert.equal(await deeperItem.evaluate((element) => getComputedStyle(element).paddingRight), '7px')
+    assert.equal(await deeperItem.evaluate((element) => getComputedStyle(element).paddingLeft), '26px')
+    assert((await deeperRow.locator('.file-tree__name').evaluate((element) => element.getBoundingClientRect().width)) > 15)
   } finally {
     await page.close()
   }
