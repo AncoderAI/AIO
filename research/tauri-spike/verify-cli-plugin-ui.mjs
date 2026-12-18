@@ -23,6 +23,7 @@ const sidebarPersistenceOnly = process.argv.includes('--sidebar-persistence')
 const headlessImagesOnly = process.argv.includes('--headless-images')
 const rightClickPasteOnly = process.argv.includes('--right-click-paste')
 const dualTyping = process.argv.includes('--dual-typing')
+const fileTreeActionsOnly = process.argv.includes('--file-tree-actions')
 const dualPlugins = process.argv.includes('--dual-plugins')
 const distArgument = process.argv.find((argument) => argument.startsWith('--dist='))?.slice('--dist='.length)
 const root = distArgument ? resolve(distArgument) : resolve(import.meta.dirname, 'workbench-dist')
@@ -64,16 +65,16 @@ const defaultSettings = {
 }
 
 function bridgeFixture(initialPlugins) {
-  return ({ initialPlugins, settings: defaultSettings, projects: [
+  return ({ initialPlugins, settings: defaultSettings, files: {}, projects: [
     project('project-one', 'First project', 'C:\\fixtures\\first'),
     project('project-two', 'Second project', 'C:\\fixtures\\second'),
   ] })
 }
 
 async function installBridge(page, fixture) {
-  await page.addInitScript(({ initialPlugins, settings, projects }) => {
+  await page.addInitScript(({ initialPlugins, settings, projects, files }) => {
     const state = {
-      plugins: structuredClone(initialPlugins), settings: structuredClone(settings), projects: structuredClone(projects),
+      plugins: structuredClone(initialPlugins), settings: structuredClone(settings), projects: structuredClone(projects), files: structuredClone(files),
       calls: [], listeners: [], queuedProjects: [], holdTerminalLaunch: false, terminalReleases: [], terminalCount: 0,
       agentWorktrees: [], trashedWorktrees: [], busyTrashedWorktrees: [], agentWorktreeSequence: 0, jobs: {}, jobSequence: 0,
     }
@@ -133,7 +134,8 @@ async function installBridge(page, fixture) {
         }
         case 'projects:touch': return true
         case 'projects:list-worktrees': return []
-        case 'projects:list-directory': return { entries: [], skipped: 0 }
+        case 'projects:list-directory': return { entries: structuredClone(state.files[args[1]] ?? []), skipped: 0, truncated: false }
+        case 'app:reveal-path': return true
         case 'projects:preview-html': case 'projects:close-code-file': return null
         case 'projects:open-code-file': {
           const fileName = args[1].split(/[\\/]/).at(-1)
@@ -289,13 +291,14 @@ async function installBridge(page, fixture) {
   }, fixture)
 }
 
-async function openScenario(browser, plugins, projects, revealSidebar = true, settings = {}, sidebarPreference = 'false') {
+async function openScenario(browser, plugins, projects, revealSidebar = true, settings = {}, sidebarPreference = 'false', files) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
   page.on('pageerror', (error) => console.error('Workbench page error:', error))
   page.on('requestfailed', (request) => console.error('Workbench request failed:', request.url(), request.failure()))
   const fixture = bridgeFixture(plugins)
   fixture.settings = { ...fixture.settings, ...settings }
   if (projects) fixture.projects = projects
+  if (files) fixture.files = files
   await installBridge(page, fixture)
   if (sidebarPreference !== null) await page.addInitScript((preference) => {
     const key = 'aio.sidebar-pinned.v1'
@@ -977,6 +980,51 @@ async function verifyHeadlessImages(browser, catalog) {
     await page.getByRole('button', { name: 'Remove clipboard.png', exact: true }).waitFor({ state: 'detached' })
   } finally { await page.close() }
   console.log('Pasted clipboard image previews and reaches the Tauri message payload')
+}
+
+async function verifyFileTreeActions(browser, catalog) {
+  const page = await openScenario(browser, catalog, undefined, true, {}, 'false', {
+    'C:\\fixtures\\first': [
+      { path: 'src', type: 'directory' },
+      { path: 'tests', type: 'directory' },
+      { path: 'README.md', type: 'file' },
+    ],
+  })
+  try {
+    await page.locator('#workbench-files-button').click()
+    const tree = page.locator('#inspector-panel-files .file-tree')
+    await tree.locator('.tree-root').waitFor()
+
+    const rootRow = tree.locator('.file-tree__root-row')
+    const rootAction = rootRow.locator('.file-tree__open-folder')
+    await page.mouse.move(0, 0)
+    assert.equal(await rootAction.evaluate((element) => getComputedStyle(element).visibility), 'hidden')
+    await rootRow.hover()
+    assert.equal(await rootAction.evaluate((element) => getComputedStyle(element).visibility), 'visible')
+    assert.equal(await rootAction.evaluate((element) => getComputedStyle(element).opacity), '1')
+    await rootAction.click()
+    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.some((call) => call.channel === 'app:reveal-path'))
+    const rootReveal = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.find((call) => call.channel === 'app:reveal-path').args)
+    assert.deepEqual(rootReveal, ['C:\\fixtures\\first'])
+    await page.mouse.move(0, 0)
+    assert.equal(await rootAction.evaluate((element) => getComputedStyle(element).visibility), 'hidden')
+
+    const testsRow = tree.locator('.file-tree__row').filter({ hasText: 'tests' })
+    const testsAction = testsRow.locator('.file-tree__open-folder')
+    assert.equal(await testsAction.count(), 1)
+    await testsRow.hover()
+    assert.equal(await testsAction.evaluate((element) => getComputedStyle(element).visibility), 'visible')
+    assert.equal(await rootAction.evaluate((element) => getComputedStyle(element).visibility), 'hidden')
+    await testsAction.click()
+    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'app:reveal-path').length === 2)
+    const directoryReveal = await page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.filter((call) => call.channel === 'app:reveal-path').at(-1).args)
+    assert.deepEqual(directoryReveal, ['C:\\fixtures\\first/tests'])
+    assert.equal(await tree.locator('.file-tree__row').filter({ hasText: 'README.md' }).count(), 0)
+    assert.equal(await tree.locator('.file-tree__item.is-file').filter({ hasText: 'README.md' }).locator('.file-tree__open-folder').count(), 0)
+  } finally {
+    await page.close()
+  }
+  console.log('File tree root and directory rows reveal their folders from hover actions only')
 }
 
 async function verifyTerminalEditMode(browser, catalog) {
@@ -2035,7 +2083,9 @@ const browser = await chromium.launch({ executablePath: browserPath, headless: t
 try {
   const catalog = [plugin('omp', 'OMP'), plugin('claude', 'Claude Code'), plugin('codex', 'Codex')]
 
-  if (agentInstallOnly) {
+  if (fileTreeActionsOnly) {
+    await verifyFileTreeActions(browser, catalog)
+  } else if (agentInstallOnly) {
     await verifyAgentInstallEntries(browser)
   } else if (worktreeTrashOnly) {
     await verifyWorktreeTrash(browser, catalog)

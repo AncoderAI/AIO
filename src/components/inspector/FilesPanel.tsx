@@ -677,20 +677,34 @@ export function FilesPanel({
       </>}>
 
       <div className="file-tree scroll-area">
-        <button
-          type="button"
-          className="tree-root"
-          onClick={() => onReveal(project.primaryFolder)}
-          onContextMenu={(event) => openContextMenu(event, project.primaryFolder)}
-          title={project.primaryFolder}
-        >
-          <Folder size={14} />
-          <strong>
-            {project.folders.length > 1
-              ? t('inspector.files.projectFoldersCount', { count: project.folders.length })
-              : basename(project.primaryFolder)}
-          </strong>
-        </button>
+        <div className="file-tree__root-row">
+          <button
+            type="button"
+            className="tree-root"
+            onClick={() => onReveal(project.primaryFolder)}
+            onContextMenu={(event) => openContextMenu(event, project.primaryFolder)}
+            title={project.primaryFolder}
+          >
+            <Folder size={14} />
+            <strong>
+              {project.folders.length > 1
+                ? t('inspector.files.projectFoldersCount', { count: project.folders.length })
+                : basename(project.primaryFolder)}
+            </strong>
+          </button>
+          <button
+            type="button"
+            className="file-tree__open-folder"
+            aria-label={t('inspector.files.openFolder')}
+            title={t('inspector.files.openFolder')}
+            onClick={(event) => {
+              event.stopPropagation()
+              onReveal(project.primaryFolder)
+            }}
+          >
+            <FolderOpen size={12} />
+          </button>
+        </div>
 
         {loading ? <p>{t('inspector.files.loading')}</p> : null}
         {error ? <p>{t('inspector.files.listError', { error })}</p> : null}
@@ -713,50 +727,63 @@ export function FilesPanel({
 
               if (isDirectory) {
                 return (
-                  <button
-                    type="button"
-                    key={node.id}
-                    className="file-tree__item is-directory"
-                    style={{ paddingLeft: `${8 + node.depth * 14}px` }}
-                    title={nodeError ? `${node.path || node.name}\n${nodeError}` : node.path || node.name}
-                    aria-expanded={isExpanded}
-                    onClick={() => toggleExpand(node)}
-                    onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path))}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation()
-                      onReveal(node.fullPath)
-                    }}
-                  >
-                    <span className="file-tree__chevron">
-                      {isLoadingNode ? (
-                        <RefreshCw className="spin" size={13} />
-                      ) : canExpand ? (
-                        isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />
-                      ) : (
-                        <span className="file-tree__expander-placeholder" />
-                      )}
-                    </span>
-                    <span className="file-tree__icon">
-                      {isExpanded ? <FolderOpen size={13} /> : <Folder size={13} />}
-                    </span>
-                    <span className="file-tree__name">{node.name}</span>
-                    {nodeError ? <small className="file-tree__status file-tree__status--deleted">!</small> : null}
-                    {status ? (
-                      <small
-                        className={`file-tree__status ${
-                          status === 'M'
-                            ? 'file-tree__status--modified'
-                            : status === 'A'
-                              ? 'file-tree__status--added'
-                              : status === 'D'
-                                ? 'file-tree__status--deleted'
-                                : ''
-                        }`}
-                      >
-                        {status}
-                      </small>
-                    ) : null}
-                  </button>
+                  <div className="file-tree__row" key={node.id}>
+                    <button
+                      type="button"
+                      className="file-tree__item is-directory"
+                      style={{ paddingLeft: `${8 + node.depth * 14}px` }}
+                      title={nodeError ? `${node.path || node.name}\n${nodeError}` : node.path || node.name}
+                      aria-expanded={isExpanded}
+                      onClick={() => toggleExpand(node)}
+                      onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path))}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation()
+                        onReveal(node.fullPath)
+                      }}
+                    >
+                      <span className="file-tree__chevron">
+                        {isLoadingNode ? (
+                          <RefreshCw className="spin" size={13} />
+                        ) : canExpand ? (
+                          isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />
+                        ) : (
+                          <span className="file-tree__expander-placeholder" />
+                        )}
+                      </span>
+                      <span className="file-tree__icon">
+                        {isExpanded ? <FolderOpen size={13} /> : <Folder size={13} />}
+                      </span>
+                      <span className="file-tree__name">{node.name}</span>
+                      {nodeError ? <small className="file-tree__status file-tree__status--deleted">!</small> : null}
+                      {status ? (
+                        <small
+                          className={`file-tree__status ${
+                            status === 'M'
+                              ? 'file-tree__status--modified'
+                              : status === 'A'
+                                ? 'file-tree__status--added'
+                                : status === 'D'
+                                  ? 'file-tree__status--deleted'
+                                  : ''
+                          }`}
+                        >
+                          {status}
+                        </small>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      className="file-tree__open-folder"
+                      aria-label={t('inspector.files.openFolder')}
+                      title={t('inspector.files.openFolder')}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        onReveal(node.fullPath)
+                      }}
+                    >
+                      <FolderOpen size={12} />
+                    </button>
+                  </div>
                 )
               }
 

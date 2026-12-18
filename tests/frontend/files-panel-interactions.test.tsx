@@ -31,10 +31,10 @@ describe('FilesPanel interactions', () => {
     vi.restoreAllMocks()
   })
 
-  const render = async (projects: Record<string, unknown>) => {
+  const render = async (projects: Record<string, unknown>, onReveal = vi.fn()) => {
     Object.defineProperty(window, 'prime', { configurable: true, value: { projects } })
     await act(async () => {
-      root.render(<I18nProvider preference="en"><FilesPanel project={project} git={git} onReveal={vi.fn()} /></I18nProvider>)
+      root.render(<I18nProvider preference="en"><FilesPanel project={project} git={git} onReveal={onReveal} /></I18nProvider>)
       await Promise.resolve()
       await Promise.resolve()
     })
@@ -57,6 +57,25 @@ describe('FilesPanel interactions', () => {
     await act(async () => folder.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 40, clientY: 50 })))
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="copy-path-menu-item"]')!.click())
     expect(writeText).toHaveBeenLastCalledWith('/repo/src')
+  })
+
+  it('opens the root and directory folders from hover actions', async () => {
+    const onReveal = vi.fn()
+    await render({
+      listDirectory: vi.fn(async () => ({ entries: [{ path: 'src', type: 'directory' }, { path: 'README.md', type: 'file' }], skipped: 0, truncated: false })),
+    }, onReveal)
+
+    const rootAction = container.querySelector<HTMLButtonElement>('.file-tree__root-row > .file-tree__open-folder')!
+    expect(rootAction.getAttribute('aria-label')).toBe('Open folder')
+    const directoryRow = [...container.querySelectorAll('.file-tree__row')].find((row) => row.textContent?.includes('src'))!
+    const directoryAction = directoryRow.querySelector<HTMLButtonElement>('.file-tree__open-folder')!
+    const fileRow = [...container.querySelectorAll('.file-tree__row')].find((row) => row.textContent?.includes('README.md'))
+    expect(fileRow).toBeUndefined()
+
+    await act(async () => rootAction.click())
+    expect(onReveal).toHaveBeenLastCalledWith('/repo')
+    await act(async () => directoryAction.click())
+    expect(onReveal).toHaveBeenLastCalledWith('/repo/src')
   })
 
   it('opens HTML from the right-click menu and keeps the action off other entries', async () => {

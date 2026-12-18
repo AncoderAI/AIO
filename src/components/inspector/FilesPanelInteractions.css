@@ -17,6 +17,47 @@
 .files-panel__preview { min-width: 0; min-height: 0; grid-column: 3; grid-row: 1; display: flex; flex-direction: column; }
 .files-panel__preview .code-viewer { min-height: 0; flex: 1; border-left: 0; }
 
+.file-tree__root-row,
+.file-tree__row { position: relative; }
+.file-tree__root-row .tree-root,
+.file-tree__row .file-tree__item { padding-right: 30px; }
+
+.file-tree__open-folder {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-secondary);
+  background: transparent;
+  opacity: 0;
+  visibility: hidden;
+  cursor: pointer;
+  transform: translateY(-50%);
+}
+
+.file-tree__root-row:hover .file-tree__open-folder,
+.file-tree__root-row:has(:focus-visible) .file-tree__open-folder,
+.file-tree__row:hover .file-tree__open-folder,
+.file-tree__row:has(:focus-visible) .file-tree__open-folder {
+  opacity: 1;
+  visibility: visible;
+}
+
+.file-tree__open-folder:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+@media (hover: none) {
+  .file-tree__open-folder { opacity: 1; visibility: visible; }
+}
+
 .file-tree-context-menu {
   position: fixed;
   z-index: 200;
