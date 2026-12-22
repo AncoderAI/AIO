@@ -9,6 +9,7 @@ import { openExternalUrl } from '@/lib/desktop-actions'
 import { parseFilePreviewLink, type FilePreviewLink } from '@/lib/file-preview-link'
 import { useI18n } from '@/lib/i18n'
 import { rendererLog } from '@/lib/log'
+import { markdownPages } from '@/lib/markdown-pages'
 import { MAX_MARKDOWN_RENDER_UNITS } from '@/lib/message-display-budget'
 import { PagedMessageText } from './PagedMessageText'
 
@@ -108,18 +109,28 @@ export function advanceStreamingParse(
 }
 
 /** Render model-authored Markdown without enabling raw HTML or remote images. */
-export const MarkdownText = memo(function MarkdownText(props: MarkdownTextProps) {
-  if (props.text.length <= MAX_MARKDOWN_RENDER_UNITS) return <FormattedMarkdown {...props} />
+export const MarkdownText = memo(function MarkdownText({ text, streaming = false, onOpenFileLink }: MarkdownTextProps) {
+  const parsedText = useCommittedMarkdown(text, streaming)
   // Large standalone diagrams can bypass Markdown without increasing its parse budget.
-  if (!props.streaming && props.text.length <= MAX_INLINE_SVG_LENGTH) {
-    const text = props.text.trim()
-    const source = /^(`{3}|~{3})svg[ \t]*\r?\n([\s\S]+)\r?\n\1$/i.exec(text)?.[2] ?? text
+  if (!streaming && text.length > MAX_MARKDOWN_RENDER_UNITS && text.length <= MAX_INLINE_SVG_LENGTH) {
+    const trimmed = text.trim()
+    const source = /^(`{3}|~{3})svg[ \t]*\r?\n([\s\S]+)\r?\n\1$/i.exec(trimmed)?.[2] ?? trimmed
     if (isRenderableSvg(source)) return <MarkdownSvg source={source} />
   }
-  return <PagedMessageText text={props.text} streaming={props.streaming} />
+  return parsedText.length <= MAX_MARKDOWN_RENDER_UNITS
+    ? <FormattedMarkdown text={parsedText} onOpenFileLink={onOpenFileLink} />
+    : <PagedMarkdown text={parsedText} streaming={streaming} onOpenFileLink={onOpenFileLink} />
 })
 
-function FormattedMarkdown({ text, streaming = false, onOpenFileLink }: MarkdownTextProps) {
+function PagedMarkdown({ text, streaming, onOpenFileLink }: MarkdownTextProps) {
+  const pages = useMemo(() => markdownPages(text), [text])
+  return <PagedMessageText text={text} streaming={streaming} markdown={{
+    pages,
+    render: (page) => <FormattedMarkdown text={page} onOpenFileLink={onOpenFileLink} />,
+  }} />
+}
+
+function useCommittedMarkdown(text: string, streaming: boolean) {
   const parseStateRef = useRef<StreamingParseState>({ boundary: text.length, lastParseAt: 0 })
   const [, setParseRevision] = useState(0)
 
@@ -148,17 +159,20 @@ function FormattedMarkdown({ text, streaming = false, onOpenFileLink }: Markdown
   }, [streaming, text])
 
   const boundary = streaming ? Math.min(parseStateRef.current.boundary, text.length) : text.length
-  const parsedText = boundary === text.length ? text : text.slice(0, boundary)
+  return boundary === text.length ? text : text.slice(0, boundary)
+}
+
+function FormattedMarkdown({ text, onOpenFileLink }: MarkdownTextProps) {
   // Keep the committed Markdown subtree intact between parses. Rendering the
   // unparsed suffix as a sibling block makes punctuation and partial words
   // jump onto separate lines while tokens are still arriving.
   const previewEnabled = Boolean(onOpenFileLink)
   const markdown = useMemo(
-    () => <ReactMarkdown remarkPlugins={/[$\\]/.test(parsedText) ? mathPlugins : markdownPlugins} skipHtml components={markdownComponents}
+    () => <ReactMarkdown remarkPlugins={/[$\\]/.test(text) ? mathPlugins : markdownPlugins} skipHtml components={markdownComponents}
       urlTransform={previewEnabled ? (url, key) => key === 'href' && parseFilePreviewLink(url) ? url : defaultUrlTransform(url) : undefined}>
-      {fenceStandaloneSvg(parsedText)}
+      {fenceStandaloneSvg(text)}
     </ReactMarkdown>,
-    [parsedText, previewEnabled],
+    [text, previewEnabled],
   )
   return <OpenFileLinkContext.Provider value={onOpenFileLink}><div className="prose">{markdown}</div></OpenFileLinkContext.Provider>
 }

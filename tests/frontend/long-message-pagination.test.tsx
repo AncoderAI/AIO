@@ -30,6 +30,7 @@ describe('long message pagination', () => {
   const render = (element: ReactNode) => act(() => root.render(
     <I18nProvider preference="en">{element}</I18nProvider>,
   ))
+  const nextPage = () => container.querySelector<HTMLButtonElement>('[role="group"] button:nth-of-type(2)')!
 
   it('keeps short Markdown formatted at the render budget boundary', () => {
     const markdown = `**formatted**${'x'.repeat(MAX_MARKDOWN_RENDER_UNITS - 13)}`
@@ -39,6 +40,66 @@ describe('long message pagination', () => {
 
     expect(container.querySelector('[data-testid="paged-message-text"]')).toBeNull()
     expect(container.querySelector('.prose strong')?.textContent).toBe('formatted')
+  })
+
+  it('pages a reply without splitting math at an activity offset', async () => {
+    const prefix = '**Beginning**\n\n' + '段'.repeat(MAX_MARKDOWN_RENDER_UNITS - 20)
+    const text = prefix + '\n\n\\[x^2+y^2=z^2\\]\n\n**Ending**'
+    const activity: CodingActivity = {
+      id: 'command', kind: 'command', command: 'echo', output: '', status: 'completed',
+      textOffset: text.indexOf('y^2'),
+    }
+
+    render(<AssistantReply message={{ text, activities: [activity] }} streaming={false} />)
+
+    expect(container.textContent).toContain('Reply 1 / 2')
+    expect(container.querySelector('strong')?.textContent).toBe('Beginning')
+    act(() => nextPage().click())
+    expect(container.querySelector('strong')?.textContent).toBe('Ending')
+    await vi.waitFor(() => expect(container.querySelector('.katex-display annotation')?.textContent).toBe('x^2+y^2=z^2'))
+  })
+
+  it('keeps multiline display math and fenced code intact at page boundaries', async () => {
+    const opening = '**Beginning**\r\n\r\n' + 'a'.repeat(MAX_MARKDOWN_RENDER_UNITS - 30)
+    const formula = '$$\r\nx^2+\r\n\r\ny^2\r\n$$'
+    const code = ['```js', 'const x = "$code$"', '', '$$literal$$', '```'].join('\r\n')
+    const tail = ('b'.repeat(1_000) + '\r\n\r\n').repeat(20)
+    render(<MarkdownText text={[opening, formula, code, tail].join('\r\n\r\n')} />)
+
+    expect(container.querySelector('strong')?.textContent).toBe('Beginning')
+    expect(container.querySelector('.markdown-formula')).toBeNull()
+    act(() => nextPage().click())
+
+    await vi.waitFor(() => expect(container.querySelector('.katex-display annotation')?.textContent).toMatch(/x\^2\+\s+y\^2/))
+    expect(container.querySelectorAll('.markdown-formula')).toHaveLength(1)
+    expect(container.querySelector('pre code')?.textContent).toContain('$$literal$$')
+  })
+
+  it('keeps oversized code slices literal and resumes Markdown after the fence', async () => {
+    const code = '~~~text\n' + 'x'.repeat(MAX_MARKDOWN_RENDER_UNITS) + '\n\n$$literal$$\n~~~'
+    render(<MarkdownText text={code + '\n\n$$x^2$$'} />)
+
+    const literalPages: string[] = []
+    for (let page = 0; page < 2; page += 1) {
+      literalPages.push(container.querySelector('pre')?.textContent ?? '')
+      expect(container.querySelector('.markdown-formula')).toBeNull()
+      act(() => nextPage().click())
+    }
+    expect(literalPages.join('')).toBe(code + '\n\n')
+    await vi.waitFor(() => expect(container.querySelector('.katex-display annotation')?.textContent).toBe('x^2'))
+  })
+
+  it('keeps formula-like command output literal on paged output', () => {
+    const activity: CodingActivity = {
+      id: 'command', kind: 'command', command: 'echo', output: '$$literal$$\n' + 'a'.repeat(MAX_MARKDOWN_RENDER_UNITS),
+      status: 'completed',
+    }
+    render(<AssistantReply message={{ text: 'Done', activities: [activity] }} streaming={false} />)
+
+    act(() => container.querySelector<HTMLButtonElement>('.coding-activities__summary')!.click())
+    act(() => container.querySelector<HTMLButtonElement>('.coding-activity__header:not(.coding-activities__summary)')!.click())
+    expect(container.querySelector('[data-testid="paged-message-text"] pre')?.textContent).toContain('$$literal$$')
+    expect(container.querySelector('.markdown-formula')).toBeNull()
   })
 
   it('pages oversized text and keeps UTF-16 pairs intact', () => {

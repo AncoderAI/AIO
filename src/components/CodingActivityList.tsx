@@ -79,7 +79,7 @@ export function AssistantReply({ message, streaming, onOpenFileLink }: {
 }) {
   if (message.text.length > MAX_MARKDOWN_RENDER_UNITS) {
     return <>
-      <PagedMessageText text={message.text} streaming={streaming} />
+      <MarkdownText text={message.text} streaming={streaming} onOpenFileLink={onOpenFileLink} />
       {message.activities?.length ? <CodingActivityList activities={message.activities} /> : null}
     </>
   }
