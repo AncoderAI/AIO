@@ -27,10 +27,11 @@ describe('long message pagination', () => {
     delete globalThis.IS_REACT_ACT_ENVIRONMENT
   })
 
-  const render = (element: ReactNode) => act(() => root.render(
-    <I18nProvider preference="en">{element}</I18nProvider>,
+  const render = (element: ReactNode, preference: 'en' | 'zh-CN' = 'en') => act(() => root.render(
+    <I18nProvider preference={preference}>{element}</I18nProvider>,
   ))
   const nextPage = () => container.querySelector<HTMLButtonElement>('[role="group"] button:nth-of-type(2)')!
+  const bottomNextPage = () => container.querySelector<HTMLButtonElement>('[data-testid="paged-message-text"] > button')
 
   it('keeps short Markdown formatted at the render budget boundary', () => {
     const markdown = `**formatted**${'x'.repeat(MAX_MARKDOWN_RENDER_UNITS - 13)}`
@@ -54,7 +55,7 @@ describe('long message pagination', () => {
 
     expect(container.textContent).toContain('Reply 1 / 2')
     expect(container.querySelector('strong')?.textContent).toBe('Beginning')
-    act(() => nextPage().click())
+    act(() => bottomNextPage()!.click())
     expect(container.querySelector('strong')?.textContent).toBe('Ending')
     await vi.waitFor(() => expect(container.querySelector('.katex-display annotation')?.textContent).toBe('x^2+y^2=z^2'))
   })
@@ -118,6 +119,56 @@ describe('long message pagination', () => {
 
     expect(page()).toBe(emoji + 'TAIL')
     expect(container.textContent).toContain('Source text 2 / 2')
+  })
+
+  it.each([
+    { preference: 'en', label: 'Next page' },
+    { preference: 'zh-CN', label: '下一页' },
+  ] as const)('reveals the next source page from the bottom button ($preference)', ({ preference, label }) => {
+    render(<PagedMessageText text={'a'.repeat(MAX_MARKDOWN_RENDER_UNITS) + 'Next page content'} />, preference)
+
+    const source = container.querySelector('pre')!
+    const content = source.parentElement!
+    const scrollIntoView = vi.fn(() => {
+      expect(source.textContent).toBe('Next page content')
+      expect(source.scrollTop).toBe(0)
+    })
+    content.scrollIntoView = scrollIntoView
+    source.scrollTop = 150
+
+    const button = bottomNextPage()!
+    expect(button).toBe(content.nextElementSibling)
+    expect(button.textContent).toBe(label)
+    expect(nextPage().disabled).toBe(false)
+    button.focus()
+    act(() => button.click())
+
+    expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'start', inline: 'nearest' })
+    expect(document.activeElement).toBe(content)
+    expect(bottomNextPage()).toBeNull()
+    expect(nextPage().disabled).toBe(true)
+  })
+
+  it('follows a new streaming page without moving focus or resetting the source scroll', () => {
+    const firstPage = 'a'.repeat(MAX_MARKDOWN_RENDER_UNITS)
+    render(<PagedMessageText text={firstPage + 'Second page'} streaming />)
+
+    const source = container.querySelector('pre')!
+    const content = source.parentElement!
+    const focus = vi.spyOn(content, 'focus')
+    const scrollIntoView = vi.fn()
+    content.scrollIntoView = scrollIntoView
+    source.scrollTop = 75
+    expect(source.textContent).toBe('Second page')
+    expect(bottomNextPage()).toBeNull()
+
+    render(<PagedMessageText text={firstPage + 'b'.repeat(MAX_MARKDOWN_RENDER_UNITS) + 'Third page'} streaming />)
+
+    expect(source.textContent).toBe('Third page')
+    expect(source.scrollTop).toBe(75)
+    expect(focus).not.toHaveBeenCalled()
+    expect(scrollIntoView).not.toHaveBeenCalled()
+    expect(bottomNextPage()).toBeNull()
   })
 
   it('uses one bounded page for a six-worker reply split by tool activities', () => {
