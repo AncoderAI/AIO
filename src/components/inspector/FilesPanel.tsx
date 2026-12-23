@@ -15,6 +15,7 @@ import { basename } from '@/lib/data'
 import { errorMessage } from '@/lib/errors'
 import { absoluteProjectPath, type FilePreviewRequest } from '@/lib/file-preview-link'
 import { useI18n } from '@/lib/i18n'
+import { canOpenDocument } from '@/lib/open-document'
 import type { GitStatus, ProjectFileEntry, ProjectRecord } from '@/types/api'
 import { EmptyState } from '../ui'
 import { ResizeHandle } from '../ResizeHandle'
@@ -332,8 +333,11 @@ export function FilesPanel({
   const [searchLoading, setSearchLoading] = useState(false)
   const [searchError, setSearchError] = useState('')
   const [searchTruncated, setSearchTruncated] = useState(false)
-  const [contextMenu, setContextMenu] = useState<{ path: string; x: number; y: number; previewHtml: boolean }>()
+  const [contextMenu, setContextMenu] = useState<{ path: string; x: number; y: number; previewHtml: boolean; openDocument: boolean }>()
+  const contextMenuRef = useRef<HTMLDivElement>(null)
   const [htmlPreviewError, setHtmlPreviewError] = useState('')
+  const documentRequest = useRef(0)
+  const [openDocumentError, setOpenDocumentError] = useState(false)
   const loadToken = useRef(0)
   const loadedProject = useRef<string>(undefined)
   const searchRevision = useRef(0)
@@ -378,6 +382,8 @@ export function FilesPanel({
       setExpandedIds(new Set())
       setError('')
       setHtmlPreviewError('')
+      setOpenDocumentError(false)
+      setContextMenu(undefined)
       setSkipped(0)
       setVisibleLimit(1_000)
       setExpandErrors(new Map())
@@ -502,6 +508,19 @@ export function FilesPanel({
     }
   }, [project, query, t, visible])
 
+  useLayoutEffect(() => {
+    const menu = contextMenuRef.current
+    if (!contextMenu || !menu) return
+    const positionMenu = () => {
+      const { width, height } = menu.getBoundingClientRect()
+      menu.style.left = `${Math.max(4, Math.min(contextMenu.x, window.innerWidth - width - 4))}px`
+      menu.style.top = `${Math.max(4, Math.min(contextMenu.y, window.innerHeight - height - 4))}px`
+    }
+    positionMenu()
+    window.addEventListener('resize', positionMenu)
+    return () => window.removeEventListener('resize', positionMenu)
+  }, [contextMenu, t, visible])
+
   useEffect(() => {
     if (!visible) {
       setContextMenu(undefined)
@@ -580,7 +599,8 @@ export function FilesPanel({
     event.preventDefault()
     event.stopPropagation()
     const previewHtml = isFile && /\.html?$/i.test(path) && typeof window.prime?.projects.previewHtml === 'function'
-    setContextMenu({ path, previewHtml, x: Math.min(event.clientX, window.innerWidth - 170), y: Math.min(event.clientY, window.innerHeight - (previewHtml ? 76 : 44)) })
+    const openDocument = isFile && typeof window.prime?.app?.openDocument === 'function' && canOpenDocument(path)
+    setContextMenu({ path, previewHtml, openDocument, x: event.clientX, y: event.clientY })
   }
 
   const previewContextHtml = async () => {
@@ -593,6 +613,22 @@ export function FilesPanel({
     } catch (reason) {
       setHtmlPreviewError(errorMessage(reason))
     }
+  }
+
+  const openContextDocument = async () => {
+    const app = window.prime?.app
+    if (!contextMenu?.openDocument || !app?.openDocument) return
+    const token = loadToken.current
+    const request = ++documentRequest.current
+    setContextMenu(undefined)
+    setOpenDocumentError(false)
+    let opened = false
+    try {
+      opened = await app.openDocument(contextMenu.path)
+    } catch {
+      // The bridge can reject or report failure with false.
+    }
+    if (loadToken.current === token && documentRequest.current === request) setOpenDocumentError(!opened)
   }
 
   const copyContextPath = async () => {
@@ -708,6 +744,7 @@ export function FilesPanel({
         {loading ? <p>{t('inspector.files.loading')}</p> : null}
         {error ? <p>{t('inspector.files.listError', { error })}</p> : null}
         {htmlPreviewError ? <p role="alert">{t('inspector.files.previewHtmlError', { error: htmlPreviewError })}</p> : null}
+        {openDocumentError ? <p role="alert">{t('inspector.files.openDocumentError')}</p> : null}
         {!loading && !error && skipped > 0 ? (
           <p className="file-tree__skipped">
             {t('inspector.files.skippedFolders', { count: skipped })}
@@ -855,8 +892,9 @@ export function FilesPanel({
           onClose={() => previewTabs.close(preview.path)}
         />
       </div> : null}
-      {contextMenu ? createPortal(<div className="file-tree-context-menu" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={(event) => event.stopPropagation()}>
+      {contextMenu ? createPortal(<div ref={contextMenuRef} className="file-tree-context-menu" role="menu" onPointerDown={(event) => event.stopPropagation()}>
         {contextMenu.previewHtml ? <button type="button" role="menuitem" onClick={() => void previewContextHtml()}><ExternalLink size={13} />{t('inspector.files.previewHtml')}</button> : null}
+        {contextMenu.openDocument ? <button type="button" role="menuitem" onClick={() => void openContextDocument()}><ExternalLink size={13} />{t('inspector.files.openDocument')}</button> : null}
         <button type="button" role="menuitem" data-testid="copy-path-menu-item" onClick={() => void copyContextPath()}><Copy size={13} />{t('inspector.files.copyPath')}</button>
       </div>, document.body) : null}
     </div>

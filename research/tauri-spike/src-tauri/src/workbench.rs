@@ -251,12 +251,18 @@ pub async fn desktop_request(
             }
         }?;
         if routed_channel == "projects:open-folder" {
-            open_project_folder(result.as_str().ok_or("Missing project folder path")?)?;
+            open_default_path(result.as_str().ok_or("Missing project folder path")?)?;
             return Ok(Value::Null);
         }
         if routed_channel == "app:reveal-path" {
-            open_project_folder(result.as_str().ok_or("Missing reveal folder path")?)?;
+            open_default_path(result.as_str().ok_or("Missing reveal folder path")?)?;
             return Ok(Value::Bool(true));
+        }
+        if routed_channel == "app:open-document" {
+            let opened = result
+                .as_str()
+                .is_some_and(|path| open_default_path(path).is_ok());
+            return Ok(Value::Bool(opened));
         }
         if routed_channel == "projects:preview-html" {
             let path = PathBuf::from(result.as_str().ok_or("Missing HTML preview path")?);
@@ -289,7 +295,7 @@ pub async fn desktop_request(
 }
 
 #[cfg(windows)]
-fn open_project_folder(folder: &str) -> Result<(), String> {
+fn open_default_path(path: &str) -> Result<(), String> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
         System::Com::{
@@ -298,7 +304,7 @@ fn open_project_folder(folder: &str) -> Result<(), String> {
         UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
     };
 
-    let path: Vec<_> = folder.encode_utf16().chain([0]).collect();
+    let path: Vec<_> = path.encode_utf16().chain([0]).collect();
     let initialized = unsafe {
         CoInitializeEx(
             null(),
@@ -324,7 +330,7 @@ fn open_project_folder(folder: &str) -> Result<(), String> {
     };
     if result as usize <= 32 {
         return Err(format!(
-            "Could not open the project folder (Windows Shell error {})",
+            "Could not open the path (Windows Shell error {})",
             result as usize
         ));
     }
@@ -332,20 +338,20 @@ fn open_project_folder(folder: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn open_project_folder(folder: &str) -> Result<(), String> {
+fn open_default_path(path: &str) -> Result<(), String> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
     let status = Command::new(opener)
-        .arg(folder)
+        .arg(path)
         .status()
         .map_err(|error| error.to_string())?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("Could not open the project folder ({status})"))
+        Err(format!("Could not open the path ({status})"))
     }
 }
 

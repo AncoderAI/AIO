@@ -1,8 +1,9 @@
 import { lstat, realpath, stat } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { isAbsolute, resolve } from 'node:path'
 
 import type { PersistedProject } from '../../electron/main/store'
-import { isPathWithin } from '../../electron/main/validation'
+import { isPathWithin, requireString } from '../../electron/main/validation'
+import { canOpenDocument } from '../../src/lib/open-document'
 
 type ProjectStore = { getProjects(): PersistedProject[] }
 
@@ -33,5 +34,22 @@ export async function authorizedCwd(context: { store: ProjectStore }, value: str
 export async function resolveAuthorizedFolder(store: ProjectStore, value: string): Promise<string> {
   const path = await authorizedCwd({ store }, value)
   if (!(await stat(path)).isDirectory()) throw new TypeError('Only folders can be opened')
+  return path
+}
+
+function isAbsoluteLocalPath(path: string): boolean {
+  // On Windows require a drive-qualified path and exclude device paths, UNC paths, and alternate data streams.
+  return process.platform === 'win32' ? /^[a-z]:[/\\][^:]*$/i.test(path) : isAbsolute(path)
+}
+
+export async function resolveAuthorizedDocument(store: ProjectStore, value: unknown): Promise<string> {
+  const input = requireString(value, 'document path', { min: 1, max: 4096 })
+  if (!isAbsoluteLocalPath(input) || !canOpenDocument(input)) {
+    throw new TypeError('Select a supported document using an absolute local path')
+  }
+  const path = await authorizedCwd({ store }, input)
+  if (!isAbsoluteLocalPath(path) || !canOpenDocument(path) || !(await lstat(path)).isFile()) {
+    throw new TypeError('Only supported regular document files can be opened')
+  }
   return path
 }

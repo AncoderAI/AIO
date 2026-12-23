@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FilesPanel } from '../../src/components/inspector/FilesPanel'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { ProjectRecord } from '../../src/types/api'
+import type { LocalePreference, ProjectRecord } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -29,23 +29,144 @@ describe('FilesPanel interactions', () => {
     container.remove()
     Reflect.deleteProperty(window, 'prime')
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
 
-  const render = async (projects: Record<string, unknown>, onReveal = vi.fn()) => {
-    Object.defineProperty(window, 'prime', { configurable: true, value: { projects } })
+  const render = async (
+    projects: Record<string, unknown>,
+    { onReveal = vi.fn(), app, preference = 'en' }: {
+      onReveal?: (path: string) => void
+      app?: { openDocument?: (path: string) => Promise<boolean> }
+      preference?: LocalePreference
+    } = {},
+  ) => {
+    Object.defineProperty(window, 'prime', { configurable: true, value: { projects, app } })
     await act(async () => {
-      root.render(<I18nProvider preference="en"><FilesPanel project={project} git={git} onReveal={onReveal} /></I18nProvider>)
+      root.render(<I18nProvider preference={preference}><FilesPanel project={project} git={git} onReveal={onReveal} /></I18nProvider>)
       await Promise.resolve()
       await Promise.resolve()
     })
   }
 
+  const menu = () => document.querySelector<HTMLElement>('.file-tree-context-menu')
+  const menuLabels = () => [...(menu()?.querySelectorAll('[role="menuitem"]') ?? [])].map((item) => item.textContent)
+  const openTreeMenu = async (name: string, clientX = 40, clientY = 50) => {
+    const row = [...container.querySelectorAll('.file-tree__item')].find((item) => item.textContent?.includes(name))!
+    await act(async () => row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX, clientY })))
+    return row
+  }
+  const clickOpenDocument = async (label = 'Open with default app') => {
+    const item = [...(menu()?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])].find((button) => button.textContent === label)
+    await act(async () => item!.click())
+  }
+
+  it('opens supported documents by absolute path and keeps Copy path in the menu', async () => {
+    const names = [
+      'Annual report.PDF', 'Readme.md', 'Notes.markdown', 'Index.htm', 'Report.HTML',
+      'Letter.doc', 'Draft.docx', 'Budget.xls', 'Forecast.xlsx', 'Slides.ppt', 'Briefing.pptx',
+    ]
+    const openDocument = vi.fn(async () => true)
+    await render({
+      listDirectory: vi.fn(async () => ({ entries: names.map((path) => ({ path, type: 'file' })), skipped: 0, truncated: false })),
+    }, { app: { openDocument } })
+
+    for (const name of names) {
+      const row = await openTreeMenu(name)
+      expect(menuLabels()).toEqual(['Open with default app', 'Copy path'])
+      await clickOpenDocument()
+      expect(openDocument).toHaveBeenLastCalledWith(`/repo/${name}`)
+      expect(row.getAttribute('aria-current')).toBeNull()
+      expect(menu()).toBeNull()
+    }
+    expect(openDocument).toHaveBeenCalledTimes(names.length)
+  })
+
+  it('keeps the default-app action off folders and unsupported files', async () => {
+    const openDocument = vi.fn(async () => true)
+    await render({
+      listDirectory: vi.fn(async () => ({
+        entries: [{ path: 'archive.pdf', type: 'directory' }, { path: 'script.exe', type: 'file' }],
+        skipped: 0,
+        truncated: false,
+      })),
+    }, { app: { openDocument } })
+
+    for (const name of ['archive.pdf', 'script.exe']) {
+      await openTreeMenu(name)
+      expect(menuLabels()).toEqual(['Copy path'])
+    }
+    expect(openDocument).not.toHaveBeenCalled()
+  })
+
+  it('keeps Copy path available when the desktop bridge lacks the open method', async () => {
+    await render({
+      listDirectory: vi.fn(async () => ({ entries: [{ path: 'report.pdf', type: 'file' }], skipped: 0, truncated: false })),
+    }, { app: {} })
+    await openTreeMenu('report.pdf')
+    expect(menuLabels()).toEqual(['Copy path'])
+  })
+
+  it('reports both bridge failure modes and clears the localized error on retry', async () => {
+    const openDocument = vi.fn(async () => true)
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('Open failed'))
+    await render({
+      listDirectory: vi.fn(async () => ({ entries: [{ path: 'report.pdf', type: 'file' }], skipped: 0, truncated: false })),
+    }, { app: { openDocument }, preference: 'zh-CN' })
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await openTreeMenu('report.pdf')
+      expect(menuLabels()).toEqual(['使用默认应用打开', '复制路径'])
+      await clickOpenDocument('使用默认应用打开')
+      expect(menu()).toBeNull()
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe('无法使用默认应用打开此文件。')
+    }
+    await openTreeMenu('report.pdf')
+    await clickOpenDocument('使用默认应用打开')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('ignores a late failure after a newer open succeeds', async () => {
+    let finish!: (opened: boolean) => void
+    const pending = new Promise<boolean>((resolve) => { finish = resolve })
+    const openDocument = vi.fn(async () => true).mockReturnValueOnce(pending)
+    await render({
+      listDirectory: vi.fn(async () => ({ entries: [{ path: 'report.pdf', type: 'file' }], skipped: 0, truncated: false })),
+    }, { app: { openDocument } })
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await openTreeMenu('report.pdf')
+      await clickOpenDocument('Open with default app')
+    }
+    await act(async () => finish(false))
+    expect(openDocument).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('keeps the rendered menu within the viewport and dismisses it with Escape', async () => {
+    vi.stubGlobal('innerWidth', 320)
+    vi.stubGlobal('innerHeight', 240)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 185, 100))
+    await render({
+      listDirectory: vi.fn(async () => ({ entries: [{ path: 'report.html', type: 'file' }], skipped: 0, truncated: false })),
+      previewHtml: vi.fn(async () => undefined),
+    }, { app: { openDocument: vi.fn(async () => true) } })
+
+    await openTreeMenu('report.html', 315, 235)
+    expect(menuLabels()).toEqual(['Preview HTML', 'Open with default app', 'Copy path'])
+    expect(menu()?.style.left).toBe('131px')
+    expect(menu()?.style.top).toBe('136px')
+    await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })))
+    expect(menu()).toBeNull()
+  })
+
   it('copies absolute file and folder paths from the context menu without selecting the row', async () => {
     const writeText = vi.fn(async () => undefined)
+    const openDocument = vi.fn(async () => true)
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
     await render({
       listDirectory: vi.fn(async () => ({ entries: [{ path: 'src', type: 'directory' }, { path: 'README.md', type: 'file' }], skipped: 0, truncated: false })),
-    })
+    }, { app: { openDocument } })
 
     const file = [...container.querySelectorAll<HTMLButtonElement>('.file-tree__item')].find((item) => item.textContent?.includes('README.md'))!
     await act(async () => file.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 40, clientY: 50 })))
@@ -57,13 +178,14 @@ describe('FilesPanel interactions', () => {
     await act(async () => folder.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 40, clientY: 50 })))
     await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="copy-path-menu-item"]')!.click())
     expect(writeText).toHaveBeenLastCalledWith('/repo/src')
+    expect(openDocument).not.toHaveBeenCalled()
   })
 
   it('opens the root and directory folders from hover actions', async () => {
     const onReveal = vi.fn()
     await render({
       listDirectory: vi.fn(async () => ({ entries: [{ path: 'src', type: 'directory' }, { path: 'README.md', type: 'file' }], skipped: 0, truncated: false })),
-    }, onReveal)
+    }, { onReveal })
 
     const rootAction = container.querySelector<HTMLButtonElement>('.file-tree__root-row > .file-tree__open-folder')!
     expect(rootAction.getAttribute('aria-label')).toBe('Open folder')

@@ -69,7 +69,12 @@
 .file-tree-context-menu {
   position: fixed;
   z-index: 200;
-  min-width: 150px;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: min(150px, calc(100vw - 8px));
+  max-width: calc(100vw - 8px);
+  max-height: calc(100vh - 8px);
+  overflow: auto;
   padding: 4px;
   border: var(--border-width) solid var(--border);
   border-radius: 8px;

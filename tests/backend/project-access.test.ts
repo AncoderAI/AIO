@@ -1,10 +1,10 @@
-import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { FolderIdentity, PersistedProject } from '../../electron/main/store'
-import { authorizedCwd, resolveAuthorizedFolder } from '../../research/tauri-spike/project-access'
+import { authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder } from '../../research/tauri-spike/project-access'
 
 const roots: string[] = []
 
@@ -74,5 +74,74 @@ describe('project folder access', () => {
 
     await expect(resolveAuthorizedFolder(storeFor(projectFor(root, await folderIdentity(root))), link))
       .rejects.toThrow('outside the authorized projects')
+  })
+})
+
+describe('project document access', () => {
+  async function makeWorkspace() {
+    const temporary = await mkdtemp(join(tmpdir(), 'aio-document-access-'))
+    roots.push(temporary)
+    const base = await realpath(temporary)
+    const root = join(base, 'project')
+    const outside = join(base, 'project-other')
+    await mkdir(root)
+    await mkdir(outside)
+    const project = projectFor(root, await folderIdentity(root))
+    return { root, outside, project, store: storeFor(project) }
+  }
+
+  it('resolves supported extensions case-insensitively and preserves the literal filename', async () => {
+    const { root, store } = await makeWorkspace()
+    const dotted = join(root, '..notes.pdf')
+    await writeFile(dotted, '')
+    await expect(resolveAuthorizedDocument(store, dotted)).resolves.toBe(dotted)
+    for (const extension of ['MD', 'markdown', 'hTmL', 'htm', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'PdF']) {
+      const path = join(root, `Report & notes #1.${extension}`)
+      await writeFile(path, '')
+      await expect(resolveAuthorizedDocument(store, path)).resolves.toBe(path)
+    }
+  })
+
+  it('rejects relative paths, URLs, missing documents, unsupported extensions, and directories', async () => {
+    const { root, store } = await makeWorkspace()
+    const directory = join(root, 'folder.pdf')
+    const unsupported = join(root, 'report.pdf.exe')
+    await mkdir(directory)
+    await writeFile(unsupported, '')
+
+    for (const path of ['report.pdf', 'file:///report.pdf', join(root, 'bad\0.pdf'), join(root, 'missing.pdf'), unsupported, directory]) {
+      await expect(resolveAuthorizedDocument(store, path)).rejects.toThrow()
+    }
+  })
+
+  it('rejects documents outside the workspace, including junction targets', async () => {
+    const { root, outside, store } = await makeWorkspace()
+    const file = join(outside, 'report.pdf')
+    const link = join(root, 'escape')
+    await writeFile(file, '')
+    await symlink(outside, link, 'junction')
+
+    await expect(resolveAuthorizedDocument(store, file)).rejects.toThrow('outside the authorized projects')
+    await expect(resolveAuthorizedDocument(store, join(link, 'report.pdf'))).rejects.toThrow('outside the authorized projects')
+  })
+
+  it.skipIf(process.platform === 'win32')('rejects a document link with an unsupported target extension', async () => {
+    const { root, store } = await makeWorkspace()
+    const unsupported = join(root, 'program')
+    const link = join(root, 'report.pdf')
+    await writeFile(unsupported, '')
+    await symlink(unsupported, link)
+
+    await expect(resolveAuthorizedDocument(store, link)).rejects.toThrow('Only supported regular document files')
+  })
+
+  it('rejects a document if the project folder identity has changed', async () => {
+    const { root, project } = await makeWorkspace()
+    const path = join(root, 'report.pdf')
+    await writeFile(path, '')
+    const identity = await folderIdentity(root)
+    project.folderIdentities = { [root]: { ...identity, ino: (BigInt(identity.ino) + 1n).toString() } }
+
+    await expect(resolveAuthorizedDocument(storeFor(project), path)).rejects.toThrow('Project folder identity changed')
   })
 })

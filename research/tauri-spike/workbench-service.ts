@@ -40,7 +40,7 @@ import { AdaptiveCapacityController, type CapacityRequest } from './adaptive-cap
 import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
-import { authorizedCwd, resolveAuthorizedFolder } from './project-access'
+import { authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder } from './project-access'
 import { reconcileTerminalRestores } from './terminal-restore'
 import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
 import { BotControlService } from './bot-control'
@@ -974,6 +974,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       }
     }
     case 'app:reveal-path': return resolveAuthorizedFolder(context.store, requireString(first, 'path', { min: 1, max: 4096 }))
+    case 'app:open-document': return resolveAuthorizedDocument(context.store, first).catch(() => null)
     case 'app:list-desktop-ides': return context.desktopIdes.list()
     case 'app:open-desktop-ide': return context.desktopIdes.open(first, second)
     case 'app:list-coding-cli-history': return context.codingCliHistory.list()
@@ -2150,7 +2151,7 @@ After context compaction or a restart, use task-list --json to find your existin
   const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
     'headless:dispatch-status', 'headless:list-running-jobs',
-    'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'git:status', 'git:diff', 'git:history'])
+    'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'app:open-document', 'git:status', 'git:diff', 'git:history'])
   lines.on('line', (line) => {
     try {
       if (Buffer.byteLength(line) > MAX_WIRE_LINE_BYTES) throw new TypeError('Request exceeded the wire limit')
