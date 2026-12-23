@@ -36,6 +36,7 @@ await stageGatewaySdk()
 await esbuild.build({
   entryPoints: {
     'workbench-service': local('workbench-service.ts'),
+    'gateway-usage': local('usage/gateway-preload.ts'),
     'omp-metadata-worker': local('omp-metadata-worker.ts'),
     'aio-bot-cli': local('bot-cli.ts'),
     'grok-build-runtime/grok-build-worker': local('cli-plugins/grok-build/worker.ts'),
@@ -54,9 +55,9 @@ await esbuild.build({
   plugins: [{
     name: 'omp-model-metadata',
     setup(builder) {
-      // The sidecar only uses supportsFastMode from the model catalog.
+      // Both consumers only need model metadata, not the provider runtimes.
       builder.onResolve({ filter: /^prime-agent-ai$/ }, ({ importer }) => {
-        if (!importer.endsWith('model-catalog-cli.ts')) return undefined
+        if (!importer.endsWith('model-catalog-cli.ts') && !/[\\/]usage[\\/]pricing\.ts$/.test(importer)) return undefined
         const entry = fileURLToPath(import.meta.resolve('prime-agent-ai'))
         return { path: join(dirname(entry), 'models.js') }
       })

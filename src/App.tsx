@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
-import { GitBranch, Network, PanelLeft, Settings, Trash2 } from 'lucide-react'
+import { ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2 } from 'lucide-react'
 import { readSidebarHistoryState, Sidebar, writeSidebarHistoryState } from '@/components/Sidebar'
 import { WorktreeTrash } from '@/components/WorktreeTrash'
 import type { AgentWorktreeTrashEntry, HeadlessJob } from '@/types/api'
@@ -69,6 +69,7 @@ const CodingCliPluginsSettings = lazy(() => import('@/components/CodingCliPlugin
 const PluginsPage = lazy(() => import('@/pages/PluginsPage').then((module) => ({ default: module.PluginsPage })))
 const SkillsPage = lazy(() => import('@/pages/SkillsPage').then((module) => ({ default: module.SkillsPage })))
 const OnboardingWizard = lazy(() => import('@/components/onboarding/OnboardingWizard').then((module) => ({ default: module.OnboardingWizard })))
+const UsageDashboard = lazy(() => import('@/pages/UsageDashboard'))
 const GatewaySettings = lazy(() => import('@/pages/settings/GatewaySettings').then((module) => ({ default: module.GatewaySettings })))
 const SettingsPage = lazy(() => import('@/pages/SettingsPage').then((module) => ({ default: module.SettingsPage })))
 
@@ -110,7 +111,7 @@ const HARNESS_PROVIDER_DOCS: Record<HarnessId, string> = {
   omp: 'https://github.com/can1357/oh-my-pi/blob/main/docs/providers.md',
 }
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string
-const UTILITY_VIEWS = new Set<WorkspaceView>(['gateway', 'settings'])
+const UTILITY_VIEWS = new Set<WorkspaceView>(['gateway', 'usage', 'settings'])
 const LOADING_VIEW_LABEL_KEYS: Partial<Record<WorkspaceView, MessageKey>> = {
   projects: 'nav.projects',
   activity: 'nav.activity',
@@ -118,6 +119,7 @@ const LOADING_VIEW_LABEL_KEYS: Partial<Record<WorkspaceView, MessageKey>> = {
   skills: 'nav.skills',
   settings: 'nav.settings',
   gateway: 'gateway.title',
+  usage: 'usage.title',
 }
 const LoadingPanel = ({ label }: { label: string }) => {
   const { t } = useI18n()
@@ -1466,6 +1468,7 @@ export default function App() {
     : view === 'plugins' && !ompReady ? <div className="page scroll-area"><div className="page-container">{cliSettings}</div></div>
     : view === 'plugins' ? <PluginsPage cliSettings={cliSettings} harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} activeProjectPath={activeProject?.primaryFolder} askUserEnabled={settingsState.settings.askUserEnabled} onSetAskUserEnabled={(enabled) => settingsState.updateSettings({ askUserEnabled: enabled })} browserEnabled={settingsState.settings.browserEnabled} onSetBrowserEnabled={(enabled) => settingsState.updateSettings({ browserEnabled: enabled })} onOpenExternal={openExternal} onRefresh={pluginSkills.refresh} onInstall={installSkill} onInstallExtension={installExtension} onConnectMcp={connectMcp} onSetMcpEnabled={setMcpEnabled} onMutateCapability={mutateCapability} />
     : view === 'skills' ? <SkillsPage harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} onRefresh={pluginSkills.refresh} onReveal={revealInFileManager} onReadDocument={(path) => bridge ? bridge.plugins.readSkillDocument(path, activeHarness) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} skillRun={liveSkillRun ?? undefined} onStartSkillRun={async (options: SkillRunStartOptions) => { if (!bridge) throw new Error(t('app.error.skillsDesktopOnly')); setLiveSkillRun(await bridge.skillRuns.start(options)) }} onStopSkillRun={async () => { if (!bridge) return; await bridge.skillRuns.stop() }} onContinueSkillRun={async (runId) => { if (!bridge) return; setLiveSkillRun(await bridge.skillRuns.continue(runId, 30 * 60_000)) }} onInstallSkillRun={async (runId, name) => { if (!bridge) return; await bridge.skillRuns.install(runId, name); await pluginSkills.refresh(); setToast('Skill installed to your personal library.') }} onReportSkillRun={(runId) => bridge ? bridge.skillRuns.report(runId) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} />
+    : view === 'usage' ? <UsageDashboard api={bridge?.usage} />
     : view === 'gateway' ? <div className="settings-content__inner"><GatewaySettings bridge={bridge} plugins={cliPlugins} /></div>
     : view === 'settings' ? <SettingsPage cliSettings={cliSettings} showOmpSettings={!registry || cliPlugins.some((plugin) => plugin.id === 'omp' && plugin.installed && plugin.enabled)} initialSection={settingsSectionRequest.section} initialSectionRequestId={settingsSectionRequest.id} settings={settingsState.settings} meta={meta} providerCatalog={provider.catalog} onUpdate={settingsState.updateSettings} onRefreshHarnesses={refreshDetectedHarnesses} onRefreshProviders={() => provider.refresh(true)} onSetProviderEnabled={provider.setEnabled} onSetAllProvidersEnabled={provider.setAllEnabled} onSetAllProvidersDisabled={provider.setAllDisabled} onSetModelEnabled={provider.setModelEnabled} onResetBrowser={async () => {
         if (!bridge) throw new Error(t('app.error.browserDataDesktopOnly'))
@@ -1730,6 +1733,7 @@ export default function App() {
         providers={provider.catalog?.providers ?? EMPTY_PROVIDERS}
       /> : null}
       {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-expanded={worktreeTrashOpen} aria-controls="workbench-worktree-trash" className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => setWorktreeTrashOpen((open) => !open)}><Trash2 size={17} /></IconButton> : null}
+      <IconButton id="workbench-usage-button" label={t('usage.title')} className={view === 'usage' ? 'is-active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
       <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={view === 'gateway' ? 'is-active' : ''} aria-current={view === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
       <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={view === 'settings' ? 'is-active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>

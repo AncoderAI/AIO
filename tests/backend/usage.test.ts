@@ -1,0 +1,281 @@
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { DatabaseSync } from 'node:sqlite'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, it } from 'vitest'
+import { createUsageQuery, recordUsage } from '../../research/tauri-spike/usage'
+
+const now = Date.parse('2026-12-23T12:30:00Z')
+const hour = 3600000
+const timestamp = new Date(now).toISOString()
+let home: string
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), 'aio-usage-'))
+})
+afterEach(async () => {
+  await rm(home, { recursive: true, force: true })
+})
+function lines(...rows: unknown[]) {
+  return rows.map((row) => `${JSON.stringify(row)}\n`).join('')
+}
+async function file(dir: string, name: string, content: string) {
+  await mkdir(dir, { recursive: true })
+  const path = join(dir, name)
+  await writeFile(path, content)
+  return path
+}
+function tokens(input_tokens: number, cached_input_tokens: number, output_tokens: number, cache_write_input_tokens = 0) {
+  return { input_tokens, cached_input_tokens, output_tokens, cache_write_input_tokens }
+}
+function event(total_token_usage: unknown, last_token_usage?: unknown) {
+  return { timestamp, type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage, last_token_usage } } }
+}
+
+const proxy = { source: 'gateway', app: 'codex', provider: 'proxy', model: 'demo', id: 'p', timestamp: now, inputTokens: 7, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 0 } as const
+
+it('persists only metering data and resumes Codex counters after restart', async () => {
+  const profile = join(home, 'profile')
+  const restart = () => createUsageQuery({}, home, () => now, profile)
+  const first = event(tokens(10, 3, 2))
+  const path = await file(
+    join(home, '.codex', 'sessions'),
+    'a.jsonl',
+    lines(
+      { type: 'session_meta', payload: { id: 's', base_instructions: 'PRIVATE_PROMPT' } },
+      { type: 'turn_context', payload: { model: 'demo' } },
+      { type: 'response_item', payload: { text: 'PRIVATE_PROMPT' } },
+      first,
+    ),
+  )
+  expect((await restart()()).overview.requests).toBe(1)
+  const dbPath = join(profile, 'usage', 'usage-v1.sqlite3')
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    const meta = JSON.parse(String(db.prepare('SELECT metadata FROM cursors').get()?.metadata))
+    expect(meta.context).toMatchObject({ model: 'demo', cumulative: [10, 2, 3, 0] })
+    expect(meta.offset).toBe((await readFile(path)).length)
+    expect(db.prepare('SELECT count(*) AS n FROM requests').get()?.n).toBe(1)
+  } finally {
+    db.close()
+  }
+  await appendFile(path, lines(first, event(tokens(20, 6, 4))))
+  expect((await restart()()).overview).toMatchObject({ requests: 2, totalTokens: 24 })
+  const captured = { ...proxy, content: 'PRIVATE_PROMPT' }
+  await recordUsage(profile, captured)
+  await recordUsage(profile, captured)
+  const result = await restart()()
+  expect(result.overview.requests).toBe(2)
+  expect(result.requests.items.map((r) => r.source).sort()).toEqual(['gateway', 'session'])
+  expect((await restart()()).overview).toEqual(result.overview)
+  expect((await createUsageQuery({}, home, () => now, join(home, 'second'))()).requests.items.every((r) => r.source === 'session')).toBe(true)
+  for (const name of [dbPath, join(profile, 'usage', 'measurements.jsonl')]) expect((await readFile(name)).includes('PRIVATE_PROMPT')).toBe(false)
+})
+
+it('reserves exact IDs before one-to-one late gateway matches and degrades without SQLite', async () => {
+  const profile = join(home, 'profile')
+  await file(join(profile, 'usage'), 'usage-v1.sqlite3', 'invalid database')
+  const query = createUsageQuery({}, home, () => now, profile)
+  const block = (id: string, age: number, input = 7) => ({
+    type: 'assistant',
+    timestamp: now - age * 1000,
+    message: { id, model: 'demo', usage: { input_tokens: input, output_tokens: 2, cache_read_input_tokens: 3 } },
+  })
+  await file(join(home, '.claude', 'projects'), 's.jsonl', lines(block('exact', 30, 50), block('a', 0), block('b', 600), block('c', 601)))
+  expect((await query()).overview.requests).toBe(4)
+  for (const id of ['exact', 'second', 'third', 'fourth']) await recordUsage(profile, { ...proxy, app: 'claude', id })
+  const result = await query({ refresh: true })
+  expect(result.overview.requests).toBe(5)
+  expect(result.requests.items.filter((r) => r.source === 'session').map((r) => r.id)).toEqual(['claude:c'])
+  expect((await query({ refresh: true })).overview).toEqual(result.overview)
+  const dbPath = join(profile, 'usage', 'usage-v1.sqlite3')
+  await rm(dbPath)
+  await query({ refresh: true })
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    expect(db.prepare('SELECT count(*) AS n FROM requests').get()?.n).toBe(8)
+  } finally {
+    db.close()
+  }
+  expect((await createUsageQuery({}, home, () => now, profile)()).overview).toEqual(result.overview)
+})
+
+it('imports independent Grok turns, settles for a minute and suppresses whole turns on takeover', async () => {
+  let time = now
+  const query = createUsageQuery({}, home, () => time, home)
+  const counters = { inputTokens: 10, outputTokens: 5, cachedReadTokens: 4, reasoningTokens: 2, costUsdTicks: 10000000 }
+  const turn = (prompt_id: string, age: number, usage: unknown, sessionUpdate = 'turn_completed') => ({
+    timestamp: (now - age * 1000) / 1000,
+    method: '_x.ai/session/update',
+    params: { update: { prompt_id, sessionUpdate, usage } },
+  })
+  const usage = { modelUsage: { a: counters, b: counters }, ...counters }
+  const data = lines(turn('first', 120, usage), turn('next', 100, usage), turn('ignored', 100, usage, 'partial'), turn('fresh', 5, counters))
+  for (const root of ['sessions', 'archived_sessions']) await file(join(home, '.grok', root, 'cwd', 'same'), 'updates.jsonl', data)
+  await file(join(home, '.grok', 'archived_sessions', 'other'), 'updates.jsonl', lines(turn('old', 900, { ...counters, costIsPartial: true })))
+  await file(join(home, '.grok', 'sessions'), 'other.jsonl', data)
+  const result = await query()
+  expect(result.overview).toMatchObject({ requests: 5, totalTokens: 95, costUsd: 0.005 })
+  expect(result.requests.items.at(-1)).toMatchObject({ source: 'session', app: 'grok-build', model: 'unknown', costIsPartial: true })
+  time += 60000
+  expect((await query()).overview.requests).toBe(6)
+  await recordUsage(home, { ...proxy, app: 'grok-build', model: 'different' })
+  await recordUsage(home, { ...proxy, app: 'grok-build', source: 'grok-sdk', id: 'sdk', timestamp: now - 2 * hour })
+  expect((await query({ refresh: true })).requests.items.map((r) => r.source)).toEqual(['gateway', 'session', 'grok-sdk'])
+})
+it('prices GPT-6.3 Astra only for OpenAI Codex logs and respects recorded and configured costs', async () => {
+  const model = 'gpt-6.3-astra'
+  const dir = join(home, '.codex', 'sessions')
+  const query = createUsageQuery({}, home, () => now)
+  for (const provider of ['openai', 'openai-codex', 'custom']) {
+    const meta = { type: 'session_meta', payload: { id: provider, model_provider: provider } }
+    const context = { type: 'turn_context', payload: { model } }
+    await file(dir, `${provider}.jsonl`, lines(meta, context, event(tokens(1000, 600, 50, 100))))
+  }
+  const result = await query()
+  expect(result.overview).toMatchObject({ requests: 3, estimatedRequests: 2, unpricedRequests: 1 })
+  for (const row of result.requests.items) {
+    if (row.provider === 'custom') expect(row.costUsd).toBeNull()
+    else expect(row.costUsd).toBeCloseTo((300 * 8 + 50 * 40 + 600 * 0.4 + 100 * 10) / 1e6, 12)
+  }
+  const cost = { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 }
+  await file(join(home, '.pi', 'agent'), 'models.json', JSON.stringify({ providers: { openai: { models: [{ id: model, cost }] } } }))
+  await appendFile(join(dir, 'openai.jsonl'), lines({ ...event(tokens(1100, 600, 60, 100)), costUSD: 0.5 }))
+  const configured = await query({ provider: 'openai', refresh: true })
+  expect(configured.overview).toMatchObject({ requests: 2, estimatedRequests: 1, costUsd: 0.50105 })
+})
+
+it('uses Codex last once, differences totals across appends, and drops archived duplicates', async () => {
+  const env = { CODEX_HOME: join(home, 'custom') }
+  const query = createUsageQuery(env, home, () => now)
+  const total = tokens(1000, 700, 40, 30)
+  const first = event(total, tokens(100, 70, 4, 3))
+  const content = lines({ type: 'session_meta', payload: { id: 's', model_provider: 'openai' } }, { type: 'turn_context', payload: { model: 'gpt-4o' } }, first, first, event(total))
+  const path = await file(join(env.CODEX_HOME, 'sessions', '2026'), 'a.jsonl', content)
+  await file(join(env.CODEX_HOME, 'archived_sessions'), 'copy.jsonl', content)
+  const result = await query()
+  expect(result.overview).toMatchObject({ requests: 1, inputTokens: 27, outputTokens: 4, cacheReadTokens: 70, cacheWriteTokens: 3, totalTokens: 104, cacheHitRate: 0.7, estimatedRequests: 1 })
+  expect(result.overview.costUsd).toBeCloseTo((27 * 2.5 + 70 * 1.25 + 40) / 1e6, 10)
+  const more = JSON.stringify(event(tokens(1010, 701, 42, 30)))
+  await appendFile(path, more.slice(0, 50))
+  expect(await query({ refresh: true })).toEqual(result)
+  await appendFile(path, more.slice(50))
+  expect(await query()).toEqual(result)
+  const [a, b] = await Promise.all([query({ refresh: true }), query({ refresh: true })])
+  expect(a).toEqual(b)
+  expect(a.overview).toMatchObject({ requests: 2, inputTokens: 36, outputTokens: 6, totalTokens: 116 })
+  expect(a.overview.cacheHitRate).toBeCloseTo(71 / 110)
+  await appendFile(path, '\n{broken\n')
+  expect(await query({ refresh: true })).toEqual(a)
+  await writeFile(path, '{}\n')
+  expect(await query({ refresh: true })).toEqual(result)
+  await rm(join(env.CODEX_HOME, 'archived_sessions'), { recursive: true })
+  expect((await query({ refresh: true })).overview.requests).toBe(0)
+})
+
+it('merges Claude blocks including subagents and excludes unmetered traces', async () => {
+  const env = { CLAUDE_CONFIG_DIR: join(home, 'cc') }
+  const dir = join(env.CLAUDE_CONFIG_DIR, 'projects', 'p', 'subagents')
+  const assistant = {
+    type: 'assistant',
+    timestamp,
+    costUSD: 0.2,
+    message: {
+      id: 'm',
+      model: 'claude-test',
+      usage: {
+        input_tokens: 4,
+        output_tokens: 3,
+        cache_read_input_tokens: 6,
+        cache_creation_input_tokens: 2,
+      },
+    },
+  }
+  await file(
+    dir,
+    'a.jsonl',
+    lines(assistant, assistant, { type: 'trace', timestamp }, { type: 'assistant', timestamp, message: {} }, { ...assistant, message: { ...assistant.message, usage: { output_tokens: 1 } } }),
+  )
+  const result = await createUsageQuery(env, home, () => now)()
+  expect(result.requests.items).toMatchObject([{ app: 'claude', provider: 'anthropic', costSource: 'original', costUsd: 0.2, totalTokens: 15 }])
+  expect(result.overview.cacheHitRate).toBe(0.5)
+})
+
+function message(id: string, age: number, cost: unknown = { total: 0 }) {
+  return {
+    type: 'message',
+    id,
+    timestamp: now - age * hour,
+    message: { role: 'assistant', provider: 'custom', model: 'demo', usage: { input: 10, output: 5, cacheRead: 5, cacheWrite: 2, totalTokens: 999, cost } },
+  }
+}
+it('partitions a shared store, estimates local prices and pages after filtering', async () => {
+  const dir = join(home, 'shared')
+  const env = { PI_CODING_AGENT_SESSION_DIR: dir, PI_CODING_AGENT_DIR: join(home, 'custom') }
+  await file(env.PI_CODING_AGENT_DIR, 'models.json', JSON.stringify({ providers: { custom: { models: [{ id: 'demo', cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 3 } }] } } }))
+  await file(
+    dir,
+    'omp.jsonl',
+    lines({ type: 'title', v: 1 }, { type: 'session', id: 's' }, message('a', 1, { total: 1 }), { type: 'model_usage', timestamp, id: 'b', provider: 'other', model: 'x', usage: { output: 2 } }),
+  )
+  await file(dir, 'pi.jsonl', lines({ type: 'session', id: 's' }, message('a', 2), message('b', 24), message('c', 25), message('d', 200), message('e', 800)))
+  const query = createUsageQuery(env, home, () => now)
+  const data = await query()
+  expect(data.options).toEqual({ apps: ['omp', 'pi'], providers: ['custom', 'other'], models: ['demo', 'x'] })
+  expect(data.overview).toMatchObject({ requests: 4, totalTokens: 68, unpricedRequests: 1, estimatedRequests: 2 })
+  expect(data.overview.costUsd).toBeCloseTo(1 + 53 / 1e6, 10)
+  expect(data.trend.map((r) => r.requests)).toEqual([1, 1, 1, 1])
+  expect(data.providers[0]).toMatchObject({ provider: 'custom', requests: 3 })
+  expect(data.models[0]).toMatchObject({ model: 'demo', totalTokens: 66 })
+  expect(data.requests.items[0]).toMatchObject({ costSource: 'unknown', costUsd: null })
+  const filtered = await query({ range: '7d', app: 'pi', provider: 'custom', model: 'demo', page: 2, pageSize: 1 })
+  expect(filtered.requests).toMatchObject({ total: 3, items: [{ timestamp: now - 24 * hour, costSource: 'estimated' }] })
+  expect(filtered.overview.requests).toBe(3)
+  expect((await query({ range: '30d' })).overview.requests).toBe(6)
+  expect((await query({ range: 'all' })).overview.requests).toBe(7)
+  expect((await query({ provider: 'other', model: 'demo' })).overview.requests).toBe(0)
+})
+
+it('appends without rewriting earlier batches and skips oversized lines', async () => {
+  const profile = join(home, 'profile')
+  const query = createUsageQuery({}, home, () => now, profile)
+  const path = await file(join(home, '.pi', 'agent', 'sessions'), 's.jsonl', lines(...Array.from({ length: 520 }, (_, i) => message(String(i), 0))))
+  expect((await query()).overview.requests).toBe(520)
+  const database = join(profile, 'usage', 'usage-v1.sqlite3')
+  const db = new DatabaseSync(database)
+  try {
+    db.exec(`CREATE TABLE mutations(kind TEXT);
+      CREATE TRIGGER audit_delete AFTER DELETE ON requests BEGIN INSERT INTO mutations VALUES('delete'); END;
+      CREATE TRIGGER audit_update AFTER UPDATE ON requests BEGIN INSERT INTO mutations VALUES('update'); END;
+      CREATE TRIGGER audit_insert AFTER INSERT ON requests BEGIN INSERT INTO mutations VALUES('insert'); END;`)
+  } finally {
+    db.close()
+  }
+  const oversized = { ...message('skip', 0), content: 'x'.repeat(4 * 1024 * 1024) }
+  await appendFile(path, lines(oversized, message('new', 0)))
+  expect((await query({ refresh: true })).overview.requests).toBe(521)
+  expect((await createUsageQuery({}, home, () => now, profile)()).overview.requests).toBe(521)
+  const check = new DatabaseSync(database, { readOnly: true })
+  try {
+    expect(check.prepare('SELECT kind FROM mutations').all()).toEqual([{ kind: 'insert' }])
+  } finally {
+    check.close()
+  }
+})
+
+it('resumes inside UTF-8 and orders a large profile history across read batches', async () => {
+  const env = { OMP_PROFILE: 'work', PI_CONFIG_DIR: 'agents' }
+  const dir = join(home, 'agents', 'profiles', 'work', 'agent', 'sessions')
+  const query = createUsageQuery(env, home, () => now)
+  const bytes = Buffer.from(lines(message('中文', 0, 0.001)))
+  const cut = bytes.indexOf('中') + 1
+  await mkdir(dir, { recursive: true })
+  const path = join(dir, 'session.jsonl')
+  await writeFile(path, bytes.subarray(0, cut))
+  expect((await query()).overview.requests).toBe(0)
+  await appendFile(path, bytes.subarray(cut))
+  const history = Array.from({ length: 8500 }, (_, i) => ({ ...message(String(i), 0, 0.01), timestamp: now - 8500 + i }))
+  await appendFile(path, lines(...history))
+  const result = await query({ refresh: true, pageSize: 2 })
+  expect(result.requests).toMatchObject({ total: 8501, items: [{ timestamp: now, app: 'omp' }, { timestamp: now - 1 }] })
+  expect((await query({ page: 43, pageSize: 200 })).requests.items.at(-1)?.timestamp).toBe(now - 8500)
+})

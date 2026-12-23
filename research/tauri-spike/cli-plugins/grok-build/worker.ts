@@ -4,6 +4,7 @@ import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { GrokBuildModel } from '../../../../src/types/api'
 import type { CodingReceipt } from '../../coding/types'
+import { recordUsage } from '../../usage/capture'
 import { GrokBuildCredentialStore, type GrokBuildCredentials } from './credential-store'
 import { isGrokBuildLoginUrl, sdkExecutionFailure, type GrokBuildStatus, type WireTurn, type WorkerRequest } from './protocol'
 
@@ -153,12 +154,18 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     send(id, 'ready')
     let partial = ''
     let replyBytes = 0
+    const totals = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
     stage = 'reading SDK events'
     for await (const event of run.stream()) {
       if (signal.aborted) break
-      if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
-        const text = event.message.content.filter((block) => block.type === 'text' && typeof block.text === 'string')
-          .map((block) => block.text).join('')
+      if (event.type === 'usage' && event.run_id === run.id && event.agent_id === agent.agentId && event.usage) {
+        for (const key of Object.keys(totals) as (keyof typeof totals)[]) {
+          const count = event.usage[key] ?? 0
+          totals[key] += Number.isSafeInteger(count) && count >= 0 ? count : Number.NaN
+        }
+      } else if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
+        const text = event.message.content
+          .map((block) => block.type === 'text' && typeof block.text === 'string' ? block.text : '').join('')
         if (text) {
           replyBytes += Buffer.byteLength(text)
           if (replyBytes > MAX_REPLY_BYTES) throw new GrokBuildRunError('Grok Build reply exceeded the output limit.')
@@ -175,6 +182,16 @@ async function executeRun(id: number, turn: WireTurn, signal: AbortSignal): Prom
     if (signal.aborted || result.status === 'cancelled') throw new GrokBuildRunError('Grok Build run cancelled.')
     if (result.status !== 'finished') throw new GrokBuildRunError(sdkExecutionFailure(stage, result.error))
     if (result.result && Buffer.byteLength(result.result) > MAX_REPLY_BYTES) throw new GrokBuildRunError('Grok Build reply exceeded the output limit.')
+    // The result and handle are cumulative snapshots of the same turns.
+    const usage = result.usage ?? run.usage ?? totals
+    if (usage.inputTokens || usage.outputTokens || usage.cacheReadTokens || usage.cacheWriteTokens) {
+      void recordUsage(profile, {
+        id: run.id, timestamp: Date.now(), app: 'grok-build', provider: 'xai',
+        model: result.model?.id ?? model.id, source: 'grok-sdk',
+        inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens ?? 0, cacheWriteTokens: usage.cacheWriteTokens ?? 0,
+      }).catch(() => undefined)
+    }
     return { nativeId: agent.agentId, text: result.result ?? partial, finalText: result.result ?? '' }
   } catch (error) {
     // SDK errors may contain credentials or request headers.

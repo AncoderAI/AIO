@@ -1,0 +1,163 @@
+import { createReadStream } from 'node:fs'
+import { opendir, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
+import type { UsageApp, UsageRequest } from '../../../src/types/usage'
+import { type Context, grokTurn, parseLine } from './parse'
+import { parseMeasurement } from './capture'
+
+export function locations(env: NodeJS.ProcessEnv = process.env, home = homedir()) {
+  const codex = env.CODEX_HOME?.trim() || join(home, '.codex')
+  const claude = env.CLAUDE_CONFIG_DIR?.trim() || join(home, '.claude')
+  const profile = (env.OMP_PROFILE || env.PI_PROFILE)?.trim()
+  const root = resolve(home, env.PI_CONFIG_DIR?.trim() || '.omp')
+  const custom = env.PI_CODING_AGENT_DIR?.trim()
+  const omp = env.OMP_AGENT_DIR?.trim() || (profile && profile !== 'default' ? join(root, 'profiles', profile, 'agent') : custom || join(root, 'agent'))
+  const pi = custom || join(home, '.pi', 'agent')
+  const shared = env.PI_CODING_AGENT_SESSION_DIR?.trim()
+  const grok = env.GROK_HOME?.trim() || join(home, '.grok')
+  const roots = new Map<string, UsageApp>([
+    [resolve(grok, 'sessions'), 'grok-build'],
+    [resolve(grok, 'archived_sessions'), 'grok-build'],
+    [resolve(codex, 'sessions'), 'codex'],
+    [resolve(codex, 'archived_sessions'), 'codex'],
+    [resolve(claude, 'projects'), 'claude'],
+    [resolve(env.OMP_SESSION_DIR?.trim() || shared || join(omp, 'sessions')), 'omp'],
+    // In a shared store the OMP title record switches the parser to OMP.
+    [resolve(shared || join(pi, 'sessions')), 'pi'],
+  ])
+  return { roots, omp, pi }
+}
+
+import type { DatabaseSync } from 'node:sqlite'
+import { transaction } from './database'
+interface Cursor {
+  ino: number
+  size: number
+  mtime: number
+  offset: number
+  context: Context
+  ordinal: number
+  complete: boolean
+}
+
+export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measurements: string) {
+  db.exec('CREATE TEMP TABLE seen(path TEXT PRIMARY KEY) WITHOUT ROWID')
+  const mark = db.prepare('INSERT OR IGNORE INTO seen VALUES(?)')
+  const lookup = db.prepare('SELECT metadata FROM cursors WHERE path=?')
+  const save = db.prepare('INSERT INTO cursors VALUES(?,?) ON CONFLICT(path) DO UPDATE SET metadata=excluded.metadata')
+  const insert = db.prepare('INSERT INTO requests(path,ordinal,data,id,tokens,priced,ts,source,app,rid,fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+  const erase = db.prepare('DELETE FROM requests WHERE rowid IN (SELECT rowid FROM requests WHERE path=? AND ordinal>=? LIMIT 256)')
+  const forget = db.prepare('DELETE FROM cursors WHERE path=?')
+  let skippedFiles = 0
+
+  async function clear(path: string) {
+    forget.run(path)
+    while (erase.run(path, 0).changes) await setImmediate()
+  }
+
+  async function read(path: string, app: UsageApp, capture = false) {
+    const { ino, size, mtimeMs: mtime } = await stat(path)
+    mark.run(path)
+    const saved = lookup.get(path)
+    const old: Cursor | undefined = saved && JSON.parse(String(saved.metadata))
+    if (old?.complete && old.ino === ino && old.size === size && old.mtime === mtime) return
+    const resume = old && old.ino === ino && (size > old.size || (!old.complete && size === old.size && mtime === old.mtime))
+    if (!resume) await clear(path)
+    const cursor: Cursor = resume
+      ? { ...old, size, mtime, complete: false }
+      : {
+          ino,
+          size,
+          mtime,
+          offset: 0,
+          ordinal: 0,
+          complete: false,
+          context: { app, session: app === 'grok-build' ? basename(dirname(path)) : basename(path, '.jsonl') },
+        }
+    const batch: UsageRequest[] = []
+    let checkpoint = cursor.offset
+    let first = true
+    function commit(tail?: UsageRequest) {
+      transaction(db, () => {
+        // The saved ordinal excludes any preview of an unterminated line.
+        if (first && resume) erase.run(path, cursor.ordinal)
+        first = false
+        function write(row: UsageRequest, ordinal: number) {
+          const fp = JSON.stringify([row.app, row.model, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheWriteTokens])
+          insert.run(path, ordinal, JSON.stringify(row), row.id, row.totalTokens, Number(row.costUsd !== null), row.timestamp, row.source, row.app, row.requestId ?? null, fp)
+        }
+        for (const row of batch) write(row, cursor.ordinal++)
+        if (tail) write(tail, cursor.ordinal)
+        save.run(path, JSON.stringify(cursor))
+      })
+      batch.length = 0
+      checkpoint = cursor.offset
+    }
+
+    const parts: Buffer[] = []
+    let bytes = 0
+    const limit = (app === 'grok-build' ? 8 : 4) * 1024 * 1024
+    if (size > cursor.offset) {
+      const stream = createReadStream(path, { start: cursor.offset, end: size - 1, highWaterMark: 64 * 1024 })
+      for await (const chunk of stream) {
+        const buffer: Buffer = chunk
+        let start = 0
+        while (start < buffer.length) {
+          const end = buffer.indexOf(10, start)
+          const part = buffer.subarray(start, end < 0 ? buffer.length : end)
+          bytes += part.length
+          if (bytes <= limit) parts.push(part)
+          if (end < 0) break
+          if (bytes <= limit) {
+            const line = parts.length === 1 ? part.toString() : Buffer.concat(parts).toString()
+            if (app === 'grok-build') {
+              const turn = grokTurn(line, cursor.context.session, cursor.offset)
+              if (batch.length + turn.length > 256) {
+                commit()
+                await setImmediate()
+              }
+              for (const row of turn) batch.push(row)
+            } else {
+              const row = capture ? parseMeasurement(line) : parseLine(line, cursor.context)
+              if (row) batch.push(row)
+            }
+          }
+          cursor.offset += bytes + 1
+          bytes = 0
+          parts.length = 0
+          start = end + 1
+          if (batch.length >= 256 || cursor.offset - checkpoint >= 1024 * 1024) {
+            commit()
+            await setImmediate()
+          }
+        }
+      }
+    }
+    if (cursor.offset + bytes !== size) throw new Error('Usage log changed during read')
+    const tail = bytes && bytes <= limit && !capture && app !== 'grok-build' ? parseLine(Buffer.concat(parts).toString(), { ...cursor.context }) : undefined
+    cursor.complete = true
+    commit(tail)
+  }
+
+  async function visit(path: string, app: UsageApp, directory = true, capture = false) {
+    try {
+      if (!directory) return await read(path, app, capture)
+      for await (const entry of await opendir(path)) {
+        const file = join(path, entry.name)
+        if (entry.isDirectory()) await visit(file, app)
+        else if (entry.isFile() && (app === 'grok-build' ? entry.name === 'updates.jsonl' : entry.name.endsWith('.jsonl'))) await visit(file, app, false)
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code?.startsWith('ERR_SQLITE')) throw error
+      if (code !== 'ENOENT') skippedFiles++
+    }
+  }
+  for (const [path, app] of roots) await visit(path, app)
+  await visit(measurements, 'codex', false, true)
+  db.exec('CREATE TEMP TABLE obsolete AS SELECT path FROM cursors EXCEPT SELECT path FROM seen')
+  for (const row of db.prepare('SELECT path FROM obsolete').iterate()) await clear(String(row.path))
+  return skippedFiles
+}

@@ -4,11 +4,12 @@
  * exactly, or webview attach is silently blocked.
  */
 import type { CodingActivity, CodingMessage } from './coding'
+import type { UsageQuery, UsageResult } from './usage'
 
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
-export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway'
+export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway' | 'usage'
 export type InspectorTab = 'summary' | 'changes' | 'browser' | 'files'
 export type SessionStatus = 'idle' | 'running' | 'waiting' | 'complete' | 'failed' | 'unknown'
 
@@ -1418,6 +1419,9 @@ export interface PrimeWorkApi {
     report(runId: string): Promise<SkillRunReport>
     install(runId: string, name?: string): Promise<SkillRecord>
     onChanged(callback: (snapshot: SkillRunSnapshot) => void): () => void
+  }
+  usage?: {
+    query(query?: UsageQuery): Promise<UsageResult>
   }
   gateway?: {
     status(): Promise<LlmGatewayStatus>

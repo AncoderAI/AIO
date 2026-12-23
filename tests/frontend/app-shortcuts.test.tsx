@@ -53,7 +53,7 @@ describe('app keyboard shortcuts lifecycle', () => {
     const verifySidebarOnUtilityPages = async () => {
       const before = trigger().getAttribute('aria-expanded')
       const preference = window.localStorage.getItem(key)
-      for (const id of ['workbench-gateway-button', 'workbench-settings-button']) {
+      for (const id of ['workbench-usage-button', 'workbench-gateway-button', 'workbench-settings-button']) {
         const button = container.querySelector<HTMLButtonElement>(`#${id}`)
         await act(async () => button?.click())
         expect(button?.getAttribute('aria-current')).toBe('page')
@@ -304,6 +304,11 @@ describe('app keyboard shortcuts lifecycle', () => {
         expect(container.querySelector('.workbench-page')).toBeNull()
         expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
       }
+      await click('#workbench-usage-button')
+      await vi.waitFor(() => expect(container.querySelector('.workbench-page h1')?.textContent).toBe('用量统计'))
+      expect(container.querySelector('.terminal-drawer[hidden] .terminal-surface')).toBe(surface)
+      await click(closePage)
+      expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).toBe(surface)
       await click('.sidebar__footer button[title="插件"]')
       await click(settings)
       await vi.waitFor(() => expect(container.querySelector('.settings-nav')).not.toBeNull())

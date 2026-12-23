@@ -1,4 +1,5 @@
 import { type ChildProcessByStdio, spawn } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
@@ -479,7 +480,10 @@ export class LlmGatewayService {
       restartRequired: false,
       portFallbackFrom,
     })
-    const child = spawn(process.execPath, [cli, 'gateway', '--config', this.runtimeConfigPath, '--routing-trace', this.tracePath, '--watch-config'], {
+    // Optional even when an older sidecar lacks the observer.
+    const observer = pathToFileURL(join(__dirname, 'gateway-usage.cjs')).href
+    const preload = `await import(${JSON.stringify(observer)}).catch(() => {})`
+    const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, cli, 'gateway', '--config', this.runtimeConfigPath, '--routing-trace', this.tracePath, '--watch-config'], {
       cwd: this.#resourceRoot,
       env: { ...process.env, ...keyEnv, [tokenEnv]: token },
       windowsHide: true,

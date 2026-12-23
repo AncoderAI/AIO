@@ -40,6 +40,7 @@ const domainNames: Record<DesktopDomain, string> = {
   providers: 'providers',
   subscriptions: 'subscriptions',
   gateway: 'gateway',
+  usage: 'usage',
   terminal: 'terminal',
   git: 'git',
   plugins: 'plugins',

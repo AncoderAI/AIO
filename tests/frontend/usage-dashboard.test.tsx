@@ -1,0 +1,144 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import UsageDashboard from '../../src/pages/UsageDashboard'
+import { I18nProvider } from '../../src/lib/i18n'
+import type { UsageQuery, UsageResult } from '../../src/types/usage'
+
+const hour = 3600000
+const now = Math.floor(Date.now() / hour) * hour
+const tokens = { inputTokens: 20, outputTokens: 10, cacheReadTokens: 30, cacheWriteTokens: 10, totalTokens: 70 }
+const summary = { ...tokens, costUsd: 1.25, requests: 26, unpricedRequests: 1, estimatedRequests: 3, cacheHitRate: 0.5 }
+const data: UsageResult = {
+  overview: summary, intervalMs: hour, skippedFiles: 2,
+  trend: [{ ...summary, timestamp: now - 2 * hour }, { ...summary, timestamp: now, costUsd: null }],
+  options: { apps: ['pi'], models: ['m1'], providers: ['p1'] },
+  models: [{ ...summary, model: 'm1' }],
+  providers: [{ ...summary, provider: 'p1', costUsd: null }],
+  requests: { page: 1, pageSize: 25, total: 26, items: [
+    ...(['session', 'gateway', 'grok-sdk'] as const).map(source => ({
+      ...tokens, id: source, source, timestamp: now, app: source === 'grok-sdk' ? 'grok-build' as const : 'pi' as const,
+      provider: 'p1', model: 'm1', costUsd: null, costSource: 'unknown' as const,
+    })),
+  ] },
+}
+
+let root: Root
+let container: HTMLDivElement
+const query = vi.fn<(q?: UsageQuery) => Promise<UsageResult>>()
+const find = (selector: string) => container.querySelector<HTMLElement>(selector)!
+const click = async (selector: string) => act(async () => find(selector).click())
+const render = async () => act(async () => root.render(<UsageDashboard api={{ query }} />))
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  container = document.createElement('div')
+  root = createRoot(container)
+  query.mockReset().mockResolvedValue(data)
+})
+afterEach(async () => {
+  await act(async () => root.unmount())
+  vi.unstubAllGlobals()
+})
+
+it('refreshes on open, fills hourly gaps and distinguishes missing prices from zero usage', async () => {
+  await render()
+  expect(query).toHaveBeenCalledWith(expect.objectContaining({ refresh: true, range: '24h' }))
+  expect(find('.usage-cards').textContent).toContain('$1.25 · Partial')
+  expect(find('.usage-cards').textContent).toContain('50%')
+  expect(find('.usage-notes').textContent).toContain('Files skipped: 2')
+  expect(container.querySelectorAll('.usage-slot')).toHaveLength(24)
+  await click('.usage-trend button:first-child')
+  await act(async () => find('.usage-slot:nth-child(23)').dispatchEvent(new MouseEvent('mouseover', { bubbles: true })))
+  expect(find('[role=tooltip]').textContent).toContain('$0.00')
+  expect(find('.usage-slot:nth-child(24)').getAttribute('aria-label')).toContain('Unknown')
+  expect(find('tbody').textContent).toContain('Unknown')
+  expect(query).toHaveBeenCalledTimes(1)
+})
+
+it('bounds sparse history and combines costs, counts and input-weighted hit rates before scaling', async () => {
+  await render()
+  const day = 24 * hour
+  const end = Math.floor(now / day) * day
+  query.mockResolvedValueOnce({
+    ...data, intervalMs: day,
+    trend: [
+      { ...summary, timestamp: end, costUsd: null },
+      { ...summary, timestamp: day, inputTokens: 40, cacheReadTokens: 0, cacheWriteTokens: 0,
+        totalTokens: 50, cacheHitRate: 0, costUsd: null, unpricedRequests: 26 },
+      { ...summary, timestamp: 0, unpricedRequests: 0 },
+      { ...summary, timestamp: Number.MAX_SAFE_INTEGER },
+      { ...summary, timestamp: NaN },
+    ],
+    requests: { ...data.requests, items: [{ ...data.requests.items[0], timestamp: -Number.MAX_SAFE_INTEGER }] },
+  })
+  await click('.usage-switch button:last-child')
+  const bars = container.querySelectorAll<HTMLElement>('.usage-slot')
+  expect(bars.length).toBeLessThanOrEqual(180)
+  expect(bars[0].getAttribute('aria-label')).toContain('120')
+  expect(find('.usage-slot i').style.height).toBe('100%')
+  expect(find('tbody td').textContent).toBe('Unknown')
+  await act(async () => bars[0].dispatchEvent(new MouseEvent('mouseover', { bubbles: true })))
+  expect(Array.from(container.querySelectorAll('[role=tooltip] b'), cell => cell.textContent))
+    .toEqual(['$1.25 · Partial', '52', '120', '30%'])
+  await click('.usage-trend button:first-child')
+  expect(bars[bars.length - 1].getAttribute('aria-label')).toContain('Unknown')
+  expect(query).toHaveBeenCalledTimes(2)
+})
+
+it('keeps the partial first hour of a week without extending it for stray timestamps', async () => {
+  await render()
+  query.mockResolvedValueOnce({ ...data, trend: [
+    { ...summary, timestamp: 0 },
+    { ...summary, timestamp: now - 168 * hour },
+    { ...summary, timestamp: now },
+  ] })
+  await click('.usage-switch button:nth-child(2)')
+  expect(container.querySelectorAll('.usage-slot')).toHaveLength(169)
+  expect(find('.usage-slot').getAttribute('aria-label')).toContain('70')
+})
+
+it('shows usage origin separately from cost source in both languages', async () => {
+  await render()
+  const sources = () => Array.from(container.querySelectorAll('tbody td:nth-child(3)'), cell => cell.textContent)
+  expect(sources()).toEqual(['Session', 'Gateway', 'Grok SDK'])
+  expect(find('thead').textContent).toContain('Cost source')
+  await act(async () => root.render(<I18nProvider preference="zh-CN"><UsageDashboard api={{ query }} /></I18nProvider>))
+  expect(sources()).toEqual(['会话', '网关', 'Grok SDK'])
+  expect(find('thead').textContent).toContain('用量来源')
+  expect(find('thead').textContent).toContain('成本来源')
+})
+
+it('switches groups locally and resets pagination when filtering', async () => {
+  await render()
+  await click('.usage-tabs button:nth-child(2)')
+  expect(find('tbody').textContent).toContain('p1')
+  await click('.usage-tabs button:last-child')
+  expect(find('tbody').textContent).toContain('m1')
+  expect(query).toHaveBeenCalledTimes(1)
+  await click('.usage-tabs button:first-child')
+  await click('[aria-label="Next page"]')
+  expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, refresh: false }))
+  for (const select of container.querySelectorAll('select')) {
+    select.selectedIndex = 1
+    await act(async () => select.dispatchEvent(new Event('change', { bubbles: true })))
+  }
+  expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, app: 'pi', model: 'm1', provider: 'p1' }))
+  await click('.usage-refresh')
+  expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ refresh: true, model: 'm1' }))
+})
+
+it('ignores stale responses and retries a failed query', async () => {
+  let finish!: (result: UsageResult) => void
+  query.mockReturnValueOnce(new Promise(resolve => { finish = resolve })).mockRejectedValueOnce(new Error('offline'))
+  await render()
+  expect(find('[role=status]').textContent).toContain('Loading')
+  await click('.usage-switch button:nth-child(2)')
+  expect(find('[role=alert]').textContent).toContain('offline')
+  query.mockResolvedValueOnce({ ...data, overview: { ...summary, requests: 0, unpricedRequests: 0, estimatedRequests: 0 } })
+  await click('[role=alert] button')
+  expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ range: '7d', refresh: true }))
+  await act(async () => finish(data))
+  expect(find('[role=status]').textContent).toContain('No requests')
+})
