@@ -1,3 +1,4 @@
+import type { SubscriptionUsage } from '../../../src/types/api'
 import { resolveExecutable, runProcess, type ExecutableSource } from '../process-utils'
 import { isRecord } from '../validation'
 
@@ -5,7 +6,6 @@ const DEFAULT_TIMEOUT_MS = 15_000
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024
 const DEFAULT_CACHE_TTL_MS = 30_000
 const MAX_FUTURE_RESET_MS = 400 * 24 * 60 * 60_000
-const DIAGNOSTIC_LIMIT = 1_000
 
 /** Optional runtime identity used to ignore unrelated provider/account reports. */
 export interface OmpQuotaScope {
@@ -33,6 +33,8 @@ export interface OmpQuotaServiceOptions {
 }
 
 interface UsageLimit {
+  label?: string
+  windowLabel?: string
   status?: string
   scope: { provider?: string; accountId?: string; modelId?: string }
   amount: {
@@ -92,12 +94,31 @@ export class OmpQuotaService {
    */
   async probe(model?: string | OmpQuotaScope, options: { force?: boolean } = {}): Promise<OmpQuotaProbeResult> {
     const scope = { ...(typeof model === 'string' ? scopeFromModelSelector(model) : model ?? {}), force: options.force === true || (typeof model === 'object' && model?.force === true) }
-    const cached = !scope.force && this.cache
-    const reports = cached && Date.now() - cached.fetchedAt <= this.cacheTtlMs
-      ? cached
-      : await this.fetchReports()
+    const reports = await this.getReports(scope.force)
     if (!('reports' in reports)) return reports
     return determineQuota(reports.reports, scope)
+  }
+
+  async list(force = false): Promise<SubscriptionUsage[]> {
+    const result = await this.getReports(force).catch(() => undefined)
+    if (!result || !('reports' in result)) throw new Error('Subscription usage is unavailable')
+
+    const accountCounts = new Map<string, number>()
+    const subscriptions: SubscriptionUsage[] = []
+    for (const { provider, limits } of result.reports) {
+      if (!/^[a-z][a-z0-9_-]{0,79}$/i.test(provider)) continue
+      const accountIndex = (accountCounts.get(provider) ?? 0) + 1
+      accountCounts.set(provider, accountIndex)
+      subscriptions.push({ provider, accountIndex, limits: limits.map(toSubscriptionLimit) })
+    }
+    return subscriptions
+  }
+
+  private getReports(force = false): Promise<CachedReports | OmpQuotaProbeResult> {
+    const cached = this.cache
+    return !force && cached && Date.now() - cached.fetchedAt <= this.cacheTtlMs
+      ? Promise.resolve(cached)
+      : this.fetchReports()
   }
 
   private async fetchReports(): Promise<CachedReports | OmpQuotaProbeResult> {
@@ -119,8 +140,8 @@ export class OmpQuotaService {
         timeoutMs: this.timeoutMs,
         maxBytes: this.maxOutputBytes,
       })
-    } catch (error) {
-      return unknown(`OMP usage probe failed: ${diagnostic(error) ?? 'unknown process error'}`)
+    } catch {
+      return unknown('OMP usage probe failed to start')
     }
     if (result.outputExceeded) return unknown('OMP usage probe output exceeded its safety limit')
     if (result.timedOut) return unknown('OMP usage probe timed out')
@@ -133,6 +154,31 @@ export class OmpQuotaService {
     const cache = { fetchedAt: Date.now(), reports }
     this.cache = cache
     return cache
+  }
+}
+
+function toSubscriptionLimit(limit: UsageLimit): SubscriptionUsage['limits'][number] {
+  const { label, windowLabel, amount, resetsAt } = limit
+  const displayLabel = label && windowLabel && label !== windowLabel && !label.startsWith(`${windowLabel} (`)
+    ? `${label} · ${windowLabel}`
+    : label ?? windowLabel ?? 'Quota'
+  const unit = subscriptionUnit(amount.unit)
+  const total = amount.limit ?? (unit === 'percent' && amount.used !== undefined ? 100 : undefined)
+  const remaining = amount.remaining ?? (total !== undefined && amount.used !== undefined
+    ? Math.max(0, total - amount.used)
+    : undefined)
+  const remainingFraction = amount.remainingFraction ?? (amount.usedFraction === undefined ? undefined : 1 - amount.usedFraction)
+  const percent = remainingFraction !== undefined ? remainingFraction * 100
+    : remaining !== undefined && total !== undefined && total > 0 ? (remaining / total) * 100
+    : unit === 'percent' ? remaining
+    : undefined
+  return {
+    label: displayLabel,
+    ...(remaining !== undefined ? { remaining } : {}),
+    ...(total !== undefined ? { total } : {}),
+    ...(percent !== undefined ? { remainingPercent: Math.min(100, Math.max(0, percent)) } : {}),
+    ...(unit !== undefined ? { unit } : {}),
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
   }
 }
 
@@ -232,7 +278,8 @@ function parseReports(payload: unknown): UsageReport[] | null {
     const provider = safeIdentifier(rawReport.provider)
     if (!provider) continue
     const metadata = isRecord(rawReport.metadata) ? rawReport.metadata : undefined
-    const limits = rawReport.limits.map(parseLimit).filter((limit): limit is UsageLimit => limit !== null)
+    const identities = [metadata?.accountId, metadata?.email, metadata?.accountName, metadata?.orgId, metadata?.orgName]
+    const limits = rawReport.limits.map((limit) => parseLimit(limit, identities)).filter((limit): limit is UsageLimit => limit !== null)
     reports.push({
       provider,
       accountId: safeIdentity(metadata?.accountId),
@@ -242,14 +289,17 @@ function parseReports(payload: unknown): UsageReport[] | null {
   return reports
 }
 
-function parseLimit(raw: unknown): UsageLimit | null {
+function parseLimit(raw: unknown, identities: readonly unknown[]): UsageLimit | null {
   if (!isRecord(raw)) return null
   const scope = isRecord(raw.scope) ? raw.scope : undefined
   const amount = isRecord(raw.amount) ? raw.amount : undefined
   if (!scope || !amount) return null
   const window = isRecord(raw.window) ? raw.window : undefined
+  const privateValues = [...identities, scope.accountId, scope.projectId, scope.orgId]
   const status = typeof raw.status === 'string' && ['ok', 'warning', 'exhausted', 'unknown'].includes(raw.status) ? raw.status : undefined
   return {
+    label: subscriptionLabel(raw.label, privateValues),
+    windowLabel: subscriptionLabel(window?.label, privateValues),
     status,
     scope: {
       provider: safeIdentifier(scope.provider),
@@ -266,6 +316,25 @@ function parseLimit(raw: unknown): UsageLimit | null {
     },
     resetsAt: epoch(window?.resetsAt),
   }
+}
+
+function subscriptionLabel(value: unknown, identities: readonly unknown[]): string | undefined {
+  if (typeof value !== 'string' || !/^[\p{L}\p{M}\p{N} ()+%&.,:_–—-]{1,160}$/u.test(value)) return undefined
+  const label = value.trim()
+  if (!label) return undefined
+  const lowerLabel = label.toLowerCase()
+  const containsIdentity = identities.some((identity) => {
+    if (typeof identity !== 'string') return false
+    const normalized = identity.trim().toLowerCase()
+    return normalized === lowerLabel || (normalized.length >= 4 && lowerLabel.includes(normalized))
+  })
+  return containsIdentity ? undefined : label
+}
+
+function subscriptionUnit(value: string | undefined): string | undefined {
+  return value && ['percent', 'tokens', 'requests', 'credits', 'usd', 'minutes', 'bytes', 'unknown'].includes(value)
+    ? value
+    : undefined
 }
 
 function scopeFromModelSelector(model: string): OmpQuotaScope {
@@ -285,5 +354,4 @@ function safeIdentity(value: unknown): string | undefined { return typeof value 
 function nonNegativeFinite(value: unknown): number | undefined { return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined }
 function fraction(value: unknown): number | undefined { return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 10 ? value : undefined }
 function epoch(value: unknown): number | undefined { return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined }
-function diagnostic(error: unknown): string | undefined { const text = error instanceof Error ? error.message : typeof error === 'string' ? error : undefined; return text?.replace(/[\0\r\n]+/g, ' ').trim().slice(0, DIAGNOSTIC_LIMIT) || undefined }
 function boundedOption(value: unknown, fallback: number, min: number, max: number): number { return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback }

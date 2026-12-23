@@ -38,6 +38,7 @@ const domainNames: Record<DesktopDomain, string> = {
   longRun: 'long-run',
   skillRuns: 'skill-runs',
   providers: 'providers',
+  subscriptions: 'subscriptions',
   gateway: 'gateway',
   terminal: 'terminal',
   git: 'git',

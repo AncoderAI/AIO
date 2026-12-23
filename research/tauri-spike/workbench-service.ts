@@ -17,6 +17,8 @@ import { OMP_RPC_ADAPTER } from '../../electron/main/agent-rpc/harness-adapter'
 import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
 import { GitService, isNotARepositoryFailure, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
+import { OmpQuotaService } from '../../electron/main/long-run/quota'
+import { readCodexUsage } from './codex-usage'
 import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
 import { DesktopIdeService } from '../../electron/main/desktop-ides'
@@ -75,6 +77,7 @@ interface ServiceContext {
   store: JsonStateStore
   discovery: HarnessDiscoveryService
   initialDiscovery: Promise<void>
+  quota: OmpQuotaService
   sessions: SessionService
   catalog: OmpModelCatalogService
   agents: AgentRpcManager
@@ -988,6 +991,23 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'app:refresh-harnesses':
       await context.initialDiscovery
       return { meta: { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: await context.discovery.refresh() }, settings: context.store.getSettings() }
+    case 'subscriptions:list': {
+      await context.initialDiscovery
+      const [reports, codex] = await Promise.all([
+        context.quota.list(true).catch(() => undefined),
+        readCodexUsage().catch(() => undefined),
+      ])
+      if (!reports && !codex) throw new Error('Subscription usage is unavailable')
+      const usage = reports ?? []
+      for (const report of usage) {
+        if (/^(openai-)?codex$/i.test(report.provider)) report.provider = 'Codex'
+        if (/^cursor$/i.test(report.provider)) report.provider = 'Cursor'
+      }
+      if (codex && !usage.some(report => report.provider === 'Codex' && report.limits.length)) {
+        return [codex, ...usage.filter(report => report.provider !== 'Codex')]
+      }
+      return usage
+    }
     case 'settings:get': return context.store.getSettings()
     case 'settings:update': {
       const patch = validateSettingsPatch(context.store.getSettings(), first)
@@ -1435,6 +1455,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     (error) => diagnostic(`[workbench-service] OMP discovery: ${errorMessage(error)}`),
   )
   const executable = () => discovery.executable('omp')
+  const quota = new OmpQuotaService(executable)
   const metadataPool = createOmpMetadataPool(createOmpSessionMetadataReader())
   const ompMetadata = createOmpMetadataCache(resolve(appDataPath, 'omp-metadata-v1.json'), metadataPool.read)
   const sessions = new SessionService(store, null, undefined, { ...ompSessionServiceOptions(), metadataReader: ompMetadata.read })
@@ -1797,7 +1818,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 5_000)
   disposalTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
+  context = { store, discovery, initialDiscovery, quota, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
   ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => {
@@ -2147,7 +2168,7 @@ After context compaction or a restart, use task-list --json to find your existin
     'headless:list-sessions', 'headless:read-session', 'headless:list-bot-results', 'headless:list-codex-models', 'grok-build:list-models', 'terminal:switch-model',
   ])
   // Panel reads must not queue behind checkout or agent startup.
-  const panelReads = new Set(['projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
+  const panelReads = new Set(['subscriptions:list', 'projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
     'headless:dispatch-status', 'headless:list-running-jobs',
     'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'git:status', 'git:diff', 'git:history'])

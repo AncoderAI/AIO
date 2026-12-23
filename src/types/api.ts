@@ -1282,7 +1282,24 @@ export interface LlmGatewayToken {
   value?: string
 }
 
+export interface SubscriptionUsage {
+  provider: string
+  /** One-based position within this provider's returned accounts. */
+  accountIndex?: number
+  limits: {
+    label: string
+    remaining?: number
+    total?: number
+    /** Percentage on a 0–100 scale. */
+    remainingPercent?: number
+    unit?: string
+    /** Unix epoch time in milliseconds. */
+    resetsAt?: number
+  }[]
+}
+
 export interface PrimeWorkApi {
+  subscriptions?: { list(): Promise<SubscriptionUsage[]> }
   grokBuild?: {
     status(): Promise<GrokBuildStatus>
     listModels?(): Promise<GrokBuildModel[]>
