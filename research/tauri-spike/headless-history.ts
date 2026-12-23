@@ -123,11 +123,15 @@ export function ompHeadlessConversationId(messages: TranscriptMessage[]): string
   return undefined
 }
 
+export function ompHistoryId(filePath: string): string {
+  return 'omp:' + createHash('sha256').update(filePath).digest('hex')
+}
+
 export function ompHeadlessSummary(projectId: string, session: SessionRecord): HeadlessSessionSummary {
   const lastUserInput = visibleHeadlessPrompt(session.lastUserInput ?? '').trim().slice(0, 512)
   const bot = isAioBotPrompt(session.title) || isAioBotPrompt(session.preview ?? '')
   return {
-    id: 'omp:' + createHash('sha256').update(session.filePath).digest('hex'),
+    id: ompHistoryId(session.filePath),
     projectId,
     cwd: session.projectPath,
     pluginId: 'omp',

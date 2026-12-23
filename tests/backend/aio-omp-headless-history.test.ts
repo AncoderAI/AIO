@@ -1,8 +1,157 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import { describe, expect, it } from 'vitest'
-import type { TranscriptMessage } from '../../src/types/api'
+import type { HeadlessSession, HeadlessSessionSummary, TranscriptMessage } from '../../src/types/api'
 import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscript, ompHeadlessTranscriptPage } from '../../research/tauri-spike/headless-history'
 
+function ompBucket(cwd: string, legacy = false): string {
+  const encoded = cwd.replace(/[:\\/]/g, '-')
+  return legacy ? encoded : `--${encoded.replace(/^-+|-+$/g, '')}--`
+}
+
+async function writeNativeSession(file: string, cwd: string, title: string, count = 1) {
+  await mkdir(dirname(file), { recursive: true })
+  const slot = JSON.stringify({ type: 'title', title })
+  const entries = [
+    { type: 'session', version: 3, id: 'native-id', cwd, timestamp: '2026-01-01T00:00:00.000Z' },
+    ...Array.from({ length: count }, (_, index) => ({
+      type: 'message', id: String(index), parentId: index ? String(index - 1) : null,
+      message: { role: index % 2 ? 'assistant' : 'user', content: [{ type: 'text', text: `message-${index}` }] },
+    })),
+  ]
+  await writeFile(file, `${slot.padEnd(255)}\n${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`)
+}
+
 describe('OMP headless history', () => {
+  it('scopes catalog I/O and opens listed sessions directly while supporting cold reads', async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'aio-omp-history-'))
+    const root = await realpath(temp)
+    const require = createRequire(import.meta.url)
+    const esbuild = require(require.resolve('esbuild', {
+      paths: [dirname(require.resolve('vite/package.json'))],
+    })) as { build(options: Record<string, unknown>): Promise<void> }
+    const service = join(root, 'workbench-service.cjs')
+    const trace = join(root, 'trace.log')
+    const preload = join(root, 'trace.cjs')
+    const home = join(root, 'home')
+    const sessions = join(home, '.omp', 'agent', 'sessions')
+    const project = join(root, 'repo-a')
+    const foreign = join(root, 'repo-b')
+    const deletedWorktree = join(root, 'repo-a.worktrees', 'omp-12345678')
+    const selected = join(sessions, ompBucket(project), '2026-01-01T00-00-00-000Z_aaaa.jsonl')
+    const legacy = join(sessions, ompBucket(deletedWorktree, true), '2026-01-01T00-00-00-000Z_bbbb.jsonl')
+    const other = join(sessions, ompBucket(foreign), '2026-01-01T00-00-00-000Z_cccc.jsonl')
+    const collision = join(dirname(selected), '2026-01-01T00-00-00-000Z_dddd.jsonl')
+    const updated = new Date('2026-01-03T00:00:00.000Z')
+    let child: ReturnType<typeof spawn> | undefined
+    try {
+      await Promise.all([
+        mkdir(project), mkdir(foreign),
+        writeNativeSession(selected, project, 'Selected title', 205),
+        writeNativeSession(legacy, deletedWorktree, '', 1000),
+        writeNativeSession(other, foreign, 'Foreign title'),
+        writeNativeSession(join(dirname(other), '2026-01-01T00-00-00-000Z_eeee.jsonl'), foreign, 'Unopened'),
+        writeNativeSession(collision, foreign, 'Foreign header in matching bucket'),
+        writeFile(trace, ''),
+        writeFile(preload, `
+          const fs = require('node:fs')
+          const promises = require('node:fs/promises')
+          const { isAbsolute, relative } = require('node:path')
+          function record(kind, path) {
+            if (typeof path !== 'string') return
+            const entry = relative(process.env.AIO_OMP_TEST_ROOT, path)
+            if (!entry.startsWith('..') && !isAbsolute(entry)) {
+              fs.appendFileSync(process.env.AIO_OMP_TEST_TRACE, JSON.stringify([kind, entry]) + '\\n')
+            }
+          }
+          const readdir = promises.readdir
+          promises.readdir = (path, ...args) => { record('list', path); return readdir(path, ...args) }
+          const stream = fs.createReadStream
+          fs.createReadStream = (path, ...args) => {
+            record(args[0]?.end < 32768 ? 'read' : 'unbounded', path)
+            return stream(path, ...args)
+          }
+        `),
+      ])
+      await utimes(selected, updated, updated)
+      await esbuild.build({
+        entryPoints: [resolve('research/tauri-spike/workbench-service.ts')], outfile: service,
+        bundle: true, external: ['node-pty', '@cursor/sdk', '@opentelemetry/api'],
+        platform: 'node', target: 'node24', format: 'cjs', logLevel: 'silent',
+        define: { AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.') },
+      })
+      const workbench = spawn(process.execPath, ['--require', preload, service, join(root, 'profile'), root, '--live-cli-ui'], {
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        env: { ...process.env, HOME: home, USERPROFILE: home, AIO_OMP_TEST_ROOT: sessions, AIO_OMP_TEST_TRACE: trace },
+      })
+      child = workbench
+      let stderr = ''
+      workbench.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk })
+      const lines = createInterface({ input: workbench.stdout, crlfDelay: Infinity, signal: AbortSignal.timeout(100_000) })[Symbol.asyncIterator]()
+      let sequence = 0
+      async function request<T>(channel: string, ...args: unknown[]): Promise<T> {
+        const id = ++sequence
+        workbench.stdin.write(`${JSON.stringify({ id, channel, args })}\n`)
+        for (;;) {
+          const line = await lines.next()
+          if (line.done) throw new Error(`Workbench exited while handling ${channel}\n${stderr}`)
+          const reply = JSON.parse(line.value) as { id?: number; result: T; error?: string }
+          if (reply.id !== id) continue
+          if (reply.error) throw new Error(reply.error)
+          return reply.result
+        }
+      }
+      const first = await request<{ id: string }>('projects:add-selected', project)
+      const second = await request<{ id: string }>('projects:add-selected', foreign)
+      const history = await request<HeadlessSessionSummary[]>('headless:list-sessions', first.id)
+      expect(history).toHaveLength(2)
+      const listed = history.find(({ resume }) => resume === selected)!
+      expect(listed).toMatchObject({ title: 'Selected title', updatedAt: updated.toISOString(), cwd: project })
+      expect(history.find(({ resume }) => resume === legacy)).toMatchObject({ cwd: deletedWorktree, title: 'message-0' })
+      const listing = await readFile(trace, 'utf8')
+      expect(listing).not.toContain(ompBucket(foreign))
+      expect(listing).not.toContain('unbounded')
+
+      await writeFile(trace, '')
+      const latest = await request<HeadlessSession>('headless:read-session', first.id, listed.id)
+      expect(latest.messages).toHaveLength(200)
+      expect(latest.olderCursor).toBe('5')
+      expect(latest.lastUserInput).toBe('message-204')
+      const older = await request<HeadlessSession>('headless:read-session', first.id, listed.id, latest.olderCursor)
+      expect(older.messages.map(({ text }) => text)).toEqual(Array.from({ length: 5 }, (_, index) => `message-${index}`))
+      const operations = (await readFile(trace, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+      expect(operations.length).toBeGreaterThan(0)
+      expect(operations.every(([kind, path]) => kind !== 'list' && join(sessions, path) === selected)).toBe(true)
+
+      const otherId = ompHeadlessSummary(second.id, {
+        id: 'native-id', harness: 'omp', filePath: other, projectPath: foreign, title: 'Foreign title',
+        createdAt: updated.toISOString(), updatedAt: updated.toISOString(), status: 'idle', depth: 0,
+      }).id
+      await writeFile(trace, '')
+      await expect(request('headless:read-session', second.id, otherId))
+        .resolves.toMatchObject({ projectId: second.id, resume: other, title: 'Foreign title', messages: [{ role: 'user', text: 'message-0' }] })
+      const cold = await readFile(trace, 'utf8')
+      expect(cold).not.toContain(ompBucket(project))
+      expect(cold.trim().split('\n').map((line) => JSON.parse(line))
+        .every(([kind, path]) => kind === 'list' || join(sessions, path) === other)).toBe(true)
+      await expect(request('headless:read-session', second.id, listed.id)).resolves.toBeNull()
+      await writeNativeSession(selected, foreign, 'Replaced with foreign session')
+      await expect(request('headless:read-session', first.id, listed.id)).resolves.toBeNull()
+    } finally {
+      if (child && child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit')
+        child.kill()
+        await exited
+      }
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 120_000)
+
   it('maps a native session to a stable history ID and the original resume token', () => {
     const session = {
       id: 'native-id',
@@ -76,7 +225,7 @@ describe('OMP headless history', () => {
   })
 
   it('continues within a single oversized native reply', () => {
-    const text = 'a'.repeat(8 * 1024 * 1024 + 512)
+    const text = 'a'.repeat(30 * 1024 * 1024 + 512)
     const transcript: TranscriptMessage[] = [{
       id: 'large', role: 'assistant', parts: [{ type: 'text', text }],
     }]

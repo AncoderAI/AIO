@@ -127,6 +127,22 @@ const readOmpSessionSummary: SessionMetadataReader = async (filePath, fileStat) 
   return { ...summaryFields, status: 'idle', updatedAt: fileStat.mtime.toISOString() }
 }
 
+// Legacy sessions may only have a prompt in the body. Keep this lookup inside
+// the catalog's bounded reader pool and never scan a whole transcript for a row.
+export const readOmpHistorySummary: SessionMetadataReader = async (filePath, fileStat) => {
+  const header = await readOmpSessionSummary(filePath, fileStat)
+  if (!fileStat || header.title !== 'Untitled session') return header
+  const limit = 32 * 1024
+  const chunks: Buffer[] = []
+  for await (const chunk of createReadStream(filePath, { end: limit - 1 })) chunks.push(chunk)
+  const lines = Buffer.concat(chunks).toString('utf8').split('\n')
+  if (fileStat.size > limit) lines.pop()
+  const state = ompMetadataParser.createAccumulator(filePath, fileStat)
+  for (const line of lines) ompMetadataParser.ingestLine(state, line)
+  const { title, lastUserInput } = ompMetadataParser.snapshot(state, filePath, header.updatedAt)
+  return { ...header, title, lastUserInput }
+}
+
 export const readOmpTranscript: TranscriptFileReader = createBranchSummaryTranscriptReader()
 
 /**
