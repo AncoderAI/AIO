@@ -10,7 +10,7 @@ export type CodingCliResourceLimits = Pick<AppSettings,
 const DEFAULT_LIMITS: CodingCliResourceLimits = {
   claudeMaxTurnOutputMiB: 256,
   claudeMaxConnections: 4,
-  codexMaxRuntimes: 6,
+  codexMaxRuntimes: 4,
   cliDiagnosticRetentionMiB: 1,
 }
 

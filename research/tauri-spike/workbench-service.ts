@@ -711,7 +711,7 @@ function validateSettingsPatch(current: AppSettings, raw: unknown): Partial<AppS
       if (!isRecord(value) || Object.values(value).some((item) => typeof item !== 'string')) throw new TypeError(`Invalid setting: ${key}`)
     } else if (typeof value !== typeof existing) throw new TypeError(`Invalid setting: ${key}`)
     const bounds: Partial<Record<keyof AppSettings, readonly [number, number]>> = {
-      claudeMaxTurnOutputMiB: [0, 1_024], claudeMaxConnections: [1, 32], codexMaxRuntimes: [1, 32],
+      claudeMaxTurnOutputMiB: [0, 1_024], claudeMaxConnections: [1, 32], codexMaxRuntimes: [1, 4],
       headlessMaxActiveJobs: [1, HEADLESS_MAX_CONCURRENCY], cliDiagnosticRetentionMiB: [1, 64], codingHistoryRetentionSessions: [20, 5_000],
     }
     const range = bounds[key as keyof AppSettings]

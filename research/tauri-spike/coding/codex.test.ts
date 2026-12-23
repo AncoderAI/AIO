@@ -368,6 +368,81 @@ describe('Codex app-server adapter', () => {
     await runner.close()
   })
 
+  it('keeps an idle app-server for two minutes by default', async () => {
+    const { cwd, executable } = await fixture()
+    const launches: unknown[] = []
+    const runner = createCodexRunner({ onLaunch: (launch) => { launches.push(launch) } })
+    const turn = {
+      executable, cwd, prompt: 'completed-only', nativeId: 'thread-existing',
+      signal: new AbortController().signal, onDelta: () => undefined,
+    }
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    try {
+      await runner.run(turn)
+      vi.advanceTimersByTime(119_999)
+      await runner.run(turn)
+      expect(launches).toEqual([{ agent: 'codex', cwd }])
+
+      vi.advanceTimersByTime(120_000)
+      await expect(runner.run(turn)).resolves.toMatchObject({ nativeId: turn.nativeId })
+      expect(launches).toEqual([{ agent: 'codex', cwd }, { agent: 'codex', cwd }])
+    } finally {
+      try { await runner.close() } finally { vi.useRealTimers() }
+    }
+  })
+
+  it('keeps the four most recently idle app-servers across workspaces by default while a turn is busy', async () => {
+    const { cwd, executable } = await fixture()
+    const other = await fixture()
+    const launches: unknown[] = []
+    const runner = createCodexRunner({ onLaunch: (launch) => { launches.push(launch) } })
+    const controller = new AbortController()
+    const turn = {
+      executable, cwd, prompt: 'completed-only', nativeId: 'busy',
+      signal: controller.signal, onDelta: () => undefined,
+    }
+    const [first, oldest, third, fourth, newest] = [
+      { ...turn, nativeId: 'first' },
+      { ...turn, cwd: other.cwd, nativeId: 'oldest' },
+      { ...turn, nativeId: 'third' },
+      { ...turn, cwd: other.cwd, nativeId: 'fourth' },
+      { ...turn, nativeId: 'newest' },
+    ]
+    const deltas: string[] = []
+    let busy: ReturnType<typeof runner.run> | undefined
+    let now = 0
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      await runner.run(turn)
+      busy = runner.run({ ...turn, prompt: 'steer', onDelta: (delta) => deltas.push(delta) })
+      void busy.catch(() => undefined)
+      await vi.waitFor(() => expect(deltas).toEqual(['before ']))
+
+      for (const idle of [first, oldest, third, fourth, first, newest]) {
+        vi.setSystemTime(++now)
+        await runner.run(idle)
+      }
+      expect(launches).toHaveLength(6)
+
+      for (const retained of [third, fourth, first, newest]) {
+        vi.setSystemTime(++now)
+        await runner.run(retained)
+        expect(launches).toHaveLength(6)
+      }
+
+      vi.setSystemTime(++now)
+      await runner.run(oldest)
+      expect(launches).toHaveLength(7)
+      expect(launches.at(-1)).toEqual({ agent: 'codex', cwd: other.cwd })
+      await expect(runner.run(turn)).rejects.toMatchObject({ code: 'invalid-input' })
+      expect(runner.taskSummaries().size).toBe(1)
+    } finally {
+      controller.abort()
+      await busy?.catch(() => undefined)
+      try { await runner.close() } finally { vi.useRealTimers() }
+    }
+  })
+
   it('detects a dead cached app-server and resumes without replaying the prior turn', async () => {
     const { cwd, executable } = await fixture()
     const runner = createCodexRunner({ idleMs: 60_000 })

@@ -90,7 +90,7 @@ export class SettingsService {
       onboardingCompleted: (value) => requireBoolean(value, 'onboardingCompleted'),
       claudeMaxTurnOutputMiB: (value) => requireInteger(value, 'claudeMaxTurnOutputMiB', 0, 1_024),
       claudeMaxConnections: (value) => requireInteger(value, 'claudeMaxConnections', 1, 32),
-      codexMaxRuntimes: (value) => requireInteger(value, 'codexMaxRuntimes', 1, 32),
+      codexMaxRuntimes: (value) => requireInteger(value, 'codexMaxRuntimes', 1, 4),
       headlessMaxActiveJobs: (value) => requireInteger(value, 'headlessMaxActiveJobs', 1, HEADLESS_MAX_CONCURRENCY),
       headlessAutoConcurrency: (value) => requireBoolean(value, 'headlessAutoConcurrency'),
       cliDiagnosticRetentionMiB: (value) => requireInteger(value, 'cliDiagnosticRetentionMiB', 1, 64),

@@ -48,7 +48,7 @@ describe('SettingsService.update', () => {
       ompApprovalMode: 'always-ask',
       claudeMaxTurnOutputMiB: 512,
       claudeMaxConnections: 8,
-      codexMaxRuntimes: 10,
+      codexMaxRuntimes: 3,
       headlessMaxActiveJobs: 10_000,
       headlessAutoConcurrency: false,
       cliDiagnosticRetentionMiB: 4,
@@ -63,7 +63,7 @@ describe('SettingsService.update', () => {
       telemetry: false, askUserEnabled: false, ompDisabledProviders: ['anthropic'],
       ompDisabledModels: ['anthropic/claude-sonnet-4'],
       activeHarness: 'omp', ompApprovalMode: 'always-ask',
-      claudeMaxTurnOutputMiB: 512, claudeMaxConnections: 8, codexMaxRuntimes: 10,
+      claudeMaxTurnOutputMiB: 512, claudeMaxConnections: 8, codexMaxRuntimes: 3,
       headlessMaxActiveJobs: 10_000, headlessAutoConcurrency: false, cliDiagnosticRetentionMiB: 4,
       codingHistoryRetentionSessions: 500,
     })
@@ -107,6 +107,7 @@ describe('SettingsService.update', () => {
     await expect(service.update({ claudeMaxTurnOutputMiB: 1_025 })).rejects.toThrow(/integer from 0 to 1024/)
     await expect(service.update({ claudeMaxConnections: 0 })).rejects.toThrow(/integer from 1 to 32/)
     await expect(service.update({ codexMaxRuntimes: 1.5 })).rejects.toThrow(/integer/)
+    await expect(service.update({ codexMaxRuntimes: 5 })).rejects.toThrow(/integer from 1 to 4/)
     await expect(service.update({ headlessMaxActiveJobs: 10_001 })).rejects.toThrow(/integer from 1 to 10000/)
     await expect(service.update({ headlessAutoConcurrency: 'yes' })).rejects.toThrow(/must be a boolean/)
     await expect(service.update({ cliDiagnosticRetentionMiB: 65 })).rejects.toThrow(/integer from 1 to 64/)

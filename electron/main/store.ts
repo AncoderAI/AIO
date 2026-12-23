@@ -160,7 +160,7 @@ export function defaultSettings(): AppSettings {
     onboardingCompleted: false,
     claudeMaxTurnOutputMiB: 256,
     claudeMaxConnections: 4,
-    codexMaxRuntimes: 6,
+    codexMaxRuntimes: 4,
     headlessMaxActiveJobs: HEADLESS_DEFAULT_CONCURRENCY,
     headlessAutoConcurrency: true,
     cliDiagnosticRetentionMiB: 1,
@@ -274,7 +274,7 @@ function parseSettings(value: unknown, legacyState = false): AppSettings {
     onboardingCompleted: typeof value.onboardingCompleted === 'boolean' ? value.onboardingCompleted : defaults.onboardingCompleted,
     claudeMaxTurnOutputMiB: boundedInteger(value.claudeMaxTurnOutputMiB, 0, 1_024, defaults.claudeMaxTurnOutputMiB),
     claudeMaxConnections: boundedInteger(value.claudeMaxConnections, 1, 32, defaults.claudeMaxConnections),
-    codexMaxRuntimes: boundedInteger(value.codexMaxRuntimes, 1, 32, defaults.codexMaxRuntimes),
+    codexMaxRuntimes: boundedInteger(value.codexMaxRuntimes, 1, 4, defaults.codexMaxRuntimes),
     headlessMaxActiveJobs: boundedInteger(value.headlessMaxActiveJobs, 1, HEADLESS_MAX_CONCURRENCY, defaults.headlessMaxActiveJobs),
     // Older profiles have no mode flag. A stored numeric cap was an explicit
     // fixed limit, so preserve that behavior across the adaptive-mode upgrade.

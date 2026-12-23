@@ -17,7 +17,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   onboardingCompleted: false,
   claudeMaxTurnOutputMiB: 256,
   claudeMaxConnections: 4,
-  codexMaxRuntimes: 6,
+  codexMaxRuntimes: 4,
   headlessMaxActiveJobs: HEADLESS_DEFAULT_CONCURRENCY,
   headlessAutoConcurrency: true,
   cliDiagnosticRetentionMiB: 1,

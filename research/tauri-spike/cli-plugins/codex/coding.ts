@@ -43,8 +43,8 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024
 const MAX_STDERR_BYTES = 8 * 1024
 const STARTUP_TIMEOUT_MS = 30_000
 const REQUEST_TIMEOUT_MS = 30_000
-const HOT_RUNTIME_IDLE_MS = 10 * 60_000
-const MAX_HOT_RUNTIMES = 6
+const HOT_RUNTIME_IDLE_MS = 2 * 60_000
+const MAX_HOT_RUNTIMES = 4
 
 export async function listCodexHeadlessModels(executable: string, cwd: string): Promise<CodexHeadlessModel[]> {
   await Promise.all([requireFile(executable), requireDirectory(cwd)])
@@ -119,12 +119,11 @@ export function createCodexRunner(options: {
   const sweep = async (): Promise<void> => {
     const now = Date.now()
     const configured = options.maxRuntimes
-    const maxRuntimes = (typeof configured === 'function' ? configured() : configured) ?? MAX_HOT_RUNTIMES
-    const idle = [...runtimes.values()].filter((runtime) => !runtime.busy && now - runtime.touchedAt >= idleMs)
-    await Promise.all(idle.map((runtime) => disposeRuntime(runtime.threadId)))
-    const overflow = [...runtimes.values()].filter((runtime) => !runtime.busy)
-      .sort((left, right) => left.touchedAt - right.touchedAt)
-      .slice(0, Math.max(0, runtimes.size - maxRuntimes))
+    const limit = typeof configured === 'function' ? configured() : configured
+    const maxIdle = Math.min(limit ?? MAX_HOT_RUNTIMES, MAX_HOT_RUNTIMES)
+    const idle = [...runtimes.values()].filter((runtime) => !runtime.busy)
+    const overflow = idle.filter((runtime, index) =>
+      index < idle.length - maxIdle || now - runtime.touchedAt >= idleMs)
     await Promise.all(overflow.map((runtime) => disposeRuntime(runtime.threadId)))
   }
 
@@ -144,7 +143,6 @@ export function createCodexRunner(options: {
       }
       if (runtime?.busy) throw new CodexAdapterError('invalid-input', 'A Codex turn is already running for this thread')
       if (runtime?.idleTimer) clearTimeout(runtime.idleTimer)
-      let retained = true
       if (!runtime) {
         await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)])
         const stderr = options.maxStderrBytes
@@ -166,12 +164,11 @@ export function createCodexRunner(options: {
       try {
         const receipt = await runtime.client.runTurn(turn, runtime.threadId)
         runtime.touchedAt = Date.now()
+        // Map insertion order tracks completion order, even within one millisecond.
+        runtimes.delete(runtime.threadId)
         runtimes.set(runtime.threadId, runtime)
-        scheduleExpiry(runtime)
-        await sweep()
         return receipt
       } catch (error) {
-        retained = false
         runtimes.delete(runtime.threadId)
         await runtime.client.dispose()
         throw normalizeError(error, turn)
@@ -179,7 +176,10 @@ export function createCodexRunner(options: {
         activeRuntimes.delete(runtime)
         runtime.busy = false
         runtime.taskSummary = undefined
-        if (!retained) runtimes.delete(runtime.threadId)
+        if (runtimes.get(runtime.threadId) === runtime) {
+          scheduleExpiry(runtime)
+          await sweep()
+        }
       }
     },
     async close() {
