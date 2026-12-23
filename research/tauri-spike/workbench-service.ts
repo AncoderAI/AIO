@@ -21,8 +21,11 @@ import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
 import { DesktopIdeService } from '../../electron/main/desktop-ides'
 import { SessionService } from '../../electron/main/sessions'
+import { createBucketedCatalogIo } from '../../electron/main/sessions/bucketed'
+import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
+import type { SessionMetadataReader } from '../../electron/main/sessions/metadata'
 import { PluginService } from '../../electron/main/plugins'
-import { createOmpSessionMetadataReader, ompSessionServiceOptions } from '../../electron/main/sessions/omp'
+import { createOmpSessionMetadataReader, ompSessionRoot, ompSessionServiceOptions, ompTimestampFromSessionName, readOmpHistorySummary } from '../../electron/main/sessions/omp'
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
 import { isPathWithin, isRecord, requireId, requireInteger, requireString, requireWebUrl } from '../../electron/main/validation'
@@ -37,7 +40,7 @@ import { AgentCliInstaller, canInstallAgentCli } from './cli-plugins/install-cli
 import { HeadlessService, parseCodexReasoningEffort } from './headless-service'
 import { HeadlessStartRequests } from './headless-start-requests'
 import { AdaptiveCapacityController, type CapacityRequest } from './adaptive-capacity'
-import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage } from './headless-history'
+import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage, ompHistoryId, visibleHeadlessPrompt } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
 import { authorizedCwd, resolveAuthorizedFolder } from './project-access'
@@ -76,6 +79,7 @@ interface ServiceContext {
   discovery: HarnessDiscoveryService
   initialDiscovery: Promise<void>
   sessions: SessionService
+  ompHistory: OmpHistoryIndex
   catalog: OmpModelCatalogService
   agents: AgentRpcManager
   git: GitService
@@ -568,15 +572,118 @@ async function projectHistoryScope(context: ServiceContext, value: unknown) {
     }
     return allowed
   }
-  return { projectId, ownsCwd }
+  return { projectId, ownsCwd, catalogRoots: [...roots.map(({ root }) => root), ...historyDirectories] }
+}
+
+type OmpHistoryScope = Awaited<ReturnType<typeof projectHistoryScope>>
+const MAX_OMP_HISTORY_FILES = 5_000
+
+function ompHistoryBucketMatcher(roots: readonly string[]) {
+  // OMP encodes the full cwd in its bucket name. Prefixes cover scoped
+  // descendants and removed worktrees, with the header deciding ownership.
+  const key = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value
+  const encoded = roots.map((root) => {
+    const legacy = key(root).replace(/[:\\/]/g, '-')
+    return { legacy, current: `--${legacy.replace(/^-+|-+$/g, '')}` }
+  })
+  const exact = new Set(encoded.flatMap(({ legacy, current }) => [legacy, `${current}--`]))
+  const include = (name: string) => {
+    const bucket = key(name)
+    return encoded.some(({ legacy, current }) => bucket === legacy || bucket.startsWith(`${legacy}-`)
+      || bucket.startsWith(`${current}-`)
+      || (bucket.length === 112 && current.startsWith(bucket.slice(0, -2))))
+  }
+  // A hyphen can encode either a separator or a literal hyphen. Reserve
+  // discovery capacity for exact roots ahead of ambiguous descendant buckets.
+  const rank = (name: string) => {
+    const timestamp = ompTimestampFromSessionName(name)
+    return exact.has(key(name.split('/')[0])) ? (timestamp ?? 0) + 1e15 : timestamp
+  }
+  return { include, rank }
+}
+
+class OmpHistoryIndex {
+  private readonly projects = new Map<string, {
+    roots: string
+    catalog: SessionMetadataCatalog
+    paths: Map<string, string>
+  }>()
+
+  constructor(
+    private readonly sessionRoot: string,
+    private readonly readHeader: SessionMetadataReader,
+  ) {}
+
+  private project(scope: OmpHistoryScope) {
+    const roots = JSON.stringify([...new Set(scope.catalogRoots)].sort())
+    let entry = this.projects.get(scope.projectId)
+    this.projects.delete(scope.projectId)
+    if (entry?.roots !== roots) {
+      const buckets = ompHistoryBucketMatcher(scope.catalogRoots)
+      entry = {
+        roots,
+        catalog: new SessionMetadataCatalog(() => this.sessionRoot, null, MAX_OMP_HISTORY_FILES, this.readHeader,
+          createBucketedCatalogIo(buckets.include), buckets.rank),
+        paths: new Map(),
+      }
+    }
+    this.projects.set(scope.projectId, entry)
+    if (this.projects.size > 8) {
+      const oldest = this.projects.keys().next()
+      if (!oldest.done) this.projects.delete(oldest.value)
+    }
+    return entry
+  }
+
+  async list(context: ServiceContext, scope: OmpHistoryScope) {
+    const entry = this.project(scope)
+    const archived = new Set(context.store.getArchivedSessions().map((path) => resolve(path)))
+    const records = await entry.catalog.all()
+    const summaries = await Promise.all(records.map(async (record) => {
+      if (archived.has(resolve(record.filePath)) || record.depth !== 0 || !record.projectPath
+        || !await scope.ownsCwd(record.projectPath)) return null
+      return ompHeadlessSummary(scope.projectId, { ...record, harness: 'omp' })
+    }))
+    const visible = summaries.filter((summary) => summary !== null)
+    entry.paths = new Map()
+    for (const summary of visible) if (summary.resume) entry.paths.set(summary.id, summary.resume)
+    return visible
+  }
+
+  async selected(context: ServiceContext, scope: OmpHistoryScope, id: string) {
+    const entry = this.project(scope)
+    let path = entry.paths.get(id)
+    if (!path) {
+      // Restored tabs have only a path digest. Resolve it from directory names
+      // before touching any file contents, then reauthorize the selected file.
+      const io = createBucketedCatalogIo(ompHistoryBucketMatcher(scope.catalogRoots).include)
+      const root = await realpath(this.sessionRoot).catch(() => undefined)
+      if (!root) return null
+      const candidates = await io.readDirectory(root).catch(() => [])
+      const paths = new Map<string, string>()
+      for (const candidate of candidates) {
+        if (!candidate.isFile?.()) continue
+        const file = join(root, candidate.name)
+        const digest = ompHistoryId(file)
+        if (paths.size < MAX_OMP_HISTORY_FILES) paths.set(digest, file)
+        if (digest === id) path = file
+      }
+      if (path && !paths.has(id)) paths.set(id, path)
+      entry.paths = paths
+    }
+    if (!path) return null
+    const safePath = await context.sessions.requireSessionPath(path).catch(() => undefined)
+    if (safePath !== path || context.store.getArchivedSessions().some((archived) => resolve(archived) === resolve(path))) return null
+    const record = await stat(path).then((info) => info.isFile() ? this.readHeader(path, info) : undefined).catch(() => undefined)
+    if (record?.depth !== 0 || !record.projectPath || !await scope.ownsCwd(record.projectPath)) return null
+    return ompHeadlessSummary(scope.projectId, { ...record, harness: 'omp' })
+  }
 }
 
 async function listOmpHeadlessHistory(context: ServiceContext, scope: Awaited<ReturnType<typeof projectHistoryScope>>) {
   if (context.smoke && !context.liveCli) return []
   context.startSessionChanges()
-  const sessions = (await context.sessions.list()).filter((session) => session.depth === 0 && session.harness === 'omp')
-  const allowed = await Promise.all(sessions.map((session) => scope.ownsCwd(session.projectPath)))
-  const summaries = sessions.flatMap((session, index) => allowed[index] ? [ompHeadlessSummary(scope.projectId, session)] : [])
+  const summaries = await context.ompHistory.list(context, scope)
   return Promise.all(summaries.map((summary) => restoreIndexedBotSession(context.botConversations, summary)))
 }
 
@@ -905,13 +1012,27 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         if (!session?.resume) return session
         return restoreIndexedBotSession(context.botConversations, session)
       }
-      if (!id.startsWith('omp:')) return null
-      const summary = (await listOmpHeadlessHistory(context, scope)).find((session) => session.id === id)
+      if (!/^omp:[0-9a-f]{64}$/.test(id) || (context.smoke && !context.liveCli)) return null
+      context.startSessionChanges()
+      const summary = await context.ompHistory.selected(context, scope, id)
       if (!summary?.resume) return null
       const transcript = await context.sessions.read(summary.resume)
       const botConversationId = ompHeadlessConversationId(transcript)
-      return restoreIndexedBotSession(context.botConversations,
-        { ...summary, ...(botConversationId ? { botConversationId } : {}), ...ompHeadlessTranscriptPage(transcript, before) })
+      const firstUser = summary.title === 'Untitled session' ? transcript.find((message) => message.role === 'user') : undefined
+      const fallbackTitle = firstUser && visibleHeadlessPrompt(firstUser.parts
+        .flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')).trim().replace(/\s+/g, ' ').slice(0, 100)
+      let userIndex = transcript.length - 1
+      while (userIndex >= 0 && transcript[userIndex].role !== 'user') userIndex--
+      const latestUserMessage = transcript[userIndex]
+      const lastUserInput = latestUserMessage && visibleHeadlessPrompt(latestUserMessage.parts
+        .flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')).trim().slice(0, 512)
+      return restoreIndexedBotSession(context.botConversations, {
+        ...summary,
+        ...(fallbackTitle ? { title: fallbackTitle } : {}),
+        ...(botConversationId ? { role: 'bot' as const, botConversationId } : {}),
+        ...(lastUserInput ? { lastUserInput } : {}),
+        ...ompHeadlessTranscriptPage(transcript, before),
+      })
     }
     case 'headless:list-bot-results': {
       const projectId = requireId(first, 'project id')
@@ -1437,7 +1558,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   const executable = () => discovery.executable('omp')
   const metadataPool = createOmpMetadataPool(createOmpSessionMetadataReader())
   const ompMetadata = createOmpMetadataCache(resolve(appDataPath, 'omp-metadata-v1.json'), metadataPool.read)
-  const sessions = new SessionService(store, null, undefined, { ...ompSessionServiceOptions(), metadataReader: ompMetadata.read })
+  const sessionRoot = ompSessionRoot()
+  const ompSessions = ompSessionServiceOptions(sessionRoot)
+  const sessions = new SessionService(store, null, undefined, { ...ompSessions, metadataReader: ompMetadata.read })
+  const ompHistory = new OmpHistoryIndex(sessionRoot, readOmpHistorySummary)
   const catalog = new OmpModelCatalogService(executable)
   const launchLedger = new CodingCliLaunchLedger(resolve(appDataPath, 'coding-cli-launches.sqlite3'))
   const recordCodingLaunch: CodingCliLaunchObserver = async ({ agent, cwd }) => {
@@ -1797,7 +1921,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }, 5_000)
   disposalTimer.unref()
   let sessionChangesStarted = false
-  context = { store, discovery, initialDiscovery, sessions, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
+  context = { store, discovery, initialDiscovery, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
   ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => {
