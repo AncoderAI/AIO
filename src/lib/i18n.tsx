@@ -5,6 +5,18 @@ type Message = string | { one: string; other: string }
 type MessageValues = Record<string, string | number>
 
 const englishCatalog = {
+  'subscriptions.title': 'Subscription balances',
+  'subscriptions.cursorDashboard': 'Open Cursor dashboard',
+  'subscriptions.refresh': 'Refresh',
+  'subscriptions.loading': 'Loading subscription balances…',
+  'subscriptions.noData': 'No data available',
+  'subscriptions.unknown': 'Unknown',
+  'subscriptions.remaining': 'Remaining',
+  'subscriptions.resets': 'Resets: {time}',
+  'subscriptions.account': 'Account {index}',
+  'subscriptions.updated': 'Last updated: {time}',
+  'subscriptions.failed': 'Could not load subscription balances. Try refreshing.',
+  'subscriptions.refreshFailed': 'Refresh failed. Showing previously loaded balances; they may be out of date.',
   'common.reload': 'Reload AIO',
   'nav.projects': 'Projects',
   'nav.activity': 'Activity',
@@ -1430,6 +1442,18 @@ export type MessageKey = keyof typeof englishCatalog
 export type ResolvedLocale = 'en' | 'zh-CN'
 
 const simplifiedChineseCatalog: Partial<Record<MessageKey, Message>> = {
+  'subscriptions.title': '订阅余额',
+  'subscriptions.cursorDashboard': '打开 Cursor 用量页面',
+  'subscriptions.refresh': '刷新',
+  'subscriptions.loading': '正在加载订阅余额…',
+  'subscriptions.noData': '暂无数据',
+  'subscriptions.unknown': '未知',
+  'subscriptions.remaining': '剩余额度',
+  'subscriptions.resets': '重置时间：{time}',
+  'subscriptions.account': '账号 {index}',
+  'subscriptions.updated': '上次更新：{time}',
+  'subscriptions.failed': '无法加载订阅余额，请尝试刷新。',
+  'subscriptions.refreshFailed': '刷新失败，当前显示上次加载的余额，数据可能已过期。',
   'common.reload': '重新加载 AIO',
   'nav.projects': '项目',
   'nav.activity': '动态',
