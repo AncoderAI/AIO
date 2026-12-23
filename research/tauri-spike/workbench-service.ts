@@ -69,12 +69,17 @@ import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 import { systemProxyEnvironment } from './system-proxy'
 import type { UsageQuery } from '../../src/types/usage'
-import { queryUsage } from './usage'
+import { createUsageWorker } from './usage-worker-client'
 import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService } from './gateway-service'
 import { GatewayAgentConfig } from './gateway-agent-config'
 import { autoStartGateway } from './gateway-autostart'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { gatewayDispatchModels } from '../../src/lib/gateway-agent-routes'
+
+declare const AIO_USAGE_WORKER_ENTRY: string
+const usageWorker = createUsageWorker(
+  typeof AIO_USAGE_WORKER_ENTRY === 'undefined' ? process.argv[1] : join(__dirname, AIO_USAGE_WORKER_ENTRY),
+)
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -1373,7 +1378,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'sessions:read':
       context.startSessionChanges()
       return context.sessions.read(first)
-    case 'usage:query': return queryUsage(first as UsageQuery | undefined)
+    case 'usage:query': return usageWorker.query(first as UsageQuery | undefined)
     case 'gateway:status': return context.gateway.status()
     case 'gateway:config': return context.gateway.config()
     case 'gateway:save-config': return context.gateway.saveConfig(first)
@@ -2360,6 +2365,7 @@ After context compaction or a restart, use task-list --json to find your existin
     return completed
   }
   context.shuttingDown = true
+  usageWorker.close()
   const admittedWrites = Promise.all([queue, context.stopWorktreeRetry()])
   context.worktreeAutomation.closeAdmission()
   context.headlessStarts.close()
@@ -2426,7 +2432,10 @@ After context compaction or a restart, use task-list --json to find your existin
   if (!writesFinished || !closed || results.includes(false)) throw new Error('Shutdown ended with incomplete persistence')
 }
 
-void main().then(
+// Source runs and single-entry test builds have no separate sidecar file.
+if (typeof AIO_USAGE_WORKER_ENTRY === 'undefined' && process.send && process.argv[4] === '--usage-worker') {
+  void import('./usage-worker')
+} else void main().then(
   () => process.exit(0),
   (error) => { diagnostic(`[workbench-service] ${errorMessage(error)}`); process.exit(1) },
 )

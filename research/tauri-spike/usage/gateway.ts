@@ -1,7 +1,7 @@
 ﻿import { channel } from 'node:diagnostics_channel'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { UsageApp, UsageMeasurement } from '../../../src/types/usage'
-import { recordUsage } from './capture'
+import { recordUsage, usageLabel } from './capture'
 
 const jsonLimit = 1024 * 1024
 const eventLimit = 128 * 1024
@@ -25,8 +25,12 @@ function identify(request: IncomingMessage): UsageApp | undefined {
   return matches.size === 1 ? [...matches][0] : undefined
 }
 
-function label(value: unknown) {
-  return typeof value === 'string' && /^[\w.:/@+-]{1,256}$/.test(value) && !/^sk-/i.test(value) ? value : undefined
+const diagnostics = channel('aio.gateway.usage')
+const observerLimit = 64
+const writeLimit = 512
+
+function report(reason: 'observer-limit' | 'write-limit' | 'write-failed') {
+  diagnostics.publish({ reason })
 }
 
 // Keep only metadata between SSE frames. OpenAI input totals include cache,
@@ -63,10 +67,10 @@ class ResponseUsage {
     if (this.path === '/v1/responses' && event.type === 'response.completed' && body.status === 'completed') this.complete = true
     if (!this.stream) this.complete = !body.status || body.status === 'completed'
     if (this.path === '/v1/responses' && this.stream && event.type !== 'response.completed') return
-    const id = label(body.id)
+    const id = usageLabel(body.id)
     if (id && this.id && id !== this.id) throw new Error('Ambiguous response')
     this.id ??= id
-    this.model ??= label(body.model)
+    this.model ??= usageLabel(body.model, true)
     const usage = body.usage
     if (!usage) return
     const details = usage.input_tokens_details ?? usage.prompt_tokens_details
@@ -131,14 +135,30 @@ export function observeGateway(profile: string) {
   const requests = channel('http.server.request.start')
   const recent = new Set<string>()
   let active = 0
-  let writing = 0
+  // Keep only measurements in the backlog. A single writer preserves JSONL order.
+  const pending = new Map<string, UsageMeasurement>()
+  async function drain() {
+    for (const [key, row] of pending) {
+      try {
+        await recordUsage(profile, row)
+        if (recent.size >= 2048) recent.delete(recent.values().next().value!)
+        recent.add(key)
+      } catch {
+        report('write-failed')
+      } finally {
+        pending.delete(key)
+      }
+    }
+  }
+
   function observe(value: unknown) {
     try {
       const { request, response } = value as { request: IncomingMessage; response: ServerResponse }
       const path = request.url?.split('?', 1)[0]
-      if (active >= 16 || request.method !== 'POST' || !path || !['/v1/messages', '/v1/chat/completions', '/v1/responses'].includes(path)) return
+      if (request.method !== 'POST' || !path || !['/v1/messages', '/v1/chat/completions', '/v1/responses'].includes(path)) return
       const app = identify(request)
       if (!app) return
+      if (active >= observerLimit) return report('observer-limit')
       let parser: ResponseUsage | undefined
       let disabled = false
       response.once('close', () => {
@@ -179,15 +199,14 @@ export function observeGateway(profile: string) {
       }
       response.once('finish', () => {
         try {
-          if (disabled || request.aborted || writing >= 16) return
+          if (disabled || request.aborted) return
           const row = parser?.finish(app)
           if (!row) return
           const key = `${app}:${row.id}`
-          if (recent.has(key)) return
-          if (recent.size >= 2048) recent.delete(recent.values().next().value!)
-          recent.add(key)
-          writing++
-          void recordUsage(profile, row).catch(() => recent.delete(key)).finally(() => { writing-- })
+          if (recent.has(key) || pending.has(key)) return
+          if (pending.size >= writeLimit) return report('write-limit')
+          pending.set(key, row)
+          if (pending.size === 1) void drain()
         } catch { /* Metering is optional. */ }
       })
     } catch { /* Exceptions in diagnostics subscribers can terminate Node. */ }

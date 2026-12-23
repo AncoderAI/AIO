@@ -1,7 +1,7 @@
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { createUsageQuery, recordUsage } from '../../research/tauri-spike/usage'
 
@@ -99,7 +99,47 @@ it('reserves exact IDs before one-to-one late gateway matches and degrades witho
   expect((await createUsageQuery({}, home, () => now, profile)()).overview).toEqual(result.overview)
 })
 
-it('imports independent Grok turns, settles for a minute and suppresses whole turns on takeover', async () => {
+it('keeps matched costs under the gateway identity and recalculates estimates on refresh', async () => {
+  const model = 'gpt-6.3-astra'
+  const query = () => createUsageQuery({}, home, () => now, home)
+  await file(
+    join(home, '.codex', 'sessions'),
+    'a.jsonl',
+    lines(
+      { type: 'session_meta', payload: { id: 's', model_provider: 'openai' } },
+      { type: 'turn_context', payload: { model } },
+      { ...event(tokens(10, 3, 2)), requestId: 'exact', costUSD: 0.02 },
+      event(tokens(20, 6, 4)),
+    ),
+  )
+  await recordUsage(home, { ...proxy, model, id: 'exact', inputTokens: 50 })
+  await recordUsage(home, { ...proxy, model, id: 'similar' })
+  const result = await query()({ provider: 'proxy' })
+  const estimated = (7 * 8 + 2 * 40 + 3 * 0.4) / 1e6
+  expect(result.requests.items).toMatchObject([
+    { source: 'gateway', requestId: 'exact', inputTokens: 50, costUsd: 0.02, costSource: 'original' },
+    { source: 'gateway', requestId: 'similar', costUsd: estimated, costSource: 'estimated' },
+  ])
+  for (const summary of [result.overview, result.providers[0], result.models[0], result.trend[0]]) {
+    expect(summary).toMatchObject({ requests: 2, costUsd: 0.02 + estimated, estimatedRequests: 1, unpricedRequests: 0 })
+  }
+  expect((await query()()).overview).toEqual(result.overview)
+  // A clean v2 cache has hidden rows but no links to their gateway winners.
+  const db = new DatabaseSync(join(home, 'usage', 'usage-v1.sqlite3'))
+  try {
+    db.exec('DROP INDEX matched_gateway; ALTER TABLE hidden DROP COLUMN gateway; PRAGMA user_version=2')
+  } finally {
+    db.close()
+  }
+  expect((await query()()).overview).toEqual(result.overview)
+  const cost = { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 }
+  await file(join(home, '.pi', 'agent'), 'models.json', JSON.stringify({ providers: { proxy: { models: [{ id: model, cost }] } } }))
+  expect((await query()()).requests.items.map((r) => r.costUsd)).toEqual([0.02, 12 / 1e6])
+  await recordUsage(home, { ...proxy, model, id: 'exact', inputTokens: 50, costUsd: 0 })
+  expect((await query()()).requests.items[0]).toMatchObject({ costUsd: 0, costSource: 'original' })
+})
+
+it('imports independent Grok turns, settles for a minute and limits takeover to the same model', async () => {
   let time = now
   const query = createUsageQuery({}, home, () => time, home)
   const counters = { inputTokens: 10, outputTokens: 5, cachedReadTokens: 4, reasoningTokens: 2, costUsdTicks: 10000000 }
@@ -118,9 +158,14 @@ it('imports independent Grok turns, settles for a minute and suppresses whole tu
   expect(result.requests.items.at(-1)).toMatchObject({ source: 'session', app: 'grok-build', model: 'unknown', costIsPartial: true })
   time += 60000
   expect((await query()).overview.requests).toBe(6)
-  await recordUsage(home, { ...proxy, app: 'grok-build', model: 'different' })
+  await recordUsage(home, { ...proxy, app: 'grok-build', model: 'different', id: 'first' })
+  expect((await query({ refresh: true })).overview.requests).toBe(7)
+  await recordUsage(home, { ...proxy, app: 'grok-build', model: 'a' })
   await recordUsage(home, { ...proxy, app: 'grok-build', source: 'grok-sdk', id: 'sdk', timestamp: now - 2 * hour })
-  expect((await query({ refresh: true })).requests.items.map((r) => r.source)).toEqual(['gateway', 'session', 'grok-sdk'])
+  const rows = (await query({ refresh: true })).requests.items
+  expect(rows.filter((r) => r.source === 'session').map((r) => r.model)).toEqual(['unknown', 'b', 'b', 'unknown'])
+  expect(rows.filter((r) => r.source === 'gateway')).toHaveLength(2)
+  expect(rows.at(-1)?.source).toBe('grok-sdk')
 })
 it('prices GPT-6.3 Astra only for OpenAI Codex logs and respects recorded and configured costs', async () => {
   const model = 'gpt-6.3-astra'

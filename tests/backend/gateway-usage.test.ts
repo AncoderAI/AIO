@@ -1,11 +1,12 @@
-﻿import { mkdtemp, readFile, rm } from 'node:fs/promises'
+﻿import { channel } from 'node:diagnostics_channel'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { build } from 'esbuild'
 import { expect, it } from 'vitest'
-import { measurementFile } from '../../research/tauri-spike/usage/capture'
+import { measurementFile, parseMeasurement, recordUsage } from '../../research/tauri-spike/usage/capture'
 import { observeGateway } from '../../research/tauri-spike/usage/gateway'
 
 it('meters only completed local HTTP responses and preserves bytes, callbacks and backpressure', async () => {
@@ -42,12 +43,29 @@ it('meters only completed local HTTP responses and preserves bytes, callbacks an
       usage: { prompt_tokens: 20, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 5, cache_write_tokens: 2 } },
     })
     body = chat('json')
+    // Force a filesystem error, then retry the same response ID.
+    const diagnostics = channel('aio.gateway.usage')
+    const events: unknown[] = []
+    const collect = (event: unknown) => events.push(event)
+    diagnostics.subscribe(collect)
+    try {
+      await writeFile(join(profile, 'usage'), '')
+      await send()
+      await expect.poll(() => events).toEqual([{ reason: 'write-failed' }])
+      await rm(join(profile, 'usage'))
+    } finally {
+      diagnostics.unsubscribe(collect)
+    }
     await send()
     await send()
-    expect(callbacks).toBe(4)
+    expect(callbacks).toBe(6)
     body = chat('unknown')
     await send('chat/completions', 'OpenAI/JS')
     await send('chat/completions', 'pi/1', { 'x-aio-agent': 'omp' })
+    body = chat('person@example.org')
+    await send()
+    body = chat('unsafe').replace('m1', 'vendor/sk-proj-private123')
+    await send()
     body = '{"id":"no-usage","model":"m1"}'
     await send()
     body = 'invalid JSON'
@@ -147,3 +165,67 @@ it.runIf(process.env.AIO_LIVE_GATEWAY_TEST)('preloads the observer in the SDK ch
     await rm(profile, { recursive: true, force: true })
   }
 }, 20000)
+
+it('filters sensitive SDK metadata on write and replay and accepts model versions', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'gateway-labels-'))
+  const row = {
+    source: 'grok-sdk', app: 'grok-build', id: 'msg_123', provider: 'xai', timestamp: Date.now(),
+    model: 'vendor/claude-3.5@20241022', inputTokens: 1, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0,
+  } as const
+  try {
+    for (const field of ['id', 'model', 'provider']) {
+      for (const value of ['me+tag@example.com', 'vendor/SK-ant-private123', 'ghp_private123', 'api_key=private']) {
+        const invalid = { ...row, [field]: value }
+        expect(parseMeasurement(JSON.stringify(invalid))).toBeUndefined()
+        await expect(recordUsage(profile, invalid)).rejects.toThrow('Invalid usage measurement')
+      }
+    }
+    const models = [row.model, 'openai/gpt-4.1:free', 'xai-grok-4', '@cf/meta/llama-3.1+fast']
+    for (const model of models) await recordUsage(profile, { ...row, model })
+    const lines = (await readFile(measurementFile(profile), 'utf8')).trim().split('\n')
+    expect(lines.map(line => parseMeasurement(line)?.model)).toEqual(models)
+  } finally {
+    await rm(profile, { recursive: true, force: true })
+  }
+})
+
+it('meters simultaneous HTTP completions and reports overflow without response data', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'gateway-burst-'))
+  const diagnostics = channel('aio.gateway.usage')
+  const events: unknown[] = []
+  const collect = (event: unknown) => events.push(event)
+  diagnostics.subscribe(collect)
+  const unsubscribe = observeGateway(profile)
+  const pending: (() => void)[] = []
+  const server = createServer((req, res) => {
+    req.resume()
+    const id = 'private-' + pending.length
+    res.writeHead(200, { 'content-type': 'application/json' })
+    pending.push(() => res.end(JSON.stringify({
+      id, model: 'vendor/model@20241022', usage: { prompt_tokens: 2, completion_tokens: 1 },
+    })))
+    if (pending.length === 72) for (const finish of pending) finish()
+  })
+  try {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing port')
+    await Promise.all(Array.from({ length: 72 }, async () => {
+      const response = await fetch('http://127.0.0.1:' + address.port + '/v1/chat/completions', {
+        method: 'POST', headers: { 'user-agent': 'pi/1' },
+      })
+      expect(await response.json()).toMatchObject({ model: 'vendor/model@20241022' })
+    }))
+    expect(events).toEqual(Array(8).fill({ reason: 'observer-limit' }))
+    await expect.poll(async () => {
+      const lines = (await readFile(measurementFile(profile), 'utf8')).trim().split('\n')
+      return new Set(lines.map(line => JSON.parse(line).id)).size
+    }).toBe(64)
+  } finally {
+    unsubscribe()
+    diagnostics.unsubscribe(collect)
+    server.close()
+    server.closeAllConnections()
+    await rm(profile, { recursive: true, force: true })
+  }
+})

@@ -14,7 +14,7 @@ function open(file: string) {
  PRAGMA mmap_size=0;
  PRAGMA synchronous=NORMAL;`)
     const version = Number(db.prepare('PRAGMA user_version').get()?.user_version)
-    if (version > 2) throw new Error('Unsupported usage database version')
+    if (version > 3) throw new Error('Unsupported usage database version')
     if (version < 2) {
       // v1 was a disposable snapshot. Rebuild it from the authoritative logs.
       db.exec(`BEGIN IMMEDIATE;
@@ -43,6 +43,15 @@ function open(file: string) {
  ORDER BY tokens DESC,priced DESC,rowid DESC LIMIT 1;
  END;
  PRAGMA user_version=2;
+ COMMIT;`)
+    }
+    if (version < 3) {
+      // Reconcile existing winners without reimporting logs or invalidating cursors.
+      db.exec(`BEGIN IMMEDIATE;
+ ALTER TABLE hidden ADD COLUMN gateway INTEGER;
+ CREATE UNIQUE INDEX matched_gateway ON hidden(gateway) WHERE gateway IS NOT NULL;
+ INSERT OR IGNORE INTO dirty VALUES(1);
+ PRAGMA user_version=3;
  COMMIT;`)
     }
     return db

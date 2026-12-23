@@ -6,12 +6,21 @@ export function measurementFile(profile: string) {
   return join(profile, 'usage', 'measurements.jsonl')
 }
 
+// Allow scoped model names and version suffixes, but never mailbox domains.
+const credential = /(?:^|[.:/@+_-])(?:(?:sk|rk|gsk)[-_]|xai-(?!grok(?:[-.:/]|$))|gh[pousr]_|github_pat_|glpat-|AIza|AKIA|ASIA[A-Z0-9]{16}|xox[baprs]-|hf_|bearer[-_:]|(?:api[-_]?key|access[-_]?token|token|secret)[-_:]|eyJ[\w-]+\.)/i
+
+export function usageLabel(value: unknown, model = false) {
+  if (typeof value !== 'string' || !/^[\w.:/@+-]{1,512}$/.test(value) || credential.test(value)) return
+  if (value.includes('@') && (!model || !/^(?:@[\w.-]+\/)?[\w.:/+-]+(?:@(?:v?\d+(?:[.-]\d+)*|latest|stable|preview))?$/.test(value))) return
+  return value
+}
+
 // Whitelist metadata even when the caller passes a richer SDK response.
 function normalize(value: UsageMeasurement): UsageMeasurement | undefined {
   if (!value || !['gateway', 'grok-sdk'].includes(value.source) || !['codex', 'claude', 'omp', 'pi', 'grok-build'].includes(value.app) || (value.source === 'grok-sdk' && value.app !== 'grok-build'))
     return
   const { id, timestamp, app, provider, model, source, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsd } = value
-  if (![id, provider, model].every((s) => typeof s === 'string' && s.trim().length && s.length <= 512)) return
+  if (!usageLabel(id) || !usageLabel(provider) || !usageLabel(model, true)) return
   if (!Number.isSafeInteger(timestamp) || timestamp <= 0) return
   const counts = [inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens]
   if (!counts.every((n) => Number.isSafeInteger(n) && n >= 0) || !counts.some(Boolean)) return

@@ -1,9 +1,12 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { load } from 'js-yaml'
 import { GatewayAgentConfig, type GatewayAgentConnection } from '../../research/tauri-spike/gateway-agent-config'
+import { measurementFile } from '../../research/tauri-spike/usage/capture'
+import { observeGateway } from '../../research/tauri-spike/usage/gateway'
 import type { LlmGatewayConfig, LlmGatewayStatus } from '../../src/types/api'
 
 const directories: string[] = []
@@ -50,6 +53,85 @@ afterEach(async () => {
 })
 
 describe('gateway agent configuration', () => {
+  describe.each(['omp', 'pi'] as const)('%s gateway headers', (agent) => {
+    async function setup() {
+      const { home, appData } = await tempSetup()
+      const dir = join(home, `.${agent}`, 'agent')
+      await mkdir(dir, { recursive: true })
+      const path = join(dir, agent === 'omp' ? 'models.yml' : 'models.json')
+      const current = connection()
+      const gateway = new GatewayAgentConfig({ home, appDataPath: appData, env: {}, connection: async () => current })
+      const providers = async () => {
+        const text = await readFile(path, 'utf8')
+        return (agent === 'omp' ? load(text) : JSON.parse(text)).providers
+      }
+      return { path, current, gateway, providers, appData }
+    }
+
+    it('attributes a new provider with a generic SDK user agent to the correct app', async () => {
+      const { current, gateway, providers, appData } = await setup()
+      const stop = observeGateway(appData)
+      const server = createServer((req, res) => {
+        req.resume()
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ id: 'response', model: 'fast', usage: { prompt_tokens: 2, completion_tokens: 1 } }))
+      })
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject)
+          server.listen(0, '127.0.0.1', resolve)
+        })
+        const address = server.address()
+        if (!address || typeof address === 'string') throw new Error('Missing gateway port')
+        current.status.url = `http://127.0.0.1:${address.port}`
+        await gateway.apply(agent, 'fast')
+        const { magpie } = await providers()
+        expect(magpie.headers).toEqual({ 'x-aio-agent': agent })
+        const response = await fetch(`${magpie.baseUrl}/chat/completions`, {
+          method: 'POST', headers: { 'user-agent': 'OpenAI/JS', ...magpie.headers },
+        })
+        await response.text()
+        await expect.poll(async () => JSON.parse(await readFile(measurementFile(appData), 'utf8')).app).toBe(agent)
+      } finally {
+        stop()
+        server.close()
+      }
+    })
+
+    it('preserves unrelated headers and providers through apply, refresh and restore', async () => {
+      const { path, current, gateway, providers } = await setup()
+      const other = { baseUrl: 'https://example.test/v1', headers: { Authorization: 'fixture' } }
+      const magpie = {
+        baseUrl: `${current.status.url}/v1`,
+        headers: { 'X-Custom': 'keep', 'X-AIO-Agent': 'stale' },
+        models: [{ id: 'fast', headers: { 'x-model': 'keep', 'X-Aio-Agent': 'stale' } }],
+      }
+      await writeFile(path, JSON.stringify({ providers: { magpie, other } }))
+      await gateway.apply(agent, 'fast')
+      current.status.url = 'http://127.0.0.1:5678'
+      await gateway.refresh()
+      const updated = await providers()
+      expect(updated.other).toEqual(other)
+      expect(updated.magpie.baseUrl).toBe(`${current.status.url}/v1`)
+      expect(updated.magpie.headers).toEqual({ 'X-Custom': 'keep', 'x-aio-agent': agent })
+      expect(updated.magpie.models[0].headers).toEqual({ 'x-model': 'keep' })
+      await gateway.restore(agent)
+      expect(await providers()).toEqual({ magpie, other })
+    })
+
+    it('refuses to transfer credentials to a different endpoint', async () => {
+      const { path, current, gateway } = await setup()
+      const original = JSON.stringify({ providers: { magpie: {
+        baseUrl: 'https://example.test/v1', headers: { Authorization: 'private' },
+      } } })
+      await writeFile(path, original)
+      await expect(gateway.apply(agent, 'fast')).rejects.toThrow('another endpoint')
+      current.status.url = 'http://127.0.0.1:3425@example.test'
+      await expect(gateway.apply(agent, 'fast')).rejects.toThrow('local gateway address')
+      expect(await readFile(path, 'utf8')).toBe(original)
+    })
+  })
+
   it('keeps both Agent routes when selections are submitted concurrently', async () => {
     const { home, appData } = await tempSetup()
     const gateway = service(home, appData)

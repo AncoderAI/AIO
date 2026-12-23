@@ -36,6 +36,7 @@ await stageGatewaySdk()
 await esbuild.build({
   entryPoints: {
     'workbench-service': local('workbench-service.ts'),
+    'usage-worker': local('usage-worker.ts'),
     'gateway-usage': local('usage/gateway-preload.ts'),
     'omp-metadata-worker': local('omp-metadata-worker.ts'),
     'aio-bot-cli': local('bot-cli.ts'),
@@ -49,6 +50,7 @@ await esbuild.build({
   target: 'node24',
   format: 'cjs',
   define: {
+    AIO_USAGE_WORKER_ENTRY: JSON.stringify('usage-worker.cjs'),
     AIO_OMP_MODEL_SWITCH_EXTENSION: JSON.stringify(await readFile(local('cli-plugins/omp/model-switch-extension.mjs'), 'utf8')),
     AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
   },

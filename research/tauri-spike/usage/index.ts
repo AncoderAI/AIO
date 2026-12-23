@@ -1,11 +1,13 @@
-import { setImmediate } from 'node:timers/promises'
-import { isAbsolute, join } from 'node:path'
 import { homedir } from 'node:os'
-import { measurementFile } from './capture'
+import { isAbsolute, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { setImmediate } from 'node:timers/promises'
+import { measurementFile } from './capture'
 import { withDatabase } from './database'
 import { reconcile } from './dedup'
+
 export { recordUsage } from './capture'
+
 import type { UsageApp, UsageQuery, UsageRequest, UsageResult, UsageSummary } from '../../../src/types/usage'
 import { pricing } from './pricing'
 import { locations, sync } from './sync'
@@ -31,7 +33,23 @@ function positive(n: number | undefined, fallback: number) {
   return n && n > 0 && Number.isSafeInteger(n) ? n : fallback
 }
 
-async function aggregate(db: DatabaseSync, price: Awaited<ReturnType<typeof pricing>>, skippedFiles: number, q: UsageQuery, now: number): Promise<UsageResult> {
+type Price = Awaited<ReturnType<typeof pricing>>
+
+function priced(row: UsageRequest, price: Price): UsageRequest {
+  if (!row.costIsPartial) return price(row)
+  const estimate = price({ ...row, costUsd: null, costSource: 'unknown', costIsPartial: false })
+  return estimate.costUsd === null ? row : estimate
+}
+
+function matchedCost(raw: UsageRequest, matched: unknown, price: Price): UsageRequest {
+  const row = priced(raw, price)
+  if (!matched || row.costSource === 'original') return row
+  const other = priced(JSON.parse(String(matched)), price)
+  if (other.costUsd === null || (row.costUsd !== null && (other.costSource !== 'original' || other.costIsPartial))) return row
+  return { ...row, costUsd: other.costUsd, costSource: other.costSource, ...(other.costIsPartial && { costIsPartial: true }) }
+}
+
+async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q: UsageQuery, now: number): Promise<UsageResult> {
   const range = q.range ?? '24h'
   const start = range === 'all' ? Number.MIN_SAFE_INTEGER : now - windows[range] * hour
   const intervalMs = range === '24h' || range === '7d' ? hour : 24 * hour
@@ -60,8 +78,10 @@ async function aggregate(db: DatabaseSync, price: Awaited<ReturnType<typeof pric
       merge.run(kind, key, s.requests, s.inputTokens, s.outputTokens, s.cacheReadTokens, s.cacheWriteTokens, s.costUsd ?? 0, s.estimatedRequests, s.unpricedRequests)
     pending.clear()
   }
-  const scan = db.prepare(`SELECT r.data FROM winners w INDEXED BY timeline
+  const scan = db.prepare(`SELECT r.data,matched.data AS matched FROM winners w INDEXED BY timeline
  CROSS JOIN requests r ON r.rowid=w.seq
+ LEFT JOIN hidden h ON h.gateway=w.seq
+ LEFT JOIN requests matched ON matched.rowid=h.seq
  WHERE w.ts BETWEEN ? AND ? AND NOT EXISTS(SELECT 1 FROM hidden WHERE seq=w.seq)
  AND NOT(w.app='grok-build' AND w.source='session' AND w.ts>?)
  ORDER BY w.ts DESC,w.id`)
@@ -76,8 +96,7 @@ async function aggregate(db: DatabaseSync, price: Awaited<ReturnType<typeof pric
     group('p', raw.provider)
     group('m', raw.model)
     if ((q.app && q.app !== raw.app) || (q.provider && q.provider !== raw.provider) || (q.model && q.model !== raw.model)) continue
-    const estimate = raw.costIsPartial ? price({ ...raw, costUsd: null, costSource: 'unknown', costIsPartial: false }) : price(raw)
-    const row = estimate.costUsd === null ? raw : estimate
+    const row = matchedCost(raw, item.matched, price)
     if (overview.requests >= offset && items.length < pageSize) items.push(row)
     add(overview, row)
     group('p', row.provider, row)
@@ -135,7 +154,7 @@ export function createUsageQuery(env = process.env, home = homedir(), clock = Da
   let ready = false
   let skipped = 0
   let queue = Promise.resolve()
-  let price: Awaited<ReturnType<typeof pricing>>
+  let price: Price
   return (q: UsageQuery = {}): Promise<UsageResult> => {
     const task = queue.then(() =>
       withDatabase(profile, async (db, temporary) => {

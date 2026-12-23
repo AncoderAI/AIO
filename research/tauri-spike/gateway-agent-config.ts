@@ -66,6 +66,35 @@ function stringRecord(value: unknown): Record<string, unknown> {
   return record(value) ? value : {}
 }
 
+function gatewayProvider(agent: 'omp' | 'pi', existing: unknown, address: string, token: string, routes: string[]) {
+  const localEndpoint = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\/v1$/
+  const baseUrl = `${address.replace(/\/$/, '')}/v1`
+  if (!localEndpoint.test(baseUrl)) {
+    throw new Error('Expected a local gateway address')
+  }
+  const provider = stringRecord(existing)
+  const previousUrl = typeof provider.baseUrl === 'string' ? provider.baseUrl.replace(/\/$/, '') : ''
+  // A matching caller token also identifies the gateway after a port change.
+  const sameGateway = previousUrl === baseUrl || (provider.apiKey === token && localEndpoint.test(previousUrl))
+  if (existing !== undefined && !sameGateway) {
+    throw new Error('The magpie provider already belongs to another endpoint')
+  }
+  const originalHeaders = (value: unknown) => Object.fromEntries(
+    Object.entries(stringRecord(value)).filter(([name]) => name.toLowerCase() !== 'x-aio-agent'),
+  )
+  const models = Array.isArray(provider.models) ? provider.models.filter(record) : []
+  return {
+    baseUrl,
+    api: 'openai-completions',
+    apiKey: token,
+    headers: { ...originalHeaders(provider.headers), 'x-aio-agent': agent },
+    models: routes.map((id) => {
+      const headers = originalHeaders(models.find((model) => model.id === id)?.headers)
+      return Object.keys(headers).length ? { id, name: id, headers } : { id, name: id }
+    }),
+  }
+}
+
 async function existingText(path: string): Promise<string | null> {
   try { return await readFile(path, 'utf8') } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
@@ -231,12 +260,7 @@ export class GatewayAgentConfig {
     const settings = stringRecord(config ? JSON.parse(config) : {})
     const modelConfig = stringRecord(models ? JSON.parse(models) : {})
     const providers = stringRecord(modelConfig.providers)
-    providers.magpie = {
-      baseUrl: `${baseURL.replace(/\/$/, '')}/v1`,
-      api: 'openai-completions',
-      apiKey: token,
-      models: routes.map((id) => ({ id, name: id })),
-    }
+    providers.magpie = gatewayProvider('pi', providers.magpie, baseURL, token, routes)
     modelConfig.providers = providers
     settings.defaultProvider = 'magpie'
     settings.defaultModel = model
@@ -350,12 +374,7 @@ export class GatewayAgentConfig {
     }
     const models = yamlObject(modelsRaw)
     const providers = stringRecord(models.providers)
-    providers.magpie = {
-      baseUrl: `${baseURL.replace(/\/$/, '')}/v1`,
-      api: 'openai-completions',
-      apiKey: token,
-      models: routes.map((id) => ({ id, name: id })),
-    }
+    providers.magpie = gatewayProvider('omp', providers.magpie, baseURL, token, routes)
     models.providers = providers
     await atomicWrite(configPath, yamlText(config))
     await atomicWrite(modelsPath, yamlText(models))

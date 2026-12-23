@@ -39,9 +39,13 @@ export interface Context {
   model?: string
   cumulative?: number[]
   lastOnly?: string
+  started?: number
+  parent?: string
+  live?: boolean
+  generation?: number
 }
 
-export function parseLine(line: string, state: Context): UsageRequest | undefined {
+export function parseLine(line: string, state: Context, replay?: (parent: string, key: string, time: number) => boolean): UsageRequest | undefined {
   if (!/session_meta|turn_context|token_count|"assistant"|"session"|"title"|model_usage/.test(line)) return
   let row: Fields
   try {
@@ -55,6 +59,12 @@ export function parseLine(line: string, state: Context): UsageRequest | undefine
   if (app === 'codex') {
     if (row.type === 'session_meta') {
       state.session = label(p.id, p.session_id, state.session)
+      const spawn = fields(fields(fields(p.source).subagent).thread_spawn)
+      const parent = label(p.forked_from_id, spawn.parent_thread_id)
+      if (parent !== 'unknown' && parent !== state.session && fields(p.history_base).thread_id !== state.session) state.parent = parent
+      const started = row.timestamp ?? p.timestamp
+      const time = typeof started === 'number' ? started : Date.parse(String(started))
+      if (Number.isFinite(time)) state.started ??= time
       state.provider = label(p.model_provider, p.provider, 'openai')
       state.model = label(p.model)
       return
@@ -83,18 +93,25 @@ export function parseLine(line: string, state: Context): UsageRequest | undefine
   let model = label(m.model, row.model)
   let provider = label(m.provider, row.provider)
   if (app === 'codex') {
+    state.started ??= timestamp
     model = label(info.model, p.model, state.model)
     provider = label(info.model_provider, p.model_provider, state.provider, 'openai')
     usage = fields(info.last_token_usage)
     const last = counters(usage)
     const total = counters(fields(info.total_token_usage))
-    const previous = state.cumulative
+    let previous = state.cumulative
     let values = last
     if (total.some(Boolean)) {
       key = total.join(',')
       if (previous && previous.join(',') === key) return
       state.cumulative = total
       state.lastOnly = undefined
+      if (previous && total[0] + total[1] < previous[0] + previous[1]) {
+        state.generation = (state.generation ?? 0) + 1
+        previous = undefined
+      }
+      if (!state.live && state.parent && replay?.(state.parent, key, Math.min(state.started, timestamp))) return
+      if (state.generation) key = `${key}:reset-${state.generation}`
       // A resumed session may start at a large cumulative value. Prefer the exact request.
       if (!last.some(Boolean)) values = total.map((v, i) => Math.max(0, v - (previous?.[i] ?? 0)))
     } else {
@@ -102,6 +119,7 @@ export function parseLine(line: string, state: Context): UsageRequest | undefine
       if (state.lastOnly === key) return
       state.lastOnly = key
     }
+    state.live = true
     ;[inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens] = values
     inputTokens = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens)
     key = `${state.session}:${key}`

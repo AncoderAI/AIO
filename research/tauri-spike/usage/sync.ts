@@ -40,6 +40,9 @@ interface Cursor {
   context: Context
   ordinal: number
   complete: boolean
+  codex?: boolean
+  seed?: Pick<Context, 'cumulative' | 'generation'>
+  preview?: Context
 }
 
 export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measurements: string) {
@@ -50,23 +53,38 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
   const insert = db.prepare('INSERT INTO requests(path,ordinal,data,id,tokens,priced,ts,source,app,rid,fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
   const erase = db.prepare('DELETE FROM requests WHERE rowid IN (SELECT rowid FROM requests WHERE path=? AND ordinal>=? LIMIT 256)')
   const forget = db.prepare('DELETE FROM cursors WHERE path=?')
+  db.exec('CREATE TEMP TABLE changed(session TEXT PRIMARY KEY, earliest INTEGER) WITHOUT ROWID')
+  const changed = db.prepare(`INSERT INTO changed VALUES(?,?)
+    ON CONFLICT(session) DO UPDATE SET earliest=min(earliest,excluded.earliest)`)
+  const parentChanged = db.prepare('SELECT 1 FROM changed WHERE session=? AND earliest<=?')
+  const snapshot = db.prepare('SELECT 1 FROM requests WHERE id=? AND ts<=? LIMIT 1')
+  function replay(parent: string, key: string, time: number) {
+    return !!snapshot.get(`codex:${parent}:${key}`, time)
+  }
   let skippedFiles = 0
 
   async function clear(path: string) {
+    const saved = lookup.get(path)
+    if (saved) {
+      const old: Cursor = JSON.parse(String(saved.metadata))
+      if (old.codex) changed.run(old.context.session, Number.MIN_SAFE_INTEGER)
+    }
     forget.run(path)
     while (erase.run(path, 0).changes) await setImmediate()
   }
 
-  async function read(path: string, app: UsageApp, capture = false) {
+  async function read(path: string, app: UsageApp, capture = false, rebuild?: { seed?: Cursor['seed'] }) {
     const { ino, size, mtimeMs: mtime } = await stat(path)
     mark.run(path)
     const saved = lookup.get(path)
-    const old: Cursor | undefined = saved && JSON.parse(String(saved.metadata))
+    const codex = app === 'codex' && !capture
+    const cached: Cursor | undefined = saved && JSON.parse(String(saved.metadata))
+    const old = rebuild || (codex && !cached?.codex) ? undefined : cached
     if (old?.complete && old.ino === ino && old.size === size && old.mtime === mtime) return
     const resume = old && old.ino === ino && (size > old.size || (!old.complete && size === old.size && mtime === old.mtime))
     if (!resume) await clear(path)
     const cursor: Cursor = resume
-      ? { ...old, size, mtime, complete: false }
+      ? { ...old, size, mtime, complete: false, preview: undefined }
       : {
           ino,
           size,
@@ -74,9 +92,13 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
           offset: 0,
           ordinal: 0,
           complete: false,
-          context: { app, session: app === 'grok-build' ? basename(dirname(path)) : basename(path, '.jsonl') },
+          codex: codex || undefined,
+          seed: rebuild?.seed,
+          context: { app, session: app === 'grok-build' ? basename(dirname(path)) : basename(path, '.jsonl'), ...rebuild?.seed },
         }
     const batch: UsageRequest[] = []
+    // Appends after the fork cannot affect the child's replay prefix.
+    let earliest = resume && !old.preview ? Number.MAX_SAFE_INTEGER : Number.MIN_SAFE_INTEGER
     let checkpoint = cursor.offset
     let first = true
     function commit(tail?: UsageRequest) {
@@ -85,6 +107,7 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
         if (first && resume) erase.run(path, cursor.ordinal)
         first = false
         function write(row: UsageRequest, ordinal: number) {
+          if (codex) earliest = Math.min(earliest, row.timestamp)
           const fp = JSON.stringify([row.app, row.model, row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheWriteTokens])
           insert.run(path, ordinal, JSON.stringify(row), row.id, row.totalTokens, Number(row.costUsd !== null), row.timestamp, row.source, row.app, row.requestId ?? null, fp)
         }
@@ -120,7 +143,7 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
               }
               for (const row of turn) batch.push(row)
             } else {
-              const row = capture ? parseMeasurement(line) : parseLine(line, cursor.context)
+              const row = capture ? parseMeasurement(line) : parseLine(line, cursor.context, replay)
               if (row) batch.push(row)
             }
           }
@@ -136,9 +159,12 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
       }
     }
     if (cursor.offset + bytes !== size) throw new Error('Usage log changed during read')
-    const tail = bytes && bytes <= limit && !capture && app !== 'grok-build' ? parseLine(Buffer.concat(parts).toString(), { ...cursor.context }) : undefined
+    const preview = { ...cursor.context }
+    const tail = bytes && bytes <= limit && !capture && app !== 'grok-build' ? parseLine(Buffer.concat(parts).toString(), preview, replay) : undefined
+    if (codex && bytes) cursor.preview = preview
     cursor.complete = true
     commit(tail)
+    if (codex) changed.run(preview.session, earliest)
   }
 
   async function visit(path: string, app: UsageApp, directory = true, capture = false) {
@@ -159,5 +185,30 @@ export async function sync(db: DatabaseSync, roots: Map<string, UsageApp>, measu
   await visit(measurements, 'codex', false, true)
   db.exec('CREATE TEMP TABLE obsolete AS SELECT path FROM cursors EXCEPT SELECT path FROM seen')
   for (const row of db.prepare('SELECT path FROM obsolete').iterate()) await clear(String(row.path))
+  // Directory order is arbitrary across active and archived logs. Sort compact
+  // cursor metadata on disk, keeping only the preceding page in memory.
+  if (db.prepare('SELECT 1 FROM changed LIMIT 1').get()) {
+    db.exec(`CREATE TEMP TABLE pages AS
+      SELECT path, json_extract(metadata,'$.context.session') AS session, json_extract(metadata,'$.context.parent') AS parent,
+        coalesce(json_extract(metadata,'$.preview.started'),json_extract(metadata,'$.context.started')) AS started
+      FROM cursors WHERE json_extract(metadata,'$.codex')=1;
+      CREATE TEMP TABLE affected AS SELECT session FROM changed UNION
+      SELECT session FROM pages
+      WHERE parent IN (SELECT session FROM changed)`)
+    let previous: Context | undefined
+    for (const page of db.prepare('SELECT path FROM pages WHERE session IN (SELECT session FROM affected) ORDER BY session,started,path').iterate()) {
+      const path = String(page.path)
+      let cursor: Cursor = JSON.parse(String(lookup.get(path)?.metadata))
+      const context = cursor.preview ?? cursor.context
+      const seed = previous?.session === context.session && previous.cumulative
+        ? { cumulative: previous.cumulative, generation: previous.generation }
+        : undefined
+      if (JSON.stringify(seed) !== JSON.stringify(cursor.seed) || (context.parent && parentChanged.get(context.parent, context.started ?? 0))) {
+        await read(path, 'codex', false, { seed })
+        cursor = JSON.parse(String(lookup.get(path)?.metadata))
+      }
+      previous = cursor.preview ?? cursor.context
+    }
+  }
   return skippedFiles
 }
