@@ -117,6 +117,19 @@ describe('OMP headless history', () => {
       expect(listing).not.toContain(ompBucket(foreign))
       expect(listing).not.toContain('unbounded')
 
+      const added = join(dirname(selected), '2026-01-04T00-00-00-000Z_ffff.jsonl')
+      await writeNativeSession(added, project, 'Added after initial scan')
+      const refreshDeadline = Date.now() + 5_000
+      let refreshed: HeadlessSessionSummary[] = []
+      do {
+        await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+        refreshed = await request<HeadlessSessionSummary[]>('headless:list-sessions', first.id)
+      } while (!refreshed.some(({ resume }) => resume === added) && Date.now() < refreshDeadline)
+      expect(refreshed.find(({ resume }) => resume === added)).toMatchObject({
+        title: 'Added after initial scan',
+        cwd: project,
+      })
+
       await writeFile(trace, '')
       const latest = await request<HeadlessSession>('headless:read-session', first.id, listed.id)
       expect(latest.messages).toHaveLength(200)

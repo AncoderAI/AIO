@@ -26,6 +26,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount())
   container.remove()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -72,6 +73,17 @@ describe('subscription balances', () => {
     expect(document.body.textContent).toContain('重置时间：未知')
     expect(refreshButton().textContent).toBe('刷新')
     expect(document.querySelector('progress')).toBeNull()
+  })
+
+  it('renders duplicate provider windows without duplicate React keys', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    list.mockResolvedValue([{ provider: 'Codex', limits: [
+      { label: 'Rolling', remainingPercent: 80 },
+      { label: 'Rolling', remainingPercent: 60 },
+    ] }])
+    await renderPanel()
+    expect(document.querySelectorAll('.subscriptions__limit')).toHaveLength(2)
+    expect(consoleError.mock.calls.flat().join(' ')).not.toContain('same key')
   })
 
   it('disables refresh while loading and allows retry after an error', async () => {

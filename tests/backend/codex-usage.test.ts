@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { readCodexUsage } from '../../research/tauri-spike/codex-usage'
+import { mergeSubscriptionUsage, readCodexUsage } from '../../research/tauri-spike/codex-usage'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
 
-function startProbe() {
+function startProbe(executable = 'codex') {
   const stdin = Object.assign(new EventEmitter(), { write: vi.fn(), destroy: vi.fn() })
   const stdout = Object.assign(new EventEmitter(), { destroy: vi.fn() })
   const child = Object.assign(new EventEmitter(), {
@@ -16,7 +16,7 @@ function startProbe() {
     kill: vi.fn(),
   })
   vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>)
-  const usage = readCodexUsage()
+  const usage = readCodexUsage(executable)
   const data = (value: string | Buffer) => stdout.emit('data', Buffer.from(value))
   const send = (value: unknown) => data(`${JSON.stringify(value)}\r\n`)
   const initialize = () => send({ id: 1, result: { userAgent: 'private-client' } })
@@ -30,9 +30,25 @@ afterEach(() => {
 })
 
 describe('readCodexUsage', () => {
+  it('canonicalizes provider aliases before assigning unique account positions', () => {
+    const direct = { provider: 'Codex', limits: [{ label: 'Direct' }] }
+    expect(mergeSubscriptionUsage([
+      { provider: 'openai-codex', accountIndex: 1, limits: [{ label: 'First' }] },
+      { provider: 'codex', accountIndex: 1, limits: [{ label: 'Second' }] },
+      { provider: 'CURSOR', accountIndex: 4, limits: [] },
+    ], direct)).toEqual([
+      { provider: 'Codex', accountIndex: 1, limits: [{ label: 'First' }] },
+      { provider: 'Codex', accountIndex: 2, limits: [{ label: 'Second' }] },
+      { provider: 'Cursor', accountIndex: 1, limits: [] },
+    ])
+    expect(mergeSubscriptionUsage([{ provider: 'codex', accountIndex: 3, limits: [] }], direct)).toEqual([
+      { provider: 'Codex', limits: [{ label: 'Direct' }], accountIndex: undefined },
+    ])
+  })
+
   it('uses a hidden read-only JSONL session and returns all quota windows without identity fields', async () => {
-    const probe = startProbe()
-    expect(spawn).toHaveBeenCalledExactlyOnceWith('codex', ['app-server'], {
+    const probe = startProbe('D:\\configured\\codex.exe')
+    expect(spawn).toHaveBeenCalledExactlyOnceWith('D:\\configured\\codex.exe', ['app-server'], {
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
     })

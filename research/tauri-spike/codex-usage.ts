@@ -86,11 +86,34 @@ function parseUsage(value: unknown): SubscriptionUsage | undefined {
   return limits.length ? { provider: 'Codex', limits } : undefined
 }
 
-export function readCodexUsage(): Promise<SubscriptionUsage | undefined> {
+function canonicalProvider(provider: string): string {
+  if (/^(openai-)?codex$/i.test(provider)) return 'Codex'
+  if (/^cursor$/i.test(provider)) return 'Cursor'
+  return provider
+}
+
+/** Canonicalize provider aliases before assigning account positions. */
+export function mergeSubscriptionUsage(reports: readonly SubscriptionUsage[] | undefined, codex?: SubscriptionUsage): SubscriptionUsage[] {
+  let usage = (reports ?? []).map((report) => ({ ...report, provider: canonicalProvider(report.provider) }))
+  if (codex && !usage.some((report) => report.provider === 'Codex' && report.limits.length)) {
+    usage = [{ ...codex, provider: 'Codex' }, ...usage.filter((report) => report.provider !== 'Codex')]
+  }
+  const totals = new Map<string, number>()
+  for (const report of usage) totals.set(report.provider, (totals.get(report.provider) ?? 0) + 1)
+  const positions = new Map<string, number>()
+  return usage.map((report) => {
+    const position = (positions.get(report.provider) ?? 0) + 1
+    positions.set(report.provider, position)
+    const numbered = (totals.get(report.provider) ?? 0) > 1 || report.accountIndex !== undefined
+    return { ...report, ...(numbered ? { accountIndex: position } : { accountIndex: undefined }) }
+  })
+}
+
+export function readCodexUsage(executable = 'codex'): Promise<SubscriptionUsage | undefined> {
   return new Promise(resolve => {
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn('codex', ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+      child = spawn(executable, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
     } catch {
       resolve(undefined)
       return

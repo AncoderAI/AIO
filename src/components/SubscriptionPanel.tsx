@@ -56,11 +56,11 @@ export function SubscriptionPanel({ onClose }: { onClose(): void }) {
       {failed ? <p className="subscriptions__error" role="alert">{t(updatedAt ? 'subscriptions.refreshFailed' : 'subscriptions.failed')}</p> : null}
       {services.map(service => <section className="subscriptions__service" key={`${service.provider}-${service.accountIndex ?? ''}`}>
         <h3>{service.provider}{service.accountIndex !== undefined ? <span>{t('subscriptions.account', { index: service.accountIndex })}</span> : null}</h3>
-        {!service.limits.length ? <p className="subscriptions__empty">{t(loading && !updatedAt ? 'subscriptions.loading' : 'subscriptions.noData')}</p> : service.limits.map(limit => {
+        {!service.limits.length ? <p className="subscriptions__empty">{t(loading && !updatedAt ? 'subscriptions.loading' : 'subscriptions.noData')}</p> : service.limits.map((limit, index) => {
           const percent = finite(limit.remainingPercent) ? Math.max(0, Math.min(100, limit.remainingPercent))
             : finite(limit.remaining) && finite(limit.total) && limit.total > 0 ? Math.max(0, Math.min(100, limit.remaining / limit.total * 100)) : undefined
           const balance = finite(limit.remaining) && limit.unit !== 'percent' ? `${number(limit.remaining)}${finite(limit.total) ? ` / ${number(limit.total)}` : ''}${limit.unit ? ` ${limit.unit}` : ''}` : undefined
-          return <div className="subscriptions__limit" key={JSON.stringify([limit.label, limit.unit, limit.resetsAt, limit.total])}>
+          return <div className="subscriptions__limit" key={JSON.stringify([limit.label, limit.unit, limit.resetsAt, limit.total, index])}>
             <div className="subscriptions__balance"><h4>{limit.label}</h4><span>{t('subscriptions.remaining')}: {balance ?? (percent === undefined ? t('subscriptions.noData') : '')}{percent !== undefined ? `${balance ? ' · ' : ''}${number(percent)}%` : ''}</span></div>
             {percent !== undefined ? <progress max={100} value={percent} aria-label={`${service.provider} ${limit.label} ${t('subscriptions.remaining')}`} /> : null}
             <p className="subscriptions__reset">{t('subscriptions.resets', { time: date(limit.resetsAt) })}</p>

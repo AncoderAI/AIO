@@ -18,7 +18,7 @@ import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
 import { GitService, isNotARepositoryFailure, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { OmpQuotaService } from '../../electron/main/long-run/quota'
-import { readCodexUsage } from './codex-usage'
+import { mergeSubscriptionUsage, readCodexUsage } from './codex-usage'
 import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
 import { DesktopIdeService } from '../../electron/main/desktop-ides'
@@ -624,6 +624,10 @@ class OmpHistoryIndex {
     private readonly readHeader: SessionMetadataReader,
   ) {}
 
+  invalidate(): void {
+    for (const { catalog } of this.projects.values()) catalog.invalidateLiveCatalog()
+  }
+
   private project(scope: OmpHistoryScope) {
     const roots = JSON.stringify([...new Set(scope.catalogRoots)].sort())
     let entry = this.projects.get(scope.projectId)
@@ -1122,20 +1126,13 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       return { meta: { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: await context.discovery.refresh() }, settings: context.store.getSettings() }
     case 'subscriptions:list': {
       await context.initialDiscovery
+      const codexExecutable = await context.codingPlugins.requireReady('codex').catch(() => undefined)
       const [reports, codex] = await Promise.all([
         context.quota.list(true).catch(() => undefined),
-        readCodexUsage().catch(() => undefined),
+        codexExecutable ? readCodexUsage(codexExecutable).catch(() => undefined) : undefined,
       ])
       if (!reports && !codex) throw new Error('Subscription usage is unavailable')
-      const usage = reports ?? []
-      for (const report of usage) {
-        if (/^(openai-)?codex$/i.test(report.provider)) report.provider = 'Codex'
-        if (/^cursor$/i.test(report.provider)) report.provider = 'Cursor'
-      }
-      if (codex && !usage.some(report => report.provider === 'Codex' && report.limits.length)) {
-        return [codex, ...usage.filter(report => report.provider !== 'Codex')]
-      }
-      return usage
+      return mergeSubscriptionUsage(reports, codex)
     }
     case 'settings:get': return context.store.getSettings()
     case 'settings:update': {
@@ -1964,7 +1961,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     startSessionChanges: () => {
       if (smoke || sessionChangesStarted) return
       sessionChangesStarted = true
-      sessions.onDidChange((payload) => emit({ event: 'sessions:changed', payload }))
+      sessions.onDidChange((payload) => {
+        ompHistory.invalidate()
+        emit({ event: 'sessions:changed', payload })
+      })
     },
     terminalRestoreRoot: terminalSessionsRoot, terminalRestores: new Map(), restoredTerminalIds: new Set(), flushOmpMetadata: async () => {
     await ompMetadata.flush()
