@@ -1,0 +1,7 @@
+{
+  "tool_name": "Bash",
+  "tool_input_preview": "{\"command\":\"cd /tmp && cat > inspect_sqlite.py <<'EOF'\\nimport sqlite3, json, io, sys\\np = r\\\"C:\\\\Users\\\\beyon\\\\AppData\\\\Roaming\\\\ai.ancoder.work.spike\\\\coding-cli-launches.sqlite3\\\"\\ncon = sqlite3.co...",
+  "error": "Exit code 1\n  File \"C:\\Users\\beyon\\AppData\\Local\\Temp\\inspect_sqlite.py\", line 3\r\n    con = sqlite3.connect('file:%s?mode=ro' % p.replace('\\','/'), uri=True)\r\n                                                              ^\r\nSyntaxError: unterminated string literal (detected at line 3)",
+  "timestamp": "2026-12-10T07:02:31.893Z",
+  "retry_count": 1
+}

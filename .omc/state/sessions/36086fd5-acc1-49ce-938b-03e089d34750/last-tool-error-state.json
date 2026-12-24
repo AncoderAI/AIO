@@ -1,0 +1,7 @@
+{
+  "tool_name": "Bash",
+  "tool_input_preview": "{\"command\":\"cd \\\"D:/Github/Ancoder/AIO/release\\\" && sha256sum -c SHA256SUMS-queue-inline-input.txt && sha256sum -c SHA256SUMS-queue-inline-input-trial.txt && ls -l AIO_2.0.16_x64-queue-inline-input-* ...",
+  "error": "Exit code 1\nsha256sum: 'AIO_2.0.16_x64-queue-inline-input-setup.exe'$'\\r': No such file or directory\nAIO_2.0.16_x64-queue-inline-input-setup.exe\r: FAILED open or read\nsha256sum: 'AIO_2.0.16_x64-queue-inline-input-portable.exe'$'\\r': No such file or directory\nAIO_2.0.16_x64-queue-inline-input-portable.exe\r: FAILED open or read\nsha256sum: WARNING: 2 listed files could not be read",
+  "timestamp": "2026-12-08T08:23:49.676Z",
+  "retry_count": 1
+}

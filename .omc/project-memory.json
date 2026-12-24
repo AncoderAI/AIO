@@ -1,0 +1,457 @@
+{
+  "version": "1.0.0",
+  "lastScanned": 1796884503196,
+  "projectRoot": "D:\\Github\\Ancoder\\AIO",
+  "techStack": {
+    "languages": [
+      {
+        "name": "JavaScript/TypeScript",
+        "version": ">=24.15.0",
+        "confidence": "high",
+        "markers": [
+          "package.json"
+        ]
+      }
+    ],
+    "frameworks": [
+      {
+        "name": "@playwright/test",
+        "version": "1.62.1",
+        "category": "testing"
+      },
+      {
+        "name": "react",
+        "version": "19.2.8",
+        "category": "frontend"
+      },
+      {
+        "name": "react-dom",
+        "version": "19.2.8",
+        "category": "frontend"
+      },
+      {
+        "name": "vite",
+        "version": "7.3.6",
+        "category": "build"
+      },
+      {
+        "name": "vitest",
+        "version": "4.1.10",
+        "category": "testing"
+      }
+    ],
+    "packageManager": "npm",
+    "runtime": "Node.js 24.15.0"
+  },
+  "build": {
+    "buildCommand": "npm run build",
+    "testCommand": "npm test",
+    "lintCommand": "npm run lint",
+    "devCommand": "npm run dev",
+    "scripts": {
+      "dev": "electron-vite dev",
+      "build": "npm run typecheck && npm run build:bundle",
+      "build:bundle": "electron-vite build",
+      "preview": "electron-vite preview",
+      "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.tests.json && tsc --noEmit -p tsconfig.scripts.json",
+      "lint": "biome lint --config-path=scripts/release/biome.json electron src tests scripts electron.vite.config.ts playwright.config.ts vitest.config.ts",
+      "format:check": "biome format --config-path=scripts/release/biome.json scripts/release electron.vite.config.ts vitest.config.ts playwright.config.ts tests/release-scripts.test.ts",
+      "check": "npm run lint && npm run format:check",
+      "test": "vitest run",
+      "test:watch": "vitest",
+      "test:coverage": "vitest run --coverage",
+      "test:e2e": "npm run build && npm run test:e2e:hermetic",
+      "test:e2e:hermetic": "playwright test",
+      "release:verify": "npm run release:verify:package && npm run test:e2e:hermetic",
+      "release:verify:package": "node scripts/release/preflight.mjs --toolchain-only && npm run typecheck && npm run check && npm run test:coverage && npm run build:bundle && npm run release:bundle-size",
+      "release:bundle-size": "node scripts/release/preflight.mjs --toolchain-only && node scripts/release/verify-bundle-size.mjs",
+      "audit:production": "node scripts/release/audit-production.mjs",
+      "package:mac": "node scripts/release/package.mjs --public --platform mac",
+      "package:mac:local-qa": "node scripts/release/package.mjs --qa --platform mac",
+      "package:linux": "node scripts/release/package.mjs --public --platform linux",
+      "package:linux:local-qa": "node scripts/release/package.mjs --qa --platform linux",
+      "package:win": "node scripts/release/package.mjs --public --platform win",
+      "package:win:local-qa": "node scripts/release/package.mjs --qa --platform win",
+      "release:local": "bash scripts/release/local-release.sh",
+      "release:preflight": "node scripts/release/preflight.mjs",
+      "release:preflight:toolchain": "node scripts/release/preflight.mjs --toolchain-only",
+      "toolchain:bootstrap": "node scripts/release/bootstrap-npm.mjs",
+      "postinstall": "node scripts/release/install-app-deps.mjs"
+    }
+  },
+  "conventions": {
+    "namingStyle": null,
+    "importStyle": null,
+    "testPattern": "*.test.ts",
+    "fileOrganization": "type-based"
+  },
+  "structure": {
+    "isMonorepo": false,
+    "workspaces": [],
+    "mainDirectories": [
+      "assets",
+      "docs",
+      "public",
+      "scripts",
+      "src",
+      "tests"
+    ],
+    "gitBranches": {
+      "defaultBranch": "main",
+      "branchingStrategy": null
+    }
+  },
+  "customNotes": [],
+  "directoryMap": {
+    "assets": {
+      "path": "assets",
+      "purpose": "Static assets",
+      "fileCount": 3,
+      "lastAccessed": 1796884503036,
+      "keyFiles": [
+        "icon.icns",
+        "icon.png",
+        "icon.svg"
+      ]
+    },
+    "build": {
+      "path": "build",
+      "purpose": "Build output",
+      "fileCount": 2,
+      "lastAccessed": 1796884503037,
+      "keyFiles": [
+        "entitlements.mac.inherit.plist",
+        "entitlements.mac.plist"
+      ]
+    },
+    "docs": {
+      "path": "docs",
+      "purpose": "Documentation",
+      "fileCount": 7,
+      "lastAccessed": 1796884503054,
+      "keyFiles": [
+        "2026-12-07-bot-automatic-dispatch-plan.md",
+        "2026-12-08-bot-restart-recovery-plan.md",
+        "aio-bot-workflow.md",
+        "bot-child-session-resume.md",
+        "bot-full-regression-failures.md"
+      ]
+    },
+    "electron": {
+      "path": "electron",
+      "purpose": null,
+      "fileCount": 0,
+      "lastAccessed": 1796884503054,
+      "keyFiles": []
+    },
+    "public": {
+      "path": "public",
+      "purpose": "Public files",
+      "fileCount": 3,
+      "lastAccessed": 1796884503055,
+      "keyFiles": [
+        "prime-intellect-logo.svg",
+        "prime-intellect-mark-dark.svg",
+        "prime-intellect-mark.svg"
+      ]
+    },
+    "release": {
+      "path": "release",
+      "purpose": null,
+      "fileCount": 19,
+      "lastAccessed": 1796884503055,
+      "keyFiles": [
+        "AIO_2.0.16_x64-claude-4293ad10-portable.exe",
+        "AIO_2.0.16_x64-claude-4293ad10-setup.exe",
+        "AIO_2.0.16_x64-claude-4293ad10-trial-portable.exe",
+        "AIO_2.0.16_x64-claude-4293ad10-trial-setup.exe",
+        "AIO_2.0.16_x64-claude-6911ff99-portable.exe"
+      ]
+    },
+    "research": {
+      "path": "research",
+      "purpose": null,
+      "fileCount": 3,
+      "lastAccessed": 1796884503055,
+      "keyFiles": [
+        "prime-list.json",
+        "prime-list.stderr",
+        "rpc-stderr.log"
+      ]
+    },
+    "scripts": {
+      "path": "scripts",
+      "purpose": "Build/utility scripts",
+      "fileCount": 0,
+      "lastAccessed": 1796884503055,
+      "keyFiles": []
+    },
+    "src": {
+      "path": "src",
+      "purpose": "Source code",
+      "fileCount": 4,
+      "lastAccessed": 1796884503057,
+      "keyFiles": [
+        "App.tsx",
+        "main.tsx",
+        "styles.css",
+        "vite-env.d.ts"
+      ]
+    },
+    "tests": {
+      "path": "tests",
+      "purpose": "Test files",
+      "fileCount": 3,
+      "lastAccessed": 1796884503058,
+      "keyFiles": [
+        "release-scripts.test.ts",
+        "security-policy-documentation.test.ts",
+        "types.d.ts"
+      ]
+    },
+    "vendor": {
+      "path": "vendor",
+      "purpose": "Third-party code",
+      "fileCount": 5,
+      "lastAccessed": 1796884503058,
+      "keyFiles": [
+        "npm-12.0.2.md",
+        "npm-12.0.2.tgz",
+        "prime-agent-ai-0.7.0-gooeypi.1.md",
+        "prime-agent-ai-0.7.0-gooeypi.1.tgz",
+        "prime-agent-ai-0.7.0.tgz"
+      ]
+    },
+    "src\\app": {
+      "path": "src\\app",
+      "purpose": "Application code",
+      "fileCount": 6,
+      "lastAccessed": 1796884503060,
+      "keyFiles": [
+        "agent-events.ts",
+        "scoped-request.ts",
+        "session-attention.ts"
+      ]
+    },
+    "src\\assets": {
+      "path": "src\\assets",
+      "purpose": "Static assets",
+      "fileCount": 0,
+      "lastAccessed": 1796884503061,
+      "keyFiles": []
+    },
+    "src\\components": {
+      "path": "src\\components",
+      "purpose": "UI components",
+      "fileCount": 43,
+      "lastAccessed": 1796884503061,
+      "keyFiles": [
+        "AgentBrowserLayer.tsx",
+        "AgentWorktreeList.css",
+        "AgentWorktreeList.tsx"
+      ]
+    },
+    "src\\lib": {
+      "path": "src\\lib",
+      "purpose": "Library code",
+      "fileCount": 46,
+      "lastAccessed": 1796884503061,
+      "keyFiles": [
+        "annotation-picker.ts",
+        "app-shortcuts.ts",
+        "browser-annotations.ts"
+      ]
+    },
+    "src\\pages": {
+      "path": "src\\pages",
+      "purpose": "Page components",
+      "fileCount": 5,
+      "lastAccessed": 1796884503062,
+      "keyFiles": [
+        "ActivityPage.tsx",
+        "PluginsPage.tsx",
+        "ProjectsPage.tsx"
+      ]
+    },
+    "tests\\helpers": {
+      "path": "tests\\helpers",
+      "purpose": "Helper functions",
+      "fileCount": 1,
+      "lastAccessed": 1796884503063,
+      "keyFiles": [
+        "wait.ts"
+      ]
+    }
+  },
+  "hotPaths": [
+    {
+      "path": "src/components/HeadlessBotWorkspace.tsx",
+      "accessCount": 53,
+      "lastAccessed": 1796886639595,
+      "type": "file"
+    },
+    {
+      "path": "tests/frontend/headless-bot-workspace.test.tsx",
+      "accessCount": 24,
+      "lastAccessed": 1796886664389,
+      "type": "file"
+    },
+    {
+      "path": "src/components/HeadlessWorkspaceTabs.tsx",
+      "accessCount": 17,
+      "lastAccessed": 1796886813583,
+      "type": "file"
+    },
+    {
+      "path": "src/App.tsx",
+      "accessCount": 7,
+      "lastAccessed": 1796886470348,
+      "type": "file"
+    },
+    {
+      "path": "src",
+      "accessCount": 6,
+      "lastAccessed": 1796886648347,
+      "type": "directory"
+    },
+    {
+      "path": "",
+      "accessCount": 5,
+      "lastAccessed": 1796884615444,
+      "type": "directory"
+    },
+    {
+      "path": "research/tauri-spike/workbench-service.ts",
+      "accessCount": 3,
+      "lastAccessed": 1796885338879,
+      "type": "file"
+    },
+    {
+      "path": "tests/frontend/__tmp-repro.test.tsx",
+      "accessCount": 3,
+      "lastAccessed": 1796885619963,
+      "type": "file"
+    },
+    {
+      "path": "research/tauri-spike/headless-service.ts",
+      "accessCount": 2,
+      "lastAccessed": 1796884669967,
+      "type": "file"
+    },
+    {
+      "path": "src/lib/headless-pending-input.ts",
+      "accessCount": 2,
+      "lastAccessed": 1796886634023,
+      "type": "file"
+    },
+    {
+      "path": ".tmp/queue-inline-review.json",
+      "accessCount": 1,
+      "lastAccessed": 1796715998486,
+      "type": "file"
+    },
+    {
+      "path": "C:/Users/beyon/AppData/Local/Temp/claude/D--Github-Ancoder-AIO/c6dc3271-b5b7-4e56-a379-228c7fea901e/tasks/b18hk4why.output",
+      "accessCount": 1,
+      "lastAccessed": 1796716149490,
+      "type": "file"
+    },
+    {
+      "path": "electron",
+      "accessCount": 1,
+      "lastAccessed": 1796884598104,
+      "type": "directory"
+    },
+    {
+      "path": "research/tauri-spike/headless-worktree-recovery.ts",
+      "accessCount": 1,
+      "lastAccessed": 1796884689859,
+      "type": "file"
+    },
+    {
+      "path": "research/tauri-spike",
+      "accessCount": 1,
+      "lastAccessed": 1796884721222,
+      "type": "directory"
+    },
+    {
+      "path": "C:/Users/beyon/AppData/Roaming/ai.ancoder.work.spike/headless-worktree-recovery-v1.json",
+      "accessCount": 1,
+      "lastAccessed": 1796884768825,
+      "type": "file"
+    },
+    {
+      "path": "C:/Users/beyon/AppData/Local/Temp/claude/D--Github-Ancoder-AIO/8838cd85-0556-4538-bdb8-d307dcff4857/images/2.png",
+      "accessCount": 1,
+      "lastAccessed": 1796885068363,
+      "type": "file"
+    },
+    {
+      "path": "C:/Users/beyon/AppData/Local/Temp/claude/tabs_extract.py",
+      "accessCount": 1,
+      "lastAccessed": 1796885115066,
+      "type": "file"
+    },
+    {
+      "path": "src/lib/i18n.tsx",
+      "accessCount": 1,
+      "lastAccessed": 1796885145091,
+      "type": "directory"
+    },
+    {
+      "path": "C:/Users/beyon/AppData/Local/Temp/claude/pending_extract.py",
+      "accessCount": 1,
+      "lastAccessed": 1796885272841,
+      "type": "file"
+    },
+    {
+      "path": "src/lib/workspace.ts",
+      "accessCount": 1,
+      "lastAccessed": 1796885306043,
+      "type": "directory"
+    },
+    {
+      "path": "tests/frontend/headless-workspace-worktrees.test.tsx",
+      "accessCount": 1,
+      "lastAccessed": 1796885387214,
+      "type": "file"
+    },
+    {
+      "path": "C:/Users/beyon/AppData/Local/Temp/claude/pending_extract2.py",
+      "accessCount": 1,
+      "lastAccessed": 1796885472682,
+      "type": "file"
+    },
+    {
+      "path": "C:/Users/beyon/AppData/Local/Temp/claude/pending_extract3.py",
+      "accessCount": 1,
+      "lastAccessed": 1796885503185,
+      "type": "file"
+    },
+    {
+      "path": "C:/Users/beyon/AppData/Local/Temp/claude/worktrees_dump.py",
+      "accessCount": 1,
+      "lastAccessed": 1796885695650,
+      "type": "file"
+    },
+    {
+      "path": "C:/Users/beyon/AppData/Local/Temp/claude/inspect_sqlite.py",
+      "accessCount": 1,
+      "lastAccessed": 1796886157269,
+      "type": "file"
+    },
+    {
+      "path": "docs/record/2026-11-28-headless-concurrency-benchmark.md",
+      "accessCount": 1,
+      "lastAccessed": 1796887384439,
+      "type": "file"
+    },
+    {
+      "path": "research/tauri-spike/windows-packaging.md",
+      "accessCount": 1,
+      "lastAccessed": 1796887982029,
+      "type": "file"
+    }
+  ],
+  "userDirectives": []
+}

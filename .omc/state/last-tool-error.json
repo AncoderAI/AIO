@@ -1,0 +1,7 @@
+{
+  "tool_name": "Bash",
+  "tool_input_preview": "{\"command\":\"ls -d ~/.nvm/versions/node/*/ 2>/dev/null; ls -d /c/Program\\\\ Files/nodejs*/ 2>/dev/null; ls -d \\\"$LOCALAPPDATA/nvm\\\"/* 2>/dev/null; ls -d \\\"$APPDATA/nvm\\\"/* 2>/dev/null; where node 2>/dev...",
+  "error": "Exit code 2\n/c/Program Files/nodejs//\nC:\\Program Files\\nodejs\\node.exe",
+  "timestamp": "2026-12-10T07:33:23.155Z",
+  "retry_count": 1
+}
