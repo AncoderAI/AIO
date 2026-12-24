@@ -120,7 +120,7 @@ it('meters only completed local HTTP responses and preserves bytes, callbacks an
   }
 })
 
-it.runIf(process.env.AIO_LIVE_GATEWAY_TEST)('preloads the observer in the SDK child and preserves gateway authentication', async () => {
+it('preloads the observer in the built-in gateway and preserves gateway authentication', async () => {
   const profile = await mkdtemp(join(tmpdir(), 'aio gateway fixture-'))
   const upstream = createServer((req, res) => {
     req.resume()
@@ -131,7 +131,11 @@ it.runIf(process.env.AIO_LIVE_GATEWAY_TEST)('preloads the observer in the SDK ch
   const servicePath = join(profile, 'service.cjs')
   try {
     await build({
-      entryPoints: { service: join(entry, 'gateway-service.ts'), 'gateway-usage': join(entry, 'usage/gateway-preload.ts') },
+      entryPoints: {
+        service: join(entry, 'gateway-service.ts'),
+        'gateway-usage': join(entry, 'usage/gateway-preload.ts'),
+        'gateway-runtime': join(entry, 'gateway-runtime.ts'),
+      },
       outdir: profile, outExtension: { '.js': '.cjs' }, bundle: true, platform: 'node', format: 'cjs',
     })
     const { LlmGatewayService } = createRequire(import.meta.url)(servicePath) as typeof import('../../research/tauri-spike/gateway-service')

@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { build } from 'esbuild'
 import { gatewayAutoGroups, withGatewayAutoGroups } from '../../src/lib/gateway-auto-groups'
 import { DEFAULT_GATEWAY_PORT } from '../../src/lib/gateway-defaults'
 import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService, migrateGatewayConfig, runtimeGatewayConfig, stripWindowsExtendedPath, validateGatewayConfig } from '../../research/tauri-spike/gateway-service'
@@ -13,7 +14,26 @@ const servers: Server[] = []
 async function tempService() {
   const directory = await mkdtemp(join(tmpdir(), 'aio-gateway-service-'))
   directories.push(directory)
+  await writeFile(join(directory, 'gateway-runtime.cjs'), [
+    `const index = process.argv.indexOf('--config')`,
+    `const config = require('node:fs').readFileSync(process.argv[index + 1], 'utf8')`,
+    `JSON.parse(config)`,
+    `process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3425, url: 'http://127.0.0.1:3425' }) + '\\n')`,
+    `setInterval(() => undefined, 1000)`,
+  ].join('\n'))
   return { directory, service: new LlmGatewayService(directory, directory) }
+}
+
+async function buildGatewayRuntime(directory: string) {
+  await build({
+    entryPoints: [join(process.cwd(), 'research/tauri-spike/gateway-runtime.ts')],
+    outfile: join(directory, 'gateway-runtime.cjs'),
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    target: 'node24',
+    logLevel: 'silent',
+  })
 }
 
 function listen(server: Server): Promise<number> {
@@ -33,7 +53,7 @@ afterEach(async () => {
 })
 
 describe('LLM gateway service', () => {
-  it.runIf(Boolean(process.env.AIO_LIVE_GATEWAY_TEST))('hot reloads the Claude terminal alias without changing the request model', async () => {
+  it('hot reloads the Claude terminal alias without changing the request model', async () => {
     const requests: string[] = []
     const upstream = createServer(async (request, response) => {
       let data = ''
@@ -48,6 +68,7 @@ describe('LLM gateway service', () => {
     servers.push(upstream)
     const port = await listen(upstream)
     const { directory } = await tempService()
+    await buildGatewayRuntime(directory)
     let selected = 'first'
     const service = new LlmGatewayService(directory, directory, async () => selected)
     const token = 'loopback-gateway-test-token'
@@ -76,7 +97,7 @@ describe('LLM gateway service', () => {
     } finally {
       await service.dispose()
     }
-  })
+  }, 15_000)
 
   it('normalizes extended-length Windows paths before spawning Node', () => {
     expect(stripWindowsExtendedPath('\\\\?\\C:\\AIO\\probe-sidecar')).toBe('C:\\AIO\\probe-sidecar')
@@ -84,7 +105,7 @@ describe('LLM gateway service', () => {
     expect(stripWindowsExtendedPath('/opt/aio')).toBe('/opt/aio')
   })
 
-  it('rejects malformed config before it reaches the SDK', () => {
+  it('rejects malformed config before it reaches the bundled runtime', () => {
     expect(() => validateGatewayConfig({ upstreams: [], routes: {} })).not.toThrow()
     expect(() => validateGatewayConfig({ upstreams: [{ id: 'p', baseURL: 'file:///tmp/x' }], routes: {} })).toThrow(/http/)
     expect(() => validateGatewayConfig({ upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }], routes: { group: [] } })).toThrow(/non-empty/)
@@ -215,14 +236,12 @@ describe('LLM gateway service', () => {
 
   it('reorders a route from the trace when auto switch is enabled', async () => {
     const { directory, service } = await tempService()
-    const fake = join(directory, 'fake-aio.mjs')
+    const fake = join(directory, 'gateway-runtime.cjs')
     await writeFile(fake, [
       "console.log(JSON.stringify({ host: '127.0.0.1', port: 3425, url: 'http://127.0.0.1:3425' }))",
       'setInterval(() => undefined, 1000)',
     ].join('\n'))
-    const previous = process.env.AIO_SDK_CLI
-    process.env.AIO_SDK_CLI = fake
-    try {
+    {
       await service.saveConfig({
         tokenEnv: 'AIO_GATEWAY_TEST_TOKEN',
         port: 0,
@@ -256,24 +275,19 @@ describe('LLM gateway service', () => {
       const runtime = JSON.parse(await readFile(service.runtimeConfigPath, 'utf8'))
       expect(runtime).not.toHaveProperty('autoSwitch')
       await service.stop()
-    } finally {
-      if (previous === undefined) delete process.env.AIO_SDK_CLI
-      else process.env.AIO_SDK_CLI = previous
     }
   })
 
-  it('starts and stops the SDK gateway process and reports its address', async () => {
+  it('starts and stops the bundled AIO gateway process and reports its address', async () => {
     const { directory, service } = await tempService()
     const dump = join(directory, 'env.json')
-    const fake = join(directory, 'fake-aio.mjs')
+    const fake = join(directory, 'gateway-runtime.cjs')
     await writeFile(fake, [
-      "import { writeFileSync } from 'node:fs'",
+      "const { writeFileSync } = require('node:fs')",
       `writeFileSync(${JSON.stringify(dump)}, JSON.stringify({ key: process.env.AIO_GATEWAY_KEY_P, token: process.env.AIO_GATEWAY_TEST_TOKEN }))`,
       "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3425, url: 'http://127.0.0.1:3425' }) + '\\n')",
       'setInterval(() => undefined, 1000)',
     ].join('\n'))
-    const previous = process.env.AIO_SDK_CLI
-    process.env.AIO_SDK_CLI = fake
     process.env.AIO_GATEWAY_TEST_TOKEN = '0123456789abcdef'
     try {
       await service.saveConfig({
@@ -303,42 +317,28 @@ describe('LLM gateway service', () => {
       expect(stopped.phase).toBe('stopped')
       expect(stopped.url).toBeUndefined()
     } finally {
-      if (previous === undefined) delete process.env.AIO_SDK_CLI
-      else process.env.AIO_SDK_CLI = previous
       delete process.env.AIO_GATEWAY_TEST_TOKEN
     }
   })
 
-  it('ignores a directory or drive path given as the SDK CLI', async () => {
+  it('reports a missing AIO gateway runtime', async () => {
     const { directory, service } = await tempService()
-    const previousCli = process.env.AIO_SDK_CLI
-    const previousRoot = process.env.AIO_SDK_ROOT
-    process.env.AIO_SDK_CLI = directory
-    process.env.AIO_SDK_ROOT = directory
-    try {
-      await service.saveConfig({
-        tokenEnv: 'AIO_GATEWAY_TEST_TOKEN',
-        port: 0,
-        upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
-        routes: { demo: [{ provider: 'p', model: 'm' }] },
-      })
-      expect(service.status().sdkAvailable).toBe(false)
-      await expect(service.start()).rejects.toThrow(/CLI was not found/)
-    } finally {
-      if (previousCli === undefined) delete process.env.AIO_SDK_CLI
-      else process.env.AIO_SDK_CLI = previousCli
-      if (previousRoot === undefined) delete process.env.AIO_SDK_ROOT
-      else process.env.AIO_SDK_ROOT = previousRoot
-    }
+    await rm(join(directory, 'gateway-runtime.cjs'))
+    await service.saveConfig({
+      tokenEnv: 'AIO_GATEWAY_TEST_TOKEN',
+      port: 0,
+      upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
+      routes: { demo: [{ provider: 'p', model: 'm' }] },
+    })
+    expect(service.status().sdkAvailable).toBe(false)
+    await expect(service.start()).rejects.toThrow(/gateway runtime was not found/)
   })
 
   it('keeps the generated caller token across restarts for agent configs', async () => {
     const { directory, service } = await tempService()
-    const fake = join(directory, 'fake-token-aio.mjs')
+    const fake = join(directory, 'gateway-runtime.cjs')
     await writeFile(fake, "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3425, url: 'http://127.0.0.1:3425' }) + '\\n'); setInterval(() => undefined, 1000)")
-    const previousCli = process.env.AIO_SDK_CLI
     const previousToken = process.env.AIO_GATEWAY_TOKEN
-    process.env.AIO_SDK_CLI = fake
     delete process.env.AIO_GATEWAY_TOKEN
     try {
       await service.saveConfig({
@@ -354,8 +354,6 @@ describe('LLM gateway service', () => {
       await service.stop()
       expect((await service.token()).value).toBe(config.token)
     } finally {
-      if (previousCli === undefined) delete process.env.AIO_SDK_CLI
-      else process.env.AIO_SDK_CLI = previousCli
       if (previousToken === undefined) delete process.env.AIO_GATEWAY_TOKEN
       else process.env.AIO_GATEWAY_TOKEN = previousToken
     }
@@ -363,19 +361,13 @@ describe('LLM gateway service', () => {
 
   it.runIf(process.platform === 'win32')('starts with an extended-length resource root', async () => {
     const { directory } = await tempService()
-    const sdk = join(directory, 'sdk')
-    await mkdir(sdk, { recursive: true })
-    await writeFile(join(sdk, 'aio.mjs'), [
+    await writeFile(join(directory, 'gateway-runtime.cjs'), [
       "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port: 3426, url: 'http://127.0.0.1:3426' }) + '\\n')",
       'setInterval(() => undefined, 1000)',
     ].join('\n'))
     const service = new LlmGatewayService(directory, `\\\\?\\${directory}`)
-    const previousCli = process.env.AIO_SDK_CLI
-    const previousRoot = process.env.AIO_SDK_ROOT
-    delete process.env.AIO_SDK_CLI
-    delete process.env.AIO_SDK_ROOT
     try {
-      expect(service.status().sdkPath).toBe(join(directory, 'sdk', 'aio.mjs'))
+      expect(service.status().sdkPath).toBe(join(directory, 'gateway-runtime.cjs'))
       await service.saveConfig({
         port: 0,
         upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
@@ -384,12 +376,7 @@ describe('LLM gateway service', () => {
       const running = await service.start()
       expect(running.phase).toBe('running')
       await service.stop()
-    } finally {
-      if (previousCli === undefined) delete process.env.AIO_SDK_CLI
-      else process.env.AIO_SDK_CLI = previousCli
-      if (previousRoot === undefined) delete process.env.AIO_SDK_ROOT
-      else process.env.AIO_SDK_ROOT = previousRoot
-    }
+    } finally { await service.stop() }
   })
 
   it('moves to a free port when the configured port is busy', async () => {
@@ -397,18 +384,16 @@ describe('LLM gateway service', () => {
     const server = createServer()
     servers.push(server)
     const busy = await listen(server)
-    const fake = join(directory, 'fake-port.mjs')
+    const fake = join(directory, 'gateway-runtime.cjs')
     await writeFile(fake, [
-      "import { readFileSync } from 'node:fs'",
+      "const { readFileSync } = require('node:fs')",
       "const index = process.argv.indexOf('--config')",
       "const config = JSON.parse(readFileSync(process.argv[index + 1], 'utf8'))",
       'const port = config.port',
       "process.stdout.write(JSON.stringify({ host: '127.0.0.1', port, url: `http://127.0.0.1:${port}` }) + '\\n')",
       'setInterval(() => undefined, 1000)',
     ].join('\n'))
-    const previous = process.env.AIO_SDK_CLI
-    process.env.AIO_SDK_CLI = fake
-    try {
+    {
       await service.saveConfig({
         port: busy,
         upstreams: [{ id: 'p', baseURL: 'http://127.0.0.1:1' }],
@@ -421,18 +406,13 @@ describe('LLM gateway service', () => {
       expect(running.portFallbackFrom).toBe(busy)
       expect((await service.config()).port).toBe(running.port)
       await service.stop()
-    } finally {
-      if (previous === undefined) delete process.env.AIO_SDK_CLI
-      else process.env.AIO_SDK_CLI = previous
     }
   })
 
   it('reports a gateway that exits before it is ready', async () => {
     const { directory, service } = await tempService()
-    const fake = join(directory, 'fake-aio-fail.mjs')
+    const fake = join(directory, 'gateway-runtime.cjs')
     await writeFile(fake, "process.stderr.write('missing driver\\n'); process.exit(1)")
-    const previous = process.env.AIO_SDK_CLI
-    process.env.AIO_SDK_CLI = fake
     process.env.AIO_GATEWAY_TEST_TOKEN = '0123456789abcdef'
     try {
       await service.saveConfig({
@@ -444,8 +424,6 @@ describe('LLM gateway service', () => {
       await expect(service.start()).rejects.toThrow(/missing driver/)
       expect(service.status().phase).toBe('failed')
     } finally {
-      if (previous === undefined) delete process.env.AIO_SDK_CLI
-      else process.env.AIO_SDK_CLI = previous
       delete process.env.AIO_GATEWAY_TEST_TOKEN
     }
   })

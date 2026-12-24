@@ -5,6 +5,9 @@
 /sidecar/grok-build-runtime/
 /sidecar/sdk/
 /sidecar/workbench-service.cjs
+/sidecar/gateway-runtime.cjs
+/sidecar/gateway-usage.cjs
+/sidecar/usage-worker.cjs
 /sidecar/omp-metadata-worker.cjs
 /workbench-dist/
 /src-tauri/target/

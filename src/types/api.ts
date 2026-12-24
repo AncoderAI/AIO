@@ -1142,9 +1142,9 @@ export interface LlmGatewayUpstream {
   baseURL: string
   driver?: string
   label?: string
-  /** Stored in the app config (0600) and passed to the SDK through a per-provider environment variable. */
+  /** Stored in the app config (0600) and passed to the gateway through a per-provider environment variable. */
   apiKey?: string
-  /** Environment variable the SDK process reads the API key from when no apiKey is stored. */
+  /** Environment variable the gateway reads the API key from when no apiKey is stored. */
   apiKeyEnv?: string
   models?: string[]
 }
@@ -1159,9 +1159,9 @@ export type LlmGatewayStrategy = 'order' | 'rotate'
 export type LlmGatewayAutoSwitchStrategy = 'health' | 'balanced' | 'rotate'
 
 /**
- * AIO reorders a route's candidates from the gateway trace before the SDK
+ * AIO reorders a route's candidates from the gateway trace before the runtime
  * picks one, so the active LLM follows recent health without agent restarts.
- * Stored beside the routes; never sent to the SDK.
+ * Stored beside the routes; never sent to the runtime.
  */
 export interface LlmGatewayAutoSwitch {
   enabled: boolean
@@ -1234,11 +1234,11 @@ export interface LlmGatewayStatus {
   tokenReady: boolean
   tokenSource: 'environment' | 'generated' | 'none'
   restartRequired: boolean
-  /** Whether each upstream has a key stored or its apiKeyEnv is present in the SDK process environment. */
+  /** Whether each upstream has a key stored or its apiKeyEnv is present in the gateway environment. */
   credentials: Record<string, boolean>
-  /** Path of the generated SDK config written by AIO. */
+  /** Path of the generated gateway config written by AIO. */
   runtimeConfigPath: string
-  /** Whether the AIO SDK gateway CLI was found. */
+  /** Legacy bridge field names for the bundled desktop gateway and its path. */
   sdkAvailable: boolean
   sdkPath?: string
   /** Configured port that was busy on the last start; the gateway moved to `port`. */

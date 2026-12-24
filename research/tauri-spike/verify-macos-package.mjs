@@ -35,6 +35,7 @@ function run(file, args, options = {}) {
   return result.stdout
 }
 
+run(node, [fileURLToPath(new URL('./verify-desktop-gateway.mjs', import.meta.url)), resources])
 const handshake = JSON.parse(run(node, [probe], { input: '{"id":1,"type":"handshake"}\n' }).trim())
 assert.equal(handshake.id, 1)
 assert.equal(handshake.protocol, 1)

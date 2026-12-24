@@ -25,7 +25,7 @@ const status: LlmGatewayStatus = {
   restartRequired: false,
   credentials: { deepseek: true },
   sdkAvailable: true,
-  sdkPath: 'C:/sdk/aio.mjs',
+  sdkPath: 'C:/probe-sidecar/gateway-runtime.cjs',
 }
 const traceEntries: LlmGatewayTraceEntry[] = [
   { seq: 1, routeId: 1, at: '2026-12-05T00:00:00.000Z', model: 'fast', dialect: 'openai-chat', provider: 'deepseek', candidateModel: 'deepseek-chat', attempt: 0, outcome: 'next', error: '429' },

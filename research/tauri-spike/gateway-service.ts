@@ -310,7 +310,7 @@ function traceEntry(value: unknown): LlmGatewayTraceEntry | undefined {
   }
 }
 
-/** Config sent to the SDK: stored keys become environment variable references. */
+/** Config sent to the bundled runtime: stored keys become environment variable references. */
 export function runtimeGatewayConfig(config: LlmGatewayConfig, claudeRoute?: string): { config: LlmGatewayConfig & { groupDefaults?: LlmGatewayDefaults }; env: Record<string, string> } {
   const env: Record<string, string> = {}
   const upstreams = config.upstreams.map((upstream) => {
@@ -355,8 +355,8 @@ function modelIds(value: unknown): string[] {
 
 /**
  * Owns the standalone `aio gateway` process and the config/trace files a UI
- * edits and reads. The SDK remains the only component that validates routing
- * config against real drivers and applies it; AIO keeps provider presets, keys
+ * edits and reads. The bundled runtime remains the component that validates routing
+ * config against AIO's built-in drivers and applies it; AIO keeps provider presets, keys
  * and the compiled runtime config.
  */
 export class LlmGatewayService {
@@ -388,7 +388,7 @@ export class LlmGatewayService {
     this.configPath = resolve(appData, 'llm-gateway.json')
     this.runtimeConfigPath = resolve(appData, 'llm-gateway.runtime.json')
     this.tracePath = resolve(appData, 'llm-gateway-trace.jsonl')
-    const sdk = this.#sdkCli()
+    const runtime = this.#gatewayRuntime()
     this.#status = {
       phase: 'stopped',
       configPath: this.configPath,
@@ -399,13 +399,13 @@ export class LlmGatewayService {
       tokenSource: process.env[DEFAULT_TOKEN_ENV] ? 'environment' : 'none',
       restartRequired: false,
       credentials: {},
-      sdkAvailable: sdk !== undefined,
-      ...(sdk ? { sdkPath: sdk } : {}),
+      sdkAvailable: this.#runtimeAvailable(),
+      sdkPath: runtime,
     }
   }
 
   status(): LlmGatewayStatus {
-    const sdk = this.#sdkCli()
+    const runtime = this.#gatewayRuntime()
     const autoSwitch = this.#autoSwitchStatus()
     return {
       ...this.#status,
@@ -413,8 +413,8 @@ export class LlmGatewayService {
       runtimeConfigPath: this.runtimeConfigPath,
       tracePath: this.tracePath,
       credentials: this.#credentials(this.#config),
-      sdkAvailable: sdk !== undefined,
-      ...(sdk ? { sdkPath: sdk } : { sdkPath: undefined }),
+      sdkAvailable: this.#runtimeAvailable(),
+      sdkPath: runtime,
       ...(autoSwitch ? { autoSwitch } : {}),
     }
   }
@@ -454,10 +454,8 @@ export class LlmGatewayService {
       await this.#writeConfig(config)
     }
     const { env: keyEnv } = runtimeGatewayConfig(config)
-    const cli = this.#sdkCli()
-    if (!cli) {
-      throw new Error('AIO SDK CLI was not found. Set AIO_SDK_CLI to aio.mjs or apps/aio/src/cli.js, or AIO_SDK_ROOT to the AIO SDK checkout.')
-    }
+    const runtime = this.#gatewayRuntime()
+    if (!this.#runtimeAvailable()) throw new Error('AIO gateway runtime was not found')
     await this.#writeRuntimeConfig(config)
     const tokenEnv = config.tokenEnv ?? DEFAULT_TOKEN_ENV
     let token = process.env[tokenEnv] ?? config.token
@@ -483,7 +481,7 @@ export class LlmGatewayService {
     // Optional even when an older sidecar lacks the observer.
     const observer = pathToFileURL(join(__dirname, 'gateway-usage.cjs')).href
     const preload = `await import(${JSON.stringify(observer)}).catch(() => {})`
-    const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, cli, 'gateway', '--config', this.runtimeConfigPath, '--routing-trace', this.tracePath, '--watch-config'], {
+    const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, runtime, 'gateway', '--config', this.runtimeConfigPath, '--routing-trace', this.tracePath, '--watch-config'], {
       cwd: this.#resourceRoot,
       env: { ...process.env, ...keyEnv, [tokenEnv]: token },
       windowsHide: true,
@@ -784,21 +782,12 @@ export class LlmGatewayService {
     return this.#config
   }
 
-  #sdkCli(): string | undefined {
-    const candidates = [
-      process.env.AIO_SDK_CLI ? stripWindowsExtendedPath(process.env.AIO_SDK_CLI.trim()) : undefined,
-      process.env.AIO_SDK_ROOT ? join(stripWindowsExtendedPath(process.env.AIO_SDK_ROOT.trim()), 'apps', 'aio', 'src', 'cli.js') : undefined,
-      process.env.AIO_SDK_ROOT ? join(stripWindowsExtendedPath(process.env.AIO_SDK_ROOT.trim()), 'dist', 'aio.mjs') : undefined,
-      join(this.#resourceRoot, 'sdk', 'aio.mjs'),
-      resolve(this.#resourceRoot, '..', 'sdk', 'aio.mjs'),
-      resolve(this.#resourceRoot, '..', '..', '..', '..', 'AIO-SDK', 'apps', 'aio', 'src', 'cli.js'),
-      resolve(this.#resourceRoot, '..', '..', '..', '..', 'AIO-SDK', 'apps', 'aio', 'dist', 'aio.mjs'),
-    ].filter((value): value is string => Boolean(value))
-    // Only files are executable here: a drive or folder path picked from the
-    // environment made Node fail with EISDIR before the gateway could start.
-    return candidates.find((candidate) => {
-      try { return statSync(candidate).isFile() } catch { return false }
-    })
+  #gatewayRuntime(): string {
+    return join(this.#resourceRoot, 'gateway-runtime.cjs')
+  }
+
+  #runtimeAvailable(): boolean {
+    try { return statSync(this.#gatewayRuntime()).isFile() } catch { return false }
   }
 
   #readAddress(child: ChildProcessByStdio<null, Readable, Readable>): Promise<{ host: string; port: number; url: string }> {

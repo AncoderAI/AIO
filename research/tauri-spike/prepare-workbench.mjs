@@ -6,7 +6,6 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { build as viteBuild } from 'vite'
 import { stageGrokBuildRuntime } from './stage-grok-build-runtime.mjs'
-import { stageGatewaySdk } from './stage-gateway-sdk.mjs'
 
 const require = createRequire(import.meta.url)
 const esbuild = require(require.resolve('esbuild', {
@@ -32,12 +31,12 @@ if (process.platform === 'win32') {
 await viteBuild({ configFile: local('workbench-vite.config.ts') })
 await copyFile(local('ui/preview-fixture.html'), local('workbench-dist/preview-fixture.html'))
 await stageGrokBuildRuntime()
-await stageGatewaySdk()
 await esbuild.build({
   entryPoints: {
     'workbench-service': local('workbench-service.ts'),
     'usage-worker': local('usage-worker.ts'),
     'gateway-usage': local('usage/gateway-preload.ts'),
+    'gateway-runtime': local('gateway-runtime.ts'),
     'omp-metadata-worker': local('omp-metadata-worker.ts'),
     'aio-bot-cli': local('bot-cli.ts'),
     'grok-build-runtime/grok-build-worker': local('cli-plugins/grok-build/worker.ts'),
