@@ -48,12 +48,23 @@
 .activity-status--waiting, .activity-status--failed { color: var(--warning); background: var(--warning-soft); }
 
 .page-header .eyebrow { color: var(--accent); font-size: 10.5px; font-weight: 600; }
+.skill-import { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px; padding: 16px; border: var(--border-width) solid var(--border); border-radius: 12px; background: var(--surface-subtle); }
+.skill-import strong { font-size: 13px; font-weight: 600; }
+.skill-import p { margin: 4px 0 0; color: var(--text-secondary); font-size: 11.5px; }
+.skill-import__actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.skill-import__status { margin: 10px 0; color: var(--text-secondary); font-size: 11.5px; overflow-wrap: anywhere; }
+.skill-count { margin: 18px 0 0; color: var(--text-secondary); font-size: 11.5px; }
 .skill-group { margin-top: 22px; }
 .skill-group__heading { display: flex; align-items: center; justify-content: space-between; padding-bottom: 7px; border-bottom: var(--border-width) solid var(--border); color: var(--text-secondary); font-size: 11px; font-weight: 560; }
 .skill-group__heading span { color: var(--text-tertiary); }
 .skill-list { display: flex; flex-direction: column; }
-.skill-row { width: 100%; min-height: 62px; display: flex; align-items: center; gap: 12px; padding: 11px 6px; border-bottom: var(--border-width) solid var(--border); color: inherit; background: transparent; text-align: left; }
+.skill-row { width: 100%; min-height: 62px; display: flex; align-items: center; gap: 12px; padding: 6px; border-bottom: var(--border-width) solid var(--border); color: inherit; background: transparent; text-align: left; }
 .skill-row:hover { background: var(--surface-subtle); }
+.skill-row__open { min-width: 0; min-height: 50px; flex: 1; display: flex; align-items: center; gap: 12px; padding: 5px 0; color: inherit; background: transparent; text-align: left; }
+.skill-row__open > svg { flex: 0 0 auto; color: var(--text-tertiary); }
+.skill-row--disabled .skill-row__icon { color: var(--text-tertiary); background: var(--surface-hover); }
+.skill-row__state { color: var(--text-tertiary); font-size: 10.5px; white-space: nowrap; }
+.skill-row__toggle { flex: 0 0 auto; font-size: 10.5px; }
 .skill-row__icon { width: 30px; height: 30px; display: grid; place-items: center; flex: 0 0 auto; border-radius: 8px; color: var(--accent); background: var(--accent-bg); }
 .skill-row__body { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 .skill-row__title { display: flex; align-items: center; gap: 7px; }

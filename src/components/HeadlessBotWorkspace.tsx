@@ -23,10 +23,11 @@ import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/ri
 import { useI18n } from '@/lib/i18n'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
-import type { BotDispatchSummary, BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction, PromptImage } from '@/types/api'
+import type { BotDispatchSummary, BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction, PromptImage, SkillRecord } from '@/types/api'
 import type { CodingActivity } from '@/types/coding'
 import { AssistantReply } from './CodingActivityList'
 import { HeadlessMessageActions } from './HeadlessMessageActions'
+import { SelectedSkillChips, SlashSkillPicker, useSlashSkillPicker, withSelectedSkills } from './SlashSkillPicker'
 import './HeadlessBotWorkspace.css'
 
 interface HeadlessBotMessage {
@@ -119,6 +120,7 @@ interface QueuedMessage {
 
 interface HeadlessBotScope {
   draft: string
+  selectedSkills?: SkillRecord[]
   images?: DraftImage[]
   messages: HeadlessBotMessage[]
   resume?: string
@@ -387,6 +389,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   resolveModelRoute?(provider: HeadlessProvider, fallback?: string): Promise<string | undefined>
   role?: 'bot' | 'ordinary'
   botPicker?: ReactNode
+  skills?: SkillRecord[]
+  onEnableSkill?(path: string): Promise<string | undefined>
   available?: boolean
   /** Why the selected provider cannot accept a turn, when it is unavailable. */
   unavailableDetail?: string
@@ -418,6 +422,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   resolveModelRoute,
   role = 'ordinary',
   botPicker,
+  skills, onEnableSkill,
   available = true,
   unavailableDetail,
   messageEnterAction = 'send',
@@ -473,6 +478,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const pendingCancels = useRef(new Map<string, { promise: Promise<boolean>; resolve(value: boolean): void }>())
   const queueSequence = useRef(0)
   const composing = useRef(false)
+  const draftRef = useRef<HTMLTextAreaElement>(null)
   const runningChangeRef = useRef(onRunningChange)
   const pendingInputActivityVersion = useSyncExternalStore(
     subscribePendingInputActivity,
@@ -567,7 +573,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     aria: 'Headless coding workspace', select: 'Select a coding agent.', empty: `Send a task to ${providerName}.`, noProject: 'Open a project first.',
     unavailable: `${providerName} is unavailable.`, placeholder: `Ask ${providerName}…`, failed: 'The headless task failed.',
   }
-  const hasDraft = Boolean(scope?.draft.trim() || scope?.images?.length)
+  const hasDraft = Boolean(scope?.draft.trim() || scope?.images?.length || scope?.selectedSkills?.length)
   const queuedCount = scope?.queued?.length ?? 0
   const canContinue = !initialSession || Boolean(scope?.resume)
   // Composing never depends on provider readiness: a temporary CLI detection
@@ -581,6 +587,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const patch = (target: string, change: (current: HeadlessBotScope) => HeadlessBotScope) => {
     setScopes((current) => ({ ...current, [target]: change(current[target] ?? { draft: '', messages: [] }) }))
   }
+  const skillPicker = useSlashSkillPicker({ value: scope?.draft ?? '', skills, onEnableSkill, inputRef: draftRef, onInsert: (value, skill) => {
+    if (!key) return
+    patch(key, (current) => ({ ...current, draft: value,
+      selectedSkills: current.selectedSkills?.some((item) => item.path === skill.path) ? current.selectedSkills : [...(current.selectedSkills ?? []), skill] }))
+    onDraftContentChange?.(true)
+  } })
 
   const releaseRestoredJob = (target: string, jobId: string, handled?: readonly string[]) => {
     if (handled?.length) {
@@ -1061,10 +1073,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     setShowLatestMessages(false)
     const id = ++queueSequence.current
     if (hasDraft) {
-      onMessageAccepted?.(scope?.draft.trim() || t('composer.images.describe'))
+      onMessageAccepted?.(withSelectedSkills(scope?.draft ?? '', scope?.selectedSkills ?? [], locale) || t('composer.images.describe'))
       if (canDispatch && hostReconciledKey === key && !busy && !queuedCount
         && !scope?.waitingForWorktree && !scope?.restoredJobId && !inFlight.current.has(key) && scope) {
-        const text = scope.draft.trim() || t('composer.images.describe')
+        const text = withSelectedSkills(scope.draft, scope.selectedSkills ?? [], locale) || t('composer.images.describe')
         void startTurn({ id, text, images: scope.images }, true)
         return
       }
@@ -1072,7 +1084,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     const submittedAt = Date.now()
     patch(key, (current) => {
       const images = current.images
-      const text = current.draft.trim() || (images?.length ? t('composer.images.describe') : '')
+      const text = withSelectedSkills(current.draft, current.selectedSkills ?? [], locale) || (images?.length ? t('composer.images.describe') : '')
       if (!text) return { ...current, queuePaused: false }
       const queued = current.queued ?? []
       const placement = insertLiveFollowUp(current.messages, {
@@ -1083,6 +1095,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       return {
         ...current,
         draft: '',
+        selectedSkills: undefined,
         images: undefined,
         messages: placement.messages,
         queued: !preparing && current.error && !images?.length ? [message, ...queued] : [...queued, message],
@@ -1108,7 +1121,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     savePendingNow([delivery, ...(scope?.queued ?? []).filter(({ id }) => id !== message.id)], false)
     patch(key, (current) => ({
       ...current,
-      ...(fromDraft ? { draft: '', images: undefined, queuePaused: false } : {}),
+      ...(fromDraft ? { draft: '', selectedSkills: undefined, images: undefined, queuePaused: false } : {}),
       queued: current.queued?.filter(({ id }) => id !== message.id),
       pendingDelivery: delivery,
       job: undefined,
@@ -1284,8 +1297,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           : !admitted && message.images?.length ? [message, ...(current.queued ?? [])] : current.queued
         return {
           ...current,
-          draft: admitted || message.images?.length || (role === 'bot' && !withdrewWhileWaiting)
+          draft: fromDraft && scope?.selectedSkills?.length ? (current.draft || scope.draft) : admitted || message.images?.length || (role === 'bot' && !withdrewWhileWaiting)
             ? current.draft : current.draft ? `${prompt}\n${current.draft}` : prompt,
+          selectedSkills: fromDraft ? (current.selectedSkills?.length ? current.selectedSkills : scope?.selectedSkills) : current.selectedSkills,
           queued: queued?.map((entry) => entry.steered ? { ...entry, steered: false } : entry),
           messages: admitted ? current.messages : current.messages.slice(0, -2),
           error: withdrewWhileWaiting ? undefined : errorMessage(error),
@@ -1380,6 +1394,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }, [canDispatch, busy, hostReconciledKey, key, nextMessage, queuedCount, scope?.queuePaused, scope?.restoredJobId, scope?.waitingForWorktree, startTurn])
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (skillPicker.onKeyDown(event)) return
     if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
       || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || messageEnterAction === 'newline') return
     event.preventDefault()
@@ -1815,6 +1830,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }}>{locale === 'zh-CN' ? '继续发送' : 'Resume queue'}</button>
     </div> : null}
     <form className="headless-bot-workspace__composer" onSubmit={submit}>
+      {skillPicker.open ? <SlashSkillPicker skills={skillPicker.filtered} selected={skillPicker.selected} locale={locale} onChoose={skillPicker.choose} /> : null}
+      <SelectedSkillChips skills={scope?.selectedSkills ?? []} locale={locale} onRemove={(index) => {
+        if (key) patch(key, (current) => ({ ...current, selectedSkills: current.selectedSkills?.filter((_, itemIndex) => itemIndex !== index) }))
+        onDraftContentChange?.(Boolean(scope?.draft.trim() || scope?.images?.length || (scope?.selectedSkills?.length ?? 0) > 1))
+      }} />
       {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree')}</p> : null}
       {scope?.restoredJobId ? <p className="headless-bot-workspace__hint" role="status">
         {locale === 'zh-CN'
@@ -1833,11 +1853,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {!canContinue ? <p className="headless-bot-workspace__hint">{locale === 'zh-CN' ? '此会话未保存续接点。' : 'This session has no saved continuation point.'}</p> : null}
       {scope?.images?.length ? <div className="headless-image-strip" aria-label={t('composer.attachments.aria')}>
         {scope.images.map((image) => <ImagePreview key={image.id} image={image} onRemove={() => {
-          if (!composing.current) onDraftContentChange?.(Boolean(scope.draft.trim() || scope.images?.some((item) => item.id !== image.id)))
+          if (!composing.current) onDraftContentChange?.(Boolean(scope.draft.trim() || scope.selectedSkills?.length || scope.images?.some((item) => item.id !== image.id)))
           if (key) patch(key, (current) => ({ ...current, images: current.images?.filter(({ id }) => id !== image.id), error: undefined }))
         }} />)}
       </div> : null}
       <textarea
+        ref={draftRef}
         onPaste={pasteImages}
         onMouseDown={preserveSelectionForRightClickPaste}
         onContextMenu={pasteIntoTextarea}
@@ -1849,14 +1870,17 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         onChange={(event) => {
           const draft = event.target.value
           if (!composing.current && !(event.nativeEvent as InputEvent).isComposing) {
-            onDraftContentChange?.(Boolean(draft.trim() || scope?.images?.length))
+            onDraftContentChange?.(Boolean(draft.trim() || scope?.selectedSkills?.length || scope?.images?.length))
           }
           if (key) patch(key, (current) => ({ ...current, draft }))
+          skillPicker.update(draft, event.target.selectionStart, composing.current || (event.nativeEvent as InputEvent).isComposing)
         }}
-        onCompositionStart={() => { composing.current = true }}
+        onClick={(event) => skillPicker.update(scope?.draft ?? '', event.currentTarget.selectionStart)}
+        onCompositionStart={() => { composing.current = true; skillPicker.update(scope?.draft ?? '', draftRef.current?.selectionStart ?? 0, true) }}
         onCompositionEnd={(event) => {
           composing.current = false
-          onDraftContentChange?.(Boolean(event.currentTarget.value.trim() || scope?.images?.length))
+          skillPicker.update(event.currentTarget.value, event.currentTarget.selectionStart)
+          onDraftContentChange?.(Boolean(event.currentTarget.value.trim() || scope?.selectedSkills?.length || scope?.images?.length))
         }}
         onKeyDown={onKeyDown}
       />

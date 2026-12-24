@@ -30,6 +30,7 @@ import { useComposerImages } from '@/hooks/useComposerImages'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { LongRunPanel } from './LongRunPanel'
+import { SelectedSkillChips, SlashSkillPicker, useSlashSkillPicker, withSelectedSkills } from './SlashSkillPicker'
 import { IconButton, MenuSelect, type MenuSelectGroup } from './ui'
 
 interface ComposerProps {
@@ -57,6 +58,7 @@ interface ComposerProps {
   messageEnterAction?: MessageEnterAction
   contextUsage?: PrimeContextUsage
   skills: SkillRecord[]
+  onEnableSkill?(path: string): Promise<string | undefined>
   /** Other sidebar sessions in the active project, available as @title references. */
   sessions?: SessionRecord[]
   /** Browser annotations auto-attach as a composer attachment while any exist. */
@@ -143,6 +145,7 @@ export const Composer = memo(function Composer({
   messageEnterAction = 'queue',
   contextUsage,
   skills,
+  onEnableSkill,
   sessions = [],
   annotations = EMPTY_ANNOTATIONS,
   terminalSelection,
@@ -171,8 +174,9 @@ export const Composer = memo(function Composer({
   onClearAnnotations = noop,
   onClearTerminalSelection = noop,
 }: ComposerProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const [value, setValue] = useState(takeComposerDraft)
+  const [selectedSkills, setSelectedSkills] = useState<SkillRecord[]>([])
   const [menu, setMenu] = useState<'add' | 'mention' | 'command' | null>(null)
   const [sessionReferenceIds, setSessionReferenceIds] = useState<ReadonlyMap<string, string>>(() => new Map())
   const [activeSuggestion, setActiveSuggestion] = useState(0)
@@ -200,6 +204,12 @@ export const Composer = memo(function Composer({
   const mountedRef = useRef(true)
   const enabledSkills = useMemo(() => skills.filter((skill) => skill.enabled), [skills])
   const terminalMode = Boolean(onSendToTerminal)
+  const skillPicker = useSlashSkillPicker({ value, skills: terminalMode ? skills : [], onEnableSkill, inputRef: textareaRef, onInsert: (draft, skill) => {
+    setValue(draft)
+    setSelectedSkills((current) => current.some((item) => item.path === skill.path) ? current : [...current, skill])
+  } })
+
+  useEffect(() => { setSelectedSkills([]) }, [terminalTarget])
 
   useEffect(() => {
     if (terminalMode) { setMenu(null); return }
@@ -305,7 +315,8 @@ export const Composer = memo(function Composer({
     const currentAnnotations = annotationsRef.current
     const draftValue = valueOverride ?? value
     if (onSendToTerminal) {
-      if (!draftValue.trim() || loading || disabled || submittingRef.current) return
+      const prompt = withSelectedSkills(draftValue, selectedSkills, locale)
+      if (!prompt || loading || disabled || submittingRef.current) return
       if (currentImages.length || currentUnsupportedFiles.length || currentAnnotations.length || imageAttachments.hasPending()) {
         setAttachmentError(t('composer.terminal.textOnly'))
         return
@@ -314,8 +325,11 @@ export const Composer = memo(function Composer({
       setMenu(null)
       submittingRef.current = true
       try {
-        await onSendToTerminal(draftValue)
-        if (mountedRef.current) setValue((current) => current === draftValue ? '' : current)
+        await onSendToTerminal(prompt)
+        if (mountedRef.current && textareaRef.current?.value === draftValue) {
+          setValue((current) => current === draftValue ? '' : current)
+          setSelectedSkills((current) => current === selectedSkills ? [] : current)
+        }
       } catch (error) {
         if (mountedRef.current) setAttachmentError(errorMessage(error))
       } finally {
@@ -592,6 +606,7 @@ export const Composer = memo(function Composer({
       >
         {imageAttachments.dragging ? <div className="composer-drop-feedback" aria-hidden="true"><Paperclip size={18} />{t('composer.drop.hint')}</div> : null}
         <div className="composer-input">
+          {terminalMode && skillPicker.open ? <SlashSkillPicker skills={skillPicker.filtered} selected={skillPicker.selected} locale={locale} onChoose={skillPicker.choose} /> : null}
           <textarea
             onMouseDown={preserveSelectionForRightClickPaste}
             onContextMenu={pasteIntoTextarea}
@@ -603,10 +618,16 @@ export const Composer = memo(function Composer({
             aria-label={t('composer.input.aria', { shortName })}
             role="combobox"
             aria-autocomplete="list"
-            aria-expanded={Boolean(menu && suggestions.length)}
+            aria-expanded={terminalMode ? skillPicker.open : Boolean(menu && suggestions.length)}
             aria-controls={menu ? menuId : undefined}
             aria-activedescendant={menu && suggestions.length ? `${menuId}-option-${activeSuggestion}` : undefined}
-            onChange={(event) => setValue(event.target.value)}
+            onChange={(event) => {
+              setValue(event.target.value)
+              if (terminalMode) skillPicker.update(event.target.value, event.target.selectionStart, (event.nativeEvent as InputEvent).isComposing)
+            }}
+            onClick={(event) => { if (terminalMode) skillPicker.update(value, event.currentTarget.selectionStart) }}
+            onCompositionStart={() => { if (terminalMode) skillPicker.update(value, textareaRef.current?.selectionStart ?? value.length, true) }}
+            onCompositionEnd={(event) => { if (terminalMode) skillPicker.update(event.currentTarget.value, event.currentTarget.selectionStart) }}
             onPaste={(event) => {
               const files = [...event.clipboardData.items]
                 .filter((item) => item.kind === 'file')
@@ -621,6 +642,7 @@ export const Composer = memo(function Composer({
               void imageAttachments.ingest(files)
             }}
             onKeyDown={(event) => {
+              if (terminalMode && skillPicker.onKeyDown(event)) return
               if (event.key === 'Backspace') acceptedMentionRef.current = null
               if (menu && suggestions.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
                 event.preventDefault()
@@ -654,6 +676,7 @@ export const Composer = memo(function Composer({
             }}
           />
         </div>
+        {terminalMode ? <SelectedSkillChips skills={selectedSkills} locale={locale} onRemove={(index) => setSelectedSkills((current) => current.filter((_, itemIndex) => itemIndex !== index))} /> : null}
         {menu && suggestions.length ? (
           <div ref={menuRef} id={menuId} className="composer-menu" role="listbox" aria-label={menu === 'command' ? t('composer.menu.commands') : menu === 'mention' ? t('composer.menu.sessionsAndSkills') : t('composer.menu.addContext')}>
             {suggestions.map((suggestion, index) => (
@@ -953,7 +976,7 @@ export const Composer = memo(function Composer({
                 type="button"
                 className="send-button"
                 aria-label={t('composer.actions.sendAria')}
-                disabled={(terminalMode ? !value.trim() : !value.trim() && images.length === 0 && unsupportedFiles.length === 0 && annotations.length === 0 && !terminalSelection?.text) || processingImages || submitting || loading || disabled}
+                disabled={(terminalMode ? !value.trim() && !selectedSkills.length : !value.trim() && images.length === 0 && unsupportedFiles.length === 0 && annotations.length === 0 && !terminalSelection?.text) || processingImages || submitting || loading || disabled}
                 onClick={() => void submit()}
               >
                 <ArrowUp size={17} />

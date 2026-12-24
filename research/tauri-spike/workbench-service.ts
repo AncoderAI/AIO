@@ -27,6 +27,8 @@ import { createBucketedCatalogIo } from '../../electron/main/sessions/bucketed'
 import { SessionMetadataCatalog } from '../../electron/main/sessions/catalog'
 import type { SessionMetadataReader } from '../../electron/main/sessions/metadata'
 import { PluginService } from '../../electron/main/plugins'
+import { importSkills } from './skill-import'
+import { aioSkillRoot, discoverAioPlugins, setAioSkillEnabled } from './skill-library'
 import { createOmpSessionMetadataReader, ompSessionRoot, ompSessionServiceOptions, ompTimestampFromSessionName, readOmpHistorySummary } from '../../electron/main/sessions/omp'
 import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesktopStateStore, type FolderIdentity, type JsonStateStore, type PersistedProject, type SavedTerminalRestore } from '../../electron/main/store'
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
@@ -1521,6 +1523,8 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'skill-runs:get': return null
     case 'browser:state': return { tabs: [], selectedTabId: null }
     case 'plugins:list': return context.plugins.list(first)
+    case 'plugins:import-skills': return importSkills(first, aioSkillRoot())
+    case 'plugins:set-skill-enabled': return setAioSkillEnabled(context.plugins, first, second, third)
     case 'plugins:refresh': return context.plugins.refresh()
     case 'plugins:install': return context.plugins.install(first)
     case 'plugins:install-extension': return context.plugins.installExtension(first)
@@ -1951,6 +1955,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   context = { store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
+    { discover: discoverAioPlugins },
   ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => {
     clearInterval(worktreeRetryTimer)
     clearInterval(disposalTimer)
@@ -2308,8 +2313,10 @@ After context compaction or a restart, use task-list --json to find your existin
     'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'app:open-document', 'git:status', 'git:diff', 'git:history'])
   lines.on('line', (line) => {
     try {
-      if (Buffer.byteLength(line) > MAX_WIRE_LINE_BYTES) throw new TypeError('Request exceeded the wire limit')
+      const bytes = Buffer.byteLength(line)
+      if (bytes > 17 * 1024 * 1024) throw new TypeError('Request exceeded the wire limit')
       const request = requireRequest(JSON.parse(line))
+      if (bytes > MAX_WIRE_LINE_BYTES && request.channel !== 'plugins:import-skills') throw new TypeError('Request exceeded the wire limit')
       if (request.channel === 'terminal:submit-task' && typeof request.args[2] === 'string') {
         try { registerTerminalSubmission(requireId(request.args[2], 'terminal submission id')) } catch { /* Dispatch returns the validation error. */ }
       }

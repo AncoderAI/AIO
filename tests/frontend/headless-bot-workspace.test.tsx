@@ -7,7 +7,7 @@ import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
 import { buildPendingInputStorageKey, loadPendingInputs, savePendingInputs } from '../../src/lib/headless-pending-input'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
+import type { BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask, SkillRecord } from '../../src/types/api'
 import type { BotChoice } from '../../src/components/BotSelector'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -58,12 +58,13 @@ describe('HeadlessBotWorkspace', () => {
   })
 
   const render = async (
-    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true,
+    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true, skills?: SkillRecord[],
   ) => {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
           visible={visible}
+          skills={skills}
           initialSession={initialSession}
           botConversationId={role === 'bot' ? conversationId : undefined} botPicker={<span>Picker</span>} />
       </I18nProvider>,
@@ -78,6 +79,41 @@ describe('HeadlessBotWorkspace', () => {
     })
     await act(async () => input.form!.requestSubmit())
   }
+
+  it('inserts a selected skill instruction into the headless draft without sending it immediately', async () => {
+    const path = '/repo/.codex/skills/review/SKILL.md'
+    await render('project-a', '/repo', 'conversation-1', undefined, true, [
+      { id: 'review', name: 'Review', description: 'Review files', kind: 'skill', location: 'project', path, enabled: true },
+    ])
+    const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'Please /rev these files')
+      input.setSelectionRange(11, 11)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(container.querySelector('[role="listbox"]')).not.toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="option"]')!.click())
+    const expected = `Please  these files\n\nRead and execute the skill instructions in "${path}".`
+    expect(input.value).toBe('Please  these files')
+    expect(container.querySelector('.slash-skill-chip')?.textContent).toContain('Review')
+    expect(run).not.toHaveBeenCalled()
+    await act(async () => input.form!.requestSubmit())
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ prompt: expected }), expect.any(Function), expect.any(AbortSignal))
+  })
+
+  it('keeps selected skills inside their headless conversation scope', async () => {
+    const skill: SkillRecord = { id: 'review', name: 'Review', description: '', kind: 'skill', location: 'project', path: '/repo/review/SKILL.md', enabled: true }
+    await render('project-a', '/repo', 'first', undefined, true, [skill])
+    const input = () => container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input(), '/')
+      input().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="option"]')!.click())
+    expect(container.querySelector('.slash-skill-chip')).not.toBeNull()
+    await render('project-b', '/other', 'second', undefined, true, [skill])
+    expect(container.querySelector('.slash-skill-chip')).toBeNull()
+  })
 
   it('restores each child generation once and ignores old-conversation reads after switching tabs', async () => {
     const row = { id: 'child-1', task: 'inspect', generation: 1, agent: 'pi', model: 'magpie/value',

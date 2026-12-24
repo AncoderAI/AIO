@@ -22,8 +22,15 @@ it.each([undefined, 'bot'] as const)('opens PI from the %s headless menu and rou
     headless: { run }, projects: { createAgentWorktree: create },
   } })
   try {
+    const installedPath = 'C:/Users/Example User/.aio/skills/review/SKILL.md'
+    const enable = vi.fn(async () => installedPath)
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
       projectId="source" cwd="/source" legacy={(_visible, controls) => controls}
+      skills={[
+        { id: 'review', name: 'Review', description: 'Review code', kind: 'skill', location: 'user', enabled: false, path: '/external/review/SKILL.md' },
+        { id: 'docs', name: 'Docs', description: 'Update docs', kind: 'skill', location: 'user', enabled: true, path: '/library/docs/SKILL.md' },
+      ]}
+      onEnableSkill={enable}
       cliPlugins={[{ id: 'pi', name: 'PI', version: '1.0.0', installed: true, enabled: true, compatible: true, available: true, ready: true }]}
     /></I18nProvider>))
     const menu = container.querySelector<HTMLButtonElement>(`[data-testid="headless-new-${role ? 'bot' : 'runtime'}"] button`)!
@@ -33,12 +40,19 @@ it.each([undefined, 'bot'] as const)('opens PI from the %s headless menu and rou
     await act(async () => option.click())
     const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'PI prompt')
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'PI prompt /')
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
+    const options = input.form!.querySelectorAll<HTMLButtonElement>('.slash-skill-picker [role="option"]')
+    expect(options).toHaveLength(2)
+    await act(async () => options[0].click())
+    expect(enable).toHaveBeenCalledWith('/external/review/SKILL.md')
+    expect(input.value.trim()).toBe('PI prompt')
+    expect(input.form!.querySelector('.slash-skill-chip')?.textContent).toContain('Review')
     await act(async () => input.form!.requestSubmit())
     expect(create).toHaveBeenCalledExactlyOnceWith('/source', { kind: 'headless', agent: 'pi', role })
-    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'pi', projectId: 'pi-project', cwd: '/pi-tree', prompt: 'PI prompt' })
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'pi', projectId: 'pi-project', cwd: '/pi-tree', prompt: expect.stringContaining('PI prompt') })
+    expect(run.mock.calls[0][0].prompt).toContain(installedPath)
     expect(run.mock.calls[0][0].role).toBe(role)
   } finally {
     act(() => root.unmount())

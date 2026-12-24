@@ -1,11 +1,12 @@
 import { Send, SquareTerminal } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from 'react'
-import type { CodingCliPluginStatus, TerminalAgent } from '@/types/api'
+import type { CodingCliPluginStatus, SkillRecord, TerminalAgent } from '@/types/api'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { isComposerImage, readPromptImage } from '@/hooks/useComposerImages'
 import { MenuSelect } from './ui'
+import { SelectedSkillChips, SlashSkillPicker, useSlashSkillPicker, withSelectedSkills } from './SlashSkillPicker'
 import './TerminalWorkspaceInput.css'
 
 export interface TerminalWorkspaceInputProps {
@@ -16,6 +17,8 @@ export interface TerminalWorkspaceInputProps {
   useWorktree?: boolean
   onUseWorktreeChange?(enabled: boolean): void
   cliPlugins?: readonly CodingCliPluginStatus[]
+  skills?: SkillRecord[]
+  onEnableSkill?(path: string): Promise<string | undefined>
   onSelect(agent: TerminalAgent): void
   agentModelPicker?: ReactNode
   botPicker: ReactNode
@@ -35,10 +38,12 @@ const agentLabelKeys: Record<TerminalAgent, MessageKey> = {
   pi: 'dualWorkspace.agent.pi',
 }
 
-export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeAvailable, useWorktree = false, onUseWorktreeChange, cliPlugins, onSelect, agentModelPicker, botPicker, botModelPicker, targetLabel, submissionTarget = agent, canCancelSubmission = false, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
-  const { t } = useI18n()
+export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeAvailable, useWorktree = false, onUseWorktreeChange, cliPlugins, skills, onEnableSkill, onSelect, agentModelPicker, botPicker, botModelPicker, targetLabel, submissionTarget = agent, canCancelSubmission = false, onSend, messageEnterAction = 'send' }: TerminalWorkspaceInputProps) {
+  const { locale, t } = useI18n()
   const { countSelection, rankOptions } = useChoiceFrequency('terminal-cli')
   const [draft, setDraft] = useState('')
+  const [selectedSkills, setSelectedSkills] = useState<SkillRecord[]>([])
+  const skillScope = useRef(`${cwd}\0${submissionTarget}`)
   const [sendingTargets, setSendingTargets] = useState<ReadonlyMap<string, boolean>>(() => new Map())
   const [attaching, setAttaching] = useState(false)
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -53,6 +58,11 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
   const cancelled = error?.startsWith('Terminal submission cancelled')
   const uncertain = error?.startsWith('Terminal submission status unknown:') || error?.includes('No response from AIO service:')
   const draftRef = useRef<HTMLTextAreaElement>(null)
+  const skillPicker = useSlashSkillPicker({ value: draft, skills, onEnableSkill, inputRef: draftRef, onInsert: (value, skill) => {
+    draftRevision.current += 1
+    setDraft(value)
+    setSelectedSkills((current) => current.some((item) => item.path === skill.path) ? current : [...current, skill])
+  } })
   const pendingCaret = useRef<number | undefined>(undefined)
   const plugin = cliPlugins?.find(({ id }) => id === agent)
   const options = useMemo(() => choices.filter((choice) => choice !== 'pi' || cliPlugins?.some(({ id, installed }) => id === 'pi' && installed)).map((choice) => {
@@ -66,7 +76,11 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
     }
   }), [cliPlugins, t])
 
-  useLayoutEffect(() => { activeTarget.current = submissionTarget }, [submissionTarget])
+  useLayoutEffect(() => {
+    activeTarget.current = submissionTarget
+    const next = `${cwd}\0${submissionTarget}`
+    if (skillScope.current !== next) { skillScope.current = next; setSelectedSkills([]) }
+  }, [cwd, submissionTarget])
 
   const setTargetError = (target: string, message: string) => {
     setErrors((current) => ({ ...current, [target]: message }))
@@ -119,7 +133,7 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
 
   const submit = async (event?: FormEvent) => {
     event?.preventDefault()
-    const prompt = draft.trim()
+    const prompt = withSelectedSkills(draft, selectedSkills, locale)
     let target = submissionTarget
     if (!cwd || !prompt || attaching || selectionPending || uncertain || inFlight.current.has(target)) return
     const revision = draftRevision.current
@@ -133,11 +147,15 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
         if (inFlight.current.has(resolvedTarget)) throw new Error(t('terminal.agentNotReady'))
         inFlight.current.delete(target)
         target = resolvedTarget
+        skillScope.current = `${cwd}\0${resolvedTarget}`
         inFlight.current.set(target, controller)
         updateSendingTargets()
         setTargetError(target, '')
       }, controller.signal)
-      if (activeTarget.current === target && draftRevision.current === revision) setDraft('')
+      if (draftRevision.current === revision) {
+        if (activeTarget.current === target) setDraft('')
+        setSelectedSkills([])
+      }
     } catch (reason) {
       setTargetError(target, reason instanceof Error ? reason.message : String(reason))
     } finally {
@@ -147,6 +165,8 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
   }
 
   return <form className="terminal-workspace-input" data-testid="terminal-workspace-input" onSubmit={submit}>
+    {skillPicker.open ? <SlashSkillPicker skills={skillPicker.filtered} selected={skillPicker.selected} locale={locale} onChoose={skillPicker.choose} /> : null}
+    <SelectedSkillChips skills={selectedSkills} locale={locale} onRemove={(index) => { setSelectedSkills((current) => current.filter((_, itemIndex) => itemIndex !== index)); draftRevision.current += 1 }} />
     <textarea
       ref={draftRef}
       onPaste={pasteImages}
@@ -160,8 +180,13 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
       onChange={(event) => {
         draftRevision.current += 1
         setDraft(event.target.value)
+        skillPicker.update(event.target.value, event.target.selectionStart, (event.nativeEvent as InputEvent).isComposing)
       }}
+      onClick={(event) => skillPicker.update(draft, event.currentTarget.selectionStart)}
+      onCompositionStart={() => skillPicker.update(draft, draftRef.current?.selectionStart ?? draft.length, true)}
+      onCompositionEnd={(event) => skillPicker.update(event.currentTarget.value, event.currentTarget.selectionStart)}
       onKeyDown={(event) => {
+        if (skillPicker.onKeyDown(event)) return
         if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.key !== 'Enter' || event.shiftKey || event.altKey) return
         const modified = event.ctrlKey || event.metaKey
         const shouldSend = messageEnterAction === 'send' ? !modified : modified
@@ -199,7 +224,7 @@ export function TerminalWorkspaceInput({ cwd, agent, selectionPending, worktreeA
       {botPicker}
       {botModelPicker}
       {worktreeAvailable ? <label className="terminal-workspace-input__edit"><input type="checkbox" checked={useWorktree} disabled={!cwd || sending} onChange={(event) => onUseWorktreeChange?.(event.currentTarget.checked)} />{t('dualWorkspace.terminal.editMode')}</label> : null}
-      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t(notSent || cancelled ? 'dualWorkspace.terminal.retry' : 'dualWorkspace.terminal.send')} disabled={!cwd || !draft.trim() || sending || attaching || selectionPending || uncertain}><Send size={14} /></button>
+      <button type="submit" className="icon-button terminal-workspace-input__send" aria-label={t(notSent || cancelled ? 'dualWorkspace.terminal.retry' : 'dualWorkspace.terminal.send')} disabled={!cwd || (!draft.trim() && !selectedSkills.length) || sending || attaching || selectionPending || uncertain}><Send size={14} /></button>
     </div>
   </form>
 }

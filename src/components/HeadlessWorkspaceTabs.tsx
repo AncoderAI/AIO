@@ -9,7 +9,7 @@ import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
 import { useModelCatalog } from '@/hooks/useModelCatalog'
-import type { AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, TerminalAgent, TranscriptMessage } from '@/types/api'
+import type { AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, SkillRecord, TerminalAgent, TranscriptMessage } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
 function latestExchange(messages?: readonly ({ role: string; text: string } | TranscriptMessage)[]) {
@@ -237,6 +237,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   branch?: string
   sessionWorktreeUnavailable?: boolean
   defaultProvider?: TerminalAgent
+  skills?: SkillRecord[]
+  onEnableSkill?(path: string): Promise<string | undefined>
   cliPlugins?: CodingCliPluginStatus[]
   legacy(visible: boolean, controls: ReactNode, codexModel?: string, codexReasoningEffort?: string): ReactNode
   legacyTitle?: string
@@ -251,7 +253,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onActiveHistoryChange?(id?: string): void
   onError?(error: unknown): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, skills, onEnableSkill, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onError, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -1008,6 +1010,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           }}>{locale === 'zh-CN' ? '重新读取会话' : 'Retry session history'}</button>
         </div>}
         <HeadlessBotWorkspace
+          skills={skills} onEnableSkill={onEnableSkill}
           ref={(value) => {
             const key = runtimeTabKey(scope, tab.id)
             if (value) workspaceRefs.current.set(key, value)

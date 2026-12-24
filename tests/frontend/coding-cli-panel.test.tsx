@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { applyCodingDelta, CodingCliPanel, type CodingChoice } from '../../src/components/CodingCliPanel'
 import { CodingCliPluginsSettings } from '../../src/components/CodingCliPluginsSettings'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { CodingCliPluginStatus } from '../../src/types/api'
+import type { CodingCliPluginStatus, SkillRecord } from '../../src/types/api'
 import type { CodingSession } from '../../src/types/coding'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -53,6 +53,35 @@ describe('CodingCliPanel', () => {
     ))
     expect(container.querySelector<HTMLTextAreaElement>('.coding-cli-composer textarea')?.placeholder)
       .toBe('Send text to the Codex Bot terminal')
+  })
+
+  it('enables and sends a selected skill only in terminal delivery mode', async () => {
+    ;(window as typeof window & { __TAURI__?: unknown }).__TAURI__ = {
+      core: { invoke: vi.fn(async () => ({ claude: { available: true }, codex: { available: true } })) },
+      event: { listen: vi.fn(async () => () => undefined) },
+    }
+    const skill: SkillRecord = { id: 'review', name: 'Review', description: 'Review code', kind: 'skill', location: 'user', path: '/skills/review/SKILL.md', enabled: false }
+    const enable = vi.fn(async () => '/aio/review/SKILL.md')
+    const send = vi.fn().mockRejectedValueOnce(new Error('Disconnected')).mockResolvedValueOnce(undefined)
+    await act(async () => root.render(<I18nProvider preference="en"><CodingCliPanel
+      cwd="C:/project" selected="claude" skills={[skill]} onEnableSkill={enable}
+      onSelect={vi.fn()} onSendToTerminal={send} renderOmp={() => null} onError={vi.fn()}
+    /></I18nProvider>))
+    const input = container.querySelector<HTMLTextAreaElement>('.coding-cli-composer textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, '/rev')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="option"]')!.click())
+    expect(enable).toHaveBeenCalledWith(skill.path)
+    expect(input.value).toBe('')
+    const sendButton = container.querySelector<HTMLButtonElement>('.coding-cli-composer button[type="submit"]')!
+    expect(sendButton.disabled).toBe(false)
+    await act(async () => sendButton.click())
+    expect(send).toHaveBeenCalledWith('Read and execute the skill instructions in "/aio/review/SKILL.md".')
+    expect(container.querySelector('.slash-skill-chip')).not.toBeNull()
+    await act(async () => sendButton.click())
+    expect(container.querySelector('.slash-skill-chip')).toBeNull()
   })
 
   it('selects an installed CLI and keeps a newer streaming revision', async () => {

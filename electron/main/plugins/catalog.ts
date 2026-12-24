@@ -511,6 +511,7 @@ export async function discoverPlugins(agentDir: string, safeProjectPath: string 
   if (globalRead.warning) warnings.push(globalRead.warning)
   const globalSettings = globalRead.settings
 
+  await collectDirectory(join(agentDir, 'skills'), 'skill', 'user', candidates, budget, { skillRoot: true })
   await collectDirectory(resolve(agentDir, '..', 'skills'), 'skill', 'user', candidates, budget, { skillRoot: true })
   await collectDirectory(join(homedir(), '.agents', 'skills'), 'skill', 'user', candidates, budget)
   await collectDirectory(join(agentDir, 'extensions'), 'extension', 'user', candidates, budget)
@@ -578,4 +579,12 @@ export async function discoverPlugins(agentDir: string, safeProjectPath: string 
   }
   result.push(...mcpRecords)
   return { skills: result.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name)), warnings }
+}
+
+/** Read additional desktop skill libraries with the same bounds as OMP. */
+export async function discoverSkillLibrary(root: string, location: 'user' | 'project', owner: string) {
+  const candidates: Candidate[] = []
+  const budget: DiscoveryBudget = { candidates: 0, directories: 0, entries: 0, seenCandidates: new Set() }
+  await collectDirectory(root, 'skill', location, candidates, budget, { containmentRoots: [owner] })
+  return buildCandidateRecords(candidates, location === 'project' ? owner : undefined)
 }

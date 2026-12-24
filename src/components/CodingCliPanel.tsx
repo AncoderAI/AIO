@@ -4,10 +4,11 @@ import { Plus } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 import { CLAUDE_TURN_TIMEOUT_MESSAGE, errorMessage } from '@/lib/errors'
 import type { CodingActivityDelta, CodingAvailability, CodingDelta, CodingMessage, CodingProvider, CodingSession } from '@/types/coding'
-import type { CodingCliPluginStatus, TerminalAgent } from '@/types/api'
+import type { CodingCliPluginStatus, SkillRecord, TerminalAgent } from '@/types/api'
 import { applyCodingActivityUpdates } from '@/lib/coding-activities'
 import { AssistantReply } from './CodingActivityList'
 import { IconButton, MenuSelect } from './ui'
+import { SelectedSkillChips, SlashSkillPicker, useSlashSkillPicker, withSelectedSkills } from './SlashSkillPicker'
 
 export type CodingChoice = Exclude<TerminalAgent, 'pi'>
 
@@ -34,6 +35,8 @@ interface CodingCliPanelProps {
   cwd?: string
   selected: CodingChoice
   cliPlugins?: readonly CodingCliPluginStatus[]
+  skills?: SkillRecord[]
+  onEnableSkill?(path: string): Promise<string | undefined>
   onSelect(choice: CodingChoice): void
   onManageCliPlugins?(): void
   onRefreshCliPlugins?(): void | Promise<void>
@@ -135,7 +138,7 @@ function matchesPendingTurn(session: CodingSession, pending: PendingTurn): boole
   return session.messages.some((message) => message.role === 'user' && message.text === pending.prompt)
 }
 
-export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSelect, onManageCliPlugins, onRefreshCliPlugins, onPrepareTerminal, onLaunch, onSendToTerminal, terminalTarget, botPicker, renderOmp, onError }: CodingCliPanelProps) {
+export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, skills, onEnableSkill, onSelect, onManageCliPlugins, onRefreshCliPlugins, onPrepareTerminal, onLaunch, onSendToTerminal, terminalTarget, botPicker, renderOmp, onError }: CodingCliPanelProps) {
   const { locale, t } = useI18n()
   const copy = labels[locale]
   const pluginCopy = locale === 'zh-CN'
@@ -147,6 +150,12 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   const [loadedHistory, setLoadedHistory] = useState<Record<string, LoadedCodingHistory>>({})
   const [activeId, setActiveId] = useState<string | null>(null)
   const [prompt, setPrompt] = useState('')
+  const [selectedSkills, setSelectedSkills] = useState<SkillRecord[]>([])
+  const promptRef = useRef<HTMLTextAreaElement>(null)
+  const skillPicker = useSlashSkillPicker({ value: prompt, skills: onSendToTerminal ? skills : [], onEnableSkill, inputRef: promptRef, onInsert: (value, skill) => {
+    setPrompt(value)
+    setSelectedSkills((current) => current.some((item) => item.path === skill.path) ? current : [...current, skill])
+  } })
   const [loading, setLoading] = useState(false)
   const [terminalSending, setTerminalSending] = useState(false)
   const [requestError, setRequestError] = useState('')
@@ -165,6 +174,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
   const registryMode = cliPlugins !== undefined
   const provider = enabled && (!registryMode || registeredPlugin) && selected !== 'omp' ? selected : undefined
   const scope = JSON.stringify([provider, cwd])
+  useEffect(() => { setSelectedSkills([]) }, [scope, terminalTarget])
   const currentScope = useRef(scope)
   currentScope.current = scope
   const active = activeId ? sessions.find((session) => session.id === activeId && session.provider === provider
@@ -354,15 +364,18 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (!cwd || !provider || !prompt.trim()) return
+    if (!cwd || !provider || !(onSendToTerminal ? prompt.trim() || selectedSkills.length : prompt.trim())) return
     if (onSendToTerminal) {
       if (terminalSubmitting.current) return
       terminalSubmitting.current = true
       setTerminalSending(true)
       setRequestError('')
       try {
-        await onSendToTerminal(prompt)
-        if (currentScope.current === scope) setPrompt((current) => current === prompt ? '' : current)
+        await onSendToTerminal(withSelectedSkills(prompt, selectedSkills, locale))
+        if (currentScope.current === scope && promptRef.current?.value === prompt) {
+          setPrompt((current) => current === prompt ? '' : current)
+          setSelectedSkills((current) => current === selectedSkills ? [] : current)
+        }
       } catch (error) {
         if (currentScope.current === scope) setRequestError(errorMessage(error))
         else onError(error)
@@ -488,17 +501,27 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
       <form className="coding-cli-composer" onSubmit={submit}>
         {requestError ? <p className="coding-cli-panel__error" role="alert">{requestError}</p> : null}
         {!cwd ? <p className="coding-cli-composer__hint">{copy.noProject}</p> : null}
-        <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} placeholder={onSendToTerminal ? t('composer.placeholder.agentTerminal', { agent: terminalTarget ?? providerName }) : copy.placeholder} disabled={!cwd} rows={3} onKeyDown={(event) => {
+        {onSendToTerminal && skillPicker.open ? <SlashSkillPicker skills={skillPicker.filtered} selected={skillPicker.selected} locale={locale} onChoose={skillPicker.choose} /> : null}
+        <textarea ref={promptRef} value={prompt} onChange={(event) => {
+          setPrompt(event.target.value)
+          if (onSendToTerminal) skillPicker.update(event.target.value, event.target.selectionStart, (event.nativeEvent as InputEvent).isComposing)
+        }} onClick={(event) => { if (onSendToTerminal) skillPicker.update(prompt, event.currentTarget.selectionStart) }}
+          onCompositionStart={() => { if (onSendToTerminal) skillPicker.update(prompt, promptRef.current?.selectionStart ?? prompt.length, true) }}
+          onCompositionEnd={(event) => { if (onSendToTerminal) skillPicker.update(event.currentTarget.value, event.currentTarget.selectionStart) }}
+          placeholder={onSendToTerminal ? t('composer.placeholder.agentTerminal', { agent: terminalTarget ?? providerName }) : copy.placeholder} disabled={!cwd} rows={3} onKeyDown={(event) => {
+          if (onSendToTerminal && skillPicker.onKeyDown(event)) return
           if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
             || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
           event.preventDefault()
           if (!event.repeat) event.currentTarget.form?.requestSubmit()
         }} />
+        {onSendToTerminal ? <SelectedSkillChips skills={selectedSkills} locale={locale} onRemove={(index) => setSelectedSkills((current) => current.filter((_, itemIndex) => itemIndex !== index))} /> : null}
         <div className="composer__footer">
           <div className="composer__controls">
             <IconButton label={copy.newSession} disabled={!cwd || sending || rpcRunning} onClick={() => {
               setActiveId(null)
               setPrompt('')
+              setSelectedSkills([])
               setRequestError('')
               onLaunch?.(provider, true)
             }}>
@@ -507,7 +530,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, onSe
             {picker}
             {botPicker}
           </div>
-          {rpcRunning ? <button type="button" className="button button--danger" onClick={() => void cancel()}>{copy.stop}</button> : <button type="submit" className="button button--primary" disabled={!cwd || !prompt.trim() || sending}>{sending ? sendingText : copy.send}</button>}
+          {rpcRunning ? <button type="button" className="button button--danger" onClick={() => void cancel()}>{copy.stop}</button> : <button type="submit" className="button button--primary" disabled={!cwd || !(onSendToTerminal ? prompt.trim() || selectedSkills.length : prompt.trim()) || sending}>{sending ? sendingText : copy.send}</button>}
         </div>
       </form>
     </section> : null}

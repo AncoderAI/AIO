@@ -1,5 +1,5 @@
-import { AlertTriangle, ChevronRight, File, FileText, Folder, FolderOpen, RefreshCw, Search, WandSparkles } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { AlertTriangle, ChevronRight, File, FileText, Folder, FolderOpen, RefreshCw, Search, Upload, WandSparkles } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import type { HarnessId, PluginWarning, SkillDocument, SkillRecord, SkillRunReport, SkillRunSnapshot, SkillRunStartOptions } from '@/types/api'
 import { HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { EmptyState, Modal } from '@/components/ui'
@@ -15,6 +15,23 @@ const LOCATION_LABEL_KEYS: Record<SkillRecord['location'], MessageKey> = {
   bundled: 'page.skills.location.bundled',
   system: 'page.skills.location.system',
 }
+const MAX_IMPORT_BYTES = 12 * 1024 * 1024
+type ImportFile = { path: string; data: string }
+type ImportResult = { installed: string[]; skipped: string[] }
+
+function toBase64(bytes: Uint8Array): string {
+  let result = ''
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    result += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000))
+  }
+  return btoa(result)
+}
+
+function safeImportPath(path: string): string {
+  const normalized = path.replaceAll('\\', '/')
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized) || normalized.split('/').some((part) => !part || part === '.' || part === '..')) throw new Error('page.skills.import.invalidPath')
+  return normalized
+}
 
 interface SkillsPageProps {
   harness: HarnessId
@@ -24,6 +41,8 @@ interface SkillsPageProps {
   onRefresh(): Promise<void>
   onReveal(path: string): void
   onReadDocument(path: string): Promise<SkillDocument>
+  onImportSkills?(input: { files: ImportFile[] }): Promise<ImportResult>
+  onSetSkillEnabled?(path: string, enabled: boolean): Promise<void>
   skillRun?: SkillRunSnapshot
   onStartSkillRun?(options: SkillRunStartOptions): Promise<void>
   onStopSkillRun?(): Promise<void>
@@ -32,14 +51,52 @@ interface SkillsPageProps {
   onReportSkillRun?(runId: string): Promise<SkillRunReport>
 }
 
-export function SkillsPage({ harness, skills, warnings, loading, onRefresh, onReveal, onReadDocument, skillRun, onStartSkillRun = async () => undefined, onStopSkillRun = async () => undefined, onContinueSkillRun = async () => undefined, onInstallSkillRun = async () => undefined, onReportSkillRun = async () => ({ runId: '', objective: '', draftPath: '', candidate: 0, staticCheck: { passed: false, issues: [] }, samples: [], evidence: [], costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, unpricedRequests: 0 }) }: SkillsPageProps) {
+export function SkillsPage({ harness, skills, warnings, loading, onRefresh, onReveal, onReadDocument, onImportSkills, onSetSkillEnabled, skillRun, onStartSkillRun = async () => undefined, onStopSkillRun = async () => undefined, onContinueSkillRun = async () => undefined, onInstallSkillRun = async () => undefined, onReportSkillRun = async () => ({ runId: '', objective: '', draftPath: '', candidate: 0, staticCheck: { passed: false, issues: [] }, samples: [], evidence: [], costUsd: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, unpricedRequests: 0 }) }: SkillsPageProps) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [locationFilter, setLocationFilter] = useState<LocationFilter>('all')
   const [selected, setSelected] = useState<SkillRecord | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [toggling, setToggling] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const [result, setResult] = useState<ImportResult | null>(null)
+  const fileInput = useRef<HTMLInputElement>(null)
+  const zipInput = useRef<HTMLInputElement>(null)
+  const folderInput = useRef<HTMLInputElement>(null)
+
+  async function importSelection(event: ChangeEvent<HTMLInputElement>, mode: 'file' | 'zip' | 'folder') {
+    const chosen = [...(event.target.files ?? [])]
+    event.target.value = ''
+    if (!chosen.length || !onImportSkills) return
+    setBusy(true)
+    setError('')
+    setResult(null)
+    try {
+      if (chosen.reduce((sum, file) => sum + file.size, 0) > MAX_IMPORT_BYTES) throw new Error('page.skills.import.tooLarge')
+      if (mode === 'file' && chosen.some((file) => !file.name.toLowerCase().endsWith('.md'))) throw new Error('page.skills.import.onlyMarkdown')
+      if (mode === 'zip' && (chosen.length !== 1 || !chosen[0].name.toLowerCase().endsWith('.zip'))) throw new Error('page.skills.import.onlyZip')
+      const entries = await Promise.all(chosen.map(async (file) => ({ path: safeImportPath(mode === 'folder' ? file.webkitRelativePath || file.name : file.name), bytes: new Uint8Array(await file.arrayBuffer()) })))
+      const imported = await onImportSkills({ files: entries.map(({ path, bytes }) => ({ path, data: toBase64(bytes) })) })
+      setResult(imported)
+      await onRefresh()
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : ''
+      setError(message.startsWith('page.skills.import.') ? t(message as MessageKey) : message || t('page.skills.import.failed'))
+    } finally { setBusy(false) }
+  }
+
+  async function toggleSkill(skill: SkillRecord) {
+    if (!skill.path || !onSetSkillEnabled) return
+    setToggling(skill.id)
+    setError('')
+    try { await onSetSkillEnabled(skill.path, !skill.enabled); await onRefresh() }
+    catch (cause) { setError(cause instanceof Error ? cause.message : t('page.skills.toggleFailed')) }
+    finally { setToggling(null) }
+  }
 
   const matching = useMemo(() => skills.filter((skill) => (skill.kind === 'skill' || skill.kind === 'prompt') && skill.id !== 'omp-work-browser'), [skills])
 
+  const installed = matching.filter((item) => item.kind === 'skill' && (!item.source || item.source === 'AIO'))
   const duplicateNames = useMemo(() => {
     const counts = new Map<string, number>()
     for (const skill of matching) counts.set(skill.name, (counts.get(skill.name) ?? 0) + 1)
@@ -48,7 +105,7 @@ export function SkillsPage({ harness, skills, warnings, loading, onRefresh, onRe
 
   const normalizedQuery = query.trim().toLowerCase()
   const visible = useMemo(() => matching.filter((skill) => (locationFilter === 'all' || skill.location === locationFilter)
-    && (!normalizedQuery || `${skill.name} ${skill.description}`.toLowerCase().includes(normalizedQuery))), [matching, locationFilter, normalizedQuery])
+    && (!normalizedQuery || `${skill.name} ${skill.description} ${skill.source ?? ''}`.toLowerCase().includes(normalizedQuery))), [matching, locationFilter, normalizedQuery])
 
   const groups = useMemo(() => LOCATION_ORDER
     .map((location) => ({ location, items: visible.filter((skill) => skill.location === location) }))
@@ -58,9 +115,24 @@ export function SkillsPage({ harness, skills, warnings, loading, onRefresh, onRe
     <div className="page scroll-area">
       <div className="page-container">
         <header className="page-header">
-          <div><span className="eyebrow">{t('page.skills.eyebrow', { name: HARNESS_SHORT_NAMES[harness] })}</span><h1>{t('nav.skills')}</h1><p>{t('page.skills.subtitle', { name: HARNESS_SHORT_NAMES[harness] })}</p></div>
-          <div className="page-header__actions"><SkillRunPanel snapshot={skillRun} onStart={onStartSkillRun} onStop={onStopSkillRun} onContinue={onContinueSkillRun} onInstall={onInstallSkillRun} onReport={onReportSkillRun}/><button type="button" className="button" onClick={() => void onRefresh()}><RefreshCw className={loading ? 'spin' : ''} size={13}/> {t('page.skills.refresh')}</button></div>
+          <div><span className="eyebrow">{t('page.skills.eyebrow', { name: 'AIO' })}</span><h1>{t('nav.skills')}</h1><p>{t('page.skills.subtitle', { name: HARNESS_SHORT_NAMES[harness] })}</p></div>
+          <div className="page-header__actions"><SkillRunPanel snapshot={skillRun} onStart={onStartSkillRun} onStop={onStopSkillRun} onContinue={onContinueSkillRun} onInstall={onInstallSkillRun} onReport={onReportSkillRun}/><button type="button" className="button" disabled={loading || busy} onClick={() => void onRefresh()}><RefreshCw className={loading ? 'spin' : ''} size={13}/> {t('page.skills.refresh')}</button></div>
         </header>
+        <section className="skill-import" aria-label={t('page.skills.import.title')}>
+          <div><strong>{t('page.skills.import.title')}</strong><p>{t('page.skills.import.hint')}</p></div>
+          <div className="skill-import__actions">
+            <input ref={fileInput} type="file" accept=".md,text/markdown" multiple hidden onChange={(event) => void importSelection(event, 'file')}/>
+            <input ref={zipInput} type="file" accept=".zip,application/zip" hidden onChange={(event) => void importSelection(event, 'zip')}/>
+            <input ref={folderInput} type="file" {...{ webkitdirectory: '', directory: '' }} hidden onChange={(event) => void importSelection(event, 'folder')}/>
+            <button type="button" className="button" disabled={busy || !onImportSkills} onClick={() => fileInput.current?.click()}><FileText size={13}/>{t('page.skills.import.files')}</button>
+            <button type="button" className="button" disabled={busy || !onImportSkills} onClick={() => zipInput.current?.click()}><Upload size={13}/>{t('page.skills.import.zip')}</button>
+            <button type="button" className="button" disabled={busy || !onImportSkills} onClick={() => folderInput.current?.click()}><Folder size={13}/>{t('page.skills.import.folder')}</button>
+          </div>
+        </section>
+        {busy ? <p className="skill-import__status" role="status">{t('page.skills.import.busy')}</p> : null}
+        {result ? <p className="skill-import__status" role="status">{t('page.skills.import.result', { installed: result.installed.length, skipped: result.skipped.length })}{result.skipped.length ? ` ${t('page.skills.import.skipped')}: ${result.skipped.join(', ')}` : ''}</p> : null}
+        {error ? <p className="page-inline-error" role="alert"><AlertTriangle size={13}/>{error}</p> : null}
+        <p className="skill-count">{t('page.skills.count', { count: installed.length, disabled: installed.filter((skill) => !skill.enabled).length })}</p>
         <div className="page-tools">
           <label className="page-search"><Search size={14}/><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('page.skills.searchPlaceholder')}/></label>
           <select value={locationFilter} onChange={(event) => setLocationFilter(event.target.value as LocationFilter)} aria-label={t('page.skills.sourceAria')}>
@@ -80,14 +152,18 @@ export function SkillsPage({ harness, skills, warnings, loading, onRefresh, onRe
           <section key={group.location} className="skill-group">
             <div className="skill-group__heading"><h2>{t(LOCATION_LABEL_KEYS[group.location])}</h2><span>{group.items.length}</span></div>
             <div className="skill-list">{group.items.map((skill) => (
-              <button type="button" key={skill.id} className="skill-row" onClick={() => setSelected(skill)}>
+              <div key={skill.id} className={`skill-row${skill.enabled ? '' : ' skill-row--disabled'}`}>
+                <button type="button" className="skill-row__open" onClick={() => setSelected(skill)} aria-label={skill.name}>
                 <span className="skill-row__icon">{skill.kind === 'prompt' ? <FileText size={16}/> : <WandSparkles size={16}/>}</span>
                 <span className="skill-row__body">
-                  <span className="skill-row__title"><strong>{skill.name}</strong>{duplicateNames.has(skill.name) ? <span className="skill-row__duplicate" title={t('page.skills.duplicateTitle')}><AlertTriangle size={11}/> {t('page.skills.duplicateLabel')}</span> : null}</span>
+                  <span className="skill-row__title"><strong title={skill.path}>{skill.name}</strong>{skill.source && skill.kind === 'skill' ? <small>{skill.source}</small> : null}{duplicateNames.has(skill.name) ? <span className="skill-row__duplicate" title={t('page.skills.duplicateTitle')}><AlertTriangle size={11}/> {t('page.skills.duplicateLabel')}</span> : null}</span>
                   <small>{skill.description}</small>
                 </span>
                 <ChevronRight size={15}/>
-              </button>
+                </button>
+                {!skill.enabled ? <span className="skill-row__state">{t(skill.source && skill.source !== 'AIO' ? 'page.skills.available' : 'page.skills.disabled')}</span> : null}
+                {skill.kind === 'skill' && (skill.location === 'user' || skill.location === 'project') && skill.path && onSetSkillEnabled ? <button type="button" className="button skill-row__toggle" disabled={toggling === skill.id} onClick={() => void toggleSkill(skill)} aria-label={t(skill.enabled ? 'page.skills.disable' : 'page.skills.enable', { name: skill.name })}>{toggling === skill.id ? t('common.loading') : t(skill.enabled ? 'page.skills.disable' : 'page.skills.enable', { name: skill.name })}</button> : null}
+              </div>
             ))}</div>
           </section>
         )) : <EmptyState icon={<WandSparkles size={23}/>} title={t('page.skills.emptyTitle')}>{normalizedQuery || locationFilter !== 'all' ? t('page.skills.emptyBody.filtered') : t('page.skills.emptyBody.default')}</EmptyState>}
