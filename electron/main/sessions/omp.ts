@@ -1,6 +1,7 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, type Stats } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { BOT_INTRO, isAioBotPrompt, visibleHeadlessPrompt } from '../../../src/lib/headlessPrompt'
 import { isRecord } from '../validation'
 import type { SessionServiceOptions } from '../sessions'
 import type { SessionCatalogIo } from './catalog'
@@ -17,7 +18,7 @@ import {
   type SessionMetadataReader,
   type SessionMetadataReaderIo,
 } from './metadata'
-import { compactText, type TranscriptFileReader } from './transcript'
+import { compactText, textFromContent, type TranscriptFileReader } from './transcript'
 
 /**
  * OMP session JSONL v3 layout under `~/.omp/agent/sessions/<bucket>/`:
@@ -104,8 +105,7 @@ function ompProjectCatalogIo(projectPath: string): SessionCatalogIo {
   })
 }
 
-const readOmpSessionSummary: SessionMetadataReader = async (filePath, fileStat) => {
-  if (!fileStat) throw new Error('Session summary requires a file stat')
+async function readOmpHeaderSummary(filePath: string, fileStat: Stats) {
   const stream = createReadStream(filePath, { end: 32 * 1024 - 1, highWaterMark: 512 })
   const chunks: Buffer[] = []
   let newlineCount = 0
@@ -120,28 +120,85 @@ const readOmpSessionSummary: SessionMetadataReader = async (filePath, fileStat) 
   ompMetadataParser.ingestLine(state, first)
   if (!state.projectPath && second) ompMetadataParser.ingestLine(state, second)
   const summary = ompMetadataParser.snapshot(state, filePath, fileStat.mtime.toISOString())
-  // Only the header and title slot are used for the list. Older files without
-  // a title get a placeholder until they are explicitly opened or renamed.
   const { preview: _preview, ...record } = summary
   const { lastUserMessageAt: _lastUserMessageAt, ...summaryFields } = record
-  return { ...summaryFields, status: 'idle', updatedAt: fileStat.mtime.toISOString() }
+  return {
+    summary: { ...summaryFields, status: 'idle' as const, updatedAt: fileStat.mtime.toISOString() },
+    explicitTitle: Boolean(state.displayName?.trim()),
+  }
 }
 
-// Legacy sessions may only have a prompt in the body. Keep this lookup inside
-// the catalog's bounded reader pool and never scan a whole transcript for a row.
-export const readOmpHistorySummary: SessionMetadataReader = async (filePath, fileStat) => {
-  const header = await readOmpSessionSummary(filePath, fileStat)
-  if (!fileStat || header.title !== 'Untitled session') return header
-  const limit = 32 * 1024
+const OMP_SUMMARY_PREFIX_BYTES = 64 * 1024
+
+// A custom metadata record can precede the first prompt. Parse complete lines
+// from a capped prefix so catalog rows never scan the entire transcript.
+async function readOmpSummary(
+  filePath: string,
+  fileStat: Stats | undefined,
+  history: boolean,
+) {
+  if (!fileStat) throw new Error('Session summary requires a file stat')
+  const { summary: header, explicitTitle } = await readOmpHeaderSummary(
+    filePath,
+    fileStat,
+  )
+  if (explicitTitle) return header
+
   const chunks: Buffer[] = []
-  for await (const chunk of createReadStream(filePath, { end: limit - 1 })) chunks.push(chunk)
-  const lines = Buffer.concat(chunks).toString('utf8').split('\n')
-  if (fileStat.size > limit) lines.pop()
-  const state = ompMetadataParser.createAccumulator(filePath, fileStat)
-  for (const line of lines) ompMetadataParser.ingestLine(state, line)
-  const { title, lastUserInput } = ompMetadataParser.snapshot(state, filePath, header.updatedAt)
-  return { ...header, title, lastUserInput }
+  for await (const chunk of createReadStream(filePath, {
+    end: OMP_SUMMARY_PREFIX_BYTES - 1,
+  }))
+    chunks.push(chunk)
+  const bytes = Buffer.concat(chunks)
+  const lines = bytes.toString('utf8').split('\n')
+  if (fileStat.size > bytes.length) lines.pop()
+
+  let title = ''
+  let firstPrompt = ''
+  let lastUserInput = ''
+  let bot = false
+  for (const line of lines) {
+    if (!line) continue
+    let entry: unknown
+    try {
+      entry = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!isRecord(entry)) continue
+    if (entry.type === 'title_change' && typeof entry.title === 'string')
+      title = entry.title.trim()
+    if (
+      entry.type !== 'message' ||
+      !isRecord(entry.message) ||
+      entry.message.role !== 'user'
+    )
+      continue
+    // The bundled Bot instructions can exceed the normal 4096-character message limit.
+    const raw = textFromContent(
+      entry.message.content,
+      OMP_SUMMARY_PREFIX_BYTES,
+    )
+    const prompt = visibleHeadlessPrompt(raw).trim()
+    if (!prompt) continue
+    if (!firstPrompt) {
+      firstPrompt = prompt
+      bot = isAioBotPrompt(raw)
+    }
+    lastUserInput = prompt.slice(0, 4096)
+  }
+  return {
+    ...header,
+    title: compactText(title || firstPrompt, 100) || header.title,
+    ...(history && lastUserInput ? { lastUserInput } : {}),
+    ...(history && bot ? { preview: BOT_INTRO } : {}),
+  }
 }
+
+const readOmpSessionSummary: SessionMetadataReader = (path, stat) =>
+  readOmpSummary(path, stat, false)
+export const readOmpHistorySummary: SessionMetadataReader = (path, stat) =>
+  readOmpSummary(path, stat, true)
 
 export const readOmpTranscript: TranscriptFileReader = createBranchSummaryTranscriptReader()
 

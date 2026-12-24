@@ -19,6 +19,7 @@ async function writeNativeSession(file: string, cwd: string, title: string, coun
   const slot = JSON.stringify({ type: 'title', title })
   const entries = [
     { type: 'session', version: 3, id: 'native-id', cwd, timestamp: '2026-01-01T00:00:00.000Z' },
+    ...(!title ? [{ type: 'custom', data: 'x'.repeat(38 * 1024) }] : []),
     ...Array.from({ length: count }, (_, index) => ({
       type: 'message', id: String(index), parentId: index ? String(index - 1) : null,
       message: { role: index % 2 ? 'assistant' : 'user', content: [{ type: 'text', text: `message-${index}` }] },
@@ -73,7 +74,7 @@ describe('OMP headless history', () => {
           promises.readdir = (path, ...args) => { record('list', path); return readdir(path, ...args) }
           const stream = fs.createReadStream
           fs.createReadStream = (path, ...args) => {
-            record(args[0]?.end < 32768 ? 'read' : 'unbounded', path)
+            record(args[0]?.end < 65536 ? 'read' : 'unbounded', path)
             return stream(path, ...args)
           }
         `),

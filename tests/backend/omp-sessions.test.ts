@@ -11,8 +11,10 @@ import {
   OMP_TITLE_SLOT_BYTES,
   ompSessionServiceOptions,
   ompTimestampFromSessionName,
+  readOmpHistorySummary,
 } from '../../electron/main/sessions/omp'
 import { JsonStateStore } from '../../electron/main/store'
+import { ompHeadlessSummary } from '../../research/tauri-spike/headless-history'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) })
@@ -107,6 +109,56 @@ describe('OMP project session summaries', () => {
     expect((await service.list(project, false, true))[0]?.title).toBe('Renamed title')
     expect(await service.read(records[0]?.filePath)).toHaveLength(1)
     expect(transcriptReader).toHaveBeenCalledOnce()
+  })
+
+  it('finds the first prompt after large custom metadata while preserving explicit titles', async () => {
+    const { root, project, service } = setup()
+    const encoded = realpathSync(project).replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')
+    const bucket = join(root, `--${encoded}--`)
+    mkdirSync(bucket)
+    const metadata = ompEntry('custom', 'metadata', null, { data: 'x'.repeat(38 * 1024) })
+    const prompt = 'You are the AIO Bot for this workspace.' + 'x'.repeat(9600) + '\n\nUser task:\nReview tests'
+    const untitled = join(bucket, NAME_A)
+    writeOmpSession(untitled, { cwd: realpathSync(project), entries: [
+      metadata,
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: [{ type: 'text', text: prompt }] } }),
+      ompEntry('message', 'second', 'first', { message: { role: 'user', content: 'Latest question' } }),
+    ] })
+    const named = join(bucket, NAME_B)
+    writeOmpSession(named, { cwd: realpathSync(project), title: 'Explicit title', entries: [metadata,
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: 'Ignored as title' } }),
+    ] })
+    const literalUntitled = join(bucket, NAME_C)
+    writeOmpSession(literalUntitled, { cwd: realpathSync(project), title: 'Untitled session', entries: [metadata,
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: 'Also ignored as title' } }),
+    ] })
+
+    const records = new Map((await service.list(project)).map((record) => [record.filePath, record]))
+    expect(records.get(realpathSync(untitled))?.title).toBe('Review tests')
+    expect(records.get(realpathSync(named))?.title).toBe('Explicit title')
+    expect(records.get(realpathSync(literalUntitled))?.title).toBe('Untitled session')
+    expect(records.get(realpathSync(untitled))).not.toHaveProperty('lastUserInput')
+
+    const history = await readOmpHistorySummary(untitled, statSync(untitled))
+    expect(history).toMatchObject({ title: 'Review tests', lastUserInput: 'Latest question' })
+    expect(ompHeadlessSummary('project', { ...history, harness: 'omp' })).toMatchObject({ title: 'Review tests', lastUserInput: 'Latest question', role: 'bot' })
+    expect((await readOmpHistorySummary(named, statSync(named))).title).toBe('Explicit title')
+    expect((await readOmpHistorySummary(literalUntitled, statSync(literalUntitled))).title).toBe('Untitled session')
+  })
+
+  it('keeps the prompt lookup within a bounded prefix', async () => {
+    const { root, project, service } = setup()
+    const encoded = realpathSync(project).replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')
+    const bucket = join(root, `--${encoded}--`)
+    mkdirSync(bucket)
+    const file = join(bucket, NAME_A)
+    writeOmpSession(file, { cwd: realpathSync(project), entries: [
+      ompEntry('custom', 'metadata', null, { data: 'x'.repeat(70 * 1024) }),
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: 'Beyond the prefix' } }),
+    ] })
+
+    expect((await service.list(project))[0]?.title).toBe('Untitled session')
+    expect(await readOmpHistorySummary(file, statSync(file))).toMatchObject({ title: 'Untitled session' })
   })
 })
 
