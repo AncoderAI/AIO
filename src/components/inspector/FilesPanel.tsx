@@ -337,6 +337,8 @@ export function FilesPanel({
   const contextMenuRef = useRef<HTMLDivElement>(null)
   const [htmlPreviewError, setHtmlPreviewError] = useState('')
   const documentRequest = useRef(0)
+  const pendingReveal = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(pendingReveal.current), [])
   const [openDocumentError, setOpenDocumentError] = useState(false)
   const loadToken = useRef(0)
   const loadedProject = useRef<string>(undefined)
@@ -615,20 +617,26 @@ export function FilesPanel({
     }
   }
 
-  const openContextDocument = async () => {
+  const openDocument = async (path: string) => {
     const app = window.prime?.app
-    if (!contextMenu?.openDocument || !app?.openDocument) return
+    if (!app?.openDocument || !canOpenDocument(path)) return
     const token = loadToken.current
     const request = ++documentRequest.current
-    setContextMenu(undefined)
     setOpenDocumentError(false)
     let opened = false
     try {
-      opened = await app.openDocument(contextMenu.path)
+      opened = await app.openDocument(path)
     } catch {
       // The bridge can reject or report failure with false.
     }
     if (loadToken.current === token && documentRequest.current === request) setOpenDocumentError(!opened)
+  }
+
+  const openContextDocument = async () => {
+    if (!contextMenu?.openDocument) return
+    const path = contextMenu.path
+    setContextMenu(undefined)
+    await openDocument(path)
   }
 
   const copyContextPath = async () => {
@@ -831,14 +839,28 @@ export function FilesPanel({
                   title={node.path}
                   aria-current={preview?.path === node.fullPath ? 'true' : undefined}
                   onContextMenu={(event) => openContextMenu(event, absoluteProjectPath(node.root, node.path), true)}
-                  onClick={() => {
+                  onClick={(event) => {
+                    window.clearTimeout(pendingReveal.current)
                     if (isReadOnlyPreviewFile(node.name) && typeof window.prime?.projects.openCodeFile === 'function') {
                       previewTabs.open({ root: node.root, path: node.fullPath, relativePath: node.path })
+                    } else if (event.detail > 0 && canOpenDocument(node.fullPath) && window.prime?.app?.openDocument) {
+                      // Let a double click open the document before Explorer takes focus.
+                      const token = loadToken.current
+                      pendingReveal.current = window.setTimeout(() => {
+                        if (token === loadToken.current) onReveal(node.fullPath)
+                      }, 400)
                     } else {
                       onReveal(node.fullPath)
                     }
                   }}
-                  onDoubleClick={() => onReveal(node.fullPath)}
+                  onDoubleClick={() => {
+                    window.clearTimeout(pendingReveal.current)
+                    if (canOpenDocument(node.fullPath) && typeof window.prime?.app?.openDocument === 'function') {
+                      void openDocument(node.fullPath)
+                    } else {
+                      onReveal(node.fullPath)
+                    }
+                  }}
                 >
                   <span className="file-tree__expander-placeholder" />
                   <span className="file-tree__name">{node.name}</span>

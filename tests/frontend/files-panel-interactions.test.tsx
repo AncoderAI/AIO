@@ -81,6 +81,35 @@ describe('FilesPanel interactions', () => {
     expect(openDocument).toHaveBeenCalledTimes(names.length)
   })
 
+  it('opens supported documents with the default app on double click', async () => {
+    const openDocument = vi.fn(async () => true)
+    const onReveal = vi.fn()
+    await render({
+      listDirectory: vi.fn(async () => ({
+        entries: [{ path: 'report.pdf', type: 'file' }, { path: 'script.ts', type: 'file' }],
+        skipped: 0,
+        truncated: false,
+      })),
+      openCodeFile: vi.fn(async () => ''),
+    }, { app: { openDocument }, onReveal })
+
+    const row = (name: string) => [...container.querySelectorAll<HTMLButtonElement>('.file-tree__item')]
+      .find((item) => item.textContent?.includes(name))!
+    await act(async () => {
+      const pdf = row('report.pdf')
+      pdf.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }))
+      pdf.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 2 }))
+      pdf.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, detail: 2 }))
+    })
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    expect(openDocument).toHaveBeenCalledExactlyOnceWith('/repo/report.pdf')
+    expect(onReveal).not.toHaveBeenCalled()
+
+    await act(async () => row('script.ts').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })))
+    expect(openDocument).toHaveBeenCalledTimes(1)
+    expect(onReveal).toHaveBeenLastCalledWith('/repo/script.ts')
+  })
+
   it('keeps the default-app action off folders and unsupported files', async () => {
     const openDocument = vi.fn(async () => true)
     await render({
