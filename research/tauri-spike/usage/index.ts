@@ -1,6 +1,6 @@
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import type { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
 import { measurementFile } from './capture'
 import { withDatabase } from './database'
@@ -10,6 +10,7 @@ export { recordUsage } from './capture'
 
 import type { UsageApp, UsageQuery, UsageRequest, UsageResult, UsageSummary } from '../../../src/types/usage'
 import { pricing } from './pricing'
+import { isDefaultUsageView, publishUsageSnapshot, snapshotPageSize } from './snapshot'
 import { locations, sync } from './sync'
 
 function empty(): UsageSummary {
@@ -105,6 +106,7 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
   }
   flush()
   const result: UsageResult = {
+    asOf: now,
     overview,
     intervalMs,
     skippedFiles,
@@ -149,6 +151,26 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
   return result
 }
 
+export async function queryCleanUsage(profile: string, env = process.env, home = homedir(), clock = Date.now): Promise<UsageResult | null> {
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(join(profile, 'usage', 'usage-v1.sqlite3'), { readOnly: true })
+    // Pin the cleanliness checks and aggregation to the same WAL snapshot.
+    db.exec('PRAGMA temp_store=FILE; PRAGMA mmap_size=33554432; BEGIN')
+    const version = db.prepare('PRAGMA user_version').get()?.user_version
+    if ((version !== 3 && version !== 4)
+      || db.prepare('SELECT 1 FROM dirty LIMIT 1').get()
+      || !db.prepare('SELECT 1 FROM cursors LIMIT 1').get()
+      || db.prepare("SELECT 1 FROM cursors WHERE json_extract(metadata,'$.complete') IS NOT 1 LIMIT 1").get()) return null
+    const asOf = clock()
+    return await aggregate(db, await pricing(locations(env, home)), 0, { pageSize: snapshotPageSize }, asOf)
+  } catch {
+    return null
+  } finally {
+    db?.close()
+  }
+}
+
 export function createUsageQuery(env = process.env, home = homedir(), clock = Date.now, profile = join(home, '.aio')) {
   const paths = locations(env, home)
   let ready = false
@@ -165,7 +187,11 @@ export function createUsageQuery(env = process.env, home = homedir(), clock = Da
           await reconcile(db)
           ready = !temporary
         }
-        return aggregate(db, price, skipped, q, clock())
+        const result = await aggregate(db, price, skipped, q, clock())
+        if (q.refresh && isDefaultUsageView(q) && result.requests.pageSize >= snapshotPageSize && !skipped) {
+          await publishUsageSnapshot(profile, result)
+        }
+        return result
       }),
     )
     queue = task.then(

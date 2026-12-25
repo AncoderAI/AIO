@@ -1421,6 +1421,7 @@ export interface PrimeWorkApi {
     onChanged(callback: (snapshot: SkillRunSnapshot) => void): () => void
   }
   usage?: {
+    snapshot?(): Promise<UsageResult | null>
     query(query?: UsageQuery): Promise<UsageResult>
   }
   gateway?: {

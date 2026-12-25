@@ -71,6 +71,7 @@ import { TerminalWorktreeDelivery } from './terminal-worktree-delivery'
 import { HeadlessWorktreeRecovery } from './headless-worktree-recovery'
 import { systemProxyEnvironment } from './system-proxy'
 import type { UsageQuery } from '../../src/types/usage'
+import { readUsageSnapshot } from './usage/snapshot'
 import { createUsageWorker } from './usage-worker-client'
 import { CLAUDE_TERMINAL_ROUTE, LlmGatewayService } from './gateway-service'
 import { GatewayAgentConfig } from './gateway-agent-config'
@@ -82,6 +83,14 @@ declare const AIO_USAGE_WORKER_ENTRY: string
 const usageWorker = createUsageWorker(
   typeof AIO_USAGE_WORKER_ENTRY === 'undefined' ? process.argv[1] : join(__dirname, AIO_USAGE_WORKER_ENTRY),
 )
+
+// A cold snapshot may need the same 24h aggregation as the refresh. Let it
+// finish first, without queuing snapshot reads behind running worker jobs.
+let usagePreview: ReturnType<typeof readUsageSnapshot> | undefined
+function previewUsage(profile: string) {
+  usagePreview ??= readUsageSnapshot(profile).finally(() => { usagePreview = undefined })
+  return usagePreview
+}
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
@@ -1377,7 +1386,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'sessions:read':
       context.startSessionChanges()
       return context.sessions.read(first)
-    case 'usage:query': return usageWorker.query(first as UsageQuery | undefined)
+    case 'usage:query':
+      if (usagePreview && first?.refresh) await usagePreview.catch(() => null)
+      return usageWorker.query(first as UsageQuery | undefined)
+    case 'usage:snapshot': return previewUsage(context.appDataPath)
     case 'gateway:status': return context.gateway.status()
     case 'gateway:config': return context.gateway.config()
     case 'gateway:save-config': return context.gateway.saveConfig(first)
@@ -2300,7 +2312,7 @@ After context compaction or a restart, use task-list --json to find your existin
   let queue = Promise.resolve()
   const backgroundReplies = new Set<Promise<void>>()
   const backgroundRequests = new Set([
-    'usage:query',
+    'usage:query', 'usage:snapshot',
     'app:get-meta', 'app:list-coding-cli-processes', 'app:list-coding-cli-history', 'app:refresh-coding-cli-history', 'app:list-desktop-ides', 'coding-plugins:list', 'coding:status', 'coding:list', 'coding:list-summaries', 'coding:read', 'plugins:list', 'plugins:refresh', 'plugins:read-skill-document',
     'projects:list', 'projects:list-files', 'projects:list-directory', 'projects:open-code-file', 'projects:read-code-lines', 'projects:read-code-text', 'projects:search-project-code', 'projects:search-project-files', 'projects:list-agent-worktrees',
     'providers:catalog', 'sessions:list', 'sessions:read', 'terminal:list-restorable', 'gateway:trace', 'git:commit-details', 'git:compare-commits', 'git:commit-diff',

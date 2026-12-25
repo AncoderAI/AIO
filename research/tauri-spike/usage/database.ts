@@ -14,7 +14,7 @@ function open(file: string) {
  PRAGMA mmap_size=0;
  PRAGMA synchronous=NORMAL;`)
     const version = Number(db.prepare('PRAGMA user_version').get()?.user_version)
-    if (version > 3) throw new Error('Unsupported usage database version')
+    if (version > 4) throw new Error('Unsupported usage database version')
     if (version < 2) {
       // v1 was a disposable snapshot. Rebuild it from the authoritative logs.
       db.exec(`BEGIN IMMEDIATE;
@@ -52,6 +52,33 @@ function open(file: string) {
  CREATE UNIQUE INDEX matched_gateway ON hidden(gateway) WHERE gateway IS NOT NULL;
  INSERT OR IGNORE INTO dirty VALUES(1);
  PRAGMA user_version=3;
+ COMMIT;`)
+    }
+    if (version < 4) {
+      // Keep pending changes durable across partial imports and worker restarts.
+      db.exec(`BEGIN IMMEDIATE;
+ CREATE TABLE IF NOT EXISTS dedup_appended(seq INTEGER PRIMARY KEY);
+ CREATE INDEX IF NOT EXISTS gateway_rid ON requests(app,rid) WHERE source='gateway';
+ CREATE INDEX IF NOT EXISTS gateway_fingerprint ON requests(fingerprint,ts) WHERE source='gateway';
+ DROP TRIGGER added;
+ DROP TRIGGER removed;
+ CREATE TRIGGER added AFTER INSERT ON requests BEGIN
+ INSERT OR IGNORE INTO dirty VALUES(
+   CASE WHEN new.source='session' AND NOT EXISTS(SELECT 1 FROM winners WHERE id=new.id) THEN 2 ELSE 1 END);
+ INSERT OR IGNORE INTO dedup_appended SELECT new.seq
+ WHERE new.source='session' AND NOT EXISTS(SELECT 1 FROM winners WHERE id=new.id);
+ INSERT INTO winners SELECT id,rowid,ts,source,app FROM requests WHERE id=new.id
+ ORDER BY tokens DESC,priced DESC,rowid DESC LIMIT 1
+ ON CONFLICT(id) DO UPDATE SET seq=excluded.seq,ts=excluded.ts,source=excluded.source,app=excluded.app;
+ END;
+ CREATE TRIGGER removed AFTER DELETE ON requests WHEN EXISTS(SELECT 1 FROM winners WHERE seq=old.rowid) BEGIN
+ INSERT OR IGNORE INTO dirty VALUES(1);
+ DELETE FROM winners WHERE seq=old.rowid;
+ INSERT INTO winners SELECT id,rowid,ts,source,app FROM requests WHERE id=old.id
+ ORDER BY tokens DESC,priced DESC,rowid DESC LIMIT 1;
+ END;
+ INSERT OR IGNORE INTO dirty VALUES(1);
+ PRAGMA user_version=4;
  COMMIT;`)
     }
     return db

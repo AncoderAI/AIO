@@ -51,6 +51,8 @@ export interface UsageSummary extends UsageTokens {
 }
 
 export interface UsageResult {
+  /** End of the statistics window, in Unix milliseconds. */
+  asOf?: number
   options: { apps: UsageApp[]; providers: string[]; models: string[] }
   overview: UsageSummary
   intervalMs: number

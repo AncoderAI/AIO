@@ -27,15 +27,24 @@ const data: UsageResult = {
 let root: Root
 let container: HTMLDivElement
 const query = vi.fn<(q?: UsageQuery) => Promise<UsageResult>>()
+const snapshot = vi.fn<() => Promise<UsageResult | null>>()
 const find = (selector: string) => container.querySelector<HTMLElement>(selector)!
 const click = async (selector: string) => act(async () => find(selector).click())
-const render = async () => act(async () => root.render(<UsageDashboard api={{ query }} />))
+const render = async (withSnapshot = false) => act(async () => root.render(<UsageDashboard api={withSnapshot ? { query, snapshot } : { query }} />))
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
+}
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   container = document.createElement('div')
   root = createRoot(container)
   query.mockReset().mockResolvedValue(data)
+  snapshot.mockReset().mockResolvedValue(null)
 })
 afterEach(async () => {
   await act(async () => root.unmount())
@@ -141,4 +150,79 @@ it('ignores stale responses and retries a failed query', async () => {
   expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ range: '7d', refresh: true }))
   await act(async () => finish(data))
   expect(find('[role=status]').textContent).toContain('No requests')
+})
+
+it('reads a dated snapshot in parallel with the refresh and preserves results through refresh failures', async () => {
+  const cached = deferred<UsageResult | null>()
+  const fresh = deferred<UsageResult>()
+  const asOf = now - 48 * hour
+  snapshot.mockReturnValueOnce(cached.promise)
+  query.mockReturnValueOnce(fresh.promise)
+  await render(true)
+  expect(snapshot).toHaveBeenCalledTimes(1)
+  expect(query).toHaveBeenCalledWith({ range: '24h', page: 1, pageSize: 25, refresh: true })
+  expect(container.querySelector('.usage-cards')).toBeNull()
+
+  await act(async () => cached.resolve({ ...data, asOf, trend: [{ ...summary, timestamp: asOf }] }))
+  expect(find('time').getAttribute('datetime')).toBe(new Date(asOf).toISOString())
+  expect(find('.usage-slot:last-child').getAttribute('aria-label')).toContain('70')
+  expect(find('[role=status]').textContent).toContain('Refreshing')
+
+  await act(async () => fresh.reject(new Error('offline')))
+  expect(find('[role=alert]').textContent).toContain('offline')
+  expect(find('.usage-cards strong').textContent).toContain('$1.25')
+
+  const retry = deferred<UsageResult>()
+  query.mockReturnValueOnce(retry.promise)
+  await click('[role=alert] button')
+  expect(find('time').getAttribute('datetime')).toBe(new Date(asOf).toISOString())
+  await act(async () => retry.resolve({ ...data, asOf: now, overview: { ...summary, costUsd: 2.5 } }))
+  expect(find('.usage-cards strong').textContent).toContain('$2.50')
+  expect(find('time').getAttribute('datetime')).toBe(new Date(now).toISOString())
+
+  const manual = deferred<UsageResult>()
+  query.mockReturnValueOnce(manual.promise)
+  await click('.usage-refresh')
+  expect(find('.usage-cards strong').textContent).toContain('$2.50')
+  await act(async () => manual.reject(new Error('offline again')))
+  expect(find('[role=alert]').textContent).toContain('offline again')
+  expect(find('.usage-cards strong').textContent).toContain('$2.50')
+  expect(snapshot).toHaveBeenCalledTimes(1)
+})
+
+it('ignores a snapshot that arrives after the initial refresh result', async () => {
+  const cached = deferred<UsageResult | null>()
+  snapshot.mockReturnValueOnce(cached.promise)
+  await render(true)
+  await act(async () => cached.resolve({ ...data, asOf: now - hour, overview: { ...summary, costUsd: 9 } }))
+  expect(find('.usage-cards strong').textContent).toContain('$1.25')
+  expect(container.querySelector('time')).toBeNull()
+})
+
+it('discards the initial snapshot and refresh when the selected range changes', async () => {
+  const cached = deferred<UsageResult | null>()
+  const initial = deferred<UsageResult>()
+  const filtered = deferred<UsageResult>()
+  snapshot.mockReturnValueOnce(cached.promise)
+  query.mockReturnValueOnce(initial.promise).mockReturnValueOnce(filtered.promise)
+  await render(true)
+  await click('.usage-switch button:nth-child(2)')
+  await act(async () => cached.resolve({ ...data, asOf: now - hour }))
+  expect(container.querySelector('.usage-cards')).toBeNull()
+  await act(async () => filtered.resolve({ ...data, overview: { ...summary, costUsd: 2.5 } }))
+  await act(async () => initial.resolve(data))
+  expect(find('.usage-cards strong').textContent).toContain('$2.50')
+  expect(container.querySelector('time')).toBeNull()
+})
+
+it.each(['missing', 'rejected', 'invalid date'])('waits for real usage when the snapshot is %s', async kind => {
+  const fresh = deferred<UsageResult>()
+  if (kind === 'rejected') snapshot.mockRejectedValueOnce(new Error('invalid snapshot'))
+  if (kind === 'invalid date') snapshot.mockResolvedValueOnce({ ...data, asOf: Infinity })
+  query.mockReturnValueOnce(fresh.promise)
+  await render(true)
+  expect(find('[role=status]').textContent).toContain('Loading')
+  expect(container.querySelector('[role=alert], .usage-cards')).toBeNull()
+  await act(async () => fresh.resolve(data))
+  expect(find('.usage-cards strong').textContent).toContain('$1.25')
 })

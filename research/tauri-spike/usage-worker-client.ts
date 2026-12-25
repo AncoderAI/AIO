@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import type { UsageQuery, UsageResult } from '../../src/types/usage'
+import { isDefaultUsageView } from './usage/snapshot'
 
 type Job = { resolve(result: UsageResult): void; reject(error: Error): void }
 export type UsageReply = { id: number } & ({ result: UsageResult } | { error: string })
@@ -10,6 +11,7 @@ export function createUsageWorker(entry: string, idleMs = 10_000) {
   let sequence = 0
   let closed = false
   const pending = new Map<number, Job>()
+  const defaultRefreshes = new Map<number, Promise<UsageResult>>()
 
   function stop(worker: ChildProcess, error: Error) {
     if (worker !== child) return
@@ -47,10 +49,15 @@ export function createUsageWorker(entry: string, idleMs = 10_000) {
   return {
     async query(query?: UsageQuery) {
       if (closed) throw new Error('Workbench closed')
+      const pageSize = query?.refresh && isDefaultUsageView(query) ? query.pageSize ?? 50 : undefined
+      if (pageSize !== undefined) {
+        const inFlight = defaultRefreshes.get(pageSize)
+        if (inFlight) return inFlight
+      }
       clearTimeout(idle)
       const worker = child ?? start()
       const id = ++sequence
-      return new Promise<UsageResult>((resolve, reject) => {
+      const task = new Promise<UsageResult>((resolve, reject) => {
         pending.set(id, { resolve, reject })
         try {
           worker.send({ id, query }, (error) => {
@@ -60,6 +67,10 @@ export function createUsageWorker(entry: string, idleMs = 10_000) {
           stop(worker, error as Error)
         }
       })
+      if (pageSize === undefined) return task
+      const refresh = task.finally(() => defaultRefreshes.delete(pageSize))
+      defaultRefreshes.set(pageSize, refresh)
+      return refresh
     },
     close() {
       closed = true
