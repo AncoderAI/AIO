@@ -7,6 +7,7 @@ import { Modal } from './ui'
 import './WorktreeTrash.css'
 
 interface WorktreeTrashProps {
+  onBusyChange?(busy: boolean): void
   onClose(): void
   onRestore(entry: AgentWorktreeTrashEntry): Promise<void>
   onTrashChange?(): void
@@ -23,7 +24,7 @@ const retainedLabels = new Map<string, MessageKey>([
 const historicalKey = (entry: UnassignedIntegration) =>
   `${entry.ownerProjectId}\0${entry.cwd}\0${entry.branch}`
 
-export function WorktreeTrash({ onClose, onRestore, onTrashChange, projectNames }: WorktreeTrashProps) {
+export function WorktreeTrash({ onClose, onBusyChange, onRestore, onTrashChange, projectNames }: WorktreeTrashProps) {
   const { t } = useI18n()
   const [entries, setEntries] = useState<AgentWorktreeTrashEntry[]>([])
   const [unassigned, setUnassigned] = useState<UnassignedIntegration[]>([])
@@ -198,6 +199,10 @@ export function WorktreeTrash({ onClose, onRestore, onTrashChange, projectNames 
   }
   const retained = new Map(result?.retained.map(({ id, reason }) => [id, reason]))
   const busy = globalBusy || releasing.size > 0
+  useEffect(() => {
+    onBusyChange?.(busy)
+    return () => onBusyChange?.(false)
+  }, [busy, onBusyChange])
   const close = () => { if (!operation.current && !releasingRef.current.size) onClose() }
 
   return (

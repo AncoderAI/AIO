@@ -75,6 +75,42 @@
 .session-row__meta { color: var(--text-tertiary); font-size: 10.5px; }
 .session-row__trash-badge { align-self: flex-start; display: inline-flex; align-items: center; gap: 3px; margin-top: 3px; padding: 1px 5px; border-radius: 4px; color: var(--text-secondary); background: var(--surface-hover); font-size: 10px; line-height: 14px; white-space: nowrap; }
 .session-row--empty { min-height: 30px; align-items: center; color: var(--text-tertiary); font-size: 11.5px; }
+.session-row--project-bot {
+  --bot-surface: color-mix(in srgb, var(--annotation) 10%, var(--canvas));
+  --bot-selected: color-mix(in srgb, var(--accent) 16%, var(--canvas));
+  min-height: 36px;
+  align-items: center;
+  gap: 8px;
+  margin-block: 3px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--bot-surface);
+  transition: background 130ms ease-out;
+}
+.session-row--project-bot > :is(svg:first-child, .session-status-mark) {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  padding: 2px;
+  margin-top: 0;
+  border-radius: 6px;
+  color: color-mix(in srgb, var(--text-secondary) 55%, var(--annotation) 45%);
+  background: color-mix(in srgb, var(--annotation) 10%, transparent);
+}
+.session-row--project-bot .project-bot-icon__accent { color: var(--annotation); }
+.session-row--project-bot .session-row__title { color: var(--text-secondary); font-size: 11.5px; font-weight: 560; }
+:root[data-theme="dark"] .session-row--project-bot > svg:first-child { color: #74859e; }
+:root[data-theme="dark"] .session-row--project-bot {
+  --bot-surface: #10141b;
+  --bot-selected: #141c34;
+}
+.session-row--project-bot:hover { background: color-mix(in srgb, var(--annotation) 8%, var(--bot-surface)); }
+.session-row--project-bot.is-selected {
+  background: var(--bot-selected);
+}
+.session-row--project-bot.is-selected .session-row__title { color: var(--text); }
+.session-row--project-bot:focus-visible { outline-offset: -2px; }
 .project-working, .session-status-mark { width: 16px; height: 16px; display: inline-grid; place-items: center; flex: 0 0 auto; border-radius: 50%; }
 .project-working > span, .session-status-mark--running > span { width: 7px; height: 7px; border-radius: 50%; background: var(--focus); }
 .session-status-mark--waiting, .session-status-mark--complete { color: var(--text-tertiary); }

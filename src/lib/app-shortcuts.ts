@@ -7,7 +7,7 @@ export interface AppShortcutEvent {
 
 export type AppShortcutAction = 'open-palette' | 'new-session' | 'open-browser' | 'toggle-sidebar' | 'toggle-terminal' | 'open-settings' | 'close-palette'
 
-const OVERLAY_SELECTOR = '.modal[role="dialog"][aria-modal="true"], .command-palette[role="dialog"]'
+const OVERLAY_SELECTOR = '.modal-backdrop--page, .modal[role="dialog"][aria-modal="true"], .command-palette[role="dialog"]'
 
 /** True while a modal dialog or the command palette owns the keyboard. */
 export function isOverlayOpen(root: Pick<Document, 'querySelector'> = document): boolean {

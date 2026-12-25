@@ -198,7 +198,7 @@ export function EmptyState({ icon, title, children, action }: { icon?: ReactNode
 
 const focusableSelector = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
-export function useFocusTrap<T extends HTMLElement>(active: boolean, onEscape?: () => void): RefObject<T | null> {
+export function useFocusTrap<T extends HTMLElement>(active: boolean, onEscape?: () => void, trapTab = true): RefObject<T | null> {
   const containerRef = useRef<T>(null)
   const previousFocus = useRef<HTMLElement | null>(null)
   const escapeRef = useRef(onEscape)
@@ -216,7 +216,7 @@ export function useFocusTrap<T extends HTMLElement>(active: boolean, onEscape?: 
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.target instanceof Node) || !container.contains(event.target)) return
       if (event.key === 'Escape' && escapeRef.current) { event.preventDefault(); escapeRef.current(); return }
-      if (event.key !== 'Tab') return
+      if (!trapTab || event.key !== 'Tab') return
       const items = [...container.querySelectorAll<HTMLElement>(focusableSelector)].filter((item) => !item.hidden && item.getClientRects().length > 0)
       if (!items.length) { event.preventDefault(); container.focus(); return }
       const first = items[0]; const last = items.at(-1)!
@@ -230,7 +230,7 @@ export function useFocusTrap<T extends HTMLElement>(active: boolean, onEscape?: 
       const restore = previousFocus.current
       requestAnimationFrame(() => { if (restore?.isConnected) restore.focus() })
     }
-  }, [active])
+  }, [active, trapTab])
   return containerRef
 }
 
@@ -255,11 +255,11 @@ export function useAppShellOverlay(active: boolean): void {
 export function Modal({ title, children, onClose, footer, fullPage, closeDisabled }: { fullPage?: boolean; closeDisabled?: boolean; title: string; children: ReactNode; onClose(): void; footer?: ReactNode }) {
   const { t } = useI18n()
   const titleId = useId()
-  const modalRef = useFocusTrap<HTMLElement>(true, closeDisabled ? undefined : onClose)
-  useAppShellOverlay(true)
+  const modalRef = useFocusTrap<HTMLElement>(true, closeDisabled ? undefined : onClose, !fullPage)
+  useAppShellOverlay(!fullPage)
   return createPortal(
     <div className={fullPage ? 'modal-backdrop modal-backdrop--page' : 'modal-backdrop'} role="presentation" onMouseDown={(event) => !closeDisabled && event.target === event.currentTarget && onClose()}>
-      <section ref={modalRef} className="modal" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
+      <section ref={modalRef} className="modal" role="dialog" aria-modal={fullPage ? undefined : true} aria-labelledby={titleId} tabIndex={-1}>
         <div className={fullPage ? 'modal__header drag-region' : 'modal__header'}><h2 id={titleId}>{title}</h2><IconButton disabled={closeDisabled} label={t('common.close')} onClick={onClose}><X size={16} /></IconButton></div>
         <div className="modal__body">{children}</div>
         {footer ? <div className="modal__footer">{footer}</div> : null}

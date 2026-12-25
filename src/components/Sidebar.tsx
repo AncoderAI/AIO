@@ -1,6 +1,5 @@
 import {
   Archive,
-  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -546,13 +545,22 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                   {onOpenProjectBot ? (
                     <button
                       type="button"
-                      className={`session-row${projectBotSelected ? ' is-selected' : ''}`}
+                      className={`session-row session-row--project-bot${projectBotSelected ? ' is-selected' : ''}`}
                       aria-current={projectBotSelected ? 'true' : undefined}
                       onClick={() => onOpenProjectBot(project)}
                     >
                       {projectBotRunning
                         ? <span className="session-status-mark session-status-mark--running" title={t('sidebar.status.running')}><span /></span>
-                        : <Bot size={13} aria-hidden="true" />}
+                        : (
+                          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" aria-hidden="true">
+                            <path d="M8 4.5V2M.8 8.5V10m14.4-1.5V10" />
+                            <path d="M2.25 9.5q0-5 5-5h1.5q5 0 5 5 0 4.5-4.5 4.5h-2.5q-4.5 0-4.5-4.5Z" />
+                            <g className="project-bot-icon__accent">
+                              <circle cx="8" cy="1.75" r="1.25" fill="currentColor" stroke="none" />
+                              <path d="M6 8.5V10m4-1.5V10" strokeWidth="1.85" />
+                            </g>
+                          </svg>
+                        )}
                       <span className="session-row__text"><span className="session-row__title">{projectBotTitle}</span></span>
                     </button>
                   ) : null}

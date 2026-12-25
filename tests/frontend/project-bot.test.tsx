@@ -119,6 +119,15 @@ describe('Project Bot', () => {
     expect(open).not.toHaveBeenCalled()
   })
 
+  it('shows only the decorative robot beside the Project Bot label', async () => {
+    await render()
+    const row = button('Project Bot', projectGroup('Owner'))!
+    expect(row.classList.contains('session-row--project-bot')).toBe(true)
+    expect(row.getAttribute('aria-label') ?? row.textContent).toBe('Project Bot')
+    expect(row.querySelector('svg[aria-hidden="true"] .project-bot-icon__accent')).not.toBeNull()
+    expect(row.querySelectorAll(':scope > svg')).toHaveLength(1)
+  })
+
   it.each([false, true])('isolates pending sends across project switches (cards=%s)', async (cards) => {
     let finish!: () => void
     const result: HeadlessTask['result'] = new Promise((resolve) => {
