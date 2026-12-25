@@ -6,6 +6,8 @@ import { validatePromptImages } from '../../electron/main/agent-rpc/command-sche
 import { isRecord, requireId, requireString } from '../../electron/main/validation'
 import { applyCodingActivityUpdate } from '../../src/lib/coding-activities'
 import { errorMessage } from '../../src/lib/errors'
+import { parseBotConversationId, PROJECT_BOT_PREFIX } from './bot-conversation'
+import { nativeKey } from './bot-conversation-index'
 import {
   AdaptiveCapacityController,
   type CapacityLease,
@@ -67,6 +69,7 @@ export interface HeadlessServiceDependencies {
   followUpInboxTimeoutMs?: number
   offerBotInput?(botId: string, inputId: string, text: string): boolean
   resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string): Promise<string | undefined>
+  authorizeBotIdentity?(options: HeadlessStartOptions, cwd: string): Promise<void>
   resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string): Promise<string | undefined>
   bindBotConversation?(pluginId: HeadlessProvider, resume: string, projectId: string, cwd: string, conversationId: string): Promise<void>
   closeBot?(id: string): Promise<void>
@@ -76,6 +79,7 @@ export interface HeadlessServiceDependencies {
 }
 
 interface ActiveJob {
+  cancelRequested?: boolean
   ompMessageStart?: number
   ompMessageAbsoluteStart?: number
   codingSessionId?: string
@@ -134,7 +138,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
     codexReasoningEffort: parseCodexReasoningEffort(id, value.codexReasoningEffort),
     resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
     role: value.role === undefined ? undefined : value.role === 'bot' ? 'bot' : (() => { throw new TypeError('Invalid headless role') })(),
-    botConversationId: value.botConversationId === undefined ? undefined : requireId(value.botConversationId, 'Bot conversation id'),
+    botConversationId: parseBotConversationId(value.botConversationId),
   }
 }
 
@@ -150,6 +154,7 @@ export class HeadlessService {
   private readonly activeResumes = new Map<string, string>()
   private readonly resumeKeys = new Map<string, string>()
   private readonly pendingResumes = new Set<string>()
+  private readonly pendingProjectBots = new Set<string>()
   private readonly capacityController: AdaptiveCapacityController
 
   constructor(private readonly dependencies: HeadlessServiceDependencies) {
@@ -180,6 +185,11 @@ export class HeadlessService {
     return [...this.jobs.values()]
       .filter((job) => job.status === 'running' && (!projectId || job.projectId === projectId))
       .map(snapshot)
+  }
+
+  projectJobs(): Array<Pick<HeadlessJob, 'id' | 'projectId' | 'ownerProjectId' | 'cwd' | 'pluginId' | 'role' | 'status' | 'resume'>> {
+    return [...this.jobs.values()].map(({ id, projectId, ownerProjectId, cwd, pluginId, role, status, resume }) =>
+      ({ id, projectId, ownerProjectId, cwd, pluginId, role, status, resume }))
   }
 
   listRunningSummaries(afterId?: string): { jobs: HeadlessJob[]; next?: string } {
@@ -216,12 +226,28 @@ export class HeadlessService {
   }
 
   async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal): Promise<HeadlessJob> {
+    throwIfAborted(signal)
     const options = startOptions(raw)
-    const requestedResumeKey = options.resume ? `${options.pluginId}\0${options.resume}` : undefined
+    const projectBotId = options.botConversationId?.startsWith(PROJECT_BOT_PREFIX) ? options.botConversationId : undefined
+    if (options.botConversationId && options.role !== 'bot') throw new TypeError('Bot conversation id requires the Bot role')
+    if (projectBotId) {
+      const authorize = this.dependencies.authorizeBotIdentity
+      if (!authorize) throw new Error('Project Bot is unavailable')
+      const cwd = await this.dependencies.authorize(options.projectId, options.cwd)
+      throwIfAborted(signal)
+      await authorize(options, cwd)
+      throwIfAborted(signal)
+      if (this.pendingProjectBots.has(projectBotId)
+        || [...this.jobs.values()].some((job) => job.status === 'running' && job.botConversationId === projectBotId)) {
+        throw new Error('Project Bot is already running')
+      }
+    }
+    const requestedResumeKey = options.resume ? `${options.pluginId}\0${nativeKey(options.pluginId, options.resume)}` : undefined
     if (requestedResumeKey && (this.pendingResumes.has(requestedResumeKey) || this.activeResumes.has(requestedResumeKey))) {
       throw new Error('This headless session is already running')
     }
     if (requestedResumeKey) this.pendingResumes.add(requestedResumeKey)
+    if (projectBotId) this.pendingProjectBots.add(projectBotId)
     try {
       const capacityLease = await this.capacityController.acquire({
         projectId: options.projectId,
@@ -229,6 +255,9 @@ export class HeadlessService {
         signal,
       })
       try {
+        if (requestedResumeKey && this.activeResumes.has(requestedResumeKey)) {
+          throw new Error('This headless session is already running')
+        }
         return await this.startReserved(options, ownerProjectId, capacityLease, signal)
       } catch (error) {
         capacityLease.release()
@@ -236,6 +265,7 @@ export class HeadlessService {
       }
     } finally {
       if (requestedResumeKey) this.pendingResumes.delete(requestedResumeKey)
+      if (projectBotId) this.pendingProjectBots.delete(projectBotId)
     }
   }
 
@@ -251,13 +281,22 @@ export class HeadlessService {
       this.dependencies.authorize(options.projectId, options.cwd),
     ])
     throwIfAborted(signal)
-    if (options.botConversationId && options.role !== 'bot') throw new TypeError('Bot conversation id requires the Bot role')
+    await this.dependencies.authorizeBotIdentity?.(options, cwd)
+    throwIfAborted(signal)
     const indexedConversationId = options.role === 'bot' && options.resume
       ? await this.dependencies.resolveBotConversation?.(options.pluginId, options.resume, cwd)
       : options.role === 'bot' && options.botConversationId
         ? await this.dependencies.resolveBotConversationId?.(options.pluginId, options.botConversationId, cwd)
       : undefined
-    const botConversationId = options.role === 'bot' ? indexedConversationId ?? randomUUID() : undefined
+    const projectBotId = options.botConversationId?.startsWith(PROJECT_BOT_PREFIX) ? options.botConversationId : undefined
+    throwIfAborted(signal)
+    if (projectBotId && indexedConversationId && indexedConversationId !== projectBotId) {
+      throw new TypeError('Resume token does not belong to this Project Bot')
+    }
+    if (!projectBotId && indexedConversationId?.startsWith(PROJECT_BOT_PREFIX)) {
+      throw new TypeError('Project Bot resume requires its authorized identity')
+    }
+    const botConversationId = options.role === 'bot' ? projectBotId ?? indexedConversationId ?? randomUUID() : undefined
     const inputHandled = (id: string) => {
       if (job.status !== 'running') return
       job.handledInputIds = [...(job.handledInputIds ?? []), id]
@@ -319,20 +358,37 @@ export class HeadlessService {
       ...(botConversationId ? { botConversationId } : {}),
     }
     this.retain(job)
-    this.publish(job)
+    const starting: ActiveJob = { capacityLease, botId: inbox?.id }
+    this.active.set(job.id, starting)
+    const abort = () => {
+      void this.cancel(job.id).catch((error) => this.diagnostic(errorMessage(error)))
+    }
+    signal?.addEventListener('abort', abort, { once: true })
     try {
+      this.publish(job)
       let botBinding: Promise<void> | undefined
+      const bind = () => {
+        if (botConversationId && job.resume) {
+          botBinding = this.dependencies.bindBotConversation?.(options.pluginId, job.resume, options.projectId, cwd, botConversationId)
+          // Admission can precede the provider receipt. Observe rejection immediately and rethrow at await.
+          void botBinding?.catch(() => undefined)
+        }
+        if (starting.cancelRequested) abort()
+      }
       if (options.pluginId === 'omp') {
         const attach = (runtime: RuntimeInfo): void => {
+          if (this.ompJobs.has(runtime.runtimeId)) throw new Error('This headless session is already running')
           job.resume = runtime.sessionFile
-          if (botConversationId && runtime.sessionFile) botBinding = this.dependencies.bindBotConversation?.(options.pluginId, runtime.sessionFile, options.projectId, cwd, botConversationId)
           this.reserveResume(job)
-          this.active.set(job.id, { capacityLease, ompRuntimeId: runtime.runtimeId, ompMessageAbsoluteStart: 0, ...(inbox ? { botId: inbox.id } : {}) })
+          starting.ompRuntimeId = runtime.runtimeId
+          starting.ompMessageAbsoluteStart = 0
           this.ompJobs.set(runtime.runtimeId, job.id)
+          bind()
           this.publish(job)
         }
         const receipt = await this.dependencies.startOmp(cwd, prompt, options.images, options.model, options.resume, inbox?.environment, attach)
-        if (!this.ompJobs.has(receipt.runtime.runtimeId)) attach(receipt.runtime)
+        void receipt.done.catch(() => undefined)
+        if (!starting.ompRuntimeId) attach(receipt.runtime)
         await botBinding
         void receipt.done.then(async ({ outcome, text }) => {
           if (text && !job.text.endsWith(text)) {
@@ -364,12 +420,14 @@ export class HeadlessService {
       } else {
         let admitted = false
         const attach = (session: CodingSession): void => {
-          admitted = true
+          if (this.codingJobs.has(session.id)) throw new Error('This headless session is already running')
+          if (session.provider !== options.pluginId) throw new Error('Unexpected coding session provider')
           job.resume = session.id
-          if (botConversationId) botBinding = this.dependencies.bindBotConversation?.(options.pluginId, session.id, options.projectId, cwd, botConversationId)
           this.reserveResume(job)
-          this.active.set(job.id, { capacityLease, codingSessionId: session.id, ...(inbox ? { botId: inbox.id } : {}) })
+          starting.codingSessionId = session.id
           this.codingJobs.set(session.id, job.id)
+          admitted = true
+          bind()
           this.onCodingSession(session)
         }
         const session = await this.dependencies.startCoding(options.pluginId, cwd, prompt, options.images, options.model, options.resume, attach, inbox?.environment, executable, options.codexReasoningEffort, options.role)
@@ -378,9 +436,13 @@ export class HeadlessService {
       }
       return snapshot(job)
     } catch (error) {
-      await this.closeBot(inbox?.id)
-      this.fail(job, error)
+      if (this.active.has(job.id)) {
+        await this.cancel(job.id).catch((reason) => this.diagnostic(errorMessage(reason)))
+      }
+      await this.fail(job, error)
       throw error
+    } finally {
+      signal?.removeEventListener('abort', abort)
     }
   }
 
@@ -406,10 +468,11 @@ export class HeadlessService {
     const id = requireId(value, 'headless job id')
     const job = this.jobs.get(id)
     const active = this.active.get(id)
-    if (!job || job.status !== 'running' || !active) return false
+    if (job?.status !== 'running' || !active) return false
     if (active.codingSessionId) return this.dependencies.cancelCoding(active.codingSessionId)
     if (active.ompRuntimeId) return this.dependencies.cancelOmp(active.ompRuntimeId)
-    return false
+    active.cancelRequested = true
+    return true
   }
 
   async steer(value: unknown, text: unknown, imageInput?: unknown): Promise<boolean> {
@@ -431,7 +494,7 @@ export class HeadlessService {
     const jobId = this.codingJobs.get(session.id)
     if (!jobId) return
     const job = this.jobs.get(jobId)
-    if (!job) return
+    if (!job || job.pluginId !== session.provider) return
     const active = this.active.get(job.id)
     const assistant = [...session.messages].reverse().find((message) => message.role === 'assistant')
     job.activities = assistant?.activities
@@ -455,7 +518,7 @@ export class HeadlessService {
     const jobId = this.codingJobs.get(delta.id)
     if (!jobId) return
     const job = this.jobs.get(jobId)
-    if (!job || job.status !== 'running') return
+    if (!job || job.pluginId !== delta.provider || job.status !== 'running') return
     if (delta.offset < (job.textStartOffset ?? 0) + job.text.length) return
     this.appendText(job, delta.chunk)
     this.publish(job)
@@ -465,7 +528,7 @@ export class HeadlessService {
     const jobId = this.codingJobs.get(delta.id)
     if (!jobId) return
     const job = this.jobs.get(jobId)
-    if (!job || job.status !== 'running' || !delta.updates.length) return
+    if (!job || job.pluginId !== delta.provider || job.status !== 'running' || !delta.updates.length) return
     let activities = job.activities ?? []
     for (const update of delta.updates) activities = applyCodingActivityUpdate(activities, update)
     if (activities === job.activities) return
@@ -477,7 +540,7 @@ export class HeadlessService {
     const jobId = this.ompJobs.get(runtimeId)
     if (!jobId) return
     const job = this.jobs.get(jobId)
-    if (!job || job.status !== 'running') return
+    if (job?.status !== 'running') return
     if (update.kind === 'tool') {
       const tools = job.tools ?? []
       const index = tools.findIndex((tool) => tool.id === update.tool.id)
@@ -542,18 +605,19 @@ export class HeadlessService {
       : { ...activity, textOffset: shiftedTextOffset(activity.textOffset, removed) })
   }
 
-  private fail(job: HeadlessJob, error: unknown): void {
+  private fail(job: HeadlessJob, error: unknown): Promise<void> {
     const active = this.active.get(job.id)
     job.status = 'failed'
     job.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
     this.active.delete(job.id)
     active?.capacityLease.release()
     if (active?.ompRuntimeId) this.ompJobs.delete(active.ompRuntimeId)
-    if (job.resume) this.codingJobs.delete(job.resume)
+    if (active?.codingSessionId) this.codingJobs.delete(active.codingSessionId)
     this.releaseResume(job.id)
-    void this.closeBot(active?.botId)
+    const closed = this.closeBot(active?.botId)
     this.trimFinishedJobs()
     this.publish(job)
+    return closed
   }
 
   private async closeBot(id?: string): Promise<void> {
@@ -566,7 +630,7 @@ export class HeadlessService {
 
   private reserveResume(job: HeadlessJob): void {
     if (!job.resume) return
-    const key = `${job.pluginId}\0${job.resume}`
+    const key = `${job.pluginId}\0${nativeKey(job.pluginId, job.resume)}`
     const owner = this.activeResumes.get(key)
     if (owner && owner !== job.id) throw new Error('This headless session is already running')
     this.activeResumes.set(key, job.id)

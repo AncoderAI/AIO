@@ -4,8 +4,25 @@ import { isAbsolute, resolve } from 'node:path'
 import type { PersistedProject } from '../../electron/main/store'
 import { isPathWithin, requireString } from '../../electron/main/validation'
 import { canOpenDocument } from '../../src/lib/open-document'
+import { projectBotConversationId } from './bot-conversation'
 
 type ProjectStore = { getProjects(): PersistedProject[] }
+
+export async function authorizeProjectBot(
+  context: { store: ProjectStore }, projectId: string, cwd: string, conversationId: string,
+): Promise<void> {
+  const project = context.store.getProjects().find((entry) => entry.harness === 'omp' && entry.id === projectId)
+  if (!project || conversationId !== projectBotConversationId(project.id)) {
+    throw new TypeError('Project Bot identity does not match the authorized owner project')
+  }
+  const [primary, requested] = await Promise.all([
+    authorizedCwd(context, project.primaryFolder, project.id),
+    authorizedCwd(context, cwd, project.id),
+  ])
+  if (primary !== requested || !(await stat(primary)).isDirectory()) {
+    throw new TypeError('Project Bot must run in the owner project primary folder')
+  }
+}
 
 export async function authorizedCwd(context: { store: ProjectStore }, value: string, projectId?: string): Promise<string> {
   const wanted = await realpath(resolve(value))

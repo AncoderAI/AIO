@@ -7,6 +7,7 @@ import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
 import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 import type { CapacityLease } from './adaptive-capacity'
+import { isProjectBotCommand, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
 
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_QUEUE_BODY_BYTES = 32 * 1024 * 1024
@@ -35,6 +36,7 @@ interface BotAuthorization {
   delegatedNamedTasks?: true
   /** Ordinary headless turns may only read and decide their follow-up inputs. */
   inputsOnly?: true
+  projectBot?: true
 }
 
 export interface BotTerminalCreate {
@@ -61,6 +63,7 @@ export interface BotQueueOptions {
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
   namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
+  readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
   acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
   catalog?: {
     listAgents(): Promise<BotDispatchAgent[]>
@@ -207,12 +210,15 @@ export class BotControlService {
     onDispatchSummary?: (summary: BotDispatchSummary) => void,
     options?: {
       inputsOnly?: boolean
+      projectBot?: boolean
       withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>
     },
     withYieldedCapacity = options?.withYieldedCapacity,
   ): Promise<{ id: string; env: Record<string, string> }> {
     if (this.stopping) throw new Error('Bot control service is stopping')
+    if (options?.projectBot && (options.inputsOnly || !projectId)) throw new TypeError('Invalid Project Bot scope')
     await this.start()
+    if (this.stopping) throw new Error('Bot control service is stopping')
     const baseUrl = this.baseUrl
     if (!baseUrl) throw new Error('Bot control service is not running')
     const id = randomUUID()
@@ -225,7 +231,11 @@ export class BotControlService {
       withYieldedCapacity,
     }
     this.sessions.set(session.id, session)
-    this.tokens.set(session.token, inputsOnly ? { session, inputsOnly: true } : { session })
+    this.tokens.set(session.token, {
+      session,
+      ...(inputsOnly ? { inputsOnly: true } : {}),
+      ...(options?.projectBot ? { projectBot: true } : {}),
+    })
     return { id: session.id, env: {
       AIO_BOT_API_URL: baseUrl,
       AIO_BOT_SESSION_ID: session.id,
@@ -648,10 +658,22 @@ export class BotControlService {
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
       }
-      if (authorization.inputsOnly) {
+      const projectCommand = url.pathname.slice('/v1/'.length)
+      if (url.pathname.startsWith('/v1/project-') && isProjectBotCommand(projectCommand)) {
+        const readProject = this.queueOptions?.readProject
+        if (!authorization.projectBot || !session.projectId || !readProject || request.method !== 'GET') {
+          return json(response, 403, { error: 'Project queries require a read-only Project Bot token' })
+        }
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        return json(response, 200, await waitInScope(session, response,
+          () => readProject(scope, projectCommand, projectBotQuery(projectCommand, url.searchParams))))
+      }
+      if (authorization.inputsOnly || authorization.projectBot) {
         const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
           || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
-        if (!allowed) return json(response, 403, { error: 'This token can only manage follow-up inputs' })
+        if (!allowed) return json(response, 403, { error: authorization.projectBot
+          ? 'Project Bot token can only query its project and manage its own follow-up inputs'
+          : 'This token can only manage follow-up inputs' })
       }
       const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)
       const planRoute = url.pathname === '/v1/task-plans'

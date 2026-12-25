@@ -24,18 +24,18 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// research/tauri-spike/cli-plugins/diagnostic-tail.ts
+// cli-plugins/diagnostic-tail.ts
 function appendDiagnosticTail(previous, chunk, limit) {
   const tail = chunk.subarray(Math.max(0, chunk.length - limit));
   const remaining = limit - tail.length;
   return Buffer.concat([previous.subarray(Math.max(0, previous.length - remaining)), tail]);
 }
 var init_diagnostic_tail = __esm({
-  "research/tauri-spike/cli-plugins/diagnostic-tail.ts"() {
+  "cli-plugins/diagnostic-tail.ts"() {
   }
 });
 
-// electron/main/lib/async.ts
+// ../../electron/main/lib/async.ts
 function createAdmissionQueue(options) {
   if (!Number.isInteger(options.maxConcurrent) || options.maxConcurrent < 1) throw new RangeError("maxConcurrent must be a positive integer");
   if (!Number.isInteger(options.maxPending) || options.maxPending < 0) throw new RangeError("maxPending must be a non-negative integer");
@@ -100,11 +100,11 @@ function createAdmissionQueue(options) {
   };
 }
 var init_async = __esm({
-  "electron/main/lib/async.ts"() {
+  "../../electron/main/lib/async.ts"() {
   }
 });
 
-// electron/main/process-utils.ts
+// ../../electron/main/process-utils.ts
 function safeChildEnvironment(extra = {}, options = {}) {
   const env = { ...process.env, ...extra };
   for (const key of [
@@ -123,7 +123,7 @@ function safeChildEnvironment(extra = {}, options = {}) {
 }
 var PROCESS_CONCURRENCY_LIMIT, PROCESS_QUEUE_LIMIT, PROCESS_INPUT_LIMIT, processAdmission;
 var init_process_utils = __esm({
-  "electron/main/process-utils.ts"() {
+  "../../electron/main/process-utils.ts"() {
     init_async();
     PROCESS_CONCURRENCY_LIMIT = 8;
     PROCESS_QUEUE_LIMIT = 64;
@@ -137,16 +137,16 @@ var init_process_utils = __esm({
   }
 });
 
-// electron/main/validation.ts
+// ../../electron/main/validation.ts
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 var init_validation = __esm({
-  "electron/main/validation.ts"() {
+  "../../electron/main/validation.ts"() {
   }
 });
 
-// src/lib/coding-activities.ts
+// ../../src/lib/coding-activities.ts
 function fileToolDetails(name, args) {
   if (!args || typeof args !== "object") return {};
   const input = args;
@@ -159,13 +159,13 @@ function fileToolDetails(name, args) {
 }
 var MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS;
 var init_coding_activities = __esm({
-  "src/lib/coding-activities.ts"() {
+  "../../src/lib/coding-activities.ts"() {
     MAX_CODING_ACTIVITIES = 200;
     MAX_CODING_ACTIVITY_CHARS = 32 * 1024;
   }
 });
 
-// src/lib/terminal-context.ts
+// ../../src/lib/terminal-context.ts
 function splitTerminalContextBlock(text) {
   const currentBegin = text.indexOf(TERMINAL_CONTEXT_BEGIN);
   const legacyBegin = text.indexOf(LEGACY_TERMINAL_CONTEXT_BEGIN);
@@ -183,7 +183,7 @@ function splitTerminalContextBlock(text) {
 }
 var TERMINAL_CONTEXT_BEGIN, TERMINAL_CONTEXT_END, LEGACY_TERMINAL_CONTEXT_BEGIN, LEGACY_TERMINAL_CONTEXT_END, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS;
 var init_terminal_context = __esm({
-  "src/lib/terminal-context.ts"() {
+  "../../src/lib/terminal-context.ts"() {
     TERMINAL_CONTEXT_BEGIN = "===== BEGIN TERMINAL SELECTION CONTEXT =====";
     TERMINAL_CONTEXT_END = "===== END TERMINAL SELECTION CONTEXT =====";
     LEGACY_TERMINAL_CONTEXT_BEGIN = "===== BEGIN ACTIVE TERMINAL CONTEXT =====";
@@ -193,7 +193,7 @@ var init_terminal_context = __esm({
   }
 });
 
-// src/lib/coding-task-summary.ts
+// ../../src/lib/coding-task-summary.ts
 function summarizeCodingTask(value) {
   const characters = [];
   let pendingSpace = false;
@@ -223,13 +223,13 @@ function summarizeCodingTask(value) {
 }
 var CODING_TASK_SUMMARY_MAX_CHARS;
 var init_coding_task_summary = __esm({
-  "src/lib/coding-task-summary.ts"() {
+  "../../src/lib/coding-task-summary.ts"() {
     init_terminal_context();
     CODING_TASK_SUMMARY_MAX_CHARS = 140;
   }
 });
 
-// research/tauri-spike/cli-plugins/claude/coding.ts
+// cli-plugins/claude/coding.ts
 var coding_exports = {};
 __export(coding_exports, {
   createClaudeRunner: () => createClaudeRunner,
@@ -482,7 +482,7 @@ async function runClaude(turn) {
 }
 var import_node_child_process, import_node_crypto, import_promises, import_node_os2, import_node_path2, import_node_string_decoder, MAX_PROMPT_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_LINE_BYTES, MAX_CONNECTIONS, IDLE_TTL_MS, NATIVE_ID_PATTERN, ClaudeText, ClaudeConnection;
 var init_coding = __esm({
-  "research/tauri-spike/cli-plugins/claude/coding.ts"() {
+  "cli-plugins/claude/coding.ts"() {
     import_node_child_process = require("node:child_process");
     import_node_crypto = require("node:crypto");
     import_promises = require("node:fs/promises");
@@ -664,7 +664,10 @@ var init_coding = __esm({
             tools: /* @__PURE__ */ new Map(),
             resultError: "",
             resultFailed: false,
-            pendingResults: 1,
+            outstandingTurns: 1,
+            queuedSteers: 0,
+            pendingTools: /* @__PURE__ */ new Set(),
+            bufferedSteers: [],
             resolve: resolveReceipt,
             reject
           };
@@ -693,7 +696,15 @@ var init_coding = __esm({
         const active = this.current;
         const prompt = text.trim();
         if (!active || !prompt || !this.alive) return Promise.resolve(false);
-        active.pendingResults += 1;
+        active.queuedSteers += 1;
+        if (active.outstandingTurns <= 0) active.outstandingTurns = 1;
+        if (active.pendingTools.size > 0) {
+          active.bufferedSteers.push(prompt);
+          return Promise.resolve(true);
+        }
+        return this.writeSteer(active, prompt);
+      }
+      writeSteer(active, prompt) {
         const frame = {
           type: "user",
           uuid: (0, import_node_crypto.randomUUID)(),
@@ -705,7 +716,7 @@ var init_coding = __esm({
           this.child.stdin.write(`${JSON.stringify(frame)}
 `, (error) => {
             if (!error) return resolveWrite(true);
-            active.pendingResults -= 1;
+            active.queuedSteers = Math.max(0, active.queuedSteers - 1);
             this.fail(error);
             resolveWrite(false);
           });
@@ -771,16 +782,41 @@ var init_coding = __esm({
         if (message.type === "assistant") {
           active.output.snapshot(typeof message.uuid === "string" ? message.uuid : void 0, textBlocks(message));
         }
-        if (message.type === "assistant" || message.type === "user") this.publishTools(active, message);
+        if (message.type === "assistant" || message.type === "user") {
+          this.trackTools(active, message);
+          this.publishTools(active, message);
+        }
         if (message.type !== "result") return;
         active.resultFailed = message.is_error === true || message.subtype !== "success";
         active.resultText = typeof message.result === "string" ? message.result : "";
         if (Array.isArray(message.errors)) {
           active.resultError = boundedError(message.errors.find((value) => typeof value === "string") ?? "");
         }
-        active.pendingResults -= 1;
-        if (active.pendingResults > 0 && !active.resultFailed) return;
+        active.outstandingTurns -= 1;
+        if (active.resultFailed) {
+          this.complete(active);
+          return;
+        }
+        if (active.outstandingTurns > 0) return;
+        if (active.queuedSteers > 0) {
+          const buffered = active.bufferedSteers.splice(0);
+          active.queuedSteers = 0;
+          active.outstandingTurns = 1;
+          for (const text of buffered) void this.writeSteer(active, text);
+          return;
+        }
         this.complete(active);
+      }
+      trackTools(active, message) {
+        if (!Array.isArray(message.message?.content)) return;
+        for (const block of message.message.content) {
+          if (!isRecord(block)) continue;
+          if (message.type === "assistant" && block.type === "tool_use" && typeof block.id === "string") {
+            active.pendingTools.add(block.id);
+          } else if (message.type === "user" && block.type === "tool_result" && typeof block.tool_use_id === "string") {
+            active.pendingTools.delete(block.tool_use_id);
+          }
+        }
       }
       publishTools(active, message) {
         if (!active.turn.onActivity || !Array.isArray(message.message?.content)) return;
@@ -837,7 +873,7 @@ var init_coding = __esm({
   }
 });
 
-// research/tauri-spike/system-proxy.ts
+// system-proxy.ts
 function isSet(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -893,14 +929,14 @@ function systemProxyEnvironment(options = {}) {
 }
 var import_node_child_process2, REGISTRY_KEY, PROXY_ENV_KEYS;
 var init_system_proxy = __esm({
-  "research/tauri-spike/system-proxy.ts"() {
+  "system-proxy.ts"() {
     import_node_child_process2 = require("node:child_process");
     REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
     PROXY_ENV_KEYS = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
   }
 });
 
-// research/tauri-spike/cli-plugins/codex/coding.ts
+// cli-plugins/codex/coding.ts
 var coding_exports2 = {};
 __export(coding_exports2, {
   CodexAdapterError: () => CodexAdapterError,
@@ -955,10 +991,10 @@ function createCodexRunner(options = {}) {
   const sweep = async () => {
     const now = Date.now();
     const configured = options.maxRuntimes;
-    const maxRuntimes = (typeof configured === "function" ? configured() : configured) ?? MAX_HOT_RUNTIMES;
-    const idle = [...runtimes.values()].filter((runtime) => !runtime.busy && now - runtime.touchedAt >= idleMs);
-    await Promise.all(idle.map((runtime) => disposeRuntime(runtime.threadId)));
-    const overflow = [...runtimes.values()].filter((runtime) => !runtime.busy).sort((left, right) => left.touchedAt - right.touchedAt).slice(0, Math.max(0, runtimes.size - maxRuntimes));
+    const limit = typeof configured === "function" ? configured() : configured;
+    const maxIdle = Math.min(limit ?? MAX_HOT_RUNTIMES, MAX_HOT_RUNTIMES);
+    const idle = [...runtimes.values()].filter((runtime) => !runtime.busy);
+    const overflow = idle.filter((runtime, index) => index < idle.length - maxIdle || now - runtime.touchedAt >= idleMs);
     await Promise.all(overflow.map((runtime) => disposeRuntime(runtime.threadId)));
   };
   return {
@@ -977,7 +1013,6 @@ function createCodexRunner(options = {}) {
       }
       if (runtime?.busy) throw new CodexAdapterError("invalid-input", "A Codex turn is already running for this thread");
       if (runtime?.idleTimer) clearTimeout(runtime.idleTimer);
-      let retained = true;
       if (!runtime) {
         await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)]);
         const stderr = options.maxStderrBytes;
@@ -999,12 +1034,10 @@ function createCodexRunner(options = {}) {
       try {
         const receipt = await runtime.client.runTurn(turn, runtime.threadId);
         runtime.touchedAt = Date.now();
+        runtimes.delete(runtime.threadId);
         runtimes.set(runtime.threadId, runtime);
-        scheduleExpiry(runtime);
-        await sweep();
         return receipt;
       } catch (error) {
-        retained = false;
         runtimes.delete(runtime.threadId);
         await runtime.client.dispose();
         throw normalizeError(error, turn);
@@ -1012,7 +1045,10 @@ function createCodexRunner(options = {}) {
         activeRuntimes.delete(runtime);
         runtime.busy = false;
         runtime.taskSummary = void 0;
-        if (!retained) runtimes.delete(runtime.threadId);
+        if (runtimes.get(runtime.threadId) === runtime) {
+          scheduleExpiry(runtime);
+          await sweep();
+        }
       }
     },
     async close() {
@@ -1166,7 +1202,7 @@ async function killWindowsTree(pid) {
 }
 var import_node_child_process3, import_promises2, import_node_path4, import_node_string_decoder2, CodexAdapterError, CodexRequestRejected, MAX_PROMPT_BYTES2, MAX_FRAME_BYTES, MAX_STDERR_BYTES2, STARTUP_TIMEOUT_MS, REQUEST_TIMEOUT_MS, HOT_RUNTIME_IDLE_MS, MAX_HOT_RUNTIMES, CodexRpcClient;
 var init_coding2 = __esm({
-  "research/tauri-spike/cli-plugins/codex/coding.ts"() {
+  "cli-plugins/codex/coding.ts"() {
     import_node_child_process3 = require("node:child_process");
     import_promises2 = require("node:fs/promises");
     import_node_path4 = require("node:path");
@@ -1190,8 +1226,8 @@ var init_coding2 = __esm({
     MAX_STDERR_BYTES2 = 8 * 1024;
     STARTUP_TIMEOUT_MS = 3e4;
     REQUEST_TIMEOUT_MS = 3e4;
-    HOT_RUNTIME_IDLE_MS = 10 * 6e4;
-    MAX_HOT_RUNTIMES = 6;
+    HOT_RUNTIME_IDLE_MS = 2 * 6e4;
+    MAX_HOT_RUNTIMES = 4;
     CodexRpcClient = class {
       constructor(child, maxStderrBytes) {
         this.child = child;
@@ -1685,7 +1721,7 @@ var init_coding2 = __esm({
   }
 });
 
-// research/tauri-spike/bot-cli.ts
+// bot-cli.ts
 var bot_cli_exports = {};
 __export(bot_cli_exports, {
   createBotClient: () => createBotClient,
@@ -1698,11 +1734,11 @@ module.exports = __toCommonJS(bot_cli_exports);
 var import_promises4 = require("node:fs/promises");
 var import_node_http = require("node:http");
 
-// research/tauri-spike/cli-plugins/claude/adapter.ts
+// cli-plugins/claude/adapter.ts
 var import_node_crypto2 = require("node:crypto");
 var import_node_path3 = require("node:path");
 
-// research/tauri-spike/cli-plugins/adapter.ts
+// cli-plugins/adapter.ts
 var import_node_os = require("node:os");
 var import_node_path = require("node:path");
 function bracketedSubmission(text, bracketedPasteMode) {
@@ -1735,11 +1771,11 @@ function codingCliExecutableCandidates(name, env, platform) {
   return executableSearchDirectories(env, platform).map((directory) => paths.join(directory, name));
 }
 
-// research/tauri-spike/cli-plugins/resource-limits.ts
+// cli-plugins/resource-limits.ts
 var DEFAULT_LIMITS = {
   claudeMaxTurnOutputMiB: 256,
   claudeMaxConnections: 4,
-  codexMaxRuntimes: 6,
+  codexMaxRuntimes: 4,
   cliDiagnosticRetentionMiB: 1
 };
 var readLimits;
@@ -1747,7 +1783,7 @@ function codingCliResourceLimits() {
   return readLimits?.() ?? DEFAULT_LIMITS;
 }
 
-// research/tauri-spike/cli-plugins/claude/adapter.ts
+// cli-plugins/claude/adapter.ts
 var systemPromptArgs = (prompt) => ["--append-system-prompt", prompt];
 var claudeAdapter = {
   id: "claude",
@@ -1813,7 +1849,7 @@ var claudeAdapter = {
   }
 };
 
-// research/tauri-spike/cli-plugins/codex/adapter.ts
+// cli-plugins/codex/adapter.ts
 var import_node_path5 = require("node:path");
 var withInteractiveConfig = (args) => ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "-c", "disable_paste_burst=true", ...args];
 var systemPromptArgs2 = (prompt) => ["-c", `developer_instructions=${JSON.stringify(prompt)}`];
@@ -1869,7 +1905,7 @@ var codexAdapter = {
   ]
 };
 
-// research/tauri-spike/cli-plugins/omp/adapter.ts
+// cli-plugins/omp/adapter.ts
 var systemPromptArgs3 = (prompt) => [`--append-system-prompt=${prompt}`];
 var ompAdapter = {
   id: "omp",
@@ -1902,7 +1938,7 @@ var ompAdapter = {
   }
 };
 
-// research/tauri-spike/cli-plugins/pi/adapter.ts
+// cli-plugins/pi/adapter.ts
 var import_promises3 = require("node:fs/promises");
 var import_node_os3 = require("node:os");
 var import_node_path6 = require("node:path");
@@ -1962,7 +1998,7 @@ var piAdapter = {
   workerArgs: () => []
 };
 
-// research/tauri-spike/cli-plugins/adapters.ts
+// cli-plugins/adapters.ts
 var ADAPTERS = /* @__PURE__ */ new Map([
   ["omp", ompAdapter],
   ["claude", claudeAdapter],
@@ -1974,7 +2010,44 @@ function isTerminalAgent(value) {
   return typeof value === "string" && ADAPTERS.has(value);
 }
 
-// research/tauri-spike/bot-cli.ts
+// project-bot-commands.ts
+var PROJECT_BOT_COMMANDS = [
+  "project-changes",
+  "project-status",
+  "project-board",
+  "project-sessions",
+  "project-worktrees",
+  "project-terminals",
+  "project-read"
+];
+function isProjectBotCommand(value) {
+  return PROJECT_BOT_COMMANDS.some((command) => command === value);
+}
+function projectBotQuery(command, params) {
+  const id = params.get("id") ?? void 0;
+  const before = params.get("before") ?? void 0;
+  const offset = params.get("offset") ?? void 0;
+  const limit = params.get("limit") ?? void 0;
+  const allowed = command === "project-status" ? [] : command === "project-changes" ? ["since", "limit"] : command === "project-read" ? ["id", "before", "limit"] : ["offset", "limit"];
+  if ([...params.keys()].some((key) => !allowed.includes(key) || params.getAll(key).length !== 1)) {
+    throw new TypeError("Invalid Project Bot query options");
+  }
+  if (command === "project-read" && (!id || !/^[A-Za-z0-9_.:@-]{1,136}$/.test(id))) {
+    throw new TypeError("project-read requires a valid --id");
+  }
+  if (before !== void 0 && (!id || !/^(coding|omp):/.test(id) || !/^\d{1,16}(?::[1-9]\d{0,15})?$/.test(before))) {
+    throw new TypeError("Invalid --before cursor");
+  }
+  if (offset !== void 0 && (!/^\d{1,10}$/.test(offset) || Number(offset) > 1e9)) throw new TypeError("Invalid --offset");
+  if (limit !== void 0 && (!/^\d{1,2}$/.test(limit) || Number(limit) < 1 || Number(limit) > 50)) {
+    throw new TypeError("--limit must be between 1 and 50");
+  }
+  const since = params.get("since");
+  if (since !== null && !/^\d{1,15}$/.test(since)) throw new TypeError("Invalid --since cursor");
+  return { id, before, ...since === null ? {} : { since: Number(since) }, offset: Number(offset ?? 0), limit: Number(limit ?? (command === "project-read" ? 8 : 12)) };
+}
+
+// bot-cli.ts
 var MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024;
 var MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1e3;
 var MAX_REPORT_BODY_BYTES = 128 * 1024;
@@ -1990,6 +2063,10 @@ Usage:
   aio-bot input-list [--json]
   aio-bot input-handled <input-id> [--json]
   aio-bot input-next-turn <input-id> [--json]
+  aio-bot project-status [--json]
+  aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
+  aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
+  aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
   aio-bot task-plan --stdin [--json]
@@ -2020,6 +2097,17 @@ function parseBotCliArgs(argv) {
   if (json) values.splice(jsonIndex, 1);
   if (values.includes("--help") || values.includes("-h") || values.length === 0) return { help: true };
   const command = values.shift();
+  if (isProjectBotCommand(command)) {
+    const params = new URLSearchParams();
+    for (let index = 0; index < values.length; index += 2) {
+      const flag = values[index];
+      const value = values[index + 1];
+      if (!flag.startsWith("--") || !value || value.startsWith("--")) fail(`Invalid option for ${command}`);
+      params.append(flag.slice(2), value);
+    }
+    projectBotQuery(command, params);
+    return { command, args: { query: params.toString() }, json };
+  }
   if (command === "queue-start" || command === "queue-status" || command === "queue-wait" || command === "queue-resume" || command === "queue-pause") {
     const batchId = values.shift();
     if (!batchId || !BATCH_ID.test(batchId)) fail("Queue commands require a valid batch id");
@@ -2157,6 +2245,9 @@ function parseBotCliArgs(argv) {
   fail(`Unknown command: ${command}`);
 }
 async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
+  if (isProjectBotCommand(parsed.command)) {
+    return request(baseUrl, token, `/v1/${parsed.command}?${parsed.args.query}`, "GET", void 0, timeoutMs);
+  }
   const terminalId = typeof parsed.args.terminalId === "string" ? encodeURIComponent(parsed.args.terminalId) : "";
   let path = "/v1/terminals";
   let method = "GET";

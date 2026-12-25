@@ -24,6 +24,28 @@ async function request(env: Record<string, string>, path: string, init: RequestI
 }
 
 describe('BotControlService', () => {
+  it('isolates Project Bot queries from ordinary and input-only tokens and revokes pending reads', async () => {
+    let finish!: (value: string) => void
+    const readProject = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), readProject })
+    active.push(service)
+    const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const ordinary = await service.prepare('/owner', 'owner')
+    const inbox = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { inputsOnly: true })
+    for (const token of [ordinary, inbox]) expect((await request(token.env, '/v1/project-status')).status).toBe(403)
+    expect((await request(project.env, '/v1/tasks')).status).toBe(403)
+    expect((await request(project.env, '/v1/project-status?projectId=other')).status).toBe(400)
+    expect(readProject).not.toHaveBeenCalled()
+    const pending = request(project.env, '/v1/project-status')
+    await vi.waitFor(() => expect(readProject).toHaveBeenCalledOnce())
+    await service.close(project.id)
+    finish('private')
+    expect((await pending).status).toBe(401)
+    expect(readProject).toHaveBeenCalledWith({ projectId: 'owner', cwd: '/owner' }, 'project-status', expect.anything())
+    await expect(service.prepare('/owner', 'owner', undefined, undefined, undefined, { inputsOnly: true, projectBot: true }))
+      .rejects.toThrow(/scope/i)
+  })
+
   it('scopes named child tasks to the stable Bot conversation and blocks worker tokens', async () => {
     const taskSummary = {
       task: 'settings-fix', agent: 'codex' as const, cwd: 'D:\\workspace', status: 'idle' as const,

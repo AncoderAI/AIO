@@ -298,6 +298,13 @@ export class NamedBotTaskService {
     return tasks
   }
 
+  async projectTasks(owns: (cwd: string, projectId?: string) => Promise<boolean>) {
+    await this.load()
+    const tasks = this.state.tasks.map((task) => ({ ownerId: task.ownerId, ...summary(task) }))
+    const allowed = await Promise.all(tasks.map(({ cwd, projectId }) => owns(cwd, projectId)))
+    return tasks.filter((_, index) => allowed[index])
+  }
+
   async get(ownerId: string, taskName: string): Promise<NamedBotTaskSummary | undefined> {
     await this.load()
     const task = this.find(ownerId, taskName)

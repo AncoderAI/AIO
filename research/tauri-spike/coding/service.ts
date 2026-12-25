@@ -421,15 +421,15 @@ export class CodingCliService {
     return sessions.flatMap((session, index) => allowed[index] ? [this.historySummary(projectId, session)] : [])
   }
 
-  async readHeadlessHistory(projectId: string, id: string, ownsCwd: (cwd: string) => Promise<boolean>, before?: string): Promise<HeadlessSession | null> {
+  async readHeadlessHistory(projectId: string, id: string, ownsCwd: (cwd: string) => Promise<boolean>, before?: string, compactLimit?: number): Promise<HeadlessSession | null> {
     await this.restore()
     const session = await this.findSession(id)
     if (!session || !await ownsCwd(session.cwd)) return null
-    await this.recoverMissingReplies(session)
-    return { ...this.historySummary(projectId, session), ...await this.historyPage(session, before, true) }
+    if (compactLimit === undefined) await this.recoverMissingReplies(session)
+    return { ...this.historySummary(projectId, session), ...await this.historyPage(session, before, true, compactLimit) }
   }
 
-  private async historyPage(session: StoredSession, before: string | undefined, headless: boolean) {
+  private async historyPage(session: StoredSession, before: string | undefined, headless: boolean, compactLimit?: number) {
     const segment = await this.historySegment(session, before)
     const parts = segment.localCursor?.match(/^(\d+)(:\d+)?$/)
     if (segment.localCursor !== undefined && !parts) throw new TypeError('Invalid history cursor')
@@ -441,10 +441,10 @@ export class CodingCliService {
     const messages: CodingSession['messages'] = []
     let start = end
     let imageBytes = 0
-    while (start > 0 && messages.length < 200 && imageBytes < 30 * 1024 * 1024) {
+    while (start > 0 && messages.length < (compactLimit ?? 200) && imageBytes < 30 * 1024 * 1024) {
       const source = segment.messages[--start]
       const { imageRefs, ...content } = source
-      const images = imageRefs?.length ? await this.readImages(imageRefs) : undefined
+      const images = compactLimit === undefined && imageRefs?.length ? await this.readImages(imageRefs) : undefined
       for (const image of images ?? []) imageBytes += image.data.length
       messages.unshift({
         ...content,
@@ -452,7 +452,7 @@ export class CodingCliService {
         ...(images?.length ? { images } : {}),
       })
     }
-    const page = paginateHeadlessMessages(messages, String(index - start) + (parts?.[2] ?? ''))
+    const page = paginateHeadlessMessages(messages, String(index - start) + (parts?.[2] ?? ''), compactLimit)
     const base = segment.cursorBase + start
     return {
       messages: page.messages,

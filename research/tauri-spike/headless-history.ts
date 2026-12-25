@@ -48,20 +48,22 @@ function tailWithinEntry<T extends { text: string }>(entry: T, byteLimit: number
 export function paginateHeadlessMessages(
   messages: HeadlessSession['messages'],
   before?: string,
+  compactLimit?: number,
 ): HeadlessMessagePage {
   const cursor = pageCursor(before, messages.length)
   const page: HeadlessSession['messages'] = []
-  let remaining = MAX_TRANSCRIPT_BYTES
+  let remaining = compactLimit === undefined ? MAX_TRANSCRIPT_BYTES : 6_144
   let index = cursor.index
   let charEnd = cursor.charEnd
   let olderCursor: string | undefined
-  while (page.length < MAX_TRANSCRIPT_MESSAGES && remaining > 0 && (index > 0 || charEnd !== undefined)) {
+  while (page.length < (compactLimit ?? MAX_TRANSCRIPT_MESSAGES) && remaining > 0 && (index > 0 || charEnd !== undefined)) {
     const messageIndex = charEnd === undefined ? --index : index
     const source = messages[messageIndex]
     const end = Math.min(charEnd ?? source.text.length, source.text.length)
     // Activities describe the completed message and belong on its newest
     // fragment only. Repeating them on older text fragments duplicates tools.
-    const candidate = charEnd === undefined || end === source.text.length
+    const candidate = compactLimit !== undefined ? { role: source.role, text: source.text.slice(0, end), timestamp: source.timestamp }
+      : charEnd === undefined || end === source.text.length
       ? { ...source, text: source.text.slice(0, end) }
       : { ...source, text: source.text.slice(0, end), activities: undefined }
     let entry = candidate
@@ -136,7 +138,7 @@ export function ompHeadlessTranscript(messages: TranscriptMessage[]): HeadlessSe
   return ompHeadlessTranscriptPage(messages).messages
 }
 
-export function ompHeadlessTranscriptPage(messages: TranscriptMessage[], before?: string): HeadlessMessagePage {
+export function ompHeadlessTranscriptPage(messages: TranscriptMessage[], before?: string, compactLimit?: number): HeadlessMessagePage {
   const transcript: HeadlessSession['messages'] = []
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]
@@ -153,7 +155,7 @@ export function ompHeadlessTranscriptPage(messages: TranscriptMessage[], before?
     }
     if (text) transcript.push(entry)
   }
-  return paginateHeadlessMessages(transcript, before)
+  return paginateHeadlessMessages(transcript, before, compactLimit)
 }
 
 function messageTime(value: string | number | undefined): number | undefined {

@@ -196,6 +196,24 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       text = await runCli(['task-list', '--json'])
     } else if (prompt.includes('RECOVER KILLED TASK') || prompt.includes('TRY UNKNOWN TASK')) {
       text = await runCli(['task-continue', 'interrupted-child', 'recall-secret', '--json'])
+    } else if (prompt.includes('QUERY PROJECT BOT')) {
+      const commands = [
+        ['project-status'],
+        ['project-board', '--limit', '1'],
+        ['project-sessions'],
+        ['project-worktrees'],
+        ['project-terminals'],
+      ]
+      const reports = []
+      for (const command of commands) reports.push(JSON.parse(await runCli([...command, '--json'])))
+      const ordinary = reports[2].rows.find((row) => row.title.includes('VISIBLE WORKSPACE'))
+      if (ordinary) reports.push(JSON.parse(await runCli(['project-read', '--id', ordinary.id, '--limit', '2', '--json'])))
+      const foreignId = /FOREIGN_ID=(coding:[\w-]+)/.exec(prompt)?.[1]
+      if (foreignId) reports.push(JSON.parse(await runCli(['project-read', '--id', foreignId, '--json'])))
+      const restricted = await runCli(['task-list', '--json']).then(() => false, (error) => String(error).includes('Project Bot token can only query'))
+      text = JSON.stringify({ reports, restricted })
+    } else if (prompt.includes('CHECK ORDINARY ISOLATION')) {
+      text = await runCli(['project-status', '--json']).then(() => 'UNEXPECTED PROJECT ACCESS', (error) => String(error))
     } else if (prompt.includes('OVERLAP ')) {
       const marker = /OVERLAP (SLOW|FAST) ([A-Z0-9_-]+)/.exec(prompt)
       const delay = marker && marker[1] === 'SLOW' ? 600 : 100
@@ -224,6 +242,77 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 `
 
 describe('named Bot tasks through a restarted workbench process', () => {
+  it('keeps one scoped Project Bot identity and protects its read-only CLI across restart', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-project-bot-process-'))
+    const profile = join(root, 'profile')
+    await mkdir(profile)
+    const sidecars = await buildSidecars(root)
+    await configureCodex(profile)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    let service = start()
+    try {
+      const unrelatedDirectory = join(root, 'unrelated')
+      await mkdir(unrelatedDirectory)
+      const [owner] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      const unrelated = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', unrelatedDirectory)
+      await Promise.all([owner, unrelated].map(({ primaryFolder }) => writeFile(join(primaryFolder, 'app-server'), fakeCodex)))
+      const ordinary = {
+        pluginId: 'codex', projectId: owner.id, cwd: owner.primaryFolder, role: 'bot',
+        prompt: 'VISIBLE WORKSPACE CHECK ORDINARY ISOLATION',
+      }
+      const ordinaryStart = await service.request<{ id: string }>('headless:start', ordinary)
+      const ordinaryResult = await waitForJob(service, ordinaryStart.id)
+      expect(ordinaryResult.text).toContain('require a read-only Project Bot token')
+      const unrelatedStart = await service.request<{ id: string }>('headless:start', {
+        ...ordinary, projectId: unrelated.id, cwd: unrelated.primaryFolder, prompt: 'UNRELATED WORKSPACE',
+      })
+      await waitForJob(service, unrelatedStart.id)
+      const [foreign] = await service.request<Array<{ id: string }>>('headless:list-sessions', unrelated.id)
+      const bot = { ...ordinary, botConversationId: `project-bot-${owner.id}`, prompt: `QUERY PROJECT BOT FOREIGN_ID=${foreign.id}` }
+      const subdirectory = join(owner.primaryFolder, 'subdirectory')
+      await mkdir(subdirectory)
+      await expect(service.request('headless:start', { ...bot, cwd: subdirectory })).rejects.toThrow(/primary folder/)
+      await expect(service.request('headless:start', { ...bot, projectId: unrelated.id, cwd: unrelated.primaryFolder })).rejects.toThrow(/identity/)
+      await expect(service.request('headless:start', { ...bot, resume: ordinaryResult.resume })).rejects.toThrow(/does not belong/)
+
+      const overlap = await Promise.allSettled([
+        service.request<{ id: string }>('headless:start', bot),
+        service.request<{ id: string }>('headless:start', bot),
+      ])
+      const admitted = overlap.filter((result) => result.status === 'fulfilled')
+      expect(admitted).toHaveLength(1)
+      expect(overlap.find((result) => result.status === 'rejected')).toMatchObject({ reason: expect.objectContaining({ message: expect.stringMatching(/already running/) }) })
+      const result = await waitForJob(service, admitted[0].value.id)
+      expect(result).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
+      const index = JSON.parse(await readFile(join(profile, 'bot-conversations-v1.json'), 'utf8'))
+      expect(index.projectBots).toEqual([bot.botConversationId])
+      expect(JSON.parse(result.text)).toMatchObject({
+        restricted: true,
+        reports: [
+          { projectId: owner.id },
+          { nextOffset: 1, rows: [expect.objectContaining({ kind: 'job' })] },
+          { rows: expect.arrayContaining([expect.objectContaining({ title: expect.stringContaining('VISIBLE WORKSPACE') })]) },
+          { rows: [] }, { rows: [] },
+          { messages: expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining('VISIBLE WORKSPACE') })]) },
+          { available: false },
+        ],
+      })
+      expect(result.text).not.toContain('UNRELATED WORKSPACE')
+      await service.close()
+      service = start()
+      await expect(service.request('headless:start', { ...ordinary, role: undefined, resume: result.resume })).rejects.toThrow(/requires its authorized identity/)
+      await expect(service.request('headless:start', { ...ordinary, resume: result.resume })).rejects.toThrow(/requires its authorized identity/)
+      await expect(service.request('coding:send', { provider: 'codex', cwd: owner.primaryFolder, sessionId: result.resume, prompt: 'spoof' })).rejects.toThrow(/requires its authorized identity/)
+      const resumed = await service.request<{ id: string }>('headless:start', { ...bot, resume: result.resume })
+      expect(await waitForJob(service, resumed.id)).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
+    } finally {
+      await service.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true, maxRetries: 3 })
+    }
+  }, 90_000)
+
   it('restores the main Bot history and resumes its named Codex child through the bundled CLI', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-resume-'))
     const profile = join(root, 'profile')

@@ -11,6 +11,101 @@ const runningSession = (id = 'coding-session'): CodingSession => ({
 })
 
 describe('headless coding CLI service', () => {
+  it('reserves equivalent OMP paths during startup and releases them on failure', async () => {
+    const startOmp = vi.fn(async () => { throw new Error('launch failed') })
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => 'omp',
+      startCoding: vi.fn(), cancelCoding: vi.fn(), startOmp, cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const options = { pluginId: 'omp', projectId: 'a', cwd: '/project', prompt: 'go', resume: '/project/session' }
+    const first = service.start(options)
+    const alias = { ...options, resume: '/project/sub/../session' }
+    await expect(service.start(alias)).rejects.toThrow(/already running/)
+    await expect(first).rejects.toThrow('launch failed')
+    await expect(service.start(alias)).rejects.toThrow('launch failed')
+    expect(startOmp).toHaveBeenCalledTimes(2)
+  })
+
+  it('forwards cancellation during provider startup and ignores another provider’s completion', async () => {
+    const controller = new AbortController()
+    const cancelCoding = vi.fn(() => true)
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => 'claude',
+      startCoding: async () => {
+        controller.abort()
+        return runningSession()
+      },
+      cancelCoding, startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'a', cwd: '/project', prompt: 'go' },
+      undefined, controller.signal)
+    expect(cancelCoding).toHaveBeenCalledExactlyOnceWith('coding-session')
+    service.onCodingSession({ ...runningSession(), provider: 'codex', status: 'idle' })
+    expect(service.get(job.id).status).toBe('running')
+    service.onCodingSession({ ...runningSession(), status: 'cancelled' })
+    expect(service.get(job.id).status).toBe('cancelled')
+  })
+
+  it('keeps the original event route when another admission returns its native ID', async () => {
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => 'claude',
+      startCoding: async () => runningSession('shared'), cancelCoding: vi.fn(),
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const options = { pluginId: 'claude', projectId: 'a', cwd: '/project', prompt: 'run' }
+    const first = await service.start(options, 'owner')
+    await expect(service.start(options)).rejects.toThrow(/already running/)
+    service.onCodingSession({ ...runningSession('shared'), status: 'idle' })
+    expect(service.get(first.id).status).toBe('completed')
+    const [summary] = service.projectJobs()
+    expect([summary.ownerProjectId, summary.resume]).toEqual(['owner', 'shared'])
+  })
+
+  it('cancels a failed Project Bot binding, closes once and allows retry', async () => {
+    const cancelCoding = vi.fn(() => true)
+    const closeBot = vi.fn(async () => {})
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => 'claude',
+      authorizeBotIdentity: async () => {},
+      prepareBot: async () => ({ id: 'inbox', environment: {}, systemPrompt: '' }),
+      bindBotConversation: vi.fn(async () => {}).mockRejectedValueOnce(new Error('write failed')),
+      startCoding: async () => runningSession(), cancelCoding, closeBot,
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const options = { pluginId: 'claude', projectId: 'a', cwd: '/project', prompt: 'run',
+      role: 'bot', botConversationId: 'project-bot-a' }
+    await expect(service.start(options)).rejects.toThrow('write failed')
+    expect(cancelCoding).toHaveBeenCalledWith('coding-session')
+    expect(closeBot).toHaveBeenCalledTimes(1)
+    expect((await service.start(options)).status).toBe('running')
+  })
+
+  it('keeps the authorized Project Bot identity when switching providers', async () => {
+    const prepareBot = vi.fn(async () => ({ id: 'scoped-bot', environment: {}, systemPrompt: 'Project Bot' }))
+    const startCoding = vi.fn(async (pluginId: CodingSession['provider']) => ({
+      ...runningSession(`session-${pluginId}`), provider: pluginId,
+    }))
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      authorizeBotIdentity: async (options, cwd) => {
+        if (options.botConversationId !== 'project-bot-owner' || cwd !== '/project') throw new Error('Invalid Project Bot')
+      },
+      requireReady: async () => '/bin/agent',
+      startCoding, prepareBot,
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const options = { projectId: 'owner', cwd: '/project', prompt: 'status', role: 'bot', botConversationId: 'project-bot-owner' }
+    const claude = await service.start({ ...options, pluginId: 'claude' })
+    await expect(service.start({ ...options, pluginId: 'codex' })).rejects.toThrow('already running')
+    expect(startCoding).toHaveBeenCalledTimes(1)
+    service.onCodingSession({ ...runningSession('session-claude'), status: 'idle' })
+    const codex = await service.start({ ...options, pluginId: 'codex' })
+    expect(claude.botConversationId).toBe('project-bot-owner')
+    expect(codex.botConversationId).toBe(claude.botConversationId)
+    expect(prepareBot.mock.calls).toHaveLength(2)
+    service.onCodingSession({ ...runningSession('session-codex'), provider: 'codex', status: 'idle' })
+  })
+
   it('reserves capacity atomically across concurrent asynchronous starts', async () => {
     let releaseAuthorization!: () => void
     const authorization = new Promise<void>((resolve) => { releaseAuthorization = resolve })
@@ -560,7 +655,7 @@ describe('headless coding CLI service', () => {
     const service = new HeadlessService({
       authorize: async (_projectId, cwd) => cwd,
       requireReady: async () => '/bin/codex',
-      startCoding: async () => runningSession('existing-session'),
+      startCoding: async () => ({ ...runningSession('existing-session'), provider: 'codex' }),
       cancelCoding,
       steerCoding,
       startOmp: vi.fn(),

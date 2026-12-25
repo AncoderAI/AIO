@@ -21,6 +21,7 @@ import {
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n } from '@/lib/i18n'
+import { projectBotConversationId } from '@/lib/project-bot'
 import { useStableCallback } from '@/hooks/useStableCallback'
 import { isComposerImage, MAX_COMPOSER_FILE_COUNT, MAX_COMPOSER_IMAGE_SOURCE_BYTES, readPromptImage } from '@/hooks/useComposerImages'
 import type { BotDispatchSummary, BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, MessageEnterAction, PromptImage, SkillRecord } from '@/types/api'
@@ -447,8 +448,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const [actionError, setActionError] = useState<{ key: string; message: string }>()
   const [hostReconciledKey, setHostReconciledKey] = useState<string>()
   const [recoveryCandidates, setRecoveryCandidates] = useState<PendingInputCandidate[]>([])
+  const projectBot = role === 'bot' && ownerProjectId !== undefined && botConversationId === projectBotConversationId(ownerProjectId)
+  const historyResume = projectBot && initialSession
+    ? initialSession.pluginId === choice ? initialSession.resume : undefined
+    : initialSession?.resume ?? initialResume
   const [scopes, setScopes] = useState<ScopeMap>(() => key && (initialSession || initialResume)
-    ? { [key]: { draft: '', messages: initialSession ? restoredMessages(initialSession.messages) : [], resume: initialSession?.resume ?? initialResume, botConversationId: initialSession?.botConversationId, olderCursor: initialSession?.olderCursor } }
+    ? { [key]: { draft: '', messages: initialSession ? restoredMessages(initialSession.messages) : [], resume: historyResume, botConversationId: initialSession?.botConversationId, olderCursor: initialSession?.olderCursor } }
     : {})
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
@@ -491,7 +496,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   // `scopes` is initialized once on mount, so a transcript that arrives later
   // for a restored tab must be applied explicitly. Never replace live output.
   useEffect(() => {
-    if (!key || !initialSession?.messages.length || restoredSessionId.current === initialSession.id) return
+    if (!key || !initialSession || (!projectBot && !initialSession.messages.length) || restoredSessionId.current === initialSession.id) return
     const live = scopes[key]
     if (live && (live.messages.length > 0 || live.job?.status === 'running' || live.processing)) return
     restoredSessionId.current = initialSession.id
@@ -503,13 +508,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         [key]: {
           ...(existing ?? { draft: '' }),
           messages: restoredMessages(initialSession.messages),
-          resume: initialSession.resume ?? existing?.resume,
+          resume: projectBot ? historyResume : initialSession.resume ?? existing?.resume,
           botConversationId: initialSession.botConversationId ?? existing?.botConversationId,
           olderCursor: initialSession.olderCursor,
         },
       }
     })
-  }, [initialSession, key, scopes])
+  }, [historyResume, initialSession, key, projectBot, scopes])
   const running = scope?.job?.status === 'running'
   const busy = Boolean(scope?.processing)
   // Persist enough execution state that a restored queue keeps its session and
@@ -527,7 +532,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     generatedBotConversationId.current = crypto.randomUUID()
   }
   const conversationId = role === 'bot'
-    ? scope?.botConversationId ?? botConversationId ?? generatedBotConversationId.current
+    ? projectBot ? botConversationId : scope?.botConversationId ?? botConversationId ?? generatedBotConversationId.current
     : undefined
   const draftProjectId = ownerProjectId ?? projectId
   // Bot turns persist against their conversation. An ordinary tab persists per
@@ -545,6 +550,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   // broader made every composer in a project wait for an unrelated turn.
   const ownsJob = useStableCallback((job: HeadlessJob): boolean => {
     if (job.projectId !== undefined && job.projectId !== projectId) return false
+    if (projectBot && job.pluginId !== choice) return false
     const knownJob = scope?.job?.id === job.id || scope?.restoredJobId === job.id || scope?.adoptedJobId === job.id
     if (role === 'bot') {
       if (job.role !== 'bot') return knownJob
@@ -575,7 +581,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }
   const hasDraft = Boolean(scope?.draft.trim() || scope?.images?.length || scope?.selectedSkills?.length)
   const queuedCount = scope?.queued?.length ?? 0
-  const canContinue = !initialSession || Boolean(scope?.resume)
+  const canContinue = projectBot || !initialSession || Boolean(scope?.resume)
   // Composing never depends on provider readiness: a temporary CLI detection
   // failure must not lock every composer. Sending stays gated below, and the
   // queue dispatches as soon as the provider becomes available again.
@@ -881,7 +887,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         deliveryUncertain: entry.status === 'uncertain' || Boolean(entry.attachmentNames?.length),
       }))
       if (!queued.length) return current
-      const resume = current.resume ?? restored.resume
+      const resume = projectBot ? current.resume : current.resume ?? restored.resume
       // Without a saved resume token an ordinary turn would start from scratch.
       // Wait for the user before running inputs that lost their context.
       const interrupted = role === 'ordinary' && (Boolean(restored.paused) || !resume)
@@ -894,7 +900,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
     })
     if (restored.jobId) void reconcileRestoredJob(key, restored.jobId)
-  }, [choice, key, pendingInputStorageKey, reconcileRestoredJob, role])
+  }, [choice, key, pendingInputStorageKey, projectBot, reconcileRestoredJob, role])
 
   useEffect(() => {
     if (!draftProjectId || choice === 'none' || !pendingInputIdentity) {
@@ -914,7 +920,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       attachmentNames: entry.attachmentNames,
       deliveryUncertain: entry.status === 'uncertain' || Boolean(entry.attachmentNames?.length),
     }))
-    const resume = candidate.resume ?? scope?.resume
+    const resume = projectBot ? scope?.resume : candidate.resume ?? scope?.resume
     const directoryChanged = role === 'ordinary' && Boolean(candidate.runCwd && cwd && candidate.runCwd !== cwd)
     const interrupted = role === 'ordinary' && (Boolean(candidate.paused) || !resume || directoryChanged)
     const queuePaused = role === 'bot' ? false : Boolean(candidate.paused) || interrupted
@@ -1073,7 +1079,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     setShowLatestMessages(false)
     const id = ++queueSequence.current
     if (hasDraft) {
-      onMessageAccepted?.(withSelectedSkills(scope?.draft ?? '', scope?.selectedSkills ?? [], locale) || t('composer.images.describe'))
+      if (!projectBot) onMessageAccepted?.(withSelectedSkills(scope?.draft ?? '', scope?.selectedSkills ?? [], locale) || t('composer.images.describe'))
       if (canDispatch && hostReconciledKey === key && !busy && !queuedCount
         && !scope?.waitingForWorktree && !scope?.restoredJobId && !inFlight.current.has(key) && scope) {
         const text = withSelectedSkills(scope.draft, scope.selectedSkills ?? [], locale) || t('composer.images.describe')
@@ -1149,7 +1155,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         resume: scope?.resume,
         ...(role === 'bot' ? { role: 'bot' } : {}),
         ...(conversationId ? { botConversationId: conversationId } : {}),
-        ...(worktreeId ? { worktreeId } : {}),
+        ...(!projectBot && worktreeId ? { worktreeId } : {}),
       }
       if (images.length && new TextEncoder().encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, channel: 'headless:start', args: [options] })).byteLength >= 2 * 1024 * 1024) {
         throw new Error(t('composer.attachment.tooLarge'))
@@ -1233,6 +1239,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         }
       }
       admitted = true
+      if (projectBot) onMessageAccepted?.(prompt)
       startingTasks.current.delete(key)
       activeJobId = task.id
       tasks.current.set(key, task)

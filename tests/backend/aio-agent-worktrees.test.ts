@@ -42,8 +42,9 @@ async function retainedIntegration(cwd: string, id = '11111111-1111-4111-8111-11
   return { path, branch, head }
 }
 
-function managerFor(root: string, profile = 'profile') {
+function managerFor(root: string, profile = 'profile', onChange?: (owner: string, id: string, state: string) => void) {
   return new AgentWorktreeManager({
+    onChange,
     statePath: join(root, profile, 'agent-worktrees-v1.json'),
     authorizeOwner: async (directory) => ({ cwd: await realpath(directory), ownerProjectId: 'owner' }),
     registerProject: async (directory, id) => ({
@@ -62,6 +63,18 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it('publishes only worktree transitions, including changes after restart', async () => {
+    const { root, cwd } = await repository()
+    const events: string[][] = []
+    const record = await managerFor(root, 'profile', (...args) => events.push(args))
+      .create(cwd, { kind: 'headless', agent: 'codex' })
+    const reopened = managerFor(root, 'profile', (...args) => events.push(args))
+    await writeFile(join(record.cwd, 'shared.txt'), 'changed')
+    await reopened.list(cwd)
+    await reopened.list(cwd)
+    expect(events).toEqual([['owner', record.id, 'ready'], ['owner', record.id, 'ready:dirty']])
+  })
+
   it.each(['ignored-file', 'commit'] as const)('preserves %s created during failed project registration', async mutation => {
     const { root, cwd } = await repository()
     await writeFile(join(cwd, '.gitignore'), '*.local\n')
