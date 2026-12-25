@@ -9,6 +9,7 @@ import './WorktreeTrash.css'
 interface WorktreeTrashProps {
   onClose(): void
   onRestore(entry: AgentWorktreeTrashEntry): Promise<void>
+  onTrashChange?(): void
   projectNames?: ReadonlyMap<string, string>
 }
 
@@ -22,7 +23,7 @@ const retainedLabels = new Map<string, MessageKey>([
 const historicalKey = (entry: UnassignedIntegration) =>
   `${entry.ownerProjectId}\0${entry.cwd}\0${entry.branch}`
 
-export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTrashProps) {
+export function WorktreeTrash({ onClose, onRestore, onTrashChange, projectNames }: WorktreeTrashProps) {
   const { t } = useI18n()
   const [entries, setEntries] = useState<AgentWorktreeTrashEntry[]>([])
   const [unassigned, setUnassigned] = useState<UnassignedIntegration[]>([])
@@ -129,6 +130,7 @@ export function WorktreeTrash({ onClose, onRestore, projectNames }: WorktreeTras
       setResult(summary)
       const removed = new Set(summary.removed)
       setEntries((current) => current.filter((entry) => !removed.has(entry.id)))
+      onTrashChange?.()
       await releaseHistorical()
     })
   }

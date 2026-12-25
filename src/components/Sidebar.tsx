@@ -26,7 +26,7 @@ import {
   Wallet,
 } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement } from 'react'
-import type { AppMeta, AppUpdateState, CodingCliPluginStatus, HarnessId, HeadlessJob, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalAgent, TerminalRestoreEntry, WorkspaceView } from '@/types/api'
+import type { AgentWorktreeTrashEntry, AppMeta, AppUpdateState, CodingCliPluginStatus, HarnessId, HeadlessJob, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalAgent, TerminalRestoreEntry, WorkspaceView } from '@/types/api'
 import { formatRelative } from '@/lib/data'
 import { HARNESS_PRODUCT_NAMES, HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -60,6 +60,7 @@ export interface SidebarProps {
   cliPlugins?: readonly CodingCliPluginStatus[]
   terminalSessions?: Readonly<Record<string, readonly TerminalRestoreEntry[]>>
   headlessSessions?: Readonly<Record<string, readonly HeadlessSessionSummary[]>>
+  trashedWorktrees?: readonly AgentWorktreeTrashEntry[]
   runningHeadlessJobs?: readonly HeadlessJob[]
   activeHeadlessSessionId?: string
   pendingTerminalRestores?: ReadonlySet<string>
@@ -195,6 +196,10 @@ function normalizedRuntimePath(path: string, platform: NodeJS.Platform): string 
   return platform === 'win32' ? normalized.toLowerCase() : normalized
 }
 
+function trashSessionKey(projectId: string, cwd: string, platform: NodeJS.Platform): string {
+  return `${projectId}\0${normalizedRuntimePath(cwd, platform)}`
+}
+
 function runningJobMatchesHistory(job: HeadlessJob, session: HeadlessSessionSummary, platform: NodeJS.Platform): boolean {
   if (job.status !== 'running') return false
   const botConversationIds = [job.botConversationId, job.requestedBotConversationId].filter(Boolean)
@@ -279,7 +284,7 @@ async function copySessionUuid(id: string): Promise<void> {
   if (!copied) throw new Error('Copy is unavailable')
 }
 
-function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, headlessSessions, runningHeadlessJobs = [], activeHeadlessSessionId, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, expandedHistoryProjects, pendingHistoryProjects, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onOpenProjectFolder, onWarmProjectHistory, onCloseProjects, onSelectSession, onManageCliPlugin, onRestoreTerminal, onOpenHeadlessSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
+function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, headlessSessions, trashedWorktrees, runningHeadlessJobs = [], activeHeadlessSessionId, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, expandedHistoryProjects, pendingHistoryProjects, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onOpenProjectFolder, onWarmProjectHistory, onCloseProjects, onSelectSession, onManageCliPlugin, onRestoreTerminal, onOpenHeadlessSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const warmTimer = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(warmTimer.current), [])
   const { t } = useI18n()
@@ -306,6 +311,8 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const [moveProjectTarget, setMoveProjectTarget] = useState<ProjectRecord | null>(null)
   const sessionsByProject = useMemo(() => indexSidebarSessions(projects, sessions).sessionsByProject, [projects, sessions])
   const cliPluginsById = useMemo(() => new Map(cliPlugins?.map((plugin) => [plugin.id, plugin])), [cliPlugins])
+  const trashedSessionPaths = useMemo(() => new Set(trashedWorktrees?.map((entry) =>
+    trashSessionKey(entry.ownerProjectId, entry.cwd, platform))), [trashedWorktrees, platform])
   const needsAttention = (session: SessionRecord) => {
     const signature = sessionAttentionSignature(session)
     return Boolean(signature && clearedAttention[session.id] !== signature)
@@ -554,6 +561,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                     const selected = session.id === activeHeadlessSessionId && activeView === 'session'
                     const provider = headlessAgentName(cliPluginsById, session)
                     const running = runningHistoryIds.has(session.id)
+                    const inTrash = trashedSessionPaths.has(trashSessionKey(project.id, session.cwd, platform))
                     return <button
                       key={`headless:${session.id}`}
                       type="button"
@@ -566,6 +574,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                       {running ? <span className="session-status-mark session-status-mark--running" title={t('sidebar.status.running')}><span /></span> : null}
                       <span className="session-row__text">
                         <span className="session-row__title">{session.title}</span>
+                        {inTrash ? <span className="session-row__trash-badge"><Trash2 size={10} aria-hidden="true" />{t('sidebar.session.inTrash')}</span> : null}
                         <span className="session-row__meta">{provider}{session.updatedAt && ` · ${formatRelative(session.updatedAt)}`}</span>
                       </span>
                     </button>
@@ -681,6 +690,7 @@ export function areSidebarPropsEqual(previous: SidebarProps, next: SidebarProps)
     && previous.cliPlugins === next.cliPlugins
     && previous.terminalSessions === next.terminalSessions
     && previous.headlessSessions === next.headlessSessions
+    && previous.trashedWorktrees === next.trashedWorktrees
     && previous.runningHeadlessJobs === next.runningHeadlessJobs
     && previous.activeHeadlessSessionId === next.activeHeadlessSessionId
     && previous.pendingTerminalRestores === next.pendingTerminalRestores

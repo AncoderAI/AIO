@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readSidebarHistoryState, SIDEBAR_HISTORY_STATE_KEY, Sidebar, writeSidebarHistoryState } from '../../src/components/Sidebar'
 import { createWorkspaceActions, type WorkspaceActionsDeps } from '../../src/hooks/useWorkspaceActions'
-import type { CodingCliPluginStatus, HeadlessJob, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
+import type { AgentWorktreeTrashEntry, CodingCliPluginStatus, HeadlessJob, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalRestoreEntry } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -175,6 +175,38 @@ describe('sidebar terminal restoration', () => {
     expect(container.querySelectorAll('.project-group')).toHaveLength(1)
     expect(container.querySelectorAll('[data-headless-session-id]')).toHaveLength(1)
     expect(container.querySelector('[data-headless-session-id]')?.getAttribute('data-headless-session-id')).toBe(history[1].id)
+  })
+
+  it('shows the in-trash badge for matching project session rows, including Codex Bot, and removes it after restore', async () => {
+    const sessions: HeadlessSessionSummary[] = [
+      { id: 'trashed-codex', projectId: firstProject.id, cwd: 'C:\\first\\.aio-worktrees\\codex', pluginId: 'codex', title: 'Codex session', updatedAt: firstProject.lastOpenedAt },
+      { id: 'trashed-codex-bot', projectId: firstProject.id, cwd: 'C:\\first\\.aio-worktrees\\codex', pluginId: 'codex', role: 'bot', title: 'Codex Bot session', updatedAt: firstProject.lastOpenedAt },
+      { id: 'normal-codex', projectId: firstProject.id, cwd: 'C:\\first\\other-worktree', pluginId: 'codex', title: 'Normal session', updatedAt: firstProject.lastOpenedAt },
+    ]
+    const trash: AgentWorktreeTrashEntry[] = [{
+      id: 'trash-codex', ownerProjectId: firstProject.id, branch: 'aio/codex',
+      cwd: 'c:/first/.aio-worktrees/codex/', trashedAt: firstProject.lastOpenedAt,
+      tab: {
+        id: 'codex-tab', projectId: firstProject.id, cwd: 'C:\\first\\.aio-worktrees\\codex', ownerProjectId: firstProject.id,
+        sourceCwd: firstProject.primaryFolder, provider: 'codex', ordinal: 0, worktreeId: 'codex-worktree',
+      },
+    }]
+    const props = {
+      projects: [firstProject], sessions: [], activeView: 'session' as const, headlessSessions: { [firstProject.id]: sessions },
+      onSelectProject: noop, onSelectSession: noop, onNavigate: noop, onNewSession: noop, onAddProject: noop, onRemoveProject: noop,
+      onOpenPalette: noop, onRenameSession: async () => undefined, onArchiveSession: async () => undefined,
+    }
+
+    await act(async () => root.render(<Sidebar {...props} trashedWorktrees={trash} platform="win32" />))
+
+    const row = (id: string) => container.querySelector(`[data-headless-session-id="${id}"]`)
+    expect(row('trashed-codex')?.querySelector('.session-row__trash-badge')?.textContent).toContain('In trash')
+    expect(row('trashed-codex-bot')?.textContent).toContain('Codex Bot')
+    expect(row('trashed-codex-bot')?.querySelector('.session-row__trash-badge')?.textContent).toContain('In trash')
+    expect(row('normal-codex')?.querySelector('.session-row__trash-badge')).toBeNull()
+
+    await act(async () => root.render(<Sidebar {...props} trashedWorktrees={[]} platform="win32" />))
+    expect(container.querySelectorAll('.session-row__trash-badge')).toHaveLength(0)
   })
 
   it('shows each project terminal CLI and restores the selected entry', async () => {

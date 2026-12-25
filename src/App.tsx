@@ -1233,6 +1233,19 @@ export default function App() {
   const pendingRestoreRef = useRef(new Set<string>())
   const autoRestoreAttempted = useRef(new Set<string>())
   const [headlessHistory, setHeadlessHistory] = useState<Record<string, HeadlessSessionSummary[]>>({})
+  const [trashedWorktrees, setTrashedWorktrees] = useState<AgentWorktreeTrashEntry[]>([])
+  const trashRequest = useRef(0)
+  const refreshTrashedWorktrees = useStableCallback(() => {
+    const projects = bridge?.projects
+    if (!projects?.listTrashedAgentWorktrees) return
+    const request = ++trashRequest.current
+    void projects.listTrashedAgentWorktrees().then((entries) => {
+      if (request === trashRequest.current) setTrashedWorktrees(entries)
+    }).catch(reportError)
+  })
+  useEffect(() => {
+    if (workspaceReady) refreshTrashedWorktrees()
+  }, [bridge, workspaceReady, refreshTrashedWorktrees])
   const [runningHeadlessJobs, setRunningHeadlessJobs] = useState<HeadlessJob[]>([])
   const [backgroundSidebarSessions, setBackgroundSidebarSessions] = useState<Record<string, SessionRecord[]>>({})
   const shouldLoadSidebarProject = useStableCallback((id: string) => expandedHistoryProjects.has(id)
@@ -1397,6 +1410,8 @@ export default function App() {
     const project = projects.find((item) => item.id === entry.ownerProjectId) ?? projectLibrary.find((item) => item.id === entry.ownerProjectId)
     if (!restore || !tabs || !project) throw new Error(t('worktreeTrash.ownerUnavailable'))
     const restored = await restore(entry.id)
+    setTrashedWorktrees((entries) => entries.filter((row) => row.id !== entry.id))
+    refreshTrashedWorktrees()
     if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
     tabs.restoreWorktreeTab(restored.tab, workspace.workspaceRef.current.cwd ?? project.primaryFolder)
     expandHeadlessPane()
@@ -1747,7 +1762,7 @@ export default function App() {
       <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={view === 'gateway' ? 'is-active' : ''} aria-current={view === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
       <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={view === 'settings' ? 'is-active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>
-    {autoHidePanels || sidebarVisible || worktreeTrashOpen ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} inert={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>{worktreeTrashOpen ? <WorktreeTrash projectNames={worktreeProjectNames} onClose={() => setWorktreeTrashOpen(false)} onRestore={restoreWorktreeTab} /> : <Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} runningHeadlessJobs={runningHeadlessJobs} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} />}</div> : null}
+    {autoHidePanels || sidebarVisible || worktreeTrashOpen ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} inert={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>{worktreeTrashOpen ? <WorktreeTrash onTrashChange={refreshTrashedWorktrees} projectNames={worktreeProjectNames} onClose={() => setWorktreeTrashOpen(false)} onRestore={restoreWorktreeTab} /> : <Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} trashedWorktrees={trashedWorktrees} runningHeadlessJobs={runningHeadlessJobs} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} />}</div> : null}
     {!autoHidePanels && (sidebarVisible || worktreeTrashOpen) ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={worktreeTrashOpen ? () => setWorktreeTrashOpen(false) : toggleSidebar} /> : null}
     {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
       <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} previewRequest={filePreviewRequest} /></Suspense>
@@ -1814,6 +1829,7 @@ export default function App() {
                   resolveModelRoute={resolveGatewayRoute}
                   renderModelPicker={headlessModelPicker}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
+                  onTrashChange={refreshTrashedWorktrees}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacyUpdatedAt={activeSession?.updatedAt}
                   legacyMessages={workspace.messages}
