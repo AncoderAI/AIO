@@ -18,7 +18,7 @@ import { HarnessDiscoveryService } from '../../electron/main/harness-discovery'
 import { GitService, isNotARepositoryFailure, listGitWorktrees } from '../../electron/main/git'
 import { OmpModelCatalogService } from '../../electron/main/providers-omp'
 import { OmpQuotaService } from '../../electron/main/long-run/quota'
-import { mergeSubscriptionUsage, readCodexUsage } from './codex-usage'
+import { listSubscriptionUsage, readCodexUsage } from './codex-usage'
 import { CodeReaderService } from '../../electron/main/code-reader'
 import { ProjectSearchService } from '../../electron/main/project-search'
 import { DesktopIdeService } from '../../electron/main/desktop-ides'
@@ -1135,16 +1135,14 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'app:refresh-harnesses':
       await context.initialDiscovery
       return { meta: { version: process.env.AIO_VERSION ?? 'development', platform: process.platform, homeDir: homedir(), harnesses: await context.discovery.refresh() }, settings: context.store.getSettings() }
-    case 'subscriptions:list': {
-      await context.initialDiscovery
-      const codexExecutable = await context.codingPlugins.requireReady('codex').catch(() => undefined)
-      const [reports, codex] = await Promise.all([
-        context.quota.list(true).catch(() => undefined),
-        codexExecutable ? readCodexUsage(codexExecutable).catch(() => undefined) : undefined,
-      ])
-      if (!reports && !codex) throw new Error('Subscription usage is unavailable')
-      return mergeSubscriptionUsage(reports, codex)
-    }
+    case 'subscriptions:list':
+      return listSubscriptionUsage(
+        async () => {
+          await context.initialDiscovery
+          return context.quota.list(true)
+        },
+        async (signal) => readCodexUsage(await context.codingPlugins.requireReady('codex'), signal),
+      )
     case 'settings:get': return context.store.getSettings()
     case 'settings:update': {
       const patch = validateSettingsPatch(context.store.getSettings(), first)

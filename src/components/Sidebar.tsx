@@ -23,7 +23,6 @@ import {
   Terminal as TerminalIcon,
   Trash2,
   WandSparkles,
-  Wallet,
 } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement } from 'react'
 import type { AgentWorktreeTrashEntry, AppMeta, AppUpdateState, CodingCliPluginStatus, HarnessId, HeadlessJob, HeadlessSessionSummary, ProjectRecord, SessionRecord, TerminalAgent, TerminalRestoreEntry, WorkspaceView } from '@/types/api'
@@ -34,7 +33,6 @@ import { shortcutLabel } from '@/lib/platform-shortcuts'
 import { sessionAttentionSignature } from '@/app/session-attention'
 import { AppMark, DevCorner, IconButton, Modal, OmpMark, useFocusTrap } from './ui'
 import { ProjectCategoryRow } from './ProjectCategoryTree'
-import { SubscriptionPanel } from './SubscriptionPanel'
 import {
   buildProjectCategoryTree,
   categoryDescendantIds,
@@ -302,7 +300,6 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const [archiveTarget, setArchiveTarget] = useState<SessionRecord | null>(null)
   const [removeTarget, setRemoveTarget] = useState<ProjectRecord | null>(null)
   const [confirmUpdate, setConfirmUpdate] = useState(false)
-  const [subscriptionsOpen, setSubscriptionsOpen] = useState(false)
   const [categoryState, setCategoryState] = useState(readProjectCategoryState)
   const [categoryMenu, setCategoryMenu] = useState<string | null>(null)
   const [categoryEditor, setCategoryEditor] = useState<{ categoryId?: string; parentId?: string } | null>(null)
@@ -634,7 +631,6 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
         <button type="button" title={t('sidebar.commands')} onClick={onOpenPalette}><Search size={15} /><span>{t('sidebar.commands')}</span><kbd>{commandsShortcut}</kbd></button>
         <div className="sidebar__footer-row">
           <button type="button" title={t('nav.skills')} className={activeView === 'skills' ? 'is-active' : ''} onClick={() => onNavigate('skills')}><WandSparkles size={15} /><span>{t('nav.skills')}</span></button>
-          <IconButton label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} onClick={() => setSubscriptionsOpen(true)}><Wallet size={16} /></IconButton>
          {updateVisible ? (
             <>
               <span className="sr-only" role="status" aria-live="polite">{updateAnnouncement(updateState, t)}</span>
@@ -672,7 +668,6 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
       {deleteCategoryId ? <Modal title={t('sidebar.category.deleteTitle')} onClose={() => setDeleteCategoryId(null)} footer={<><button type="button" className="button" onClick={() => setDeleteCategoryId(null)}>{t('common.cancel')}</button><button type="button" className="button button--danger" onClick={() => { setCategoryState((current) => deleteProjectCategory(current, deleteCategoryId)); setDeleteCategoryId(null) }}>{t('common.delete')}</button></>}><p>{t('sidebar.category.deleteBody')}</p></Modal> : null}
       {removeTarget ? <Modal title={t('sidebar.project.remove')} onClose={() => setRemoveTarget(null)} footer={<><button type="button" className="button" onClick={() => setRemoveTarget(null)}>{t('common.cancel')}</button><button type="button" className="button button--danger" onClick={() => { const target = removeTarget; setRemoveTarget(null); onRemoveProject(target) }}>{t('common.remove')}</button></>}><p>{t('sidebar.removeProject.body', { name: removeTarget.name, product: HARNESS_PRODUCT_NAMES[activeHarness] })}</p></Modal> : null}
       {confirmUpdate ? <Modal title={updateConfirm.title} onClose={() => setConfirmUpdate(false)} footer={<><button type="button" className="button" onClick={() => setConfirmUpdate(false)}>{t('common.no')}</button><button type="button" className="button button--primary" onClick={() => { setConfirmUpdate(false); void onUpdateAction?.() }}>{t('common.yes')}</button></>}><p>{updateConfirm.body}</p></Modal> : null}
-      {subscriptionsOpen ? <SubscriptionPanel onClose={() => setSubscriptionsOpen(false)} /> : null}
     </aside>
   )
 }

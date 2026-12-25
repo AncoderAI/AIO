@@ -1,8 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
-import { ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2 } from 'lucide-react'
+import { ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2, Wallet } from 'lucide-react'
 import { readSidebarHistoryState, Sidebar, writeSidebarHistoryState } from '@/components/Sidebar'
 import { WorktreeTrash } from '@/components/WorktreeTrash'
+import { SubscriptionPanel } from '@/components/SubscriptionPanel'
+import { prewarmSubscriptionUsage } from '@/lib/subscription-usage'
 import type { AgentWorktreeTrashEntry, HeadlessJob } from '@/types/api'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
@@ -214,6 +216,10 @@ export default function App() {
   const [browserGeneration, setBrowserGeneration] = useState(0)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [worktreeTrashOpen, setWorktreeTrashOpen] = useState(false)
+  const [subscriptionsOpen, setSubscriptionsOpen] = useState(false)
+  useEffect(() => {
+    void prewarmSubscriptionUsage()
+  }, [])
   const openWorktreeTrash = useCallback(() => setWorktreeTrashOpen(true), [])
   const [submitting, setSubmitting] = useState(false)
   const { toast, setToast } = useToast()
@@ -1757,6 +1763,7 @@ export default function App() {
         modelsByProvider={provider.modelsByProvider}
         providers={provider.catalog?.providers ?? EMPTY_PROVIDERS}
       /> : null}
+      <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => setSubscriptionsOpen(true)}><Wallet size={17} /></IconButton>
       {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-expanded={worktreeTrashOpen} aria-controls="workbench-worktree-trash" className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => setWorktreeTrashOpen((open) => !open)}><Trash2 size={17} /></IconButton> : null}
       <IconButton id="workbench-usage-button" label={t('usage.title')} className={view === 'usage' ? 'is-active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
       <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={view === 'gateway' ? 'is-active' : ''} aria-current={view === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
@@ -1870,6 +1877,7 @@ export default function App() {
       </div></div>
     </div>
     {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={startNewSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} onVaultDemo={() => { void sendPrompt(ANCODER_VAULT_DEMO_PROMPT).catch(() => undefined) }} platform={platform} /></Suspense> : null}
+    {subscriptionsOpen ? <SubscriptionPanel onClose={() => setSubscriptionsOpen(false)} /> : null}
     {extension.extensionUi ? <Suspense fallback={<LoadingPanel label="request" />}><ExtensionUiModal request={extension.extensionUi.request} onRespond={(response) => void extension.respondToExtensionUi(response)} platform={platform} /></Suspense> : null}
     {!registry && meta && workspaceReady && !settingsState.settings.onboardingCompleted ? (
       <Suspense fallback={null}>

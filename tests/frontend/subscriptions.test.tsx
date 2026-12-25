@@ -3,9 +3,10 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Sidebar } from '../../src/components/Sidebar'
 import { SubscriptionPanel } from '../../src/components/SubscriptionPanel'
 import { I18nProvider } from '../../src/lib/i18n'
+import { prewarmSubscriptionUsage } from '../../src/lib/subscription-usage'
+import type { SubscriptionUsage } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -40,6 +41,77 @@ async function click(element: Element) {
 
 const refreshButton = () => document.querySelector<HTMLButtonElement>('.modal__footer button')!
 const serviceCards = () => [...document.querySelectorAll<HTMLElement>('.subscriptions__service')]
+const codexUsage = (remainingPercent: number): SubscriptionUsage[] => [
+  { provider: 'Codex', limits: [{ label: '5 hours', remainingPercent }] },
+]
+
+describe('subscription snapshot performance', () => {
+  it('renders a prewarmed snapshot on open and reopen without another bridge call', async () => {
+    list.mockResolvedValue(codexUsage(64))
+    await prewarmSubscriptionUsage()
+
+    await renderPanel()
+    expect(document.body.textContent).toContain('64%')
+    expect(refreshButton().disabled).toBe(false)
+    await act(async () => root.render(null))
+    await renderPanel()
+    expect(document.body.textContent).toContain('64%')
+    expect(list).toHaveBeenCalledOnce()
+  })
+
+  it('shares an in-flight prewarm with a panel opened before the data is ready', async () => {
+    let resolve!: (usage: SubscriptionUsage[]) => void
+    list.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    const warming = prewarmSubscriptionUsage()
+    await renderPanel()
+    expect(list).toHaveBeenCalledOnce()
+    expect(document.querySelector('.subscriptions')?.getAttribute('aria-busy')).toBe('true')
+
+    await act(async () => {
+      resolve(codexUsage(55))
+      await warming
+    })
+    expect(document.body.textContent).toContain('55%')
+    expect(list).toHaveBeenCalledOnce()
+  })
+
+  it('shows expired balances and their original timestamp while revalidating on reopen', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(reset)
+    list.mockResolvedValueOnce(codexUsage(31))
+    await renderPanel()
+    await act(async () => root.render(null))
+    now.mockReturnValue(reset + 30_000)
+    let resolve!: (usage: SubscriptionUsage[]) => void
+    list.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+
+    await renderPanel()
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(document.body.textContent).toContain('31%')
+    expect(document.querySelector('[role="status"]')?.textContent).toContain(new Date(reset).toLocaleString('en'))
+    expect(document.querySelector('.subscriptions')?.getAttribute('aria-busy')).toBe('false')
+    expect(refreshButton().disabled).toBe(true)
+
+    await act(async () => resolve(codexUsage(72)))
+    expect(document.body.textContent).toContain('72%')
+    expect(document.querySelector('[role="status"]')?.textContent).toContain(new Date(reset + 30_000).toLocaleString('en'))
+  })
+
+  it('picks up an in-progress manual refresh after reopening with a fresh snapshot', async () => {
+    list.mockResolvedValueOnce(codexUsage(31))
+    await renderPanel()
+    let resolve!: (usage: SubscriptionUsage[]) => void
+    list.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+
+    await click(refreshButton())
+    await act(async () => root.render(null))
+    await renderPanel()
+    expect(document.body.textContent).toContain('31%')
+    expect(list).toHaveBeenCalledTimes(2)
+
+    await act(async () => resolve(codexUsage(72)))
+    expect(document.body.textContent).toContain('72%')
+  })
+})
 
 describe('subscription balances', () => {
   it('shows all providers, accounts and windows with zero balances and millisecond reset times', async () => {
@@ -123,21 +195,4 @@ describe('subscription balances', () => {
     expect(refreshButton().disabled).toBe(false)
   })
 
-  it('opens from the sidebar icon and closes with Escape', async () => {
-    await act(async () => root.render(<Sidebar projects={[]} sessions={[]} activeView="projects"
-      onSelectProject={noop} onSelectSession={noop} onNavigate={noop} onNewSession={noop}
-      onAddProject={noop} onRemoveProject={noop} onOpenPalette={noop}
-      onRenameSession={async () => undefined} onArchiveSession={async () => undefined} />))
-    const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Subscription balances"]')!
-    expect(trigger.getAttribute('aria-haspopup')).toBe('dialog')
-    trigger.focus()
-    await click(trigger)
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
-    expect(dialog.getAttribute('aria-modal')).toBe('true')
-    expect(trigger.getAttribute('aria-expanded')).toBe('true')
-    dialog.focus()
-    await act(async () => dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-    expect(document.querySelector('[role="dialog"]')).toBeNull()
-    expect(trigger.getAttribute('aria-expanded')).toBe('false')
-  })
 })

@@ -92,10 +92,14 @@ function canonicalProvider(provider: string): string {
   return provider
 }
 
+function hasCodexLimits(reports: readonly SubscriptionUsage[]): boolean {
+  return reports.some((report) => canonicalProvider(report.provider) === 'Codex' && report.limits.length > 0)
+}
+
 /** Canonicalize provider aliases before assigning account positions. */
 export function mergeSubscriptionUsage(reports: readonly SubscriptionUsage[] | undefined, codex?: SubscriptionUsage): SubscriptionUsage[] {
   let usage = (reports ?? []).map((report) => ({ ...report, provider: canonicalProvider(report.provider) }))
-  if (codex && !usage.some((report) => report.provider === 'Codex' && report.limits.length)) {
+  if (codex && !hasCodexLimits(usage)) {
     usage = [{ ...codex, provider: 'Codex' }, ...usage.filter((report) => report.provider !== 'Codex')]
   }
   const totals = new Map<string, number>()
@@ -109,7 +113,25 @@ export function mergeSubscriptionUsage(reports: readonly SubscriptionUsage[] | u
   })
 }
 
-export function readCodexUsage(executable = 'codex'): Promise<SubscriptionUsage | undefined> {
+export async function listSubscriptionUsage(
+  readReports: () => Promise<SubscriptionUsage[]>,
+  readFallback: (signal: AbortSignal) => Promise<SubscriptionUsage | undefined>,
+): Promise<SubscriptionUsage[]> {
+  const fallbackController = new AbortController()
+  const reportsPending = readReports().catch(() => undefined)
+  const fallbackPending = readFallback(fallbackController.signal).catch(() => undefined)
+  const reports = await reportsPending
+  if (reports && hasCodexLimits(reports)) {
+    fallbackController.abort()
+    return mergeSubscriptionUsage(reports)
+  }
+  const codex = await fallbackPending
+  if (!reports && !codex) throw new Error('Subscription usage is unavailable')
+  return mergeSubscriptionUsage(reports, codex)
+}
+
+export function readCodexUsage(executable = 'codex', signal?: AbortSignal): Promise<SubscriptionUsage | undefined> {
+  if (signal?.aborted) return Promise.resolve(undefined)
   return new Promise(resolve => {
     let child: ReturnType<typeof spawn>
     try {
@@ -130,6 +152,7 @@ export function readCodexUsage(executable = 'codex'): Promise<SubscriptionUsage 
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal?.removeEventListener('abort', unavailable)
       stdin?.destroy()
       stdout?.destroy()
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
@@ -137,6 +160,7 @@ export function readCodexUsage(executable = 'codex'): Promise<SubscriptionUsage 
     }
     const unavailable = () => finish()
     const timer = setTimeout(unavailable, TIMEOUT_MS)
+    signal?.addEventListener('abort', unavailable, { once: true })
     const send = (message: Record<string, unknown>) => stdin?.write(`${JSON.stringify(message)}\n`)
 
     child.on('error', unavailable)

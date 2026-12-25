@@ -40,6 +40,46 @@ afterEach(() => {
 })
 
 describe('app keyboard shortcuts lifecycle', () => {
+  it('opens subscription balances from the rail while the sidebar is collapsed', async () => {
+    const tauriWindow = window as typeof window & { __TAURI__?: unknown }
+    tauriWindow.__TAURI__ = {
+      core: { invoke: async () => ({ claude: { available: false }, codex: { available: false } }) },
+      event: { listen: async () => () => undefined },
+    }
+    const container = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(container)
+    try {
+      await act(async () => root.render(<App />))
+      const rail = container.querySelector('.sidebar-rail')
+      const trigger = rail?.querySelector<HTMLButtonElement>('#workbench-subscriptions-button')
+      if (!rail || !trigger) throw new Error('Missing subscriptions button in the rail')
+      expect(trigger.getAttribute('aria-label')).toBe('订阅余额')
+      expect(trigger.getAttribute('aria-haspopup')).toBe('dialog')
+      expect(trigger.getAttribute('aria-expanded')).toBe('false')
+      expect(container.querySelector('.sidebar__footer [aria-label="订阅余额"]')).toBeNull()
+      expect(trigger.nextElementSibling?.id).toBe('workbench-usage-button')
+      const sidebarToggle = rail.querySelector<HTMLButtonElement>('[data-testid="sidebar-hover-trigger"]')
+      if (!sidebarToggle) throw new Error('Missing sidebar toggle')
+      if (sidebarToggle.getAttribute('aria-expanded') === 'true') await act(async () => sidebarToggle.click())
+      expect(sidebarToggle.getAttribute('aria-expanded')).toBe('false')
+
+      trigger.focus()
+      await act(async () => trigger.click())
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')
+      if (!dialog) throw new Error('Missing subscriptions dialog')
+      expect(dialog.getAttribute('aria-modal')).toBe('true')
+      expect(trigger.getAttribute('aria-expanded')).toBe('true')
+      dialog.focus()
+      await act(async () => dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
+      expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
+      delete tauriWindow.__TAURI__
+    }
+  })
+
   it('restores a manually pinned sidebar and remembers closing it', async () => {
     const tauriWindow = window as typeof window & { __TAURI__?: unknown }
     tauriWindow.__TAURI__ = {
