@@ -1,6 +1,8 @@
 import { createReadStream, type Stats } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { BOT_INTRO, isAioBotPrompt, visibleHeadlessPrompt } from '../../../src/lib/headlessPrompt'
 import { isRecord } from '../validation'
 import type { SessionServiceOptions } from '../sessions'
@@ -129,6 +131,48 @@ async function readOmpHeaderSummary(filePath: string, fileStat: Stats) {
 }
 
 const OMP_SUMMARY_PREFIX_BYTES = 64 * 1024
+// A Bot bootstrap or a custom metadata record can push the first prompt past
+// the prefix. Extend past it only when the prefix holds neither a title nor a
+// prompt, and never read past this cap: a catalog row must stay bounded.
+const OMP_SUMMARY_LIMIT_BYTES = 1024 * 1024
+const OMP_SUMMARY_CHUNK_BYTES = 32 * 1024
+
+interface OmpSummaryFields {
+  title: string
+  firstPrompt: string
+  lastUserInput: string
+  bot: boolean
+}
+
+function ompSummaryIngest(fields: OmpSummaryFields) {
+  return (line: string, max: number) => {
+    if (!line) return
+    let entry: unknown
+    try {
+      entry = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (!isRecord(entry)) return
+    if (entry.type === 'title_change' && typeof entry.title === 'string')
+      fields.title = entry.title.trim()
+    if (
+      entry.type !== 'message' ||
+      !isRecord(entry.message) ||
+      entry.message.role !== 'user'
+    )
+      return
+    // The bundled Bot instructions can exceed the normal 4096-character message limit.
+    const raw = textFromContent(entry.message.content, max)
+    const prompt = visibleHeadlessPrompt(raw).trim()
+    if (!prompt) return
+    if (!fields.firstPrompt) {
+      fields.firstPrompt = prompt
+      fields.bot = isAioBotPrompt(raw)
+    }
+    fields.lastUserInput = prompt.slice(0, 4096)
+  }
+}
 
 // A custom metadata record can precede the first prompt. Parse complete lines
 // from a capped prefix so catalog rows never scan the entire transcript.
@@ -144,54 +188,62 @@ async function readOmpSummary(
   )
   if (explicitTitle) return header
 
+  const fields: OmpSummaryFields = {
+    title: '',
+    firstPrompt: '',
+    lastUserInput: '',
+    bot: false,
+  }
+  const ingest = ompSummaryIngest(fields)
+
   const chunks: Buffer[] = []
   for await (const chunk of createReadStream(filePath, {
     end: OMP_SUMMARY_PREFIX_BYTES - 1,
   }))
     chunks.push(chunk)
   const bytes = Buffer.concat(chunks)
-  const lines = bytes.toString('utf8').split('\n')
-  if (fileStat.size > bytes.length) lines.pop()
+  const ended = fileStat.size <= bytes.length
+  // Keep the bytes after the last newline: a JSONL line and the multi-byte
+  // characters inside it can straddle the prefix boundary, and re-decoding the
+  // raw tail with the continuation chunk preserves the exact character.
+  const complete = ended ? bytes.length : bytes.lastIndexOf(0x0a) + 1
+  for (const line of bytes.toString('utf8', 0, complete).split('\n'))
+    ingest(line, OMP_SUMMARY_PREFIX_BYTES)
 
-  let title = ''
-  let firstPrompt = ''
-  let lastUserInput = ''
-  let bot = false
-  for (const line of lines) {
-    if (!line) continue
-    let entry: unknown
+  const limit = Math.min(fileStat.size, OMP_SUMMARY_LIMIT_BYTES)
+  if (!ended && !fields.title && !fields.firstPrompt) {
+    const decoder = new StringDecoder('utf8')
+    let pending = decoder.write(bytes.subarray(complete))
+    const chunk = Buffer.allocUnsafe(OMP_SUMMARY_CHUNK_BYTES)
+    const file = await open(filePath, 'r')
     try {
-      entry = JSON.parse(line)
-    } catch {
-      continue
+      let offset = bytes.length
+      while (offset < limit && !fields.title && !fields.firstPrompt) {
+        const { bytesRead } = await file.read(
+          chunk,
+          0,
+          Math.min(chunk.length, limit - offset),
+          offset,
+        )
+        if (!bytesRead) break
+        offset += bytesRead
+        const lines = (
+          pending + decoder.write(chunk.subarray(0, bytesRead))
+        ).split('\n')
+        pending = offset >= fileStat.size ? '' : lines.pop() ?? ''
+        for (const line of lines) ingest(line, OMP_SUMMARY_LIMIT_BYTES)
+      }
+    } finally {
+      await file.close()
     }
-    if (!isRecord(entry)) continue
-    if (entry.type === 'title_change' && typeof entry.title === 'string')
-      title = entry.title.trim()
-    if (
-      entry.type !== 'message' ||
-      !isRecord(entry.message) ||
-      entry.message.role !== 'user'
-    )
-      continue
-    // The bundled Bot instructions can exceed the normal 4096-character message limit.
-    const raw = textFromContent(
-      entry.message.content,
-      OMP_SUMMARY_PREFIX_BYTES,
-    )
-    const prompt = visibleHeadlessPrompt(raw).trim()
-    if (!prompt) continue
-    if (!firstPrompt) {
-      firstPrompt = prompt
-      bot = isAioBotPrompt(raw)
-    }
-    lastUserInput = prompt.slice(0, 4096)
   }
   return {
     ...header,
-    title: compactText(title || firstPrompt, 100) || header.title,
-    ...(history && lastUserInput ? { lastUserInput } : {}),
-    ...(history && bot ? { preview: BOT_INTRO } : {}),
+    title: compactText(fields.title || fields.firstPrompt, 100) || header.title,
+    ...(history && fields.lastUserInput
+      ? { lastUserInput: fields.lastUserInput }
+      : {}),
+    ...(history && fields.bot ? { preview: BOT_INTRO } : {}),
   }
 }
 

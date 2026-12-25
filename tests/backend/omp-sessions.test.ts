@@ -146,19 +146,55 @@ describe('OMP project session summaries', () => {
     expect((await readOmpHistorySummary(literalUntitled, statSync(literalUntitled))).title).toBe('Untitled session')
   })
 
-  it('keeps the prompt lookup within a bounded prefix', async () => {
+  it('recovers prompts beyond the prefix and stops at the hard read limit', async () => {
     const { root, project, service } = setup()
     const encoded = realpathSync(project).replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')
     const bucket = join(root, `--${encoded}--`)
     mkdirSync(bucket)
-    const file = join(bucket, NAME_A)
-    writeOmpSession(file, { cwd: realpathSync(project), entries: [
+    const near = join(bucket, NAME_A)
+    writeOmpSession(near, { cwd: realpathSync(project), entries: [
       ompEntry('custom', 'metadata', null, { data: 'x'.repeat(70 * 1024) }),
       ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: 'Beyond the prefix' } }),
     ] })
+    const beyond = join(bucket, NAME_B)
+    writeOmpSession(beyond, { cwd: realpathSync(project), entries: [
+      ompEntry('custom', 'metadata', null, { data: 'x'.repeat(1024 * 1024 + 8 * 1024) }),
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: 'Beyond the limit' } }),
+    ] })
 
-    expect((await service.list(project))[0]?.title).toBe('Untitled session')
-    expect(await readOmpHistorySummary(file, statSync(file))).toMatchObject({ title: 'Untitled session' })
+    const records = new Map((await service.list(project)).map((record) => [record.filePath, record]))
+    expect(records.get(realpathSync(near))?.title).toBe('Beyond the prefix')
+    expect(records.get(realpathSync(beyond))?.title).toBe('Untitled session')
+    expect(await readOmpHistorySummary(near, statSync(near)))
+      .toMatchObject({ title: 'Beyond the prefix', lastUserInput: 'Beyond the prefix' })
+    expect(await readOmpHistorySummary(beyond, statSync(beyond)))
+      .toMatchObject({ title: 'Untitled session' })
+  })
+
+  it('stitches a JSONL line and a multi-byte prompt split across the prefix boundary', async () => {
+    const { root, project, service } = setup()
+    const encoded = realpathSync(project).replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')
+    const bucket = join(root, `--${encoded}--`)
+    mkdirSync(bucket)
+    const timestamp = '2026-08-08T02:12:49.414Z'
+    const cwd = realpathSync(project)
+    const slot = titleSlot('', timestamp)
+    const header = JSON.stringify({ type: 'session', version: 3, id: 'split-session', timestamp, cwd })
+    const metadata = (context: string) => ompEntry('custom', 'metadata', null, { data: context }, timestamp)
+    const prompt = '✓ Prompt split across the prefix'
+    const user = ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: prompt } }, timestamp)
+    // Land the prompt's three-byte check mark on the prefix boundary so the row
+    // only resolves when the partial line and character are carried over.
+    const head = `${slot}\n${header}\n`
+    const textStart = user.indexOf('"text":"') + '"text":"'.length
+    const filler = 64 * 1024 - 1 - Buffer.byteLength(head) - textStart - 1 - Buffer.byteLength(metadata(''))
+    const file = join(bucket, NAME_A)
+    writeFileSync(file, `${head}${metadata('x'.repeat(filler))}\n${user}\n`)
+
+    const records = await service.list(project)
+    expect(records[0]?.title).toBe(prompt)
+    expect(await readOmpHistorySummary(file, statSync(file)))
+      .toMatchObject({ title: prompt, lastUserInput: prompt })
   })
 })
 
