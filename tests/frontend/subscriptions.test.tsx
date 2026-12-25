@@ -13,7 +13,6 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let container: HTMLDivElement
 let root: Root
 const list = vi.fn()
-const noop = () => undefined
 const reset = Date.UTC(2026, 11, 24, 12)
 
 beforeEach(() => {
@@ -32,14 +31,14 @@ afterEach(async () => {
 })
 
 async function renderPanel(chinese = false) {
-  await act(async () => root.render(<I18nProvider preference={chinese ? 'zh-CN' : 'en'}><SubscriptionPanel onClose={noop} /></I18nProvider>))
+  await act(async () => root.render(<I18nProvider preference={chinese ? 'zh-CN' : 'en'}><SubscriptionPanel /></I18nProvider>))
 }
 
 async function click(element: Element) {
   await act(async () => element.dispatchEvent(new MouseEvent('click', { bubbles: true })))
 }
 
-const refreshButton = () => document.querySelector<HTMLButtonElement>('.modal__footer button')!
+const refreshButton = () => container.querySelector<HTMLButtonElement>('.subscriptions-page__header button')!
 const serviceCards = () => [...document.querySelectorAll<HTMLElement>('.subscriptions__service')]
 const codexUsage = (remainingPercent: number): SubscriptionUsage[] => [
   { provider: 'Codex', limits: [{ label: '5 hours', remainingPercent }] },
@@ -114,6 +113,20 @@ describe('subscription snapshot performance', () => {
 })
 
 describe('subscription balances', () => {
+  it('renders inline page content with refresh in the header and no dialog controls', async () => {
+    list.mockResolvedValue([
+      ...codexUsage(64),
+      { provider: 'Cursor', limits: [{ label: 'Monthly', remaining: 10 }] },
+    ])
+    await renderPanel()
+
+    expect(container.querySelector('header h1')?.textContent).toBe('Subscription balances')
+    expect(container.textContent).toContain('64%')
+    expect([...container.querySelectorAll('button')]).toEqual([refreshButton()])
+    expect(refreshButton().textContent).toBe('Refresh')
+    expect(document.querySelector('[role="dialog"], [aria-modal], .modal-backdrop')).toBeNull()
+  })
+
   it('shows all providers, accounts and windows with zero balances and millisecond reset times', async () => {
     list.mockResolvedValue([
       { provider: 'Claude', accountIndex: 0, limits: [
@@ -133,7 +146,7 @@ describe('subscription balances', () => {
     expect(text).toContain(new Date(reset).toLocaleString('en'))
     expect(text).toContain('Resets: Unknown')
     expect([...document.querySelectorAll<HTMLProgressElement>('progress')].map((bar) => bar.value)).toEqual([0, 73, 50])
-    for (const name of ['Codex', 'Cursor']) expect(serviceCards().find((card) => card.querySelector('h3')?.textContent === name)?.textContent).toContain('No data available')
+    for (const name of ['Codex', 'Cursor']) expect(serviceCards().find((card) => card.querySelector('h2')?.textContent === name)?.textContent).toContain('No data available')
   })
 
   it('uses Chinese copy and does not duplicate reported Codex or Cursor', async () => {

@@ -8,7 +8,7 @@ import { prewarmSubscriptionUsage } from '@/lib/subscription-usage'
 import type { AgentWorktreeTrashEntry, HeadlessJob } from '@/types/api'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
-import { IconButton } from '@/components/ui'
+import { IconButton, Modal } from '@/components/ui'
 import { ChangesCard } from '@/components/ChangesCard'
 import { Composer } from '@/components/Composer'
 import { CodingCliPanel, type CodingChoice } from '@/components/CodingCliPanel'
@@ -221,7 +221,6 @@ export default function App() {
   useEffect(() => {
     void prewarmSubscriptionUsage()
   }, [])
-  const openWorktreeTrash = useCallback(() => setWorktreeTrashOpen(true), [])
   const [submitting, setSubmitting] = useState(false)
   const { toast, setToast } = useToast()
   const [changesCardDismissed, setChangesCardDismissed] = useState(false)
@@ -1411,7 +1410,7 @@ export default function App() {
       ])
       if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
       if (trash.some((entry) => entry.ownerProjectId === project.id && entry.cwd === restored.cwd)) {
-        openWorktreeTrash()
+        setWorktreeTrashOpen(true)
         return
       }
       const worktree = worktrees.find((entry) => entry.cwd === restored.cwd)
@@ -1438,11 +1437,11 @@ export default function App() {
     setTrashedWorktrees((entries) => entries.filter((row) => row.id !== entry.id))
     refreshTrashedWorktrees()
     if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
+    setWorktreeTrashOpen(false)
     tabs.restoreWorktreeTab(restored.tab, workspace.workspaceRef.current.cwd ?? project.primaryFolder)
     expandHeadlessPane()
     setGitGraphOpen(false)
     setView('session')
-    setWorktreeTrashOpen(false)
   })
   useEffect(() => {
     if (!codingSelectorAvailable || !bridge?.terminal.listRestorable || !workspaceReady || !expandedHistoryProjects.size) return
@@ -1752,7 +1751,7 @@ export default function App() {
       }
     }}>
     <div className="sidebar-rail" onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
-      <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarLocked} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={worktreeTrashOpen ? () => setWorktreeTrashOpen(false) : toggleSidebar}><PanelLeft size={17} /></IconButton>
+      <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarLocked} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
       <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => {
         if (!filesOpen) {
           setGitGraphOpen(false)
@@ -1782,19 +1781,19 @@ export default function App() {
         modelsByProvider={provider.modelsByProvider}
         providers={provider.catalog?.providers ?? EMPTY_PROVIDERS}
       /> : null}
-      <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => setSubscriptionsOpen(true)}><Wallet size={17} /></IconButton>
-      {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-expanded={worktreeTrashOpen} aria-controls="workbench-worktree-trash" className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => setWorktreeTrashOpen((open) => !open)}><Trash2 size={17} /></IconButton> : null}
+      <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} onClick={() => setSubscriptionsOpen(true)}><Wallet size={17} /></IconButton>
+      {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-haspopup="dialog" aria-expanded={worktreeTrashOpen} onClick={() => setWorktreeTrashOpen(true)}><Trash2 size={17} /></IconButton> : null}
       <IconButton id="workbench-usage-button" label={t('usage.title')} className={view === 'usage' ? 'is-active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
       <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={view === 'gateway' ? 'is-active' : ''} aria-current={view === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
       <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={view === 'settings' ? 'is-active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>
-    {autoHidePanels || sidebarVisible || worktreeTrashOpen ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} inert={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>{worktreeTrashOpen ? <WorktreeTrash onTrashChange={refreshTrashedWorktrees} projectNames={worktreeProjectNames} onClose={() => setWorktreeTrashOpen(false)} onRestore={restoreWorktreeTab} /> : <Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} trashedWorktrees={trashedWorktrees} runningHeadlessJobs={runningHeadlessJobs} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} activeProjectBotOwnerId={activeProjectBotOwnerId} onOpenProjectBot={dualWorkspaceEnabled ? openProjectBot : undefined} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} />}</div> : null}
-    {!autoHidePanels && (sidebarVisible || worktreeTrashOpen) ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={worktreeTrashOpen ? () => setWorktreeTrashOpen(false) : toggleSidebar} /> : null}
+    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} trashedWorktrees={trashedWorktrees} runningHeadlessJobs={runningHeadlessJobs} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} activeProjectBotOwnerId={activeProjectBotOwnerId} onOpenProjectBot={dualWorkspaceEnabled ? openProjectBot : undefined} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
+    {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
       <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} previewRequest={filePreviewRequest} /></Suspense>
     </aside> : null}
     {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t(filePreviewOpen ? 'inspector.files.resizeDock' : 'inspector.files.resizeTree')} value={filesPaneWidth} min={filesPaneMin} max={filePreviewOpen ? filesDockMax : filesTreeMax} defaultValue={filePreviewOpen ? FILES_DOCK_DEFAULT : FILES_TREE_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={filePreviewOpen ? resizeFilesDock : resizeFilesTree} /> : null}
-    <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && (sidebarVisible || worktreeTrashOpen) ? true : undefined}>
+    <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
       <TitleToolbar notice={view === 'session' && dualWorkspaceEnabled ? changesCard : undefined} project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} showInspector={!gitGraphVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} terminalOpen={terminalVisible} onToggleTerminal={toggleTerminal} onCreateTerminal={codingSelectorAvailable ? createTerminal : undefined} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
         <NightTaskList
@@ -1897,8 +1896,9 @@ export default function App() {
           {!autoHidePanels && inspectorVisible ? <button type="button" className="panel-scrim panel-scrim--inspector" aria-label={t('app.closeInspectorAria')} onClick={closeInspector} /> : null}
       </div></div>
     </div>
+    {worktreeTrashOpen ? <WorktreeTrash onTrashChange={refreshTrashedWorktrees} projectNames={worktreeProjectNames} onClose={() => setWorktreeTrashOpen(false)} onRestore={restoreWorktreeTab} /> : null}
+    {subscriptionsOpen ? <Modal fullPage title={t('subscriptions.title')} onClose={() => setSubscriptionsOpen(false)}><SubscriptionPanel /></Modal> : null}
     {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={startNewSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} onVaultDemo={() => { void sendPrompt(ANCODER_VAULT_DEMO_PROMPT).catch(() => undefined) }} platform={platform} /></Suspense> : null}
-    {subscriptionsOpen ? <SubscriptionPanel onClose={() => setSubscriptionsOpen(false)} /> : null}
     {extension.extensionUi ? <Suspense fallback={<LoadingPanel label="request" />}><ExtensionUiModal request={extension.extensionUi.request} onRespond={(response) => void extension.respondToExtensionUi(response)} platform={platform} /></Suspense> : null}
     {!registry && meta && workspaceReady && !settingsState.settings.onboardingCompleted ? (
       <Suspense fallback={null}>

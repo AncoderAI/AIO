@@ -1,9 +1,9 @@
-import { ChevronDown, ChevronRight, Folder, FolderOpen, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, Folder, FolderOpen } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import type { AgentWorktreeTrashClearResult, AgentWorktreeTrashEntry, UnassignedIntegration } from '@/types/api'
-import { IconButton } from './ui'
+import { Modal } from './ui'
 import './WorktreeTrash.css'
 
 interface WorktreeTrashProps {
@@ -197,28 +197,34 @@ export function WorktreeTrash({ onClose, onRestore, onTrashChange, projectNames 
     else groups.set(entry.ownerProjectId, [entry])
   }
   const retained = new Map(result?.retained.map(({ id, reason }) => [id, reason]))
+  const busy = globalBusy || releasing.size > 0
   const close = () => { if (!operation.current && !releasingRef.current.size) onClose() }
 
   return (
-    <section id="workbench-worktree-trash" className="sidebar worktree-trash-panel" aria-label={t('worktreeTrash.title')} onKeyDown={(event) => {
-      if (event.key === 'Escape') { event.stopPropagation(); close() }
-    }}>
-      <header className="sidebar__titlebar worktree-trash-panel__heading">
-        <h2>{t('worktreeTrash.title')}</h2>
-        <IconButton label={t('common.close')} disabled={pending !== null || releasing.size > 0} onClick={close}><X size={16} /></IconButton>
-      </header>
-      <div className="worktree-trash">
-        {error ? <p role="alert">{error}</p> : null}
-        {result ? <p role="status">{t('worktreeTrash.result', { removed: result.removed.length, retained: result.retained.length })}</p> : null}
-        {releaseResult ? <p role="status">{t('worktreeTrash.historicalResult', releaseResult)}</p> : null}
-        {pending === 'load' ? <p role="status">{t('common.loading')}</p> : !entries.length && !unassigned.length && !error ? <p>{t('worktreeTrash.empty')}</p> : null}
-        {[...groups].map(([id, group]) => {
-          const name = projectNames?.get(id) ?? group[0].tab.sourceCwd ?? id
-          const isCollapsed = collapsed.has(id)
-          return (
-            <section className="project-group" key={id} aria-label={name}>
-              <div className="project-row">
-                <button className="project-row__main worktree-trash__project" type="button" aria-expanded={!isCollapsed} title={name} onClick={() => setCollapsed((current) => {
+    <Modal fullPage title={t('worktreeTrash.title')} onClose={close} closeDisabled={busy}>
+      <section id="workbench-worktree-trash" className="worktree-trash-page" aria-label={t('worktreeTrash.title')}>
+        <header className="worktree-trash__heading">
+          <h1>{t('worktreeTrash.title')}</h1>
+          <div className="worktree-trash__actions">
+            {unassigned.length ? <button type="button" className="button button--compact" disabled={pending !== null || releasing.size > 0} onClick={() => void releaseAll()}>
+              {t(pending === 'releaseAll' ? 'worktreeTrash.releasingAll' : 'worktreeTrash.releaseAll')}
+            </button> : null}
+            <button type="button" className="button button--danger" disabled={pending !== null || releasing.size > 0 || (!entries.length && !unassigned.length)} onClick={() => void clear()}>
+              {t(pending === 'clear' ? 'worktreeTrash.clearing' : 'worktreeTrash.clear')}
+            </button>
+          </div>
+        </header>
+        <div className="worktree-trash">
+          {error ? <p role="alert">{error}</p> : null}
+          {result ? <p role="status">{t('worktreeTrash.result', { removed: result.removed.length, retained: result.retained.length })}</p> : null}
+          {releaseResult ? <p role="status">{t('worktreeTrash.historicalResult', releaseResult)}</p> : null}
+          {pending === 'load' ? <p role="status">{t('common.loading')}</p> : !entries.length && !unassigned.length && !error ? <p>{t('worktreeTrash.empty')}</p> : null}
+          {[...groups].map(([id, group]) => {
+            const name = projectNames?.get(id) ?? group[0].tab.sourceCwd ?? id
+            const isCollapsed = collapsed.has(id)
+            return (
+              <section className="worktree-trash__group" key={id} aria-label={name}>
+                <button className="worktree-trash__project" type="button" aria-expanded={!isCollapsed} title={name} onClick={() => setCollapsed((current) => {
                   const next = new Set(current)
                   if (next.has(id)) next.delete(id)
                   else next.add(id)
@@ -228,51 +234,43 @@ export function WorktreeTrash({ onClose, onRestore, onTrashChange, projectNames 
                   {isCollapsed ? <Folder size={15} /> : <FolderOpen size={15} />}
                   <span>{name}</span>
                 </button>
-              </div>
-              {isCollapsed ? null : <ul className="worktree-trash__entries">
-                {group.map((entry) => {
-                  const reason = retained.get(entry.id)
-                  return <li key={entry.id}>
-                    <div className="worktree-trash__entry">
-                      <strong>{entry.branch}</strong>
-                      <code title={entry.cwd}>{entry.cwd}</code>
-                      {reason ? <span>{t(retainedLabels.get(reason) ?? 'worktreeTrash.failed')}</span> : null}
-                    </div>
-                    <button type="button" className="button button--compact" aria-label={t('worktreeTrash.restoreAria', { branch: entry.branch })} disabled={pending !== null} onClick={() => void restore(entry)}>
-                      {t('worktreeTrash.restore')}
-                    </button>
-                  </li>
-                })}
-              </ul>}
-            </section>
-          )
-        })}
-        {unassigned.length ? <section className="worktree-trash__historical" aria-label={t('worktreeTrash.historicalTitle')}>
-          <h3>{t('worktreeTrash.historicalTitle')}</h3>
-          <p>{t('worktreeTrash.historicalDescription')}</p>
-          <ul className="worktree-trash__entries">
-            {unassigned.map((entry) => <li key={historicalKey(entry)}>
-              <div className="worktree-trash__entry">
-                <strong>{entry.branch}</strong>
-                <code title={entry.cwd}>{entry.cwd}</code>
-                {historicalReasons.get(historicalKey(entry)) ? <span>{t(historicalReasons.get(historicalKey(entry)) ?? 'worktreeTrash.failed')}</span> : null}
-              </div>
-              <button type="button" className="button button--compact" aria-label={t('worktreeTrash.releaseAria', { branch: entry.branch })}
-                disabled={globalBusy || releasing.has(historicalKey(entry))} onClick={() => void release(entry)}>
-                {t('worktreeTrash.release')}
-              </button>
-            </li>)}
-          </ul>
-        </section> : null}
-      </div>
-      <footer className="worktree-trash-panel__footer">
-        {unassigned.length ? <button type="button" className="button button--compact" disabled={pending !== null || releasing.size > 0} onClick={() => void releaseAll()}>
-          {t(pending === 'releaseAll' ? 'worktreeTrash.releasingAll' : 'worktreeTrash.releaseAll')}
-        </button> : null}
-        <button type="button" className="button button--danger" disabled={pending !== null || releasing.size > 0 || (!entries.length && !unassigned.length)} onClick={() => void clear()}>
-          {t(pending === 'clear' ? 'worktreeTrash.clearing' : 'worktreeTrash.clear')}
-        </button>
-      </footer>
-    </section>
+                {isCollapsed ? null : <ul className="worktree-trash__entries">
+                  {group.map((entry) => {
+                    const reason = retained.get(entry.id)
+                    return <li key={entry.id}>
+                      <div className="worktree-trash__entry">
+                        <strong>{entry.branch}</strong>
+                        <code title={entry.cwd}>{entry.cwd}</code>
+                        {reason ? <span>{t(retainedLabels.get(reason) ?? 'worktreeTrash.failed')}</span> : null}
+                      </div>
+                      <button type="button" className="button button--compact" aria-label={t('worktreeTrash.restoreAria', { branch: entry.branch })} disabled={pending !== null} onClick={() => void restore(entry)}>
+                        {t('worktreeTrash.restore')}
+                      </button>
+                    </li>
+                  })}
+                </ul>}
+              </section>
+            )
+          })}
+          {unassigned.length ? <section className="worktree-trash__historical" aria-label={t('worktreeTrash.historicalTitle')}>
+            <h3>{t('worktreeTrash.historicalTitle')}</h3>
+            <p>{t('worktreeTrash.historicalDescription')}</p>
+            <ul className="worktree-trash__entries">
+              {unassigned.map((entry) => <li key={historicalKey(entry)}>
+                <div className="worktree-trash__entry">
+                  <strong>{entry.branch}</strong>
+                  <code title={entry.cwd}>{entry.cwd}</code>
+                  {historicalReasons.get(historicalKey(entry)) ? <span>{t(historicalReasons.get(historicalKey(entry)) ?? 'worktreeTrash.failed')}</span> : null}
+                </div>
+                <button type="button" className="button button--compact" aria-label={t('worktreeTrash.releaseAria', { branch: entry.branch })}
+                  disabled={globalBusy || releasing.has(historicalKey(entry))} onClick={() => void release(entry)}>
+                  {t('worktreeTrash.release')}
+                </button>
+              </li>)}
+            </ul>
+          </section> : null}
+        </div>
+      </section>
+    </Modal>
   )
 }

@@ -252,15 +252,15 @@ export function useAppShellOverlay(active: boolean): void {
   }, [active])
 }
 
-export function Modal({ title, children, onClose, footer }: { title: string; children: ReactNode; onClose(): void; footer?: ReactNode }) {
+export function Modal({ title, children, onClose, footer, fullPage, closeDisabled }: { fullPage?: boolean; closeDisabled?: boolean; title: string; children: ReactNode; onClose(): void; footer?: ReactNode }) {
   const { t } = useI18n()
   const titleId = useId()
-  const modalRef = useFocusTrap<HTMLElement>(true, onClose)
+  const modalRef = useFocusTrap<HTMLElement>(true, closeDisabled ? undefined : onClose)
   useAppShellOverlay(true)
   return createPortal(
-    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <div className={fullPage ? 'modal-backdrop modal-backdrop--page' : 'modal-backdrop'} role="presentation" onMouseDown={(event) => !closeDisabled && event.target === event.currentTarget && onClose()}>
       <section ref={modalRef} className="modal" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
-        <div className="modal__header"><h2 id={titleId}>{title}</h2><IconButton label={t('common.close')} onClick={onClose}><X size={16} /></IconButton></div>
+        <div className={fullPage ? 'modal__header drag-region' : 'modal__header'}><h2 id={titleId}>{title}</h2><IconButton disabled={closeDisabled} label={t('common.close')} onClick={onClose}><X size={16} /></IconButton></div>
         <div className="modal__body">{children}</div>
         {footer ? <div className="modal__footer">{footer}</div> : null}
       </section>
