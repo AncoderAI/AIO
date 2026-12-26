@@ -34,6 +34,79 @@ async function desktop(t) {
   }
 }
 
+test('staged pairing survives a killed lock owner and ambiguous confirmation', async (t) => {
+  const { env, invoke, discovery, credentials } = await desktop(t)
+  const expiresAt = new Date(Date.now() + 600000).toISOString()
+  const started = Promise.withResolvers()
+  const confirms = []
+  let drop = 0
+  const server = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    if (req.url === '/v1/agents') {
+      assert.equal(req.headers.authorization, 'Bearer recovered')
+      return res.end('{}')
+    }
+    assert.equal(req.method, 'POST')
+    if (req.url === '/v1/pair') {
+      const { code, ...options } = JSON.parse(body)
+      assert.deepEqual(options, { staged: true, expectedProjectId: 'A' })
+      if (code === 'hang') return started.resolve()
+      return res.end(
+        JSON.stringify({
+          token: code,
+          projectId: code === 'wrong' ? 'B' : 'A',
+          pending: true,
+          expiresAt,
+        }),
+      )
+    }
+    assert.equal(req.url, '/v1/pair/confirm')
+    assert.equal(body, '')
+    confirms.push(req.headers.authorization)
+    if (req.headers.authorization === 'Bearer denied') {
+      res.writeHead(401)
+      return res.end('{}')
+    }
+    if (drop > 0) {
+      drop--
+      return req.socket.destroy()
+    }
+    res.end('{"confirmed":true}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const url = `http://127.0.0.1:${server.address().port}`
+  await writeFile(discovery, JSON.stringify({ url }))
+  await mkdir(`${credentials}.lock`)
+  const args = ['connect', '--stdin', '--expected-project-id', 'A']
+  const pair = (code) => invoke(args, code)
+  const owner = run(process.execPath, [cli, ...args], { env })
+  owner.child.stdin.end('hang')
+  await Promise.race([started.promise, owner])
+  owner.child.kill('SIGKILL')
+  await assert.rejects(owner)
+  drop = 1
+  assert.equal((await pair('first')).connected, true)
+  assert.deepEqual(confirms, ['Bearer first', 'Bearer first'])
+  const original = await readFile(credentials, 'utf8')
+  await assert.rejects(pair('wrong'), /expected project/)
+  await assert.rejects(pair('denied'), /401/)
+  assert.equal(confirms.length, 3)
+  assert.equal(await readFile(credentials, 'utf8'), original)
+  await mkdir(`${credentials}.pending`)
+  await assert.rejects(pair('unwritable'))
+  assert.equal(confirms.length, 3)
+  assert.equal(await readFile(credentials, 'utf8'), original)
+  await rm(`${credentials}.pending`, { recursive: true })
+  drop = 2
+  await assert.rejects(pair('recovered'))
+  assert.equal(await readFile(credentials, 'utf8'), original)
+  assert.equal((await invoke(['status'])).connected, true)
+  assert.equal(JSON.parse(await readFile(credentials)).token, 'recovered')
+  assert.deepEqual(confirms.slice(3), Array(3).fill('Bearer recovered'))
+})
+
 test('offline help and missing session', async (t) => {
   const { env } = await desktop(t)
   const { stdout } = await run(process.execPath, [cli, '--help'], { env })
@@ -82,7 +155,7 @@ test('desktop pairing, scoped commands, Bot isolation and remote revocation', as
     method: 'POST',
     url: '/v1/pair',
     auth: undefined,
-    body: { code: '001234' },
+    body: { code: '001234', staged: true },
   })
   assert.deepEqual(JSON.parse(await readFile(discovery)), { url })
   assert.deepEqual(JSON.parse(await readFile(credentials)), {
@@ -127,8 +200,11 @@ test('desktop pairing, scoped commands, Bot isolation and remote revocation', as
   await assert.rejects(invoke(['events']), /Bot/)
   await publish('http://127.0.0.1:1')
   await assert.rejects(invoke(['task-list']), /URL changed/)
+  await assert.rejects(stat(credentials), { code: 'ENOENT' })
   await publish(url)
   assert.equal(calls.length, before)
+  await invoke(['connect', '--stdin'], 'new-code')
+  calls.pop()
   assert.equal((await invoke(['disconnect'])).connected, false)
   assert.equal(calls.at(-1).method, 'DELETE')
   assert.equal(calls.at(-1).url, '/v1/pair')
@@ -350,6 +426,11 @@ test('stale desktop credentials are removed without claiming remote revocation',
   await writeFile(credentials, JSON.stringify({ url, token: 'old', expiresAt: new Date(0) }))
   assert.equal((await invoke(['status'])).connected, false)
   await removed()
+  await pair()
+  await writeFile(discovery, JSON.stringify({ url: 'http://127.0.0.1:1' }))
+  assert.equal((await invoke(['disconnect'])).remoteRevoked, false)
+  await removed()
+  await writeFile(discovery, JSON.stringify({ url }))
   await pair()
   await rm(discovery)
   assert.equal((await invoke(['disconnect'])).remoteRevoked, false)

@@ -12,6 +12,10 @@ const esbuild = require(require.resolve('esbuild', {
   paths: [dirname(require.resolve('vite/package.json'))],
 })) as { build(options: Record<string, unknown>): Promise<void> }
 
+function workbenchEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^AIO_BOT_/i.test(key)))
+}
+
 class WorkbenchProcess {
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>()
   private sequence = 0
@@ -217,12 +221,23 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       text = await runCli(['project-status', '--json']).then(() => 'UNEXPECTED PROJECT ACCESS', (error) => String(error))
     } else if (prompt.includes('OVERLAP ')) {
       const marker = /OVERLAP (SLOW|FAST) ([A-Z0-9_-]+)/.exec(prompt)
-      const delay = marker && marker[1] === 'SLOW' ? 600 : 100
+      const fs = require('node:fs')
       const log = process.env.AIO_TEST_OVERLAP_FILE
-      if (log) require('node:fs').appendFileSync(log, JSON.stringify({ phase: 'start', label: marker && marker[2], cwd: process.cwd(), at: Date.now() }) + '\n')
-      await new Promise((resolve) => setTimeout(resolve, delay))
-      if (log) require('node:fs').appendFileSync(log, JSON.stringify({ phase: 'end', label: marker && marker[2], cwd: process.cwd(), at: Date.now() }) + '\n')
-      text = 'OVERLAP_DONE:' + (marker && marker[2])
+      const [, speed, label] = marker
+      const peer = (label.startsWith('P1_') ? 'P2' : 'P1') + label.slice(2)
+      const record = (phase) => fs.writeFileSync(log + '.' + label + '.' + phase, String(Date.now()), { flag: 'wx' })
+      record('start')
+      // FAST waits for both starts. SLOW stays active until FAST finishes.
+      const target = log + '.' + peer + (speed === 'FAST' ? '.start' : '.end')
+      const deadline = Date.now() + 15000
+      while (!fs.existsSync(target)) {
+        if (Date.now() >= deadline) throw new Error('Overlap barrier timed out waiting for ' + target)
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      // Keep the end timestamp distinct even on a coarse system clock.
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      record('end')
+      text = 'OVERLAP_DONE:' + label
     } else {
       if (process.env.AIO_TEST_INVOCATION_FILE) require('node:fs').appendFileSync(process.env.AIO_TEST_INVOCATION_FILE, prompt + '\n')
       if (prompt.includes('hang-before-result')) {
@@ -250,6 +265,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     const sidecars = await buildSidecars(root)
     await configureCodex(profile)
     const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+      env: workbenchEnv(),
       stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     }))
     let service = start()
@@ -323,6 +339,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
       const sidecars = await buildSidecars(root)
       await configureCodex(profile)
       const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        env: workbenchEnv(),
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       }))
       service = start()
@@ -365,6 +382,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     let service: WorkbenchProcess | undefined
     try {
       const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        env: workbenchEnv(),
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       }))
       service = start()
@@ -414,7 +432,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     try {
       const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-        env: { ...process.env, AIO_TEST_BLOCK_MODE: 'after-native', AIO_TEST_PHASE_FILE: phaseFile, AIO_TEST_INVOCATION_FILE: invocationFile },
+        env: { ...workbenchEnv(), AIO_TEST_BLOCK_MODE: 'after-native', AIO_TEST_PHASE_FILE: phaseFile, AIO_TEST_INVOCATION_FILE: invocationFile },
       }))
       service = start()
       const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
@@ -436,8 +454,10 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'INSPECT KILLED TASK', role: 'bot', botConversationId: interrupted.botConversationId,
       })
       const inspection = await waitForJob(service, inspected.id)
-      expect(inspection.text).toContain('interrupted-child')
-      expect(inspection.text).toContain('AIO stopped while this task was running')
+      expect(inspection.status).toBe('idle')
+      expect(JSON.parse(inspection.text)).toMatchObject({
+        tasks: [{ task: 'interrupted-child', status: 'failed', error: 'This Agent has no verified per-turn history recovery adapter.' }],
+      })
       expect((await readFile(invocationFile, 'utf8').then((text) => text.match(/hang-before-result/g)?.length))).toBe(1)
 
       const recovered = await service.request<{ id: string }>('headless:start', {
@@ -456,7 +476,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     }
   }, 90_000)
 
-  it('marks a killed pre-checkpoint child unknown and refuses to replay it as a continuation', async () => {
+  it('marks a killed pre-checkpoint child failed and refuses to replay it as a continuation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-unknown-'))
     const profile = join(root, 'profile')
     const phaseFile = join(root, 'phase.txt')
@@ -467,7 +487,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     try {
       const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-        env: { ...process.env, AIO_TEST_BLOCK_MODE: 'before-native', AIO_TEST_PHASE_FILE: phaseFile },
+        env: { ...workbenchEnv(), AIO_TEST_BLOCK_MODE: 'before-native', AIO_TEST_PHASE_FILE: phaseFile },
       }))
       service = start()
       const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
@@ -489,7 +509,10 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'INSPECT KILLED TASK', role: 'bot', botConversationId: interrupted.botConversationId,
       })
       const inspection = await waitForJob(service, inspected.id)
-      expect(inspection.text).toContain('AIO stopped while this task was running')
+      expect(inspection.status).toBe('idle')
+      expect(JSON.parse(inspection.text)).toMatchObject({
+        tasks: [{ task: 'interrupted-child', status: 'failed', error: 'AIO stopped while this task was running' }],
+      })
       const retried = await service.request<{ id: string }>('headless:start', {
         pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
         prompt: 'TRY UNKNOWN TASK', resume: inspection.resume, role: 'bot', botConversationId: interrupted.botConversationId,
@@ -506,7 +529,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
   it('runs isolated Bot conversations across two authorized projects with observable overlap and persisted mappings', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-projects-'))
     const profile = join(root, 'profile')
-    const overlapFile = join(root, 'overlap.jsonl')
+    const overlapFile = join(root, 'overlap')
     const secondDirectory = join(root, 'second-project')
     await mkdir(profile)
     await mkdir(secondDirectory)
@@ -516,7 +539,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     try {
       const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-        env: { ...process.env, AIO_TEST_OVERLAP_FILE: overlapFile },
+        env: { ...workbenchEnv(), AIO_TEST_OVERLAP_FILE: overlapFile },
       }))
       service = start()
       const [firstProject] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
@@ -526,14 +549,16 @@ describe('named Bot tasks through a restarted workbench process', () => {
         writeFile(join(secondProject.primaryFolder, 'app-server'), fakeCodex),
       ])
       const runWave = async (left: 'SLOW' | 'FAST', right: 'SLOW' | 'FAST', wave: number) => {
-        const leftStarted = await service!.request<{ id: string }>('headless:start', {
-          pluginId: 'codex', projectId: firstProject.id, cwd: firstProject.primaryFolder,
-          prompt: `OVERLAP ${left} P1_W${wave}`, role: 'bot', botConversationId: `p1-wave-${wave}`,
-        })
-        const rightStarted = await service!.request<{ id: string }>('headless:start', {
-          pluginId: 'codex', projectId: secondProject.id, cwd: secondProject.primaryFolder,
-          prompt: `OVERLAP ${right} P2_W${wave}`, role: 'bot', botConversationId: `p2-wave-${wave}`,
-        })
+        const [leftStarted, rightStarted] = await Promise.all([
+          service!.request<{ id: string }>('headless:start', {
+            pluginId: 'codex', projectId: firstProject.id, cwd: firstProject.primaryFolder,
+            prompt: `OVERLAP ${left} P1_W${wave}`, role: 'bot', botConversationId: `p1-wave-${wave}`,
+          }),
+          service!.request<{ id: string }>('headless:start', {
+            pluginId: 'codex', projectId: secondProject.id, cwd: secondProject.primaryFolder,
+            prompt: `OVERLAP ${right} P2_W${wave}`, role: 'bot', botConversationId: `p2-wave-${wave}`,
+          }),
+        ])
         return Promise.all([waitForJob(service!, leftStarted.id), waitForJob(service!, rightStarted.id)])
       }
       const jobs = [...await runWave('SLOW', 'FAST', 1), ...await runWave('FAST', 'SLOW', 2)]
@@ -545,13 +570,12 @@ describe('named Bot tasks through a restarted workbench process', () => {
       expect(new Set(jobs.map(({ botConversationId }) => botConversationId)).size).toBe(4)
       expect(new Set(jobs.map(({ resume }) => resume)).size).toBe(4)
 
-      const events = (await readFile(overlapFile, 'utf8')).trim().split(/\r?\n/).map(line => JSON.parse(line) as { phase: string; label: string; at: number })
+      for (const job of jobs) expect(job.status, job.error).toBe('idle')
       for (const wave of [1, 2]) {
-        const left = events.filter(({ label }) => label === `P1_W${wave}`)
-        const right = events.filter(({ label }) => label === `P2_W${wave}`)
-        expect(left).toHaveLength(2)
-        expect(right).toHaveLength(2)
-        expect(Math.max(left[0]!.at, right[0]!.at)).toBeLessThan(Math.min(left[1]!.at, right[1]!.at))
+        const time = async (project: number, phase: 'start' | 'end') =>
+          Number(await readFile(`${overlapFile}.P${project}_W${wave}.${phase}`, 'utf8'))
+        expect(Math.max(await time(1, 'start'), await time(2, 'start')))
+          .toBeLessThan(Math.min(await time(1, 'end'), await time(2, 'end')))
       }
       await service.close()
       service = start()

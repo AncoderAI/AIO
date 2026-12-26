@@ -7,11 +7,11 @@
 在使用方项目中安装本地包，路径按实际位置调整。
 
 ```sh
-npm install ./ancoder-aio-sdk-0.2.1.tgz
+npm install ./ancoder-aio-sdk-0.2.2.tgz
 npx aio --help
 ```
 
-也可以在 AIO 仓库根目录执行 `npm pack ./packages/aio-sdk` 生成上述文件。只需要命令行时，用 `npm install -g ./ancoder-aio-sdk-0.2.1.tgz` 后直接运行 `aio`。
+也可以在 AIO 仓库根目录执行 `npm pack ./packages/aio-sdk` 生成上述文件。只需要命令行时，用 `npm install -g ./ancoder-aio-sdk-0.2.2.tgz` 后直接运行 `aio`。
 
 ## 在普通终端配对
 
@@ -44,9 +44,13 @@ npx aio disconnect
 
 外部连接只能查询 Agent 和模型、列出和读取任务、启动、继续和等待任务。是否恢复已有任务由桌面端在配对时选择。SDK 对应方法为 `await aio.connect(code)`、`await aio.status()`、`await aio.disconnect()`。配对和状态返回 `{ connected, mode, expiresAt?, projectId? }`，不输出令牌。状态通过查询 Agent 验证连接。旧版桌面端可能省略项目 ID。
 
-每个 SDK 实例在显式配对或首次读取有效凭据时绑定连接。其他进程重新配对后，即使项目相同，原实例也会拒绝使用或撤销新凭据。需要切换时请显式调用 `connect` 或创建新实例。每次 CLI 调用都是新实例。脚本可用 `createAioClient({ expectedProjectId: 'my-project' })` 或 `aio task list --expected-project-id my-project` 限定项目。项目 ID 缺失或不匹配时会报错。配对时只能在兑换一次性码后检查项目，检查失败不会覆盖本地凭据。
+每个 SDK 实例在显式配对或首次读取有效凭据时绑定连接。其他进程重新配对后，即使项目相同，原实例也会拒绝使用或撤销新凭据。需要切换时请显式调用 `connect` 或创建新实例。每次 CLI 调用都是新实例。脚本可用 `createAioClient({ expectedProjectId: 'my-project' })` 或 `aio task list --expected-project-id my-project` 限定项目。配对时 SDK 会把预期项目 ID 发给桌面端，并再次检查返回值。指定项目后，ID 缺失或不匹配会报错并保留原凭据。
 
-`disconnect` 仅在桌面端确认撤销时返回 `remoteRevoked: true`。令牌过期、收到 HTTP 401、发现文件缺失或本机拒绝连接时，SDK 清理对应的本地凭据，断开操作返回 `remoteRevoked: false`。本地没有凭据时也返回 false。如需确认撤销，请在原项目的「CLI 访问」中撤销授权。其他服务错误会保留凭据供重试。
+从 0.2.2 开始，SDK 请求分阶段配对。待确认令牌在 2 分钟内仅可用于确认。SDK 先将其写入受保护的 `credentials-v1.json.pending`，再请求桌面端确认，成功后原子替换原凭据。写入失败或确认被拒绝时保留原凭据。若确认响应丢失，SDK 会重试一次；结果仍不明确时保留两个文件，下次读取会再次确认。可运行 `aio status` 恢复，无需重复提交一次性码。进程退出时系统会释放 SQLite 独占锁，请勿手动删除锁文件。
+
+旧版桌面端未返回 `pending` 时，配对立即生效，无法保证本地写入失败时回滚远端变更。新版桌面端允许旧客户端新建连接，转移历史任务时则要求升级到 0.2.2 或更高版本。
+
+`disconnect` 仅在桌面端确认撤销时返回 `remoteRevoked: true`。令牌过期、收到 HTTP 401、发现文件缺失、桌面端端口变化或本机拒绝连接时，SDK 清理对应的本地凭据，断开操作返回 `remoteRevoked: false`。本地没有凭据时也返回 false。如需确认撤销，请在原项目的「CLI 访问」中撤销授权。其他服务错误会保留凭据供重试。
 
 客户端只接受 `~/.aio/control-v1.json` 中的 `{"url":"http://127.0.0.1:端口"}`，不跟随重定向。令牌、项目 ID（如有）、到期时间和原始 URL 保存在独立的 `~/.aio/credentials-v1.json`，仅文件所有者可访问（Unix 0600，Windows 使用 ACL）。地址变化或凭据过期后请重新配对。请勿共享凭据或把它们放入发现文件。
 

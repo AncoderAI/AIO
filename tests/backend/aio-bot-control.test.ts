@@ -107,7 +107,13 @@ describe('BotControlService', () => {
       const continuation = namedTasks.continue.mock.calls[1][3]
       expect(continuation.admissionSignal.aborted).toBe(false)
       root.onSettled()
+      expect((await request(child, '/v1/tasks')).status).toBe(401)
+      expect(nested.admissionSignal.aborted).toBe(false)
       expect((await request(grandchild, '/v1/tasks')).status).toBe(200)
+      nested.onSettled()
+      expect((await request(grandchild, '/v1/tasks')).status).toBe(401)
+      expect(continuation.admissionSignal.aborted).toBe(false)
+      expect((await request(continuation.trustedEnvironment, '/v1/tasks')).status).toBe(200)
       const revoked = await request(env, '/v1/pair', { method: 'DELETE' })
       expect(revoked.status).toBe(200)
       expect(root.admissionSignal.aborted).toBe(true)
@@ -155,9 +161,12 @@ describe('BotControlService', () => {
     const login = async (ownerId?: string) => {
       const { code } = await service.issuePairingCode(dir, 'saved', ownerId)
       const { url } = JSON.parse(await readFile(discoveryFile, 'utf8'))
-      const response = await fetch(url + '/v1/pair', { method: 'POST', body: JSON.stringify({ code, ownerId: 'bot' }) })
-      const { token, expiresAt } = await response.json()
-      return { AIO_BOT_API_URL: url, AIO_BOT_CAPABILITY: token, expiresAt }
+      const response = await fetch(url + '/v1/pair', { method: 'POST', body: JSON.stringify({ code, staged: true, ownerId: 'bot' }) })
+      const { token, expiresAt, pending } = await response.json()
+      expect(pending).toBe(true)
+      const env = { AIO_BOT_API_URL: url, AIO_BOT_CAPABILITY: token, expiresAt }
+      expect((await request(env, '/v1/pair/confirm', { method: 'POST' })).status).toBe(200)
+      return env
     }
     try {
       const first = await login()
@@ -189,6 +198,78 @@ describe('BotControlService', () => {
       service.revokePairings('saved')
       expect(child.admissionSignal.aborted).toBe(true)
       expect((await request(child.trustedEnvironment, '/v1/tasks')).status).toBe(401)
+    } finally {
+      now.mockRestore()
+      await service.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the original owner until a current, persisted pairing is confirmed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aio-stage-'))
+    const discoveryFile = join(dir, 'control-v1.json')
+    const namedTasks = {
+      list: vi.fn().mockResolvedValue([{ task: 'demo', projectId: 'saved', cwd: dir }]),
+      start: vi.fn().mockResolvedValue({ task: 'demo' }), continue: vi.fn(), get: vi.fn(), wait: vi.fn(), close: vi.fn(),
+    }
+    const service = new BotControlService(undefined, { directory: dir, discoveryFile, createWorkspace: vi.fn(), namedTasks })
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+    try {
+      const first = await service.issuePairingCode(dir, 'saved')
+      const { url } = JSON.parse(await readFile(discoveryFile, 'utf8'))
+      const pair = (code: string, staged = true, expectedProjectId = 'saved') => fetch(url + '/v1/pair', {
+        method: 'POST', body: JSON.stringify({ code, staged, expectedProjectId }),
+      })
+      const env = (token: string) => ({ AIO_BOT_API_URL: url, AIO_BOT_CAPABILITY: token })
+      const confirm = (token: string) => request(env(token), '/v1/pair/confirm', { method: 'POST' })
+      const tasks = async (token: string) => (await request(env(token), '/v1/tasks')).status
+      const original = await (await pair(first.code, false)).json()
+      const post = { method: 'POST', body: JSON.stringify({ task: 'demo', agent: 'codex', prompt: 'hi' }) }
+      expect((await request(env(original.token), '/v1/tasks', post)).status).toBe(202)
+      const [owner, , , child] = namedTasks.start.mock.calls[0]
+      const issue = async () => (await service.issuePairingCode(dir, 'saved', owner)).code
+      const stage = async () => {
+        const result = await (await pair(await issue())).json()
+        expect(result).toMatchObject({ pending: true, projectId: 'saved', token: expect.any(String) })
+        return result.token
+      }
+      expect((await pair(await issue(), true, 'other')).status).toBe(409)
+      const legacy = await pair(await issue(), false)
+      expect(legacy.status).toBe(409)
+      expect((await legacy.json()).error).toMatch(/upgrade/i)
+
+      // A client that fails to save credentials never sends confirmation.
+      const abandoned = await stage()
+      expect(await tasks(abandoned)).toBe(401)
+      expect((await request(env(abandoned), '/v1/pair', { method: 'DELETE' })).status).toBe(401)
+      now.mockReturnValue(Date.now() + 120_000)
+      expect((await confirm(abandoned)).status).toBe(401)
+      const stale = await stage()
+      const replacement = await stage()
+      expect((await confirm(stale)).status).toBe(401)
+      expect(await tasks(original.token)).toBe(200)
+      expect(child.admissionSignal.aborted).toBe(false)
+      expect((await request(child.trustedEnvironment, '/v1/tasks', post)).status).toBe(202)
+      const queued = namedTasks.start.mock.calls[1][3]
+      child.onSettled()
+      expect((await request(child.trustedEnvironment, '/v1/tasks')).status).toBe(401)
+      expect(queued.admissionSignal.aborted).toBe(false)
+      for (const response of await Promise.all([confirm(replacement), confirm(replacement)])) {
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual({ confirmed: true })
+      }
+      expect(child.admissionSignal.aborted).toBe(true)
+      expect(queued.admissionSignal.aborted).toBe(true)
+      expect((await request(queued.trustedEnvironment, '/v1/tasks')).status).toBe(401)
+      expect(await tasks(original.token)).toBe(401)
+      expect((await confirm(original.token)).status).toBe(401)
+      expect(await tasks(replacement)).toBe(200)
+      const pending = await stage()
+      expect((await request(env(replacement), '/v1/pair', { method: 'DELETE' })).status).toBe(200)
+      expect((await confirm(pending)).status).toBe(401)
+      const revoked = await stage()
+      service.revokePairings('saved')
+      expect((await confirm(revoked)).status).toBe(401)
     } finally {
       now.mockRestore()
       await service.stop()

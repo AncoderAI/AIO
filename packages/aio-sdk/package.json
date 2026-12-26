@@ -1,6 +1,6 @@
 {
   "name": "@ancoder/aio-sdk",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Node.js SDK and aio CLI for AIO desktop and Bot sessions",
   "type": "module",
   "exports": {
