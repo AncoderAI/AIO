@@ -116,14 +116,13 @@ describe('prediction in focused composers', () => {
     expect(host.querySelector('.prediction-card')).toBeNull()
     expect(input().value).toBe('')
   })
-  it('discards failed, wrong-runtime and blurred turns without reappearing on focus', () => {
+  it('discards failed, wrong-runtime and edited turns without reappearing on focus', () => {
     setPredictionEnabled(true)
     ordinary()
-    for (const reason of ['error', 'wrong-runtime', 'blur', 'draft', 'switch']) {
+    for (const reason of ['error', 'wrong-runtime', 'draft', 'switch']) {
       act(() => {
         const { predictionId } = predictionCommand('runtime')
         const content = 'answer\n[AIO prediction ' + predictionId + '] {"type":"git"}'
-        if (reason === 'blur') { input().blur(); input().focus() }
         if (reason === 'draft') { type('修改'); type('') }
         if (reason === 'switch') { setPredictionEnabled(false); setPredictionEnabled(true) }
         observePrediction(reason === 'wrong-runtime' ? 'other' : 'runtime', {
@@ -145,7 +144,8 @@ describe('prediction in focused composers', () => {
       return { id: 'job', result: Promise.resolve(job), cancel: vi.fn() }
     })
     Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run, predictInput } } })
-    await act(async () => root.render(<HeadlessBotWorkspace projectId="p" cwd="/repo" choice="claude" role={role} onPredictionAction={action} />))
+    const render = (visible: boolean) => act(async () => root.render(<HeadlessBotWorkspace visible={visible} projectId="p" cwd="/repo" choice="claude" role={role} onPredictionAction={action} />))
+    await render(true)
     act(() => { input().focus() })
     type('任务')
     await act(async () => { input().closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
@@ -157,6 +157,13 @@ describe('prediction in focused composers', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(400) })
     expect(predictInput).toHaveBeenCalledWith('job', '请检查。', 3)
     expect(input().value).toBe('请检查。')
+    await render(false)
+    await render(true)
+    expect(key('Tab')).toBe(false)
+    act(() => input().focus())
+    expect(input().selectionStart).toBe(3)
+    expect(host.querySelector('.prediction-ghost')).toBeTruthy()
+    expect(predictInput).toHaveBeenCalledTimes(1)
     key('Tab')
     expect(input().value).toBe('请检查这次修改。')
     expect(input().selectionStart).toBe(7)

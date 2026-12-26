@@ -13,8 +13,8 @@ let input: HTMLTextAreaElement
 const action = vi.fn()
 const predictInput = vi.fn()
 const predictAfterAction = vi.fn()
-const render = (effort = 'medium') => act(async () => root.render(
-  <HeadlessBotWorkspace projectId="p" cwd="/repo" choice="codex" codexReasoningEffort={effort} onPredictionAction={action} />,
+const render = (effort = 'medium', visible = true) => act(async () => root.render(
+  <HeadlessBotWorkspace visible={visible} projectId="p" cwd="/repo" choice="codex" codexReasoningEffort={effort} onPredictionAction={action} />,
 ))
 
 beforeEach(() => {
@@ -71,6 +71,32 @@ async function start(overrides: Partial<HeadlessJob> = {}) {
   type('task')
   await act(async () => { input.form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
 }
+
+it('restores an in-flight draft completion once, without starting requests from an unfocused input', async () => {
+  setInputPredictionEnabled(true)
+  await start()
+  vi.useFakeTimers()
+  let resolve!: (text: string) => void
+  predictInput.mockReturnValueOnce(new Promise<string>((done) => { resolve = done }))
+  type('draft')
+  await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+  expect(predictInput).toHaveBeenCalledExactlyOnceWith('job', 'draft', 5)
+  await render('medium', false)
+  await act(async () => resolve(' suffix'))
+  await render()
+  input = host.querySelector('textarea')!
+  expect(document.activeElement).not.toBe(input)
+  await press()
+  expect(input.value).toBe('draft')
+  act(() => input.focus())
+  expect(host.querySelector('.prediction-ghost')?.textContent).toBe('draft suffix')
+  act(() => input.blur())
+  type('unfocused')
+  act(() => input.focus())
+  await act(async () => { await vi.advanceTimersByTimeAsync(450) })
+  expect(predictInput).toHaveBeenCalledTimes(1)
+  expect(host.querySelector('.prediction-ghost')).toBeNull()
+})
 
 it('chains one isolated request per successful Tab without draft permission', async () => {
   const file = { type: 'file', path: 'src/App.tsx' }

@@ -777,7 +777,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }, [predictionScope])
   const prediction = usePrediction({
     ref: draftRef, scope: predictionScope,
-    blocked: skillPicker.open || !visible || !canCompose || !available || Boolean(editing || scope?.images?.length),
+    visible, blocked: skillPicker.open || !canCompose || !available || Boolean(editing || scope?.images?.length),
     inputJob: !busy && scope?.job?.inputPredictionAvailable && issuedPrediction.current?.scope === predictionScope
       && issuedPrediction.current.id === scope.job.predictionId && issuedPrediction.current.verifiedJob === scope.job.id
       ? scope.job.id : undefined,

@@ -1772,6 +1772,36 @@ async function verifyPredictions(browser, catalog) {
       ['headless-7', { type: 'git' }],
     ])
     assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.jobSequence), 7)
+    // Finish with focus elsewhere. Restoring focus must not ask the Agent again.
+    await input.fill('Fixture streaming focus')
+    await input.press('Enter')
+    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.jobs['headless-8']?.status === 'running')
+    const other = page.locator('#workbench-files-button')
+    await other.focus()
+    await page.evaluate(() => {
+      const state = window.__AIO_PLUGIN_TEST__
+      const job = state.jobs['headless-8']
+      Object.assign(job, { status: 'completed', text: 'Background completion' })
+      for (const entry of state.listeners) entry.listener({ payload: { event: 'headless:event', payload: job } })
+    })
+    await page.getByText('Background completion', { exact: true }).first().waitFor({ timeout: 6000 })
+    assert(await other.evaluate((element) => document.activeElement === element))
+    const calls = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls.filter(({ channel }) =>
+      ['headless:start', 'headless:predict-input', 'headless:predict-after-action'].includes(channel)).length)
+    const beforeFocus = await calls()
+    await input.focus()
+    const restored = page.locator('.prediction-ghost:visible')
+    await restored.waitFor({ timeout: 4000 })
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await restored.waitFor({ timeout: 4000 })
+    assert.equal(await calls(), beforeFocus)
+    await input.press('Escape')
+    await other.focus()
+    await input.focus()
+    assert.equal(await restored.count(), 0)
+    assert.equal(await calls(), beforeFocus)
+    console.log('Background completion and focus recovery passed without duplicate requests')
     await page.evaluate(() => localStorage.setItem('aio.prediction.input', 'false'))
     await page.reload()
     await verifyPermissions(true, false)

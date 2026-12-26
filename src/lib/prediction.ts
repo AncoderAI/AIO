@@ -16,7 +16,7 @@ function read(name: string) {
 function set(name: string, value: boolean) {
   try {
     window.localStorage.setItem(name, String(value))
-    if (!value && name === key) current = undefined
+    if (!value && name === key) turns.clear()
     if (name === key) void syncPredictionEnabled()
     void syncInputPermission()
     window.dispatchEvent(new Event(changed))
@@ -90,7 +90,7 @@ function inputReady() {
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
     if (event.key === null || event.key === key) {
-      if (!readPredictionEnabled()) current = undefined
+      if (!readPredictionEnabled()) turns.clear()
       void syncPredictionEnabled()
     }
     if (event.key === null || event.key === key || event.key === draftKey) void syncInputPermission()
@@ -99,35 +99,66 @@ if (typeof window !== 'undefined') {
 
 export function useInputPredictionEnabled() { return useSyncExternalStore(subscribeInputPermission, inputReady, () => false) }
 
-type Turn = { runtimeId: string; id: string; answer?: Prediction; pendingEnds: number; ended?: boolean }
-let current: Turn | undefined
-const listeners = new Set<(turn: Turn, finished: boolean) => void>()
-export function subscribePrediction(listener: (turn: Turn, finished: boolean) => void) {
-  listeners.add(listener)
-  return () => { listeners.delete(listener) }
+type Turn = { session: string; scope?: string; runtimeId: string; id: string; answer?: Prediction; pendingEnds: number; ended?: boolean }
+// Events identify a runtime. A remounted Composer knows its session file before
+// runtime discovery finishes, so retain the latest turn for that session.
+const turns = new Map<string, Turn>()
+
+export function predictionSession(harness: string, cwd?: string, file?: string, runtime?: string) {
+  return JSON.stringify([harness, cwd, file, file ? undefined : runtime])
 }
 
-export function predictionCommand(runtimeId: string) {
-  if (!readPredictionEnabled()) { current = undefined; return {} }
-  const pendingEnds = current?.runtimeId === runtimeId ? current.pendingEnds + Number(!current.ended) : 0
-  current = { runtimeId, id: crypto.randomUUID(), pendingEnds }
-  for (const receive of listeners) receive(current, false)
-  return { predictionId: current.id }
+export function predictionScope(model: string, worktree: string | undefined, effort: string) {
+  return JSON.stringify([model, worktree, effort])
+}
+
+export function dismissPrediction(session: string) {
+  for (const turn of turns.values()) {
+    if (turn.session === session) turns.delete(turn.runtimeId)
+  }
+}
+
+const listeners = new Set<(turn: Turn) => void>()
+export function subscribePrediction(session: string, listener: (turn?: Turn) => void) {
+  const receive = (turn: Turn) => {
+    if (turn.session === session) listener(turns.get(turn.runtimeId))
+  }
+  listeners.add(receive)
+  listener(Array.from(turns.values()).find((turn) => turn.session === session))
+  return () => { listeners.delete(receive) }
+}
+
+export function predictionCommand(runtimeId: string, session = '', scope?: string) {
+  if (!readPredictionEnabled()) { turns.clear(); return {} }
+  const current = turns.get(runtimeId)
+  const pendingEnds = current?.session === session && !current.ended ? current.pendingEnds + 1 : 0
+  if (current && current.session !== session) {
+    turns.delete(runtimeId)
+    for (const receive of listeners) receive(current)
+  }
+  dismissPrediction(session)
+  const turn = { session, scope, runtimeId, id: crypto.randomUUID(), pendingEnds }
+  turns.set(runtimeId, turn)
+  for (const receive of listeners) receive(turn)
+  return { predictionId: turn.id }
 }
 
 export function observePrediction(runtimeId: string, event: Record<string, unknown>) {
-  const turn = current
-  if (!turn || turn.runtimeId !== runtimeId) return
-  if (['runtime_exit', 'error', 'transport_error', 'extension_error', 'abort'].includes(String(event.type))) {
-    current = undefined
+  const turn = turns.get(runtimeId)
+  if (!turn) return
+  if ((event.type === 'agent_start' && turn.ended) || ['runtime_exit', 'error', 'transport_error', 'extension_error', 'abort'].includes(String(event.type))) {
+    turns.delete(runtimeId)
+    for (const receive of listeners) receive(turn)
     return
   }
   if (event.type === 'auto_retry_start') {
     turn.answer = undefined
     turn.ended = false
+    for (const receive of listeners) receive(turn)
   }
+  if (turn.ended && turn.answer) return
   if (event.type !== 'agent_end' && event.type !== 'message_end') return
-  if (!readPredictionEnabled()) { current = undefined; return }
+  if (!readPredictionEnabled()) { turns.clear(); return }
   const message = event.type === 'agent_end' && Array.isArray(event.messages)
     ? event.messages.map(record).reverse().find((item) => item?.role === 'assistant')
     : record(event.message)
@@ -147,7 +178,7 @@ export function observePrediction(runtimeId: string, event: Record<string, unkno
   }
   if (event.type !== 'agent_end') return
   turn.ended = true
-  if (!turn.answer) return
-  current = undefined
-  if (!event.error && !event.aborted && turn.answer) for (const receive of listeners) receive(turn, true)
+  if (event.error || event.aborted) turns.delete(runtimeId)
+  else if (!turn.answer) return
+  for (const receive of listeners) receive(turn)
 }

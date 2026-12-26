@@ -4,7 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Composer } from '../../src/components/Composer'
-import { observePrediction, type Prediction, predictionCommand, setPredictionEnabled } from '../../src/lib/prediction'
+import { observePrediction, predictionSession, type Prediction, predictionCommand, setPredictionEnabled } from '../../src/lib/prediction'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -23,8 +23,13 @@ describe('Composer prediction interactions', () => {
     setPredictionEnabled(true)
     host = document.body.appendChild(document.createElement('div'))
     root = createRoot(host)
+    mount()
+    act(() => input.focus())
+  })
+
+  function mount(session?: string, loading = false, runtimeId?: string) {
     act(() => root.render(
-      <Composer busy={false} model="auto" effort="medium" modelsByProvider={new Map()}
+      <Composer key={session} predictionSessionId={session} predictionRuntimeId={runtimeId} loading={loading} busy={false} model="auto" effort="medium" modelsByProvider={new Map()}
         providers={[]} reasoningLevels={['medium']} fast={false} fastSupported={false} fastAvailable={false}
         imageInputSupported skills={[]} onModelChange={vi.fn()} onEffortChange={vi.fn()} onFastChange={vi.fn()}
         onSend={send} onStop={vi.fn()} onPredictionAction={action} />,
@@ -32,8 +37,7 @@ describe('Composer prediction interactions', () => {
     const textarea = host.querySelector('textarea')
     if (!textarea) throw new Error('Composer did not mount its textarea')
     input = textarea
-    act(() => input.focus())
-  })
+  }
 
   afterEach(() => {
     act(() => root.unmount())
@@ -42,9 +46,9 @@ describe('Composer prediction interactions', () => {
     window.localStorage.removeItem('aio.prediction.enabled')
   })
 
-  function begin(runtime = 'active') {
+  function begin(runtime = 'active', session?: string) {
     let id: string | undefined
-    act(() => { id = predictionCommand(runtime).predictionId })
+    act(() => { id = predictionCommand(runtime, session).predictionId })
     expect(id).toBeTruthy()
     return { runtime, id }
   }
@@ -70,6 +74,87 @@ describe('Composer prediction interactions', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
   }
+
+  it('routes simultaneous background turns to their original session across remounts', () => {
+    const a = predictionSession('pi', '/repo', 'a.jsonl')
+    const b = predictionSession('pi', '/repo', 'b.jsonl')
+    mount(a)
+    const first = begin('one', a)
+    mount(b)
+    const second = begin('two', b)
+    act(() => input.focus())
+    finish(first, { type: 'text', value: 'only A' })
+    expect(ghost()).toBeNull()
+    finish(second, { type: 'text', value: 'only B' })
+    expect(ghost()?.textContent).toBe('only B')
+    mount(a, true)
+    mount(a)
+    expect(document.activeElement).not.toBe(input)
+    expect(key('Tab')).toBe(false)
+    act(() => input.focus())
+    expect(ghost()?.textContent).toBe('only A')
+    expect(key('Tab')).toBe(true)
+    expect(input.value).toBe('only A')
+    mount(b)
+    act(() => input.focus())
+    expect(ghost()?.textContent).toBe('only B')
+    expect(key('Escape')).toBe(true)
+    for (const session of [a, b]) {
+      mount(session)
+      act(() => input.focus())
+      expect(ghost()).toBeNull()
+    }
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('leaves focus at the new destination when a send finishes', async () => {
+    let resolve!: () => void
+    send.mockReturnValueOnce(new Promise<void>((done) => { resolve = done }))
+    edit('send this')
+    await act(async () => { key('Enter') })
+    const other = host.appendChild(document.createElement('button'))
+    act(() => other.focus())
+    await act(async () => resolve())
+    expect(document.activeElement).toBe(other)
+  })
+
+  it('invalidates a cached turn if a different runtime takes over the same file', () => {
+    mount('one', false, 'old')
+    finish(begin('old', 'one'), { type: 'git' })
+    mount('one', false, 'new')
+    act(() => input.focus())
+    expect(card()).toBeNull()
+    mount('one', false, 'old')
+    expect(card()).toBeNull()
+  })
+
+  it('forgets closed background runtimes', () => {
+    mount('one')
+    finish(begin('r', 'one'), { type: 'git' })
+    mount('two')
+    act(() => observePrediction('r', { type: 'runtime_exit' }))
+    mount('one')
+    act(() => input.focus())
+    expect(card()).toBeNull()
+  })
+
+  it('suspends an action behind a modal and while the window is inactive', async () => {
+    const modal = document.createElement('div')
+    modal.setAttribute('aria-modal', 'true')
+    await act(async () => { document.body.append(modal) })
+    finish(begin(), { type: 'git' })
+    expect(card()).toBeNull()
+    expect(key('Tab')).toBe(false)
+    await act(async () => modal.remove())
+    expect(card()).toBeTruthy()
+    act(() => { window.dispatchEvent(new Event('blur')) })
+    expect(card()).toBeNull()
+    expect(key('Tab')).toBe(false)
+    expect(action).not.toHaveBeenCalled()
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    expect(key('Tab')).toBe(true)
+    expect(action).toHaveBeenCalledOnce()
+  })
 
   it('replaces a visible action on the next turn and sends only the explicitly edited draft on Enter', async () => {
     finish(begin(), { type: 'git' })
@@ -122,7 +207,7 @@ describe('Composer prediction interactions', () => {
     },
   )
 
-  it.each(['window', 'textarea'])('drops visible and pending suggestions across %s blur and refocus', (target) => {
+  it.each(['window', 'textarea'])('restores visible and pending suggestions across %s blur and refocus', (target) => {
     function refocus() {
       act(() => {
         if (target === 'window') {
@@ -137,13 +222,12 @@ describe('Composer prediction interactions', () => {
     finish(begin(), { type: 'text', value: 'Review' })
     expect(ghost()).toBeTruthy()
     refocus()
-    expect(ghost()).toBeNull()
-    expect(key('Tab')).toBe(false)
+    expect(ghost()?.textContent).toBe('Review')
     const pending = begin()
     refocus()
     finish(pending, { type: 'git' })
-    expect(card()).toBeNull()
-    expect(key('Tab')).toBe(false)
+    expect(card()).toBeTruthy()
+    expect(key('Escape')).toBe(true)
     expect(input.value).toBe('')
     expect(action).not.toHaveBeenCalled()
     expect(send).not.toHaveBeenCalled()
