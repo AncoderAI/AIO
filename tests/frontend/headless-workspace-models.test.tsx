@@ -257,6 +257,9 @@ describe('HeadlessWorkspaceTabs model controls', () => {
       pluginId: 'claude', botConversationId: projectBotConversationId('project'),
       prompt: expect.stringContaining('Continue on Claude'),
     }))
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).not.toHaveProperty('botHandoffFrom')
+    expect(run.mock.calls[1][0].prompt).not.toContain('[AIO Bot handoff]')
     expect(run.mock.lastCall?.[0].resume).toBeUndefined()
   })
 
