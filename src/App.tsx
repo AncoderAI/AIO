@@ -188,7 +188,10 @@ export default function App() {
   const [gitGraphOpen, setGitGraphOpen] = useState(false)
   const [gitGraphMounted, setGitGraphMounted] = useState(false)
   const gitGraphVisible = gitGraphOpen && view === 'session'
+  const historyOpenRequest = useRef(0)
+  const cancelHistoryOpen = useCallback(() => { historyOpenRequest.current++ }, [])
   const setView = useCallback((nextView: WorkspaceView) => {
+    historyOpenRequest.current++
     setPageHistory((history) => {
       if (nextView === 'session') return history.length ? [] : history
       const currentView = history.at(-1) ?? 'session'
@@ -1261,7 +1264,6 @@ export default function App() {
     || backgroundSidebarSessions[id]?.some((session) => session.status === 'running') === true)
   const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
   const [activeProjectBotOwnerId, setActiveProjectBotOwnerId] = useState<string>()
-  const historyOpenRequest = useRef(0)
   const openProjectBot = useStableCallback(async (project: ProjectRecord) => {
     const request = ++historyOpenRequest.current
     const generation = workspace.workspaceRef.current.generation
@@ -1403,28 +1405,35 @@ export default function App() {
     }
     const request = ++historyOpenRequest.current
     const generation = workspace.workspaceRef.current.generation
-    try {
-      const restored = await bridge.headless.readSession(project.id, summary.id)
-      if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
-      if (!restored) throw new Error(t('app.toast.referencedSessionUnavailable'))
-      const [worktrees, trash] = await Promise.all([
-        bridge.projects.listAgentWorktrees?.(project.primaryFolder, false) ?? [],
-        restored.cwd !== project.primaryFolder ? bridge.projects.listTrashedAgentWorktrees?.() ?? [] : [],
-      ])
-      if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
-      const { worktree, readOnly } = headlessHistoryWorktree(project, restored.cwd, worktrees, trash, platform)
-      const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
-      const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
-      // The tab scope is keyed by the same cwd the workbench renders with. Using
-      // the terminal workspace path here could restore a tab into a scope the
-      // user never sees, which made clicking a history tab look like a no-op.
-      const sourceCwd = inCurrentProject ? activeCwd ?? project.primaryFolder : project.primaryFolder
+    const isCurrent = () => historyOpenRequest.current === request && workspace.workspaceRef.current.generation === generation
+    const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
+    const sourceCwd = inCurrentProject ? activeCwd ?? project.primaryFolder : project.primaryFolder
+    const reveal = () => {
       if (!inCurrentProject) void selectProject(project)
-      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly)
       expandHeadlessPane()
       setGitGraphOpen(false)
       setView('session')
-    } catch (error) { if (historyOpenRequest.current === request) reportError(error) }
+    }
+    try {
+      // Worktree histories must recheck trash and release state before enabling input.
+      if (summary.cwd === project.primaryFolder && headlessTabsRef.current?.selectLoadedSession(summary, sourceCwd)) {
+        reveal()
+        return
+      }
+      const [restored, worktrees, knownTrash] = await Promise.all([
+        bridge.headless.readSession(project.id, summary.id),
+        bridge.projects.listAgentWorktrees?.(project.primaryFolder, false) ?? [],
+        summary.cwd !== project.primaryFolder ? bridge.projects.listTrashedAgentWorktrees?.() ?? [] : undefined,
+      ])
+      if (!isCurrent()) return
+      if (!restored) throw new Error(t('app.toast.referencedSessionUnavailable'))
+      const trash = knownTrash ?? (restored.cwd !== project.primaryFolder ? await bridge.projects.listTrashedAgentWorktrees?.() ?? [] : [])
+      if (!isCurrent()) return
+      const { worktree, readOnly } = headlessHistoryWorktree(project, restored.cwd, worktrees, trash, platform)
+      const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
+      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly)
+      reveal()
+    } catch (error) { if (isCurrent()) reportError(error) }
   })
   const worktreeProjectNames = useMemo(() => new Map([...projectLibrary, ...projects].map((project) => [project.id, project.name])), [projectLibrary, projects])
   const restoreWorktreeTab = useStableCallback(async (entry: AgentWorktreeTrashEntry) => {
@@ -1859,6 +1868,7 @@ export default function App() {
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   onActiveProjectBotChange={setActiveProjectBotOwnerId}
                   onTrashChange={refreshTrashedWorktrees}
+                  onNavigate={cancelHistoryOpen}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacyUpdatedAt={activeSession?.updatedAt}
                   legacyMessages={workspace.messages}

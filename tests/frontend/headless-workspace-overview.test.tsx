@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, createRef } from 'react'
+import { act, createRef, Profiler } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
@@ -287,6 +287,81 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     }])
 
     expect(container.querySelector('.headless-workspace-card__status')?.textContent).toBe('Ready to send')
+  })
+
+  it.each([false, true])('shows only the selected transcript on the first project commit with cards=%s', async (cardsLayout) => {
+    window.localStorage.clear()
+    const ref = createRef<HeadlessWorkspaceTabsHandle>()
+    const commits: (string | null | undefined)[] = []
+    const record = () => commits.push(container.querySelector('[data-headless-tab]:not([hidden])')?.textContent)
+    const show = (projectId: string) => root.render(
+      <Profiler id="tabs" onRender={record}>
+        <HeadlessWorkspaceTabs ref={ref} projectId={projectId} cwd={`/${projectId}`} cardsLayout={cardsLayout} legacy={() => null} />
+      </Profiler>,
+    )
+    const session = (projectId: string, id: string) => ({
+      projectId, id, cwd: `/${projectId}`, pluginId: 'omp' as const, title: id, updatedAt: '2026-12-10T13:00:00Z',
+      messages: [{ role: 'assistant' as const, text: `answer-${id}` }],
+    })
+    const a = session('a', 'first')
+    const b = session('b', 'second')
+    await act(async () => show('a'))
+    await act(async () => {
+      ref.current?.restoreSession(a, '/a', 'a', 'tree-a')
+      ref.current?.restoreSession(b, '/b', 'b', 'tree-b')
+    })
+    expect(ref.current?.selectLoadedSession({ ...b, projectId: 'a' }, '/a')).toBe(false)
+    for (const target of [b, a, b]) {
+      commits.length = 0
+      await act(async () => show(target.projectId))
+      expect(commits[0]).toContain(`answer-${target.id}`)
+    }
+    const later = session('b', 'later')
+    await act(async () => ref.current?.restoreSession(later, '/b', 'b', 'tree-b'))
+    expect(commits.at(-1)).toContain('answer-later')
+    await act(async () => {
+      expect(ref.current?.selectLoadedSession(a, '/a')).toBe(true)
+      expect(ref.current?.selectLoadedSession(b, '/b')).toBe(true)
+      show('b')
+    })
+    expect(commits.at(-1)).toContain('answer-second')
+    expect(container.querySelectorAll('[data-headless-tab]:not([hidden])')).toHaveLength(1)
+    if (!cardsLayout) {
+      const trashAgentWorktree = vi.fn()
+      Object.defineProperty(window, 'prime', { configurable: true, value: { projects: { trashAgentWorktree } } })
+      await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab.is-active .headless-workspace-tab__close')?.click())
+      expect(trashAgentWorktree).not.toHaveBeenCalled()
+      expect(commits.at(-1)).toContain('answer-later')
+    }
+  })
+
+  it('refreshes stale snapshots and keeps archived history out of writable fast selection', async () => {
+    window.localStorage.clear()
+    const ref = createRef<HeadlessWorkspaceTabsHandle>()
+    await act(async () => root.render(
+      <HeadlessWorkspaceTabs ref={ref} projectId="a" cwd="/a" legacy={() => null} />,
+    ))
+    const session = (revision: number) => ({
+      id: 'coding:one', projectId: 'a', cwd: '/a', pluginId: 'omp' as const, resume: 'one',
+      title: 'One', updatedAt: new Date(revision * 1000).toISOString(),
+      messages: [{ role: 'assistant' as const, text: 'revision-' + revision }],
+    })
+    const restore = (revision: number, readOnly = false) => act(async () =>
+      ref.current?.restoreSession(session(revision), '/a', 'a', undefined, readOnly))
+    const visible = () => container.querySelector('[data-headless-tab]:not([hidden])')
+    await restore(1)
+    expect(ref.current?.selectLoadedSession(session(2), '/a')).toBe(false)
+    await restore(2)
+    expect(visible()?.textContent).toContain('revision-2')
+    expect(visible()?.textContent).not.toContain('revision-1')
+    await restore(3, true)
+    expect(ref.current?.selectLoadedSession(session(3), '/a')).toBe(false)
+    await restore(4, true)
+    expect(visible()?.textContent).toContain('revision-4')
+    expect(visible()?.querySelector('textarea')).toBeNull()
+    await restore(5)
+    expect(visible()?.textContent).toContain('revision-5')
+    expect(container.querySelectorAll('[data-headless-tab="history-coding:one"]')).toHaveLength(1)
   })
 
   it.each([false, true])('shares sidebar history across project switches with cards=%s', async (cardsLayout) => {

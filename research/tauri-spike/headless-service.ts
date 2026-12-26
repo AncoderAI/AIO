@@ -22,6 +22,7 @@ const FOLLOW_UP_INBOX_TIMEOUT_MS = 5_000
 // also carry up to 200 bounded activities, so the text cannot consume the
 // entire transport budget by itself.
 const MAX_TEXT_BYTES = 4 * 1024 * 1024
+const CODING_SNAPSHOT_INTERVAL_MS = 80
 const MAX_HEADLESS_IMAGE_BYTES = 1_350_000
 
 export type HeadlessTextUpdate = { kind: 'append' | 'complete'; text: string }
@@ -98,8 +99,11 @@ function maxActiveJobs(value: HeadlessServiceDependencies['maxActiveJobs']): num
 }
 
 function liveTextTail(text: string): { text: string; removedChars: number } {
+  // UTF-8 needs at most three bytes per UTF-16 code unit, including lone surrogates.
+  if (text.length * 3 <= MAX_TEXT_BYTES || Buffer.byteLength(text) <= MAX_TEXT_BYTES) {
+    return { text, removedChars: 0 }
+  }
   const encoded = Buffer.from(text)
-  if (encoded.byteLength <= MAX_TEXT_BYTES) return { text, removedChars: 0 }
   let start = encoded.byteLength - MAX_TEXT_BYTES
   while (start < encoded.byteLength && (encoded[start] & 0xc0) === 0x80) start++
   const tail = encoded.subarray(start).toString('utf8')
@@ -150,6 +154,7 @@ export class HeadlessService {
   private readonly jobs = new Map<string, HeadlessJob>()
   private readonly active = new Map<string, ActiveJob>()
   private readonly codingJobs = new Map<string, string>()
+  private readonly pendingSnapshots = new Map<string, NodeJS.Timeout>()
   private readonly ompJobs = new Map<string, string>()
   private readonly activeResumes = new Map<string, string>()
   private readonly resumeKeys = new Map<string, string>()
@@ -495,6 +500,8 @@ export class HeadlessService {
     if (!jobId) return
     const job = this.jobs.get(jobId)
     if (!job || job.pluginId !== session.provider) return
+    // A session snapshot can replace partial text and activities, even on cancellation.
+    if (this.pendingSnapshots.has(job.id)) this.publish(job)
     const active = this.active.get(job.id)
     const assistant = [...session.messages].reverse().find((message) => message.role === 'assistant')
     job.activities = assistant?.activities
@@ -520,8 +527,10 @@ export class HeadlessService {
     const job = this.jobs.get(jobId)
     if (!job || job.pluginId !== delta.provider || job.status !== 'running') return
     if (delta.offset < (job.textStartOffset ?? 0) + job.text.length) return
+    const firstOutput = !job.text
     this.appendText(job, delta.chunk)
-    this.publish(job)
+    if (firstOutput) this.publish(job)
+    else this.scheduleCodingSnapshot(job)
   }
 
   onCodingActivity(delta: CodingActivityDelta): void {
@@ -533,7 +542,8 @@ export class HeadlessService {
     for (const update of delta.updates) activities = applyCodingActivityUpdate(activities, update)
     if (activities === job.activities) return
     job.activities = activities
-    this.publish(job)
+    if (delta.updates.some((update) => update.type === 'upsert')) this.publish(job)
+    else this.scheduleCodingSnapshot(job)
   }
 
   onPluginTextUpdate(runtimeId: string, update: HeadlessOmpUpdate): void {
@@ -644,7 +654,20 @@ export class HeadlessService {
     this.resumeKeys.delete(jobId)
   }
 
+  // Apply every delta synchronously. Only defer copying and sending the cumulative snapshot.
+  private scheduleCodingSnapshot(job: HeadlessJob): void {
+    if (this.pendingSnapshots.has(job.id)) return
+    const timer = setTimeout(() => this.publish(job), CODING_SNAPSHOT_INTERVAL_MS)
+    timer.unref()
+    this.pendingSnapshots.set(job.id, timer)
+  }
+
   private publish(job: HeadlessJob): void {
+    const pending = this.pendingSnapshots.get(job.id)
+    if (pending) {
+      clearTimeout(pending)
+      this.pendingSnapshots.delete(job.id)
+    }
     if (job.status !== 'running') job.completedAt ??= Date.now()
     this.dependencies.publish(snapshot(job))
   }

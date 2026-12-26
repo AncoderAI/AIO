@@ -106,6 +106,55 @@ describe('headless coding CLI service', () => {
     service.onCodingSession({ ...runningSession('session-codex'), provider: 'codex', status: 'idle' })
   })
 
+  it('batches concurrent Codex output per job while keeping reads and terminal events current', async () => {
+    vi.useFakeTimers()
+    try {
+      const events: HeadlessJob[] = []
+      const service = new HeadlessService({
+        authorize: async (_, cwd) => cwd,
+        requireReady: async () => '/bin/codex',
+        startCoding: async (_, cwd) => ({ ...runningSession(cwd.slice(1)), provider: 'codex', cwd }),
+        cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(),
+        publish: (job) => events.push(job),
+      })
+      const jobs = await Promise.all(['one', 'two'].map((projectId) =>
+        service.start({ pluginId: 'codex', projectId, cwd: `/${projectId}`, prompt: 'task' })))
+      events.length = 0
+      for (let offset = 0; offset < 20; offset++) {
+        for (const id of ['one', 'two']) {
+          const base = { id, provider: 'codex' as const, cwd: `/${id}`, messageIndex: 1 }
+          service.onCodingDelta({ ...base, revision: 2 + offset * 2, offset, chunk: id[0] })
+          service.onCodingActivity({ ...base, revision: 3 + offset * 2,
+            updates: [{ type: 'reasoning-delta', id: 'reason', delta: String(offset) }] })
+        }
+      }
+      expect(events.map((event) => event.text)).toEqual(['o', 't'])
+      expect(service.get(jobs[0].id).text).toBe('o'.repeat(20))
+      vi.advanceTimersByTime(100)
+      expect(events).toHaveLength(4)
+      for (const [index, job] of jobs.entries()) {
+        expect(events[index + 2]).toMatchObject({
+          id: job.id, text: (index ? 't' : 'o').repeat(20),
+          activities: [{ text: '012345678910111213141516171819' }],
+        })
+      }
+      service.onCodingDelta({ id: 'one', provider: 'codex', cwd: '/one', revision: 42,
+        messageIndex: 1, offset: 20, chunk: '!' })
+      service.onCodingActivity({ id: 'two', provider: 'codex', cwd: '/two', revision: 42,
+        messageIndex: 1, updates: [{ type: 'upsert', activity: {
+          id: 'reason', kind: 'reasoning', text: 'done', status: 'completed',
+        } }] })
+      expect(events.at(-1)).toMatchObject({ id: jobs[1].id, activities: [{ status: 'completed' }] })
+      service.onCodingSession({ ...runningSession('one'), provider: 'codex', status: 'cancelled', revision: 43 })
+      expect(events.at(-2)).toMatchObject({ status: 'running', text: `${'o'.repeat(20)}!` })
+      expect(events.at(-1)).toMatchObject({ id: jobs[0].id, status: 'cancelled' })
+      vi.advanceTimersByTime(500)
+      expect(events).toHaveLength(7)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('reserves capacity atomically across concurrent asynchronous starts', async () => {
     let releaseAuthorization!: () => void
     const authorization = new Promise<void>((resolve) => { releaseAuthorization = resolve })
@@ -595,6 +644,14 @@ describe('headless coding CLI service', () => {
       text: `${'a'.repeat(4 * 1024 * 1024 - 'latest'.length)}latest`,
       textStartOffset: 'latest'.length,
     })
+    const unicode = '界'.repeat(Math.floor(first.length / 3))
+    service.onCodingSession({ ...runningSession(), revision: 4, messages: [{ role: 'assistant', text: unicode }] })
+    expect(service.get(job.id).text).toBe(unicode)
+    service.onCodingDelta({
+      id: 'coding-session', provider: 'claude', cwd: '/project', revision: 5,
+      messageIndex: 0, offset: unicode.length, chunk: 'ab',
+    })
+    expect(service.get(job.id)).toMatchObject({ text: `${unicode.slice(1)}ab`, textStartOffset: 1 })
   })
 
   it('validates image payloads and forwards them to the selected coding provider', async () => {

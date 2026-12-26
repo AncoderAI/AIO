@@ -494,22 +494,32 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   )
   runningChangeRef.current = onRunningChange
   const scope = key ? scopes[key] ?? { draft: '', messages: [] } : undefined
-  const restoredSessionId = useRef<string | undefined>(undefined)
-  // `scopes` is initialized once on mount, so a transcript that arrives later
-  // for a restored tab must be applied explicitly. Never replace live output.
-  useEffect(() => {
-    if (!key || !initialSession || (!projectBot && !initialSession.messages.length) || restoredSessionId.current === initialSession.id) return
+  // Refresh only an untouched history snapshot. A live turn or paging replaces
+  // the message array and takes ownership of the visible transcript.
+  const restoredSnapshot = useRef(key && initialSession
+    ? { key, session: initialSession, messages: scopes[key]?.messages }
+    : undefined)
+  useLayoutEffect(() => {
+    if (!key || !initialSession) return
+    const previous = restoredSnapshot.current
+    const sameHistory = previous?.key === key && previous.session.id === initialSession.id
+    const receivedFirstPage = sameHistory && !previous.session.messages.length && initialSession.messages.length > 0
+    if (sameHistory && !receivedFirstPage && previous.session.updatedAt === initialSession.updatedAt
+      && previous.session.resume === initialSession.resume) return
+    if (!projectBot && !initialSession.messages.length && !sameHistory) return
     const live = scopes[key]
-    if (live && (live.messages.length > 0 || live.job?.status === 'running' || live.processing)) return
-    restoredSessionId.current = initialSession.id
+    if (live && (live.job?.status === 'running' || live.processing
+      || (live.messages.length && (!sameHistory || live.messages !== previous.messages)))) return
+    const messages = restoredMessages(initialSession.messages)
+    restoredSnapshot.current = { key, session: initialSession, messages }
     setScopes((current) => {
       const existing = current[key]
-      if (existing && (existing.messages.length > 0 || existing.job?.status === 'running' || existing.processing)) return current
+      if (existing?.messages !== live?.messages || existing?.job?.status === 'running' || existing?.processing) return current
       return {
         ...current,
         [key]: {
           ...(existing ?? { draft: '' }),
-          messages: restoredMessages(initialSession.messages),
+          messages,
           resume: projectBot ? historyResume : initialSession.resume ?? existing?.resume,
           botConversationId: initialSession.botConversationId ?? existing?.botConversationId,
           olderCursor: initialSession.olderCursor,
