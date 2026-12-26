@@ -221,7 +221,11 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       const foreignId = /FOREIGN_ID=(coding:[\w-]+)/.exec(prompt)?.[1]
       if (foreignId) reports.push(JSON.parse(await runCli(['project-read', '--id', foreignId, '--json'])))
       const restricted = await runCli(['task-list', '--json']).then(() => false, (error) => String(error).includes('Project Bot token can only query'))
-      text = JSON.stringify({ reports, restricted })
+      const denied = await runCli(['project-send', '--id', foreignId, 'must fail']).then(() => false, () => true)
+      const sent = await runCli(['project-send', '--id', ordinary.id, 'PROJECT DELIVERY', '--json'])
+      text = JSON.stringify({ reports, restricted, denied, sent: JSON.parse(sent) })
+    } else if (prompt.includes('PROJECT DELIVERY')) {
+      text = resumed ? 'ORIGINAL BOT RECEIVED' : 'WRONG SESSION'
     } else if (prompt.includes('CHECK ORDINARY ISOLATION')) {
       text = await runCli(['project-status', '--json']).then(() => 'UNEXPECTED PROJECT ACCESS', (error) => String(error))
     } else if (prompt.includes('OVERLAP ')) {
@@ -263,7 +267,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 `
 
 describe('named Bot tasks through a restarted workbench process', () => {
-  it('keeps one scoped Project Bot identity and protects its read-only CLI across restart', async () => {
+  it('keeps one scoped Project Bot identity and resumes only another in-project Bot through its CLI across restart', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-project-bot-process-'))
     const profile = join(root, 'profile')
     await mkdir(profile)
@@ -286,7 +290,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
       }
       const ordinaryStart = await service.request<{ id: string }>('headless:start', ordinary)
       const ordinaryResult = await waitForJob(service, ordinaryStart.id)
-      expect(ordinaryResult.text).toContain('require a read-only Project Bot token')
+      expect(ordinaryResult.text).toContain('require a Project Bot token')
       const unrelatedStart = await service.request<{ id: string }>('headless:start', {
         ...ordinary, projectId: unrelated.id, cwd: unrelated.primaryFolder, prompt: 'UNRELATED WORKSPACE',
       })
@@ -322,6 +326,12 @@ describe('named Bot tasks through a restarted workbench process', () => {
         ],
       })
       expect(result.text).not.toContain('UNRELATED WORKSPACE')
+      const { denied, sent } = JSON.parse(result.text)
+      expect(denied).toBe(true)
+      expect(sent.id).toMatch(/^job:/)
+      expect(await waitForJob(service, sent.id.slice(4))).toMatchObject({
+        resume: ordinaryResult.resume, botConversationId: ordinaryResult.botConversationId, text: 'ORIGINAL BOT RECEIVED',
+      })
       await service.close()
       service = start()
       await expect(service.request('headless:start', { ...ordinary, role: undefined, resume: result.resume })).rejects.toThrow(/requires its authorized identity/)

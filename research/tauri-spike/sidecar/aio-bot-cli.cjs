@@ -780,6 +780,7 @@ var init_coding = __esm({
         const delta = message.type === "stream_event" && message.event?.type === "content_block_delta" && message.event.delta?.type === "text_delta" ? message.event.delta.text : void 0;
         if (typeof delta === "string") active.output.delta(delta);
         if (message.type === "assistant") {
+          if (typeof message.message?.model === "string") active.actualModel = message.message.model;
           active.output.snapshot(typeof message.uuid === "string" ? message.uuid : void 0, textBlocks(message));
         }
         if (message.type === "assistant" || message.type === "user") {
@@ -856,7 +857,7 @@ var init_coding = __esm({
         const detail = active.resultError || boundedError(active.resultText ?? "") || boundedError(this.stderrTail.toString("utf8"));
         if (active.resultFailed) active.reject(new Error("Claude Code turn failed: " + (detail || "unknown error")));
         else if (!this._sessionId) active.reject(new Error("Claude Code returned no session ID"));
-        else active.resolve({ nativeId: this._sessionId, text, finalText: active.resultText ?? "" });
+        else active.resolve({ nativeId: this._sessionId, text, finalText: active.resultText ?? "", ...active.actualModel ? { actualModel: active.actualModel } : {} });
       }
       rejectCurrent(error) {
         const active = this.current;
@@ -1258,6 +1259,7 @@ var init_coding2 = __esm({
       commandOutput = /* @__PURE__ */ new Map();
       earlyCompletions = /* @__PURE__ */ new Map();
       threadId;
+      actualModel;
       turnId;
       phase = "initialize";
       turnCompletion;
@@ -1341,6 +1343,7 @@ var init_coding2 = __esm({
           throw new CodexAdapterError("protocol", "Codex resumed a different thread");
         }
         this.threadId = threadId;
+        this.actualModel = readString(result, ["model"]);
         turn.onNativeSession?.(threadId);
         return threadId;
       }
@@ -1359,6 +1362,7 @@ var init_coding2 = __esm({
         if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
         if (this.terminalError) throw this.terminalError;
         this.activeTurn = turn;
+        if (turn.model) this.actualModel = turn.model;
         this.deliveredText = "";
         this.finalText = void 0;
         this.hasMessagePhases = false;
@@ -1536,6 +1540,7 @@ var init_coding2 = __esm({
         }
         if (!message.method) return;
         const params = message.params;
+        if (message.method === "model/rerouted" && params?.threadId === this.threadId) this.actualModel = void 0;
         if (message.method === "error") {
           if (params?.threadId && params.threadId !== this.threadId || this.turnId && params?.turnId && params.turnId !== this.turnId) return;
           if (params?.willRetry === true) {
@@ -1676,7 +1681,7 @@ var init_coding2 = __esm({
           completion.reject(new CodexAdapterError("protocol", "Codex completed without a thread id"));
         } else {
           const finalText = this.finalText ?? (this.hasMessagePhases ? "" : [...this.itemText.values()].at(-1) ?? "");
-          completion.resolve({ nativeId: this.threadId, text, finalText });
+          completion.resolve({ nativeId: this.threadId, text, finalText, ...this.actualModel ? { actualModel: this.actualModel } : {} });
         }
       }
       denyServerRequest(message) {
@@ -2023,6 +2028,9 @@ var PROJECT_BOT_COMMANDS = [
 function isProjectBotCommand(value) {
   return PROJECT_BOT_COMMANDS.some((command) => command === value);
 }
+function isProjectSessionId(id) {
+  return typeof id === "string" && /^(coding|omp):[A-Za-z0-9_.:@-]{1,129}$/.test(id);
+}
 function projectBotQuery(command, params) {
   const id = params.get("id") ?? void 0;
   const before = params.get("before") ?? void 0;
@@ -2066,6 +2074,7 @@ Usage:
   aio-bot project-status [--json]
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
   aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
+  aio-bot project-send --id <session-id> <prompt>|--stdin [--json]
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
@@ -2097,6 +2106,13 @@ function parseBotCliArgs(argv) {
   if (json) values.splice(jsonIndex, 1);
   if (values.includes("--help") || values.includes("-h") || values.length === 0) return { help: true };
   const command = values.shift();
+  if (command === "project-send") {
+    const [flag, id, prompt] = values;
+    if (values.length !== 3 || flag !== "--id" || !isProjectSessionId(id) || !prompt.trim() || prompt.startsWith("--") && prompt !== "--stdin") {
+      fail("project-send requires --id <session-id> and a prompt or --stdin");
+    }
+    return { command, args: prompt === "--stdin" ? { id, stdin: true } : { id, prompt }, json };
+  }
   if (isProjectBotCommand(command)) {
     const params = new URLSearchParams();
     for (let index = 0; index < values.length; index += 2) {
@@ -2245,6 +2261,9 @@ function parseBotCliArgs(argv) {
   fail(`Unknown command: ${command}`);
 }
 async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
+  if (parsed.command === "project-send") {
+    return request(baseUrl, token, "/v1/project-send", "POST", parsed.args, 0);
+  }
   if (isProjectBotCommand(parsed.command)) {
     return request(baseUrl, token, `/v1/${parsed.command}?${parsed.args.query}`, "GET", void 0, timeoutMs);
   }
@@ -2539,7 +2558,7 @@ async function runBotCli(argv, env, stdin = process.stdin) {
         fail("task-plan stdin must contain a JSON object with a tasks array");
       }
       parsed.args.tasks = plan.tasks;
-    } else if (parsed.command === "task-start" || parsed.command === "task-continue") parsed.args.prompt = value;
+    } else if (parsed.command === "task-start" || parsed.command === "task-continue" || parsed.command === "project-send") parsed.args.prompt = value;
     else {
       if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_REPORT_BODY_BYTES) {
         fail("Report summary exceeds the request limit after JSON encoding");

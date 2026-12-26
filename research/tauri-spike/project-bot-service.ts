@@ -80,7 +80,7 @@ export async function validateProjectBotScope(context: ProjectGrant, projectId: 
   return allWorktrees
 }
 
-async function projectBotScope(context: ProjectBotDependencies, projectId: string, cwd: string, command: ProjectBotCommand, id?: string) {
+async function projectBotScope(context: Pick<ProjectBotDependencies, 'store' | 'agentWorktrees' | 'headless'>, projectId: string, cwd: string, command: ProjectBotCommand, id?: string) {
   const allWorktrees = await validateProjectBotScope(context, projectId, cwd, projectBotConversationId(projectId))
   const managed = new Map(allWorktrees.map((item) => [item.projectId, item]))
   const projects = context.store.getProjects().filter((item) => item.harness === 'omp')
@@ -150,6 +150,31 @@ async function projectBotScope(context: ProjectBotDependencies, projectId: strin
 
 function compactProjectSession({ id, cwd, pluginId, role, title, updatedAt }: HeadlessSessionSummary) {
   return { id, cwd: cwd.slice(0, 512), agent: pluginId, role, title: title.slice(0, 160), updatedAt }
+}
+
+export async function projectBotTarget(
+  context: Pick<ProjectBotDependencies, 'store' | 'agentWorktrees' | 'headless' | 'readSession'>,
+  index: Pick<BotConversationIndex, 'findNative'>,
+  { projectId, cwd }: { projectId: string; cwd: string },
+  id: string,
+  prompt: string,
+): Promise<HeadlessStartOptions> {
+  const scope = await projectBotScope(context, projectId, cwd, 'project-read', id)
+  const session = await context.readSession(scope, id, undefined, 1)
+  const unavailable = new TypeError('Target must be another existing Bot in this project')
+  if (!session || session.id !== id || session.role !== 'bot' || !session.resume) throw unavailable
+  const { pluginId, resume } = session
+  const binding = await index.findNative(pluginId, resume)
+  if (!binding || binding.conversationId.startsWith(PROJECT_BOT_PREFIX)
+    || session.botConversationId !== binding.conversationId || relative(binding.cwd, session.cwd) !== ''
+    || !await scope.ownsCwd(binding.cwd, binding.projectId)) throw unavailable
+  const tree = scope.worktrees.find((item) => item.projectId === binding.projectId)
+  if (binding.projectId !== projectId && (!tree || tree.trash || tree.disposeRequestedAt
+    || relative(tree.cwd, binding.cwd) !== '')) throw unavailable
+  return {
+    projectId: binding.projectId, cwd: binding.cwd, pluginId, resume, role: 'bot',
+    botConversationId: binding.conversationId, prompt, ...(tree ? { worktreeId: tree.id } : {}),
+  }
 }
 
 export async function readProjectBot(
