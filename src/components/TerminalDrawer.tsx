@@ -1,7 +1,8 @@
 import { ChevronDown, ClipboardPaste, Copy, Maximize2, Minimize2, Plus, Terminal as TerminalIcon, Trash2, X } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Terminal, type ITheme } from '@xterm/xterm'
+import type { ITheme, Terminal } from '@xterm/xterm'
+import { WorkbenchTerminal } from '@/lib/workbench-terminal'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { readClipboardText, writeClipboardText } from '@/lib/clipboard'
@@ -350,7 +351,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     const container = containerRef.current
     if (!container) return
     const generation = ++mountGeneration.current
-    const terminal = new Terminal({
+    const terminal = new WorkbenchTerminal({
       cursorBlink: true,
       cursorStyle: 'bar',
       // Include a CJK face. The IME composition view copies this family; a Latin-only
