@@ -266,6 +266,18 @@ describe('CodingCliPanel', () => {
     } } }))
     expect(container.textContent).not.toContain('old answer')
     expect(container.textContent).toContain('latest answer updated')
+
+    const base = { id: tail.id, provider: tail.provider, cwd: tail.cwd, messageIndex: 1 }
+    await act(async () => eventHandler?.({ payload: { event: 'coding:batch', payload: [
+      { event: 'coding:delta', payload: { ...base, revision: 4, offset: 21, chunk: ' twice' } },
+      { event: 'coding:activity', payload: { ...base, revision: 5, updates: [
+        { type: 'upsert', activity: { id: 'tool', kind: 'command', command: 'git status', output: '', status: 'running' } },
+      ] } },
+      { event: 'coding:delta', payload: { ...base, revision: 5, offset: 27, chunk: ' stale' } },
+      { event: 'coding:delta', payload: { ...base, revision: 6, offset: 27, chunk: ' more' } },
+    ] } }))
+    expect(container.textContent).toContain('latest answer updated twice more')
+    expect(container.textContent).not.toContain('stale')
   })
 
   it('shows enabled plugins, marks unavailable executables, and supports an empty registry', async () => {

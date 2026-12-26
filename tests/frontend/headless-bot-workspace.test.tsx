@@ -753,6 +753,98 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelectorAll('.headless-bot-dispatch')).toHaveLength(2)
   })
 
+  const pagedSession: HeadlessSession = {
+    id: 'history', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+    updatedAt: '2026-12-08T00:00:00Z', resume: 'history', olderCursor: 'same',
+    messages: [{ role: 'user', text: 'old tail' }],
+  }
+  const refreshedSession: HeadlessSession = {
+    ...pagedSession, updatedAt: '2026-12-08T00:01:00Z',
+    messages: [{ role: 'user', text: 'new tail' }],
+  }
+  const renderHistory = (session: HeadlessSession) => render('project-a', '/repo', 'conversation-1', session)
+  const earlierButton = () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__message-content > button')!
+
+  it('refreshes paged history and reloads the page containing the reading anchor', async () => {
+    role = 'ordinary'
+    const readSession = vi.fn(async () => ({
+      ...pagedSession, olderCursor: undefined, messages: [{ role: 'user', text: 'reading here' }],
+    }))
+    Object.assign(window.prime!.headless!, { readSession })
+    await renderHistory(pagedSession)
+    await act(async () => earlierButton().click())
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    Object.defineProperty(transcript, 'scrollHeight', { value: 1000 })
+    Object.defineProperty(transcript.querySelector('.headless-bot-message')!, 'offsetHeight', { value: 100 })
+    transcript.scrollTop = 25
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    transcript.scrollTop = 0
+    await renderHistory(refreshedSession)
+    expect(container.textContent).toContain('new tail')
+    expect(container.textContent).not.toContain('old tail')
+    expect(container.textContent).toContain('reading here')
+    expect(readSession).toHaveBeenCalledTimes(2)
+    expect(transcript.scrollTop).toBe(25)
+  })
+
+  it.each(['success', 'failure'])('reuses the cursor immediately and ignores stale page %s', async (outcome) => {
+    const stale = deferred<HeadlessSession>()
+    const fresh = deferred<HeadlessSession>()
+    const oldRequest = stale.promise.then((page) => {
+      if (outcome === 'failure') throw new Error('obsolete page error')
+      return page
+    })
+    const readSession = vi.fn().mockReturnValueOnce(oldRequest).mockReturnValueOnce(fresh.promise)
+    Object.assign(window.prime!.headless!, { readSession })
+    await renderHistory(pagedSession)
+    await act(async () => earlierButton().click())
+    await renderHistory(refreshedSession)
+    expect(earlierButton().disabled).toBe(false)
+    await act(async () => earlierButton().click())
+    expect(readSession).toHaveBeenCalledTimes(2)
+    await act(async () => stale.resolve({ ...pagedSession, olderCursor: undefined }))
+    expect(earlierButton().disabled).toBe(true)
+    expect(container.textContent).not.toContain('obsolete page error')
+    expect(container.textContent).not.toContain('old tail')
+    await act(async () => fresh.resolve({
+      ...refreshedSession, olderCursor: undefined, messages: [{ role: 'user', text: 'fresh page' }],
+    }))
+    expect(container.textContent).toContain('fresh page')
+  })
+
+  it('keeps a local turn through paging and a later history refresh', async () => {
+    Object.assign(window.prime!.headless!, { readSession: async () => ({ ...pagedSession, olderCursor: undefined }) })
+    await renderHistory(pagedSession)
+    await typeAndSend('local input')
+    await act(async () => earlierButton().click())
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'local reply',
+    }))
+    await renderHistory(refreshedSession)
+    expect(container.textContent).toContain('local input')
+    expect(container.textContent).toContain('local reply')
+  })
+
+  it('shares hidden project polling and immediately queries a newly visible workspace', async () => {
+    vi.useFakeTimers()
+    const active = vi.fn(async (): Promise<HeadlessActiveTurn[]> => { throw new Error('retry') })
+    Object.assign(window.prime!.headless!, { active })
+    const tabs = async (visible: boolean) => act(async () => root.render(
+      <I18nProvider preference="en">
+        {['a', 'b', 'c'].map((id) => <HeadlessBotWorkspace key={id} tabId={id} projectId="project-a"
+          cwd="/repo" choice="claude" role={role} visible={visible && id === 'a'} botConversationId={id} />)}
+      </I18nProvider>,
+    ))
+    await tabs(false)
+    expect(active).toHaveBeenCalledTimes(1)
+    await act(async () => vi.advanceTimersByTimeAsync(2000))
+    expect(active).toHaveBeenCalledTimes(2)
+    await tabs(true)
+    expect(active).toHaveBeenCalledTimes(3)
+    await act(async () => vi.advanceTimersByTimeAsync(2000))
+    expect(active).toHaveBeenCalledTimes(5)
+  })
+
   it('loads an earlier bounded history page through the desktop bridge', async () => {
     const readSession = vi.fn(async () => ({
       id: 'coding:session-1', projectId: 'project-a', cwd: '/repo', pluginId: 'claude' as const,

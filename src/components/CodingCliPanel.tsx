@@ -273,7 +273,7 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, skil
     if (!enabled || !tauri) return
     let disposed = false
     let unlisten: (() => void) | undefined
-    void tauri.event.listen<DesktopEvent>('coding-event', ({ payload }) => {
+    const receive = (payload: DesktopEvent) => {
       if (disposed) return
       if (payload.event === 'coding:delta' && isCodingDelta(payload.payload)) {
         let catchUp = false
@@ -338,6 +338,11 @@ export function CodingCliPanel({ enabled = true, cwd, selected, cliPlugins, skil
         pendingTurnRef.current = undefined
       }
       setSessions((current) => replaceSession(current, session))
+    }
+    void tauri.event.listen<DesktopEvent>('coding-event', ({ payload }) => {
+      if (payload.event === 'coding:batch' && Array.isArray(payload.payload)) {
+        for (const event of payload.payload) receive(event)
+      } else receive(payload)
     }).then((dispose) => { if (disposed) dispose(); else unlisten = dispose }).catch(onError)
     return () => { disposed = true; unlisten?.() }
   }, [enabled, onError, readSession, rememberPath])

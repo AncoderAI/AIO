@@ -141,9 +141,41 @@ interface HeadlessBotScope {
   pendingDelivery?: QueuedMessage
   olderCursor?: string
   loadingOlder?: boolean
+  history?: { session: HeadlessSession; messages: HeadlessBotMessage[] }
 }
 
 type ScopeMap = Record<string, HeadlessBotScope>
+
+// A hidden project's tabs consume the same host response. Keep retries on one
+// timer so even an immediately resolved bridge call is shared on each tick.
+const hiddenQueries = new Map<string, Promise<HeadlessActiveTurn[]>>()
+const hiddenRetries = new Set<() => void>()
+let hiddenTimer: number | undefined
+
+function queryHiddenTurns(projectId: string, active: (id: string) => Promise<HeadlessActiveTurn[]>) {
+  const pending = hiddenQueries.get(projectId)
+  if (pending) return pending
+  const query = active(projectId).finally(() => hiddenQueries.delete(projectId))
+  hiddenQueries.set(projectId, query)
+  return query
+}
+
+function retryHiddenTurn(retry: () => void) {
+  hiddenRetries.add(retry)
+  hiddenTimer ??= window.setTimeout(() => {
+    hiddenTimer = undefined
+    const retries = [...hiddenRetries]
+    hiddenRetries.clear()
+    for (const callback of retries) callback()
+  }, 2_000)
+  return () => {
+    hiddenRetries.delete(retry)
+    if (!hiddenRetries.size) {
+      window.clearTimeout(hiddenTimer)
+      hiddenTimer = undefined
+    }
+  }
+}
 
 interface HistoryReadingPosition {
   anchor: string
@@ -454,9 +486,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const historyResume = projectBot && initialSession
     ? initialSession.pluginId === choice ? initialSession.resume : undefined
     : initialSession?.resume ?? initialResume
-  const [scopes, setScopes] = useState<ScopeMap>(() => key && (initialSession || initialResume)
-    ? { [key]: { draft: '', messages: initialSession ? restoredMessages(initialSession.messages) : [], resume: historyResume, botConversationId: initialSession?.botConversationId, olderCursor: initialSession?.olderCursor } }
-    : {})
+  const [scopes, setScopes] = useState<ScopeMap>(() => {
+    if (!key || !(initialSession || initialResume)) return {}
+    const messages = initialSession ? restoredMessages(initialSession.messages) : []
+    return { [key]: {
+      draft: '', messages, resume: historyResume, botConversationId: initialSession?.botConversationId,
+      olderCursor: initialSession?.olderCursor, history: initialSession ? { session: initialSession, messages } : undefined,
+    } }
+  })
   const tasks = useRef(new Map<string, HeadlessTask>())
   const generatedBotConversationId = useRef<string | undefined>(undefined)
   const inFlight = useRef(new Set<string>())
@@ -494,24 +531,21 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   )
   runningChangeRef.current = onRunningChange
   const scope = key ? scopes[key] ?? { draft: '', messages: [] } : undefined
-  // Refresh only an untouched history snapshot. A live turn or paging replaces
-  // the message array and takes ownership of the visible transcript.
-  const restoredSnapshot = useRef(key && initialSession
-    ? { key, session: initialSession, messages: scopes[key]?.messages }
-    : undefined)
+  // Paging advances the history-owned array. Local turns replace only messages.
+  const pendingHistoryPages = useRef(new Map<string, symbol>())
   useLayoutEffect(() => {
     if (!key || !initialSession) return
-    const previous = restoredSnapshot.current
-    const sameHistory = previous?.key === key && previous.session.id === initialSession.id
+    const live = scopes[key]
+    const previous = live?.history
+    const sameHistory = previous?.session.id === initialSession.id
     const receivedFirstPage = sameHistory && !previous.session.messages.length && initialSession.messages.length > 0
     if (sameHistory && !receivedFirstPage && previous.session.updatedAt === initialSession.updatedAt
       && previous.session.resume === initialSession.resume) return
     if (!projectBot && !initialSession.messages.length && !sameHistory) return
-    const live = scopes[key]
     if (live && (live.job?.status === 'running' || live.processing
       || (live.messages.length && (!sameHistory || live.messages !== previous.messages)))) return
     const messages = restoredMessages(initialSession.messages)
-    restoredSnapshot.current = { key, session: initialSession, messages }
+    pendingHistoryPages.current.delete(key)
     setScopes((current) => {
       const existing = current[key]
       if (existing?.messages !== live?.messages || existing?.job?.status === 'running' || existing?.processing) return current
@@ -520,6 +554,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         [key]: {
           ...(existing ?? { draft: '' }),
           messages,
+          history: { session: initialSession, messages },
+          loadingOlder: false,
           resume: projectBot ? historyResume : initialSession.resume ?? existing?.resume,
           botConversationId: initialSession.botConversationId ?? existing?.botConversationId,
           olderCursor: initialSession.olderCursor,
@@ -718,7 +754,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     })
   })
 
-  const syncActiveTurn = useStableCallback(async (target: string, knownJobId?: string) => {
+  const syncActiveTurn = useStableCallback(async (target: string, cancelled: () => boolean, knownJobId?: string) => {
     const active = window.prime?.headless?.active
     if (!projectId) return
     if (inFlight.current.has(target) || tasks.current.has(target)) return
@@ -728,9 +764,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       queried = true
       // An unanswered host query proves nothing; keep the gate and let the
       // polling effect retry instead of dispatching into a live turn.
-      try { turns = await active(projectId) } catch { return false }
+      try {
+        turns = await (visible ? active(projectId) : queryHiddenTurns(projectId, active))
+      } catch { return false }
     }
-    if (!mounted.current || inFlight.current.has(target) || tasks.current.has(target)) return
+    if (cancelled() || !mounted.current || inFlight.current.has(target) || tasks.current.has(target)) return
     const running = turns?.find((turn) => turn.projectId === projectId && turn.state === 'running'
       && turn.job && !ignoredJobs.current.has(turn.job.id) && ownsJob(turn.job))
     if (running?.job) {
@@ -752,7 +790,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       if (get) {
         let job: HeadlessJob | undefined
         try { job = await get(knownJobId) } catch { job = undefined }
-        if (!mounted.current || inFlight.current.has(target) || tasks.current.has(target)) return
+        if (cancelled() || !mounted.current || inFlight.current.has(target) || tasks.current.has(target)) return
         if (job?.status === 'running') {
           if (ownsJob(job) && !ignoredJobs.current.has(job.id)) {
             adoptJob(target, job)
@@ -816,20 +854,23 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     // the worktree before a restored queue starts another turn.
     let cancelled = false
     let timer: number | undefined
+    let cancelRetry: (() => void) | undefined
     const reconcile = async () => {
-      const answered = await syncActiveTurn(key, scope?.restoredJobId)
+      const answered = await syncActiveTurn(key, () => cancelled, scope?.restoredJobId)
       if (cancelled) return
       if (answered !== false) setHostReconciledKey(key)
       if (answered === false || scope?.waitingForWorktree || scope?.restoredJobId || scope?.processing) {
-        timer = window.setTimeout(() => { void reconcile() }, 2_000)
+        if (visible) timer = window.setTimeout(() => { void reconcile() }, 2_000)
+        else cancelRetry = retryHiddenTurn(reconcile)
       }
     }
     void reconcile()
     return () => {
       cancelled = true
       window.clearTimeout(timer)
+      cancelRetry?.()
     }
-  }, [key, projectId, readOnly, scope?.processing, scope?.restoredJobId, scope?.waitingForWorktree, syncActiveTurn])
+  }, [key, projectId, readOnly, visible, scope?.processing, scope?.restoredJobId, scope?.waitingForWorktree, syncActiveTurn])
 
   useEffect(() => {
     const subscribe = window.prime?.headless?.onEvent
@@ -1049,15 +1090,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     })
   }
 
-  const pendingHistoryPages = useRef(new Set<string>())
   const loadOlderHistory = useStableCallback(async () => {
     if (!key || !historyProjectId || !initialSession || !scope?.olderCursor || scope.loadingOlder) return false
     const readSession = window.prime?.headless?.readSession
     if (!readSession) return false
     // Scroll and button events can arrive before React commits loadingOlder.
-    const requestKey = JSON.stringify([key, initialSession.id, scope.olderCursor])
-    if (pendingHistoryPages.current.has(requestKey)) return true
-    pendingHistoryPages.current.add(requestKey)
+    if (pendingHistoryPages.current.has(key)) return true
+    const request = Symbol()
+    pendingHistoryPages.current.set(key, request)
     const messages = messagesRef.current
     if (!restoringHistoryPosition.current && messages) {
       preserveOlderScroll.current = { height: messages.scrollHeight, top: messages.scrollTop }
@@ -1065,21 +1105,27 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     patch(key, (current) => ({ ...current, loadingOlder: true }))
     try {
       const page = await readSession(historyProjectId, initialSession.id, scope.olderCursor)
+      if (pendingHistoryPages.current.get(key) !== request) return true
       if (page?.messages.length) followMessages.current = false
-      patch(key, (current) => current.olderCursor !== scope.olderCursor ? current : page ? {
-        ...current,
-        messages: [...restoredMessages(page.messages), ...current.messages],
-        olderCursor: page.olderCursor,
-        loadingOlder: false,
-      } : { ...current, olderCursor: undefined, loadingOlder: false })
+      patch(key, (current) => {
+        if (current.history !== scope.history || current.olderCursor !== scope.olderCursor) return current
+        if (!page) return { ...current, olderCursor: undefined, loadingOlder: false }
+        const messages = [...restoredMessages(page.messages), ...current.messages]
+        const history = current.history
+        return {
+          ...current, messages, olderCursor: page.olderCursor, loadingOlder: false,
+          history: history?.messages === current.messages ? { ...history, messages } : history,
+        }
+      })
       failedHistoryPositionLoad.current = undefined
       return true
     } catch (error) {
+      if (pendingHistoryPages.current.get(key) !== request) return true
       preserveOlderScroll.current = undefined
       patch(key, (current) => ({ ...current, loadingOlder: false, error: errorMessage(error) }))
       return false
     } finally {
-      pendingHistoryPages.current.delete(requestKey)
+      if (pendingHistoryPages.current.get(key) === request) pendingHistoryPages.current.delete(key)
     }
   })
 
@@ -1587,8 +1633,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   // Hidden workspaces render without their transcript node. Reapply any saved
   // anchor when the tab becomes visible and the scroll container is recreated.
   useLayoutEffect(() => {
+    flushHistoryPosition()
+    preserveOlderScroll.current = undefined
+    failedHistoryPositionLoad.current = undefined
+    restoringHistoryPosition.current = false
     if (visible) restoredHistoryPosition.current = undefined
-  }, [historyPositionKey, visible])
+  }, [flushHistoryPosition, historyPositionKey, scope?.history?.session, visible])
   const followLatestMessage = useStableCallback(() => {
     const messages = messagesRef.current
     if (visible && messages && followMessages.current && !restoringHistoryPosition.current) {

@@ -1431,7 +1431,7 @@ export default function App() {
       if (!isCurrent()) return
       const { worktree, readOnly } = headlessHistoryWorktree(project, restored.cwd, worktrees, trash, platform)
       const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
-      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly)
+      if (!headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly)) return
       reveal()
     } catch (error) { if (isCurrent()) reportError(error) }
   })

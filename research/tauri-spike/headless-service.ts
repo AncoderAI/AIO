@@ -81,6 +81,7 @@ export interface HeadlessServiceDependencies {
 }
 
 interface ActiveJob {
+  output: LiveText
   cancelRequested?: boolean
   ompMessageStart?: number
   ompMessageAbsoluteStart?: number
@@ -99,16 +100,67 @@ function maxActiveJobs(value: HeadlessServiceDependencies['maxActiveJobs']): num
   return typeof resolved === 'number' && Number.isSafeInteger(resolved) && resolved > 0 ? resolved : 100
 }
 
-function liveTextTail(text: string): { text: string; removedChars: number } {
-  // UTF-8 needs at most three bytes per UTF-16 code unit, including lone surrogates.
-  if (text.length * 3 <= MAX_TEXT_BYTES || Buffer.byteLength(text) <= MAX_TEXT_BYTES) {
-    return { text, removedChars: 0 }
+const TEXT_BLOCK_CHARS = 16 * 1024
+
+// Keep UTF-8 accounting separate from the UTF-16 offsets used by providers.
+// Only flatten the leading block when trimming, even for a one-character delta.
+class LiveText {
+  private blocks: string[] = []
+  private bytes = 0
+  private trailingHigh = false
+  private cached?: string
+  length = 0
+
+  get text(): string {
+    this.cached ??= this.blocks.reduce((text, block) => text + block, '')
+    return this.cached
   }
-  const encoded = Buffer.from(text)
-  let start = encoded.byteLength - MAX_TEXT_BYTES
-  while (start < encoded.byteLength && (encoded[start] & 0xc0) === 0x80) start++
-  const tail = encoded.subarray(start).toString('utf8')
-  return { text: tail, removedChars: text.length - tail.length }
+
+  update(text: string, replace: boolean): number {
+    const total = (replace ? 0 : this.length) + text.length
+    if (replace || text.length >= MAX_TEXT_BYTES) {
+      this.blocks = []
+      this.bytes = 0
+      this.length = 0
+      this.trailingHigh = false
+      // No earlier code unit can fit. Detach the suffix from oversized input.
+      if (text.length > MAX_TEXT_BYTES) text = Buffer.from(text.slice(-MAX_TEXT_BYTES)).toString()
+    }
+    this.cached = undefined
+    this.bytes += Buffer.byteLength(text)
+    this.length += text.length
+    let start = 0
+    if (this.trailingHigh && (text.charCodeAt(0) & 0xfc00) === 0xdc00) {
+      // Two isolated surrogates cost six bytes, a joined pair costs four.
+      this.bytes -= 2
+      this.blocks[this.blocks.length - 1] += text[0]
+      start++
+    }
+    if (text) this.trailingHigh = (text.charCodeAt(text.length - 1) & 0xfc00) === 0xd800
+    while (start < text.length) {
+      let end = Math.min(start + TEXT_BLOCK_CHARS, text.length)
+      if (end < text.length && (text.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--
+      const part = text.slice(start, end)
+      const last = this.blocks.length - 1
+      if (last >= 0 && this.blocks[last].length + part.length <= TEXT_BLOCK_CHARS) this.blocks[last] += part
+      else this.blocks.push(part)
+      start = end
+    }
+
+    while (this.bytes > MAX_TEXT_BYTES) {
+      const head = this.blocks[0]
+      let removed = 0
+      while (removed < head.length && this.bytes > MAX_TEXT_BYTES) {
+        const point = head.codePointAt(removed) ?? 0
+        this.bytes -= point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4
+        removed += point > 0xffff ? 2 : 1
+      }
+      this.length -= removed
+      if (removed === head.length) this.blocks.shift()
+      else this.blocks[0] = head.slice(removed)
+    }
+    return total - this.length
+  }
 }
 
 function pluginId(value: unknown): HeadlessProvider {
@@ -355,17 +407,19 @@ export class HeadlessService {
       throwIfAborted(signal)
     }
     const prompt = inbox ? `${inbox.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
+    const output = new LiveText()
     job = {
       id: randomUUID(), pluginId: options.pluginId, projectId: options.projectId, cwd,
       ...(ownerProjectId ? { ownerProjectId } : {}),
-      status: 'running', text: '', startedAt: Date.now(), ...(options.role ? { role: options.role } : {}),
+      get text() { return output.text },
+      status: 'running', startedAt: Date.now(), ...(options.role ? { role: options.role } : {}),
       ...(options.botConversationId && options.botConversationId !== botConversationId
         ? { requestedBotConversationId: options.botConversationId }
         : {}),
       ...(botConversationId ? { botConversationId } : {}),
     }
     this.retain(job)
-    const starting: ActiveJob = { capacityLease, botId: inbox?.id }
+    const starting: ActiveJob = { output, capacityLease, botId: inbox?.id }
     this.active.set(job.id, starting)
     const abort = () => {
       void this.cancel(job.id).catch((error) => this.diagnostic(errorMessage(error)))
@@ -401,7 +455,7 @@ export class HeadlessService {
           if (text && !job.text.endsWith(text)) {
             const active = this.active.get(job.id)
             const prefix = job.text.slice(0, active?.ompMessageStart ?? 0)
-            this.replaceVisibleText(
+            this.updateText(
               job,
               prefix ? `${prefix}\n\n${text}` : text,
               prefix ? job.textStartOffset ?? 0 : active?.ompMessageAbsoluteStart ?? 0,
@@ -507,7 +561,7 @@ export class HeadlessService {
     const active = this.active.get(job.id)
     const assistant = [...session.messages].reverse().find((message) => message.role === 'assistant')
     job.activities = assistant?.activities
-    this.replaceText(job, assistant?.text ?? '')
+    this.updateText(job, assistant?.text ?? '', 0)
     job.resume = session.id
     if (session.status === 'idle') job.status = job.role === 'bot' ? 'idle' : 'completed'
     else if (session.status === 'failed') { job.status = 'failed'; job.error = session.error ?? 'Coding CLI task failed' }
@@ -528,9 +582,10 @@ export class HeadlessService {
     if (!jobId) return
     const job = this.jobs.get(jobId)
     if (!job || job.pluginId !== delta.provider || job.status !== 'running') return
-    if (delta.offset < (job.textStartOffset ?? 0) + job.text.length) return
-    const firstOutput = !job.text
-    this.appendText(job, delta.chunk)
+    const output = this.active.get(job.id)?.output
+    if (!output || delta.offset < (job.textStartOffset ?? 0) + output.length) return
+    const firstOutput = !output.length
+    this.updateText(job, delta.chunk)
     if (firstOutput) this.publish(job)
     else this.scheduleCodingSnapshot(job)
   }
@@ -565,7 +620,7 @@ export class HeadlessService {
       const start = active?.ompMessageStart ?? 0
       if (update.kind === 'complete') {
         const prefix = job.text.slice(0, start)
-        this.replaceVisibleText(
+        this.updateText(
           job,
           prefix ? `${prefix}\n\n${update.text}` : update.text,
           prefix ? job.textStartOffset ?? 0 : active?.ompMessageAbsoluteStart ?? 0,
@@ -576,7 +631,7 @@ export class HeadlessService {
         }
       } else {
         const separator = start > 0 && start === job.text.length ? '\n\n' : ''
-        this.appendText(job, separator + update.text)
+        this.updateText(job, separator + update.text)
       }
     }
     this.publish(job)
@@ -591,24 +646,15 @@ export class HeadlessService {
     for (const [id] of finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_JOBS))) this.jobs.delete(id)
   }
 
-  private appendText(job: HeadlessJob, text: string): void {
-    this.replaceVisibleText(job, job.text + text)
-  }
-
-  private replaceText(job: HeadlessJob, text: string): void {
-    job.textStartOffset = undefined
-    this.replaceVisibleText(job, text)
-  }
-
-  private replaceVisibleText(job: HeadlessJob, text: string, baseOffset = job.textStartOffset ?? 0): void {
-    const tail = liveTextTail(text)
-    const removed = tail.removedChars
-    job.text = tail.text
-    const startOffset = baseOffset + removed
+  // An explicit base offset starts a replacement, including a session reset at zero.
+  private updateText(job: HeadlessJob, text: string, baseOffset?: number): void {
+    const active = this.active.get(job.id)
+    if (!active) return
+    const removed = active.output.update(text, baseOffset !== undefined)
+    const startOffset = (baseOffset ?? job.textStartOffset ?? 0) + removed
     job.textStartOffset = startOffset || undefined
     if (!removed) return
-    const active = this.active.get(job.id)
-    if (active?.ompMessageStart !== undefined) active.ompMessageStart = Math.max(0, active.ompMessageStart - removed)
+    if (active.ompMessageStart !== undefined) active.ompMessageStart = Math.max(0, active.ompMessageStart - removed)
     if (job.tools) job.tools = job.tools.map((tool) => tool.textOffset === undefined
       ? tool
       : { ...tool, textOffset: shiftedTextOffset(tool.textOffset, removed) })

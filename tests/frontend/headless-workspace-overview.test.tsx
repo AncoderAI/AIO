@@ -144,6 +144,20 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     expect(readSession).toHaveBeenCalledTimes(1)
   })
 
+  it('invalidates delayed opens synchronously on conversation navigation and close', async () => {
+    const ref = createRef<HeadlessWorkspaceTabsHandle>()
+    const onNavigate = vi.fn()
+    await act(async () => root.render(
+      <HeadlessWorkspaceTabs ref={ref} projectId="project-a" cwd="/repo/a" onNavigate={onNavigate} legacy={() => null} />,
+    ))
+    await act(async () => {
+      ref.current!.showConversation()
+      expect(onNavigate).toHaveBeenCalledTimes(1)
+      container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click()
+      expect(onNavigate).toHaveBeenCalledTimes(2)
+    })
+  })
+
   it('keeps the bottom tab bar as the default layout', async () => {
     await render()
 
