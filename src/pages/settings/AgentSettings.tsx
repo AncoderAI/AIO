@@ -25,10 +25,32 @@ const RESOURCE_FIELDS = [
   { key: 'codingHistoryRetentionSessions', minimum: 20, maximum: 5000, label: 'settings.agent.resources.history.label', description: 'settings.agent.resources.history.description' },
 ] as const
 
-export function AgentSettings({ settings, meta, onUpdate, onRefreshHarnesses }: SettingsMetaSectionProps) {
+export function PredictionSettings() {
   const { t } = useI18n()
   const predictionEnabled = usePredictionEnabled()
   const inputPredictionEnabled = useInputPredictionEnabled()
+  return (
+    <section className="settings-group">
+      <SettingsToggle
+        checked={predictionEnabled}
+        onChange={setPredictionEnabled}
+        label={t('settings.agent.prediction.label')}
+        description={t('settings.agent.prediction.description')}
+      />
+      {predictionEnabled && (
+        <SettingsToggle
+          checked={inputPredictionEnabled}
+          onChange={setInputPredictionEnabled}
+          label={t('settings.agent.inputPrediction.label')}
+          description={t('settings.agent.inputPrediction.description')}
+        />
+      )}
+    </section>
+  )
+}
+
+export function AgentSettings({ settings, meta, onUpdate, onRefreshHarnesses }: SettingsMetaSectionProps) {
+  const { t } = useI18n()
   const activeHarness = settings.activeHarness
   const detectedHarnesses = HARNESS_IDS.filter((harness) => Boolean(meta?.harnesses[harness].path))
   const [refreshing, setRefreshing] = useState(false)
@@ -66,20 +88,6 @@ export function AgentSettings({ settings, meta, onUpdate, onRefreshHarnesses }: 
             {OMP_APPROVAL_MODES.map((mode) => <option key={mode} value={mode}>{t(APPROVAL_MODE_LABEL_KEYS[mode])}</option>)}
           </select>
         </label>
-        <SettingsToggle
-          checked={predictionEnabled}
-          onChange={setPredictionEnabled}
-          label={t('settings.agent.prediction.label')}
-          description={t('settings.agent.prediction.description')}
-        />
-        {predictionEnabled && (
-          <SettingsToggle
-            checked={inputPredictionEnabled}
-            onChange={setInputPredictionEnabled}
-            label={t('settings.agent.inputPrediction.label')}
-            description={t('settings.agent.inputPrediction.description')}
-          />
-        )}
       </section>
       <section className="settings-group">
         <div className="settings-group__heading">

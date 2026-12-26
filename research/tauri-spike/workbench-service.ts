@@ -1118,7 +1118,6 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       return turns
     }
     case 'headless:set-prediction-enabled': return context.headless.setPredictionEnabled(first)
-    case 'headless:predict-after-action': return context.headless.predictAfterAction(first, second)
     case 'headless:set-input-prediction-enabled': return context.headless.setInputPredictionEnabled(first)
     case 'headless:predict-input': return context.headless.predictInput(first, second, third)
     case 'headless:get': return context.headless.get(first)
@@ -2484,7 +2483,7 @@ After context compaction or a restart, use task-list --json to find your existin
   const panelReads = new Set(['subscriptions:list', 'projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
     'feishu:status', 'feishu:configure', 'feishu:pair', 'feishu:confirm', 'feishu:disable',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
-    'headless:predict-after-action', 'headless:set-prediction-enabled',
+    'headless:set-prediction-enabled',
     'headless:dispatch-status', 'headless:list-running-jobs', 'headless:predict-input', 'headless:set-input-prediction-enabled',
     'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'app:open-document', 'git:status', 'git:diff', 'git:history'])
   lines.on('line', (line) => {

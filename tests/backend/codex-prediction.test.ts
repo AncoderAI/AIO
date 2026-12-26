@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
-import { predictCodexAfterAction, predictCodexInput } from '../../research/tauri-spike/cli-plugins/codex/prediction'
+import { predictCodexInput } from '../../research/tauri-spike/cli-plugins/codex/prediction'
 
 vi.mock('node:child_process', async (original) => ({
   ...await original<typeof import('node:child_process')>(), spawn: vi.fn(),
@@ -67,16 +67,9 @@ it.each([
   expect(requests.some(({ method }) => method === 'turn/start')).toBe(false)
 })
 
-it('uses the isolated thread for non-text follow-ups and rejects tool activity', async () => {
-  const next = { type: 'file', path: 'src/example.ts', line: 7 }
-  const action = { type: 'git' } as const
-  const follow = () => predictCodexAfterAction(context, action, 'Predict', new AbortController().signal)
-  const { requests } = server({}, JSON.stringify(next))
-  expect(await follow()).toEqual(next)
-  expect(requests[3].params).toMatchObject({ model: context.model, isolatedDynamicTools: true, dynamicTools: [], environments: [] })
-  expect(requests[4].params.input).toEqual([{ type: 'text', text: JSON.stringify({ summary: '运行测试', action }) }])
+it('rejects tool activity during completion', async () => {
   server({}, answer, { id: 10, method: 'item/tool/call' })
-  expect(await follow()).toBeUndefined()
+  expect(await predict()).toBeUndefined()
 })
 
 it('rejects mismatched source metadata before starting a thread', async () => {
