@@ -1047,6 +1047,18 @@ export interface BotRecoveryResult {
   updatedAt: string
 }
 
+export interface FeishuState {
+  appId: string
+  status: string
+  code?: string
+  expiresAt?: number
+  pending?: string
+  pendingId?: string
+  notice?: string
+  bound?: string
+  jobId?: string
+}
+
 export interface HeadlessJob {
   id: string
   pluginId: HeadlessProvider
@@ -1301,6 +1313,13 @@ export interface SubscriptionUsage {
 
 export interface PrimeWorkApi {
   subscriptions?: { list(): Promise<SubscriptionUsage[]> }
+  feishu?: {
+    status(): Promise<FeishuState>
+    configure(appId: string, appSecret: string): Promise<FeishuState>
+    pair(jobId: string): Promise<FeishuState>
+    confirm(pendingId: string): Promise<FeishuState>
+    disable(): Promise<FeishuState>
+  }
   grokBuild?: {
     status(): Promise<GrokBuildStatus>
     listModels?(): Promise<GrokBuildModel[]>
