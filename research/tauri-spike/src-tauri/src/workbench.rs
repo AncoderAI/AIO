@@ -113,7 +113,9 @@ impl Transport {
                     }
                 } else if let Some(event) = message["event"].as_str() {
                     let channel = match event {
-                        "coding:changed" | "coding:delta" => "coding-event",
+                        "coding:changed" | "coding:delta" | "coding:activity" | "coding:batch" => {
+                            "coding-event"
+                        }
                         _ => "desktop-event",
                     };
                     let _ = app.emit_to("main", channel, message);

@@ -1,5 +1,6 @@
 import { ArrowLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { flushSync } from 'react-dom'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from './HeadlessWorkspaceOverview'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
@@ -232,7 +233,7 @@ export interface HeadlessWorkspaceTabsHandle {
   openTab(provider: HeadlessProvider, role?: 'bot'): void
   openProjectBot(ownerProjectId: string, primaryFolder: string): void
   showConversation(projectId?: string, cwd?: string): void
-  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string, readOnly?: boolean): void
+  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string, readOnly?: boolean): boolean
   restoreWorktreeTab(tab: AgentWorktreeTrashTab, projectCwd: string): void
 }
 
@@ -303,6 +304,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const scopesRef = useRef(scopes)
   useLayoutEffect(() => { scopesRef.current = scopes }, [scopes])
   const closingTabs = useRef(new Set<string>())
+  // A ledger read started before trash can resolve even after the tab disappears.
+  const unavailableWorktrees = useRef(new Map<string, { ownerProjectId: string; cwd: string }>())
   const [reconciledTrash, setReconciledTrash] = useState(() => !window.prime?.projects?.listTrashedAgentWorktrees)
   const backfilledTabs = useRef(new Set<string>())
   const backfillInFlight = useRef(new Set<string>())
@@ -437,11 +440,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }, [branch, cwd, defaultProvider, grokBuildReady, onNavigate, prepareTab, projectId, sessionWorktreeUnavailable, showDetail])
 
   const showConversation = useCallback((targetProjectId = projectId, targetCwd = cwd) => {
+    onNavigate?.()
     const targetScope = scopeKey(targetProjectId, targetCwd)
     if (!targetScope || !targetProjectId) return
     setScopes((current) => ({ ...current, [targetScope]: { ...(current[targetScope] ?? { tabs: [] }), activeId: LEGACY_ID } }))
     showDetail(targetProjectId, targetScope)
-  }, [cwd, projectId, showDetail])
+  }, [cwd, onNavigate, projectId, showDetail])
 
   const openProjectBot = useCallback((ownerProjectId: string, primaryFolder: string, session?: HeadlessSession) => {
     const id = projectBotConversationId(ownerProjectId)
@@ -481,10 +485,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string, readOnly = false) => {
     if (isProjectBot(session, ownerProjectId)) {
       openProjectBot(ownerProjectId, projectCwd, session)
-      return
+      return true
     }
     const key = scopeKey(ownerProjectId, projectCwd)!
-    setScopes((current) => {
+    if (!readOnly && (worktreeId ? unavailableWorktrees.current.has(worktreeId)
+      : Array.from(unavailableWorktrees.current.values()).some((tree) => tree.ownerProjectId === ownerProjectId && tree.cwd === session.cwd))) return false
+    const restore = () => setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const existing = scope.tabs.find((tab) => historyId(tab) === session.id)
         ?? scope.tabs.find((tab) => !historyId(tab) && tab.provider === session.pluginId && tab.role === session.role
@@ -525,12 +531,17 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       const tabs = existing ? scope.tabs.map((candidate) => candidate === existing ? tab : candidate) : [...scope.tabs, tab]
       return { ...current, [key]: { ...scope, tabs, activeId: tab.id } }
     })
+    // Publish ownership before a concurrent close checks the last committed scopes.
+    if (worktreeId && !readOnly) flushSync(restore)
+    else restore()
     showDetail(ownerProjectId, key)
+    return true
   }, [defaultProvider, openProjectBot, showDetail])
 
   const restoreWorktreeTab = useCallback((snapshot: AgentWorktreeTrashTab, projectCwd: string) => {
     const tab = parseStoredTab(snapshot, snapshot.ordinal)
     if (!tab || isProjectBot(tab, tab.ownerProjectId)) throw new Error('Invalid worktree tab')
+    if (tab.worktreeId) unavailableWorktrees.current.delete(tab.worktreeId)
     const key = scopeKey(tab.ownerProjectId, projectCwd)!
     const current = scopesRef.current
     const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
@@ -769,6 +780,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const runtimeKey = runtimeTabKey(scopeKeyValue, id)
     if (closingTabs.current.has(runtimeKey)) return
     closingTabs.current.add(runtimeKey)
+    onNavigate?.()
     try {
       const entry = preparations.current.get(runtimeKey)
       await workspaceRefs.current.get(runtimeKey)?.cancel()
@@ -797,7 +809,13 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           ...(target ? { projectId: target.projectId, cwd: target.cwd, branch: target.branch } : {}),
         }
         if (projects?.trashAgentWorktree) {
-          const moved = await projects.trashAgentWorktree(tab.sourceCwd, worktreeId, snapshot)
+          unavailableWorktrees.current.set(worktreeId, { ownerProjectId: tab.ownerProjectId, cwd: snapshot.cwd })
+          let moved = false
+          try {
+            moved = await projects.trashAgentWorktree(tab.sourceCwd, worktreeId, snapshot)
+          } finally {
+            if (!moved) unavailableWorktrees.current.delete(worktreeId)
+          }
           if (!moved) throw new Error(locale === 'zh-CN' ? '无法将 Worktree 移入回收站' : 'Could not move worktree to the recycle bin')
           onTrashChange?.()
         } else {

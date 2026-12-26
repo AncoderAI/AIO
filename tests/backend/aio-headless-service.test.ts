@@ -654,6 +654,52 @@ describe('headless coding CLI service', () => {
     expect(service.get(job.id)).toMatchObject({ text: `${unicode.slice(1)}ab`, textStartOffset: 1 })
   })
 
+  it('shifts UTF-16 activity offsets across repeated UTF-8 evictions and flushes before cancellation', async () => {
+    const events: HeadlessJob[] = []
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(), cancelCoding: vi.fn(),
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: (job) => events.push(job),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'p', cwd: '/project', prompt: 'task' })
+    const initial = `🚀界é${'a'.repeat(4 * 1024 * 1024 - 9)}`
+    service.onCodingSession({ ...runningSession(), revision: 2, messages: [{
+      role: 'assistant', text: initial,
+      activities: [{ id: 'r', kind: 'reasoning', status: 'completed', text: 'ok', textOffset: 5 }],
+    }] })
+    const before = events.at(-1)
+    const base = { id: 'coding-session', provider: 'claude' as const, cwd: '/project', messageIndex: 0 }
+    let offset = initial.length
+    for (const [index, chunk] of ['x', '界', '🚀', 'é'].entries()) {
+      service.onCodingDelta({ ...base, offset, chunk, revision: 3 + index })
+      offset += chunk.length
+    }
+    service.onCodingDelta({ ...base, offset: offset - 1, chunk: 'duplicate', revision: 7 })
+    service.onCodingSession({ ...runningSession(), revision: 8, status: 'cancelled',
+      messages: [{ role: 'assistant', text: 'replacement' }] })
+    expect(before?.activities?.[0].textOffset).toBe(5)
+    expect(events.at(-2)).toMatchObject({
+      status: 'running', textStartOffset: 5, text: `${initial.slice(5)}x界🚀é`, activities: [{ textOffset: 0 }],
+    })
+    expect(service.get(job.id)).toMatchObject({ status: 'cancelled', text: 'replacement', textStartOffset: undefined })
+  })
+
+  it('counts a surrogate pair split across deltas once before evicting the next code point', async () => {
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(), cancelCoding: vi.fn(),
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'p', cwd: '/project', prompt: 'task' })
+    const first = `${'a'.repeat(4 * 1024 * 1024 - 4)}\ud83d`
+    const base = { id: 'coding-session', provider: 'claude' as const, cwd: '/project', messageIndex: 1 }
+    service.onCodingDelta({ ...base, offset: 0, chunk: first, revision: 2 })
+    service.onCodingDelta({ ...base, offset: first.length, chunk: '\ude80', revision: 3 })
+    expect(service.get(job.id).textStartOffset).toBeUndefined()
+    service.onCodingDelta({ ...base, offset: first.length + 1, chunk: '!', revision: 4 })
+    expect(service.get(job.id)).toMatchObject({ textStartOffset: 1, text: `${first.slice(1)}\ude80!` })
+  })
+
   it('validates image payloads and forwards them to the selected coding provider', async () => {
     const startCoding = vi.fn(async () => runningSession())
     const service = new HeadlessService({
@@ -749,6 +795,28 @@ describe('headless coding CLI service', () => {
     })
     const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
     expect(job).toMatchObject({ status: 'completed', text: 'fast answer', resume: 'fast-session' })
+  })
+
+  it('keeps the trimmed OMP prefix and tool position when a streamed message is replaced', async () => {
+    const runtime: RuntimeInfo = {
+      runtimeId: 'omp-runtime', harness: 'omp', cwd: '/project', sessionFile: '/sessions/one.jsonl', isStreaming: true,
+    }
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/omp',
+      startCoding: vi.fn(), cancelCoding: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+      startOmp: async () => ({ runtime, done: new Promise<never>(() => {}) }),
+    })
+    const job = await service.start({ pluginId: 'omp', projectId: 'p', cwd: '/project', prompt: 'task' })
+    const prefix = 'a'.repeat(4 * 1024 * 1024 - 2)
+    service.onPluginTextUpdate(runtime.runtimeId, { kind: 'complete', text: prefix })
+    service.onPluginTextUpdate(runtime.runtimeId, { kind: 'tool', tool: { id: 't', name: 'read', status: 'running' } })
+    const before = service.get(job.id)
+    service.onPluginTextUpdate(runtime.runtimeId, { kind: 'append', text: '🚀' })
+    service.onPluginTextUpdate(runtime.runtimeId, { kind: 'complete', text: 'é' })
+    expect(before.tools?.[0].textOffset).toBe(prefix.length)
+    expect(service.get(job.id)).toMatchObject({
+      text: `${prefix.slice(4)}\n\né`, textStartOffset: 4, tools: [{ textOffset: prefix.length - 4 }],
+    })
   })
 
   it('tracks OMP completion text, session file, and cancellation', async () => {

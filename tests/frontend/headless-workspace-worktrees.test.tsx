@@ -779,6 +779,49 @@ it('loads messages when opening history for a restored tab', async () => {
   }
 })
 
+it.each(['restore first', 'trash first', 'trash fails'])('coordinates last-owner close with history when %s', async (order) => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const pending = deferred<boolean>()
+  const trash = vi.fn(() => pending.promise)
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: { trashAgentWorktree: trash } } })
+  const restore = (id: string) => {
+    ref.current!.restoreSession({
+      id, projectId: 'isolated', cwd: '/tree', pluginId: 'omp', title: id, updatedAt: '', messages: [], resume: id,
+    }, '/source', 'source', 'tree')
+  }
+  const writable = () => container.querySelector('[data-headless-tab="history-second"] textarea')
+  try {
+    await act(async () => root.render(<HeadlessWorkspaceTabs ref={ref} projectId="source" cwd="/source" legacy={() => null} />))
+    await act(async () => restore('first'))
+    const close = container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!
+    if (order === 'restore first') {
+      await act(async () => {
+        restore('second')
+        close.click()
+        await Promise.resolve()
+      })
+      expect(trash).not.toHaveBeenCalled()
+      expect(writable()).not.toBeNull()
+      expect(container.querySelector('[data-headless-tab="history-first"]')).toBeNull()
+      return
+    }
+    await act(async () => close.click())
+    expect(trash).toHaveBeenCalledOnce()
+    await act(async () => restore('second'))
+    expect(writable()).toBeNull()
+    await act(async () => pending.resolve(order !== 'trash fails'))
+    await act(async () => restore('second'))
+    if (order === 'trash fails') expect(writable()).not.toBeNull()
+    else expect(writable()).toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
 it('carries the worktree id when opening a previous session', async () => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)

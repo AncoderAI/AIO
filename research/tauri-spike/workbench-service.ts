@@ -34,6 +34,7 @@ import { CURRENT_DESKTOP_STATE_FILENAME, LEGACY_DESKTOP_STATE_FILENAME, openDesk
 import type { TerminalOwner, TerminalProgram, TerminalService } from '../../electron/main/terminal'
 import { isPathWithin, isRecord, requireId, requireInteger, requireString, requireWebUrl } from '../../electron/main/validation'
 import { validatePromptImages } from '../../electron/main/agent-rpc/command-schema'
+import { createCodingEventBridge } from './coding-event-bridge'
 import { CodingCliService, detectCodingExecutable } from './coding/service'
 import { CodingActivityHistoryService } from './coding/activity-history'
 import { CodingCliLaunchLedger } from './coding/launch-ledger'
@@ -162,6 +163,7 @@ console.info = diagnostic
 console.warn = diagnostic
 console.error = diagnostic
 
+const codingEvents = createCodingEventBridge((frame) => { process.stdout.write(frame + '\n') })
 function emit(value: unknown): void { process.stdout.write(`${JSON.stringify(value)}\n`) }
 let activeBotControl: BotControlService | undefined
 let activeTerminalDelivery: TerminalWorktreeDelivery | undefined
@@ -1723,13 +1725,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     (cwd) => authorizedCwd(context, cwd),
     (payload) => {
       headless?.onCodingSession(payload)
-      if (payload.role !== 'bot' && payload.provider !== 'grok-build') emit({ event: 'coding:changed', payload })
+      codingEvents.publish({ event: 'coding:changed', payload })
     },
     smoke && !liveCli ? async () => process.execPath : undefined,
     smoke && !liveCli ? { codex: smokeRunner, claude: smokeRunner } : undefined,
     (delta) => {
       headless?.onCodingDelta(delta)
-      if (delta.role !== 'bot' && delta.provider !== 'grok-build') emit({ event: 'coding:delta', payload: delta })
+      codingEvents.publish({ event: 'coding:delta', payload: delta })
     },
     recordCodingLaunch,
     smoke && !liveCli ? async () => ({
@@ -1740,7 +1742,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     }) : undefined,
     (activity) => {
       headless?.onCodingActivity(activity)
-      if (activity.role !== 'bot' && activity.provider !== 'grok-build') emit({ event: 'coding:activity', payload: activity })
+      codingEvents.publish({ event: 'coding:activity', payload: activity })
     },
     () => store.getSettings().codingHistoryRetentionSessions)
   const grokBuildDisabled = resolve(appDataPath, 'grok-build-disabled')
@@ -1899,7 +1901,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable, codexReasoningEffort, role) => {
       return coding.send(
         { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
-        onAdmitted,
+        (session) => {
+          codingEvents.admit(session)
+          onAdmitted(session)
+        },
         executable,
         { environment, role, codexReasoningEffort,
           ...(pluginId === 'pi' ? { run: runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
@@ -2550,7 +2555,7 @@ After context compaction or a restart, use task-list --json to find your existin
 // Source runs and single-entry test builds have no separate sidecar file.
 if (typeof AIO_USAGE_WORKER_ENTRY === 'undefined' && process.send && process.argv[4] === '--usage-worker') {
   void import('./usage-worker')
-} else void main().then(
+} else void main().finally(codingEvents.flush).then(
   () => process.exit(0),
   (error) => { diagnostic(`[workbench-service] ${errorMessage(error)}`); process.exit(1) },
 )
