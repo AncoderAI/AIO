@@ -102,9 +102,14 @@ test('staged pairing survives a killed lock owner and ambiguous confirmation', a
   drop = 2
   await assert.rejects(pair('recovered'))
   assert.equal(await readFile(credentials, 'utf8'), original)
+  await assert.rejects(invoke(['status', '--expected-project-id', 'B']), /expected project/)
+  assert.equal(confirms.length, 5)
+  assert.equal(await readFile(credentials, 'utf8'), original)
+  await assert.rejects(pair('denied'), /401/)
+  assert.equal(JSON.parse(await readFile(credentials)).token, 'recovered')
   assert.equal((await invoke(['status'])).connected, true)
   assert.equal(JSON.parse(await readFile(credentials)).token, 'recovered')
-  assert.deepEqual(confirms.slice(3), Array(3).fill('Bearer recovered'))
+  assert.deepEqual(confirms.slice(3), [...Array(3).fill('Bearer recovered'), 'Bearer denied'])
 })
 
 test('offline help and missing session', async (t) => {

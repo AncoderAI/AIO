@@ -197,7 +197,7 @@ async function confirmPair(auth) {
   await rename(candidate, credentials)
 }
 
-async function recoverPair() {
+async function recoverPair(checkIdentity) {
   let auth
   try {
     auth = await readCredentials(candidate)
@@ -206,6 +206,7 @@ async function recoverPair() {
     throw error
   }
   try {
+    checkIdentity(auth)
     validate(auth)
     if (auth.url !== (await discover())) throw new StaleSession('AIO URL changed')
     await confirmPair(auth)
@@ -255,6 +256,12 @@ export function control({ expectedProjectId } = {}) {
   }
 
   let pinned
+  function checkIdentity(auth) {
+    if (pinned && !same(pinned, auth))
+      throw new IdentityError('AIO credentials changed. Pair again or create a new client.')
+    checkProject(auth)
+  }
+
   // Order first use and explicit re-pairing, without blocking on long task waits.
   let pending = Promise.resolve()
   function ordered(action) {
@@ -270,11 +277,9 @@ export function control({ expectedProjectId } = {}) {
     }
     return ordered(() =>
       locked(async () => {
-        await recoverPair()
+        await recoverPair(checkIdentity)
         const saved = await readCredentials()
-        if (pinned && !same(pinned, saved))
-          throw new IdentityError('AIO credentials changed. Pair again or create a new client.')
-        checkProject(saved)
+        checkIdentity(saved)
         try {
           validate(saved)
           pinned ??= saved
@@ -299,6 +304,8 @@ export function control({ expectedProjectId } = {}) {
   }
 
   async function pair(code) {
+    // Resolve an ambiguous transfer before a new one can replace its only credential.
+    await recoverPair(checkProject)
     const url = await discover()
     const { token, expiresAt, projectId, pending } = await requestJson(
       { url },
