@@ -1694,6 +1694,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
 
   const nextMessage = scope?.handoffBlocked || (handoff?.awaitingFirstTurn && scope?.queued?.[0]?.deliveryUncertain)
     ? undefined : scope?.queued?.find((message) => !message.deliveryUncertain)
+  const showRestoredQueueHint = running && scope.adoptedJobId && scope.adoptedJobId === scope.job?.id
+    && scope.restoredJobId === scope.adoptedJobId && !scope.waitingForWorktree && !scope.queuePaused
+    && nextMessage && scope.queued?.some(({ deliveryUncertain, steered, persistenceId }) =>
+      !deliveryUncertain && !steered && !(persistenceId && scope.job?.handledInputIds?.includes(persistenceId)))
   const runningInputJobId = !handoffRequest && !handoff?.awaitingFirstTurn && !scope?.handoffBlocked
     && !handoffOnSend && busy && !scope?.pendingDelivery && running ? scope?.job?.id : undefined
   const mayOfferRunningInput = useStableCallback((jobId: string) => jobId === runningInputJobId)
@@ -2297,7 +2301,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         {locale === 'zh-CN' ? 'Codex 额度不足，当前没有可自动接手的 CLI。' : 'Codex quota is low. No CLI is ready for automatic handoff.'}
       </p> : null}
       {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree')}</p> : null}
-      {scope?.restoredJobId ? <p className="headless-bot-workspace__hint" role="status">
+      {showRestoredQueueHint ? <p className="headless-bot-workspace__hint" role="status">
         {locale === 'zh-CN'
           ? '上一次任务仍在运行，队列将在它结束后继续发送。'
           : 'The previous turn is still running. Queued input will continue when it finishes.'}
