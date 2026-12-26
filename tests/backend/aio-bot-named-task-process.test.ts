@@ -96,24 +96,12 @@ async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ id?:
 }
 
 async function waitForFile(path: string): Promise<void> {
-  const deadline = Date.now() + 15_000
+  const deadline = Date.now() + 30_000
   while (Date.now() < deadline) {
     if (await stat(path).then(() => true, () => false)) return
     await new Promise((resolveWait) => setTimeout(resolveWait, 25))
   }
   throw new Error(`Timed out waiting for ${path}`)
-}
-
-async function waitForNamedResume(profile: string, task: string): Promise<string> {
-  const path = join(profile, 'named-bot-tasks-v1.json')
-  const deadline = Date.now() + 10_000
-  while (Date.now() < deadline) {
-    const state = await readFile(path, 'utf8').then((text) => JSON.parse(text) as { tasks: Array<{ task: string; resume?: string }> }, () => undefined)
-    const resume = state?.tasks.find((candidate) => candidate.task === task)?.resume
-    if (resume) return resume
-    await new Promise((resolveWait) => setTimeout(resolveWait, 25))
-  }
-  throw new Error(`Timed out waiting for ${task} resume checkpoint`)
 }
 
 async function buildSidecars(directory: string): Promise<{ service: string }> {
@@ -196,7 +184,24 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         ? await runCli(['task-start', 'persistent-child', 'codex', 'remember-secret', '--json'])
         : await runCli(['task-continue', 'persistent-child', 'recall-secret', '--json'])
     } else if (prompt.includes('KILL BOT TURN')) {
-      text = await runCli(['task-start', 'interrupted-child', 'codex', 'hang-before-result', '--json'])
+      const pending = runCli(['task-start', 'interrupted-child', 'codex', 'hang-before-result', '--json'])
+      if (process.env.AIO_TEST_BLOCK_MODE === 'after-native') {
+        const fs = require('node:fs')
+        const phase = process.env.AIO_TEST_PHASE_FILE
+        const flushCheckpoint = async () => {
+          const deadline = Date.now() + 20000
+          while (!fs.existsSync(phase + '.started')) {
+            if (Date.now() >= deadline) throw new Error('Child did not start its native turn')
+            await new Promise((resolve) => setTimeout(resolve, 50))
+          }
+          // The parent owns the task. Its list request waits for queued checkpoint
+          // writes, so the test never opens the state file during atomic replacement.
+          await runCli(['task-list', '--json'])
+          fs.writeFileSync(phase, 'checkpoint-flushed')
+        }
+        await Promise.race([pending, flushCheckpoint()])
+      }
+      text = await pending
     } else if (prompt.includes('INSPECT KILLED TASK')) {
       text = await runCli(['task-list', '--json'])
     } else if (prompt.includes('RECOVER KILLED TASK') || prompt.includes('TRY UNKNOWN TASK')) {
@@ -240,8 +245,8 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       text = 'OVERLAP_DONE:' + label
     } else {
       if (process.env.AIO_TEST_INVOCATION_FILE) require('node:fs').appendFileSync(process.env.AIO_TEST_INVOCATION_FILE, prompt + '\n')
-      if (prompt.includes('hang-before-result')) {
-        require('node:fs').writeFileSync(process.env.AIO_TEST_PHASE_FILE, 'native-started')
+      if (process.env.AIO_BOT_PARENT_TASK === 'interrupted-child' && prompt.includes('hang-before-result')) {
+        require('node:fs').writeFileSync(process.env.AIO_TEST_PHASE_FILE + '.started', 'native-started')
         setInterval(() => {}, 1000)
         return
       }
@@ -442,7 +447,6 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'KILL BOT TURN', role: 'bot', botConversationId: 'checkpoint-conversation',
       })
       await waitForFile(phaseFile)
-      expect(await waitForNamedResume(profile, 'interrupted-child')).toBe('child-thread')
       const beforeKill = JSON.parse(await readFile(join(profile, 'named-bot-tasks-v1.json'), 'utf8')) as { tasks: Array<{ task: string; status: string; resume?: string }> }
       expect(beforeKill.tasks.find(({ task }) => task === 'interrupted-child')).toMatchObject({ status: 'running', resume: 'child-thread' })
       await service.forceKill()
