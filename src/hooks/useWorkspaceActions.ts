@@ -1,3 +1,4 @@
+import { observePrediction, predictionCommand } from '@/lib/prediction'
 import { useRef, useState } from 'react'
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react'
 import { requestFailureMessage } from '@/app/workspace'
@@ -286,7 +287,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
           setSessions((items) => items.map((session) => session.filePath === currentWorkspace.sessionFile ? { ...session, lastUserMessageAt: sentAtIso } : session))
         }
         try {
-          const response = await bridge.agent.command(currentRuntime.runtimeId, { type: 'steer', message: prompt, ...(images.length ? { images } : {}) })
+          const response = await bridge.agent.command(currentRuntime.runtimeId, { ...predictionCommand(currentRuntime.runtimeId), type: 'steer', message: prompt, ...(images.length ? { images } : {}) })
           workspace.acceptSteer(pendingSteerId)
           const actions = parseSessionActionSnapshot(response.sessionActions)
           if (actions) workspace.acknowledgeSteer(pendingSteerId, actions)
@@ -393,7 +394,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
           // Follow-ups are daemon-owned. Steers get a renderer-only pending
           // row so pickup can move them into history without redelivery.
           if (intent === 'steer') queuedPromptId = workspace.queuePrompt(prompt, intent, userMessage.parts, sentAt)
-          const response = await bridge.agent.command(activeRuntime.runtimeId, { type: intent === 'steer' ? 'steer' : 'follow_up', message: prompt, ...(images.length ? { images } : {}) })
+          const response = await bridge.agent.command(activeRuntime.runtimeId, { ...predictionCommand(activeRuntime.runtimeId), type: intent === 'steer' ? 'steer' : 'follow_up', message: prompt, ...(images.length ? { images } : {}) })
           if (intent === 'steer' && queuedPromptId) {
             workspace.acceptSteer(queuedPromptId)
             const actions = parseSessionActionSnapshot(response.sessionActions)
@@ -404,7 +405,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
           appendUserMessage()
           workspace.setRuntime({ ...activeRuntime, isStreaming: true })
           workspace.setMessages((items) => [...items, { id: `assistant-${Date.now()}`, role: 'assistant', timestamp: Date.now(), streaming: true, parts: [] }])
-          await bridge.agent.command(activeRuntime.runtimeId, { type: 'prompt', message: prompt, ...(images.length ? { images } : {}) })
+          await bridge.agent.command(activeRuntime.runtimeId, { ...predictionCommand(activeRuntime.runtimeId), type: 'prompt', message: prompt, ...(images.length ? { images } : {}) })
           if (startedRuntime && startedSessionNeedsTitle) {
             void titleStartedSession({
               bridge,
@@ -449,6 +450,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     const stoppedOwnerRuntimeId = stoppedOwner?.runtimeId
     const stoppedOwnerGeneration = stoppedOwner?.generation
     try {
+      observePrediction(stoppedRuntimeId, { type: 'abort' })
       await bridge.agent.command(stoppedRuntimeId, { type: 'abort' })
       const currentOwner = workspace.runtimeOwnerRef.current
       if (

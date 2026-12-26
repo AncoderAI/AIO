@@ -13,10 +13,12 @@ import { createPortal } from 'react-dom'
 import { codeFileKind } from '@/lib/code-file-kind'
 import { basename } from '@/lib/data'
 import { errorMessage } from '@/lib/errors'
+import { resolveFilePrediction } from '@/lib/file-prediction-navigation'
 import { absoluteProjectPath, type FilePreviewRequest } from '@/lib/file-preview-link'
 import { useI18n } from '@/lib/i18n'
 import { canOpenDocument } from '@/lib/open-document'
-import type { GitStatus, ProjectFileEntry, ProjectRecord } from '@/types/api'
+import type { Prediction } from '@/lib/prediction'
+import type { GitStatus, ProjectFileEntry, ProjectFileListing, ProjectRecord } from '@/types/api'
 import { EmptyState } from '../ui'
 import { ResizeHandle } from '../ResizeHandle'
 import { FilePreviewTabs, useFilePreviewTabs } from './FilePreviewTabs'
@@ -307,6 +309,7 @@ export function FilesPanel({
   onPreviewVisibilityChange,
   onReveal,
   previewRequest,
+  predictionTarget,
 }: {
   project?: ProjectRecord
   git: GitStatus
@@ -317,6 +320,7 @@ export function FilesPanel({
   onPreviewVisibilityChange?(open: boolean): void
   onReveal(path: string): void
   previewRequest?: FilePreviewRequest
+  predictionTarget?: { id: number; action: Prediction; settle?(success: boolean): void }
 }) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
@@ -342,6 +346,12 @@ export function FilesPanel({
   const [openDocumentError, setOpenDocumentError] = useState(false)
   const loadToken = useRef(0)
   const loadedProject = useRef<string>(undefined)
+  const initialListing = useRef<Promise<ProjectFileListing | undefined>>(undefined)
+  const consumedPredictions = useRef(new Set<number>())
+  const predictionRevision = useRef(0)
+  const [directoryReveal, setDirectoryReveal] = useState<string>()
+  const directoryReceipt = useRef<((success: boolean) => void) | undefined>(undefined)
+  const revealButton = useRef<HTMLButtonElement>(null)
   const searchRevision = useRef(0)
   const navigationRevision = useRef(0)
   const previewTabs = useFilePreviewTabs(project?.id)
@@ -403,10 +413,14 @@ export function FilesPanel({
         setSkipped(groups.reduce((sum, group) => sum + group.listing.skipped, 0))
         setTreeRoots(buildProjectTree(groups, project.primaryFolder, false))
         loadedProject.current = projectKey
+        return groups.find(({ root }) => root === project.primaryFolder)?.listing
       } catch (reason) {
         if (isCurrent()) setError(errorMessage(reason))
       } finally {
-        if (isCurrent()) setLoading(false)
+        if (isCurrent()) {
+          initialListing.current = undefined
+          setLoading(false)
+        }
       }
     }
 
@@ -437,15 +451,95 @@ export function FilesPanel({
     }
     const update = async () => {
       if (loadedProject.current === projectKey) await refresh()
-      else await load()
+      else {
+        initialListing.current = load()
+        await initialListing.current
+      }
       if (isCurrent()) timer = window.setTimeout(() => { void update() }, TREE_REFRESH_MS)
     }
     void update()
     return () => {
       loadToken.current += 1
+      initialListing.current = undefined
       window.clearTimeout(timer)
     }
   }, [visible, projectKey])
+
+  useEffect(() => {
+    const revision = ++predictionRevision.current
+    if (!predictionTarget || consumedPredictions.current.has(predictionTarget.id)) return
+    const { id, action } = predictionTarget
+    const current = () => predictionRevision.current === revision
+    let settled = false
+    const settle = (success: boolean) => {
+      if (settled) return
+      settled = true
+      predictionTarget.settle?.(success && current())
+    }
+    // Wait for the root load effect and let StrictMode discard its first setup.
+    queueMicrotask(async () => {
+      if (!current()) return
+      consumedPredictions.current.add(id)
+      const api = window.prime?.projects
+      if (!visible || !project || !api || (action.type === 'file' && !api.openCodeFile)) return settle(false)
+      const root = project.primaryFolder
+      const multi = project.folders.length > 1
+      if (project.folders.length && !project.folders.includes(root)) return settle(false)
+      const list = async (directory: string) => {
+        if (directory === root && initialListing.current) {
+          const listing = await initialListing.current
+          if (!listing) throw new Error('Root unavailable')
+          return listing
+        }
+        return api.listDirectory(root, directory, project.harness)
+      }
+      const result = await resolveFilePrediction(action, root, list, current).catch(() => undefined)
+      if (!result || !current()) return settle(false)
+      if (action.type === 'file') {
+        const { line } = action
+        openPreviewTab({
+          root, relativePath: result.path, path: absoluteProjectPath(root, result.path),
+          target: { line: line ?? 1, revision: ++navigationRevision.current, onNavigate: settle },
+        })
+        return
+      }
+      const levels = result.directories.map(({ parent, entries }) => ({
+        id: parent ? `${root}\0${parent}` : multi ? root : undefined,
+        entries,
+      }))
+      setTreeRoots((nodes) => levels.reduce((tree, { id, entries }) => {
+        if (!id) return reconcileDirectory(tree, entries, root, 0)
+        return updateNode(tree, id, (node) => ({
+          ...node, childrenLoaded: true,
+          children: reconcileDirectory(node.children, entries, root, node.depth + 1),
+        }))
+      }, nodes))
+      setExpandedIds((previous) => {
+        const next = new Set(previous)
+        for (const { id } of levels) if (id) next.add(id)
+        return next
+      })
+      directoryReceipt.current = settle
+      setDirectoryReveal(`${root}\0${result.path}`)
+    })
+    return () => {
+      predictionRevision.current += 1
+      if (consumedPredictions.current.has(id)) settle(false)
+    }
+  }, [predictionTarget?.id, projectKey, visible, previewRequest, openPreviewTab])
+
+  useLayoutEffect(() => {
+    if (!directoryReveal) return
+    const index = visibleNodes.findIndex((node) => node.id === directoryReveal)
+    if (index >= visibleLimit) {
+      setVisibleLimit(index + 1_000)
+      return
+    }
+    revealButton.current?.scrollIntoView?.({ block: 'nearest' })
+    directoryReceipt.current?.(revealButton.current?.getAttribute('aria-expanded') === 'true')
+    directoryReceipt.current = undefined
+    setDirectoryReveal(undefined)
+  }, [directoryReveal, visibleLimit, visibleNodes])
 
   useEffect(() => {
     if (!visible) return
@@ -682,7 +776,8 @@ export function FilesPanel({
   const treeMax = Math.max(120, treeWidthMax)
   const boundedTreeWidth = Math.min(treeMax, Math.max(120, treeWidth))
   return (
-    <div className={preview ? 'files-panel files-panel--preview' : 'files-panel'} style={{ '--files-tree-width': `${boundedTreeWidth}px` } as CSSProperties}>
+    <div className={preview ? 'files-panel files-panel--preview' : 'files-panel'} style={{ '--files-tree-width': `${boundedTreeWidth}px` } as CSSProperties}
+      onClickCapture={() => { predictionRevision.current += 1 }}>
       <div className="files-panel__left">
       <div className="files-search">
         <Search size={13} />
@@ -701,7 +796,7 @@ export function FilesPanel({
         />
       </div>
 
-      <FileSearchSplit searching={isSearching} results={<>
+      <FileSearchSplit searching={isSearching} revealTree={Boolean(directoryReveal)} results={<>
         {searchLoading ? <p>{t('inspector.files.loading')}</p> : null}
         {searchError ? <p>{t('inspector.files.listError', { error: searchError })}</p> : null}
         {!searchLoading && !searchError && searchTruncated ? <p className="file-tree__skipped">{t('inspector.files.searchTruncated')}</p> : null}
@@ -775,6 +870,7 @@ export function FilesPanel({
                     <button
                       type="button"
                       className="file-tree__item is-directory"
+                      ref={directoryReveal === node.id ? revealButton : undefined}
                       style={{ '--file-tree-depth': node.depth } as CSSProperties}
                       title={nodeError ? `${node.path || node.name}\n${nodeError}` : node.path || node.name}
                       aria-expanded={isExpanded}

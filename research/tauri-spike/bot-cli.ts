@@ -4,6 +4,8 @@ import { Readable } from 'node:stream'
 import { isTerminalAgent } from './cli-plugins/adapters'
 import type { BotQueueAgent } from './bot-task-queue'
 import type { NamedBotTaskAgent } from './named-bot-tasks'
+import { isProjectBotCommand, isProjectSessionId, projectBotQuery } from './project-bot-commands'
+import type { ProjectBotCommand } from './project-bot-commands'
 
 type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | 'input-list' | 'input-handled' | 'input-next-turn' | 'agent-list' | 'agent-models' | 'task-plan' | 'task-list' | 'task-wait' | 'task-start' | 'task-continue' | 'queue-start' | 'queue-status' | 'queue-wait' | 'queue-resume' | 'queue-pause'
 
@@ -15,7 +17,7 @@ const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const TASK_NAME = BATCH_ID
 
 interface ParsedCommand {
-  command: BotCommand
+  command: BotCommand | ProjectBotCommand | 'project-send'
   args: Record<string, unknown>
   json: boolean
 }
@@ -29,6 +31,11 @@ Usage:
   aio-bot input-list [--json]
   aio-bot input-handled <input-id> [--json]
   aio-bot input-next-turn <input-id> [--json]
+  aio-bot project-status [--json]
+  aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
+  aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
+  aio-bot project-send --id <session-id> <prompt>|--stdin [--json]
+  aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
   aio-bot task-plan --stdin [--json]
@@ -62,6 +69,25 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
   if (json) values.splice(jsonIndex, 1)
   if (values.includes('--help') || values.includes('-h') || values.length === 0) return { help: true }
   const command = values.shift()
+  if (command === 'project-send') {
+    const [flag, id, prompt] = values
+    if (values.length !== 3 || flag !== '--id' || !isProjectSessionId(id)
+      || !prompt.trim() || (prompt.startsWith('--') && prompt !== '--stdin')) {
+      fail('project-send requires --id <session-id> and a prompt or --stdin')
+    }
+    return { command, args: prompt === '--stdin' ? { id, stdin: true } : { id, prompt }, json }
+  }
+  if (isProjectBotCommand(command)) {
+    const params = new URLSearchParams()
+    for (let index = 0; index < values.length; index += 2) {
+      const flag = values[index]
+      const value = values[index + 1]
+      if (!flag.startsWith('--') || !value || value.startsWith('--')) fail(`Invalid option for ${command}`)
+      params.append(flag.slice(2), value)
+    }
+    projectBotQuery(command, params)
+    return { command, args: { query: params.toString() }, json }
+  }
   if (command === 'queue-start' || command === 'queue-status' || command === 'queue-wait' || command === 'queue-resume' || command === 'queue-pause') {
     const batchId = values.shift()
     if (!batchId || !BATCH_ID.test(batchId)) fail('Queue commands require a valid batch id')
@@ -200,6 +226,12 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
 }
 
 export async function requestBotControl(baseUrl: string, token: string, parsed: ParsedCommand, timeoutMs = 10_000): Promise<unknown> {
+  if (parsed.command === 'project-send') {
+    return request(baseUrl, token, '/v1/project-send', 'POST', parsed.args, 0)
+  }
+  if (isProjectBotCommand(parsed.command)) {
+    return request(baseUrl, token, `/v1/${parsed.command}?${parsed.args.query}`, 'GET', undefined, timeoutMs)
+  }
   const terminalId = typeof parsed.args.terminalId === 'string' ? encodeURIComponent(parsed.args.terminalId) : ''
   let path = '/v1/terminals'
   let method = 'GET'
@@ -483,7 +515,7 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
         fail('task-plan stdin must contain a JSON object with a tasks array')
       }
       parsed.args.tasks = plan.tasks
-    } else if (parsed.command === 'task-start' || parsed.command === 'task-continue') parsed.args.prompt = value
+    } else if (parsed.command === 'task-start' || parsed.command === 'task-continue' || parsed.command === 'project-send') parsed.args.prompt = value
     else {
       if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_REPORT_BODY_BYTES) {
         fail('Report summary exceeds the request limit after JSON encoding')

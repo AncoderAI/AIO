@@ -1,12 +1,15 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { readPredictionEnabled, type Prediction } from '@/lib/prediction'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
-import { ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2 } from 'lucide-react'
+import { ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2, Wallet } from 'lucide-react'
 import { readSidebarHistoryState, Sidebar, writeSidebarHistoryState } from '@/components/Sidebar'
 import { WorktreeTrash } from '@/components/WorktreeTrash'
+import { SubscriptionPanel } from '@/components/SubscriptionPanel'
+import { prewarmSubscriptionUsage } from '@/lib/subscription-usage'
 import type { AgentWorktreeTrashEntry, HeadlessJob } from '@/types/api'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
-import { IconButton } from '@/components/ui'
+import { IconButton, Modal } from '@/components/ui'
 import { ChangesCard } from '@/components/ChangesCard'
 import { Composer } from '@/components/Composer'
 import { CodingCliPanel, type CodingChoice } from '@/components/CodingCliPanel'
@@ -31,7 +34,8 @@ import { absoluteProjectPath, type FilePreviewLink, type FilePreviewRequest } fr
 import { resolveProjectPath } from '@/lib/long-run-intent'
 import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
 import { openExternalUrl, revealPath } from '@/lib/desktop-actions'
-import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
+import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, headlessHistoryWorktree, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
+import { isProjectBot } from '@/lib/project-bot'
 import { SAMPLE_GIT, SAMPLE_PROJECTS, SAMPLE_SESSIONS, SAMPLE_SKILLS, SAMPLE_TRANSCRIPT } from '@/lib/data'
 import { HARNESS_AGENT_NAMES, HARNESS_PRODUCT_NAMES, HARNESS_SHORT_NAMES } from '@/lib/harness'
 import { AgentBrowserLayer, type AgentSlotRect } from '@/components/AgentBrowserLayer'
@@ -184,8 +188,26 @@ export default function App() {
   const sidebarHiddenForPage = UTILITY_VIEWS.has(view)
   const [gitGraphOpen, setGitGraphOpen] = useState(false)
   const [gitGraphMounted, setGitGraphMounted] = useState(false)
+  const predictionSequence = useRef(0)
+  const [predictionPanel, setPredictionPanel] = useState<{
+    id: number
+    projectId: string
+    cwd: string
+    action: Prediction
+    settle(success: boolean): void
+    status?: GitStatus
+  }>()
   const gitGraphVisible = gitGraphOpen && view === 'session'
+  const historyOpenRequest = useRef<{ projectId: string; summary?: HeadlessSessionSummary } | undefined>(undefined)
+  const cancelHistoryOpen = useCallback((matches?: (projectId: string, summary?: HeadlessSessionSummary) => boolean) => {
+    const target = historyOpenRequest.current
+    if (matches && (!target || !matches(target.projectId, target.summary))) return
+    historyOpenRequest.current = undefined
+  }, [])
+  const gitPrediction = predictionPanel?.action.type === 'git' ? predictionPanel : undefined
+  const sessionHiddenByGit = gitGraphVisible && !gitPrediction
   const setView = useCallback((nextView: WorkspaceView) => {
+    historyOpenRequest.current = undefined
     setPageHistory((history) => {
       if (nextView === 'session') return history.length ? [] : history
       const currentView = history.at(-1) ?? 'session'
@@ -213,8 +235,14 @@ export default function App() {
   const [noHarnessPromptDismissed, setNoHarnessPromptDismissed] = useState(false)
   const [browserGeneration, setBrowserGeneration] = useState(0)
   const [paletteOpen, setPaletteOpen] = useState(false)
-  const [worktreeTrashOpen, setWorktreeTrashOpen] = useState(false)
-  const openWorktreeTrash = useCallback(() => setWorktreeTrashOpen(true), [])
+  const [railPage, setRailPage] = useState<'trash' | 'subscriptions' | null>(null)
+  const [trashBusy, setTrashBusy] = useState(false)
+  const worktreeTrashOpen = railPage === 'trash'
+  const subscriptionsOpen = railPage === 'subscriptions'
+  const activeRailView = railPage ?? view
+  useEffect(() => {
+    void prewarmSubscriptionUsage()
+  }, [])
   const [submitting, setSubmitting] = useState(false)
   const { toast, setToast } = useToast()
   const [changesCardDismissed, setChangesCardDismissed] = useState(false)
@@ -588,7 +616,7 @@ export default function App() {
     reconcileTranscriptForEvent: workspace.reconcileTranscriptForEvent,
     showExtensionUi: extension.showExtensionUi, clearExtensionUi: extension.clearExtensionUi,
     refreshGit, refreshGitOnTerminalEvent: Boolean(activeCwd),
-    activeSessionVisible: view === 'session' && !gitGraphVisible,
+    activeSessionVisible: view === 'session' && !sessionHiddenByGit,
   })
 
   useEffect(() => { void refreshGit(); return () => { gitRequestRef.current += 1 } }, [refreshGit])
@@ -673,7 +701,17 @@ export default function App() {
   useEffect(() => { if (!activeAgentTabs.length) setAgentPreviewSelected(true) }, [activeAgentTabs.length])
   const agentTabVisible = inspectorVisible && !agentPreviewSelected && activeAgentTabId !== null
   const pluginScope = activeProject?.primaryFolder && !activeProject.inferred ? activeProject.primaryFolder : undefined
-  const pluginSkills = usePluginSkills({ bridge: ompReady ? bridge : null, harness: activeHarness, scope: pluginScope, generation: workspace.workspaceGeneration, initialSkills: bridge ? [] : SAMPLE_SKILLS, reportError })
+  const pluginSkills = usePluginSkills({ bridge, harness: activeHarness, scope: pluginScope, generation: workspace.workspaceGeneration, initialSkills: bridge ? [] : SAMPLE_SKILLS, reportError })
+  const enableWorkspaceSkill = bridge?.plugins.setSkillEnabled ? async (path: string) => {
+    try {
+      const installed = await bridge.plugins.setSkillEnabled!(path, true, pluginScope)
+      await pluginSkills.refresh()
+      return installed
+    } catch (error) {
+      reportError(error)
+      return undefined
+    }
+  } : undefined
   useEffect(() => () => { demoTimerRef.current.forEach(window.clearTimeout) }, [])
 
   const {
@@ -731,6 +769,52 @@ export default function App() {
     setView('session')
     if (gitSnapshot.cwd === activeCwd) void refreshGit()
   }, [activeCwd, gitSnapshot.cwd, refreshGit, setView])
+  const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
+  const [headlessPredictionScope, setHeadlessPredictionScope] = useState<string>()
+  const settlePrediction = predictionPanel?.settle
+  useLayoutEffect(() => () => settlePrediction?.(false), [settlePrediction])
+  useLayoutEffect(() => {
+    setPredictionPanel(undefined)
+  }, [activeProjectId, activeCwd, workspace.activeSessionId, headlessPredictionScope, view])
+  useLayoutEffect(() => {
+    if (predictionPanel && !(predictionPanel.action.type === 'git' ? gitGraphOpen : filesOpen)) setPredictionPanel(undefined)
+  }, [filesOpen, gitGraphOpen, predictionPanel])
+  const refreshPredictionGit = useCallback(async () => {
+    if (!bridge || !predictionPanel || predictionPanel.action.type !== 'git') return
+    const { id, cwd } = predictionPanel
+    try {
+      const status = await bridge.git.status(cwd)
+      setPredictionPanel((panel) => panel?.id === id ? { ...panel, status } : panel)
+    } catch (error) {
+      setPredictionPanel((panel) => panel?.id === id ? { ...panel, status: { isRepo: false, files: [], error: String(error) } } : panel)
+    }
+  }, [bridge, predictionPanel])
+  useEffect(() => {
+    if (predictionPanel?.action.type === 'git' && !predictionPanel.status) void refreshPredictionGit()
+  }, [predictionPanel, refreshPredictionGit])
+  const handlePredictionAction = useCallback((action: Prediction, target?: { projectId: string; cwd: string }) => {
+    if (!readPredictionEnabled() || !activeProjectId || !activeCwd || view !== 'session') return
+    const { projectId, cwd } = target ?? { projectId: activeProjectId, cwd: activeCwd }
+    if (!projectId || !cwd) return
+    if (action.type === 'git') {
+      if (!bridge?.git?.status) return
+      setFilesOpen(false)
+      setGitGraphMounted(true)
+      setGitGraphOpen(true)
+    } else if (action.type === 'directory' || action.type === 'file') {
+      setGitGraphOpen(false)
+      setFilesPaneMounted(true)
+      setFilesOpen(true)
+    } else return
+    cancelHistoryOpen()
+    return new Promise<boolean>((settle) => {
+      setPredictionPanel({ id: ++predictionSequence.current, action, projectId, cwd, settle })
+    })
+  }, [activeProjectId, activeCwd, view, bridge, cancelHistoryOpen])
+  const filePrediction = predictionPanel?.action.type !== 'git' ? predictionPanel : undefined
+  const fileProject = useMemo(() => activeProject && filePrediction && filePrediction.cwd !== activeProject.primaryFolder
+    ? { ...activeProject, id: filePrediction.projectId, primaryFolder: filePrediction.cwd, folders: [filePrediction.cwd] }
+    : activeProject, [activeProject, filePrediction])
   const hideSidebarOnExit = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (!autoHidePanels) return
     if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--sidebar, [data-testid="sidebar-hover-trigger"]')) return
@@ -1223,12 +1307,38 @@ export default function App() {
   const pendingRestoreRef = useRef(new Set<string>())
   const autoRestoreAttempted = useRef(new Set<string>())
   const [headlessHistory, setHeadlessHistory] = useState<Record<string, HeadlessSessionSummary[]>>({})
+  const [trashedWorktrees, setTrashedWorktrees] = useState<AgentWorktreeTrashEntry[]>([])
+  const trashRequest = useRef(0)
+  const refreshTrashedWorktrees = useStableCallback(() => {
+    const projects = bridge?.projects
+    if (!projects?.listTrashedAgentWorktrees) return
+    const request = ++trashRequest.current
+    void projects.listTrashedAgentWorktrees().then((entries) => {
+      if (request === trashRequest.current) setTrashedWorktrees(entries)
+    }).catch(reportError)
+  })
+  useEffect(() => {
+    if (workspaceReady) refreshTrashedWorktrees()
+  }, [bridge, workspaceReady, refreshTrashedWorktrees])
   const [runningHeadlessJobs, setRunningHeadlessJobs] = useState<HeadlessJob[]>([])
   const [backgroundSidebarSessions, setBackgroundSidebarSessions] = useState<Record<string, SessionRecord[]>>({})
   const shouldLoadSidebarProject = useStableCallback((id: string) => expandedHistoryProjects.has(id)
     || backgroundSidebarSessions[id]?.some((session) => session.status === 'running') === true)
-  const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
-  const historyOpenRequest = useRef(0)
+  const [activeProjectBotOwnerId, setActiveProjectBotOwnerId] = useState<string>()
+  const openProjectBot = useStableCallback(async (project: ProjectRecord) => {
+    const request = { projectId: project.id }
+    historyOpenRequest.current = request
+    const generation = workspace.workspaceRef.current.generation
+    try {
+      const owner = project.inferred ? await grantProject(project) : project
+      if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
+      if (workspace.workspaceRef.current.project?.id !== owner.id) void selectProject(owner)
+      headlessTabsRef.current?.openProjectBot(owner.id, owner.primaryFolder)
+      expandHeadlessPane()
+      setGitGraphOpen(false)
+      setView('session')
+    } catch (error) { if (historyOpenRequest.current === request) reportError(error) }
+  })
   const historyRequests = useRef(new Map<string, Promise<HeadlessSessionSummary[]>>())
   const warmedHistoryProject = useRef<string | undefined>(undefined)
   const refreshHeadlessHistory = useStableCallback((projectId: string) => {
@@ -1351,34 +1461,42 @@ export default function App() {
   const openHeadlessHistory = useStableCallback(async (summary: HeadlessSessionSummary) => {
     const project = projects.find(({ id }) => id === summary.projectId)
     if (!project || !bridge?.headless?.readSession) return
-    const request = ++historyOpenRequest.current
+    if (isProjectBot(summary, project.id)) {
+      await openProjectBot(project)
+      return
+    }
+    const request = { projectId: project.id, summary }
+    historyOpenRequest.current = request
     const generation = workspace.workspaceRef.current.generation
-    try {
-      const restored = await bridge.headless.readSession(project.id, summary.id)
-      if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
-      if (!restored) throw new Error(t('app.toast.referencedSessionUnavailable'))
-      const [worktrees, trash] = await Promise.all([
-        bridge.projects.listAgentWorktrees?.(project.primaryFolder, false) ?? [],
-        restored.cwd !== project.primaryFolder ? bridge.projects.listTrashedAgentWorktrees?.() ?? [] : [],
-      ])
-      if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
-      if (trash.some((entry) => entry.ownerProjectId === project.id && entry.cwd === restored.cwd)) {
-        openWorktreeTrash()
-        return
-      }
-      const worktree = worktrees.find((entry) => entry.cwd === restored.cwd)
-      const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
-      const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
-      // The tab scope is keyed by the same cwd the workbench renders with. Using
-      // the terminal workspace path here could restore a tab into a scope the
-      // user never sees, which made clicking a history tab look like a no-op.
-      const sourceCwd = inCurrentProject ? activeCwd ?? project.primaryFolder : project.primaryFolder
+    const isCurrent = () => historyOpenRequest.current === request && workspace.workspaceRef.current.generation === generation
+    const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
+    const sourceCwd = inCurrentProject ? activeCwd ?? project.primaryFolder : project.primaryFolder
+    const reveal = () => {
       if (!inCurrentProject) void selectProject(project)
-      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id)
       expandHeadlessPane()
       setGitGraphOpen(false)
       setView('session')
-    } catch (error) { if (historyOpenRequest.current === request) reportError(error) }
+    }
+    try {
+      // Worktree histories must recheck trash and release state before enabling input.
+      if (summary.cwd === project.primaryFolder && headlessTabsRef.current?.selectLoadedSession(summary, sourceCwd)) {
+        reveal()
+        return
+      }
+      const [restored, worktrees, knownTrash] = await Promise.all([
+        bridge.headless.readSession(project.id, summary.id),
+        bridge.projects.listAgentWorktrees?.(project.primaryFolder, false) ?? [],
+        summary.cwd !== project.primaryFolder ? bridge.projects.listTrashedAgentWorktrees?.() ?? [] : undefined,
+      ])
+      if (!isCurrent()) return
+      if (!restored) throw new Error(t('app.toast.referencedSessionUnavailable'))
+      const trash = knownTrash ?? (restored.cwd !== project.primaryFolder ? await bridge.projects.listTrashedAgentWorktrees?.() ?? [] : [])
+      if (!isCurrent()) return
+      const { worktree, readOnly } = headlessHistoryWorktree(project, restored.cwd, worktrees, trash, platform)
+      const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
+      if (!headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly)) return
+      reveal()
+    } catch (error) { if (isCurrent()) reportError(error) }
   })
   const worktreeProjectNames = useMemo(() => new Map([...projectLibrary, ...projects].map((project) => [project.id, project.name])), [projectLibrary, projects])
   const restoreWorktreeTab = useStableCallback(async (entry: AgentWorktreeTrashEntry) => {
@@ -1387,12 +1505,14 @@ export default function App() {
     const project = projects.find((item) => item.id === entry.ownerProjectId) ?? projectLibrary.find((item) => item.id === entry.ownerProjectId)
     if (!restore || !tabs || !project) throw new Error(t('worktreeTrash.ownerUnavailable'))
     const restored = await restore(entry.id)
+    setTrashedWorktrees((entries) => entries.filter((row) => row.id !== entry.id))
+    refreshTrashedWorktrees()
     if (workspace.workspaceRef.current.project?.id !== project.id) void selectProject(project)
+    setRailPage(null)
     tabs.restoreWorktreeTab(restored.tab, workspace.workspaceRef.current.cwd ?? project.primaryFolder)
     expandHeadlessPane()
     setGitGraphOpen(false)
     setView('session')
-    setWorktreeTrashOpen(false)
   })
   useEffect(() => {
     if (!codingSelectorAvailable || !bridge?.terminal.listRestorable || !workspaceReady || !expandedHistoryProjects.size) return
@@ -1467,7 +1587,7 @@ export default function App() {
     : view === 'activity' ? <ActivityPage />
     : view === 'plugins' && !ompReady ? <div className="page scroll-area"><div className="page-container">{cliSettings}</div></div>
     : view === 'plugins' ? <PluginsPage cliSettings={cliSettings} harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} activeProjectPath={activeProject?.primaryFolder} askUserEnabled={settingsState.settings.askUserEnabled} onSetAskUserEnabled={(enabled) => settingsState.updateSettings({ askUserEnabled: enabled })} browserEnabled={settingsState.settings.browserEnabled} onSetBrowserEnabled={(enabled) => settingsState.updateSettings({ browserEnabled: enabled })} onOpenExternal={openExternal} onRefresh={pluginSkills.refresh} onInstall={installSkill} onInstallExtension={installExtension} onConnectMcp={connectMcp} onSetMcpEnabled={setMcpEnabled} onMutateCapability={mutateCapability} />
-    : view === 'skills' ? <SkillsPage harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} onRefresh={pluginSkills.refresh} onReveal={revealInFileManager} onReadDocument={(path) => bridge ? bridge.plugins.readSkillDocument(path, activeHarness) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} skillRun={liveSkillRun ?? undefined} onStartSkillRun={async (options: SkillRunStartOptions) => { if (!bridge) throw new Error(t('app.error.skillsDesktopOnly')); setLiveSkillRun(await bridge.skillRuns.start(options)) }} onStopSkillRun={async () => { if (!bridge) return; await bridge.skillRuns.stop() }} onContinueSkillRun={async (runId) => { if (!bridge) return; setLiveSkillRun(await bridge.skillRuns.continue(runId, 30 * 60_000)) }} onInstallSkillRun={async (runId, name) => { if (!bridge) return; await bridge.skillRuns.install(runId, name); await pluginSkills.refresh(); setToast('Skill installed to your personal library.') }} onReportSkillRun={(runId) => bridge ? bridge.skillRuns.report(runId) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} />
+    : view === 'skills' ? <SkillsPage harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} onRefresh={pluginSkills.refresh} onReveal={revealInFileManager} onReadDocument={(path) => bridge ? bridge.plugins.readSkillDocument(path, activeHarness) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} onImportSkills={bridge?.plugins.importSkills ? (input) => bridge.plugins.importSkills!(input) : undefined} onSetSkillEnabled={bridge?.plugins.setSkillEnabled ? async (path, enabled) => { await bridge.plugins.setSkillEnabled!(path, enabled, pluginScope) } : undefined} skillRun={liveSkillRun ?? undefined} onStartSkillRun={async (options: SkillRunStartOptions) => { if (!bridge) throw new Error(t('app.error.skillsDesktopOnly')); setLiveSkillRun(await bridge.skillRuns.start(options)) }} onStopSkillRun={async () => { if (!bridge) return; await bridge.skillRuns.stop() }} onContinueSkillRun={async (runId) => { if (!bridge) return; setLiveSkillRun(await bridge.skillRuns.continue(runId, 30 * 60_000)) }} onInstallSkillRun={async (runId, name) => { if (!bridge) return; await bridge.skillRuns.install(runId, name); await pluginSkills.refresh(); setToast('Skill installed to your personal library.') }} onReportSkillRun={(runId) => bridge ? bridge.skillRuns.report(runId) : Promise.reject(new Error(t('app.error.skillsDesktopOnly')))} />
     : view === 'usage' ? <UsageDashboard api={bridge?.usage} />
     : view === 'gateway' ? <div className="settings-content__inner"><GatewaySettings bridge={bridge} plugins={cliPlugins} /></div>
     : view === 'settings' ? <SettingsPage cliSettings={cliSettings} showOmpSettings={!registry || cliPlugins.some((plugin) => plugin.id === 'omp' && plugin.installed && plugin.enabled)} initialSection={settingsSectionRequest.section} initialSectionRequestId={settingsSectionRequest.id} settings={settingsState.settings} meta={meta} providerCatalog={provider.catalog} onUpdate={settingsState.updateSettings} onRefreshHarnesses={refreshDetectedHarnesses} onRefreshProviders={() => provider.refresh(true)} onSetProviderEnabled={provider.setEnabled} onSetAllProvidersEnabled={provider.setAllEnabled} onSetAllProvidersDisabled={provider.setAllDisabled} onSetModelEnabled={provider.setModelEnabled} onResetBrowser={async () => {
@@ -1659,7 +1779,7 @@ export default function App() {
   }
   const ordinaryConversation = (controls?: ReactNode) => (
     <main className={`conversation-pane ${!dualWorkspaceEnabled && terminalOpen && compactTerminalWorkspace ? 'conversation-pane--terminal-compact' : ''}`}>
-      <CodingCliPanel onPrepareTerminal={dualWorkspaceEnabled ? undefined : preloadTerminalDrawer} onRefreshCliPlugins={registry && !ompReady ? redetectCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={dualWorkspaceEnabled ? (agent) => headlessTabsRef.current?.openTab(agent) : setCodingChoice}
+      <CodingCliPanel skills={pluginSkills.skills} onEnableSkill={enableWorkspaceSkill} onPrepareTerminal={dualWorkspaceEnabled ? undefined : preloadTerminalDrawer} onRefreshCliPlugins={registry && !ompReady ? redetectCliPlugins : undefined} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugins={manageCliPlugins} enabled={codingSelectorAvailable} cwd={activeCwd} selected={codingChoice} onSelect={dualWorkspaceEnabled ? (agent) => headlessTabsRef.current?.openTab(agent) : setCodingChoice}
         botPicker={dualWorkspaceEnabled ? controls : terminalBotPicker}
         terminalTarget={!dualWorkspaceEnabled && botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : undefined}
         onLaunch={dualWorkspaceEnabled ? undefined : (agent, fresh) => { void openTerminal(agent, fresh) }} onSendToTerminal={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? sendComposerToBot : terminalOpen && terminalAgent !== 'omp' && terminalAgent === codingChoice ? sendComposerToTerminal : undefined}
@@ -1680,7 +1800,7 @@ export default function App() {
           } : undefined}
         /> : null}
         {dualWorkspaceEnabled ? null : changesCard}
-        <Composer compactHeadless={dualWorkspaceEnabled} runtimePicker={dualWorkspaceEnabled ? controls : runtimePicker} botPicker={dualWorkspaceEnabled ? undefined : terminalBotPicker} terminalTarget={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : ompTerminalActive ? 'OMP' : undefined} key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} submitting={submitting && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} loading={workspace.loadingSession && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} nightTasksAvailable={!dualWorkspaceEnabled && Boolean(bridge && activeProject && !activeProject.inferred && worktrees.length > 0)} onCreateNightTask={!dualWorkspaceEnabled && bridge ? createNightTask : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={dualWorkspaceEnabled ? undefined : terminalSelection} getTerminalContext={dualWorkspaceEnabled ? undefined : () => terminalDrawerRef.current?.readSelectionContext()} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendConversationPrompt} onSendToTerminal={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? sendComposerToBot : ompTerminalActive ? sendComposerToTerminal : undefined} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={dualWorkspaceEnabled ? undefined : () => { terminalDrawerRef.current?.clearSelection() }} />
+        <Composer onPredictionAction={handlePredictionAction} onEnableSkill={enableWorkspaceSkill} compactHeadless={dualWorkspaceEnabled} runtimePicker={dualWorkspaceEnabled ? controls : runtimePicker} botPicker={dualWorkspaceEnabled ? undefined : terminalBotPicker} terminalTarget={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? BOT_AGENT_LABELS[botChoice] : ompTerminalActive ? 'OMP' : undefined} key={workspace.activeSessionId ? `${activeProject?.id ?? 'no-project'}:${workspace.activeSessionId}` : `${activeProject?.id ?? 'no-project'}:new:${workspace.workspaceGeneration}`} busy={busy && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} submitting={submitting && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} loading={workspace.loadingSession && (dualWorkspaceEnabled || (botChoice === 'none' && !ompTerminalActive))} disabled={!activeProject} messageEnterAction={settingsState.settings.messageEnterAction} model={provider.model} effort={provider.effort} modelsByProvider={provider.modelsByProvider} providers={provider.catalog?.providers ?? EMPTY_PROVIDERS} reasoningLevels={provider.reasoningLevels} fast={provider.fast} fastSupported={provider.selectedModel?.fastModeSupported ?? false} fastAvailable={workspace.runtime?.fastModeAvailable !== false} worktrees={worktrees} activeWorktreePath={activeProject?.primaryFolder} checkoutLabel={git.branch ?? activeProject?.gitBranch ?? activeProject?.name} worktreesLoading={worktreesLoading} onOpenWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? openWorktree : undefined} onCreateWorktree={bridge && activeProject && !activeProject.inferred && worktrees.length > 0 ? createWorktree : undefined} longRunActive={longRunActive} nightTasksAvailable={!dualWorkspaceEnabled && Boolean(bridge && activeProject && !activeProject.inferred && worktrees.length > 0)} onCreateNightTask={!dualWorkspaceEnabled && bridge ? createNightTask : undefined} agentName={HARNESS_AGENT_NAMES[activeHarness]} shortName={HARNESS_SHORT_NAMES[activeHarness]} imageInputSupported={provider.model === 'auto' || Boolean(provider.selectedModel?.input.includes('image'))} contextUsage={workspace.runtime?.contextUsage} skills={pluginSkills.skills} sessions={mentionableSessions} annotations={browserAnnotations.annotations} terminalSelection={dualWorkspaceEnabled ? undefined : terminalSelection} getTerminalContext={dualWorkspaceEnabled ? undefined : () => terminalDrawerRef.current?.readSelectionContext()} queuedMessages={queuedMessages} onDeleteQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} onEditQueuedMessage={(message) => workspace.removeQueuedPrompt(message.id)} sendSignal={browserAnnotations.sendSignal} onModelChange={provider.changeModel} onEffortChange={provider.changeEffort} onFastChange={provider.changeFast} onSend={sendConversationPrompt} onSendToTerminal={dualWorkspaceEnabled ? undefined : botChoice !== 'none' ? sendComposerToBot : ompTerminalActive ? sendComposerToTerminal : undefined} onStop={stopRuntime} onRemoveAnnotation={browserAnnotations.remove} onClearAnnotations={browserAnnotations.clear} onClearTerminalSelection={dualWorkspaceEnabled ? undefined : () => { terminalDrawerRef.current?.clearSelection() }} />
       </div>
       </div>
       )} />
@@ -1701,9 +1821,11 @@ export default function App() {
         terminalDrawerRef.current?.focus()
       }
     }}>
-    <div className="sidebar-rail" onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
-      <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarLocked} onPointerEnter={revealAutomaticSidebar} onFocus={revealAutomaticSidebar} onClick={worktreeTrashOpen ? () => setWorktreeTrashOpen(false) : toggleSidebar}><PanelLeft size={17} /></IconButton>
-      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={filesOpen ? 'is-active' : ''} onClick={() => {
+    <div className="sidebar-rail" inert={trashBusy || undefined} onClickCapture={(event) => {
+      if (railPage && event.target instanceof Element && !event.target.closest('#workbench-subscriptions-button, #workbench-worktree-trash-button')) setRailPage(null)
+    }} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>
+      <IconButton data-testid="sidebar-hover-trigger" label={t(sidebarVisible ? 'layout.hideSidebar' : 'layout.showSidebar', { shortcut: shortcutLabel(platform, ['Primary', 'B']) })} aria-expanded={sidebarVisible} aria-controls="workbench-sidebar" disabled={sidebarLocked} onPointerEnter={railPage ? undefined : revealAutomaticSidebar} onFocus={railPage ? undefined : revealAutomaticSidebar} onClick={toggleSidebar}><PanelLeft size={17} /></IconButton>
+      <IconButton id="workbench-files-button" label={t('inspector.tabs.files')} aria-expanded={filesOpen} aria-controls="inspector-panel-files" className={!railPage && filesOpen ? 'is-active' : ''} onClick={() => {
         if (!filesOpen) {
           setGitGraphOpen(false)
           setFilesPaneMounted(true)
@@ -1717,7 +1839,7 @@ export default function App() {
           </g>
         </svg>
       </IconButton>
-      <IconButton id="workbench-git-button" data-testid="workbench-git-button" label={t('gitWorkspace.toggle')} aria-expanded={gitGraphVisible} aria-controls="workbench-git-pane" className={gitGraphVisible ? 'is-active' : ''} onClick={() => {
+      <IconButton id="workbench-git-button" data-testid="workbench-git-button" label={t('gitWorkspace.toggle')} aria-expanded={gitGraphVisible} aria-controls="workbench-git-pane" className={!railPage && gitGraphVisible ? 'is-active' : ''} onClick={() => {
         if (gitGraphVisible) setGitGraphOpen(false)
         else openChanges()
       }}><GitBranch size={17} /></IconButton>
@@ -1732,18 +1854,20 @@ export default function App() {
         modelsByProvider={provider.modelsByProvider}
         providers={provider.catalog?.providers ?? EMPTY_PROVIDERS}
       /> : null}
-      {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-expanded={worktreeTrashOpen} aria-controls="workbench-worktree-trash" className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => setWorktreeTrashOpen((open) => !open)}><Trash2 size={17} /></IconButton> : null}
-      <IconButton id="workbench-usage-button" label={t('usage.title')} className={view === 'usage' ? 'is-active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
-      <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={view === 'gateway' ? 'is-active' : ''} aria-current={view === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
-      <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={view === 'settings' ? 'is-active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
+      <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => setRailPage(subscriptionsOpen ? null : 'subscriptions')}><Wallet size={17} /></IconButton>
+      {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-haspopup="dialog" aria-expanded={worktreeTrashOpen} className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => setRailPage(worktreeTrashOpen ? null : 'trash')}><Trash2 size={17} /></IconButton> : null}
+      <IconButton id="workbench-usage-button" label={t('usage.title')} className={activeRailView === 'usage' ? 'is-active' : ''} aria-current={activeRailView === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
+      <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={activeRailView === 'gateway' ? 'is-active' : ''} aria-current={activeRailView === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
+      <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={activeRailView === 'settings' ? 'is-active' : ''} aria-current={activeRailView === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
     </div>
-    {autoHidePanels || sidebarVisible || worktreeTrashOpen ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} inert={autoHidePanels && !sidebarVisible && !worktreeTrashOpen ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}>{worktreeTrashOpen ? <WorktreeTrash projectNames={worktreeProjectNames} onClose={() => setWorktreeTrashOpen(false)} onRestore={restoreWorktreeTab} /> : <Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} runningHeadlessJobs={runningHeadlessJobs} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} />}</div> : null}
-    {!autoHidePanels && (sidebarVisible || worktreeTrashOpen) ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={worktreeTrashOpen ? () => setWorktreeTrashOpen(false) : toggleSidebar} /> : null}
+    <div className="workbench-content" inert={railPage !== null || undefined}>
+    {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} trashedWorktrees={trashedWorktrees} runningHeadlessJobs={runningHeadlessJobs} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} activeProjectBotOwnerId={activeProjectBotOwnerId} onOpenProjectBot={dualWorkspaceEnabled ? openProjectBot : undefined} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
+    {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
     {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
-      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} previewRequest={filePreviewRequest} /></Suspense>
+      <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel predictionTarget={filesOpen ? filePrediction : undefined} project={fileProject} git={fileProject === activeProject ? git : { isRepo: false, files: [] }} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} previewRequest={filePreviewRequest} /></Suspense>
     </aside> : null}
     {filesOpen ? <ResizeHandle orientation="vertical" inverted label={t(filePreviewOpen ? 'inspector.files.resizeDock' : 'inspector.files.resizeTree')} value={filesPaneWidth} min={filesPaneMin} max={filePreviewOpen ? filesDockMax : filesTreeMax} defaultValue={filePreviewOpen ? FILES_DOCK_DEFAULT : FILES_TREE_DEFAULT} containerSelector=".app-shell" cssVariable="--files-pane-user-width" testId="files-dock-resize" onChange={filePreviewOpen ? resizeFilesDock : resizeFilesTree} /> : null}
-    <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && (sidebarVisible || worktreeTrashOpen) ? true : undefined}>
+    <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
       <TitleToolbar notice={view === 'session' && dualWorkspaceEnabled ? changesCard : undefined} project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} showInspector={!gitGraphVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} terminalOpen={terminalVisible} onToggleTerminal={toggleTerminal} onCreateTerminal={codingSelectorAvailable ? createTerminal : undefined} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
         <NightTaskList
@@ -1759,15 +1883,16 @@ export default function App() {
       </div>
       {gitGraphMounted ? <section id="workbench-git-pane" className="workbench__content" aria-labelledby="workbench-git-button" hidden={!gitGraphVisible}>
         <Suspense fallback={<LoadingPanel label="git-graph" />}>
-          <GitWorkspace key={activeCwd} active={gitGraphVisible} projectRoot={activeCwd} projectName={activeProject?.name} status={git} statusPending={Boolean(bridge && activeCwd && !activeProject?.inferred && gitSnapshot.cwd !== activeCwd)} onRefreshStatus={refreshGit} />
+          {gitPrediction ? <GitWorkspace key={gitPrediction.cwd} active={gitGraphVisible} projectRoot={gitPrediction.cwd} projectName={gitPrediction.cwd} status={gitPrediction.status ?? { isRepo: false, files: [] }} statusPending={!gitPrediction.status} onPredictionReady={gitPrediction.settle} onRefreshStatus={refreshPredictionGit} /> : <GitWorkspace key={activeCwd} active={gitGraphVisible} projectRoot={activeCwd} projectName={activeProject?.name} status={git} statusPending={Boolean(bridge && activeCwd && !activeProject?.inferred && gitSnapshot.cwd !== activeCwd)} onRefreshStatus={refreshGit} />}
         </Suspense>
       </section> : null}
-      <div className="workbench__content" hidden={gitGraphVisible}><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
+      <div className="workbench__content" hidden={sessionHiddenByGit}><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
         <div ref={layout.sessionWorkspaceRef} className="conversation-column">
           {dualWorkspaceEnabled ? <>
             <div className="dual-workspace-viewport" hidden={view !== 'session'}>
               <DualWorkspace
                 terminal={<>{terminalDock}<TerminalWorkspaceInput
+                  skills={pluginSkills.skills} onEnableSkill={enableWorkspaceSkill}
                   key={`${terminalProjectKey ?? ''}\0${activeCwd ?? ''}`}
                   cwd={activeCwd}
                   agent={workspaceTerminalAgent}
@@ -1787,8 +1912,10 @@ export default function App() {
                   canCancelSubmission={Boolean(bridge?.terminal.cancelTaskSubmission)}
                   onSend={submitTerminalWorkspaceInput}
                 /></>}
-                headless={<HeadlessWorkspaceTabs
+                headless={<HeadlessWorkspaceTabs skills={pluginSkills.skills} onEnableSkill={enableWorkspaceSkill}
+                  onPredictionAction={handlePredictionAction}
                   ref={headlessTabsRef}
+                  projects={projects}
                   cardsLayout={settingsState.settings.headlessWorkspaceCards}
                   onCardsLayoutChange={(headlessWorkspaceCards) => { void settingsState.updateSettings({ headlessWorkspaceCards }) }}
                   onError={reportError}
@@ -1803,12 +1930,18 @@ export default function App() {
                   resolveModelRoute={resolveGatewayRoute}
                   renderModelPicker={headlessModelPicker}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
+                  onPredictionScopeChange={setHeadlessPredictionScope}
+                  onActiveProjectBotChange={setActiveProjectBotOwnerId}
+                  onTrashChange={refreshTrashedWorktrees}
+                  onNavigate={cancelHistoryOpen}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacyUpdatedAt={activeSession?.updatedAt}
                   legacyMessages={workspace.messages}
                   legacy={(visible, controls, codexModel, codexReasoningEffort) => <>
                     {workspace.activeSessionId ? ordinaryConversation(controls) : null}
                     <HeadlessBotWorkspace
+                      skills={pluginSkills.skills} onEnableSkill={enableWorkspaceSkill}
+                      onPredictionAction={handlePredictionAction}
                       projectId={activeProject?.id}
                       cwd={activeCwd}
                       choice={defaultWorkspaceCli ?? 'none'}
@@ -1841,6 +1974,9 @@ export default function App() {
           {!autoHidePanels && inspectorVisible ? <button type="button" className="panel-scrim panel-scrim--inspector" aria-label={t('app.closeInspectorAria')} onClick={closeInspector} /> : null}
       </div></div>
     </div>
+    </div>
+    {worktreeTrashOpen ? <WorktreeTrash onBusyChange={setTrashBusy} onTrashChange={refreshTrashedWorktrees} projectNames={worktreeProjectNames} onClose={() => setRailPage(null)} onRestore={restoreWorktreeTab} /> : null}
+    {subscriptionsOpen ? <Modal fullPage title={t('subscriptions.title')} onClose={() => setRailPage(null)}><SubscriptionPanel /></Modal> : null}
     {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={startNewSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} onVaultDemo={() => { void sendPrompt(ANCODER_VAULT_DEMO_PROMPT).catch(() => undefined) }} platform={platform} /></Suspense> : null}
     {extension.extensionUi ? <Suspense fallback={<LoadingPanel label="request" />}><ExtensionUiModal request={extension.extensionUi.request} onRespond={(response) => void extension.respondToExtensionUi(response)} platform={platform} /></Suspense> : null}
     {!registry && meta && workspaceReady && !settingsState.settings.onboardingCompleted ? (

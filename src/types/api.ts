@@ -1010,6 +1010,7 @@ export interface BotDispatchSummary {
 }
 
 export interface HeadlessStartOptions {
+  predictionId?: string
   pluginId: HeadlessProvider
   projectId: string
   cwd: string
@@ -1023,6 +1024,7 @@ export interface HeadlessStartOptions {
   worktreeId?: string
   /** Stable owner for child tasks delegated by a Bot across headless turns. */
   botConversationId?: string
+  botHandoffFrom?: HeadlessProvider
 }
 
 export interface HeadlessToolProgress {
@@ -1047,7 +1049,22 @@ export interface BotRecoveryResult {
   updatedAt: string
 }
 
+export interface FeishuState {
+  appId: string
+  status: string
+  code?: string
+  expiresAt?: number
+  pending?: string
+  pendingId?: string
+  notice?: string
+  bound?: string
+  jobId?: string
+}
+
 export interface HeadlessJob {
+  prediction?: import('../lib/prediction-protocol').Prediction
+  predictionId?: string
+  inputPredictionAvailable?: boolean
   id: string
   pluginId: HeadlessProvider
   projectId?: string
@@ -1301,6 +1318,13 @@ export interface SubscriptionUsage {
 
 export interface PrimeWorkApi {
   subscriptions?: { list(): Promise<SubscriptionUsage[]> }
+  feishu?: {
+    status(): Promise<FeishuState>
+    configure(appId: string, appSecret: string): Promise<FeishuState>
+    pair(jobId: string): Promise<FeishuState>
+    confirm(pendingId: string): Promise<FeishuState>
+    disable(): Promise<FeishuState>
+  }
   grokBuild?: {
     status(): Promise<GrokBuildStatus>
     listModels?(): Promise<GrokBuildModel[]>
@@ -1317,6 +1341,10 @@ export interface PrimeWorkApi {
     chooseExecutable(): Promise<string | null>
   }
   headless?: {
+    setPredictionEnabled?(enabled: boolean): Promise<void>
+    predictAfterAction?(id: string, action: import('../lib/prediction-protocol').Prediction): Promise<import('../lib/prediction-protocol').Prediction | undefined>
+    setInputPredictionEnabled?(enabled: boolean): Promise<void>
+    predictInput?(id: string, draft: string, cursor: number): Promise<string | undefined>
     run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void, signal?: AbortSignal): Promise<HeadlessTask>
     listCodexModels?(cwd: string): Promise<CodexHeadlessModel[]>
     start(options: HeadlessStartOptions): Promise<HeadlessJob>
@@ -1369,6 +1397,9 @@ export interface PrimeWorkApi {
     diffAgentWorktree?(cwd: string, id: string): Promise<GitDiff>
     openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>
     openFolder?(projectId: string): Promise<void>
+    listPairingOwners?(projectId: string): Promise<{ ownerId: string; tasks: string[] }[]>
+    issuePairingCode?(projectId: string, ownerId?: string): Promise<{ code: string; expiresAt: string }>
+    revokePairings?(projectId: string): Promise<boolean>
     createWorktree(cwd: string, branch: string, harness?: HarnessId): Promise<ProjectRecord | null>
     add(harness?: HarnessId): Promise<ProjectRecord | null>
     grantInferred(path: string, harness?: HarnessId): Promise<ProjectRecord>
@@ -1421,6 +1452,7 @@ export interface PrimeWorkApi {
     onChanged(callback: (snapshot: SkillRunSnapshot) => void): () => void
   }
   usage?: {
+    snapshot?(): Promise<UsageResult | null>
     query(query?: UsageQuery): Promise<UsageResult>
   }
   gateway?: {
@@ -1466,6 +1498,8 @@ export interface PrimeWorkApi {
   }
   git: { status(cwd: string): Promise<GitStatus>; diff(cwd: string, path?: string, staged?: boolean): Promise<GitDiff>; history?(cwd: string, options?: { limit?: number; branch?: string; includeRemotes?: boolean }): Promise<GitHistory>; commitDetails?(cwd: string, hash: string): Promise<GitCommitDetails>; compareCommits?(cwd: string, baseHash: string, targetHash: string): Promise<GitCommitFile[]>; commitDiff?(cwd: string, targetHash: string, file: GitCommitFile, baseHash?: string): Promise<GitDiff>; stage(cwd: string, paths: string[]): Promise<boolean>; unstage(cwd: string, paths: string[]): Promise<boolean>; restore(cwd: string, paths: string[]): Promise<boolean>; commit(cwd: string, message: string): Promise<ProcessOutcome> }
   plugins: {
+    importSkills?(input: { files: Array<{ path: string; data: string }> }): Promise<{ installed: string[]; skipped: string[] }>
+    setSkillEnabled?(path: string, enabled: boolean, scope?: string): Promise<string>
     list(projectPath?: string, harness?: HarnessId): Promise<PluginCatalog>
     install(source: string, harness?: HarnessId): Promise<ProcessOutcome>
     installExtension(input: ExtensionInstallInput, harness?: HarnessId): Promise<ProcessOutcome>

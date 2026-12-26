@@ -5,11 +5,16 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
 
 const require = createRequire(import.meta.url)
 const esbuild = require(require.resolve('esbuild', {
   paths: [dirname(require.resolve('vite/package.json'))],
 })) as { build(options: Record<string, unknown>): Promise<void> }
+
+function workbenchEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^AIO_BOT_/i.test(key)))
+}
 
 class WorkbenchProcess {
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>()
@@ -91,24 +96,12 @@ async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ id?:
 }
 
 async function waitForFile(path: string): Promise<void> {
-  const deadline = Date.now() + 15_000
+  const deadline = Date.now() + 30_000
   while (Date.now() < deadline) {
     if (await stat(path).then(() => true, () => false)) return
     await new Promise((resolveWait) => setTimeout(resolveWait, 25))
   }
   throw new Error(`Timed out waiting for ${path}`)
-}
-
-async function waitForNamedResume(profile: string, task: string): Promise<string> {
-  const path = join(profile, 'named-bot-tasks-v1.json')
-  const deadline = Date.now() + 10_000
-  while (Date.now() < deadline) {
-    const state = await readFile(path, 'utf8').then((text) => JSON.parse(text) as { tasks: Array<{ task: string; resume?: string }> }, () => undefined)
-    const resume = state?.tasks.find((candidate) => candidate.task === task)?.resume
-    if (resume) return resume
-    await new Promise((resolveWait) => setTimeout(resolveWait, 25))
-  }
-  throw new Error(`Timed out waiting for ${task} resume checkpoint`)
 }
 
 async function buildSidecars(directory: string): Promise<{ service: string }> {
@@ -191,23 +184,73 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         ? await runCli(['task-start', 'persistent-child', 'codex', 'remember-secret', '--json'])
         : await runCli(['task-continue', 'persistent-child', 'recall-secret', '--json'])
     } else if (prompt.includes('KILL BOT TURN')) {
-      text = await runCli(['task-start', 'interrupted-child', 'codex', 'hang-before-result', '--json'])
+      const pending = runCli(['task-start', 'interrupted-child', 'codex', 'hang-before-result', '--json'])
+      if (process.env.AIO_TEST_BLOCK_MODE === 'after-native') {
+        const fs = require('node:fs')
+        const phase = process.env.AIO_TEST_PHASE_FILE
+        const flushCheckpoint = async () => {
+          const deadline = Date.now() + 20000
+          while (!fs.existsSync(phase + '.started')) {
+            if (Date.now() >= deadline) throw new Error('Child did not start its native turn')
+            await new Promise((resolve) => setTimeout(resolve, 50))
+          }
+          // The parent owns the task. Its list request waits for queued checkpoint
+          // writes, so the test never opens the state file during atomic replacement.
+          await runCli(['task-list', '--json'])
+          fs.writeFileSync(phase, 'checkpoint-flushed')
+        }
+        await Promise.race([pending, flushCheckpoint()])
+      }
+      text = await pending
     } else if (prompt.includes('INSPECT KILLED TASK')) {
       text = await runCli(['task-list', '--json'])
     } else if (prompt.includes('RECOVER KILLED TASK') || prompt.includes('TRY UNKNOWN TASK')) {
       text = await runCli(['task-continue', 'interrupted-child', 'recall-secret', '--json'])
+    } else if (prompt.includes('QUERY PROJECT BOT')) {
+      const commands = [
+        ['project-status'],
+        ['project-board', '--limit', '1'],
+        ['project-sessions'],
+        ['project-worktrees'],
+        ['project-terminals'],
+      ]
+      const reports = []
+      for (const command of commands) reports.push(JSON.parse(await runCli([...command, '--json'])))
+      const ordinary = reports[2].rows.find((row) => row.title.includes('VISIBLE WORKSPACE'))
+      if (ordinary) reports.push(JSON.parse(await runCli(['project-read', '--id', ordinary.id, '--limit', '2', '--json'])))
+      const foreignId = /FOREIGN_ID=(coding:[\w-]+)/.exec(prompt)?.[1]
+      if (foreignId) reports.push(JSON.parse(await runCli(['project-read', '--id', foreignId, '--json'])))
+      const restricted = await runCli(['task-list', '--json']).then(() => false, (error) => String(error).includes('Project Bot token can only query'))
+      const denied = await runCli(['project-send', '--id', foreignId, 'must fail']).then(() => false, () => true)
+      const sent = await runCli(['project-send', '--id', ordinary.id, 'PROJECT DELIVERY', '--json'])
+      text = JSON.stringify({ reports, restricted, denied, sent: JSON.parse(sent) })
+    } else if (prompt.includes('PROJECT DELIVERY')) {
+      text = resumed ? 'ORIGINAL BOT RECEIVED' : 'WRONG SESSION'
+    } else if (prompt.includes('CHECK ORDINARY ISOLATION')) {
+      text = await runCli(['project-status', '--json']).then(() => 'UNEXPECTED PROJECT ACCESS', (error) => String(error))
     } else if (prompt.includes('OVERLAP ')) {
       const marker = /OVERLAP (SLOW|FAST) ([A-Z0-9_-]+)/.exec(prompt)
-      const delay = marker && marker[1] === 'SLOW' ? 600 : 100
+      const fs = require('node:fs')
       const log = process.env.AIO_TEST_OVERLAP_FILE
-      if (log) require('node:fs').appendFileSync(log, JSON.stringify({ phase: 'start', label: marker && marker[2], cwd: process.cwd(), at: Date.now() }) + '\n')
-      await new Promise((resolve) => setTimeout(resolve, delay))
-      if (log) require('node:fs').appendFileSync(log, JSON.stringify({ phase: 'end', label: marker && marker[2], cwd: process.cwd(), at: Date.now() }) + '\n')
-      text = 'OVERLAP_DONE:' + (marker && marker[2])
+      const [, speed, label] = marker
+      const peer = (label.startsWith('P1_') ? 'P2' : 'P1') + label.slice(2)
+      const record = (phase) => fs.writeFileSync(log + '.' + label + '.' + phase, String(Date.now()), { flag: 'wx' })
+      record('start')
+      // FAST waits for both starts. SLOW stays active until FAST finishes.
+      const target = log + '.' + peer + (speed === 'FAST' ? '.start' : '.end')
+      const deadline = Date.now() + 15000
+      while (!fs.existsSync(target)) {
+        if (Date.now() >= deadline) throw new Error('Overlap barrier timed out waiting for ' + target)
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      // Keep the end timestamp distinct even on a coarse system clock.
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      record('end')
+      text = 'OVERLAP_DONE:' + label
     } else {
       if (process.env.AIO_TEST_INVOCATION_FILE) require('node:fs').appendFileSync(process.env.AIO_TEST_INVOCATION_FILE, prompt + '\n')
-      if (prompt.includes('hang-before-result')) {
-        require('node:fs').writeFileSync(process.env.AIO_TEST_PHASE_FILE, 'native-started')
+      if (process.env.AIO_BOT_PARENT_TASK === 'interrupted-child' && prompt.includes('hang-before-result')) {
+        require('node:fs').writeFileSync(process.env.AIO_TEST_PHASE_FILE + '.started', 'native-started')
         setInterval(() => {}, 1000)
         return
       }
@@ -224,6 +267,127 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 `
 
 describe('named Bot tasks through a restarted workbench process', () => {
+  it('keeps one scoped Project Bot identity and resumes only another in-project Bot through its CLI across restart', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-project-bot-process-'))
+    const profile = join(root, 'profile')
+    await mkdir(profile)
+    const sidecars = await buildSidecars(root)
+    await configureCodex(profile)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+      env: workbenchEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    let service = start()
+    try {
+      const unrelatedDirectory = join(root, 'unrelated')
+      await mkdir(unrelatedDirectory)
+      const [owner] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      const unrelated = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', unrelatedDirectory)
+      await Promise.all([owner, unrelated].map(({ primaryFolder }) => writeFile(join(primaryFolder, 'app-server'), fakeCodex)))
+      const ordinary = {
+        pluginId: 'codex', projectId: owner.id, cwd: owner.primaryFolder, role: 'bot',
+        prompt: 'VISIBLE WORKSPACE CHECK ORDINARY ISOLATION',
+      }
+      const ordinaryStart = await service.request<{ id: string }>('headless:start', ordinary)
+      const ordinaryResult = await waitForJob(service, ordinaryStart.id)
+      expect(ordinaryResult.text).toContain('require a Project Bot token')
+      const unrelatedStart = await service.request<{ id: string }>('headless:start', {
+        ...ordinary, projectId: unrelated.id, cwd: unrelated.primaryFolder, prompt: 'UNRELATED WORKSPACE',
+      })
+      await waitForJob(service, unrelatedStart.id)
+      const [foreign] = await service.request<Array<{ id: string }>>('headless:list-sessions', unrelated.id)
+      const bot = { ...ordinary, botConversationId: `project-bot-${owner.id}`, prompt: `QUERY PROJECT BOT FOREIGN_ID=${foreign.id}` }
+      const subdirectory = join(owner.primaryFolder, 'subdirectory')
+      await mkdir(subdirectory)
+      await expect(service.request('headless:start', { ...bot, cwd: subdirectory })).rejects.toThrow(/primary folder/)
+      await expect(service.request('headless:start', { ...bot, projectId: unrelated.id, cwd: unrelated.primaryFolder })).rejects.toThrow(/identity/)
+      await expect(service.request('headless:start', { ...bot, resume: ordinaryResult.resume })).rejects.toThrow(/does not belong/)
+
+      const overlap = await Promise.allSettled([
+        service.request<{ id: string }>('headless:start', bot),
+        service.request<{ id: string }>('headless:start', bot),
+      ])
+      const admitted = overlap.filter((result) => result.status === 'fulfilled')
+      expect(admitted).toHaveLength(1)
+      expect(overlap.find((result) => result.status === 'rejected')).toMatchObject({ reason: expect.objectContaining({ message: expect.stringMatching(/already running/) }) })
+      const result = await waitForJob(service, admitted[0].value.id)
+      expect(result).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
+      const index = JSON.parse(await readFile(join(profile, 'bot-conversations-v1.json'), 'utf8'))
+      expect(index.projectBots).toEqual([bot.botConversationId])
+      expect(JSON.parse(result.text)).toMatchObject({
+        restricted: true,
+        reports: [
+          { projectId: owner.id },
+          { nextOffset: 1, rows: [expect.objectContaining({ kind: 'job' })] },
+          { rows: expect.arrayContaining([expect.objectContaining({ title: expect.stringContaining('VISIBLE WORKSPACE') })]) },
+          { rows: [] }, { rows: [] },
+          { messages: expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining('VISIBLE WORKSPACE') })]) },
+          { available: false },
+        ],
+      })
+      expect(result.text).not.toContain('UNRELATED WORKSPACE')
+      const { denied, sent } = JSON.parse(result.text)
+      expect(denied).toBe(true)
+      expect(sent.id).toMatch(/^job:/)
+      expect(await waitForJob(service, sent.id.slice(4))).toMatchObject({
+        resume: ordinaryResult.resume, botConversationId: ordinaryResult.botConversationId, text: 'ORIGINAL BOT RECEIVED',
+      })
+      await service.close()
+      service = start()
+      await expect(service.request('headless:start', { ...ordinary, role: undefined, resume: result.resume })).rejects.toThrow(/requires its authorized identity/)
+      await expect(service.request('headless:start', { ...ordinary, resume: result.resume })).rejects.toThrow(/requires its authorized identity/)
+      await expect(service.request('coding:send', { provider: 'codex', cwd: owner.primaryFolder, sessionId: result.resume, prompt: 'spoof' })).rejects.toThrow(/requires its authorized identity/)
+      const resumed = await service.request<{ id: string }>('headless:start', { ...bot, resume: result.resume })
+      expect(await waitForJob(service, resumed.id)).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
+    } finally {
+      await service.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true, maxRetries: 3 })
+    }
+  }, 90_000)
+
+  it('validates and forwards a provider handoff through headless:start', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-handoff-'))
+    const profile = join(root, 'profile')
+    let service: WorkbenchProcess | undefined
+    try {
+      await mkdir(profile)
+      const sidecars = await buildSidecars(root)
+      await configureCodex(profile)
+      const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        env: workbenchEnv(),
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      }))
+      service = start()
+      const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      await service.close()
+      service = undefined
+      await writeFile(join(project.primaryFolder, 'app-server'), fakeCodex)
+      const conversationId = 'existing-bot-conversation'
+      const indexPath = join(profile, 'bot-conversations-v1.json')
+      await new BotConversationIndex(indexPath).bind('claude', 'source-session', project.id, project.primaryFolder, conversationId)
+
+      service = start()
+      const options = {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'Continue the Bot task', role: 'bot', botConversationId: conversationId,
+      }
+      await expect(service.request('headless:start', { ...options, botHandoffFrom: 'unknown' }))
+        .rejects.toThrow('Invalid Bot handoff provider')
+      const job = await service.request<{ id: string; botConversationId: string; resume: string }>(
+        'headless:start', { ...options, botHandoffFrom: 'claude' },
+      )
+      expect(job.botConversationId).toBe(conversationId)
+      expect(job.resume).toBeTruthy()
+      expect(job.resume).not.toBe('source-session')
+      expect(await waitForJob(service, job.id)).toMatchObject({ status: 'idle', botConversationId: conversationId })
+      await expect(new BotConversationIndex(indexPath).find('codex', job.resume, project.primaryFolder, project.id))
+        .resolves.toBe(conversationId)
+    } finally {
+      await service?.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 90_000)
+
   it('restores the main Bot history and resumes its named Codex child through the bundled CLI', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-resume-'))
     const profile = join(root, 'profile')
@@ -233,6 +397,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     let service: WorkbenchProcess | undefined
     try {
       const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        env: workbenchEnv(),
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       }))
       service = start()
@@ -282,7 +447,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     try {
       const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-        env: { ...process.env, AIO_TEST_BLOCK_MODE: 'after-native', AIO_TEST_PHASE_FILE: phaseFile, AIO_TEST_INVOCATION_FILE: invocationFile },
+        env: { ...workbenchEnv(), AIO_TEST_BLOCK_MODE: 'after-native', AIO_TEST_PHASE_FILE: phaseFile, AIO_TEST_INVOCATION_FILE: invocationFile },
       }))
       service = start()
       const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
@@ -292,7 +457,6 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'KILL BOT TURN', role: 'bot', botConversationId: 'checkpoint-conversation',
       })
       await waitForFile(phaseFile)
-      expect(await waitForNamedResume(profile, 'interrupted-child')).toBe('child-thread')
       const beforeKill = JSON.parse(await readFile(join(profile, 'named-bot-tasks-v1.json'), 'utf8')) as { tasks: Array<{ task: string; status: string; resume?: string }> }
       expect(beforeKill.tasks.find(({ task }) => task === 'interrupted-child')).toMatchObject({ status: 'running', resume: 'child-thread' })
       await service.forceKill()
@@ -304,8 +468,11 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'INSPECT KILLED TASK', role: 'bot', botConversationId: interrupted.botConversationId,
       })
       const inspection = await waitForJob(service, inspected.id)
-      expect(inspection.text).toContain('interrupted-child')
-      expect(inspection.text).toContain('AIO stopped while this task was running')
+      expect(inspection.status).toBe('idle')
+      expect(JSON.parse(inspection.text).tasks).toContainEqual(expect.objectContaining({
+        task: 'interrupted-child', agent: 'codex', status: 'failed', generation: 1,
+        error: 'AIO stopped while this task was running',
+      }))
       expect((await readFile(invocationFile, 'utf8').then((text) => text.match(/hang-before-result/g)?.length))).toBe(1)
 
       const recovered = await service.request<{ id: string }>('headless:start', {
@@ -324,7 +491,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     }
   }, 90_000)
 
-  it('marks a killed pre-checkpoint child unknown and refuses to replay it as a continuation', async () => {
+  it('marks a killed pre-checkpoint child failed and refuses to replay it as a continuation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-unknown-'))
     const profile = join(root, 'profile')
     const phaseFile = join(root, 'phase.txt')
@@ -335,7 +502,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     try {
       const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-        env: { ...process.env, AIO_TEST_BLOCK_MODE: 'before-native', AIO_TEST_PHASE_FILE: phaseFile },
+        env: { ...workbenchEnv(), AIO_TEST_BLOCK_MODE: 'before-native', AIO_TEST_PHASE_FILE: phaseFile },
       }))
       service = start()
       const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
@@ -357,7 +524,10 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'INSPECT KILLED TASK', role: 'bot', botConversationId: interrupted.botConversationId,
       })
       const inspection = await waitForJob(service, inspected.id)
-      expect(inspection.text).toContain('AIO stopped while this task was running')
+      expect(inspection.status).toBe('idle')
+      expect(JSON.parse(inspection.text)).toMatchObject({
+        tasks: [{ task: 'interrupted-child', status: 'failed', error: 'AIO stopped while this task was running' }],
+      })
       const retried = await service.request<{ id: string }>('headless:start', {
         pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
         prompt: 'TRY UNKNOWN TASK', resume: inspection.resume, role: 'bot', botConversationId: interrupted.botConversationId,
@@ -374,7 +544,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
   it('runs isolated Bot conversations across two authorized projects with observable overlap and persisted mappings', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-projects-'))
     const profile = join(root, 'profile')
-    const overlapFile = join(root, 'overlap.jsonl')
+    const overlapFile = join(root, 'overlap')
     const secondDirectory = join(root, 'second-project')
     await mkdir(profile)
     await mkdir(secondDirectory)
@@ -384,7 +554,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
     try {
       const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-        env: { ...process.env, AIO_TEST_OVERLAP_FILE: overlapFile },
+        env: { ...workbenchEnv(), AIO_TEST_OVERLAP_FILE: overlapFile },
       }))
       service = start()
       const [firstProject] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
@@ -394,14 +564,16 @@ describe('named Bot tasks through a restarted workbench process', () => {
         writeFile(join(secondProject.primaryFolder, 'app-server'), fakeCodex),
       ])
       const runWave = async (left: 'SLOW' | 'FAST', right: 'SLOW' | 'FAST', wave: number) => {
-        const leftStarted = await service!.request<{ id: string }>('headless:start', {
-          pluginId: 'codex', projectId: firstProject.id, cwd: firstProject.primaryFolder,
-          prompt: `OVERLAP ${left} P1_W${wave}`, role: 'bot', botConversationId: `p1-wave-${wave}`,
-        })
-        const rightStarted = await service!.request<{ id: string }>('headless:start', {
-          pluginId: 'codex', projectId: secondProject.id, cwd: secondProject.primaryFolder,
-          prompt: `OVERLAP ${right} P2_W${wave}`, role: 'bot', botConversationId: `p2-wave-${wave}`,
-        })
+        const [leftStarted, rightStarted] = await Promise.all([
+          service!.request<{ id: string }>('headless:start', {
+            pluginId: 'codex', projectId: firstProject.id, cwd: firstProject.primaryFolder,
+            prompt: `OVERLAP ${left} P1_W${wave}`, role: 'bot', botConversationId: `p1-wave-${wave}`,
+          }),
+          service!.request<{ id: string }>('headless:start', {
+            pluginId: 'codex', projectId: secondProject.id, cwd: secondProject.primaryFolder,
+            prompt: `OVERLAP ${right} P2_W${wave}`, role: 'bot', botConversationId: `p2-wave-${wave}`,
+          }),
+        ])
         return Promise.all([waitForJob(service!, leftStarted.id), waitForJob(service!, rightStarted.id)])
       }
       const jobs = [...await runWave('SLOW', 'FAST', 1), ...await runWave('FAST', 'SLOW', 2)]
@@ -413,13 +585,12 @@ describe('named Bot tasks through a restarted workbench process', () => {
       expect(new Set(jobs.map(({ botConversationId }) => botConversationId)).size).toBe(4)
       expect(new Set(jobs.map(({ resume }) => resume)).size).toBe(4)
 
-      const events = (await readFile(overlapFile, 'utf8')).trim().split(/\r?\n/).map(line => JSON.parse(line) as { phase: string; label: string; at: number })
+      for (const job of jobs) expect(job.status, job.error).toBe('idle')
       for (const wave of [1, 2]) {
-        const left = events.filter(({ label }) => label === `P1_W${wave}`)
-        const right = events.filter(({ label }) => label === `P2_W${wave}`)
-        expect(left).toHaveLength(2)
-        expect(right).toHaveLength(2)
-        expect(Math.max(left[0]!.at, right[0]!.at)).toBeLessThan(Math.min(left[1]!.at, right[1]!.at))
+        const time = async (project: number, phase: 'start' | 'end') =>
+          Number(await readFile(`${overlapFile}.P${project}_W${wave}.${phase}`, 'utf8'))
+        expect(Math.max(await time(1, 'start'), await time(2, 'start')))
+          .toBeLessThan(Math.min(await time(1, 'end'), await time(2, 'end')))
       }
       await service.close()
       service = start()

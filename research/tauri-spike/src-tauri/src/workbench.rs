@@ -113,7 +113,9 @@ impl Transport {
                     }
                 } else if let Some(event) = message["event"].as_str() {
                     let channel = match event {
-                        "coding:changed" | "coding:delta" => "coding-event",
+                        "coding:changed" | "coding:delta" | "coding:activity" | "coding:batch" => {
+                            "coding-event"
+                        }
                         _ => "desktop-event",
                     };
                     let _ = app.emit_to("main", channel, message);
@@ -141,7 +143,13 @@ impl Transport {
         let mut request =
             serde_json::to_vec(&json!({ "id": id, "channel": channel, "args": args }))
                 .map_err(|err| err.to_string())?;
-        if request.len() > MAX_REQUEST {
+        // 12 MiB of skill files expand to 16 MiB in base64, plus paths and JSON.
+        let limit = if channel == "plugins:import-skills" {
+            17 * 1024 * 1024
+        } else {
+            MAX_REQUEST
+        };
+        if request.len() > limit {
             return Err("Desktop request exceeds the frame limit".into());
         }
         request.push(b'\n');

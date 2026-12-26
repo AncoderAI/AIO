@@ -57,6 +57,7 @@ async function rollbackCreatedWorktree(
 }
 
 interface AgentWorktreeManagerOptions {
+  onChange?(ownerProjectId: string, id: string, state: string): void
   statePath: string
   authorizeOwner(cwd: string): Promise<{ cwd: string; ownerProjectId: string }>
   registerProject(cwd: string, projectId?: string): Promise<ProjectRecord>
@@ -219,19 +220,43 @@ export class AgentWorktreeManager {
       const value: unknown = JSON.parse(text)
       if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.worktrees)) return
       this.state = { version: 1, worktrees: value.worktrees.map(parseRecord).filter((item): item is StoredAgentWorktreeRecord => Boolean(item)) }
+      if (this.options.onChange) this.previousStates = this.worktreeStates()
     }, (error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error
     })
     await this.loaded
   }
 
+  private previousStates = new Map<string, { owner: string; status: string }>()
+
+  private worktreeStates() {
+    const next = new Map<string, { owner: string; status: string }>()
+    for (const item of this.state.worktrees) {
+      const status = item.trash ? 'trashed' : item.released ? 'released'
+        : [item.status, item.dirty && 'dirty', item.automation?.phase].filter(Boolean).join(':')
+      next.set(item.id, { owner: item.ownerProjectId, status })
+    }
+    return next
+  }
+
   private async persist(): Promise<void> {
     const snapshot = `${JSON.stringify(this.state, null, 2)}\n`
+    const notify = this.options.onChange
+    const next = notify && this.worktreeStates()
     this.writes = this.writes.catch(() => undefined).then(async () => {
       await mkdir(dirname(this.options.statePath), { recursive: true })
       const temporary = `${this.options.statePath}.${randomUUID()}.tmp`
       await writeFile(temporary, snapshot, { encoding: 'utf8', mode: 0o600 })
       await rename(temporary, this.options.statePath)
+      if (notify && next) {
+        for (const [id, { owner, status }] of next) {
+          if (this.previousStates.get(id)?.status !== status) notify(owner, id, status)
+        }
+        for (const [id, { owner }] of this.previousStates) {
+          if (!next.has(id)) notify(owner, id, 'removed')
+        }
+        this.previousStates = next
+      }
     })
     await this.writes
   }

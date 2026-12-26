@@ -6,7 +6,8 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
 import { WORKTREE_NO_COMMITS_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { AgentWorktreeTrashTab, HeadlessJob, HeadlessSession, HeadlessSessionSummary, HeadlessStartOptions } from '../../src/types/api'
+import { headlessHistoryWorktree } from '../../src/lib/workspace'
+import type { AgentWorktreeRecord, AgentWorktreeTrashEntry, AgentWorktreeTrashTab, HeadlessJob, HeadlessSession, HeadlessSessionSummary, HeadlessStartOptions } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -22,8 +23,15 @@ it.each([undefined, 'bot'] as const)('opens PI from the %s headless menu and rou
     headless: { run }, projects: { createAgentWorktree: create },
   } })
   try {
+    const installedPath = 'C:/Users/Example User/.aio/skills/review/SKILL.md'
+    const enable = vi.fn(async () => installedPath)
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
       projectId="source" cwd="/source" legacy={(_visible, controls) => controls}
+      skills={[
+        { id: 'review', name: 'Review', description: 'Review code', kind: 'skill', location: 'user', enabled: false, path: '/external/review/SKILL.md' },
+        { id: 'docs', name: 'Docs', description: 'Update docs', kind: 'skill', location: 'user', enabled: true, path: '/library/docs/SKILL.md' },
+      ]}
+      onEnableSkill={enable}
       cliPlugins={[{ id: 'pi', name: 'PI', version: '1.0.0', installed: true, enabled: true, compatible: true, available: true, ready: true }]}
     /></I18nProvider>))
     const menu = container.querySelector<HTMLButtonElement>(`[data-testid="headless-new-${role ? 'bot' : 'runtime'}"] button`)!
@@ -33,12 +41,19 @@ it.each([undefined, 'bot'] as const)('opens PI from the %s headless menu and rou
     await act(async () => option.click())
     const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')!
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'PI prompt')
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'PI prompt /')
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
+    const options = input.form!.querySelectorAll<HTMLButtonElement>('.slash-skill-picker [role="option"]')
+    expect(options).toHaveLength(2)
+    await act(async () => options[0].click())
+    expect(enable).toHaveBeenCalledWith('/external/review/SKILL.md')
+    expect(input.value.trim()).toBe('PI prompt')
+    expect(input.form!.querySelector('.slash-skill-chip')?.textContent).toContain('Review')
     await act(async () => input.form!.requestSubmit())
     expect(create).toHaveBeenCalledExactlyOnceWith('/source', { kind: 'headless', agent: 'pi', role })
-    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'pi', projectId: 'pi-project', cwd: '/pi-tree', prompt: 'PI prompt' })
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'pi', projectId: 'pi-project', cwd: '/pi-tree', prompt: expect.stringContaining('PI prompt') })
+    expect(run.mock.calls[0][0].prompt).toContain(installedPath)
     expect(run.mock.calls[0][0].role).toBe(role)
   } finally {
     act(() => root.unmount())
@@ -764,6 +779,49 @@ it('loads messages when opening history for a restored tab', async () => {
   }
 })
 
+it.each(['restore first', 'trash first', 'trash fails'])('coordinates last-owner close with history when %s', async (order) => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const pending = deferred<boolean>()
+  const trash = vi.fn(() => pending.promise)
+  Object.defineProperty(window, 'prime', { configurable: true, value: { projects: { trashAgentWorktree: trash } } })
+  const restore = (id: string) => {
+    ref.current!.restoreSession({
+      id, projectId: 'isolated', cwd: '/tree', pluginId: 'omp', title: id, updatedAt: '', messages: [], resume: id,
+    }, '/source', 'source', 'tree')
+  }
+  const writable = () => container.querySelector('[data-headless-tab="history-second"] textarea')
+  try {
+    await act(async () => root.render(<HeadlessWorkspaceTabs ref={ref} projectId="source" cwd="/source" legacy={() => null} />))
+    await act(async () => restore('first'))
+    const close = container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!
+    if (order === 'restore first') {
+      await act(async () => {
+        restore('second')
+        close.click()
+        await Promise.resolve()
+      })
+      expect(trash).not.toHaveBeenCalled()
+      expect(writable()).not.toBeNull()
+      expect(container.querySelector('[data-headless-tab="history-first"]')).toBeNull()
+      return
+    }
+    await act(async () => close.click())
+    expect(trash).toHaveBeenCalledOnce()
+    await act(async () => restore('second'))
+    expect(writable()).toBeNull()
+    await act(async () => pending.resolve(order !== 'trash fails'))
+    await act(async () => restore('second'))
+    if (order === 'trash fails') expect(writable()).not.toBeNull()
+    else expect(writable()).toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
 it('carries the worktree id when opening a previous session', async () => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
@@ -783,8 +841,15 @@ it('carries the worktree id when opening a previous session', async () => {
     await vi.waitFor(() => expect(trash).toHaveBeenCalledWith('/source', 'tree-1', expect.objectContaining({ worktreeId: 'tree-1' })))
     const snapshot = trash.mock.calls[0][2] as AgentWorktreeTrashTab
     expect(container.querySelector('[data-headless-tab="history-session-1"]')).toBeNull()
+    await act(async () => ref.current!.restoreSession({
+      id: 'session-1', projectId: 'source', cwd: snapshot.cwd, pluginId: 'claude',
+      title: 'Previous session', updatedAt: new Date().toISOString(), messages: [{ role: 'assistant', text: 'Saved reply' }], resume: 'resume-1',
+    }, '/source', 'source', undefined, true))
+    expect(container.textContent).toContain('Saved reply')
+    expect(container.querySelector('[data-headless-tab]:not([hidden]) textarea')).toBeNull()
     await act(async () => ref.current!.restoreWorktreeTab(snapshot, '/source'))
     expect(container.querySelector('[data-headless-tab="history-session-1"]:not([hidden])')).not.toBeNull()
+    expect(container.querySelector('[data-headless-tab="history-session-1"] textarea')).not.toBeNull()
     expect(container.querySelector('[data-worktree-id="tree-1"]')).not.toBeNull()
     expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('Claude Code')
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs key="restart" ref={ref}
@@ -832,33 +897,71 @@ it('keeps persisted history tabs unnumbered after a restart', async () => {
   }
 })
 
-it('registers a disposed worktree history tab under a fresh project identity', async () => {
+const historyProject = { id: 'source', path: '/source', primaryFolder: '/source', folders: ['/source', '/other-folder'] }
+const removedCwd = '/source.worktrees/omp-bot-af1496dc'
+
+it.each(['trashed', 'permanently removed'] as const)('opens saved history for a %s worktree without activating it', async (state) => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
-  const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
-  Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run } } })
+  const session: HeadlessSession = {
+    id: 'session-2', projectId: 'source', cwd: state === 'trashed' ? '/old-location/removed-checkout' : removedCwd,
+    pluginId: 'omp', role: 'bot', title: 'Saved session', updatedAt: new Date().toISOString(),
+    messages: [{ role: 'assistant', text: 'Saved reply' }], resume: 'resume-2', olderCursor: 'earlier',
+  }
+  const snapshot: AgentWorktreeTrashTab = {
+    id: 'history-session-2', projectId: 'isolated', ownerProjectId: 'source', cwd: session.cwd,
+    sourceCwd: '/source', provider: 'omp', role: 'bot', ordinal: 0, worktreeId: 'tree-2',
+  }
+  const entries: AgentWorktreeTrashEntry[] = state === 'trashed' ? [{
+    id: 'tree-2', ownerProjectId: 'source', cwd: session.cwd, branch: 'aio/bot', trashedAt: session.updatedAt, tab: snapshot,
+  }] : []
+  const run = vi.fn()
+  const active = vi.fn().mockResolvedValue([])
+  const readSession = vi.fn().mockResolvedValue({ ...session, olderCursor: undefined, messages: [{ role: 'user', text: 'Earlier prompt' }] })
+  const createAgentWorktree = vi.fn()
+  const restoreTrashedAgentWorktree = vi.fn()
+  const claimAgentWorktree = vi.fn()
+  const trashAgentWorktree = vi.fn()
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    headless: { run, active, readSession },
+    projects: { createAgentWorktree, restoreTrashedAgentWorktree, claimAgentWorktree, trashAgentWorktree, listTrashedAgentWorktrees: async () => entries },
+  } })
   try {
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
       projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
-    await act(async () => ref.current?.restoreSession({
-      id: 'session-2', projectId: 'source', cwd: '/source/FAA.worktrees/omp-bot-af1496dc',
-      pluginId: 'omp', title: 'Disposed worktree', updatedAt: new Date().toISOString(), messages: [], resume: 'resume-2',
-    }, '/source', 'source'))
-    const input = container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')
-    if (!input) throw new Error('The restored tab has no prompt input')
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'resume the task')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-    await act(async () => input.form?.requestSubmit())
-    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
-    expect(run.mock.calls[0][0]).toMatchObject({ cwd: '/source/FAA.worktrees/omp-bot-af1496dc', pluginId: 'omp' })
-    expect(run.mock.calls[0][0].projectId).not.toBe('source')
+    const { worktree, readOnly } = headlessHistoryWorktree(historyProject, session.cwd, [], entries, 'linux')
+    expect(readOnly).toBe(true)
+    await act(async () => ref.current!.restoreSession(session, '/source', 'source', worktree?.id, readOnly))
+    const page = container.querySelector('[data-headless-tab="history-session-2"]:not([hidden])')!
+    expect(page.textContent).toContain('Saved reply')
+    expect(page.textContent).toContain('Read-only')
+    expect(page.querySelector('form')).toBeNull()
+    const earlier = [...page.querySelectorAll('button')].find((button) => button.textContent === 'Load earlier output')!
+    await act(async () => earlier.click())
+    expect(readSession).toHaveBeenCalledExactlyOnceWith('source', 'session-2', 'earlier')
+    expect(page.textContent).toContain('Earlier prompt')
+    expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab__close')!.click())
+    expect(container.querySelector('[data-headless-tab="history-session-2"]')).toBeNull()
+    for (const action of [active, run, createAgentWorktree, restoreTrashedAgentWorktree, claimAgentWorktree, trashAgentWorktree]) {
+      expect(action).not.toHaveBeenCalled()
+    }
   } finally {
     act(() => root.unmount())
     container.remove()
     window.localStorage.clear()
     Reflect.deleteProperty(window, 'prime')
   }
+})
+
+it('keeps project folders and active worktree history writable', () => {
+  const worktree: AgentWorktreeRecord = {
+    id: 'tree-2', ownerProjectId: 'source', projectId: 'isolated', cwd: removedCwd,
+    branch: 'aio/bot', baseCommit: 'base', kind: 'headless', agent: 'omp', role: 'bot', status: 'ready',
+    createdAt: '', updatedAt: '', dirty: false, changeCount: 0,
+  }
+  expect(headlessHistoryWorktree(historyProject, removedCwd, [worktree], [], 'linux')).toEqual({ worktree, readOnly: false })
+  expect(headlessHistoryWorktree(historyProject, '/other-folder', [], [], 'linux')).toEqual({ readOnly: false })
+  expect(headlessHistoryWorktree(historyProject, removedCwd, [{ ...worktree, status: 'missing' }], [], 'linux')).toEqual({ readOnly: true })
 })

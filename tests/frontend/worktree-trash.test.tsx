@@ -120,9 +120,9 @@ it('keeps ordinary trash available if historical scanning fails', async () => {
   const root = createRoot(node)
   try {
     await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
-    expect(node.textContent).toContain('Scan unavailable')
-    expect(node.textContent).toContain('aio/kept')
-    expect(button('Clean up all', node).disabled).toBe(false)
+    expect(element('#workbench-worktree-trash').textContent).toContain('Scan unavailable')
+    expect(element('#workbench-worktree-trash').textContent).toContain('aio/kept')
+    expect(button('Clean up all', element('#workbench-worktree-trash')).disabled).toBe(false)
   } finally {
     await act(async () => root.unmount())
     if (previous) Object.defineProperty(window, 'prime', previous)
@@ -202,15 +202,15 @@ it('cleans archived worktrees and releases clean historical folders together', a
   const root = createRoot(node)
   try {
     await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
-    await act(async () => button('Clean up all', node).click())
+    await act(async () => button('Clean up all', element('#workbench-worktree-trash')).click())
     expect(clear).toHaveBeenCalledOnce()
     expect(release).toHaveBeenCalledTimes(2)
-    expect(node.textContent).not.toContain(row.branch)
-    expect(node.textContent).not.toContain(released.branch)
-    expect(node.textContent).toContain(kept.branch)
-    expect(node.textContent).toContain('The folder contains local data')
-    expect(node.textContent).toContain('Released 1 historical folders. Kept 1.')
-    expect(node.querySelector('[role="alert"]')).toBeNull()
+    expect(element('#workbench-worktree-trash').textContent).not.toContain(row.branch)
+    expect(element('#workbench-worktree-trash').textContent).not.toContain(released.branch)
+    expect(element('#workbench-worktree-trash').textContent).toContain(kept.branch)
+    expect(element('#workbench-worktree-trash').textContent).toContain('The folder contains local data')
+    expect(element('#workbench-worktree-trash').textContent).toContain('Released 1 historical folders. Kept 1.')
+    expect(element('#workbench-worktree-trash').querySelector('[role="alert"]')).toBeNull()
   } finally {
     await act(async () => root.unmount())
     node.remove()
@@ -237,14 +237,14 @@ it('releases a historical folder while the trash list is still loading', async (
   try {
     await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
     await act(async () => { await Promise.resolve() })
-    const releaseButton = button(`Release folder for ${historical.branch}`, node)
+    const releaseButton = button(`Release folder for ${historical.branch}`, element('#workbench-worktree-trash'))
     expect(releaseButton.disabled).toBe(false)
     await act(async () => {
       releaseButton.click()
       await new Promise((resolve) => setTimeout(resolve, 0))
     })
     expect(release).toHaveBeenCalledOnce()
-    expect(node.textContent).not.toContain(historical.branch)
+    expect(element('#workbench-worktree-trash').textContent).not.toContain(historical.branch)
   } finally {
     await act(async () => root.unmount())
     node.remove()
@@ -253,7 +253,7 @@ it('releases a historical folder while the trash list is still loading', async (
   }
 })
 
-it('releases every historical folder from the panel footer', async () => {
+it('releases every historical folder from the page header', async () => {
   const rows: UnassignedIntegration[] = [
     {
       ownerProjectId: 'alpha', cwd: 'C:\\repos\\alpha.worktrees\\integration-many-a',
@@ -276,14 +276,14 @@ it('releases every historical folder from the panel footer', async () => {
   const root = createRoot(node)
   try {
     await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
-    const releaseAll = button('Release all', node)
-    expect(releaseAll.closest('footer')).not.toBeNull()
+    const releaseAll = button('Release all', element('#workbench-worktree-trash'))
+    expect(releaseAll.closest('header')).not.toBeNull()
     await act(async () => releaseAll.click())
     expect(release).toHaveBeenCalledTimes(2)
-    expect(node.textContent).not.toContain(rows[0].branch)
-    expect(node.textContent).not.toContain(rows[1].branch)
-    expect(node.querySelector('[role="status"]')?.textContent).toContain('Released 2 historical folders. Kept 0.')
-    expect(node.querySelector('[role="alert"]')).toBeNull()
+    expect(element('#workbench-worktree-trash').textContent).not.toContain(rows[0].branch)
+    expect(element('#workbench-worktree-trash').textContent).not.toContain(rows[1].branch)
+    expect(element('#workbench-worktree-trash').querySelector('[role="status"]')?.textContent).toContain('Released 2 historical folders. Kept 0.')
+    expect(element('#workbench-worktree-trash').querySelector('[role="alert"]')).toBeNull()
   } finally {
     await act(async () => root.unmount())
     node.remove()
@@ -314,8 +314,8 @@ it('releases one historical folder without disabling the others', async () => {
   const root = createRoot(node)
   try {
     await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
-    const firstButton = button(`Release folder for ${first.branch}`, node)
-    const secondButton = button(`Release folder for ${second.branch}`, node)
+    const firstButton = button(`Release folder for ${first.branch}`, element('#workbench-worktree-trash'))
+    const secondButton = button(`Release folder for ${second.branch}`, element('#workbench-worktree-trash'))
     act(() => { firstButton.click() })
     expect(firstButton.disabled).toBe(true)
     expect(secondButton.disabled).toBe(false)
@@ -324,8 +324,8 @@ it('releases one historical folder without disabling the others', async () => {
       finish({ status: 'released' })
       await new Promise((resolve) => setTimeout(resolve, 0))
     })
-    expect(node.textContent).not.toContain(first.branch)
-    expect(node.textContent).toContain(second.branch)
+    expect(element('#workbench-worktree-trash').textContent).not.toContain(first.branch)
+    expect(element('#workbench-worktree-trash').textContent).toContain(second.branch)
     expect(secondButton.disabled).toBe(false)
   } finally {
     await act(async () => root.unmount())
@@ -355,12 +355,12 @@ it.each([false, true])('reports an unverified release even if refresh fails (%s)
   const root = createRoot(node)
   try {
     await act(async () => root.render(<WorktreeTrash onClose={() => undefined} onRestore={async () => undefined} />))
-    await act(async () => button('Release folder for aio/integration/integration-two', node).click())
+    await act(async () => button('Release folder for aio/integration/integration-two', element('#workbench-worktree-trash')).click())
     expect(scan).toHaveBeenCalledTimes(2)
-    expect(node.textContent).not.toContain(historical.branch)
-    expect(node.querySelector('[role="alert"]')?.textContent).toContain('folder was released')
-    if (refreshFails) expect(node.querySelector('[role="alert"]')?.textContent).toContain('Refresh failed')
-    expect(node.querySelector('[role="alert"]')?.textContent).not.toContain('was kept')
+    expect(element('#workbench-worktree-trash').textContent).not.toContain(historical.branch)
+    expect(element('#workbench-worktree-trash').querySelector('[role="alert"]')?.textContent).toContain('folder was released')
+    if (refreshFails) expect(element('#workbench-worktree-trash').querySelector('[role="alert"]')?.textContent).toContain('Refresh failed')
+    expect(element('#workbench-worktree-trash').querySelector('[role="alert"]')?.textContent).not.toContain('was kept')
   } finally {
     await act(async () => root.unmount())
     node.remove()

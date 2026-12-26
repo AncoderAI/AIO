@@ -11,8 +11,10 @@ import {
   OMP_TITLE_SLOT_BYTES,
   ompSessionServiceOptions,
   ompTimestampFromSessionName,
+  readOmpHistorySummary,
 } from '../../electron/main/sessions/omp'
 import { JsonStateStore } from '../../electron/main/store'
+import { ompHeadlessSummary } from '../../research/tauri-spike/headless-history'
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) })
@@ -107,6 +109,92 @@ describe('OMP project session summaries', () => {
     expect((await service.list(project, false, true))[0]?.title).toBe('Renamed title')
     expect(await service.read(records[0]?.filePath)).toHaveLength(1)
     expect(transcriptReader).toHaveBeenCalledOnce()
+  })
+
+  it('finds the first prompt after large custom metadata while preserving explicit titles', async () => {
+    const { root, project, service } = setup()
+    const encoded = realpathSync(project).replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')
+    const bucket = join(root, `--${encoded}--`)
+    mkdirSync(bucket)
+    const metadata = ompEntry('custom', 'metadata', null, { data: 'x'.repeat(38 * 1024) })
+    const prompt = 'You are the AIO Bot for this workspace.' + 'x'.repeat(9600) + '\n\nUser task:\nReview tests'
+    const untitled = join(bucket, NAME_A)
+    writeOmpSession(untitled, { cwd: realpathSync(project), entries: [
+      metadata,
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: [{ type: 'text', text: prompt }] } }),
+      ompEntry('message', 'second', 'first', { message: { role: 'user', content: 'Latest question' } }),
+    ] })
+    const named = join(bucket, NAME_B)
+    writeOmpSession(named, { cwd: realpathSync(project), title: 'Explicit title', entries: [metadata,
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: 'Ignored as title' } }),
+    ] })
+    const literalUntitled = join(bucket, NAME_C)
+    writeOmpSession(literalUntitled, { cwd: realpathSync(project), title: 'Untitled session', entries: [metadata,
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: 'Also ignored as title' } }),
+    ] })
+
+    const records = new Map((await service.list(project)).map((record) => [record.filePath, record]))
+    expect(records.get(realpathSync(untitled))?.title).toBe('Review tests')
+    expect(records.get(realpathSync(named))?.title).toBe('Explicit title')
+    expect(records.get(realpathSync(literalUntitled))?.title).toBe('Untitled session')
+    expect(records.get(realpathSync(untitled))).not.toHaveProperty('lastUserInput')
+
+    const history = await readOmpHistorySummary(untitled, statSync(untitled))
+    expect(history).toMatchObject({ title: 'Review tests', lastUserInput: 'Latest question' })
+    expect(ompHeadlessSummary('project', { ...history, harness: 'omp' })).toMatchObject({ title: 'Review tests', lastUserInput: 'Latest question', role: 'bot' })
+    expect((await readOmpHistorySummary(named, statSync(named))).title).toBe('Explicit title')
+    expect((await readOmpHistorySummary(literalUntitled, statSync(literalUntitled))).title).toBe('Untitled session')
+  })
+
+  it('recovers prompts beyond the prefix and stops at the hard read limit', async () => {
+    const { root, project, service } = setup()
+    const encoded = realpathSync(project).replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')
+    const bucket = join(root, `--${encoded}--`)
+    mkdirSync(bucket)
+    const near = join(bucket, NAME_A)
+    writeOmpSession(near, { cwd: realpathSync(project), entries: [
+      ompEntry('custom', 'metadata', null, { data: 'x'.repeat(70 * 1024) }),
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: 'Beyond the prefix' } }),
+    ] })
+    const beyond = join(bucket, NAME_B)
+    writeOmpSession(beyond, { cwd: realpathSync(project), entries: [
+      ompEntry('custom', 'metadata', null, { data: 'x'.repeat(1024 * 1024 + 8 * 1024) }),
+      ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: 'Beyond the limit' } }),
+    ] })
+
+    const records = new Map((await service.list(project)).map((record) => [record.filePath, record]))
+    expect(records.get(realpathSync(near))?.title).toBe('Beyond the prefix')
+    expect(records.get(realpathSync(beyond))?.title).toBe('Untitled session')
+    expect(await readOmpHistorySummary(near, statSync(near)))
+      .toMatchObject({ title: 'Beyond the prefix', lastUserInput: 'Beyond the prefix' })
+    expect(await readOmpHistorySummary(beyond, statSync(beyond)))
+      .toMatchObject({ title: 'Untitled session' })
+  })
+
+  it('stitches a JSONL line and a multi-byte prompt split across the prefix boundary', async () => {
+    const { root, project, service } = setup()
+    const encoded = realpathSync(project).replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')
+    const bucket = join(root, `--${encoded}--`)
+    mkdirSync(bucket)
+    const timestamp = '2026-08-08T02:12:49.414Z'
+    const cwd = realpathSync(project)
+    const slot = titleSlot('', timestamp)
+    const header = JSON.stringify({ type: 'session', version: 3, id: 'split-session', timestamp, cwd })
+    const metadata = (context: string) => ompEntry('custom', 'metadata', null, { data: context }, timestamp)
+    const prompt = '✓ Prompt split across the prefix'
+    const user = ompEntry('message', 'first', 'metadata', { message: { role: 'user', content: prompt } }, timestamp)
+    // Land the prompt's three-byte check mark on the prefix boundary so the row
+    // only resolves when the partial line and character are carried over.
+    const head = `${slot}\n${header}\n`
+    const textStart = user.indexOf('"text":"') + '"text":"'.length
+    const filler = 64 * 1024 - 1 - Buffer.byteLength(head) - textStart - 1 - Buffer.byteLength(metadata(''))
+    const file = join(bucket, NAME_A)
+    writeFileSync(file, `${head}${metadata('x'.repeat(filler))}\n${user}\n`)
+
+    const records = await service.list(project)
+    expect(records[0]?.title).toBe(prompt)
+    expect(await readOmpHistorySummary(file, statSync(file)))
+      .toMatchObject({ title: prompt, lastUserInput: prompt })
   })
 })
 

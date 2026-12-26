@@ -30,6 +30,7 @@ const domainNames: Record<DesktopDomain, string> = {
   app: 'app',
   codingPlugins: 'coding-plugins',
   grokBuild: 'grok-build',
+  feishu: 'feishu',
   headless: 'headless',
   updates: 'updates',
   projects: 'projects',

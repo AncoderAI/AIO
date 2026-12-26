@@ -88,6 +88,17 @@
 .usage-pages { justify-content: flex-end; padding: 9px 12px; gap: 12px; border-top: 1px solid var(--border); }
 .usage-message { padding: 48px 12px; text-align: center; overflow-wrap: anywhere; }
 .usage-message button { margin: 12px auto; }
+.usage-message-inline { padding: 0 0 12px; text-align: left; }
+.usage-message-inline button { display: inline-flex; margin: 0 0 0 8px; }
+.usage-freshness {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.usage-freshness:empty { display: none; }
 .usage-dashboard [role=alert] { color: var(--danger); }
 @container (max-width: 760px) {
   .usage-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }

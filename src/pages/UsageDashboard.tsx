@@ -11,6 +11,7 @@ const metrics = ['costUsd', 'requests', 'totalTokens', 'cacheHitRate'] as const
 const icons = { costUsd: CircleDollarSign, requests: Hash, totalTokens: Layers, cacheHitRate: Database }
 const tokens = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'totalTokens'] as const
 const tabs = ['details', 'provider', 'model'] as const
+const initialQuery = { range: '24h', page: 1, pageSize: 25, refresh: true } satisfies UsageQuery
 type Metric = typeof metrics[number]
 type Range = typeof ranges[number]
 type Tab = typeof tabs[number]
@@ -108,7 +109,7 @@ function Trend({ data, range, now, metric, setMetric }: {
         {metrics.map(key => <button type="button" key={key} aria-pressed={metric === key} onClick={() => setMetric(key)}>{t(`usage.${key}`)}</button>)}
       </div>
     </div>
-    <div className="usage-plot" onMouseLeave={() => setHover(undefined)}>
+    <div className="usage-plot" role="img" aria-label={t('usage.trend')} onMouseLeave={() => setHover(undefined)}>
       {bars}
       {hover !== undefined && hover < count && <div className="usage-tooltip" role="tooltip"
         style={{ left: `clamp(100px, ${(hover + 0.5) / count * 100}%, 100% - 100px)` }}>
@@ -167,20 +168,34 @@ function UsageTable({ data, onPage, tab, setTab }: {
 
 export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) {
   const { t } = useI18n()
-  const { value } = useFormats()
-  const [query, setQuery] = useState<UsageQuery>({ range: '24h', page: 1, pageSize: 25, refresh: true })
+  const { full, value } = useFormats()
+  const [query, setQuery] = useState<UsageQuery>(initialQuery)
   const [metric, setMetric] = useState<Metric>('totalTokens')
   const [tab, setTab] = useState<Tab>('details')
-  const [result, setResult] = useState<{ data: UsageResult; now: number }>()
+  const [result, setResult] = useState<{ data: UsageResult; now: number; query: UsageQuery }>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string>()
   useEffect(() => {
     if (!api) return
     let current = true
+    let refreshed = false
     setLoading(true)
     setError(undefined)
+    if (query === initialQuery) {
+      void api.snapshot?.().then(data => {
+        if (current && !refreshed && data?.asOf !== undefined && validTime(data.asOf)) {
+          setResult({ data, now: data.asOf, query })
+        }
+      }).catch(() => {
+        // Snapshot failures leave the main query in charge of loading and errors.
+      })
+    }
     api.query(query).then(data => {
-      if (current) setResult({ data, now: Date.now() })
+      refreshed = true
+      if (current) {
+        const { asOf } = data
+        setResult({ data, now: asOf !== undefined && validTime(asOf) ? asOf : Date.now(), query })
+      }
     }).catch(reason => {
       if (current) setError(errorMessage(reason))
     }).finally(() => {
@@ -188,10 +203,13 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
     })
     return () => { current = false }
   }, [api, query])
-  const refresh = () => setQuery({ ...query, page: 1, refresh: true })
-  const change = (patch: UsageQuery) => setQuery({ ...query, refresh: false, page: 1, ...patch })
-  const data = result?.data
+  const refresh = () => setQuery(previous => ({ ...previous, page: 1, refresh: true }))
+  const change = (patch: UsageQuery) => setQuery(previous => ({ ...previous, refresh: false, page: 1, ...patch }))
+  const matchingResult = api && result && result.query.range === query.range && result.query.app === query.app
+    && result.query.provider === query.provider && result.query.model === query.model ? result : undefined
+  const data = matchingResult?.data
   const summary = data?.overview
+  const asOf = data?.asOf
   return <div className="usage-dashboard">
     <header className="usage-line">
       <h1>{t('usage.title')}</h1>
@@ -203,7 +221,7 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
         {(['app', 'provider', 'model'] as const).map(key => {
           const plural = `${key}s` as const
           const selected = query[key]
-          const options = new Set<string>(data?.options[plural])
+          const options = new Set<string>(result?.data.options[plural])
           if (selected) options.add(selected)
           return <select key={key} aria-label={t(`usage.${key}`)} value={selected ?? ''}
             onChange={event => change({ [key]: event.target.value || undefined })}>
@@ -214,9 +232,16 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
       </div>
     </div>
     {!api ? <p role="alert">{t('usage.unavailable')}</p>
-      : error !== undefined ? <div className="usage-message" role="alert">{t('usage.failed')} · {error}<button type="button" onClick={refresh}>{t('usage.retry')}</button></div>
-      : loading ? <div className="usage-message" role="status">{t('usage.loading')}</div>
-      : result && data && summary && <>
+      : error !== undefined ? <div className={data ? 'usage-message usage-message-inline' : 'usage-message'} role="alert">
+        {t('usage.failed')} · {error}<button type="button" onClick={refresh}>{t('usage.retry')}</button>
+      </div> : loading && !data && <div className="usage-message" role="status">{t('usage.loading')}</div>}
+    {matchingResult && data && summary && <>
+        <div className="usage-freshness">
+          {asOf !== undefined && validTime(asOf) && <span>
+            {t('usage.asOf')} <time dateTime={new Date(asOf).toISOString()}>{full.format(asOf)}</time>
+          </span>}
+          {loading && <span role="status">{t('usage.refreshing')}</span>}
+        </div>
         <div className="usage-cards">{metrics.map(key => {
           const Icon = icons[key]
           return <div className="usage-panel" key={key}><span><Icon size={14} />{t(`usage.${key}`)}</span>
@@ -228,9 +253,9 @@ export default function UsageDashboard({ api }: { api: PrimeWorkApi['usage'] }) 
           {data.skippedFiles > 0 && <span>{t('usage.skipped', { count: data.skippedFiles })}</span>}
         </div>
         {summary.requests === 0 ? <div className="usage-message" role="status">{t('usage.empty')}</div> : <>
-          <Trend data={data} now={result.now} range={query.range ?? '24h'} metric={metric} setMetric={setMetric} />
+          <Trend data={data} now={matchingResult.now} range={query.range ?? '24h'} metric={metric} setMetric={setMetric} />
           <UsageTable data={data} onPage={page => change({ page })} tab={tab} setTab={setTab} />
         </>}
-      </>}
+    </>}
   </div>
 }

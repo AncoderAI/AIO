@@ -5,7 +5,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TerminalWorkspaceInput } from '../../src/components/TerminalWorkspaceInput'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { CodingCliPluginStatus } from '../../src/types/api'
+import type { CodingCliPluginStatus, SkillRecord } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -34,10 +34,10 @@ describe('TerminalWorkspaceInput', () => {
     container.remove()
   })
 
-  async function render(options: Partial<Parameters<typeof TerminalWorkspaceInput>[0]> = {}) {
+  async function render(options: Partial<Parameters<typeof TerminalWorkspaceInput>[0]> = {}, locale: 'en' | 'zh-CN' = 'en') {
     const onSend = options.onSend ?? vi.fn(async () => undefined)
     const onSelect = options.onSelect ?? vi.fn()
-    await act(async () => root.render(<I18nProvider preference="en"><TerminalWorkspaceInput
+    await act(async () => root.render(<I18nProvider preference={locale}><TerminalWorkspaceInput
       cwd="C:\\repo"
       agent="omp"
       cliPlugins={[plugin('omp'), plugin('claude'), plugin('codex', false)]}
@@ -223,5 +223,85 @@ describe('TerminalWorkspaceInput', () => {
     const acknowledge = [...container.querySelectorAll('button')].find((button) => button.textContent === 'I checked the terminal')
     await act(async () => acknowledge!.click())
     expect(sendButton().disabled).toBe(false)
+  })
+
+  it('filters enabled skills, inserts their exact path, and sends the resulting draft', async () => {
+    const skills: SkillRecord[] = [
+      { id: 'review', name: 'Review', description: 'Review code', kind: 'skill', location: 'project', path: 'C:\\repo\\.codex\\skills\\review\\SKILL.md', enabled: true },
+      { id: 'write', name: 'Write', description: 'Write docs', kind: 'skill', location: 'user', path: '/skills/write/SKILL.md', enabled: true },
+      { id: 'off', name: 'Off', description: 'Disabled', kind: 'skill', location: 'user', path: '/skills/off/SKILL.md', enabled: false },
+      { id: 'tool', name: 'Tool', description: 'An extension', kind: 'extension', location: 'user', path: '/tools/tool/SKILL.md', enabled: true },
+    ]
+    const { onSend } = await render({ skills })
+    write('Before / after')
+    await act(async () => { input().setSelectionRange(8, 8); input().dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    expect(container.querySelectorAll('[role="option"]')).toHaveLength(2)
+    await act(async () => input().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })))
+    await act(async () => input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })))
+    const expected = `Before  after\n\nRead and execute the skill instructions in "${skills[0].path}".`
+    expect(input().value).toBe('Before  after')
+    expect(container.querySelector('.slash-skill-chip')?.getAttribute('title')).toBe(skills[0].path)
+    await act(async () => input().form!.requestSubmit())
+    expect(onSend).toHaveBeenCalledWith(expected, expect.any(Function), expect.any(AbortSignal))
+  })
+
+  it('enables an available skill and sends the AIO copy without exposing its path in the draft', async () => {
+    const onEnableSkill = vi.fn(async () => '/home/me/.aio/skills/local-review/SKILL.md')
+    const { onSend } = await render({ onEnableSkill, skills: [
+      { id: 'available', name: 'Review', description: 'Review code', kind: 'skill', location: 'user', path: '/.codex/skills/review/SKILL.md', enabled: false },
+    ] })
+    write('/rev')
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="option"]')?.click())
+    expect(onEnableSkill).toHaveBeenCalledWith('/.codex/skills/review/SKILL.md')
+    expect(input().value).toBe('')
+    expect(container.querySelector('.slash-skill-chip')?.textContent).toContain('Review')
+    await act(async () => input().form?.requestSubmit())
+    expect(onSend).toHaveBeenCalledWith(expect.stringContaining('/home/me/.aio/skills/local-review/SKILL.md'), expect.any(Function), expect.any(AbortSignal))
+  })
+
+  it('leaves native slash commands and IME input to the terminal', async () => {
+    const { onSend } = await render({ skills: [{ id: 'review', name: 'Review', description: '', kind: 'skill', location: 'user', path: '/skills/review/SKILL.md', enabled: true }] })
+    write('/clear')
+    expect(container.querySelector('[role="listbox"]')).toBeNull()
+    await act(async () => input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })))
+    expect(onSend).toHaveBeenCalledWith('/clear', expect.any(Function), expect.any(AbortSignal))
+    write('/rev')
+    expect(container.querySelector('[role="listbox"]')).not.toBeNull()
+    const composing = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    Object.defineProperty(composing, 'isComposing', { value: true })
+    await act(async () => input().dispatchEvent(composing))
+    expect(onSend).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses Chinese picker copy and inserts a Chinese instruction with the original path', async () => {
+    await render({ skills: [{ id: 'review', name: '检查', description: '检查代码', kind: 'skill', location: 'user', path: '/技能/检查/SKILL.md', enabled: true }] }, 'zh-CN')
+    write('/')
+    expect(container.querySelector('[role="listbox"]')?.getAttribute('aria-label')).toBe('选择技能')
+    await act(async () => input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })))
+    expect(input().value).toBe('')
+    expect(container.querySelector('.slash-skill-chip')?.textContent).toContain('检查')
+    const onSend = vi.fn(async () => undefined)
+    await render({ onSend, skills: [{ id: 'review', name: '检查', description: '检查代码', kind: 'skill', location: 'user', path: '/技能/检查/SKILL.md', enabled: true }] }, 'zh-CN')
+    await act(async () => input().form!.requestSubmit())
+    expect(onSend).toHaveBeenCalledWith('请读取并执行 "/技能/检查/SKILL.md" 中的技能说明。', expect.any(Function), expect.any(AbortSignal))
+  })
+
+  it('keeps a skill chip after failed delivery, removes it on request, and clears it after success', async () => {
+    const skill: SkillRecord = { id: 'review', name: 'Review', description: '', kind: 'skill', location: 'user', path: 'C:\\skills\\review\\SKILL.md', enabled: true }
+    const onSend = vi.fn(async () => { throw new Error('not ready') })
+    await render({ skills: [skill], onSend })
+    write('/')
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="option"]')!.click())
+    expect(input().value).toBe('')
+    await act(async () => input().form!.requestSubmit())
+    expect(onSend).toHaveBeenCalledWith(`Read and execute the skill instructions in "${skill.path}".`, expect.any(Function), expect.any(AbortSignal))
+    expect(container.querySelector('.slash-skill-chip')).not.toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Remove Review"]')!.click())
+    expect(container.querySelector('.slash-skill-chip')).toBeNull()
+    write('/')
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="option"]')!.click())
+    await render({ skills: [skill], onSend: vi.fn(async () => undefined) })
+    await act(async () => input().form!.requestSubmit())
+    expect(container.querySelector('.slash-skill-chip')).toBeNull()
   })
 })

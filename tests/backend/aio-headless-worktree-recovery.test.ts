@@ -8,7 +8,8 @@ import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { AgentWorktreeRecord } from '../../src/types/api'
+import type { AgentWorktreeRecord, HeadlessSession, HeadlessSessionSummary } from '../../src/types/api'
+import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
 import { HeadlessWorktreeRecovery } from '../../research/tauri-spike/headless-worktree-recovery'
 
 const require = createRequire(import.meta.url)
@@ -285,6 +286,63 @@ async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ cwd?
 }
 
 describe('headless worktree process recovery', () => {
+  it('restores managed worktree Bot history only under its grant for both list and read', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'aio-history-grant-')))
+    roots.push(root)
+    const source = join(root, 'source')
+    const profile = join(root, 'profile')
+    await mkdir(source)
+    await git(source, 'init', '-q')
+    await git(source, 'commit', '--allow-empty', '-qm', 'initial')
+    const servicePath = await buildService(root)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, HOME: root, USERPROFILE: root },
+    }))
+    const setup = start()
+    let tree: AgentWorktreeRecord
+    try {
+      const owner = await setup.request<{ id: string }>('projects:add-selected', source)
+      tree = await setup.request<AgentWorktreeRecord>('projects:create-agent-worktree', source, {
+        kind: 'headless', agent: 'codex', role: 'bot',
+      })
+      expect(tree.ownerProjectId).toBe(owner.id)
+      expect(tree.projectId).not.toBe(owner.id)
+    } finally {
+      await setup.close()
+    }
+    const { cwd, projectId, ownerProjectId } = tree
+    const index = new BotConversationIndex(join(profile, 'bot-conversations-v1.json'))
+    const bucket = join(root, '.omp', 'agent', 'sessions', `--${cwd.replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')}--`)
+    await mkdir(bucket, { recursive: true })
+    const omp = join(bucket, '2026-01-01T00-00-00-000Z_aaaa.jsonl')
+    await writeFile(omp, [
+      { type: 'session', version: 3, id: 'native', cwd, timestamp: '2026-01-01T00:00:00.000Z' },
+      { type: 'message', id: '1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'hello' }] } },
+    ].map((entry) => JSON.stringify(entry)).join('\n') + '\n')
+    await writeFile(join(profile, 'coding-sessions.json'), JSON.stringify(['valid', 'wrong-owner'].map((id) => ({
+      id, nativeId: id, provider: 'codex', cwd, revision: 1, status: 'idle', messages: [],
+    }))))
+    await index.bind('omp', omp, projectId, cwd, 'omp-bot')
+    await index.bind('codex', 'valid', projectId, cwd, 'codex-bot')
+    await index.bind('codex', 'wrong-owner', ownerProjectId, cwd, 'wrong-bot')
+    const service = start()
+    try {
+      const list = await service.request<HeadlessSessionSummary[]>('headless:list-sessions', ownerProjectId)
+      for (const [resume, expected] of [[omp, 'omp-bot'], ['valid', 'codex-bot'], ['wrong-owner', undefined]] as const) {
+        const summary = list.find((item) => item.resume === resume)!
+        expect(summary).toMatchObject({ cwd, projectId: ownerProjectId })
+        const page = await service.request<HeadlessSessionSummary>('headless:read-session', ownerProjectId, summary.id)
+        for (const item of [summary, page]) {
+          expect(item.projectId).toBe(ownerProjectId)
+          expect(item.botConversationId).toBe(expected)
+          expect(item.role).toBe(expected ? 'bot' : undefined)
+        }
+      }
+    } finally {
+      await service.close()
+    }
+  }, 120_000)
+
   it('restores closed worktree tabs across restart and clears only safe recycle bin entries', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-trash-'))
     roots.push(root)
@@ -366,7 +424,7 @@ describe('headless worktree process recovery', () => {
     }
   }, 60_000)
 
-  it('retains a running archived worktree during bulk cleanup', async () => {
+  it('retains a running archived worktree and keeps its completed history after bulk cleanup and restart', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-busy-trash-'))
     roots.push(root)
     const source = join(root, 'source')
@@ -378,10 +436,11 @@ describe('headless worktree process recovery', () => {
     await mkdir(runtime)
     await writeFile(join(runtime, 'grok-build-worker.cjs'), fakeGrokWorker)
     const releaseFile = join(root, 'release-worker')
-    const service = new WorkbenchProcess(spawn(process.execPath, [servicePath, join(root, 'profile'), root], {
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [servicePath, join(root, 'profile'), root], {
       stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       env: { ...process.env, AIO_TEST_CWD_FILE: join(root, 'cwd.log'), AIO_TEST_GROK_RELEASE_FILE: releaseFile },
     }))
+    let service = start()
     try {
       const owner = await service.request<{ id: string; primaryFolder: string }>('projects:add-selected', source)
       const worktree = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', owner.primaryFolder, {
@@ -398,18 +457,33 @@ describe('headless worktree process recovery', () => {
         removed: [], retained: [{ id: worktree.id, reason: 'busy' }],
       })
       await writeFile(releaseFile, '')
-      expect(await waitForJob(service, job.id)).toMatchObject({ status: 'completed' })
+      const completed = await waitForJob(service, job.id)
+      expect(completed).toMatchObject({ status: 'completed', resume: expect.any(String) })
       await vi.waitFor(async () => {
         expect(await service.request('headless:active', worktree.projectId)).toEqual([])
       }, { timeout: 5_000 })
       await expect(stat(worktree.cwd)).resolves.toBeDefined()
+      const sessionId = `coding:${completed.resume}`
+      const expectHistory = async () => {
+        const summary = { id: sessionId, projectId: owner.id, cwd: worktree.cwd, pluginId: 'grok-build', resume: completed.resume }
+        expect(await service.request<HeadlessSessionSummary[]>('headless:list-sessions', owner.id)).toMatchObject([summary])
+        expect(await service.request<HeadlessSession>('headless:read-session', owner.id, sessionId)).toMatchObject({
+          ...summary,
+          messages: [{ role: 'user', text: 'FINISH AFTER CLEANUP' }, { role: 'assistant', text: 'STARTED' }],
+        })
+      }
+      await expectHistory()
       expect(await service.request('projects:clear-agent-worktree-trash')).toEqual({ removed: [worktree.id], retained: [] })
       await expect(stat(worktree.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expectHistory()
+      await service.close()
+      service = start()
+      await expectHistory()
     } finally {
       await writeFile(releaseFile, '')
       await service.close().catch(() => undefined)
     }
-  }, 45_000)
+  }, 90_000)
 
   it('finishes an admitted trash write before exiting even when persistence takes over 500 ms', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-close-write-'))
@@ -588,6 +662,16 @@ describe('headless worktree process recovery', () => {
       await service.close()
       await git(source, 'switch', '-c', 'different-target')
       service = startService()
+
+      const summary = {
+        id: `coding:${firstResult.resume}`, projectId: project.id, cwd: worktree.cwd, pluginId: agent,
+        role: 'bot', resume: firstResult.resume,
+      }
+      expect(await service.request<HeadlessSessionSummary[]>('headless:list-sessions', project.id)).toMatchObject([summary])
+      expect(await service.request<HeadlessSession>('headless:read-session', project.id, summary.id)).toMatchObject({
+        ...summary,
+        messages: [{ role: 'user', text: 'FIRST TURN' }, { role: 'assistant', text: 'STARTED' }],
+      })
 
       // A history entry for a disposed worktree is stamped with the source
       // project id. Recovering under that id would duplicate the source

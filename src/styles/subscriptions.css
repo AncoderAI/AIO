@@ -1,12 +1,28 @@
-.subscriptions { display: flex; flex-direction: column; gap: 12px; max-height: min(60vh, 520px); overflow-y: auto; }
+.subscriptions-page {
+  width: min(100%, 1280px);
+  margin-inline: auto;
+  padding: 24px clamp(14px, 3vw, 40px) 48px;
+  font-variant-numeric: tabular-nums;
+}
+.subscriptions-page__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+  overflow-wrap: anywhere;
+}
+.subscriptions-page__header h1 { margin: 0; font-size: 21px; font-weight: 600; letter-spacing: -.025em; }
+.subscriptions { display: flex; flex-direction: column; gap: 12px; }
 .subscriptions__status, .subscriptions__empty, .subscriptions__reset { margin: 0; color: var(--text-tertiary); font-size: 12px; }
 .subscriptions__error { margin: 0; color: var(--danger); font-size: 12px; }
 .subscriptions__service { flex-shrink: 0; padding: 12px; border: var(--border-width) solid var(--border); border-radius: 8px; background: var(--surface-control); overflow-wrap: anywhere; }
-.subscriptions__service h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 13px; }
-.subscriptions__service h3 span { color: var(--text-secondary); font-size: 11px; font-weight: 400; }
+.subscriptions__service h2 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 13px; }
+.subscriptions__service h2 span { color: var(--text-secondary); font-size: 11px; font-weight: 400; }
 .subscriptions__limit + .subscriptions__limit { margin-top: 12px; padding-top: 12px; border-top: var(--border-width) solid var(--border); }
 .subscriptions__balance { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-size: 12px; }
-.subscriptions__balance h4 { margin: 0; font-size: inherit; font-weight: 500; overflow-wrap: anywhere; }
+.subscriptions__balance h3 { margin: 0; font-size: inherit; font-weight: 500; overflow-wrap: anywhere; }
 .subscriptions__balance span { color: var(--text-secondary); }
 .subscriptions__limit progress { display: block; width: 100%; height: 5px; margin: 8px 0; border: 0; border-radius: 4px; overflow: hidden; appearance: none; }
 .subscriptions__limit progress::-webkit-progress-bar { background: var(--border); }

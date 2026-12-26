@@ -1,10 +1,11 @@
+import { visiblePrompt } from './prediction-protocol'
 import type { SessionActionSnapshot } from '../types/api'
 
 export const MAX_QUEUED_ACTIONS = 128
 export const MAX_PREVIEW_LENGTH = 4_096
 
 function boundedPreview(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length <= MAX_PREVIEW_LENGTH ? value : undefined
+  return typeof value === 'string' && value.length <= MAX_PREVIEW_LENGTH ? visiblePrompt(value) : undefined
 }
 
 export function parseSessionActionSnapshot(value: unknown): SessionActionSnapshot | null {

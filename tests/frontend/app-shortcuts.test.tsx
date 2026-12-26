@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../../src/App'
+import { DEFAULT_SETTINGS } from '../../src/lib/data'
 
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
@@ -23,7 +24,12 @@ vi.mock('@xterm/xterm', () => ({
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
+const sidebarPinnedKey = 'aio.sidebar-pinned.v1'
+let previousSidebarPreference: string | null
+
 beforeEach(() => {
+  previousSidebarPreference = window.localStorage.getItem(sidebarPinnedKey)
+  window.localStorage.setItem(sidebarPinnedKey, 'false')
   vi.spyOn(navigator, 'languages', 'get').mockReturnValue(['zh-CN'])
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
@@ -37,9 +43,200 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  if (previousSidebarPreference === null) window.localStorage.removeItem(sidebarPinnedKey)
+  else window.localStorage.setItem(sidebarPinnedKey, previousSidebarPreference)
 })
 
 describe('app keyboard shortcuts lifecycle', () => {
+  it('keeps the rail interactive when opening, switching, and dismissing full-page overlays', async () => {
+    const empty = async () => []
+    const subscribe = () => () => undefined
+    vi.stubGlobal('__TAURI__', {
+      core: { invoke: async () => ({ claude: { available: false }, codex: { available: false } }) },
+      event: { listen: async () => () => undefined },
+    })
+    vi.stubGlobal('prime', {
+      app: { getMeta: async () => ({ platform: 'win32', harnesses: { omp: { path: '/omp' } } }) },
+      settings: { get: async () => ({ ...DEFAULT_SETTINGS, locale: 'en', onboardingCompleted: true }) },
+      projects: { list: empty, listTrashedAgentWorktrees: empty },
+      headless: { run: vi.fn(), listSessions: empty, onEvent: subscribe },
+      sessions: { list: empty, onChanged: subscribe },
+      agent: { list: empty, onEvent: subscribe },
+      browser: {
+        state: async () => ({ tabs: [] }),
+        onChanged: subscribe,
+        onPointer: subscribe,
+        onActivity: subscribe,
+      },
+      longRun: { get: async () => null, onChanged: subscribe, listTasks: empty, onTasksChanged: subscribe },
+      skillRuns: { get: async () => null, onChanged: subscribe },
+      updates: { getState: async () => ({ phase: 'unsupported' }), onChanged: subscribe },
+      plugins: { list: async () => ({ skills: [] }) },
+      providers: { catalog: async () => ({ providers: [], models: [] }) },
+      subscriptions: { list: empty },
+      terminal: {},
+    })
+    const container = document.body.appendChild(document.createElement('div'))
+    const root = createRoot(container)
+    const sidebarToggle = '[data-testid="sidebar-hover-trigger"]'
+    const closePage = '.title-toolbar button[aria-label="Close page"]'
+    const projectsButton = '.sidebar__footer button[title="Projects"]'
+    const usageButton = '.sidebar-rail #workbench-usage-button'
+    const subscriptionsButton = '.sidebar-rail #workbench-subscriptions-button'
+    const trashButton = '.sidebar-rail #workbench-worktree-trash-button'
+    const overlayDialog = 'body > .modal-backdrop--page [role="dialog"]'
+    const click = async (selector: string) => {
+      const button = container.querySelector<HTMLButtonElement>(selector)
+      expect(button, selector).not.toBeNull()
+      await act(async () => button!.click())
+    }
+    const expectSidebarCollapsed = (collapsed: boolean) => {
+      expect(container.querySelector(sidebarToggle)?.getAttribute('aria-expanded')).toBe(String(!collapsed))
+      expect(container.querySelector('.auto-hide-panel--sidebar')?.hasAttribute('data-collapsed')).toBe(collapsed)
+    }
+    const expectActiveRailButton = (button: Element | null) => {
+      expect([...container.querySelectorAll('.sidebar-rail button.is-active')]).toEqual([button])
+    }
+    const expectOverlay = (trigger: string, title: string) => {
+      const dialogs = document.querySelectorAll<HTMLElement>(overlayDialog)
+      expect(dialogs).toHaveLength(1)
+      const [dialog] = dialogs
+      expect(dialog.getAttribute('aria-modal')).not.toBe('true')
+      expect(dialog.querySelector('.modal__header h2')?.textContent).toBe(title)
+      expect(dialog.querySelector('.modal__body h1')?.textContent).toBe(title)
+      expect(container.querySelector('[role="dialog"]')).toBeNull()
+
+      expect(container.querySelector('.app-shell')?.hasAttribute('inert')).toBe(false)
+      expect(container.querySelector('.workbench-content')?.hasAttribute('inert')).toBe(true)
+      const rail = container.querySelector<HTMLElement>('.sidebar-rail')
+      expect(rail).not.toBeNull()
+      expect(rail!.closest('[hidden], [inert], [aria-hidden="true"]')).toBeNull()
+      expect(getComputedStyle(rail!).display).not.toBe('none')
+      expect(getComputedStyle(rail!).visibility).not.toBe('hidden')
+      expect(getComputedStyle(rail!).pointerEvents).not.toBe('none')
+      expectActiveRailButton(container.querySelector(trigger))
+      expect(rail!.querySelector('[aria-current="page"]')).toBeNull()
+      for (const selector of [subscriptionsButton, trashButton, usageButton]) {
+        expect(container.querySelector<HTMLButtonElement>(selector)?.disabled).toBe(false)
+      }
+      for (const selector of [subscriptionsButton, trashButton]) {
+        const button = container.querySelector(selector)
+        expect(button?.getAttribute('aria-expanded')).toBe(String(selector === trigger))
+        expect(button?.hasAttribute('aria-current')).toBe(false)
+      }
+      return dialog
+    }
+    const expectOverlayDismissed = () => {
+      expect(document.querySelector(overlayDialog)).toBeNull()
+      expect(container.querySelector('.workbench-content')?.hasAttribute('inert')).toBe(false)
+      for (const selector of [subscriptionsButton, trashButton]) {
+        const button = container.querySelector(selector)
+        expect(button?.getAttribute('aria-expanded')).toBe('false')
+        expect(button?.hasAttribute('aria-current')).toBe(false)
+      }
+    }
+    const dismissOverlay = async (dialog: HTMLElement, dismiss: 'escape' | 'close') => {
+      const close = dialog.querySelector<HTMLButtonElement>('.modal__header button[aria-label="Close"]')
+      expect(close?.disabled).toBe(false)
+      await act(async () => {
+        if (dismiss === 'escape') {
+          close!.focus()
+          close!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+        } else {
+          close!.click()
+        }
+      })
+      expectOverlayDismissed()
+    }
+    const verifyOverlay = async (trigger: string, title: string, dismiss: 'escape' | 'close') => {
+      const button = container.querySelector<HTMLButtonElement>(trigger)
+      expect(button?.getAttribute('aria-haspopup')).toBe('dialog')
+      expect(button?.getAttribute('aria-expanded')).toBe('false')
+      const page = container.querySelector('.workbench-page')
+      const pageTitle = container.querySelector('.title-toolbar__identity strong')?.textContent
+      const activeRailPage = container.querySelector('.sidebar-rail [aria-current="page"]')
+      const collapsed = container.querySelector(sidebarToggle)?.getAttribute('aria-expanded') === 'false'
+      const preference = window.localStorage.getItem(sidebarPinnedKey)
+      const expectUnderlyingView = () => {
+        expect(container.querySelector('.workbench-page')).toBe(page)
+        expect(container.querySelector('.title-toolbar__identity strong')?.textContent).toBe(pageTitle)
+        expectSidebarCollapsed(collapsed)
+        expect(window.localStorage.getItem(sidebarPinnedKey)).toBe(preference)
+      }
+
+      await click(trigger)
+      const dialog = expectOverlay(trigger, title)
+      if (activeRailPage) expect(activeRailPage.hasAttribute('aria-current')).toBe(false)
+      expectUnderlyingView()
+
+      await dismissOverlay(dialog, dismiss)
+      expect(container.querySelector('.sidebar-rail [aria-current="page"]')).toBe(activeRailPage)
+      if (activeRailPage) expectActiveRailButton(activeRailPage)
+      expectUnderlyingView()
+    }
+    try {
+      await act(async () => root.render(<App />))
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise(requestAnimationFrame) })
+        expect(container.querySelector('.app-shell[data-ready="true"]')).not.toBeNull()
+      })
+      expectSidebarCollapsed(true)
+      await verifyOverlay(subscriptionsButton, 'Subscription balances', 'escape')
+      expect(container.querySelector('.workbench-page')).toBeNull()
+
+      await click(sidebarToggle)
+      await click(projectsButton)
+      expectSidebarCollapsed(false)
+      await verifyOverlay(trashButton, 'Worktree recycle bin', 'close')
+      expect(container.querySelector(`${projectsButton}.is-active`)).not.toBeNull()
+
+      await click(trashButton)
+      expectOverlay(trashButton, 'Worktree recycle bin')
+      await click(subscriptionsButton)
+      expectOverlay(subscriptionsButton, 'Subscription balances')
+      await click(trashButton)
+      expectOverlay(trashButton, 'Worktree recycle bin')
+      expect(container.querySelector('.title-toolbar__identity strong')?.textContent).toBe('Projects')
+      await click(usageButton)
+      expectOverlayDismissed()
+      await vi.waitFor(async () => {
+        await act(async () => undefined)
+        expect(container.querySelector('.workbench-page h1')?.textContent).toBe('Usage dashboard')
+      })
+      expect(container.querySelector(usageButton)?.getAttribute('aria-current')).toBe('page')
+      expectSidebarCollapsed(true)
+      await verifyOverlay(subscriptionsButton, 'Subscription balances', 'close')
+      await verifyOverlay(trashButton, 'Worktree recycle bin', 'escape')
+      await click(subscriptionsButton)
+      expectOverlay(subscriptionsButton, 'Subscription balances')
+      await click(trashButton)
+      const dialog = expectOverlay(trashButton, 'Worktree recycle bin')
+      await dismissOverlay(dialog, 'escape')
+      expect(container.querySelector(usageButton)?.getAttribute('aria-current')).toBe('page')
+      expectActiveRailButton(container.querySelector(usageButton))
+      await click(closePage)
+      expect(container.querySelector(usageButton)?.hasAttribute('aria-current')).toBe(false)
+      expect(container.querySelector('.title-toolbar__identity strong')?.textContent).toBe('Projects')
+      expect(container.querySelector(`${projectsButton}.is-active`)).not.toBeNull()
+      expectSidebarCollapsed(false)
+      for (const id of ['workbench-gateway-button', 'workbench-settings-button']) {
+        const utilityButton = `.sidebar-rail #${id}`
+        await click(utilityButton)
+        expect(container.querySelector(utilityButton)?.getAttribute('aria-current')).toBe('page')
+        await verifyOverlay(subscriptionsButton, 'Subscription balances', 'close')
+        await click(closePage)
+      }
+      await click(closePage)
+      expect(container.querySelector('.workbench-page')).toBeNull()
+      expectSidebarCollapsed(false)
+      expect(window.localStorage.getItem(sidebarPinnedKey)).toBe('true')
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('restores a manually pinned sidebar and remembers closing it', async () => {
     const tauriWindow = window as typeof window & { __TAURI__?: unknown }
     tauriWindow.__TAURI__ = {
@@ -48,18 +245,17 @@ describe('app keyboard shortcuts lifecycle', () => {
     }
     const container = document.body.appendChild(document.createElement('div'))
     let root = createRoot(container)
-    const key = 'aio.sidebar-pinned.v1'
     const trigger = () => container.querySelector<HTMLButtonElement>('[data-testid="sidebar-hover-trigger"]')!
     const verifySidebarOnUtilityPages = async () => {
       const before = trigger().getAttribute('aria-expanded')
-      const preference = window.localStorage.getItem(key)
+      const preference = window.localStorage.getItem(sidebarPinnedKey)
       for (const id of ['workbench-usage-button', 'workbench-gateway-button', 'workbench-settings-button']) {
         const button = container.querySelector<HTMLButtonElement>(`#${id}`)
         await act(async () => button?.click())
         expect(button?.getAttribute('aria-current')).toBe('page')
         expect(trigger().getAttribute('aria-expanded')).toBe('false')
         expect(container.querySelector('.auto-hide-panel--sidebar')?.hasAttribute('data-collapsed')).toBe(true)
-        expect(window.localStorage.getItem(key)).toBe(preference)
+        expect(window.localStorage.getItem(sidebarPinnedKey)).toBe(preference)
         const close = container.querySelector<HTMLButtonElement>('.title-toolbar button[aria-label="关闭页面"]')
         await act(async () => close?.click())
         expect(trigger().getAttribute('aria-expanded')).toBe(before)
@@ -70,14 +266,13 @@ describe('app keyboard shortcuts lifecycle', () => {
       root = createRoot(container)
       await act(async () => root.render(<App />))
     }
-    window.localStorage.removeItem(key)
     try {
       await act(async () => root.render(<App />))
       expect(trigger().getAttribute('aria-expanded')).toBe('false')
       await verifySidebarOnUtilityPages()
       await act(async () => trigger().dispatchEvent(new PointerEvent('pointerover', { bubbles: true })))
       expect(trigger().getAttribute('aria-expanded')).toBe('true')
-      expect(window.localStorage.getItem(key)).toBeNull()
+      expect(window.localStorage.getItem(sidebarPinnedKey)).toBe('false')
       await act(async () => trigger().click())
       await reopen()
       expect(trigger().getAttribute('aria-expanded')).toBe('true')
@@ -88,7 +283,6 @@ describe('app keyboard shortcuts lifecycle', () => {
       expect(trigger().getAttribute('aria-expanded')).toBe('false')
     } finally {
       await act(async () => root.unmount())
-      window.localStorage.removeItem(key)
       container.remove()
       delete tauriWindow.__TAURI__
     }

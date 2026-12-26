@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createBotClient } from '../../research/tauri-spike/bot-cli'
+import { Readable } from 'node:stream'
+import { createBotClient, runBotCli } from '../../research/tauri-spike/bot-cli'
 import { BotControlService, type BotTerminalCreate } from '../../research/tauri-spike/bot-control'
 import type { ContinueNamedBotTaskOptions, StartNamedBotTaskInput } from '../../research/tauri-spike/named-bot-tasks'
 
@@ -24,6 +25,315 @@ async function request(env: Record<string, string>, path: string, init: RequestI
 }
 
 describe('BotControlService', () => {
+  it('allows only the Project Bot to send a prompt, with scope supplied by the host', async () => {
+    const sendProjectBot = vi.fn(async () => ({ id: 'job:started' }))
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot })
+    active.push(service)
+    const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const ordinary = await service.prepare('/owner', 'owner')
+    const inbox = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { inputsOnly: true })
+    const child = service.restoreNamedTaskEnvironment({ ownerId: 'owner', cwd: '/owner', projectId: 'owner', task: 'child' })
+    const data = { id: 'coding:original', prompt: 'first\nsecond' }
+    const post = (env: Record<string, string>, body = data) =>
+      request(env, '/v1/project-send', { method: 'POST', body: JSON.stringify(body) })
+    for (const env of [ordinary.env, inbox.env, child.environment]) expect((await post(env)).status).toBe(403)
+    child.release()
+    for (const invalid of [{ ...data, projectId: 'other' }, { ...data, id: 'task:child' }, { ...data, prompt: ' ' }]) {
+      expect((await post(project.env, invalid)).status).toBe(400)
+    }
+    expect(sendProjectBot).not.toHaveBeenCalled()
+    const args = ['project-send', '--id', data.id, '--stdin', '--json']
+    expect(JSON.parse(await runBotCli(args, project.env, Readable.from([data.prompt])))).toEqual({ id: 'job:started' })
+    expect(sendProjectBot).toHaveBeenCalledWith({ projectId: 'owner', cwd: '/owner' }, data.id, data.prompt, expect.any(AbortSignal))
+    await service.close(project.id)
+    expect((await post(project.env)).status).toBe(401)
+  })
+
+  it('isolates Project Bot queries from ordinary and input-only tokens and revokes pending reads', async () => {
+    let finish!: (value: string) => void
+    const readProject = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), readProject })
+    active.push(service)
+    const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const ordinary = await service.prepare('/owner', 'owner')
+    const inbox = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { inputsOnly: true })
+    for (const token of [ordinary, inbox]) expect((await request(token.env, '/v1/project-status')).status).toBe(403)
+    expect((await request(project.env, '/v1/tasks')).status).toBe(403)
+    expect((await request(project.env, '/v1/project-status?projectId=other')).status).toBe(400)
+    expect(readProject).not.toHaveBeenCalled()
+    const pending = request(project.env, '/v1/project-status')
+    await vi.waitFor(() => expect(readProject).toHaveBeenCalledOnce())
+    await service.close(project.id)
+    finish('private')
+    expect((await pending).status).toBe(401)
+    expect(readProject).toHaveBeenCalledWith({ projectId: 'owner', cwd: '/owner' }, 'project-status', expect.anything())
+    await expect(service.prepare('/owner', 'owner', undefined, undefined, undefined, { inputsOnly: true, projectBot: true }))
+      .rejects.toThrow(/scope/i)
+  })
+
+  it('pairs once into a dedicated workspace owner and limits the bearer to named tasks and catalog reads', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aio-pair-'))
+    const discoveryFile = join(dir, '.aio', 'control-v1.json')
+    const task = { task: 'demo', generation: 1 }
+    const namedTasks = {
+      list: vi.fn().mockResolvedValue([]), start: vi.fn().mockResolvedValue(task), get: vi.fn().mockResolvedValue(task),
+      wait: vi.fn().mockResolvedValue(task), continue: vi.fn().mockResolvedValue(task), close: vi.fn(),
+    }
+    const catalog = { listAgents: vi.fn().mockResolvedValue([{ id: 'codex', ready: true }]), listModels: vi.fn().mockResolvedValue([]) }
+    const service = new BotControlService(undefined, { directory: dir, discoveryFile, createWorkspace: vi.fn(), namedTasks, catalog })
+    try {
+      const bot = await service.prepare(dir, 'saved', 'existing-bot')
+      await expect(readFile(discoveryFile)).rejects.toMatchObject({ code: 'ENOENT' })
+      const { code } = await service.issuePairingCode(dir, 'saved')
+      expect(code).toMatch(/^[\w-]{32}$/)
+      const { url } = JSON.parse(await readFile(discoveryFile, 'utf8'))
+      expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      expect(JSON.parse(await readFile(discoveryFile, 'utf8'))).toEqual({ url })
+      const pair = (origin?: string) => fetch(`${url}/v1/pair`, {
+        method: 'POST', headers: origin ? { origin } : {}, body: JSON.stringify({ code, cwd: '/other', ownerId: 'existing-bot' }),
+      })
+      expect((await pair('null')).status).toBe(403)
+      const responses = await Promise.all([pair(), pair()])
+      expect(responses.map(r => r.status).sort()).toEqual([200, 401])
+      const success = responses.find(r => r.ok)
+      if (!success) throw new Error('Pairing failed')
+      const { token, expiresAt, projectId } = await success.json()
+      expect(projectId).toBe('saved')
+      expect(Date.parse(expiresAt)).toBeGreaterThan(Date.now())
+      const env = { AIO_BOT_API_URL: url, AIO_BOT_CAPABILITY: token }
+      for (const path of ['agents', 'agents/codex/models', 'tasks']) expect((await request(env, `/v1/${path}`)).status).toBe(200)
+      expect(catalog.listModels).toHaveBeenCalledWith('codex', dir, 'saved')
+      const owner = namedTasks.list.mock.calls[0][0]
+      expect(owner).toMatch(/^cli:/)
+      expect(owner).not.toBe('existing-bot')
+      const input = { task: 'demo', agent: 'codex', prompt: 'hello', cwd: '/other', projectId: 'other', ownerId: 'existing-bot' }
+      const post = { method: 'POST', body: JSON.stringify(input) }
+      expect((await request(env, '/v1/tasks', post)).status).toBe(202)
+      expect(namedTasks.start).toHaveBeenCalledWith(owner, dir, 'saved', expect.objectContaining({ task: 'demo' }))
+      expect((await request(env, '/v1/tasks/demo')).status).toBe(200)
+      expect((await request(env, '/v1/tasks/demo?generation=1&waitMs=10')).status).toBe(200)
+      expect(namedTasks.wait).toHaveBeenCalledWith(owner, 'demo', 1, 10, expect.any(AbortSignal))
+      expect((await request(env, '/v1/tasks/demo/input', post)).status).toBe(202)
+      expect(namedTasks.continue).toHaveBeenCalledWith(owner, 'demo', 'hello', expect.anything())
+      for (const [method, path] of [['GET', 'events'], ['GET', 'inputs'], ['POST', 'task-plans'], ['POST', 'queues/demo'],
+        ['GET', 'terminals'], ['POST', 'agents'], ['GET', 'tasks/demo/input'], ['DELETE', 'tasks/demo']]) {
+        expect((await request(env, `/v1/${path}`, { method })).status).toBe(403)
+      }
+      const root = namedTasks.start.mock.calls[0][3]
+      expect(namedTasks.continue.mock.calls[0][3].admissionSignal).toBe(root.admissionSignal)
+      const child = root.trustedEnvironment
+      expect(child.AIO_BOT_CONVERSATION_ID).toMatch(/^cli:child:/)
+      expect((await request(child, '/v1/tasks', post)).status).toBe(202)
+      const nested = namedTasks.start.mock.calls[1][3]
+      expect(nested.admissionSignal.aborted).toBe(false)
+      const grandchild = nested.trustedEnvironment
+      expect(grandchild.AIO_BOT_CONVERSATION_ID).toMatch(/^cli:child:/)
+      expect((await request(grandchild, '/v1/tasks/demo/input', post)).status).toBe(202)
+      const continuation = namedTasks.continue.mock.calls[1][3]
+      expect(continuation.admissionSignal.aborted).toBe(false)
+      root.onSettled()
+      expect((await request(child, '/v1/tasks')).status).toBe(401)
+      expect(nested.admissionSignal.aborted).toBe(false)
+      expect((await request(grandchild, '/v1/tasks')).status).toBe(200)
+      nested.onSettled()
+      expect((await request(grandchild, '/v1/tasks')).status).toBe(401)
+      expect(continuation.admissionSignal.aborted).toBe(false)
+      expect((await request(continuation.trustedEnvironment, '/v1/tasks')).status).toBe(200)
+      const revoked = await request(env, '/v1/pair', { method: 'DELETE' })
+      expect(revoked.status).toBe(200)
+      expect(root.admissionSignal.aborted).toBe(true)
+      expect(nested.admissionSignal.aborted).toBe(true)
+      expect(continuation.admissionSignal.aborted).toBe(true)
+      for (const delegated of [child, grandchild, continuation.trustedEnvironment, namedTasks.continue.mock.calls[0][3].trustedEnvironment]) {
+        expect((await request(delegated, '/v1/tasks')).status).toBe(401)
+      }
+      expect(await revoked.json()).toEqual({ revoked: true })
+      expect((await request(env, '/v1/tasks')).status).toBe(401)
+      expect((await request(bot.env, '/v1/tasks')).status).toBe(200)
+
+      const next = await service.issuePairingCode(dir, 'saved')
+      const login = await fetch(url + '/v1/pair', { method: 'POST', body: JSON.stringify({ code: next.code }) })
+      const credentials = await login.json()
+      const now = vi.spyOn(Date, 'now')
+      try {
+        catalog.listAgents.mockImplementationOnce(async () => {
+          now.mockReturnValue(Date.parse(credentials.expiresAt))
+          return [{ id: 'codex', ready: true }]
+        })
+        const expired = { ...env, AIO_BOT_CAPABILITY: credentials.token }
+        expect((await request(expired, '/v1/tasks', post)).status).toBe(401)
+        expect(namedTasks.start).toHaveBeenCalledTimes(2)
+      } finally {
+        now.mockRestore()
+      }
+    } finally {
+      await service.stop()
+      try { await expect(readFile(discoveryFile)).rejects.toMatchObject({ code: 'ENOENT' }) }
+      finally { await rm(dir, { recursive: true, force: true }) }
+    }
+  })
+
+  it('recovers only registered CLI histories in the same project and folder after restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aio-pair-'))
+    const discoveryFile = join(dir, 'control-v1.json')
+    const namedTasks = {
+      list: vi.fn().mockResolvedValue([]), start: vi.fn().mockResolvedValue({ task: 'demo' }),
+      continue: vi.fn(), get: vi.fn(), wait: vi.fn(), close: vi.fn(),
+    }
+    const create = () => new BotControlService(undefined, { directory: dir, discoveryFile, createWorkspace: vi.fn(), namedTasks })
+    let service = create()
+    const now = vi.spyOn(Date, 'now')
+    const login = async (ownerId?: string) => {
+      const { code } = await service.issuePairingCode(dir, 'saved', ownerId)
+      const { url } = JSON.parse(await readFile(discoveryFile, 'utf8'))
+      const response = await fetch(url + '/v1/pair', { method: 'POST', body: JSON.stringify({ code, staged: true, ownerId: 'bot' }) })
+      const { token, expiresAt, pending } = await response.json()
+      expect(pending).toBe(true)
+      const env = { AIO_BOT_API_URL: url, AIO_BOT_CAPABILITY: token, expiresAt }
+      expect((await request(env, '/v1/pair/confirm', { method: 'POST' })).status).toBe(200)
+      return env
+    }
+    try {
+      const first = await login()
+      const post = { method: 'POST', body: JSON.stringify({ task: 'demo', agent: 'codex', prompt: 'hi' }) }
+      expect((await request(first, '/v1/tasks', post)).status).toBe(202)
+      const [owner, , , input] = namedTasks.start.mock.calls[0]
+      now.mockReturnValue(Date.parse(first.expiresAt))
+      expect((await request(input.trustedEnvironment, '/v1/tasks')).status).toBe(401)
+      expect(input.admissionSignal.aborted).toBe(true)
+      expect((await request(first, '/v1/tasks')).status).toBe(401)
+      await service.stop()
+      service = create()
+      namedTasks.list.mockImplementation(async id => id === owner ? [{ task: 'demo', projectId: 'saved', cwd: dir }] : [])
+      expect(await service.listPairingOwners(dir, 'saved')).toEqual([{ ownerId: owner, tasks: ['demo'] }])
+      await expect(service.issuePairingCode(dir, 'other', owner)).rejects.toThrow()
+      await expect(service.issuePairingCode(join(dir, 'other'), 'saved', owner)).rejects.toThrow()
+      for (const id of ['bot', owner.slice(4), input.trustedEnvironment.AIO_BOT_CONVERSATION_ID]) {
+        await expect(service.issuePairingCode(dir, 'saved', id)).rejects.toThrow()
+      }
+      const fresh = await login()
+      expect(await (await request(fresh, '/v1/tasks')).json()).toEqual({ tasks: [] })
+      const recovered = await login(owner)
+      expect(await (await request(recovered, '/v1/tasks')).json()).toMatchObject({ tasks: [{ task: 'demo' }] })
+      const replacement = await login(owner)
+      expect((await request(recovered, '/v1/tasks')).status).toBe(401)
+      expect((await request(fresh, '/v1/tasks')).status).toBe(200)
+      await request(replacement, '/v1/tasks', post)
+      const child = namedTasks.start.mock.calls[1][3]
+      service.revokePairings('saved')
+      expect(child.admissionSignal.aborted).toBe(true)
+      expect((await request(child.trustedEnvironment, '/v1/tasks')).status).toBe(401)
+    } finally {
+      now.mockRestore()
+      await service.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the original owner until a current, persisted pairing is confirmed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aio-stage-'))
+    const discoveryFile = join(dir, 'control-v1.json')
+    const namedTasks = {
+      list: vi.fn().mockResolvedValue([{ task: 'demo', projectId: 'saved', cwd: dir }]),
+      start: vi.fn().mockResolvedValue({ task: 'demo' }), continue: vi.fn(), get: vi.fn(), wait: vi.fn(), close: vi.fn(),
+    }
+    const service = new BotControlService(undefined, { directory: dir, discoveryFile, createWorkspace: vi.fn(), namedTasks })
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+    try {
+      const first = await service.issuePairingCode(dir, 'saved')
+      const { url } = JSON.parse(await readFile(discoveryFile, 'utf8'))
+      const pair = (code: string, staged = true, expectedProjectId = 'saved') => fetch(url + '/v1/pair', {
+        method: 'POST', body: JSON.stringify({ code, staged, expectedProjectId }),
+      })
+      const env = (token: string) => ({ AIO_BOT_API_URL: url, AIO_BOT_CAPABILITY: token })
+      const confirm = (token: string) => request(env(token), '/v1/pair/confirm', { method: 'POST' })
+      const tasks = async (token: string) => (await request(env(token), '/v1/tasks')).status
+      const original = await (await pair(first.code, false)).json()
+      const post = { method: 'POST', body: JSON.stringify({ task: 'demo', agent: 'codex', prompt: 'hi' }) }
+      expect((await request(env(original.token), '/v1/tasks', post)).status).toBe(202)
+      const [owner, , , child] = namedTasks.start.mock.calls[0]
+      const issue = async () => (await service.issuePairingCode(dir, 'saved', owner)).code
+      const stage = async () => {
+        const result = await (await pair(await issue())).json()
+        expect(result).toMatchObject({ pending: true, projectId: 'saved', token: expect.any(String) })
+        return result.token
+      }
+      expect((await pair(await issue(), true, 'other')).status).toBe(409)
+      const legacy = await pair(await issue(), false)
+      expect(legacy.status).toBe(409)
+      expect((await legacy.json()).error).toMatch(/upgrade/i)
+
+      // A client that fails to save credentials never sends confirmation.
+      const abandoned = await stage()
+      expect(await tasks(abandoned)).toBe(401)
+      expect((await request(env(abandoned), '/v1/pair', { method: 'DELETE' })).status).toBe(401)
+      now.mockReturnValue(Date.now() + 120_000)
+      expect((await confirm(abandoned)).status).toBe(401)
+      const stale = await stage()
+      const replacement = await stage()
+      expect((await confirm(stale)).status).toBe(401)
+      expect(await tasks(original.token)).toBe(200)
+      expect(child.admissionSignal.aborted).toBe(false)
+      expect((await request(child.trustedEnvironment, '/v1/tasks', post)).status).toBe(202)
+      const queued = namedTasks.start.mock.calls[1][3]
+      child.onSettled()
+      expect((await request(child.trustedEnvironment, '/v1/tasks')).status).toBe(401)
+      expect(queued.admissionSignal.aborted).toBe(false)
+      for (const response of await Promise.all([confirm(replacement), confirm(replacement)])) {
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual({ confirmed: true })
+      }
+      expect(child.admissionSignal.aborted).toBe(true)
+      expect(queued.admissionSignal.aborted).toBe(true)
+      expect((await request(queued.trustedEnvironment, '/v1/tasks')).status).toBe(401)
+      expect(await tasks(original.token)).toBe(401)
+      expect((await confirm(original.token)).status).toBe(401)
+      expect(await tasks(replacement)).toBe(200)
+      const pending = await stage()
+      expect((await request(env(replacement), '/v1/pair', { method: 'DELETE' })).status).toBe(200)
+      expect((await confirm(pending)).status).toBe(401)
+      const revoked = await stage()
+      service.revokePairings('saved')
+      expect((await confirm(revoked)).status).toBe(401)
+    } finally {
+      now.mockRestore()
+      await service.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('expires codes and tokens, revokes by workspace and preserves another discovery publisher', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aio-pair-'))
+    const discoveryFile = join(dir, 'control-v1.json')
+    const service = new BotControlService(undefined, { directory: dir, discoveryFile, createWorkspace: vi.fn() })
+    const now = vi.spyOn(Date, 'now')
+    try {
+      const first = await service.issuePairingCode(dir, 'a')
+      const { url } = JSON.parse(await readFile(discoveryFile, 'utf8'))
+      const pair = (code: string) => fetch(`${url}/v1/pair`, { method: 'POST', body: JSON.stringify({ code }) })
+      now.mockReturnValue(Date.parse(first.expiresAt))
+      expect((await pair(first.code)).status).toBe(401)
+      const login = async (id: string) => (await pair((await service.issuePairingCode(dir, id)).code)).json()
+      const a = await login('a')
+      const b = await login('b')
+      const pending = await service.issuePairingCode(dir, 'a')
+      service.revokePairings('a')
+      expect((await pair(pending.code)).status).toBe(401)
+      const check = (token: string) => request({ AIO_BOT_API_URL: url, AIO_BOT_CAPABILITY: token }, '/v1/events')
+      expect((await check(a.token)).status).toBe(401)
+      expect((await check(b.token)).status).toBe(403)
+      now.mockReturnValue(Date.parse(b.expiresAt))
+      expect((await check(b.token)).status).toBe(401)
+      await writeFile(discoveryFile, '{"url":"http://127.0.0.1:1234"}')
+      await service.stop()
+      expect(await readFile(discoveryFile, 'utf8')).toContain(':1234')
+    } finally {
+      now.mockRestore()
+      await service.stop()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('scopes named child tasks to the stable Bot conversation and blocks worker tokens', async () => {
     const taskSummary = {
       task: 'settings-fix', agent: 'codex' as const, cwd: 'D:\\workspace', status: 'idle' as const,
@@ -44,6 +354,7 @@ describe('BotControlService', () => {
     expect((await request(first.env, '/v1/tasks', {
       method: 'POST', body: JSON.stringify({ task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test' }),
     })).status).toBe(202)
+    expect(start.mock.calls[0][3]).not.toHaveProperty('admissionSignal')
     expect(start).toHaveBeenCalledWith('conversation-1', 'D:\\workspace', 'project', expect.objectContaining({
       task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test', environment: {},
       trustedEnvironment: expect.objectContaining({ AIO_BOT_PARENT_TASK: 'settings-fix' }),
@@ -113,7 +424,12 @@ describe('BotControlService', () => {
     const service = new BotControlService({ create: vi.fn(), submit: vi.fn(), kill: vi.fn(async () => true) }, {
       directory,
       createWorkspace: async () => ({ cwd: 'D:\\worktree', projectId: 'worktree-project' }),
-      runGrok: async ({ signal }) => {
+      sendProjectBot: vi.fn(),
+      runGrok: async ({ signal, environment }) => {
+        const response = await request(environment, '/v1/project-send', {
+          method: 'POST', body: JSON.stringify({ id: 'coding:original', prompt: 'forbidden' }),
+        })
+        expect(response.status).toBe(403)
         signals.push(signal)
         await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
         return ''
@@ -159,7 +475,9 @@ describe('BotControlService', () => {
       expect(summary).toMatchObject({ status: 'completed', total: 1, counts: { completed: 1 } })
       expect(summary).not.toHaveProperty('tasks')
       expect(runOmp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: 'D:\\worktree' }))
-      expect(runCodex).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: 'D:\\worktree', prompt: expect.stringContaining('Review the existing task changes') }))
+      expect(runCodex).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        cwd: 'D:\\worktree', model: 'gpt-6.3-astra', prompt: expect.stringContaining('Review the existing task changes'),
+      }))
       expect(createWorkspace).toHaveBeenCalledOnce()
       expect(create).not.toHaveBeenCalled()
     } finally {

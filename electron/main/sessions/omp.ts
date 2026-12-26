@@ -1,6 +1,9 @@
-import { createReadStream } from 'node:fs'
+import { createReadStream, type Stats } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import { BOT_INTRO, isAioBotPrompt, visibleHeadlessPrompt } from '../../../src/lib/headlessPrompt'
 import { isRecord } from '../validation'
 import type { SessionServiceOptions } from '../sessions'
 import type { SessionCatalogIo } from './catalog'
@@ -17,7 +20,7 @@ import {
   type SessionMetadataReader,
   type SessionMetadataReaderIo,
 } from './metadata'
-import { compactText, type TranscriptFileReader } from './transcript'
+import { compactText, textFromContent, type TranscriptFileReader } from './transcript'
 
 /**
  * OMP session JSONL v3 layout under `~/.omp/agent/sessions/<bucket>/`:
@@ -104,8 +107,7 @@ function ompProjectCatalogIo(projectPath: string): SessionCatalogIo {
   })
 }
 
-const readOmpSessionSummary: SessionMetadataReader = async (filePath, fileStat) => {
-  if (!fileStat) throw new Error('Session summary requires a file stat')
+async function readOmpHeaderSummary(filePath: string, fileStat: Stats) {
   const stream = createReadStream(filePath, { end: 32 * 1024 - 1, highWaterMark: 512 })
   const chunks: Buffer[] = []
   let newlineCount = 0
@@ -120,28 +122,135 @@ const readOmpSessionSummary: SessionMetadataReader = async (filePath, fileStat) 
   ompMetadataParser.ingestLine(state, first)
   if (!state.projectPath && second) ompMetadataParser.ingestLine(state, second)
   const summary = ompMetadataParser.snapshot(state, filePath, fileStat.mtime.toISOString())
-  // Only the header and title slot are used for the list. Older files without
-  // a title get a placeholder until they are explicitly opened or renamed.
   const { preview: _preview, ...record } = summary
   const { lastUserMessageAt: _lastUserMessageAt, ...summaryFields } = record
-  return { ...summaryFields, status: 'idle', updatedAt: fileStat.mtime.toISOString() }
+  return {
+    summary: { ...summaryFields, status: 'idle' as const, updatedAt: fileStat.mtime.toISOString() },
+    explicitTitle: Boolean(state.displayName?.trim()),
+  }
 }
 
-// Legacy sessions may only have a prompt in the body. Keep this lookup inside
-// the catalog's bounded reader pool and never scan a whole transcript for a row.
-export const readOmpHistorySummary: SessionMetadataReader = async (filePath, fileStat) => {
-  const header = await readOmpSessionSummary(filePath, fileStat)
-  if (!fileStat || header.title !== 'Untitled session') return header
-  const limit = 32 * 1024
-  const chunks: Buffer[] = []
-  for await (const chunk of createReadStream(filePath, { end: limit - 1 })) chunks.push(chunk)
-  const lines = Buffer.concat(chunks).toString('utf8').split('\n')
-  if (fileStat.size > limit) lines.pop()
-  const state = ompMetadataParser.createAccumulator(filePath, fileStat)
-  for (const line of lines) ompMetadataParser.ingestLine(state, line)
-  const { title, lastUserInput } = ompMetadataParser.snapshot(state, filePath, header.updatedAt)
-  return { ...header, title, lastUserInput }
+const OMP_SUMMARY_PREFIX_BYTES = 64 * 1024
+// A Bot bootstrap or a custom metadata record can push the first prompt past
+// the prefix. Extend past it only when the prefix holds neither a title nor a
+// prompt, and never read past this cap: a catalog row must stay bounded.
+const OMP_SUMMARY_LIMIT_BYTES = 1024 * 1024
+const OMP_SUMMARY_CHUNK_BYTES = 32 * 1024
+
+interface OmpSummaryFields {
+  title: string
+  firstPrompt: string
+  lastUserInput: string
+  bot: boolean
 }
+
+function ompSummaryIngest(fields: OmpSummaryFields) {
+  return (line: string, max: number) => {
+    if (!line) return
+    let entry: unknown
+    try {
+      entry = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (!isRecord(entry)) return
+    if (entry.type === 'title_change' && typeof entry.title === 'string')
+      fields.title = entry.title.trim()
+    if (
+      entry.type !== 'message' ||
+      !isRecord(entry.message) ||
+      entry.message.role !== 'user'
+    )
+      return
+    // The bundled Bot instructions can exceed the normal 4096-character message limit.
+    const raw = textFromContent(entry.message.content, max)
+    const prompt = visibleHeadlessPrompt(raw).trim()
+    if (!prompt) return
+    if (!fields.firstPrompt) {
+      fields.firstPrompt = prompt
+      fields.bot = isAioBotPrompt(raw)
+    }
+    fields.lastUserInput = prompt.slice(0, 4096)
+  }
+}
+
+// A custom metadata record can precede the first prompt. Parse complete lines
+// from a capped prefix so catalog rows never scan the entire transcript.
+async function readOmpSummary(
+  filePath: string,
+  fileStat: Stats | undefined,
+  history: boolean,
+) {
+  if (!fileStat) throw new Error('Session summary requires a file stat')
+  const { summary: header, explicitTitle } = await readOmpHeaderSummary(
+    filePath,
+    fileStat,
+  )
+  if (explicitTitle) return header
+
+  const fields: OmpSummaryFields = {
+    title: '',
+    firstPrompt: '',
+    lastUserInput: '',
+    bot: false,
+  }
+  const ingest = ompSummaryIngest(fields)
+
+  const chunks: Buffer[] = []
+  for await (const chunk of createReadStream(filePath, {
+    end: OMP_SUMMARY_PREFIX_BYTES - 1,
+  }))
+    chunks.push(chunk)
+  const bytes = Buffer.concat(chunks)
+  const ended = fileStat.size <= bytes.length
+  // Keep the bytes after the last newline: a JSONL line and the multi-byte
+  // characters inside it can straddle the prefix boundary, and re-decoding the
+  // raw tail with the continuation chunk preserves the exact character.
+  const complete = ended ? bytes.length : bytes.lastIndexOf(0x0a) + 1
+  for (const line of bytes.toString('utf8', 0, complete).split('\n'))
+    ingest(line, OMP_SUMMARY_PREFIX_BYTES)
+
+  const limit = Math.min(fileStat.size, OMP_SUMMARY_LIMIT_BYTES)
+  if (!ended && !fields.title && !fields.firstPrompt) {
+    const decoder = new StringDecoder('utf8')
+    let pending = decoder.write(bytes.subarray(complete))
+    const chunk = Buffer.allocUnsafe(OMP_SUMMARY_CHUNK_BYTES)
+    const file = await open(filePath, 'r')
+    try {
+      let offset = bytes.length
+      while (offset < limit && !fields.title && !fields.firstPrompt) {
+        const { bytesRead } = await file.read(
+          chunk,
+          0,
+          Math.min(chunk.length, limit - offset),
+          offset,
+        )
+        if (!bytesRead) break
+        offset += bytesRead
+        const lines = (
+          pending + decoder.write(chunk.subarray(0, bytesRead))
+        ).split('\n')
+        pending = offset >= fileStat.size ? '' : lines.pop() ?? ''
+        for (const line of lines) ingest(line, OMP_SUMMARY_LIMIT_BYTES)
+      }
+    } finally {
+      await file.close()
+    }
+  }
+  return {
+    ...header,
+    title: compactText(fields.title || fields.firstPrompt, 100) || header.title,
+    ...(history && fields.lastUserInput
+      ? { lastUserInput: fields.lastUserInput }
+      : {}),
+    ...(history && fields.bot ? { preview: BOT_INTRO } : {}),
+  }
+}
+
+const readOmpSessionSummary: SessionMetadataReader = (path, stat) =>
+  readOmpSummary(path, stat, false)
+export const readOmpHistorySummary: SessionMetadataReader = (path, stat) =>
+  readOmpSummary(path, stat, true)
 
 export const readOmpTranscript: TranscriptFileReader = createBranchSummaryTranscriptReader()
 

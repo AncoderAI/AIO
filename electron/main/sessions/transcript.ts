@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
+import { predictionRequestId, visibleParts } from '../../../src/lib/prediction-protocol'
 import type { MessagePart, TranscriptMessage } from '../../../src/types/api'
 import { SESSION_FILE_RECORD_LIMIT_BYTES } from '../jsonl-limits'
 import { strictJsonLines } from '../jsonl'
@@ -30,9 +31,47 @@ export function boundedString(value: string, max: number): string {
   return `${value.slice(0, head)}${TRUNCATION_MARKER}${value.slice(-(available - head))}`
 }
 
+// Match across text block boundaries without joining an unbounded record.
+function predictionContent(content: unknown[], max: number): string | undefined {
+  const prefix = '[AIO prediction '
+  let carry = ''
+  let found = false
+  let length = 0
+  for (const part of content) {
+    if (!isRecord(part) || part.type !== 'text' || typeof part.text !== 'string') continue
+    const text = part.text
+    length += text.length
+    if (found) continue
+    found = text.includes(prefix) || (carry + text.slice(0, prefix.length - 1)).includes(prefix)
+    carry = text.length >= prefix.length ? text.slice(1 - prefix.length) : (carry + text).slice(1 - prefix.length)
+  }
+  if (!found) return
+
+  // Reproduce boundedString's head and tail, skipping the discarded middle.
+  const truncated = length > max && max > TRUNCATION_MARKER.length
+  const head = truncated ? Math.floor((max - TRUNCATION_MARKER.length) / 3) : 0
+  const tailStart = truncated ? length - (max - TRUNCATION_MARKER.length - head) : Math.max(0, length - max)
+  let start = ''
+  let end = ''
+  let offset = 0
+  for (const part of content) {
+    if (!isRecord(part) || part.type !== 'text' || typeof part.text !== 'string') continue
+    if (offset < head) start += part.text.slice(0, head - offset)
+    if (offset + part.text.length > tailStart) end += part.text.slice(Math.max(0, tailStart - offset))
+    offset += part.text.length
+  }
+  return truncated ? start + TRUNCATION_MARKER + end : end
+}
+
 export function textFromContent(content: unknown, max = MAX_PART_TEXT_CHARS): string {
+  if (max <= 0) return ''
   if (typeof content === 'string') return boundedString(content, max)
   if (!Array.isArray(content)) return ''
+  // Metadata filters by role after extraction. Keep the frame intact until then.
+  if (content.length > 1) {
+    const framed = predictionContent(content, max)
+    if (framed !== undefined) return framed
+  }
   let text = ''
   for (const part of content) {
     if (!isRecord(part)) continue
@@ -43,6 +82,16 @@ export function textFromContent(content: unknown, max = MAX_PART_TEXT_CHARS): st
     if (text.length > max) return boundedString(text, max)
   }
   return text
+}
+
+// Steering adds plain user records to an unfinished request, including after tool calls.
+export function nextPredictionId(current: string | undefined, message: JsonRecord, raw?: string): string | undefined {
+  if (message.role === 'user') return predictionRequestId(raw ?? textFromContent(message.content, 4_096)) ?? current
+  if (!current || message.role !== 'assistant') return current
+  if (message.stopReason === 'toolUse' || message.stopReason === 'tool_use') return current
+  if (!message.stopReason && Array.isArray(message.content) && message.content.some((part) =>
+    isRecord(part) && (part.type === 'toolCall' || part.type === 'tool_call'))) return current
+  return undefined
 }
 
 export function compactText(value: string, max = 160): string {
@@ -126,7 +175,8 @@ function partsFromMessage(message: JsonRecord): MessagePart[] {
       isError: typeof message.exitCode === 'number' && message.exitCode !== 0,
     }]
   }
-  return parts.length ? parts : [{ type: 'text', text: '' }]
+  const visible = message.role === 'user' ? visibleParts(parts, 'user') : parts
+  return visible.length ? visible : [{ type: 'text', text: '' }]
 }
 
 function boundedTranscript(transcript: TranscriptMessage[]): TranscriptMessage[] {
@@ -287,6 +337,8 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
   branch.reverse()
   const transcript: TranscriptMessage[] = []
   let activeAssistant: TranscriptMessage | undefined
+  let predictionId: string | undefined
+  const requests = new Map<TranscriptMessage, string>()
   // First toolCall part index per id for the active turn: tool results resolve
   // their call in O(1) instead of scanning the accumulated parts.
   let toolCallIndexById = new Map<string, number>()
@@ -390,6 +442,8 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
     const timestamp = typeof rawTimestamp === 'string' ? boundedString(rawTimestamp, 128) : rawTimestamp
     const completedAt = entryTimestamp ?? timestamp
     const parts = partsFromMessage(message)
+    const requestId = predictionId
+    predictionId = nextPredictionId(predictionId, message)
     if (role === 'tool' && activeAssistant) {
       const toolCallId = typeof message.toolCallId === 'string' ? boundedString(message.toolCallId, 1_024) : undefined
       const callIndex = toolCallId !== undefined ? toolCallIndexById.get(toolCallId) ?? -1 : -1
@@ -411,6 +465,7 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
         beginAssistantTurn()
         registerToolCalls(0, parts)
         activeAssistant = { id: safeId, role, timestamp, startedAt: timestamp, completedAt, parts }
+        if (requestId) requests.set(activeAssistant, requestId)
         transcript.push(activeAssistant)
       }
       continue
@@ -420,6 +475,9 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
     activeAssistant = undefined
   }
   if (isStreaming && activeAssistant) { activeAssistant.streaming = true; activeAssistant.completedAt = undefined }
+  for (const [message, id] of requests) {
+    message.parts = visibleParts(message.parts, 'assistant', message.streaming, id)
+  }
   return boundedTranscript(transcript)
 }
 

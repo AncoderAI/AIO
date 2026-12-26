@@ -1,3 +1,5 @@
+import type { HeadlessProvider } from '../types/api'
+
 export type PendingInputStatus = 'pending' | 'uncertain'
 export type PendingInputRole = 'bot' | 'ordinary'
 
@@ -7,10 +9,18 @@ export interface PendingInput {
   submittedAt?: number
   status: PendingInputStatus
   attachmentNames?: string[]
+  handoffInstruction?: boolean
+}
+
+export interface PendingBotHandoff {
+  from: HeadlessProvider
+  reason: 'manual' | 'quota-low' | 'quota-exhausted'
+  history: { role: 'user' | 'assistant'; text: string }[]
 }
 
 export interface PendingInputQueueState {
   entries: PendingInput[]
+  handoff?: PendingBotHandoff
   /** Display metadata for the project and branch the queue came from. */
   sourceCwd?: string
   sourceBranch?: string
@@ -99,7 +109,7 @@ export function findPendingInputCandidates(
     try { identity = decodeURIComponent(encodedIdentity) } catch { continue }
     if (!identity || identity === excludeIdentity) continue
     const state = loadPendingInputState(storage, key, provider)
-    if (state.entries.length) candidates.push({ key, identity, ...state })
+    if (state.entries.length && !state.handoff) candidates.push({ key, identity, ...state })
   }
   return candidates.sort((left, right) => {
     const latest = (candidate: PendingInputCandidate) => Math.max(...candidate.entries.map(({ submittedAt }) => submittedAt ?? 0))
@@ -134,31 +144,46 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' && value ? value : undefined
 }
 
+function readHandoff(value: PendingBotHandoff | undefined, provider: string): PendingBotHandoff | undefined {
+  if (!value || !['claude', 'codex', 'omp', 'pi', 'grok-build'].includes(value.from)
+    || value.from === provider || !['manual', 'quota-low', 'quota-exhausted'].includes(value.reason)
+    || !Array.isArray(value.history) || value.history.length > 3) return
+  const history = value.history.map(({ role, text }) => ({ role, text }))
+  if (history.some(({ role, text }) => (role !== 'user' && role !== 'assistant')
+    || typeof text !== 'string' || text.length > 4000)) return
+  return { from: value.from, reason: value.reason, history }
+}
+
 export function loadPendingInputState(storage: Storage, key: string, provider: string): PendingInputQueueState {
   try {
     const parsed: unknown = JSON.parse(storage.getItem(key) ?? 'null')
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { entries: [] }
     const value = parsed as Partial<StoredPendingInputs>
     if (value.version !== 1 || value.provider !== provider || !Array.isArray(value.entries)) return { entries: [] }
+    const handoff = readHandoff(value.handoff, provider)
+    if (value.handoff && !handoff) return { entries: [] }
     const entries = value.entries.flatMap((entry): PendingInput[] => {
       if (!entry || typeof entry !== 'object') return []
       const candidate = entry as Partial<PendingInput>
       if (typeof candidate.id !== 'string' || !candidate.id
-        || typeof candidate.text !== 'string' || !candidate.text.trim()
+        || typeof candidate.text !== 'string' || (!candidate.text.trim() && !(Array.isArray(candidate.attachmentNames)
+          && candidate.attachmentNames.some((name) => text(name))))
         || (candidate.status !== 'pending' && candidate.status !== 'uncertain')) return []
       return [{
         id: candidate.id,
         text: candidate.text,
         status: candidate.status,
+        ...(handoff && candidate.handoffInstruction === true ? { handoffInstruction: true } : {}),
         submittedAt: typeof candidate.submittedAt === 'number' && Number.isFinite(candidate.submittedAt) ? candidate.submittedAt : undefined,
         attachmentNames: Array.isArray(candidate.attachmentNames)
           ? candidate.attachmentNames.filter((name): name is string => typeof name === 'string' && Boolean(name))
           : undefined,
       }]
     })
-    if (!entries.length) return { entries }
+    if (!entries.length && !handoff) return { entries }
     return {
       entries,
+      handoff,
       sourceCwd: text(value.sourceCwd),
       sourceBranch: text(value.sourceBranch),
       runCwd: text(value.runCwd),
@@ -176,6 +201,7 @@ export function loadPendingInputs(storage: Storage, key: string, provider: strin
 }
 
 export interface PendingInputSource {
+  handoff?: PendingBotHandoff
   cwd?: string
   branch?: string
   runCwd?: string
@@ -192,14 +218,15 @@ export function savePendingInputs(
   source?: PendingInputSource,
 ): boolean {
   try {
-    if (!entries.length) {
+    if (!entries.length && !source?.handoff) {
       storage.removeItem(key)
       return true
     }
     storage.setItem(key, JSON.stringify({
       version: 1,
       provider,
-      entries: entries.slice(-MAX_STORED_PENDING_INPUTS),
+      entries: source?.handoff ? entries.slice(0, MAX_STORED_PENDING_INPUTS) : entries.slice(-MAX_STORED_PENDING_INPUTS),
+      handoff: source?.handoff,
       sourceCwd: source?.cwd,
       sourceBranch: source?.branch,
       runCwd: source?.runCwd,

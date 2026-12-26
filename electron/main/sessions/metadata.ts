@@ -2,10 +2,11 @@ import { createReadStream, type Stats } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { basename } from 'node:path'
 import type { Readable } from 'node:stream'
+import { visibleAnswer, visiblePrompt } from '../../../src/lib/prediction-protocol'
 import type { SessionRecord, SessionStatus } from '../../../src/types/api'
 import { SESSION_FILE_RECORD_LIMIT_BYTES } from '../jsonl-limits'
 import { isRecord } from '../validation'
-import { compactText, textFromContent, validTimestamp } from './transcript'
+import { compactText, nextPredictionId, textFromContent, validTimestamp } from './transcript'
 
 export type JsonRecord = Record<string, unknown>
 
@@ -98,6 +99,7 @@ function createAccumulator(filePath: string, fileStat: Stats): MetadataAccumulat
 
 /** The subset of accumulator state that `message` records update, shared by every session dialect. */
 export interface MessageActivityAccumulator {
+  predictionId?: string
   lastUserInput?: string
   createdAt: string
   lastUserMessageAt?: string
@@ -112,7 +114,10 @@ export function ingestMessageActivity(state: MessageActivityAccumulator, record:
   const message = record.message
   if (typeof message.role === 'string') state.lastRole = message.role
   if (typeof message.stopReason === 'string') state.stopReason = message.stopReason
-  const text = textFromContent(message.content, 4_096)
+  const id = message.role === 'assistant' ? state.predictionId : undefined
+  const raw = textFromContent(message.content, 4_096)
+  const text = message.role === 'user' ? visiblePrompt(raw) : visibleAnswer(raw, false, id)
+  state.predictionId = nextPredictionId(state.predictionId, message, raw)
   if (message.role === 'user') {
     if (text) state.lastUserInput = text
     if (!state.firstUser && text) state.firstUser = text

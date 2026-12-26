@@ -1,4 +1,4 @@
-import type { GitStatus, ProjectRecord, RuntimeInfo, SessionRecord } from '@/types/api'
+import type { AgentWorktreeRecord, AgentWorktreeTrashEntry, GitStatus, ProjectRecord, RuntimeInfo, SessionRecord } from '@/types/api'
 
 export const MAX_OPEN_PROJECTS = 20
 const CLOSED_SIDEBAR_PROJECTS = 'aio.closed-sidebar-projects'
@@ -60,6 +60,26 @@ export interface SingleFlightAdmission {
 
 export function projectContainsPath(project: ProjectRecord, path?: string): boolean {
   return Boolean(path && (project.path === path || project.folders.includes(path)))
+}
+
+export function headlessHistoryWorktree(
+  project: Pick<ProjectRecord, 'id' | 'path' | 'primaryFolder' | 'folders'>,
+  cwd: string,
+  worktrees: readonly AgentWorktreeRecord[],
+  trash: readonly AgentWorktreeTrashEntry[],
+  platform: NodeJS.Platform,
+): { worktree?: AgentWorktreeRecord; readOnly: boolean } {
+  const pathKey = (path: string) => {
+    const normalized = path.replaceAll('\\', '/').replace(/\/+$/, '')
+    return platform === 'win32' ? normalized.toLowerCase() : normalized
+  }
+  const target = pathKey(cwd)
+  if (trash.some((entry) => entry.ownerProjectId === project.id && pathKey(entry.cwd) === target)) return { readOnly: true }
+  const worktree = worktrees.find((entry) => pathKey(entry.cwd) === target)
+  if (worktree) return worktree.status === 'missing' || worktree.released ? { readOnly: true } : { worktree, readOnly: false }
+  const projectFolder = [project.primaryFolder, project.path, ...project.folders].some((folder) => pathKey(folder) === target)
+  // Removed worktrees have no ledger entry. History keeps their original managed directory name.
+  return { readOnly: !projectFolder && /(?:\.worktrees|\/session-worktrees\/[^/]+)\/(?:omp|claude|codex|grok-build|pi)(?:-bot)?-[0-9a-f]{8}$/.test(target) }
 }
 
 export function findProjectForSession(projects: ProjectRecord[], session?: SessionRecord): ProjectRecord | undefined {

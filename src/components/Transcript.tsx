@@ -1,3 +1,4 @@
+import { visibleAssistantParts } from '@/lib/events/reduce'
 import { useMemo } from 'react'
 import { LoaderCircle } from 'lucide-react'
 import type { GitStatus, HarnessId, SkillRecord, TranscriptMessage } from '@/types/api'
@@ -85,7 +86,11 @@ function ActiveAssistantMessage({ message, harness, showReasoning, showTools }: 
 
 export function Transcript({ messages, git, harness = 'omp', loading, active = false, showReasoning = true, showTools = true, onOpenChanges, onSuggestion, suggestionsDisabled, showPinnedChanges = true, onOpenSessionReference, skills = [], showWelcome = true }: TranscriptProps) {
   const { t } = useI18n()
-  const groupedMessages = useMemo(() => coalesceAssistantTurns(messages), [messages])
+  const groupedMessages = useMemo(() => coalesceAssistantTurns(messages.map((message) => {
+    if (message.role !== 'assistant') return message
+    const parts = visibleAssistantParts(message)
+    return parts === message.parts ? message : { ...message, parts }
+  })), [messages])
   const { announcement, hiddenCount, scrollRef, showEarlier, updatePinnedState, visibleMessages } = useTranscriptScroll(groupedMessages)
   const activeAssistantId = useMemo(() => active && groupedMessages.at(-1)?.role === 'assistant' ? groupedMessages.at(-1)?.id : undefined, [active, groupedMessages])
   const transcriptClasses = [

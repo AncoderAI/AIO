@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mergeSubscriptionUsage, readCodexUsage } from '../../research/tauri-spike/codex-usage'
+import { listSubscriptionUsage, mergeSubscriptionUsage, readCodexUsage } from '../../research/tauri-spike/codex-usage'
+import type { SubscriptionUsage } from '../../src/types/api'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
 
-function startProbe(executable = 'codex') {
+function startProbe(executable = 'codex', signal?: AbortSignal) {
   const stdin = Object.assign(new EventEmitter(), { write: vi.fn(), destroy: vi.fn() })
   const stdout = Object.assign(new EventEmitter(), { destroy: vi.fn() })
   const child = Object.assign(new EventEmitter(), {
@@ -16,7 +17,7 @@ function startProbe(executable = 'codex') {
     kill: vi.fn(),
   })
   vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>)
-  const usage = readCodexUsage(executable)
+  const usage = readCodexUsage(executable, signal)
   const data = (value: string | Buffer) => stdout.emit('data', Buffer.from(value))
   const send = (value: unknown) => data(`${JSON.stringify(value)}\r\n`)
   const initialize = () => send({ id: 1, result: { userAgent: 'private-client' } })
@@ -29,7 +30,54 @@ afterEach(() => {
   vi.resetAllMocks()
 })
 
+describe('listSubscriptionUsage', () => {
+  const direct = { provider: 'Codex', limits: [{ label: 'Direct' }] }
+
+  it('starts both reads and returns OMP results while the redundant fallback is still pending', async () => {
+    let resolveReports!: (usage: SubscriptionUsage[]) => void
+    const readReports = vi.fn(() => new Promise<SubscriptionUsage[]>(resolve => { resolveReports = resolve }))
+    const readFallback = vi.fn((_signal: AbortSignal) => new Promise<SubscriptionUsage>(() => {}))
+    const usage = listSubscriptionUsage(readReports, readFallback)
+    expect(readReports).toHaveBeenCalledOnce()
+    expect(readFallback).toHaveBeenCalledOnce()
+
+    resolveReports([
+      { provider: 'openai-codex', accountIndex: 1, limits: [{ label: 'OMP' }] },
+      { provider: 'Cursor', limits: [{ label: 'Monthly' }] },
+    ])
+    await expect(usage).resolves.toEqual([
+      { provider: 'Codex', accountIndex: 1, limits: [{ label: 'OMP' }] },
+      { provider: 'Cursor', limits: [{ label: 'Monthly' }], accountIndex: undefined },
+    ])
+    expect(readFallback.mock.calls[0][0].aborted).toBe(true)
+  })
+
+  it('uses direct Codex when OMP has an empty Codex report or fails', async () => {
+    const readFallback = vi.fn().mockResolvedValue(direct)
+    const readReports = vi.fn().mockResolvedValueOnce([
+      { provider: 'openai-codex', limits: [] },
+      { provider: 'Cursor', limits: [{ label: 'Monthly' }] },
+    ]).mockRejectedValueOnce(new Error('OMP failed'))
+    await expect(listSubscriptionUsage(readReports, readFallback)).resolves.toEqual([
+      { ...direct, accountIndex: undefined },
+      { provider: 'Cursor', limits: [{ label: 'Monthly' }], accountIndex: undefined },
+    ])
+    await expect(listSubscriptionUsage(readReports, readFallback)).resolves.toEqual([{ ...direct, accountIndex: undefined }])
+  })
+})
+
 describe('readCodexUsage', () => {
+  it('stops a redundant probe and skips spawning if cancellation came first', async () => {
+    const controller = new AbortController()
+    const probe = startProbe('codex', controller.signal)
+    controller.abort()
+
+    await expect(probe.usage).resolves.toBeUndefined()
+    expect(probe.child.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+    await expect(readCodexUsage('codex', controller.signal)).resolves.toBeUndefined()
+    expect(spawn).toHaveBeenCalledOnce()
+  })
+
   it('canonicalizes provider aliases before assigning unique account positions', () => {
     const direct = { provider: 'Codex', limits: [{ label: 'Direct' }] }
     expect(mergeSubscriptionUsage([

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CodingSession } from '../../src/types/coding'
-import type { BotDispatchSummary, HeadlessJob, RuntimeInfo } from '../../src/types/api'
+import type { BotDispatchSummary, HeadlessJob, HeadlessProvider, RuntimeInfo } from '../../src/types/api'
 import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
 import { AdaptiveCapacityController } from '../../research/tauri-spike/adaptive-capacity'
@@ -11,6 +11,171 @@ const runningSession = (id = 'coding-session'): CodingSession => ({
 })
 
 describe('headless coding CLI service', () => {
+  it('reserves equivalent OMP paths during startup and releases them on failure', async () => {
+    const startOmp = vi.fn(async () => { throw new Error('launch failed') })
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => 'omp',
+      startCoding: vi.fn(), cancelCoding: vi.fn(), startOmp, cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const options = { pluginId: 'omp', projectId: 'a', cwd: '/project', prompt: 'go', resume: '/project/session' }
+    const first = service.start(options)
+    const alias = { ...options, resume: '/project/sub/../session' }
+    await expect(service.start(alias)).rejects.toThrow(/already running/)
+    await expect(first).rejects.toThrow('launch failed')
+    await expect(service.start(alias)).rejects.toThrow('launch failed')
+    expect(startOmp).toHaveBeenCalledTimes(2)
+  })
+
+  it('forwards cancellation during provider startup and ignores another provider’s completion', async () => {
+    const controller = new AbortController()
+    const cancelCoding = vi.fn(() => true)
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => 'claude',
+      startCoding: async () => {
+        controller.abort()
+        return runningSession()
+      },
+      cancelCoding, startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'a', cwd: '/project', prompt: 'go' },
+      undefined, controller.signal)
+    expect(cancelCoding).toHaveBeenCalledExactlyOnceWith('coding-session')
+    service.onCodingSession({ ...runningSession(), provider: 'codex', status: 'idle' })
+    expect(service.get(job.id).status).toBe('running')
+    service.onCodingSession({ ...runningSession(), status: 'cancelled' })
+    expect(service.get(job.id).status).toBe('cancelled')
+  })
+
+  it('keeps the original event route when another admission returns its native ID', async () => {
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => 'claude',
+      startCoding: async () => runningSession('shared'), cancelCoding: vi.fn(),
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const options = { pluginId: 'claude', projectId: 'a', cwd: '/project', prompt: 'run' }
+    const first = await service.start(options, 'owner')
+    await expect(service.start(options)).rejects.toThrow(/already running/)
+    service.onCodingSession({ ...runningSession('shared'), status: 'idle' })
+    expect(service.get(first.id).status).toBe('completed')
+    const [summary] = service.projectJobs()
+    expect([summary.ownerProjectId, summary.resume]).toEqual(['owner', 'shared'])
+  })
+
+  it('cancels a failed Project Bot binding, closes once and allows retry', async () => {
+    const cancelCoding = vi.fn(() => true)
+    const closeBot = vi.fn(async () => {})
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => 'claude',
+      authorizeBotIdentity: async () => {},
+      prepareBot: async () => ({ id: 'inbox', environment: {}, systemPrompt: '' }),
+      bindBotConversation: vi.fn(async () => {}).mockRejectedValueOnce(new Error('write failed')),
+      startCoding: async () => runningSession(), cancelCoding, closeBot,
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const options = { pluginId: 'claude', projectId: 'a', cwd: '/project', prompt: 'run',
+      role: 'bot', botConversationId: 'project-bot-a' }
+    await expect(service.start(options)).rejects.toThrow('write failed')
+    expect(cancelCoding).toHaveBeenCalledWith('coding-session')
+    expect(closeBot).toHaveBeenCalledTimes(1)
+    expect((await service.start(options)).status).toBe('running')
+  })
+
+  it('keeps the authorized Project Bot identity when switching providers', async () => {
+    const prepareBot = vi.fn(async () => ({ id: 'scoped-bot', environment: {}, systemPrompt: 'Project Bot' }))
+    const startCoding = vi.fn(async (pluginId: CodingSession['provider']) => ({
+      ...runningSession(`session-${pluginId}`), provider: pluginId,
+    }))
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      authorizeBotIdentity: async (options, cwd) => {
+        if (options.botConversationId !== 'project-bot-owner' || cwd !== '/project') throw new Error('Invalid Project Bot')
+      },
+      requireReady: async () => '/bin/agent',
+      startCoding, prepareBot,
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const options = { projectId: 'owner', cwd: '/project', prompt: 'status', role: 'bot', botConversationId: 'project-bot-owner' }
+    const claude = await service.start({ ...options, pluginId: 'claude' })
+    await expect(service.start({ ...options, pluginId: 'codex' })).rejects.toThrow('already running')
+    expect(startCoding).toHaveBeenCalledTimes(1)
+    service.onCodingSession({ ...runningSession('session-claude'), status: 'idle' })
+    const codex = await service.start({ ...options, pluginId: 'codex' })
+    expect(claude.botConversationId).toBe('project-bot-owner')
+    expect(codex.botConversationId).toBe(claude.botConversationId)
+    expect(prepareBot.mock.calls).toHaveLength(2)
+    service.onCodingSession({ ...runningSession('session-codex'), provider: 'codex', status: 'idle' })
+  })
+
+  it('batches concurrent Codex output per job while keeping reads and terminal events current', async () => {
+    vi.useFakeTimers()
+    try {
+      const events: HeadlessJob[] = []
+      const service = new HeadlessService({
+        authorize: async (_, cwd) => cwd,
+        requireReady: async () => '/bin/codex',
+        startCoding: async (_, cwd) => ({ ...runningSession(cwd.slice(1)), provider: 'codex', cwd }),
+        cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(),
+        publish: (job) => events.push(job),
+      })
+      const jobs = await Promise.all(['one', 'two'].map((projectId) =>
+        service.start({ pluginId: 'codex', projectId, cwd: `/${projectId}`, prompt: 'task' })))
+      events.length = 0
+      for (let offset = 0; offset < 20; offset++) {
+        for (const id of ['one', 'two']) {
+          const base = { id, provider: 'codex' as const, cwd: `/${id}`, messageIndex: 1 }
+          service.onCodingDelta({ ...base, revision: 2 + offset * 2, offset, chunk: id[0] })
+          service.onCodingActivity({ ...base, revision: 3 + offset * 2,
+            updates: [{ type: 'reasoning-delta', id: 'reason', delta: String(offset) }] })
+        }
+      }
+      expect(events.map((event) => event.text)).toEqual(['o', 't'])
+      expect(service.get(jobs[0].id).text).toBe('o'.repeat(20))
+      vi.advanceTimersByTime(100)
+      expect(events).toHaveLength(4)
+      for (const [index, job] of jobs.entries()) {
+        expect(events[index + 2]).toMatchObject({
+          id: job.id, text: (index ? 't' : 'o').repeat(20),
+          activities: [{ text: '012345678910111213141516171819' }],
+        })
+      }
+      service.onCodingDelta({ id: 'one', provider: 'codex', cwd: '/one', revision: 42,
+        messageIndex: 1, offset: 20, chunk: '!' })
+      service.onCodingActivity({ id: 'two', provider: 'codex', cwd: '/two', revision: 42,
+        messageIndex: 1, updates: [{ type: 'upsert', activity: {
+          id: 'reason', kind: 'reasoning', text: 'done', status: 'completed',
+        } }] })
+      expect(events.at(-1)).toMatchObject({ id: jobs[1].id, activities: [{ status: 'completed' }] })
+      service.onCodingSession({ ...runningSession('one'), provider: 'codex', status: 'cancelled', revision: 43 })
+      expect(events.at(-2)).toMatchObject({ status: 'running', text: `${'o'.repeat(20)}!` })
+      expect(events.at(-1)).toMatchObject({ id: jobs[0].id, status: 'cancelled' })
+      vi.advanceTimersByTime(500)
+      expect(events).toHaveLength(7)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    ['bot', undefined, undefined, 'gpt-6.3-astra'],
+    ['bot', 'explicit', undefined, 'explicit'],
+    ['bot', undefined, 'existing', undefined],
+    ['bot', 'explicit', 'existing', 'explicit'],
+    [undefined, undefined, undefined, undefined],
+  ] as const)('selects the Codex model for role %s, model %s and resume %s', async (role, model, resume, expected) => {
+    const startCoding = vi.fn(async () => ({ ...runningSession(), provider: 'codex' as const }))
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/codex',
+      prepareBot: async () => ({ id: 'bot', environment: {}, systemPrompt: 'Bot' }),
+      startCoding, cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    await service.start({ pluginId: 'codex', projectId: 'project', cwd: '/project', prompt: 'task', role, model, resume })
+    expect(startCoding).toHaveBeenCalledWith(
+      'codex', '/project', expect.any(String), undefined, expected, resume, expect.any(Function),
+      role ? {} : undefined, '/bin/codex', undefined, role,
+    )
+  })
+
   it('reserves capacity atomically across concurrent asynchronous starts', async () => {
     let releaseAuthorization!: () => void
     const authorization = new Promise<void>((resolve) => { releaseAuthorization = resolve })
@@ -500,6 +665,88 @@ describe('headless coding CLI service', () => {
       text: `${'a'.repeat(4 * 1024 * 1024 - 'latest'.length)}latest`,
       textStartOffset: 'latest'.length,
     })
+    const unicode = '界'.repeat(Math.floor(first.length / 3))
+    service.onCodingSession({ ...runningSession(), revision: 4, messages: [{ role: 'assistant', text: unicode }] })
+    expect(service.get(job.id).text).toBe(unicode)
+    service.onCodingDelta({
+      id: 'coding-session', provider: 'claude', cwd: '/project', revision: 5,
+      messageIndex: 0, offset: unicode.length, chunk: 'ab',
+    })
+    expect(service.get(job.id)).toMatchObject({ text: `${unicode.slice(1)}ab`, textStartOffset: 1 })
+  })
+
+  it('shifts UTF-16 activity offsets across repeated UTF-8 evictions and flushes before cancellation', async () => {
+    const events: HeadlessJob[] = []
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(), cancelCoding: vi.fn(),
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: (job) => events.push(job),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'p', cwd: '/project', prompt: 'task' })
+    const initial = `🚀界é${'a'.repeat(4 * 1024 * 1024 - 9)}`
+    service.onCodingSession({ ...runningSession(), revision: 2, messages: [{
+      role: 'assistant', text: initial,
+      activities: [{ id: 'r', kind: 'reasoning', status: 'completed', text: 'ok', textOffset: 5 }],
+    }] })
+    const before = events.at(-1)
+    const base = { id: 'coding-session', provider: 'claude' as const, cwd: '/project', messageIndex: 0 }
+    let offset = initial.length
+    for (const [index, chunk] of ['x', '界', '🚀', 'é'].entries()) {
+      service.onCodingDelta({ ...base, offset, chunk, revision: 3 + index })
+      offset += chunk.length
+    }
+    service.onCodingDelta({ ...base, offset: offset - 1, chunk: 'duplicate', revision: 7 })
+    service.onCodingSession({ ...runningSession(), revision: 8, status: 'cancelled',
+      messages: [{ role: 'assistant', text: 'replacement' }] })
+    expect(before?.activities?.[0].textOffset).toBe(5)
+    expect(events.at(-2)).toMatchObject({
+      status: 'running', textStartOffset: 5, text: `${initial.slice(5)}x界🚀é`, activities: [{ textOffset: 0 }],
+    })
+    expect(service.get(job.id)).toMatchObject({ status: 'cancelled', text: 'replacement', textStartOffset: undefined })
+  })
+
+  it('keeps oversized tails valid and rebases new activities after eviction', async () => {
+    const published: HeadlessJob[] = []
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(), cancelCoding: vi.fn(),
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: (job) => { published.push(job) },
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'p', cwd: '/project', prompt: 'task' })
+    const first = 'a'.repeat(4 * 1024 * 1024 + 2) + '\ud83d'
+    const base = { id: 'coding-session', provider: 'claude' as const, cwd: '/project', messageIndex: 1 }
+    service.onCodingDelta({ ...base, offset: 0, chunk: first, revision: 2 })
+    for (const frame of [published.at(-1), service.get(job.id)]) {
+      expect(frame?.textStartOffset).toBe(5)
+      expect(frame?.text).not.toMatch(/[\ud800-\udfff]/u)
+    }
+    service.onCodingActivity({ ...base, revision: 3, updates: [8, 2].map((textOffset) => ({
+      type: 'upsert', activity: { id: String(textOffset), kind: 'reasoning', status: 'running', text: '\ud83d', textOffset },
+    })) })
+    expect(published.at(-1)?.activities?.map((a) => a.textOffset)).toEqual([3, 0])
+    expect(JSON.stringify(service.get(job.id))).not.toContain('\\ud83d')
+    service.onCodingDelta({ ...base, offset: first.length, chunk: '\ude80', revision: 4 })
+    const result = service.get(job.id)
+    expect(result.text.endsWith('\ud83d\ude80')).toBe(true)
+    expect(result.textStartOffset).toBe(6)
+    expect(result.activities?.map((a) => a.textOffset)).toEqual([2, 0])
+  })
+
+  it('counts a surrogate pair split across deltas once before evicting the next code point', async () => {
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(), cancelCoding: vi.fn(),
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'p', cwd: '/project', prompt: 'task' })
+    const first = `${'a'.repeat(4 * 1024 * 1024 - 4)}\ud83d`
+    const base = { id: 'coding-session', provider: 'claude' as const, cwd: '/project', messageIndex: 1 }
+    service.onCodingDelta({ ...base, offset: 0, chunk: first, revision: 2 })
+    expect(/[\ud800-\udfff]/u.test(service.get(job.id).text)).toBe(false)
+    service.onCodingDelta({ ...base, offset: first.length, chunk: '\ude80', revision: 3 })
+    expect(service.get(job.id).textStartOffset).toBeUndefined()
+    service.onCodingDelta({ ...base, offset: first.length + 1, chunk: '!', revision: 4 })
+    expect(service.get(job.id)).toMatchObject({ textStartOffset: 1, text: `${first.slice(1)}\ude80!` })
   })
 
   it('validates image payloads and forwards them to the selected coding provider', async () => {
@@ -560,7 +807,7 @@ describe('headless coding CLI service', () => {
     const service = new HeadlessService({
       authorize: async (_projectId, cwd) => cwd,
       requireReady: async () => '/bin/codex',
-      startCoding: async () => runningSession('existing-session'),
+      startCoding: async () => ({ ...runningSession('existing-session'), provider: 'codex' }),
       cancelCoding,
       steerCoding,
       startOmp: vi.fn(),
@@ -597,6 +844,28 @@ describe('headless coding CLI service', () => {
     })
     const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', prompt: 'task' })
     expect(job).toMatchObject({ status: 'completed', text: 'fast answer', resume: 'fast-session' })
+  })
+
+  it('keeps the trimmed OMP prefix and tool position when a streamed message is replaced', async () => {
+    const runtime: RuntimeInfo = {
+      runtimeId: 'omp-runtime', harness: 'omp', cwd: '/project', sessionFile: '/sessions/one.jsonl', isStreaming: true,
+    }
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/omp',
+      startCoding: vi.fn(), cancelCoding: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+      startOmp: async () => ({ runtime, done: new Promise<never>(() => {}) }),
+    })
+    const job = await service.start({ pluginId: 'omp', projectId: 'p', cwd: '/project', prompt: 'task' })
+    const prefix = 'a'.repeat(4 * 1024 * 1024 - 2)
+    service.onPluginTextUpdate(runtime.runtimeId, { kind: 'complete', text: prefix })
+    service.onPluginTextUpdate(runtime.runtimeId, { kind: 'tool', tool: { id: 't', name: 'read', status: 'running' } })
+    const before = service.get(job.id)
+    service.onPluginTextUpdate(runtime.runtimeId, { kind: 'append', text: '🚀' })
+    service.onPluginTextUpdate(runtime.runtimeId, { kind: 'complete', text: 'é' })
+    expect(before.tools?.[0].textOffset).toBe(prefix.length)
+    expect(service.get(job.id)).toMatchObject({
+      text: `${prefix.slice(4)}\n\né`, textStartOffset: 4, tools: [{ textOffset: prefix.length - 4 }],
+    })
   })
 
   it('tracks OMP completion text, session file, and cancellation', async () => {
@@ -806,6 +1075,71 @@ describe('headless coding CLI service', () => {
     expect(starts[2]).toMatchObject({ plugin: 'claude', resume: claude.resume, environment: { AIO_OWNER: claudeConversation } })
     expect(prepareBot.mock.calls[2][2]).toBe(claudeConversation)
     expect(service.get(codex.id)).toMatchObject({ status: 'running', resume: codex.resume })
+  })
+
+  it('keeps the logical Bot ID across repeated handoffs and starts a fresh native session each time', async () => {
+    const starts: Array<string | undefined> = []
+    const bindings = new Map<string, string>()
+    const prepareBot = vi.fn(async () => ({ id: 'scope', environment: {}, systemPrompt: 'bot' }))
+    const resolveBotConversationId = vi.fn(async (provider, id, cwd, projectId) => bindings.get(JSON.stringify([provider, id, cwd, projectId])))
+    const resolveBotConversation = vi.fn(async () => 'native-owner')
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/agent',
+      startCoding: async (provider, cwd, _prompt, _images, _model, resume, onAdmitted) => {
+        starts.push(resume)
+        const session = { ...runningSession(resume ?? `native-${starts.length}`), provider, cwd }
+        onAdmitted(session)
+        return session
+      },
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      prepareBot,
+      resolveBotConversation,
+      resolveBotConversationId,
+      bindBotConversation: async (provider, _resume, projectId, cwd, id) => {
+        bindings.set(JSON.stringify([provider, id, cwd, projectId]), id)
+      },
+      publish: vi.fn(),
+    })
+    const options = { projectId: 'project-1', cwd: '/project', prompt: 'coordinate', role: 'bot' }
+    const start = async (provider: HeadlessProvider, extra: Record<string, unknown> = {}) => {
+      const job = await service.start({ ...options, pluginId: provider, ...extra })
+      service.onCodingSession({ ...runningSession(job.resume), status: 'idle', revision: 2 })
+      return job
+    }
+    const first = await start('codex')
+    const botConversationId = first.botConversationId
+    for (const [source, target] of [['codex', 'claude'], ['claude', 'codex'], ['codex', 'claude']] as const) {
+      const job = await start(target, { botHandoffFrom: source, botConversationId })
+      expect(job.botConversationId).toBe(botConversationId)
+      expect(job).not.toHaveProperty('requestedBotConversationId')
+      expect(resolveBotConversationId).toHaveBeenLastCalledWith(source, botConversationId, options.cwd, options.projectId)
+      expect(prepareBot).toHaveBeenLastCalledWith(options.cwd, options.projectId, botConversationId, expect.any(Function), expect.any(Function), expect.any(Function))
+    }
+    expect(starts).toEqual([undefined, undefined, undefined, undefined])
+
+    for (const extra of [
+      { botHandoffFrom: 'pi' },
+      { botHandoffFrom: 'codex' },
+      { botHandoffFrom: 'claude', projectId: 'other-project' },
+      { botHandoffFrom: 'claude', cwd: '/other' },
+      { projectId: 'other-project' },
+    ]) {
+      const job = await start('codex', { botConversationId, ...extra })
+      expect(job.botConversationId).not.toBe(botConversationId)
+      expect(job.requestedBotConversationId).toBe(botConversationId)
+    }
+    resolveBotConversationId.mockClear()
+    const resumed = await start('codex', { resume: 'native-resume', botConversationId, botHandoffFrom: 'claude' })
+    expect(resumed.botConversationId).toBe('native-owner')
+    expect(resolveBotConversation).toHaveBeenCalledExactlyOnceWith('codex', 'native-resume', options.cwd, options.projectId)
+    const noId = await start('codex', { botHandoffFrom: 'claude' })
+    expect(noId.botConversationId).not.toBe(botConversationId)
+    const ordinary = await start('codex', { role: undefined, botHandoffFrom: 'claude' })
+    expect(ordinary.botConversationId).toBeUndefined()
+    expect(resolveBotConversationId).not.toHaveBeenCalled()
   })
 
   it('closes a prepared Bot scope when a headless start fails', async () => {

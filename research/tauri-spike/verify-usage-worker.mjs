@@ -81,6 +81,12 @@ try {
   const samples = async () => (await readFile(trace, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
   await delay(1000)
   const baseline = (await samples()).at(-1)[1]
+  async function snapshot() {
+    const target = ++id
+    child.stdin.write(`${JSON.stringify({ id: target, channel: 'usage:snapshot', args: [] })}\n`)
+    return receive((reply) => reply.id === target)
+  }
+  assert.equal(await snapshot(), null)
   const start = Date.now()
   const first = await request({})
   const elapsed = Date.now() - start
@@ -91,10 +97,15 @@ try {
   const warm = Date.now()
   assert.equal((await request({ provider: 'profile-check' })).overview.requests, 1)
   console.log({ total: first.overview.requests, elapsed, warmMs: Date.now() - warm })
+  const home = await request({ range: '24h', page: 1, pageSize: 25, refresh: true })
+  assert(home.asOf > 0)
   await delay(11000)
   const rows = (await samples()).filter(([, , time]) => time >= start)
   const worker = rows.find(([pid]) => pid !== child.pid)[0]
   assert.throws(() => process.kill(worker, 0), { code: 'ESRCH' })
+  const readStart = performance.now()
+  assert.deepEqual(await snapshot(), home)
+  console.log({ snapshotAfterIdleMs: performance.now() - readStart })
   const peak = (pid) => Math.max(...rows.filter(([p]) => p === pid).map(([, rss]) => rss))
   const mib = (n) => Math.round(n / 1048576 * 10) / 10
   console.log({ mainMiB: mib(baseline), peakDelta: mib(peak(child.pid) - baseline),

@@ -1,10 +1,9 @@
 import { createHash } from 'node:crypto'
+import { BOT_PROMPT_BOUNDARY, isAioBotPrompt, visibleHeadlessPrompt } from '../../src/lib/headlessPrompt'
 import type { HeadlessSession, HeadlessSessionSummary, SessionRecord, TranscriptMessage } from '../../src/types/api'
 
-const BOT_INTRO = 'You are the AIO Bot for this workspace.'
-export const AIO_FOLLOW_UP_INTRO = 'You are running as an AIO headless coding agent.'
-const HEADLESS_PROMPT_INTROS = [BOT_INTRO, AIO_FOLLOW_UP_INTRO]
-const BOT_PROMPT_BOUNDARY = '\n\nUser task:\n'
+export { AIO_FOLLOW_UP_INTRO, isAioBotPrompt, visibleHeadlessPrompt } from '../../src/lib/headlessPrompt'
+
 const BOT_CONVERSATION = /(?:^|\n)AIO Bot conversation ID: ([A-Za-z0-9_.:@-]{1,256})(?:\n|$)/
 // A stored message is bounded to 8 MiB. Leave enough room for its bounded
 // activities while staying comfortably below the 32 MiB desktop frame limit.
@@ -49,20 +48,22 @@ function tailWithinEntry<T extends { text: string }>(entry: T, byteLimit: number
 export function paginateHeadlessMessages(
   messages: HeadlessSession['messages'],
   before?: string,
+  compactLimit?: number,
 ): HeadlessMessagePage {
   const cursor = pageCursor(before, messages.length)
   const page: HeadlessSession['messages'] = []
-  let remaining = MAX_TRANSCRIPT_BYTES
+  let remaining = compactLimit === undefined ? MAX_TRANSCRIPT_BYTES : 6_144
   let index = cursor.index
   let charEnd = cursor.charEnd
   let olderCursor: string | undefined
-  while (page.length < MAX_TRANSCRIPT_MESSAGES && remaining > 0 && (index > 0 || charEnd !== undefined)) {
+  while (page.length < (compactLimit ?? MAX_TRANSCRIPT_MESSAGES) && remaining > 0 && (index > 0 || charEnd !== undefined)) {
     const messageIndex = charEnd === undefined ? --index : index
     const source = messages[messageIndex]
     const end = Math.min(charEnd ?? source.text.length, source.text.length)
     // Activities describe the completed message and belong on its newest
     // fragment only. Repeating them on older text fragments duplicates tools.
-    const candidate = charEnd === undefined || end === source.text.length
+    const candidate = compactLimit !== undefined ? { role: source.role, text: source.text.slice(0, end), timestamp: source.timestamp }
+      : charEnd === undefined || end === source.text.length
       ? { ...source, text: source.text.slice(0, end) }
       : { ...source, text: source.text.slice(0, end), activities: undefined }
     let entry = candidate
@@ -96,16 +97,6 @@ export function offsetHeadlessCursor(cursor: string, offset: number): string {
   const index = Number(match[1]) + offset
   if (!Number.isSafeInteger(index)) throw new TypeError('Invalid headless history cursor')
   return `g${index}${match[2] === undefined ? '' : ':' + match[2]}`
-}
-
-export function isAioBotPrompt(text: string): boolean {
-  return text.startsWith(BOT_INTRO)
-}
-
-export function visibleHeadlessPrompt(text: string): string {
-  if (!HEADLESS_PROMPT_INTROS.some((intro) => text.startsWith(intro))) return text
-  const index = text.indexOf(BOT_PROMPT_BOUNDARY)
-  return index < 0 ? '' : text.slice(index + BOT_PROMPT_BOUNDARY.length)
 }
 
 export function aioBotConversationId(text: string): string | undefined {
@@ -147,7 +138,7 @@ export function ompHeadlessTranscript(messages: TranscriptMessage[]): HeadlessSe
   return ompHeadlessTranscriptPage(messages).messages
 }
 
-export function ompHeadlessTranscriptPage(messages: TranscriptMessage[], before?: string): HeadlessMessagePage {
+export function ompHeadlessTranscriptPage(messages: TranscriptMessage[], before?: string, compactLimit?: number): HeadlessMessagePage {
   const transcript: HeadlessSession['messages'] = []
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]
@@ -164,7 +155,7 @@ export function ompHeadlessTranscriptPage(messages: TranscriptMessage[], before?
     }
     if (text) transcript.push(entry)
   }
-  return paginateHeadlessMessages(transcript, before)
+  return paginateHeadlessMessages(transcript, before, compactLimit)
 }
 
 function messageTime(value: string | number | undefined): number | undefined {

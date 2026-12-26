@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { CapacityLease } from '../../research/tauri-spike/adaptive-capacity'
 import { NamedBotTaskService, type NamedBotTaskRunner } from '../../research/tauri-spike/named-bot-tasks'
 
 const directories: string[] = []
@@ -19,6 +20,118 @@ async function fixture() {
     cwd, model: 'selected', status: 'running', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }
   return { cwd, file, run, runners, workspace, resolveWorkspace, task }
 }
+
+it.each(['start', 'continue'] as const)('checks the saved branch after capacity for %s', async (action) => {
+  const { cwd, file, runners, run, workspace } = await fixture()
+  let branch = 'main'
+  const resolveWorkspace = async () => ({
+    ...workspace, kind: 'git' as const, git: { root: cwd, gitDir: cwd, commonDir: cwd, branch },
+  })
+  const release = vi.fn()
+  const onSettled = vi.fn()
+  const service = new NamedBotTaskService(file, runners, resolveWorkspace, {}, {
+    async acquire() {
+      branch = 'other'
+      return { requestId: 'lease', release, runYielded: (work) => work() }
+    },
+  })
+  const input = { task: 'review', agent: 'pi' as const, prompt: 'one', environment: {} }
+  if (action === 'continue') {
+    const first = new NamedBotTaskService(file, runners, resolveWorkspace)
+    await first.start('owner', cwd, 'project', input)
+    await first.waitForProject('project')
+    run.mockClear()
+    await service.continue('owner', 'review', 'two', { onSettled })
+  } else {
+    await service.start('owner', cwd, 'project', { ...input, onSettled })
+  }
+  await service.waitForProject('project')
+  expect(run).not.toHaveBeenCalled()
+  expect(release).toHaveBeenCalledOnce()
+  expect(onSettled).toHaveBeenCalledOnce()
+  const reopened = new NamedBotTaskService(file, runners, resolveWorkspace)
+  expect((await reopened.listResults('owner')).at(-1)).toMatchObject({
+    status: 'failed', error: expect.stringContaining('changed branches'), canContinue: false,
+  })
+})
+
+it.each(['start', 'continue'] as const)('cancels queued %s without interrupting running work', async (action) => {
+  const { cwd, file, runners, run, resolveWorkspace } = await fixture()
+  const controller = new AbortController()
+  const onSettled = vi.fn()
+  const options = { admissionSignal: controller.signal, onSettled }
+  const service = new NamedBotTaskService(file, runners, resolveWorkspace, {}, {
+    acquire: ({ signal }) => new Promise<CapacityLease>((_, reject) => {
+      signal!.addEventListener('abort', () => reject(signal!.reason), { once: true })
+    }),
+  })
+  const input = { task: 'review', agent: 'pi' as const, prompt: 'one', environment: {} }
+  if (action === 'continue') {
+    const first = new NamedBotTaskService(file, runners, resolveWorkspace)
+    const active = new AbortController()
+    run.mockImplementationOnce(async ({ signal }) => {
+      active.abort()
+      expect(signal.aborted).toBe(false)
+      return { resume: 'native', text: 'done' }
+    })
+    await first.start('owner', cwd, 'project', { ...input, admissionSignal: active.signal })
+    await first.waitForProject('project')
+    expect(await first.get('owner', 'review')).toMatchObject({ status: 'idle' })
+    run.mockClear()
+    await service.continue('owner', 'review', 'two', options)
+  } else {
+    await service.start('owner', cwd, 'project', { ...input, ...options })
+  }
+  controller.abort(new Error('Authorization revoked'))
+  await service.waitForProject('project')
+  expect(run).not.toHaveBeenCalled()
+  expect(onSettled).toHaveBeenCalledOnce()
+  expect((await service.listResults('owner')).at(-1)).toMatchObject({
+    status: 'failed', error: 'Authorization revoked', canContinue: action === 'continue',
+  })
+})
+
+it('checks admission again after workspace verification and releases capacity', async () => {
+  const { cwd, file, runners, run, workspace } = await fixture()
+  const controller = new AbortController()
+  const release = vi.fn()
+  let acquired = false
+  const service = new NamedBotTaskService(file, runners, async () => {
+    if (acquired) controller.abort()
+    return workspace
+  }, {}, {
+    async acquire() {
+      acquired = true
+      return { requestId: 'lease', release, runYielded: (work) => work() }
+    },
+  })
+  await service.start('owner', cwd, 'project', {
+    task: 'review', agent: 'pi', prompt: 'one', environment: {}, admissionSignal: controller.signal,
+  })
+  await service.waitForProject('project')
+  expect(run).not.toHaveBeenCalled()
+  expect(release).toHaveBeenCalledOnce()
+  expect(await service.get('owner', 'review')).toMatchObject({ status: 'failed' })
+})
+
+it('requires explicit continuation after restart for an admitted CLI turn', async () => {
+  const { task, workspace, runners, run, resolveWorkspace, file } = await fixture()
+  const ownerId = 'cli:owner'
+  await writeFile(file, JSON.stringify({ version: 2, tasks: [
+    { ...task, ownerId, projectId: 'project', phase: 'admitted', previous: [], prompt: 'old',
+      recoveryId: 'generation-two', startedAt: task.updatedAt, workspace },
+  ] }))
+  const restoreEnvironment = vi.fn(() => ({ environment: {}, release: vi.fn() }))
+  const service = new NamedBotTaskService(file, runners, resolveWorkspace, { restoreEnvironment })
+  await service.recoverInterrupted()
+  expect(restoreEnvironment).not.toHaveBeenCalled()
+  expect(run).not.toHaveBeenCalled()
+  expect(await service.listResults(ownerId)).toMatchObject([{ status: 'interrupted', canContinue: true }])
+  await service.continue(ownerId, 'review', 'authorized')
+  await service.waitForProject('project')
+  expect(run).toHaveBeenCalledOnce()
+  expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'authorized', resume: 'native' })
+})
 
 it('preserves both generations, stable result IDs and owner isolation after reopening', async () => {
   const { cwd, file, run, runners, resolveWorkspace } = await fixture()

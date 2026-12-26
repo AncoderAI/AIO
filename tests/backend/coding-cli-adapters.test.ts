@@ -15,7 +15,11 @@ describe('coding CLI adapters', () => {
   })
 
   it('keeps each plugin launch, restore and interaction policy independent', () => {
-    expect(CODING_CLI_IDS).toEqual(['omp', 'claude', 'codex'])
+    expect(CODING_CLI_IDS).toEqual(['omp', 'claude', 'codex', 'pi'])
+
+    const pi = codingCliAdapter('pi')
+    expect(pi.headless).toEqual({ transport: 'pi-rpc' })
+    expect(pi.launch({ sessionDirectory: 'D:/sessions/pi', restoring: true }).args).toEqual(['--session-dir', 'D:/sessions/pi', '--continue'])
 
     const omp = codingCliAdapter('omp')
     expect(omp.headless).toEqual({ transport: 'omp-rpc' })

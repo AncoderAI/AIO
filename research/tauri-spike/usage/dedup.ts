@@ -3,13 +3,40 @@ import { setImmediate } from 'node:timers/promises'
 
 const windowMs = 600_000
 
+async function mayMatchGateway(db: DatabaseSync) {
+  const exact = db.prepare(`SELECT 1 FROM requests r
+    WHERE r.source='gateway' AND r.app=? AND r.rid IN (?,?,?) LIMIT 1`)
+  const similar = db.prepare(`SELECT 1 FROM requests r
+    WHERE r.source='gateway' AND r.fingerprint=? AND r.ts BETWEEN ? AND ? LIMIT 1`)
+  const grok = db.prepare(`SELECT 1 FROM winners
+    WHERE source='gateway' AND app='grok-build' AND ts BETWEEN ? AND ? LIMIT 1`)
+  const appended = db.prepare(`SELECT r.id,r.app,r.rid,r.fingerprint,r.ts FROM dedup_appended a
+    CROSS JOIN requests r ON r.rowid=a.seq`)
+  // Include consumed gateways and losing copies. A false positive only triggers a rebuild.
+  let count = 0
+  for (const r of appended.iterate()) {
+    if (++count % 512 === 0) await setImmediate()
+    const t = Number(r.ts)
+    const suffix = String(r.id).slice(String(r.app).length + 1)
+    if (exact.get(r.app, r.rid, r.id, suffix) || similar.get(r.fingerprint, t - windowMs, t + windowMs)
+      || (r.app === 'grok-build' && grok.get(t - windowMs, t + windowMs))) return true
+  }
+  return false
+}
+
 // winners and hidden survive pagination. Only a changed request set needs a new reconciliation.
 export async function reconcile(db: DatabaseSync) {
   if (!db.prepare('SELECT 1 FROM dirty').get()) return
   db.exec('BEGIN IMMEDIATE')
   try {
+    const hasGateway = db.prepare("SELECT 1 FROM winners WHERE source='gateway' LIMIT 1").get()
+    // Existing matches are unaffected when every new session lacks any possible partner.
+    if (!db.prepare('SELECT 1 FROM dirty WHERE flag=1').get() && (!hasGateway || !(await mayMatchGateway(db)))) {
+      db.exec('DELETE FROM dedup_appended;DELETE FROM dirty;COMMIT')
+      return
+    }
     db.exec('DELETE FROM hidden')
-    if (db.prepare("SELECT 1 FROM winners WHERE source='gateway' LIMIT 1").get()) {
+    if (hasGateway) {
       db.exec(`CREATE TEMP TABLE available(seq INTEGER PRIMARY KEY,app TEXT,rid TEXT,fp TEXT,ts INTEGER,model TEXT,used INTEGER DEFAULT 0);
      CREATE INDEX available_id ON available(app,rid) WHERE used=0;
      CREATE INDEX available_fp ON available(fp,ts DESC) WHERE used=0;
@@ -55,8 +82,9 @@ export async function reconcile(db: DatabaseSync) {
           hide.run(r.seq, null)
         }
       }
+      db.exec('DROP TABLE available')
     }
-    db.exec('DELETE FROM dirty;COMMIT')
+    db.exec('DELETE FROM dedup_appended;DELETE FROM dirty;COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
     throw error

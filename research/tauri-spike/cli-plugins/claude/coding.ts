@@ -30,7 +30,7 @@ interface ClaudeMessage {
   errors?: unknown
   session_id?: unknown
   uuid?: unknown
-  message?: { content?: unknown }
+  message?: { content?: unknown; model?: unknown }
   event?: { type?: unknown; delta?: { type?: unknown; text?: unknown } }
 }
 
@@ -38,6 +38,7 @@ interface ActiveTurn {
   turn: CodingTurn
   output: ClaudeText
   tools: Map<string, CodingCommandActivity | CodingToolActivity>
+  actualModel?: string
   resultText?: string
   resultError: string
   resultFailed: boolean
@@ -446,6 +447,7 @@ class ClaudeConnection {
       && message.event.delta?.type === 'text_delta' ? message.event.delta.text : undefined
     if (typeof delta === 'string') active.output.delta(delta)
     if (message.type === 'assistant') {
+      if (typeof message.message?.model === 'string') active.actualModel = message.message.model
       active.output.snapshot(typeof message.uuid === 'string' ? message.uuid : undefined, textBlocks(message))
     }
     if (message.type === 'assistant' || message.type === 'user') {
@@ -527,7 +529,7 @@ class ClaudeConnection {
     const detail = active.resultError || boundedError(active.resultText ?? '') || boundedError(this.stderrTail.toString('utf8'))
     if (active.resultFailed) active.reject(new Error('Claude Code turn failed: ' + (detail || 'unknown error')))
     else if (!this._sessionId) active.reject(new Error('Claude Code returned no session ID'))
-    else active.resolve({ nativeId: this._sessionId, text, finalText: active.resultText ?? '' })
+    else active.resolve({ nativeId: this._sessionId, text, finalText: active.resultText ?? '', ...(active.actualModel ? { actualModel: active.actualModel } : {}) })
   }
 
   private rejectCurrent(error: unknown): void {

@@ -1,16 +1,27 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { resolve } from 'node:path'
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 
 import type { BotDispatchAgent, BotDispatchModel, BotDispatchSummary, BotDispatchTask, HeadlessProvider, TerminalAgent, TerminalExitEvent } from '../../src/types/api'
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
 import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 import type { CapacityLease } from './adaptive-capacity'
+import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
+import { defaultBotModel } from './bot-model'
 
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_QUEUE_BODY_BYTES = 32 * 1024 * 1024
 const CODEX_STATE_DB_FAILURE = 'Codex could not open its local state database (SQLite). Check access to the Codex home directory and state database.'
+
+interface PairingCode {
+  cwd: string
+  projectId: string
+  ownerId?: string
+  expires: number
+  timer: NodeJS.Timeout
+}
 
 interface BotSession {
   id: string
@@ -22,6 +33,7 @@ interface BotSession {
   workers: Set<string>
   events: Record<string, unknown>[]
   waiters: Set<() => void>
+  pairing?: { rootId: string; expires: number; signal: AbortSignal }
   closed: AbortController
   eventReaderActive: boolean
   inputs?: { offered: Map<string, string>; decided: Map<string, string>; waiters: Set<() => void>; onHandled(id: string): void }
@@ -35,6 +47,7 @@ interface BotAuthorization {
   delegatedNamedTasks?: true
   /** Ordinary headless turns may only read and decide their follow-up inputs. */
   inputsOnly?: true
+  projectBot?: true
 }
 
 export interface BotTerminalCreate {
@@ -54,6 +67,7 @@ export interface BotControlOperations {
 }
 
 export interface BotQueueOptions {
+  discoveryFile?: string
   directory: string
   createWorkspace(cwd: string): Promise<{ cwd: string; projectId: string }>
   runGrok?: HeadlessQueueRunner
@@ -61,6 +75,8 @@ export interface BotQueueOptions {
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
   namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
+  sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
+  readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
   acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
   catalog?: {
     listAgents(): Promise<BotDispatchAgent[]>
@@ -176,6 +192,158 @@ function dispatchTask(value: unknown): BotDispatchTask {
 }
 
 export class BotControlService {
+  private readonly codes = new Map<string, PairingCode>()
+  private readonly pendingPairings = new Map<string, PairingCode & { pairedUntil: number }>()
+  private published?: string
+
+  // Only desktop-issued root IDs are recorded. Legacy UUIDs cannot be
+  // distinguished from ordinary Bot conversations, so never infer ownership.
+  private ownerRegistry(cwd: string, projectId: string) {
+    const file = this.queueOptions?.discoveryFile
+    if (!file) throw new Error('CLI pairing is unavailable')
+    const scope = createHash('sha256').update(JSON.stringify([projectId, cwd])).digest('hex')
+    return resolve(dirname(file), 'cli-owners-' + scope + '.txt')
+  }
+
+  async listPairingOwners(cwd: string, projectId: string) {
+    const tasks = this.queueOptions?.namedTasks
+    if (!tasks) return []
+    let registry: string
+    try {
+      registry = readFileSync(this.ownerRegistry(cwd, projectId), 'utf8')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw error
+    }
+    const owners = []
+    for (const ownerId of new Set(registry.split('\n'))) {
+      if (!/^cli:[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(ownerId)) continue
+      const rows = await tasks.list(ownerId)
+      if (!rows.length || rows.some(row => row.projectId !== projectId || row.cwd !== cwd)) continue
+      owners.push({ ownerId, tasks: rows.map(row => row.task) })
+    }
+    return owners.reverse()
+  }
+
+  async issuePairingCode(cwd: string, projectId: string, ownerId?: string) {
+    if (ownerId !== undefined && !(await this.listPairingOwners(cwd, projectId)).some(owner => owner.ownerId === ownerId)) {
+      throw new Error('CLI task owner is unavailable')
+    }
+    const file = this.queueOptions?.discoveryFile
+    if (!file || this.stopping) throw new Error('CLI pairing is unavailable')
+    await this.start()
+    if (!this.baseUrl || this.stopping) throw new Error('CLI pairing is unavailable')
+    const discovery = JSON.stringify({ url: this.baseUrl })
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    const temporary = `${file}.${randomUUID()}`
+    try {
+      writeFileSync(temporary, discovery, { flag: 'wx', mode: 0o600 })
+      renameSync(temporary, file)
+      this.published = discovery
+    } finally {
+      rmSync(temporary, { force: true })
+    }
+    this.cancelCodes(projectId)
+    const code = randomBytes(24).toString('base64url')
+    const key = createHash('sha256').update(code).digest('hex')
+    const lifetime = 5 * 60_000
+    const expires = Date.now() + lifetime
+    const timer = setTimeout(() => this.codes.delete(key), lifetime).unref()
+    this.codes.set(key, { cwd, projectId, ownerId, expires, timer })
+    return { code, expiresAt: new Date(expires).toISOString() }
+  }
+
+  private cancelCodes(projectId?: string, ownerId?: string) {
+    for (const entries of [this.codes, this.pendingPairings]) {
+      for (const [key, pending] of entries) {
+        if (projectId !== undefined && pending.projectId !== projectId) continue
+        if (ownerId !== undefined && pending.ownerId !== ownerId) continue
+        clearTimeout(pending.timer)
+        entries.delete(key)
+      }
+    }
+  }
+
+  revokePairings(projectId: string) {
+    this.cancelCodes(projectId)
+    for (const session of this.sessions.values()) {
+      if (session.pairing && session.projectId === projectId) this.discard(session.id)
+    }
+  }
+
+  private async pair(request: IncomingMessage, response: ServerResponse) {
+    response.setHeader('cache-control', 'no-store')
+    let input: Record<string, unknown>
+    try { input = await body(request, 1024) }
+    catch { return json(response, 400, { error: 'Invalid pairing request' }) }
+    const { code, staged, expectedProjectId } = input
+    const key = createHash('sha256').update(typeof code === 'string' ? code : '').digest('hex')
+    const pending = this.codes.get(key)
+    if (!pending || pending.expires <= Date.now() || this.stopping) {
+      return json(response, 401, { error: 'Invalid or expired pairing code' })
+    }
+    if (expectedProjectId !== undefined && expectedProjectId !== pending.projectId) {
+      return json(response, 409, { error: 'Pairing code belongs to a different project' })
+    }
+    if (pending.ownerId && staged !== true) {
+      return json(response, 409, { error: 'Upgrade the CLI to transfer task history using staged pairing' })
+    }
+    this.codes.delete(key)
+    clearTimeout(pending.timer)
+    const token = randomBytes(32).toString('hex')
+    const pairedUntil = Date.now() + 24 * 60 * 60_000
+    const credentials = { token, projectId: pending.projectId, expiresAt: new Date(pairedUntil).toISOString() }
+    if (staged === true) {
+      const lifetime = 2 * 60_000
+      const timer = setTimeout(() => this.pendingPairings.delete(token), lifetime).unref()
+      this.pendingPairings.set(token, { ...pending, pairedUntil, expires: Date.now() + lifetime, timer })
+      return json(response, 200, { ...credentials, pending: true })
+    }
+    this.activatePairing(token, pending, pairedUntil)
+    return json(response, 200, credentials)
+  }
+
+  private confirmPairing(request: IncomingMessage, response: ServerResponse) {
+    response.setHeader('cache-control', 'no-store')
+    const header = request.headers.authorization
+    const token = header?.startsWith('Bearer ') ? header.slice(7) : ''
+    const pending = this.pendingPairings.get(token)
+    if (pending) {
+      this.pendingPairings.delete(token)
+      clearTimeout(pending.timer)
+      if (!this.stopping && pending.expires > Date.now()) {
+        this.activatePairing(token, pending, pending.pairedUntil)
+      }
+    }
+    const session = this.tokens.get(token)?.session
+    if (!session?.pairing || session.id !== session.pairing.rootId) {
+      return json(response, 401, { error: 'Invalid or expired pairing token' })
+    }
+    this.checkPairing(session.pairing)
+    return json(response, 200, { confirmed: true })
+  }
+
+  private activatePairing(token: string, pending: PairingCode, pairedUntil: number) {
+    const id = randomUUID()
+    const ownerId = pending.ownerId ?? 'cli:' + randomUUID()
+    if (!pending.ownerId) {
+      appendFileSync(this.ownerRegistry(pending.cwd, pending.projectId), ownerId + '\n', { mode: 0o600 })
+    }
+    // Recovering an owner transfers access, including any nested capabilities.
+    for (const previous of this.sessions.values()) {
+      if (previous.pairing && previous.ownerId === ownerId) this.discard(previous.id)
+    }
+    const session: BotSession = {
+      id, token, ownerId, cwd: pending.cwd, projectId: pending.projectId,
+      workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
+    }
+    const timer = setTimeout(() => this.discard(id), pairedUntil - Date.now()).unref()
+    session.closed.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
+    this.sessions.set(id, session)
+    session.pairing = { rootId: id, expires: pairedUntil, signal: session.closed.signal }
+    this.tokens.set(token, { session })
+  }
+
   private readonly sessions = new Map<string, BotSession>()
   private readonly tokens = new Map<string, BotAuthorization>()
   private readonly workerOwners = new Map<string, BotSession>()
@@ -207,12 +375,15 @@ export class BotControlService {
     onDispatchSummary?: (summary: BotDispatchSummary) => void,
     options?: {
       inputsOnly?: boolean
+      projectBot?: boolean
       withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>
     },
     withYieldedCapacity = options?.withYieldedCapacity,
   ): Promise<{ id: string; env: Record<string, string> }> {
     if (this.stopping) throw new Error('Bot control service is stopping')
+    if (options?.projectBot && (options.inputsOnly || !projectId)) throw new TypeError('Invalid Project Bot scope')
     await this.start()
+    if (this.stopping) throw new Error('Bot control service is stopping')
     const baseUrl = this.baseUrl
     if (!baseUrl) throw new Error('Bot control service is not running')
     const id = randomUUID()
@@ -225,7 +396,11 @@ export class BotControlService {
       withYieldedCapacity,
     }
     this.sessions.set(session.id, session)
-    this.tokens.set(session.token, inputsOnly ? { session, inputsOnly: true } : { session })
+    this.tokens.set(session.token, {
+      session,
+      ...(inputsOnly ? { inputsOnly: true } : {}),
+      ...(options?.projectBot ? { projectBot: true } : {}),
+    })
     return { id: session.id, env: {
       AIO_BOT_API_URL: baseUrl,
       AIO_BOT_SESSION_ID: session.id,
@@ -260,6 +435,13 @@ export class BotControlService {
     this.sessions.delete(id)
     session.closed.abort(new BotScopeClosed('Bot session closed'))
     this.tokens.delete(session.token)
+    if (session.pairing) {
+      for (const [token, child] of this.tokens) {
+        if (child.session.pairing !== session.pairing) continue
+        this.tokens.delete(token)
+        child.session.closed.abort(new BotScopeClosed('CLI pairing closed'))
+      }
+    }
     for (const terminalId of session.workers) this.workerOwners.delete(terminalId)
     for (const [token, authorization] of this.tokens) if (authorization.session === session) this.tokens.delete(token)
     for (const wake of session.waiters) wake()
@@ -304,6 +486,15 @@ export class BotControlService {
 
   async stop(): Promise<void> {
     this.stopping = true
+    this.cancelCodes()
+    for (const session of this.sessions.values()) if (session.pairing) this.discard(session.id)
+    const file = this.queueOptions?.discoveryFile
+    if (file && this.published) {
+      try {
+        if (readFileSync(file, 'utf8') === this.published) rmSync(file)
+      } catch { /* Discovery may have already been removed. */ }
+      this.published = undefined
+    }
     await this.startPromise?.catch(() => undefined)
     if (!this.server) return
     const server = this.server
@@ -358,23 +549,35 @@ export class BotControlService {
     release(): void
   } {
     if (this.stopping || !this.baseUrl) throw new Error('Bot control service is not running')
+    if (parent.ownerId.startsWith('cli:')) throw new Error('CLI tasks require pairing')
     return this.delegatedNamedTaskEnvironment(parent, parent.task)
   }
 
+  private checkPairing(pairing: BotSession['pairing']) {
+    pairing?.signal.throwIfAborted()
+    if (pairing && Date.now() >= pairing.expires) {
+      this.discard(pairing.rootId)
+      throw new BotScopeClosed('Expired pairing')
+    }
+  }
+
   private delegatedNamedTaskEnvironment(
-    parent: Pick<BotSession, 'ownerId' | 'cwd' | 'projectId' | 'onDispatchSummary'>,
+    parent: Pick<BotSession, 'ownerId' | 'cwd' | 'projectId' | 'onDispatchSummary' | 'pairing'>,
     task: string,
   ): {
     environment: Record<string, string>
     release(): void
     bindCapacity(lease: CapacityLease): void
   } {
-    const ownerId = createHash('sha256').update(JSON.stringify([parent.ownerId, task])).digest('hex')
+    // Body reads and catalog checks may have crossed the deadline.
+    this.checkPairing(parent.pairing)
+    const hash = createHash('sha256').update(JSON.stringify([parent.ownerId, task])).digest('hex')
+    const ownerId = parent.pairing ? 'cli:child:' + hash : hash
     const token = randomBytes(32).toString('hex')
     const session: BotSession = {
       id: randomUUID(), ownerId, token, cwd: parent.cwd, projectId: parent.projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
-      onDispatchSummary: parent.onDispatchSummary,
+      pairing: parent.pairing, onDispatchSummary: parent.onDispatchSummary,
     }
     const authorization: BotAuthorization = { session, delegatedNamedTasks: true }
     this.tokens.set(token, authorization)
@@ -449,8 +652,9 @@ export class BotControlService {
       const closing = this.workerClosures.get(queue)
       if (closing) await Promise.all(closing)
       if (this.stopping || !task.isActive()) return
+      const model = defaultBotModel(task.agent)
       session.onDispatchSummary?.({
-        id: task.attemptId, assignments: [{ task: task.id, agent: task.agent, phase: task.phase }],
+        id: task.attemptId, assignments: [{ task: task.id, agent: task.agent, model, phase: task.phase }],
       })
       const outcomes = task.phase === 'review' ? 'approved, changes_requested, or failed' : 'completed or failed'
       const prompt = [
@@ -459,7 +663,7 @@ export class BotControlService {
         `Deliver your report in your final response. Put the outcome on the first line as AIO status: <status>, using ${outcomes}. Start the next line with your findings or the reason for failure.`,
         'AIO records this response automatically. Use the final response for the report even if the task mentions the AIO Bot CLI. Avoid a shell command for report delivery.',
       ].join('\n\n')
-      const result = await runHeadless({ ...workspace, prompt, environment: this.workerEnvironment(token), signal: abort.signal })
+      const result = await runHeadless({ ...workspace, prompt, model, environment: this.workerEnvironment(token), signal: abort.signal })
       if (!this.queueWorkers.has(id)) return
       await this.recordHeadlessOutcome(queue, task, result, provider)
     } catch (error) {
@@ -606,7 +810,10 @@ export class BotControlService {
       }
       session.closed.signal.throwIfAborted()
       const id = randomUUID()
-      const resolved = tasks.map((choice) => ({ ...choice, model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel }))
+      const resolved = tasks.map((choice) => ({
+        ...choice,
+        model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent),
+      }))
       session.onDispatchSummary?.({
         id,
         assignments: resolved.map(({ task, agent, model, reason, replaces }) => {
@@ -623,6 +830,7 @@ export class BotControlService {
             task, agent, model, prompt, environment: {},
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
+            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           }))
         } catch (error) {
           delegated.release()
@@ -641,21 +849,68 @@ export class BotControlService {
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
+      const url = new URL(request.url ?? '/', this.baseUrl)
+      if (url.pathname === '/v1/pair' || url.pathname === '/v1/pair/confirm') {
+        if (request.headers.origin !== undefined || request.headers['sec-fetch-site'] !== undefined) {
+          return json(response, 403, { error: 'Browser pairing is unavailable' })
+        }
+        if (request.method === 'POST') {
+          if (url.pathname === '/v1/pair/confirm') return this.confirmPairing(request, response)
+          return await this.pair(request, response)
+        }
+      }
       const authorization = this.authorization(request)
       if (!authorization) return json(response, 401, { error: 'Invalid Bot token' })
       const { session } = authorization
-      const url = new URL(request.url ?? '/', this.baseUrl)
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
       }
-      if (authorization.inputsOnly) {
+      if (url.pathname === '/v1/project-send') {
+        const send = this.queueOptions?.sendProjectBot
+        if (!authorization.projectBot || !session.projectId || !send || request.method !== 'POST') {
+          return json(response, 403, { error: 'Sending to another Bot requires a Project Bot token' })
+        }
+        const data = await body(request)
+        const { id, prompt } = data
+        if (url.search || Object.keys(data).length !== 2 || !isProjectSessionId(id)
+          || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024) {
+          throw new TypeError('Expected a Bot session id and a non-empty prompt')
+        }
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        return json(response, 202, await waitInScope(session, response, (signal) => send(scope, id, prompt, signal), true))
+      }
+      const projectCommand = url.pathname.slice('/v1/'.length)
+      if (url.pathname.startsWith('/v1/project-') && isProjectBotCommand(projectCommand)) {
+        const readProject = this.queueOptions?.readProject
+        if (!authorization.projectBot || !session.projectId || !readProject || request.method !== 'GET') {
+          return json(response, 403, { error: 'Project queries require a Project Bot token' })
+        }
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        return json(response, 200, await waitInScope(session, response,
+          () => readProject(scope, projectCommand, projectBotQuery(projectCommand, url.searchParams))))
+      }
+      if (authorization.inputsOnly || authorization.projectBot) {
         const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
           || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
-        if (!allowed) return json(response, 403, { error: 'This token can only manage follow-up inputs' })
+        if (!allowed) return json(response, 403, { error: authorization.projectBot
+          ? 'Project Bot token can only query its project, send tasks to existing project Bots and manage its own follow-up inputs'
+          : 'This token can only manage follow-up inputs' })
       }
       const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)
       const planRoute = url.pathname === '/v1/task-plans'
       const modelsRoute = /^\/v1\/agents\/([a-z-]+)\/models$/.exec(url.pathname)
+      this.checkPairing(session.pairing)
+      if (session.pairing && !authorization.delegatedNamedTasks) {
+        if (request.method === 'DELETE' && url.pathname === '/v1/pair') {
+          this.cancelCodes(session.projectId, session.ownerId)
+          this.discard(session.id)
+          return json(response, 200, { revoked: true })
+        }
+        const allowed = request.method === 'GET'
+          ? url.pathname === '/v1/agents' || modelsRoute || (taskRoute && !taskRoute[2])
+          : request.method === 'POST' && taskRoute && (!taskRoute[1] || taskRoute[2] === 'input')
+        if (!allowed) return json(response, 403, { error: 'Outside paired task scope' })
+      }
       const catalog = this.queueOptions?.catalog
       if (authorization.delegatedNamedTasks && !taskRoute && !planRoute && !modelsRoute && url.pathname !== '/v1/agents') {
         return json(response, 403, { error: 'Delegated token can only manage named child tasks' })
@@ -724,29 +979,33 @@ export class BotControlService {
         }
         if (request.method === 'POST' && !taskRoute[1]) {
           const input = dispatchTask(await body(request))
+          session.closed.signal.throwIfAborted()
           if (catalog) {
             const result = await this.dispatchTasks(session, [input])
             return result.tasks.length
               ? json(response, 202, result.tasks[0])
               : json(response, 400, { error: result.error ?? 'Task could not be started' })
           }
-          const { task, agent, prompt, model } = input
+          const { task, agent, prompt, model = defaultBotModel(agent) } = input
           const delegated = this.delegatedNamedTaskEnvironment(session, task)
           const result = await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
             task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), environment: {},
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
+            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           })
           return json(response, 202, result)
         }
         if (request.method === 'POST' && taskRoute[1] && taskRoute[2] === 'input') {
           const data = await body(request)
+          session.closed.signal.throwIfAborted()
           const prompt = data.prompt
           if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')
           const delegated = this.delegatedNamedTaskEnvironment(session, taskRoute[1])
           return json(response, 202, await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
             environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
+            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           }))
         }
       }

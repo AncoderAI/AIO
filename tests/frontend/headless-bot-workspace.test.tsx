@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 
-import { act } from 'react'
+import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
 import { buildPendingInputStorageKey, loadPendingInputs, savePendingInputs } from '../../src/lib/headless-pending-input'
 import { HEADLESS_WORKTREE_BUSY_MESSAGE } from '../../src/lib/errors'
 import { I18nProvider } from '../../src/lib/i18n'
-import type { BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessSession, HeadlessStartOptions, HeadlessTask } from '../../src/types/api'
+import type { BotRecoveryResult, HeadlessActiveTurn, HeadlessJob, HeadlessProvider, HeadlessSession, HeadlessStartOptions, HeadlessTask, SkillRecord } from '../../src/types/api'
 import type { BotChoice } from '../../src/components/BotSelector'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -58,26 +58,420 @@ describe('HeadlessBotWorkspace', () => {
   })
 
   const render = async (
-    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true,
+    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true, skills?: SkillRecord[],
   ) => {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
           visible={visible}
+          skills={skills}
           initialSession={initialSession}
           botConversationId={role === 'bot' ? conversationId : undefined} botPicker={<span>Picker</span>} />
       </I18nProvider>,
     ))
   }
 
-  const typeAndSend = async (value: string) => {
+  const typeDraft = async (value: string) => {
     const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, value)
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
+    return input
+  }
+
+  const typeAndSend = async (value: string) => {
+    const input = await typeDraft(value)
     await act(async () => input.form!.requestSubmit())
   }
+
+  it('inserts a selected skill instruction into the headless draft without sending it immediately', async () => {
+    const path = '/repo/.codex/skills/review/SKILL.md'
+    await render('project-a', '/repo', 'conversation-1', undefined, true, [
+      { id: 'review', name: 'Review', description: 'Review files', kind: 'skill', location: 'project', path, enabled: true },
+    ])
+    const input = container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'Please /rev these files')
+      input.setSelectionRange(11, 11)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(container.querySelector('[role="listbox"]')).not.toBeNull()
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="option"]')!.click())
+    const expected = `Please  these files\n\nRead and execute the skill instructions in "${path}".`
+    expect(input.value).toBe('Please  these files')
+    expect(container.querySelector('.slash-skill-chip')?.textContent).toContain('Review')
+    expect(run).not.toHaveBeenCalled()
+    await act(async () => input.form!.requestSubmit())
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ prompt: expected }), expect.any(Function), expect.any(AbortSignal))
+  })
+
+  it('keeps selected skills inside their headless conversation scope', async () => {
+    const skill: SkillRecord = { id: 'review', name: 'Review', description: '', kind: 'skill', location: 'project', path: '/repo/review/SKILL.md', enabled: true }
+    await render('project-a', '/repo', 'first', undefined, true, [skill])
+    const input = () => container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input(), '/')
+      input().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="option"]')!.click())
+    expect(container.querySelector('.slash-skill-chip')).not.toBeNull()
+    await render('project-b', '/other', 'second', undefined, true, [skill])
+    expect(container.querySelector('.slash-skill-chip')).toBeNull()
+  })
+
+  const renderHandoff = async (
+    { ready = ['claude', 'omp'], auto, quotaLow = false, fresh = false, initialSession }: {
+      auto?: HeadlessProvider[]
+      ready?: HeadlessProvider[]; quotaLow?: boolean; fresh?: boolean; initialSession?: HeadlessSession
+    } = {},
+  ) => {
+    const changed = vi.fn()
+    function BotTab() {
+      const [provider, setProvider] = useState<HeadlessProvider>('codex')
+      return <HeadlessBotWorkspace tabId="bot-tab" projectId="project-a" cwd="/repo"
+        role={role} choice={provider} botConversationId="conversation-1"
+        initialSession={initialSession}
+        initialResume={!fresh && provider === 'codex' ? 'codex-existing' : undefined}
+        onBotHandoff={(target) => { changed(target); setProvider(target) }}
+        handoffProviders={ready} autoHandoffProviders={auto} codexQuotaLow={quotaLow} />
+    }
+    await act(async () => root.render(<I18nProvider preference="en"><BotTab /></I18nProvider>))
+    return changed
+  }
+
+  it('rechecks authorization before delivery and after restoring a paused automatic handoff', async () => {
+    const route = deferred<string | undefined>()
+    const resolveModelRoute = vi.fn(async (provider: HeadlessProvider) => provider === 'claude' ? route.promise : undefined)
+    function BotTab({ authorized, initial }: { authorized: boolean; initial: HeadlessProvider }) {
+      const [provider, setProvider] = useState(initial)
+      return <HeadlessBotWorkspace tabId="bot-tab" projectId="project-a" cwd="/repo"
+        role={role} choice={provider} botConversationId="conversation-1" onBotHandoff={setProvider}
+        resolveModelRoute={resolveModelRoute} handoffProviders={provider === 'codex' ? ['claude'] : ['codex']}
+        autoHandoffProviders={authorized ? ['claude'] : []} />
+    }
+    const show = async (authorized: boolean, initial: HeadlessProvider) => {
+      await act(async () => root.render(<I18nProvider preference="en">
+        <BotTab key={initial} authorized={authorized} initial={initial} />
+      </I18nProvider>))
+    }
+    await show(true, 'codex')
+    await typeAndSend('Finish this task')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: '', error: 'quota_exhausted',
+    }))
+    expect(resolveModelRoute.mock.calls.at(-1)?.[0]).toBe('claude')
+    await show(false, 'codex')
+    await act(async () => route.resolve(undefined))
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('Reauthorize')
+    await show(false, 'claude')
+    expect(container.textContent).toContain('Reauthorize')
+    expect(container.textContent).toContain('Finish this task')
+    expect(run).toHaveBeenCalledTimes(1)
+    await show(true, 'claude')
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({
+      pluginId: 'claude', botHandoffFrom: 'codex', prompt: expect.stringContaining('Finish this task'),
+    })
+  })
+
+  it('allows a manual handoff with no authorized automatic targets', async () => {
+    await renderHandoff({ auto: [] })
+    await typeAndSend('/handoff omp continue')
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'omp', botHandoffFrom: 'codex' })
+    expect(container.textContent).not.toContain('Reauthorize')
+  })
+
+  it('only hands off automatically to an authorized ready alternate', async () => {
+    const changed = await renderHandoff({ ready: ['grok-build', 'claude', 'omp'], auto: ['pi', 'grok-build', 'omp'] })
+    await typeAndSend('Original')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: '', error: 'quota_exhausted',
+    }))
+    expect(changed.mock.calls).toEqual([['omp']])
+  })
+
+  it.each([true, false])('handles an exhausted adopted job with identifiable request = %s', async (known) => {
+    const job: HeadlessJob = {
+      id: 'restored-job', role: 'bot', pluginId: 'codex', botConversationId: 'conversation-1',
+      projectId: 'project-a', status: 'running', text: '',
+    }
+    let emit: ((snapshot: HeadlessJob) => void) | undefined
+    const active = vi.fn(async (): Promise<HeadlessActiveTurn[]> => [{ projectId: 'project-a', state: 'running', job }])
+    Object.assign(window.prime!.headless!, {
+      active, onEvent: (listener: typeof emit) => { emit = listener; return () => { emit = undefined } },
+    })
+    getJob.mockResolvedValue(job)
+    const changed = await renderHandoff({ initialSession: {
+      id: 'restored', projectId: 'project-a', cwd: '/repo', pluginId: 'codex', role: 'bot',
+      title: 'Restored', updatedAt: '2026-12-08T00:00:00Z', resume: 'codex-existing',
+      messages: known ? [{ role: 'user', text: 'Original request' }]
+        : [{ role: 'user', text: 'Old request' }, { role: 'assistant', text: 'Already done' }],
+    } })
+    await typeAndSend('Later input')
+    active.mockResolvedValue([])
+    await act(async () => emit?.({ ...job, status: 'failed', error: 'quota_exhausted' }))
+    if (known) {
+      expect(changed.mock.calls).toEqual([['claude']])
+      expect(run.mock.calls[0][0].prompt).toMatch(/当前请求 ---\nOriginal request$/)
+      expect(run.mock.calls[0][0].prompt).not.toContain('Later input')
+    } else {
+      expect(container.textContent).toContain('Could not identify the original request')
+      await typeAndSend('Another input')
+      expect(run).not.toHaveBeenCalled()
+      expect(changed).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each(['failed', 'rejected'])('holds follow-ups when the first handoff turn is %s', async (outcome) => {
+    await renderHandoff()
+    await typeAndSend('Original')
+    await typeAndSend('/handoff omp take over')
+    await typeAndSend('Later')
+    if (outcome === 'rejected') run.mockRejectedValueOnce(new Error('Admission rejected'))
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Done',
+    }))
+    if (outcome === 'failed') {
+      expect(steer).not.toHaveBeenCalled()
+      await act(async () => pending.get('job-omp-1')!.result.resolve({
+        id: 'job-omp-1', pluginId: 'omp', status: 'failed', text: '', error: 'Failed',
+      }))
+    }
+    await typeAndSend('Even later')
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(container.textContent).toContain('queue is paused')
+    if (outcome === 'rejected') {
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label^="Retry sending:"]')!.click())
+      expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'omp', botHandoffFrom: 'codex', prompt: expect.stringContaining('/handoff omp take over') })
+    }
+  })
+
+  it('keeps the first manual instruction and its image and leaves a conflicting request in the draft', async () => {
+    const changed = await renderHandoff()
+    await typeAndSend('Original')
+    await pasteImage()
+    await typeAndSend('/handoff omp inspect')
+    expect(container.querySelector('[aria-label="Remove capture.png"]')).toBeNull()
+    await typeAndSend('/handoff claude instead')
+    expect(container.textContent).toContain('already pending')
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('/handoff claude instead')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Done',
+    }))
+    expect(changed.mock.calls).toEqual([['omp']])
+    expect(run.mock.calls[1][0].images).toEqual([{ type: 'image', mimeType: 'image/png', data: 'iVBORw==' }])
+  })
+
+  it('passes the original attachment when editing a message into a handoff', async () => {
+    await renderHandoff()
+    await pasteImage()
+    await typeAndSend('Original')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Done',
+    }))
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Edit message"]')!.click())
+    const editor = container.querySelector<HTMLTextAreaElement>('.headless-message-edit textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(editor, '/handoff omp inspect')
+      editor.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => editor.form!.requestSubmit())
+    expect(run.mock.calls[1][0]).toMatchObject({ pluginId: 'omp', images: run.mock.calls[0][0].images })
+  })
+
+  it('gives a manual handoff priority at the turn boundary and keeps the same tab, draft, queue, and authors', async () => {
+    const changed = await renderHandoff({ quotaLow: true })
+    await typeAndSend('Original goal')
+    await typeAndSend('Queued for later')
+    await typeAndSend('/handoff omp continue with the fix')
+    const input = await typeDraft('Unsent draft')
+    expect(changed).not.toHaveBeenCalled()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(steer.mock.calls.flat()).not.toContain('/handoff omp continue with the fix')
+    expect(container.textContent).toContain('Handoff to OMP Bot is queued')
+
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Codex progress', resume: 'codex-final',
+    }))
+    expect(changed.mock.calls).toEqual([['omp']])
+    expect(run).toHaveBeenCalledTimes(2)
+    const moved = run.mock.calls[1][0]
+    expect(moved).toMatchObject({ pluginId: 'omp', botConversationId: 'conversation-1', botHandoffFrom: 'codex' })
+    expect(moved).not.toHaveProperty('resume')
+    expect(moved.prompt).toContain('Original goal')
+    expect(moved.prompt).toContain('Codex progress')
+    expect(moved.prompt).toContain('/handoff omp continue with the fix')
+    expect(moved.prompt).not.toContain('Queued for later')
+    expect(container.querySelector('[data-testid="headless-bot-input"]')).toBe(input)
+    expect(input.value).toBe('Unsent draft')
+    expect(container.textContent).not.toContain('[AIO Bot handoff]')
+    expect(container.textContent).toContain('Handed off to OMP')
+
+    await act(async () => pending.get('job-omp-1')!.result.resolve({
+      id: 'job-omp-1', pluginId: 'omp', status: 'completed', text: 'OMP progress', resume: 'omp-resume',
+    }))
+    expect(run).toHaveBeenCalledTimes(3)
+    expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'omp', prompt: 'Queued for later', resume: 'omp-resume' })
+    expect(run.mock.calls[2][0]).not.toHaveProperty('botHandoffFrom')
+    const assistantMessages = Array.from(container.querySelectorAll('.headless-bot-message.is-assistant'))
+    expect(assistantMessages.find((message) => message.textContent?.includes('Codex progress'))?.querySelector('strong')?.textContent).toBe('Codex Bot')
+    expect(assistantMessages.find((message) => message.textContent?.includes('OMP progress'))?.querySelector('strong')?.textContent).toBe('OMP Bot')
+    expect(container.textContent?.match(/Queued for later/g)).toHaveLength(1)
+  })
+
+  it('uses the first ready alternate on the next Codex send with history and low quota', async () => {
+    const changed = await renderHandoff({ ready: ['codex', 'grok-build', 'claude', 'omp'], quotaLow: true })
+    await typeAndSend('First question')
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', prompt: 'First question', resume: 'codex-existing' })
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'completed', text: 'Previous answer', resume: 'codex-final',
+    }))
+    expect(changed).not.toHaveBeenCalled()
+    await typeAndSend('Next question')
+    expect(changed.mock.calls).toEqual([['claude']])
+    expect(run.mock.calls[1][0]).toMatchObject({
+      pluginId: 'claude', botHandoffFrom: 'codex', botConversationId: 'conversation-1',
+      prompt: expect.stringContaining('Previous answer'),
+    })
+    expect(run.mock.calls[1][0]).not.toHaveProperty('resume')
+    expect(container.textContent).toContain('Codex quota is low.')
+  })
+
+  it('keeps Grok Build manual even when it is the only alternate and Codex exhausts quota', async () => {
+    const changed = await renderHandoff({ ready: ['grok-build'], quotaLow: true })
+    await typeAndSend('Original goal')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: 'Partial progress', error: 'quota_exhausted',
+    }))
+    expect(changed).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('quota_exhausted')
+    await typeAndSend('请把当前任务转交给 Grok Build，继续修复测试')
+    expect(changed.mock.calls).toEqual([['grok-build']])
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0].prompt).toMatch(/原始目标：Original goal[\s\S]*Partial progress[\s\S]*当前请求 ---\n请把当前任务转交给 Grok Build，继续修复测试$/)
+  })
+
+  it('does not replay the failed task behind an explicit takeover when Codex exhausts quota', async () => {
+    const changed = await renderHandoff()
+    await typeAndSend('Inspect the failing build')
+    await typeAndSend('/handoff omp finish the investigation')
+    await typeAndSend('Write the report')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: 'Located failure', error: 'quota_exhausted',
+    }))
+    expect(changed.mock.calls).toEqual([['omp']])
+    expect(run.mock.calls[1][0].prompt).toMatch(/Inspect the failing build[\s\S]*Located failure[\s\S]*当前请求 ---\n\/handoff omp finish the investigation$/)
+    expect(steer).not.toHaveBeenCalledWith('job-omp-1', 'Inspect the failing build')
+    await act(async () => pending.get('job-omp-1')!.result.resolve({
+      id: 'job-omp-1', pluginId: 'omp', status: 'idle', text: 'Investigation done', resume: 'omp-session',
+    }))
+    expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'omp', resume: 'omp-session', prompt: 'Write the report' })
+    await act(async () => pending.get('job-omp-2')!.result.resolve({
+      id: 'job-omp-2', pluginId: 'omp', status: 'idle', text: 'Done',
+    }))
+    expect(run).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps the original goal in a manual takeover during a quota rejection before admission', async () => {
+    const changed = await renderHandoff({ fresh: true })
+    const admission = deferred<void>()
+    run.mockImplementationOnce(async () => {
+      await admission.promise
+      throw new Error('usage_limit_reached')
+    })
+    await typeAndSend('Find the regression')
+    await typeAndSend('/handoff omp fix it')
+    await act(async () => admission.resolve())
+    expect(changed.mock.calls).toEqual([['omp']])
+    expect(run.mock.calls[1][0].prompt).toContain('原始目标：Find the regression')
+    expect(steer).not.toHaveBeenCalled()
+    await act(async () => pending.get('job-omp-0')!.result.resolve({
+      id: 'job-omp-0', pluginId: 'omp', status: 'idle', text: 'Done',
+    }))
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  it('recovers the original goal from a restored handoff without displaying or nesting its wrapper', async () => {
+    await renderHandoff({ initialSession: {
+      id: 'restored', projectId: 'project-a', cwd: '/repo', pluginId: 'codex', role: 'bot',
+      title: 'Restored', updatedAt: '2026-12-08T00:00:00Z', resume: 'codex-existing',
+      messages: [
+        { role: 'user', text: '[AIO Bot handoff] 来源：pi\n> 原始目标：Repair login\n--- 当前请求 ---\n/handoff codex' },
+        { role: 'assistant', text: 'Found the stale cookie' },
+      ],
+    } })
+    await typeAndSend('/handoff omp fix the cookie')
+    expect(run).toHaveBeenCalledTimes(1)
+    const { prompt } = run.mock.calls[0][0]
+    expect(prompt).toMatch(/原始目标：Repair login[\s\S]*Found the stale cookie[\s\S]*当前请求 ---\n\/handoff omp fix the cookie$/)
+    expect(prompt.match(/\[AIO Bot handoff\]/g)).toHaveLength(1)
+    expect(container.textContent).not.toContain('[AIO Bot handoff]')
+  })
+
+  it('retries a first exhausted Codex request without a session binding and adopts the target identity', async () => {
+    const changed = await renderHandoff({ fresh: true, ready: ['grok-build', 'claude'] })
+    await typeAndSend('Retry this request')
+    expect(run.mock.calls[0][0].resume).toBeUndefined()
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: '', error: 'usage_limit_reached',
+      botConversationId: 'unbound-codex',
+    }))
+    expect(changed.mock.calls).toEqual([['claude']])
+    expect(run.mock.calls[1][0]).toMatchObject({
+      pluginId: 'claude', botHandoffFrom: 'codex', botConversationId: 'unbound-codex', prompt: expect.stringContaining('Retry this request'),
+    })
+    expect(run.mock.calls[1][0]).not.toHaveProperty('resume')
+    expect(run.mock.calls[1][0].prompt.match(/Retry this request/g)).toHaveLength(1)
+    expect(container.textContent?.match(/Retry this request/g)).toHaveLength(1)
+    expect(container.textContent).toContain('Codex quota is exhausted.')
+    await act(async () => pending.get('job-claude-1')!.result.resolve({
+      id: 'job-claude-1', pluginId: 'claude', status: 'failed', text: '', error: 'quota_exhausted',
+      botConversationId: 'new-claude',
+    }))
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(changed).toHaveBeenCalledTimes(1)
+    await typeAndSend('Next attempt')
+    expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'claude', botConversationId: 'new-claude', prompt: 'Next attempt' })
+  })
+
+  it('leaves generic 429s alone and retains a handoff request to an unavailable CLI as draft', async () => {
+    const changed = await renderHandoff({ ready: ['claude'] })
+    await typeAndSend('Original request')
+    await act(async () => pending.get('job-codex-0')!.result.resolve({
+      id: 'job-codex-0', pluginId: 'codex', status: 'failed', text: '', error: 'HTTP 429 Too Many Requests',
+    }))
+    await typeAndSend('/handoff omp continue the task')
+    expect(changed).not.toHaveBeenCalled()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')?.value).toBe('/handoff omp continue the task')
+    expect(container.textContent).toContain('Cannot hand off to OMP')
+    expect(container.textContent).toContain('HTTP 429 Too Many Requests')
+  })
+
+  it('hands off an input rejected at admission for an explicit Codex quota failure', async () => {
+    const changed = await renderHandoff()
+    run.mockRejectedValueOnce(new Error('You have hit your ChatGPT usage limit'))
+    await typeAndSend('Carry this request forward')
+    expect(changed.mock.calls).toEqual([['claude']])
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({
+      pluginId: 'claude', botHandoffFrom: 'codex', prompt: expect.stringContaining('Carry this request forward'),
+    })
+    expect(run.mock.calls[1][0].prompt.match(/Carry this request forward/g)).toHaveLength(1)
+    expect(container.textContent?.match(/Carry this request forward/g)).toHaveLength(1)
+  })
+
+  it('sends handoff-shaped text normally in an ordinary headless tab', async () => {
+    choice = 'codex'
+    role = 'ordinary'
+    await render()
+    await typeAndSend('/handoff omp')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', prompt: '/handoff omp' })
+    expect(run.mock.calls[0][0]).not.toHaveProperty('botHandoffFrom')
+  })
 
   it('restores each child generation once and ignores old-conversation reads after switching tabs', async () => {
     const row = { id: 'child-1', task: 'inspect', generation: 1, agent: 'pi', model: 'magpie/value',
@@ -715,6 +1109,156 @@ describe('HeadlessBotWorkspace', () => {
     expect(change?.textContent).toContain('Use a compatible fallback')
     await act(async () => active.result.resolve({ ...job, status: 'idle', text: 'Finished' }))
     expect(container.querySelectorAll('.headless-bot-dispatch')).toHaveLength(2)
+  })
+
+  const pagedSession: HeadlessSession = {
+    id: 'history', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+    updatedAt: '2026-12-08T00:00:00Z', resume: 'history', olderCursor: 'same',
+    messages: [{ role: 'user', text: 'old tail' }],
+  }
+  const refreshedSession: HeadlessSession = {
+    ...pagedSession, updatedAt: '2026-12-08T00:01:00Z',
+    messages: [{ role: 'user', text: 'new tail' }],
+  }
+  const renderHistory = (session: HeadlessSession) => render('project-a', '/repo', 'conversation-1', session)
+  const earlierButton = () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__message-content > button')!
+
+  it('refreshes paged history and reloads the page containing the reading anchor', async () => {
+    role = 'ordinary'
+    const readSession = vi.fn(async () => ({
+      ...pagedSession, olderCursor: undefined, messages: [{ role: 'user', text: 'reading here' }],
+    }))
+    Object.assign(window.prime!.headless!, { readSession })
+    await renderHistory(pagedSession)
+    await act(async () => earlierButton().click())
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    Object.defineProperty(transcript, 'scrollHeight', { value: 1000 })
+    Object.defineProperty(transcript.querySelector('.headless-bot-message')!, 'offsetHeight', { value: 100 })
+    transcript.scrollTop = 25
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    transcript.scrollTop = 0
+    await renderHistory(refreshedSession)
+    expect(container.textContent).toContain('new tail')
+    expect(container.textContent).not.toContain('old tail')
+    expect(container.textContent).toContain('reading here')
+    expect(readSession).toHaveBeenCalledTimes(2)
+    expect(transcript.scrollTop).toBe(25)
+  })
+
+  it.each(['success', 'failure'])('reuses the cursor immediately and ignores stale page %s', async (outcome) => {
+    const stale = deferred<HeadlessSession>()
+    const fresh = deferred<HeadlessSession>()
+    const oldRequest = stale.promise.then((page) => {
+      if (outcome === 'failure') throw new Error('obsolete page error')
+      return page
+    })
+    const readSession = vi.fn().mockReturnValueOnce(oldRequest).mockReturnValueOnce(fresh.promise)
+    Object.assign(window.prime!.headless!, { readSession })
+    await renderHistory(pagedSession)
+    await act(async () => earlierButton().click())
+    await renderHistory(refreshedSession)
+    expect(earlierButton().disabled).toBe(false)
+    await act(async () => earlierButton().click())
+    expect(readSession).toHaveBeenCalledTimes(2)
+    await act(async () => stale.resolve({ ...pagedSession, olderCursor: undefined }))
+    expect(earlierButton().disabled).toBe(true)
+    expect(container.textContent).not.toContain('obsolete page error')
+    expect(container.textContent).not.toContain('old tail')
+    await act(async () => fresh.resolve({
+      ...refreshedSession, olderCursor: undefined, messages: [{ role: 'user', text: 'fresh page' }],
+    }))
+    expect(container.textContent).toContain('fresh page')
+  })
+
+  it('keeps a local turn through paging and a later history refresh', async () => {
+    Object.assign(window.prime!.headless!, { readSession: async () => ({ ...pagedSession, olderCursor: undefined }) })
+    await renderHistory(pagedSession)
+    await typeAndSend('local input')
+    await act(async () => earlierButton().click())
+    await act(async () => pending.get('job-claude-0')!.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'local reply',
+    }))
+    await renderHistory(refreshedSession)
+    expect(container.textContent).toContain('local input')
+    expect(container.textContent).toContain('local reply')
+  })
+
+  it('accepts authoritative history once it contains the paged local turn, keeping the draft', async () => {
+    Object.assign(window.prime!.headless!, { readSession: async () => ({
+      ...pagedSession, olderCursor: undefined, messages: [{ role: 'user', text: 'earlier' }],
+    }) })
+    await renderHistory(pagedSession)
+    await typeAndSend('local input')
+    await act(async () => earlierButton().click())
+    const draft = await typeDraft('still composing')
+    const task = pending.get('job-claude-0')!
+    await act(async () => task.update?.({
+      id: 'job-claude-0', pluginId: 'claude', status: 'running', text: 'live output',
+    }))
+    await renderHistory({
+      ...pagedSession, updatedAt: '2026-12-08T00:00:30Z', messages: [{ role: 'user', text: 'local input' }],
+    })
+    expect(container.textContent).toContain('live output')
+    await act(async () => task.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'local reply',
+    }))
+    expect(container.textContent).toContain('local reply')
+    await renderHistory({
+      ...refreshedSession, messages: [
+        { role: 'user', text: 'local input' }, { role: 'assistant', text: 'local reply' },
+        ...refreshedSession.messages,
+      ],
+    })
+    expect(container.textContent).toContain('new tail')
+    expect(container.textContent?.match(/local input/g)).toHaveLength(1)
+    expect(container.textContent?.match(/local reply/g)).toHaveLength(1)
+    expect(draft.value).toBe('still composing')
+    expect(earlierButton().disabled).toBe(false)
+  })
+
+  it('ignores a shared hidden poll that returns running after the completion event', async () => {
+    const stale = deferred<HeadlessActiveTurn[]>()
+    const job: HeadlessJob = {
+      id: 'late', projectId: 'project-a', pluginId: 'claude', role: 'bot', botConversationId: 'conversation-1',
+      cwd: '/repo', status: 'running', text: 'stale output',
+    }
+    let emit: ((job: HeadlessJob) => void) | undefined
+    const active = vi.fn().mockReturnValueOnce(stale.promise).mockResolvedValue([])
+    Object.assign(window.prime!.headless!, {
+      active, onEvent: (listener: (job: HeadlessJob) => void) => { emit = listener; return () => { emit = undefined } },
+    })
+    await render('project-a', '/repo', 'conversation-1', undefined, false)
+    await act(async () => emit?.(job))
+    await act(async () => emit?.({ ...job, status: 'completed', text: 'final output' }))
+    expect(active).toHaveBeenCalledTimes(1)
+    await act(async () => stale.resolve([{
+      projectId: 'project-a', state: 'running', jobId: job.id, pluginId: 'claude', job,
+    }]))
+    await render()
+    expect(container.textContent).toContain('final output')
+    expect(container.textContent).not.toContain('stale output')
+    expect(container.querySelectorAll('.headless-bot-message.is-assistant')).toHaveLength(1)
+    expect(container.querySelector('[data-testid="headless-bot-cancel"]')).toBeNull()
+  })
+
+  it('shares hidden project polling and immediately queries a newly visible workspace', async () => {
+    vi.useFakeTimers()
+    const active = vi.fn(async (): Promise<HeadlessActiveTurn[]> => { throw new Error('retry') })
+    Object.assign(window.prime!.headless!, { active })
+    const tabs = async (visible: boolean) => act(async () => root.render(
+      <I18nProvider preference="en">
+        {['a', 'b', 'c'].map((id) => <HeadlessBotWorkspace key={id} tabId={id} projectId="project-a"
+          cwd="/repo" choice="claude" role={role} visible={visible && id === 'a'} botConversationId={id} />)}
+      </I18nProvider>,
+    ))
+    await tabs(false)
+    expect(active).toHaveBeenCalledTimes(1)
+    await act(async () => vi.advanceTimersByTimeAsync(2000))
+    expect(active).toHaveBeenCalledTimes(2)
+    await tabs(true)
+    expect(active).toHaveBeenCalledTimes(3)
+    await act(async () => vi.advanceTimersByTimeAsync(2000))
+    expect(active).toHaveBeenCalledTimes(5)
   })
 
   it('loads an earlier bounded history page through the desktop bridge', async () => {

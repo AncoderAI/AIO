@@ -1,3 +1,4 @@
+import { predictionRequestId, visibleAnswer, visiblePrompt } from '../../../src/lib/prediction-protocol'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, appendFile, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
@@ -62,6 +63,8 @@ interface ActiveTurn {
   cwd: string
   steer?: (text: string) => Promise<boolean>
   steerPending?: Promise<boolean>
+  pendingLength?: number
+  deferredSteers?: Map<StoredMessage, number>
 }
 
 interface PendingDelta {
@@ -80,7 +83,7 @@ interface PendingActivity {
 }
 
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
-export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot'; run?: CodingRunner; codexReasoningEffort?: string }
+export interface TrustedCodingOptions { onFinalAnswer?: (text: string, nativeId: string, model?: string) => void; environment?: NodeJS.ProcessEnv; role?: 'bot'; run?: CodingRunner; codexReasoningEffort?: string }
 export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
 function isProvider(value: unknown): value is CodingSessionProvider {
@@ -181,6 +184,87 @@ function storedSession(value: unknown): value is StoredSession {
       && (message.activities === undefined || (Array.isArray(message.activities)
         && message.activities.length <= MAX_CODING_ACTIVITIES
         && message.activities.every(isCodingActivity))))
+}
+
+// Only the last nonblank line can be a frame. Keep its raw text for final
+// reconciliation, but inspect each incoming character just once.
+class PredictionStream {
+  pending = ''
+  private readonly marker: string
+  private lineStart = 0
+  private lastContent = 0
+  private phase: 'marker' | 'payload' | 'null' | 'object' | 'closed' | 'ordinary' = 'marker'
+  private matched = 0
+  private depth = 0
+  private quoted = false
+  private escaped = false
+
+  constructor(private readonly id: string) {
+    this.marker = `[AIO prediction ${id}]`
+  }
+
+  push(delta: string): string {
+    const offset = this.pending.length
+    let release = 0
+    for (let i = 0; i < delta.length; i++) {
+      const char = delta[i]
+      const end = offset + i + 1
+      if (char === '\n') {
+        this.lineStart = end
+        this.phase = 'marker'
+        this.matched = 0
+        continue
+      }
+      const space = /\s/.test(char)
+      if (!space) {
+        // A new nonblank line makes any earlier candidate ordinary output.
+        if (this.lastContent <= this.lineStart) release = this.lastContent
+        this.lastContent = end
+      }
+      switch (this.phase) {
+        case 'marker':
+          if (char !== this.marker[this.matched++]) this.phase = 'ordinary'
+          else if (this.matched === this.marker.length) this.phase = 'payload'
+          break
+        case 'payload':
+          if (space) break
+          if (char === '{') {
+            this.phase = 'object'
+            this.depth = 1
+            this.quoted = this.escaped = false
+          } else if (char === 'n') {
+            this.phase = 'null'
+            this.matched = 1
+          } else this.phase = 'ordinary'
+          break
+        case 'null':
+          if (char !== 'null'[this.matched++]) this.phase = 'ordinary'
+          break
+        case 'object':
+          if (this.escaped) this.escaped = false
+          else if (this.quoted && char === '\\') this.escaped = true
+          else if (char === '"') this.quoted = !this.quoted
+          else if (!this.quoted && char === '{') this.depth++
+          else if (!this.quoted && char === '}' && --this.depth === 0) {
+            // Only a complete outer object can expose an unrecognized type.
+            const line = this.lineStart < offset
+              ? this.pending.slice(this.lineStart) + delta.slice(0, i + 1)
+              : delta.slice(this.lineStart - offset, i + 1)
+            const rest = delta.slice(i + 1)
+            this.phase = (/^[^\S\n]*(?:\n|$)/.test(rest) && visibleAnswer(line, true, this.id)) ? 'ordinary' : 'closed'
+          }
+          break
+      }
+      if (!space && this.phase === 'ordinary') release = end
+    }
+    this.pending += delta
+    if (!release) return ''
+    const visible = this.pending.slice(0, release)
+    this.pending = this.pending.slice(release)
+    this.lastContent -= release
+    this.lineStart = Math.max(0, this.lineStart - release)
+    return visible
+  }
 }
 
 export class CodingCliService {
@@ -421,15 +505,15 @@ export class CodingCliService {
     return sessions.flatMap((session, index) => allowed[index] ? [this.historySummary(projectId, session)] : [])
   }
 
-  async readHeadlessHistory(projectId: string, id: string, ownsCwd: (cwd: string) => Promise<boolean>, before?: string): Promise<HeadlessSession | null> {
+  async readHeadlessHistory(projectId: string, id: string, ownsCwd: (cwd: string) => Promise<boolean>, before?: string, compactLimit?: number): Promise<HeadlessSession | null> {
     await this.restore()
     const session = await this.findSession(id)
     if (!session || !await ownsCwd(session.cwd)) return null
-    await this.recoverMissingReplies(session)
-    return { ...this.historySummary(projectId, session), ...await this.historyPage(session, before, true) }
+    if (compactLimit === undefined) await this.recoverMissingReplies(session)
+    return { ...this.historySummary(projectId, session), ...await this.historyPage(session, before, true, compactLimit) }
   }
 
-  private async historyPage(session: StoredSession, before: string | undefined, headless: boolean) {
+  private async historyPage(session: StoredSession, before: string | undefined, headless: boolean, compactLimit?: number) {
     const segment = await this.historySegment(session, before)
     const parts = segment.localCursor?.match(/^(\d+)(:\d+)?$/)
     if (segment.localCursor !== undefined && !parts) throw new TypeError('Invalid history cursor')
@@ -441,10 +525,10 @@ export class CodingCliService {
     const messages: CodingSession['messages'] = []
     let start = end
     let imageBytes = 0
-    while (start > 0 && messages.length < 200 && imageBytes < 30 * 1024 * 1024) {
+    while (start > 0 && messages.length < (compactLimit ?? 200) && imageBytes < 30 * 1024 * 1024) {
       const source = segment.messages[--start]
       const { imageRefs, ...content } = source
-      const images = imageRefs?.length ? await this.readImages(imageRefs) : undefined
+      const images = compactLimit === undefined && imageRefs?.length ? await this.readImages(imageRefs) : undefined
       for (const image of images ?? []) imageBytes += image.data.length
       messages.unshift({
         ...content,
@@ -452,7 +536,7 @@ export class CodingCliService {
         ...(images?.length ? { images } : {}),
       })
     }
-    const page = paginateHeadlessMessages(messages, String(index - start) + (parts?.[2] ?? ''))
+    const page = paginateHeadlessMessages(messages, String(index - start) + (parts?.[2] ?? ''), compactLimit)
     const base = segment.cursorBase + start
     return {
       messages: page.messages,
@@ -515,7 +599,7 @@ export class CodingCliService {
     if (previous) this.trimMessages(previous, 2)
     const imageRefs = images?.length ? await this.storeImageAttachments(images) : undefined
     const userMessage: StoredMessage = {
-      role: 'user', text: prompt, timestamp: Date.now(),
+      role: 'user', text: visiblePrompt(prompt), timestamp: Date.now(),
       ...(imageRefs?.length ? { imageRefs } : {}),
     }
     if (images?.length) liveMessageImages.set(userMessage, images)
@@ -569,13 +653,20 @@ export class CodingCliService {
     this.trimMessages(session, 1)
     const answer = session.messages.at(-1)
     if (!answer || answer.role !== 'assistant') return false
-    const assistantOffset = answer.text.length
+    // Capture the stream boundary before awaiting acceptance. A possible prediction
+    // prefix may become ordinary text while the steer is in flight.
+    const boundary = answer.text.length + (active.pendingLength ?? 0)
     const request = active.steer(text).then((accepted) => {
       if (!accepted) return false
       this.flushDelta(sessionId)
       // Keep the active assistant object intact so arriving text deltas
       // continue to append to it after inserting the supplementary input.
-      session.messages.splice(session.messages.length - 1, 0, { role: 'user', text, assistantOffset })
+      const input: StoredMessage = { role: 'user', text: visiblePrompt(text), assistantOffset: Math.min(boundary, answer.text.length) }
+      if (boundary > answer.text.length) {
+        active.deferredSteers ??= new Map()
+        active.deferredSteers.set(input, boundary)
+      }
+      session.messages.splice(session.messages.length - 1, 0, input)
       this.scheduleCheckpoint()
       if (session.status === 'running') {
         session.revision += 1
@@ -648,6 +739,17 @@ export class CodingCliService {
     const answer = session.messages[session.messages.length - 1]
     const startedAt = session.messages[session.messages.length - 2].timestamp
     let answerBytes = Buffer.byteLength(answer.text)
+    const predictionId = predictionRequestId(prompt)
+    // Keep a possible final frame outside the session. Every checkpoint, including
+    // first output and shutdown, serializes the same visible text as live snapshots.
+    const prediction = predictionId ? new PredictionStream(predictionId) : undefined
+    const revealSteerOffsets = () => {
+      if (!turn?.deferredSteers) return
+      for (const [input, boundary] of turn.deferredSteers) {
+        input.assistantOffset = Math.min(boundary, answer.text.length)
+        if (boundary <= answer.text.length) turn.deferredSteers.delete(input)
+      }
+    }
     let isolatedPool: CodingHeadlessRunnerPool | undefined
     const rememberNativeId = (nativeId: string): boolean => {
       if (!nativeId || nativeId.length > 128 || (session.nativeId && session.nativeId !== nativeId)) {
@@ -683,11 +785,17 @@ export class CodingCliService {
           const offset = answer.text.length
           const deltaBytes = Buffer.byteLength(delta)
           if (answerBytes + deltaBytes > MAX_MESSAGE_BYTES) throw new Error('Assistant reply exceeds the 8 MiB message limit')
+          answerBytes += deltaBytes
+          if (prediction) {
+            delta = prediction.push(delta)
+            if (turn) turn.pendingLength = prediction.pending.length
+            if (!delta) return
+          }
           const firstOutput = !answer.text
           answer.text += delta
+          revealSteerOffsets()
           if (firstOutput) void this.persist().catch(() => this.scheduleCheckpoint())
           this.scheduleCheckpoint()
-          answerBytes += deltaBytes
           this.queueDelta(session, session.messages.length - 1, offset, delta)
         },
         onActivity: (update) => {
@@ -710,13 +818,16 @@ export class CodingCliService {
       if (receipt.text && Buffer.byteLength(receipt.text) > MAX_MESSAGE_BYTES) {
         throw new Error('Assistant reply exceeds the 8 MiB message limit')
       }
-      answer.text = receipt.text || answer.text
+      if (!signal.aborted) trusted?.onFinalAnswer?.(receipt.finalText ?? '', receipt.nativeId, receipt.actualModel)
+      answer.text = visibleAnswer(receipt.text || answer.text + (prediction?.pending ?? ''), signal.aborted, predictionId)
       session.status = signal.aborted ? 'cancelled' : 'idle'
     } catch (error) {
+      answer.text = visibleAnswer(answer.text + (prediction?.pending ?? ''), true, predictionId)
       session.status = signal.aborted ? 'cancelled' : 'failed'
       if (!signal.aborted) session.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
     } finally {
       await turn?.steerPending?.catch(() => false)
+      revealSteerOffsets()
       await isolatedPool?.close().catch(() => undefined)
       this.flushDelta(session.id)
       this.flushActivity(session.id)

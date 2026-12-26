@@ -1,4 +1,4 @@
-import { Bot, Boxes, ChevronRight, Info, LockKeyhole, Settings2, Sun, Terminal } from 'lucide-react'
+import { Bot, Boxes, ChevronRight, Info, LockKeyhole, MessagesSquare, Settings2, Sun, Terminal } from 'lucide-react'
 import { useEffect, useState, type ComponentType, type ReactNode } from 'react'
 import { errorMessage } from '@/lib/errors'
 import { useI18n, type MessageKey } from '@/lib/i18n'
@@ -10,6 +10,7 @@ import { AgentSettings } from './settings/AgentSettings'
 import { AppearanceSettings } from './settings/AppearanceSettings'
 import { BrowserSettings } from './settings/BrowserSettings'
 import type { SettingsSection, SettingsUpdate } from './settings/contracts'
+import { FeishuSettings } from './settings/FeishuSettings'
 import { GeneralSettings } from './settings/GeneralSettings'
 import { GrokBuildProviderSettings } from './settings/GrokBuildProviderSettings'
 import { HeadlessDispatchPreferences } from './settings/HeadlessDispatchPreferences'
@@ -24,6 +25,7 @@ const sections: Array<{ id: SettingsSection; label: MessageKey; icon: ComponentT
   { id: 'providers', label: 'settings.providers', icon: Boxes },
   { id: 'browser', label: 'settings.browser', icon: BrowserGlobe },
   { id: 'terminal', label: 'settings.terminal', icon: Terminal },
+  { id: 'feishu', label: 'settings.feishu', icon: MessagesSquare },
   { id: 'privacy', label: 'settings.privacy', icon: LockKeyhole },
   { id: 'about', label: 'settings.about', icon: Info },
 ]
@@ -86,6 +88,7 @@ export function SettingsPage({ cliSettings, showOmpSettings = true, settings, me
       </>
       case 'browser': return <BrowserSettings settings={settings} onUpdate={onUpdate} onRequestReset={() => { setResetError(''); setConfirmReset(true) }} />
       case 'terminal': return <TerminalSettings settings={settings} onUpdate={onUpdate} platform={platform} />
+      case 'feishu': return <FeishuSettings />
       case 'privacy': return <PrivacySettings settings={settings} onUpdate={onUpdate} />
       case 'about': return <AboutSettings meta={meta} onOpenDocs={onOpenDocs} onDiagnosticsSummary={onDiagnosticsSummary} onExportDiagnostics={onExportDiagnostics} onRevealDiagnostics={onRevealDiagnostics} />
     }
@@ -94,7 +97,7 @@ export function SettingsPage({ cliSettings, showOmpSettings = true, settings, me
   return (
     <div className="settings-page">
       <nav className="settings-nav" aria-label={t('settings.sections')}>
-        {sections.filter((item) => showOmpSettings || hasGrokBuild || item.id !== 'providers').map((item) => {
+        {sections.filter((item) => item.id === 'feishu' ? Boolean(window.prime?.feishu) : showOmpSettings || hasGrokBuild || item.id !== 'providers').map((item) => {
           const Icon = item.icon
           return (
             <button type="button" key={item.id} className={section === item.id ? 'is-active' : ''} onClick={() => setSection(item.id)}>

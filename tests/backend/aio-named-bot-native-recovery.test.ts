@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { reconcileNamedBotNativeHistory } from '../../research/tauri-spike/named-bot-native-recovery'
+import { reconcileNamedBotNativeHistory, supportsNamedBotNativeHistory } from '../../research/tauri-spike/named-bot-native-recovery'
 
 const directories: string[] = []
 afterEach(async () => {
@@ -11,6 +11,12 @@ afterEach(async () => {
 const session = '13579abc-0000-4000-8000-0123456789ab'
 const startedAt = '2026-12-08T09:00:00Z'
 const prompt = 'Inspect the data\n[AIO task turn 2468abcd-0000-4000-8000-0123456789ab]'
+
+it('limits automatic history reconciliation to verified providers', () => {
+  const agents = ['omp', 'pi', 'codex', 'claude', 'grok-build'] as const
+  expect(agents.filter(supportsNamedBotNativeHistory)).toEqual(['omp', 'pi'])
+})
+
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'aio-native-recovery-'))
   directories.push(root)

@@ -84,3 +84,18 @@
 @keyframes modal-in { from { opacity: 0; transform: translateY(5px) scale(.99); } }
 @keyframes palette-in { from { opacity: 0; transform: translateY(-5px) scale(.995); } }
 .reduce-motion *, .reduce-motion *::before, .reduce-motion *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
+
+.modal-backdrop.modal-backdrop--page { left: var(--sidebar-rail-width); padding: 0; background: var(--canvas); backdrop-filter: none; }
+.modal-backdrop--page > .modal {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--canvas);
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
+}
+.modal-backdrop--page .modal__header { flex: 0 0 52px; }
+.modal-backdrop--page .modal__body { flex: 1; min-height: 0; overflow: auto; padding: 0; color: var(--text); }

@@ -36,6 +36,8 @@ describe('SkillsPage', () => {
       onRefresh={props.onRefresh ?? (async () => undefined)}
       onReveal={props.onReveal ?? (() => undefined)}
       onReadDocument={props.onReadDocument ?? (async () => ({ frontmatter: {}, body: '', truncated: false, baseDir: '', files: [] }))}
+      onImportSkills={props.onImportSkills}
+      onSetSkillEnabled={props.onSetSkillEnabled}
     /></I18nProvider>)
   })
 
@@ -127,7 +129,7 @@ describe('SkillsPage', () => {
     })
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('.skill-row')!.click()
+      container.querySelector<HTMLButtonElement>('.skill-row__open')!.click()
     })
 
     expect(onReadDocument).toHaveBeenCalledWith('/home/user/.omp/skills/reviewer/SKILL.md')
@@ -149,8 +151,69 @@ describe('SkillsPage', () => {
       onReadDocument,
     })
 
-    await act(async () => { container.querySelector<HTMLButtonElement>('.skill-row')!.click() })
+    await act(async () => { container.querySelector<HTMLButtonElement>('.skill-row__open')!.click() })
 
     expect(document.body.textContent).toContain('permission denied')
+  })
+
+  it('shows installed and disabled counts and enables a skill in one click', async () => {
+    const onSetSkillEnabled = vi.fn(async () => undefined)
+    const onRefresh = vi.fn(async () => undefined)
+    await render({ skills: [skill({ id: 'off', name: 'Review', enabled: false, path: '/skills/Review/SKILL.md' })], onSetSkillEnabled, onRefresh })
+    expect(container.textContent).toContain('1 installed · 1 disabled')
+    expect(container.textContent).toContain('Disabled')
+    await act(async () => container.querySelector<HTMLButtonElement>('.skill-row__toggle')!.click())
+    expect(onSetSkillEnabled).toHaveBeenCalledWith('/skills/Review/SKILL.md', true)
+    expect(onRefresh).toHaveBeenCalledOnce()
+  })
+
+  it('imports Markdown files as base64 and shows the result', async () => {
+    const onImportSkills = vi.fn(async () => ({ installed: ['Review'], skipped: ['Existing'] }))
+    const onRefresh = vi.fn(async () => undefined)
+    await render({ onImportSkills, onRefresh })
+    const input = container.querySelector<HTMLInputElement>('input[accept=".md,text/markdown"]')!
+    const bytes = new TextEncoder().encode('# Review')
+    const file = new File([bytes], 'SKILL.md', { type: 'text/markdown' })
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.buffer })
+    Object.defineProperty(input, 'files', { configurable: true, value: [file] })
+    await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
+    expect(onImportSkills).toHaveBeenCalledWith({ files: [{ path: 'SKILL.md', data: btoa('# Review') }] })
+    expect(onRefresh).toHaveBeenCalledOnce()
+    expect(container.textContent).toContain('1 installed · 1 skipped')
+    expect(container.textContent).toContain('Existing')
+  })
+
+  it('preserves folder relative paths and rejects selections above 12 MiB', async () => {
+    const onImportSkills = vi.fn(async () => ({ installed: [], skipped: [] }))
+    await render({ onImportSkills })
+    const folder = container.querySelector<HTMLInputElement>('input[webkitdirectory]')!
+    const bytes = new TextEncoder().encode('skill')
+    const file = new File([bytes], 'SKILL.md')
+    Object.defineProperty(file, 'webkitRelativePath', { value: 'Review/SKILL.md' })
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.buffer })
+    Object.defineProperty(folder, 'files', { configurable: true, value: [file] })
+    await act(async () => folder.dispatchEvent(new Event('change', { bubbles: true })))
+    expect(onImportSkills).toHaveBeenCalledWith({ files: [{ path: 'Review/SKILL.md', data: btoa('skill') }] })
+
+    const oversized = new File([], 'huge.md')
+    Object.defineProperty(oversized, 'size', { value: 12 * 1024 * 1024 + 1 })
+    Object.defineProperty(folder, 'files', { configurable: true, value: [oversized] })
+    await act(async () => folder.dispatchEvent(new Event('change', { bubbles: true })))
+    expect(onImportSkills).toHaveBeenCalledOnce()
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('12 MiB')
+  })
+
+  it('passes a batch ZIP to the import bridge as one base64 file', async () => {
+    const onImportSkills = vi.fn(async () => ({ installed: ['A', 'B'], skipped: [] }))
+    await render({ onImportSkills }, 'zh-CN')
+    const input = container.querySelector<HTMLInputElement>('input[accept=".zip,application/zip"]')!
+    const bytes = new Uint8Array([80, 75, 3, 4])
+    const file = new File([bytes], 'skills.zip')
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => bytes.buffer })
+    Object.defineProperty(input, 'files', { configurable: true, value: [file] })
+    await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
+    expect(onImportSkills).toHaveBeenCalledWith({ files: [{ path: 'skills.zip', data: 'UEsDBA==' }] })
+    expect(container.textContent).toContain('已安装 2 个')
+    expect(container.textContent).toContain('ZIP 压缩包')
   })
 })
