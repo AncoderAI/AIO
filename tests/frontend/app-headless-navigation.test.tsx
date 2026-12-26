@@ -5,8 +5,6 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import App from '../../src/App'
 import { DEFAULT_SETTINGS, SAMPLE_PROJECTS } from '../../src/lib/data'
-
-
 import type { HeadlessSessionSummary } from '../../src/types/api'
 import type { Prediction } from '../../src/lib/prediction'
 
@@ -19,7 +17,8 @@ vi.mock('../../src/components/Sidebar', async (original) => ({
     return null
   },
 }))
-vi.mock('../../src/components/HeadlessBotWorkspace', () => ({
+vi.mock('../../src/components/HeadlessBotWorkspace', async (original) => ({
+  ...await original<typeof import('../../src/components/HeadlessBotWorkspace')>(),
   HeadlessBotWorkspace: ({ onPredictionAction }: { onPredictionAction?: typeof predict }) => {
     if (onPredictionAction) predict = onPredictionAction
     return null

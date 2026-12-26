@@ -2,7 +2,7 @@ import { ArrowLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, 
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import type { Prediction } from '@/lib/prediction'
-import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
+import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle, usePredictionHistoryScope } from './HeadlessBotWorkspace'
 import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from './HeadlessWorkspaceOverview'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { errorMessage, isWorktreeBaseUnavailable } from '@/lib/errors'
@@ -1076,10 +1076,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     if (delay) hoverTimer.current = window.setTimeout(load, delay)
     else load()
   }
-  const activeHistoryId = selectedTab && historyId(selectedTab)
-  const predictionScope = JSON.stringify([panelScope, panelId, selectedTab?.projectId, selectedTab?.cwd,
-    selectedTab?.provider, selectedTab?.botConversationId, activeHistoryId])
+  const predictionScope = usePredictionHistoryScope(
+    JSON.stringify([panelScope, panelId, selectedTab?.projectId, selectedTab?.cwd, selectedTab?.provider, selectedTab?.botConversationId]),
+    selectedTab?.initialSession, selectedTab?.resume, selectedTab?.botConversationId,
+  )
   useLayoutEffect(() => { onPredictionScopeChange?.(predictionScope) }, [onPredictionScopeChange, predictionScope])
+  const activeHistoryId = selectedTab && historyId(selectedTab)
   useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
   useLayoutEffect(() => {
     onActiveProjectBotChange?.(projectBotFocused ? projectId : undefined)

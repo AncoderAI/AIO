@@ -444,6 +444,24 @@ function BotTaskResults({ projectId, cwd, conversationId, empty }: {
   </>
 }
 
+// A live turn can acquire its first history row after its prediction has arrived.
+export function usePredictionHistoryScope(base: string, session?: HeadlessSession, resume?: string, conversation?: string) {
+  const id = session?.id
+  const [previous, setPrevious] = useState({ base, id, resume, conversation, revision: 0 })
+  let revision = previous.revision
+  if (previous.base !== base || previous.id !== id) {
+    const firstHistory = previous.base === base && !previous.id && session
+      && (session.botConversationId
+        ? session.botConversationId === previous.conversation
+        : previous.resume && session.resume === previous.resume)
+    if (!firstHistory) revision++
+  }
+  if (previous.base !== base || previous.id !== id || previous.resume !== resume || previous.conversation !== conversation) {
+    setPrevious({ base, id, resume, conversation, revision })
+  }
+  return JSON.stringify([base, revision])
+}
+
 export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId?: string
   readOnly?: boolean
@@ -735,23 +753,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   // failure must not lock every composer. Sending stays gated below, and the
   // queue dispatches as soon as the provider becomes available again.
   const canCompose = Boolean(!readOnly && key && !preparationError && canContinue)
-  const predictionScope = JSON.stringify([key, projectId, cwd, worktreeId, choice, role, model, codexReasoningEffort, initialSession?.id])
-  const issuedPrediction = useRef<{ id: string; scope: string; verifiedJob?: string } | undefined>(undefined)
-  useLayoutEffect(() => {
-    if (issuedPrediction.current?.scope !== predictionScope) issuedPrediction.current = undefined
-  }, [predictionScope])
-  const prediction = usePrediction({
-    ref: draftRef, scope: predictionScope,
-    blocked: !visible || !canCompose || !available || Boolean(editing || scope?.images?.length),
-    inputJob: !busy && scope?.job?.inputPredictionAvailable && issuedPrediction.current?.scope === predictionScope
-      && issuedPrediction.current.id === scope.job.predictionId && issuedPrediction.current.verifiedJob === scope.job.id
-      ? scope.job.id : undefined,
-    value: scope?.draft ?? '', action: onPredictionAction,
-    update: (draft) => {
-      onDraftContentChange?.(Boolean(draft.trim()))
-      if (key) patch(key, (current) => ({ ...current, draft }))
-    },
-  })
   const canSend = Boolean(canCompose && available && window.prime?.headless?.run)
   const canDispatch = Boolean(canSend && !preparing && projectId && cwd && !needsHandoffAuthorization)
   const canSubmit = canCompose && (hasDraft || Boolean(!busy && scope?.queuePaused && queuedCount))
@@ -765,6 +766,27 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       selectedSkills: current.selectedSkills?.some((item) => item.path === skill.path) ? current.selectedSkills : [...(current.selectedSkills ?? []), skill] }))
     onDraftContentChange?.(true)
   } })
+
+  const predictionScope = usePredictionHistoryScope(
+    JSON.stringify([key, projectId, cwd, worktreeId, choice, role, model, codexReasoningEffort, botConversationId]),
+    initialSession, persistedResume, conversationId,
+  )
+  const issuedPrediction = useRef<{ id: string; scope: string; verifiedJob?: string } | undefined>(undefined)
+  useLayoutEffect(() => {
+    if (issuedPrediction.current?.scope !== predictionScope) issuedPrediction.current = undefined
+  }, [predictionScope])
+  const prediction = usePrediction({
+    ref: draftRef, scope: predictionScope,
+    blocked: skillPicker.open || !visible || !canCompose || !available || Boolean(editing || scope?.images?.length),
+    inputJob: !busy && scope?.job?.inputPredictionAvailable && issuedPrediction.current?.scope === predictionScope
+      && issuedPrediction.current.id === scope.job.predictionId && issuedPrediction.current.verifiedJob === scope.job.id
+      ? scope.job.id : undefined,
+    value: scope?.draft ?? '', action: onPredictionAction,
+    update: (draft) => {
+      onDraftContentChange?.(Boolean(draft.trim()))
+      if (key) patch(key, (current) => ({ ...current, draft }))
+    },
+  })
 
   const requestManualHandoff = (
     target: HeadlessProvider,

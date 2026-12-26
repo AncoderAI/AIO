@@ -1,6 +1,6 @@
-import { predictionRequestId, visibleParts } from '../../../src/lib/prediction-protocol'
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
+import { predictionRequestId, visibleParts } from '../../../src/lib/prediction-protocol'
 import type { MessagePart, TranscriptMessage } from '../../../src/types/api'
 import { SESSION_FILE_RECORD_LIMIT_BYTES } from '../jsonl-limits'
 import { strictJsonLines } from '../jsonl'
@@ -82,6 +82,16 @@ export function textFromContent(content: unknown, max = MAX_PART_TEXT_CHARS): st
     if (text.length > max) return boundedString(text, max)
   }
   return text
+}
+
+// Steering adds plain user records to an unfinished request, including after tool calls.
+export function nextPredictionId(current: string | undefined, message: JsonRecord, raw?: string): string | undefined {
+  if (message.role === 'user') return predictionRequestId(raw ?? textFromContent(message.content, 4_096)) ?? current
+  if (!current || message.role !== 'assistant') return current
+  if (message.stopReason === 'toolUse' || message.stopReason === 'tool_use') return current
+  if (!message.stopReason && Array.isArray(message.content) && message.content.some((part) =>
+    isRecord(part) && (part.type === 'toolCall' || part.type === 'tool_call'))) return current
+  return undefined
 }
 
 export function compactText(value: string, max = 160): string {
@@ -432,7 +442,8 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
     const timestamp = typeof rawTimestamp === 'string' ? boundedString(rawTimestamp, 128) : rawTimestamp
     const completedAt = entryTimestamp ?? timestamp
     const parts = partsFromMessage(message)
-    if (role === 'user') predictionId = predictionRequestId(textFromContent(message.content, 4096))
+    const requestId = predictionId
+    predictionId = nextPredictionId(predictionId, message)
     if (role === 'tool' && activeAssistant) {
       const toolCallId = typeof message.toolCallId === 'string' ? boundedString(message.toolCallId, 1_024) : undefined
       const callIndex = toolCallId !== undefined ? toolCallIndexById.get(toolCallId) ?? -1 : -1
@@ -454,7 +465,7 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
         beginAssistantTurn()
         registerToolCalls(0, parts)
         activeAssistant = { id: safeId, role, timestamp, startedAt: timestamp, completedAt, parts }
-        if (predictionId) requests.set(activeAssistant, predictionId)
+        if (requestId) requests.set(activeAssistant, requestId)
         transcript.push(activeAssistant)
       }
       continue

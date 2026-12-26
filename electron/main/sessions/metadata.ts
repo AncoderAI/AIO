@@ -1,12 +1,12 @@
-import { predictionRequestId, visibleAnswer, visiblePrompt } from '../../../src/lib/prediction-protocol'
 import { createReadStream, type Stats } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { basename } from 'node:path'
 import type { Readable } from 'node:stream'
+import { visibleAnswer, visiblePrompt } from '../../../src/lib/prediction-protocol'
 import type { SessionRecord, SessionStatus } from '../../../src/types/api'
 import { SESSION_FILE_RECORD_LIMIT_BYTES } from '../jsonl-limits'
 import { isRecord } from '../validation'
-import { compactText, textFromContent, validTimestamp } from './transcript'
+import { compactText, nextPredictionId, textFromContent, validTimestamp } from './transcript'
 
 export type JsonRecord = Record<string, unknown>
 
@@ -117,8 +117,8 @@ export function ingestMessageActivity(state: MessageActivityAccumulator, record:
   const id = message.role === 'assistant' ? state.predictionId : undefined
   const raw = textFromContent(message.content, 4_096)
   const text = message.role === 'user' ? visiblePrompt(raw) : visibleAnswer(raw, false, id)
+  state.predictionId = nextPredictionId(state.predictionId, message, raw)
   if (message.role === 'user') {
-    state.predictionId = predictionRequestId(raw)
     if (text) state.lastUserInput = text
     if (!state.firstUser && text) state.firstUser = text
     state.lastUserMessageAt = validTimestamp(message.timestamp, validTimestamp(record.timestamp, state.lastUserMessageAt ?? state.createdAt))
