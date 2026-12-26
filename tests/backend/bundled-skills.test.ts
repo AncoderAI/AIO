@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { discoverBundledSkills, readSkillDocument } from '../../electron/main/plugins/catalog'
@@ -120,11 +120,17 @@ describe('bundled skill pack', () => {
     expect([...new Set(dangling)]).toEqual([])
   })
 
+  it('limits worktree cleanup to individual verified paths', () => {
+    const guide = readFileSync(join(skillsRoot, 'poteto-mode', 'playbooks', 'worktree-cleanup.md'), 'utf8')
+    expect(guide).toContain('git worktree remove -- <path>')
+    expect(guide).not.toMatch(/git worktree (?:prune|remove (?:--force|-f)\b)|rm -rf/)
+  })
+
   it('resolves every playbook and reference link to a file that exists', () => {
     const missing: string[] = []
     for (const path of listFilesRecursive(skillsRoot)) {
       if (!path.endsWith('.md')) continue
-      const skillDir = join(skillsRoot, path.slice(skillsRoot.length + 1).split('/')[0])
+      const skillDir = join(skillsRoot, path.slice(skillsRoot.length + 1).split(sep)[0])
       const body = readFileSync(path, 'utf8')
       for (const match of body.matchAll(/`?(playbooks|references)\/([a-zA-Z0-9_.-]+\.md)`?/g)) {
         if (!existsSync(join(skillDir, match[1], match[2]))) missing.push(`${path.slice(skillsRoot.length + 1)} -> ${match[1]}/${match[2]}`)
