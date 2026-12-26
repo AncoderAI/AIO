@@ -809,7 +809,7 @@ async function assertOrdinaryResume(context: ServiceContext, provider: HeadlessP
 const enumSettings: Partial<Record<keyof AppSettings, readonly unknown[]>> = {
   theme: ['system', 'light', 'dark'], locale: ['system', 'en', 'zh-CN'],
   interfaceFontScale: [105, 110, 115], defaultInspectorTab: ['summary', 'changes', 'files', 'browser'],
-  messageEnterAction: ['send', 'queue'], activeHarness: ['omp'],
+  messageEnterAction: ['queue', 'steer'], activeHarness: ['omp'],
   ompApprovalMode: ['inherit', 'always-ask', 'write', 'yolo'],
 }
 
