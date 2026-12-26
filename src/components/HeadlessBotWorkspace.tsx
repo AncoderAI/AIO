@@ -1,3 +1,5 @@
+import { usePrediction } from '@/hooks/usePrediction'
+import type { Prediction } from '@/lib/prediction'
 import { interleaveSteeredInputs } from '../lib/steered-inputs'
 import { Square, Send, X } from 'lucide-react'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
@@ -439,6 +441,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   onRunningChange?(running: boolean, route?: string): void
   onDraftContentChange?(hasContent: boolean): void
   onMessageAccepted?(text: string): void
+  onPredictionAction?(action: Prediction): Promise<boolean> | undefined
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
 }>(function HeadlessBotWorkspace({
   tabId,
@@ -471,6 +474,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   onRunningChange,
   onDraftContentChange,
   onMessageAccepted,
+  onPredictionAction,
   onOpenFileLink,
 }, forwardedRef) {
   const { locale, t } = useI18n()
@@ -635,6 +639,23 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   // failure must not lock every composer. Sending stays gated below, and the
   // queue dispatches as soon as the provider becomes available again.
   const canCompose = Boolean(!readOnly && key && !preparationError && canContinue)
+  const predictionScope = JSON.stringify([key, projectId, cwd, worktreeId, choice, role, model, codexReasoningEffort, initialSession?.id])
+  const issuedPrediction = useRef<{ id: string; scope: string; verifiedJob?: string } | undefined>(undefined)
+  useLayoutEffect(() => {
+    if (issuedPrediction.current?.scope !== predictionScope) issuedPrediction.current = undefined
+  }, [predictionScope])
+  const prediction = usePrediction({
+    ref: draftRef, scope: predictionScope,
+    blocked: !visible || !canCompose || !available || Boolean(editing || scope?.images?.length),
+    inputJob: !busy && scope?.job?.inputPredictionAvailable && issuedPrediction.current?.scope === predictionScope
+      && issuedPrediction.current.id === scope.job.predictionId && issuedPrediction.current.verifiedJob === scope.job.id
+      ? scope.job.id : undefined,
+    value: scope?.draft ?? '', action: onPredictionAction,
+    update: (draft) => {
+      onDraftContentChange?.(Boolean(draft.trim()))
+      if (key) patch(key, (current) => ({ ...current, draft }))
+    },
+  })
   const canSend = Boolean(canCompose && available && window.prime?.headless?.run)
   const canDispatch = Boolean(canSend && !preparing && projectId && cwd)
   const canSubmit = canCompose && (hasDraft || Boolean(!busy && scope?.queuePaused && queuedCount))
@@ -1130,6 +1151,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   })
 
   const submit = (event: FormEvent) => {
+    prediction.cancel()
     event.preventDefault()
     if (!key || !canSubmit) return
     // Sending always returns to the live edge so the new input is visible even
@@ -1233,9 +1255,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       startingTasks.current.set(key, controller)
       if (pendingCancels.current.has(key)) controller.abort()
       let task: HeadlessTask
+      let request: typeof issuedPrediction.current
       for (;;) {
         try {
-          task = await run(options, onUpdate, controller.signal)
+          const predictionId = prediction.begin()
+          request = predictionId ? { id: predictionId, scope: predictionScope } : undefined
+          issuedPrediction.current = request
+          task = await run(predictionId ? { ...options, predictionId } : options, onUpdate, controller.signal)
           break
         } catch (error) {
           if (controller.signal.aborted) {
@@ -1313,6 +1339,19 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
       const final = await task.result
       const succeeded = final.status === 'completed' || final.status === 'idle'
+      if (request && issuedPrediction.current === request) {
+        if (succeeded && task.id && final.id === task.id && final.pluginId === choice && final.projectId === projectId
+          && final.cwd && sameCwd(final.cwd, cwd) && final.predictionId === request.id
+          && (!final.role || final.role === role)
+          && (!final.botConversationId || final.botConversationId === conversationId
+            || (conversationId && final.requestedBotConversationId === conversationId))
+          && !pendingCancels.current.has(key)) {
+          if (final.inputPredictionAvailable) request.verifiedJob = final.id
+          prediction.finish(request.id, final.prediction)
+        } else {
+          issuedPrediction.current = undefined
+        }
+      }
       // A successful turn owns both the inbox inputs the model reported as
       // handled and the inputs accepted by the provider's native steering
       // channel. A failed turn leaves every queued input for the next turn.
@@ -1429,6 +1468,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       // Prefer the provider's native steering channel (OMP RPC, Claude
       // stream-json, Codex turn/steer). Providers without one report false and
       // fall back to the durable inbox/next-turn protocol.
+      // A native steer continues this job. Reuse its request instead of
+      // appending another hidden instruction or modifying the queued text.
+      if (scope?.job?.predictionId && issuedPrediction.current?.scope === predictionScope
+        && issuedPrediction.current.id === scope.job.predictionId) prediction.begin(scope.job.predictionId)
       void headless.steer(runningInputJobId, message.text).then((steered) => {
         offers.steering.delete(id)
         if (!mounted.current || inputOffers.current?.jobId !== runningInputJobId) return
@@ -1468,6 +1511,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }
 
   const cancel = useStableCallback(async (pausePending = true): Promise<boolean> => {
+    prediction.cancel()
+    issuedPrediction.current = undefined
     if (readOnly || !key) return false
     const task = tasks.current.get(key)
     if (pausePending && role !== 'bot' && (task || inFlight.current.has(key))) patch(key, (current) => ({ ...current, queuePaused: true }))
@@ -1860,6 +1905,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         </form> : null}
       </article>
       })}
+      {prediction.info}
       </div>
       {showLatestMessages ? <button type="button" className="headless-bot-workspace__latest" onClick={() => {
         followMessages.current = true
@@ -1899,6 +1945,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         if (key) patch(key, (current) => ({ ...current, queuePaused: false }))
       }}>{locale === 'zh-CN' ? '继续发送' : 'Resume queue'}</button>
     </div> : null}
+    {!readOnly && prediction.card}
     {readOnly ? <div className="headless-bot-workspace__hint">
       {t('headlessBot.readOnlyWorktreeHistory')}
       {scope?.error && <p className="headless-bot-workspace__error" role="alert">{scope.error}</p>}
@@ -1931,6 +1978,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         }} />)}
       </div> : null}
       <textarea
+        {...prediction.handlers}
         ref={draftRef}
         onPaste={pasteImages}
         onMouseDown={preserveSelectionForRightClickPaste}
@@ -1949,14 +1997,16 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           skillPicker.update(draft, event.target.selectionStart, composing.current || (event.nativeEvent as InputEvent).isComposing)
         }}
         onClick={(event) => skillPicker.update(scope?.draft ?? '', event.currentTarget.selectionStart)}
-        onCompositionStart={() => { composing.current = true; skillPicker.update(scope?.draft ?? '', draftRef.current?.selectionStart ?? 0, true) }}
+        onCompositionStart={() => { prediction.handlers.onCompositionStart(); composing.current = true; skillPicker.update(scope?.draft ?? '', draftRef.current?.selectionStart ?? 0, true) }}
         onCompositionEnd={(event) => {
+          prediction.handlers.onCompositionEnd()
           composing.current = false
           skillPicker.update(event.currentTarget.value, event.currentTarget.selectionStart)
           onDraftContentChange?.(Boolean(event.currentTarget.value.trim() || scope?.selectedSkills?.length || scope?.images?.length))
         }}
-        onKeyDown={onKeyDown}
+        onKeyDown={(event) => { if (skillPicker.open || !prediction.onKeyDown(event)) onKeyDown(event) }}
       />
+      {prediction.ghost}
       <footer>
         <div>{botPicker}</div>
         {busy && !hasDraft ? <IconButton label={t('headlessBot.stop')} className="headless-bot-workspace__stop" data-testid="headless-bot-cancel" onClick={() => void cancel(role !== 'bot')}><Square size={14} /></IconButton>

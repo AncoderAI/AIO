@@ -1,3 +1,4 @@
+import { predictionRequestId, visibleParts } from '../prediction-protocol'
 import type { MessagePart, QueuedPrompt, TranscriptMessage } from '@/types/api'
 import { EMPTY_TURN_FALLBACK, RETRY_EXHAUSTED_FALLBACK } from '@/lib/transcript-fallbacks'
 import { applyCompactionEvent, isCompactionEvent } from './compaction'
@@ -38,6 +39,18 @@ function effectiveToolId(id: string | undefined, name: string): string {
 
 const LOCAL_STEER_PICKUP = Symbol('gooeypi-steer-pickup')
 const LOCAL_STEER_ACCEPTED = Symbol('gooeypi-steer-accepted')
+const REQUEST_ID = Symbol('prediction-request')
+type LiveMessage = TranscriptMessage & { [REQUEST_ID]?: string }
+
+export function visibleAssistantParts(message: LiveMessage) {
+  return visibleParts(message.parts, 'assistant', message.streaming, message[REQUEST_ID])
+}
+
+function userRequestId(content: unknown) {
+  if (typeof content === 'string') return predictionRequestId(content)
+  if (!Array.isArray(content)) return
+  return predictionRequestId(content.flatMap((part) => part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join(''))
+}
 
 /** Renderer-only event: fixes an admitted steer in history at response time. */
 export function createSteerAcceptedEvent(prompt: QueuedPrompt): Record<string, unknown> {
@@ -163,8 +176,16 @@ export function replayPrimeEvents(
       const message = draftMessage(index)
       message.streaming = false
       message.completedAt = completedAt
-      const parts = partDrafts.get(index)
-      if (addFallback && (parts?.length ?? message.parts.length) === 0) {
+      const draft = partDrafts.get(index)
+      if (draft) {
+        message.parts = materializeParts(draft)
+        partDrafts.delete(index)
+      }
+      if (message.role === 'assistant') {
+        message.parts = visibleAssistantParts(message)
+        delete (message as LiveMessage)[REQUEST_ID]
+      }
+      if (addFallback && !message.parts.length) {
         appendNode(draftParts(index), withPartId({ type: 'text', text: lastRetryError ?? EMPTY_TURN_FALLBACK }))
       }
     }
@@ -202,11 +223,14 @@ export function replayPrimeEvents(
     if (draft.head?.part.type === 'text' && draft.head.part.text === EMPTY_TURN_FALLBACK) dropTailFallback(index)
     for (const part of parts) appendNode(draftParts(index), withPartId(part))
   }
+  const materializeParts = (draft: PartDraft) => {
+    const parts: MessagePart[] = []
+    for (let node = draft.head; node; node = node.next) parts.push(node.part)
+    return parts
+  }
   const materializeDrafts = () => {
     for (const [index, draft] of partDrafts) {
-      const parts: MessagePart[] = []
-      for (let node = draft.head; node; node = node.next) parts.push(node.part)
-      draftMessage(index).parts = parts
+      draftMessage(index).parts = materializeParts(draft)
     }
     partDrafts.clear()
   }
@@ -234,6 +258,18 @@ export function replayPrimeEvents(
     if (stats) stats.eventScans += 1
     const type = string(raw.type) ?? string(raw.event)
     if (!type) continue
+    // Bind the request from the user echo, never from the assistant's frame.
+    // The symbol survives immutable drafts across batches but is not serialized.
+    const user = type === 'agent_end' && Array.isArray(raw.messages)
+      ? raw.messages.slice().reverse().find((item) => item?.role === 'user')
+      : type === 'message_start' || type === 'message_end' ? record(raw.message) : undefined
+    if (user?.role === 'user') {
+      const id = userRequestId(user.content)
+      if (id) (draftMessage(assistantIndex()) as LiveMessage)[REQUEST_ID] = id
+      else if (lastStreamingAssistant >= 0 && (next[lastStreamingAssistant] as LiveMessage)[REQUEST_ID]) {
+        delete (draftMessage(lastStreamingAssistant) as LiveMessage)[REQUEST_ID]
+      }
+    }
     if (type === 'gooeypi_steer_accepted' && (raw as Record<PropertyKey, unknown>)[LOCAL_STEER_ACCEPTED] === true) {
       const accepted = steerMessage(raw.prompt, 'accepted')
       if (!accepted || next.some((message) => message.id === accepted.id)) continue

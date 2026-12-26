@@ -239,6 +239,7 @@ class CodexRpcClient {
   private readonly commandOutput = new Map<string, string>()
   private readonly earlyCompletions = new Map<string, Record<string, unknown>>()
   private threadId?: string
+  private actualModel?: string
   private turnId?: string
   private phase: 'initialize' | 'thread' | 'turn' = 'initialize'
   private turnCompletion?: {
@@ -353,6 +354,7 @@ class CodexRpcClient {
       throw new CodexAdapterError('protocol', 'Codex resumed a different thread')
     }
     this.threadId = threadId
+    this.actualModel = readString(result, ['model'])
     turn.onNativeSession?.(threadId)
     return threadId
   }
@@ -373,6 +375,7 @@ class CodexRpcClient {
     if (turn.signal.aborted) throw new CodexAdapterError('aborted', abortMessage(turn.signal))
     if (this.terminalError) throw this.terminalError
     this.activeTurn = turn
+    if (turn.model) this.actualModel = turn.model
     this.deliveredText = ''
     this.finalText = undefined
     this.hasMessagePhases = false
@@ -550,6 +553,7 @@ class CodexRpcClient {
     }
     if (!message.method) return
     const params = message.params as Record<string, unknown> | undefined
+    if (message.method === 'model/rerouted' && params?.threadId === this.threadId) this.actualModel = undefined
     if (message.method === 'error') {
       if ((params?.threadId && params.threadId !== this.threadId)
         || (this.turnId && params?.turnId && params.turnId !== this.turnId)) return
@@ -683,7 +687,7 @@ class CodexRpcClient {
     } else {
       // Older app servers omit phases. Use the last message item as their final reply.
       const finalText = this.finalText ?? (this.hasMessagePhases ? '' : [...this.itemText.values()].at(-1) ?? '')
-      completion.resolve({ nativeId: this.threadId, text, finalText })
+      completion.resolve({ nativeId: this.threadId, text, finalText, ...(this.actualModel ? { actualModel: this.actualModel } : {}) })
     }
   }
 

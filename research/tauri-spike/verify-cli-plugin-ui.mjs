@@ -240,12 +240,28 @@ async function installBridge(page, fixture) {
             messages: [{ role: 'user', text: turn.prompt }, { role: 'assistant', text: 'Fixture coding reply: ' + turn.prompt }],
           }
         }
+        case 'headless:active': return []
+        case 'headless:list-running-jobs': return { jobs: [] }
+        case 'headless:set-input-prediction-enabled': return true
+        case 'headless:set-prediction-enabled': return true
+        case 'headless:predict-after-action': {
+          if (args[1]?.type === 'directory') return { type: 'text', value: 'Review this folder' }
+          if (args[1]?.type === 'git') return { type: 'text', value: 'Review changes' }
+          return null
+        }
         case 'headless:start': {
           const turn = args[0]
           if (state.holdHeadlessAdmission) await new Promise((resolve) => { state.releaseHeadlessAdmission = resolve })
           const id = 'headless-' + ++state.jobSequence
           const hold = /^Fixture (?:streaming|load) /.test(turn.prompt)
           const job = { id, pluginId: turn.pluginId, role: turn.role, prompt: turn.prompt, resume: turn.resume ?? id, status: hold ? 'running' : 'completed', text: hold ? '' : 'Fixture Bot reply: ' + turn.prompt }
+          if (turn.predictionId) Object.assign(job, {
+            projectId: turn.projectId, cwd: turn.cwd, predictionId: turn.predictionId,
+            inputPredictionAvailable: turn.prompt === 'Folder' || turn.prompt === 'Act',
+            prediction: turn.prompt === 'Folder' ? { type: 'directory', path: 'src' }
+              : turn.prompt === 'Act' ? { type: 'git' }
+              : turn.prompt === 'Note' ? { type: 'info', value: 'Test note' } : { type: 'text', value: 'Continue draft' },
+          })
           state.jobs[id] = job
           return job
         }
@@ -1692,6 +1708,71 @@ async function verifyDualWorkspaces(browser, catalog) {
   }
 }
 
+async function verifyPredictions(browser, catalog) {
+  const page = await openScenario(browser, catalog.map((item) => ({ ...item, installed: true, enabled: true, ready: true })), undefined, false, {}, 'false', {
+    'C:\\fixtures\\first': [{ path: 'src', type: 'directory' }],
+    'C:\\fixtures\\first/src': [{ path: 'src/preview.ts', type: 'file' }],
+  })
+  try {
+    await page.evaluate(() => {
+      localStorage.setItem('aio.prediction.enabled', 'true')
+      window.dispatchEvent(new Event('aio-prediction-settings'))
+    })
+    const input = page.locator('[data-workspace-pane="headless"] [data-testid="headless-bot-input"]:visible')
+    const git = page.locator('#workbench-git-pane')
+    const followUps = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
+      .filter((call) => call.channel === 'headless:predict-after-action').map((call) => call.args))
+    for (const key of ['Escape', 'Tab']) {
+      await input.fill('Folder')
+      await input.press('Enter')
+      await page.locator('.prediction-card:visible').waitFor()
+      await input.press(key)
+      await page.locator('.prediction-card').waitFor({ state: 'hidden' })
+      if (key === 'Escape') {
+        assert.deepEqual(await followUps(), [])
+        continue
+      }
+      await page.getByText('preview.ts', { exact: true }).first().waitFor()
+      await page.locator('.prediction-ghost:visible').waitFor()
+      assert.equal(await input.inputValue(), '')
+      await page.keyboard.press('Tab')
+      assert.equal(await input.inputValue(), 'Review this folder')
+      assert.deepEqual(await followUps(), [['headless-2', { type: 'directory', path: 'src' }]])
+    }
+    for (const [prompt, kind, key] of [
+      ['Draft', 'ghost', 'Tab'], ['Note', 'info', 'Escape'], ['Act', 'card', 'Escape'], ['Act', 'card', 'Tab'],
+    ]) {
+      await input.fill(prompt)
+      await input.press('Enter')
+      const candidate = page.locator('.prediction-' + kind + ':visible')
+      await candidate.waitFor()
+      assert.equal(await input.inputValue(), '')
+      await input.press(key)
+      await candidate.waitFor({ state: 'hidden' })
+      if (kind === 'ghost') assert.equal(await input.inputValue(), 'Continue draft')
+      if (kind === 'card') await git.waitFor({ state: key === 'Tab' ? 'visible' : 'hidden' })
+    }
+    await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.settings.showFileChangesPopup = true })
+    await page.locator('#workbench-git-button').click()
+    await input.fill('Act')
+    await input.press('Enter')
+    await page.locator('.prediction-card:visible').waitFor()
+    await input.press('Tab')
+    await git.waitFor({ state: 'visible' })
+    await page.locator('.prediction-ghost:visible').waitFor()
+    await page.keyboard.press('Tab')
+    assert.equal(await input.inputValue(), 'Review changes')
+    assert.deepEqual(await followUps(), [
+      ['headless-2', { type: 'directory', path: 'src' }],
+      ['headless-7', { type: 'git' }],
+    ])
+    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.jobSequence), 7)
+    console.log('Prediction preview, draft acceptance, information, cancellation and Git navigation passed')
+  } finally {
+    await page.close()
+  }
+}
+
 async function verifyDualTyping(browser, catalog) {
   const sample = (values) => {
     const sorted = [...values].sort((a, b) => a - b)
@@ -2141,6 +2222,8 @@ try {
   } else if (dualOnly) {
     await verifyDualWorkspaces(browser, catalog)
     await verifyMenuFrequency(browser, catalog)
+  } else if (process.argv.includes('--predictions')) {
+    await verifyPredictions(browser, catalog)
   } else if (dualTyping) {
     await verifyDualTyping(browser, catalog)
   } else if (dualPlugins) {

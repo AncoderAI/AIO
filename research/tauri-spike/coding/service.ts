@@ -1,3 +1,4 @@
+import { predictionRequestId, visibleAnswer, visiblePrompt } from '../../../src/lib/prediction-protocol'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, appendFile, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
@@ -80,7 +81,7 @@ interface PendingActivity {
 }
 
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
-export interface TrustedCodingOptions { environment?: NodeJS.ProcessEnv; role?: 'bot'; run?: CodingRunner; codexReasoningEffort?: string }
+export interface TrustedCodingOptions { onFinalAnswer?: (text: string, nativeId: string, model?: string) => void; environment?: NodeJS.ProcessEnv; role?: 'bot'; run?: CodingRunner; codexReasoningEffort?: string }
 export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
 function isProvider(value: unknown): value is CodingSessionProvider {
@@ -515,7 +516,7 @@ export class CodingCliService {
     if (previous) this.trimMessages(previous, 2)
     const imageRefs = images?.length ? await this.storeImageAttachments(images) : undefined
     const userMessage: StoredMessage = {
-      role: 'user', text: prompt, timestamp: Date.now(),
+      role: 'user', text: visiblePrompt(prompt), timestamp: Date.now(),
       ...(imageRefs?.length ? { imageRefs } : {}),
     }
     if (images?.length) liveMessageImages.set(userMessage, images)
@@ -575,7 +576,7 @@ export class CodingCliService {
       this.flushDelta(sessionId)
       // Keep the active assistant object intact so arriving text deltas
       // continue to append to it after inserting the supplementary input.
-      session.messages.splice(session.messages.length - 1, 0, { role: 'user', text, assistantOffset })
+      session.messages.splice(session.messages.length - 1, 0, { role: 'user', text: visiblePrompt(text), assistantOffset })
       this.scheduleCheckpoint()
       if (session.status === 'running') {
         session.revision += 1
@@ -648,6 +649,10 @@ export class CodingCliService {
     const answer = session.messages[session.messages.length - 1]
     const startedAt = session.messages[session.messages.length - 2].timestamp
     let answerBytes = Buffer.byteLength(answer.text)
+    const predictionId = predictionRequestId(prompt)
+    // Keep a possible final frame outside the session. Every checkpoint, including
+    // first output and shutdown, serializes the same visible text as live snapshots.
+    let pending = ''
     let isolatedPool: CodingHeadlessRunnerPool | undefined
     const rememberNativeId = (nativeId: string): boolean => {
       if (!nativeId || nativeId.length > 128 || (session.nativeId && session.nativeId !== nativeId)) {
@@ -683,11 +688,19 @@ export class CodingCliService {
           const offset = answer.text.length
           const deltaBytes = Buffer.byteLength(delta)
           if (answerBytes + deltaBytes > MAX_MESSAGE_BYTES) throw new Error('Assistant reply exceeds the 8 MiB message limit')
+          answerBytes += deltaBytes
+          if (predictionId) {
+            const chunk = pending + delta
+            const visible = !offset || chunk.includes('\n') ? visibleAnswer(chunk, true, predictionId) : chunk
+            const held = visible.length < chunk.length ? visible.length : chunk.trimEnd().length
+            delta = chunk.slice(0, held)
+            pending = chunk.slice(held)
+            if (!delta) return
+          }
           const firstOutput = !answer.text
           answer.text += delta
           if (firstOutput) void this.persist().catch(() => this.scheduleCheckpoint())
           this.scheduleCheckpoint()
-          answerBytes += deltaBytes
           this.queueDelta(session, session.messages.length - 1, offset, delta)
         },
         onActivity: (update) => {
@@ -710,9 +723,11 @@ export class CodingCliService {
       if (receipt.text && Buffer.byteLength(receipt.text) > MAX_MESSAGE_BYTES) {
         throw new Error('Assistant reply exceeds the 8 MiB message limit')
       }
-      answer.text = receipt.text || answer.text
+      if (!signal.aborted) trusted?.onFinalAnswer?.(receipt.finalText ?? '', receipt.nativeId, receipt.actualModel)
+      answer.text = visibleAnswer(receipt.text || answer.text + pending, signal.aborted, predictionId)
       session.status = signal.aborted ? 'cancelled' : 'idle'
     } catch (error) {
+      answer.text = visibleAnswer(answer.text + pending, true, predictionId)
       session.status = signal.aborted ? 'cancelled' : 'failed'
       if (!signal.aborted) session.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
     } finally {
