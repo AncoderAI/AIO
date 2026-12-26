@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises'
+import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
@@ -47,12 +48,18 @@ function requestJson({ url, token }, path, method = 'GET', body, timeout = 10000
           reject(new Error(`Invalid AIO JSON response (HTTP ${res.statusCode})`))
           return
         }
-        if (res.statusCode < 200 || res.statusCode >= 300) {
+        if (
+          res.statusCode < 200 ||
+          res.statusCode >= 300 ||
+          (path === '/v1/pair/confirm' && res.statusCode !== 200)
+        ) {
           const detail =
             path !== '/v1/pair' && typeof result?.error === 'string'
               ? result.error.replaceAll(token, '[redacted]')
               : 'AIO request failed'
-          reject(new Error(`${detail} (HTTP ${res.statusCode})`))
+          const error = new Error(`${detail} (HTTP ${res.statusCode})`)
+          error.status = res.statusCode
+          reject(error)
         } else resolve(result)
       })
     })
@@ -64,6 +71,7 @@ function requestJson({ url, token }, path, method = 'GET', body, timeout = 10000
 
 const directory = join(homedir(), '.aio')
 const credentials = join(directory, 'credentials-v1.json')
+const candidate = `${credentials}.pending`
 
 async function readJson(file) {
   const text = await readFile(file, 'utf8')
@@ -129,25 +137,26 @@ function validate({ token, expiresAt, projectId }) {
   if (Date.parse(expiresAt) <= Date.now()) throw new StaleSession('Expired AIO credentials')
 }
 
-// All SDK processes serialize publication and compare-and-remove. Never steal a
-// lock on age alone: a suspended owner may still be about to unlink the file.
+// SQLite holds OS file locks until close or process exit. Never unlink this file.
+// Poll asynchronously so another client in this process can finish its transaction.
 async function locked(action) {
-  const lock = `${credentials}.lock`
+  await lstat(directory)
+  const lock = new DatabaseSync(`${credentials}.sqlite`, { timeout: 0 })
   const deadline = Date.now() + 15000
-  for (;;) {
-    try {
-      await mkdir(lock, { mode: 0o700 })
-      break
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error
-      if (Date.now() >= deadline) throw new Error('AIO credential lock busy')
-      await delay(40)
-    }
-  }
   try {
+    for (;;) {
+      try {
+        lock.exec('BEGIN EXCLUSIVE')
+        break
+      } catch (error) {
+        if (error.errcode !== 5) throw error // SQLITE_BUSY
+        if (Date.now() >= deadline) throw new Error('AIO credential lock busy')
+        await delay(40)
+      }
+    }
     return await action()
   } finally {
-    await rmdir(lock)
+    lock.close()
   }
 }
 
@@ -160,13 +169,51 @@ function same(a, b) {
   )
 }
 
-async function readCredentials() {
-  const info = await lstat(credentials)
+async function readCredentials(file = credentials) {
+  const info = await lstat(file)
   if (!info.isFile()) throw new Error('Invalid AIO credential file')
-  if (process.platform === 'win32') await windowsAcl(credentials, false)
+  if (process.platform === 'win32') await windowsAcl(file, false)
   else if (info.uid !== process.getuid() || info.mode & 0o077)
     throw new Error('Unsafe AIO credential permissions')
-  return readJson(credentials)
+  return readJson(file)
+}
+
+// The server may have transferred history before the response was lost.
+// Only confirmation can be replayed. Keep both files on an uncertain outcome.
+async function confirmPair(auth) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result = await requestJson(auth, '/v1/pair/confirm', 'POST')
+      if (result?.confirmed !== true) throw new Error('Invalid AIO confirmation')
+      break
+    } catch (error) {
+      if (error instanceof StaleSession || (error.status >= 400 && error.status < 500)) {
+        await rm(candidate)
+        throw error
+      }
+      if (attempt) throw error
+    }
+  }
+  await rename(candidate, credentials)
+}
+
+async function recoverPair() {
+  let auth
+  try {
+    auth = await readCredentials(candidate)
+  } catch (error) {
+    if (error.code === 'ENOENT') return
+    throw error
+  }
+  try {
+    validate(auth)
+    if (auth.url !== (await discover())) throw new StaleSession('AIO URL changed')
+    await confirmPair(auth)
+  } catch (error) {
+    if (!(error instanceof StaleSession) && !(error.status >= 400 && error.status < 500))
+      throw error
+    await rm(candidate, { force: true })
+  }
 }
 
 async function removeCurrent(auth) {
@@ -223,6 +270,7 @@ export function control({ expectedProjectId } = {}) {
     }
     return ordered(() =>
       locked(async () => {
+        await recoverPair()
         const saved = await readCredentials()
         if (pinned && !same(pinned, saved))
           throw new IdentityError('AIO credentials changed. Pair again or create a new client.')
@@ -230,7 +278,8 @@ export function control({ expectedProjectId } = {}) {
         try {
           validate(saved)
           pinned ??= saved
-          if (saved.url !== (await discover())) throw new Error('AIO URL changed. Pair again.')
+          if (saved.url !== (await discover()))
+            throw new StaleSession('AIO URL changed. Pair again.')
         } catch (error) {
           if (error instanceof StaleSession || error.code === 'ENOENT') {
             await rm(credentials)
@@ -246,10 +295,23 @@ export function control({ expectedProjectId } = {}) {
   async function connect(code) {
     if (bot) throw new Error('Cannot pair inside an AIO Bot session')
     if (typeof code !== 'string' || !code.trim()) throw new Error('Missing pairing code')
+    return locked(() => pair(code))
+  }
+
+  async function pair(code) {
     const url = await discover()
-    const { token, expiresAt, projectId } = await requestJson({ url }, '/v1/pair', 'POST', {
-      code: code.trim(),
-    })
+    const { token, expiresAt, projectId, pending } = await requestJson(
+      { url },
+      '/v1/pair',
+      'POST',
+      {
+        code: code.trim(),
+        staged: true,
+        expectedProjectId,
+      },
+    )
+    if (pending !== undefined && (pending !== true || projectId === undefined))
+      throw new Error('Invalid AIO staged pairing response')
     const auth = { url, token, expiresAt, projectId }
     validate(auth)
     checkProject(auth)
@@ -257,11 +319,16 @@ export function control({ expectedProjectId } = {}) {
     await writeFile(file, '', { flag: 'wx', mode: 0o600 })
     try {
       if (process.platform === 'win32') await windowsAcl(file, true)
-      await writeFile(file, JSON.stringify(auth))
-      await locked(async () => {
+      await writeFile(file, JSON.stringify(auth), { flush: true })
+      if (url !== (await discover())) throw new StaleSession('AIO URL changed. Pair again.')
+      if (pending) {
+        await rename(file, candidate)
+        await confirmPair(auth)
+      } else {
+        await rm(candidate, { force: true })
         await rename(file, credentials)
-        pinned = auth
-      })
+      }
+      pinned = auth
     } finally {
       await rm(file, { force: true })
     }

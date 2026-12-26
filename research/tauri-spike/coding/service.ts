@@ -63,6 +63,8 @@ interface ActiveTurn {
   cwd: string
   steer?: (text: string) => Promise<boolean>
   steerPending?: Promise<boolean>
+  pendingLength?: number
+  deferredSteers?: Map<StoredMessage, number>
 }
 
 interface PendingDelta {
@@ -651,13 +653,20 @@ export class CodingCliService {
     this.trimMessages(session, 1)
     const answer = session.messages.at(-1)
     if (!answer || answer.role !== 'assistant') return false
-    const assistantOffset = answer.text.length
+    // Capture the stream boundary before awaiting acceptance. A possible prediction
+    // prefix may become ordinary text while the steer is in flight.
+    const boundary = answer.text.length + (active.pendingLength ?? 0)
     const request = active.steer(text).then((accepted) => {
       if (!accepted) return false
       this.flushDelta(sessionId)
       // Keep the active assistant object intact so arriving text deltas
       // continue to append to it after inserting the supplementary input.
-      session.messages.splice(session.messages.length - 1, 0, { role: 'user', text: visiblePrompt(text), assistantOffset })
+      const input: StoredMessage = { role: 'user', text: visiblePrompt(text), assistantOffset: Math.min(boundary, answer.text.length) }
+      if (boundary > answer.text.length) {
+        active.deferredSteers ??= new Map()
+        active.deferredSteers.set(input, boundary)
+      }
+      session.messages.splice(session.messages.length - 1, 0, input)
       this.scheduleCheckpoint()
       if (session.status === 'running') {
         session.revision += 1
@@ -734,6 +743,13 @@ export class CodingCliService {
     // Keep a possible final frame outside the session. Every checkpoint, including
     // first output and shutdown, serializes the same visible text as live snapshots.
     const prediction = predictionId ? new PredictionStream(predictionId) : undefined
+    const revealSteerOffsets = () => {
+      if (!turn?.deferredSteers) return
+      for (const [input, boundary] of turn.deferredSteers) {
+        input.assistantOffset = Math.min(boundary, answer.text.length)
+        if (boundary <= answer.text.length) turn.deferredSteers.delete(input)
+      }
+    }
     let isolatedPool: CodingHeadlessRunnerPool | undefined
     const rememberNativeId = (nativeId: string): boolean => {
       if (!nativeId || nativeId.length > 128 || (session.nativeId && session.nativeId !== nativeId)) {
@@ -772,10 +788,12 @@ export class CodingCliService {
           answerBytes += deltaBytes
           if (prediction) {
             delta = prediction.push(delta)
+            if (turn) turn.pendingLength = prediction.pending.length
             if (!delta) return
           }
           const firstOutput = !answer.text
           answer.text += delta
+          revealSteerOffsets()
           if (firstOutput) void this.persist().catch(() => this.scheduleCheckpoint())
           this.scheduleCheckpoint()
           this.queueDelta(session, session.messages.length - 1, offset, delta)
@@ -809,6 +827,7 @@ export class CodingCliService {
       if (!signal.aborted) session.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
     } finally {
       await turn?.steerPending?.catch(() => false)
+      revealSteerOffsets()
       await isolatedPool?.close().catch(() => undefined)
       this.flushDelta(session.id)
       this.flushActivity(session.id)

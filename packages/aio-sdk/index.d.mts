@@ -73,7 +73,14 @@ export interface AioStatus {
 }
 
 export interface AioClientOptions {
+  /** Sent during pairing and checked locally before confirmation and on every session. */
   expectedProjectId?: string
+}
+
+export interface AioConnectResult extends AioStatus {
+  connected: true
+  mode: 'desktop'
+  expiresAt: string
 }
 
 export interface AioDisconnectResult extends AioStatus {
@@ -83,7 +90,8 @@ export interface AioDisconnectResult extends AioStatus {
 }
 
 export interface AioClient {
-  connect(code: string): Promise<AioStatus>
+  /** Resolves after confirmation and local publication. Legacy desktops pair immediately. */
+  connect(code: string): Promise<AioConnectResult>
   status(): Promise<AioStatus>
   disconnect(): Promise<AioDisconnectResult>
   getTask(task: string): Promise<AioTaskOutcome>

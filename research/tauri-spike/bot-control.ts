@@ -15,6 +15,14 @@ const MAX_BODY_BYTES = 128 * 1024
 const MAX_QUEUE_BODY_BYTES = 32 * 1024 * 1024
 const CODEX_STATE_DB_FAILURE = 'Codex could not open its local state database (SQLite). Check access to the Codex home directory and state database.'
 
+interface PairingCode {
+  cwd: string
+  projectId: string
+  ownerId?: string
+  expires: number
+  timer: NodeJS.Timeout
+}
+
 interface BotSession {
   id: string
   ownerId: string
@@ -25,7 +33,7 @@ interface BotSession {
   workers: Set<string>
   events: Record<string, unknown>[]
   waiters: Set<() => void>
-  pairing?: { rootId: string; expires: number }
+  pairing?: { rootId: string; expires: number; signal: AbortSignal }
   closed: AbortController
   eventReaderActive: boolean
   inputs?: { offered: Map<string, string>; decided: Map<string, string>; waiters: Set<() => void>; onHandled(id: string): void }
@@ -183,7 +191,8 @@ function dispatchTask(value: unknown): BotDispatchTask {
 }
 
 export class BotControlService {
-  private readonly codes = new Map<string, { cwd: string; projectId: string; ownerId?: string; expires: number; timer: NodeJS.Timeout }>()
+  private readonly codes = new Map<string, PairingCode>()
+  private readonly pendingPairings = new Map<string, PairingCode & { pairedUntil: number }>()
   private published?: string
 
   // Only desktop-issued root IDs are recorded. Legacy UUIDs cannot be
@@ -243,11 +252,14 @@ export class BotControlService {
     return { code, expiresAt: new Date(expires).toISOString() }
   }
 
-  private cancelCodes(projectId?: string) {
-    for (const [key, pending] of this.codes) {
-      if (projectId && pending.projectId !== projectId) continue
-      clearTimeout(pending.timer)
-      this.codes.delete(key)
+  private cancelCodes(projectId?: string, ownerId?: string) {
+    for (const entries of [this.codes, this.pendingPairings]) {
+      for (const [key, pending] of entries) {
+        if (projectId !== undefined && pending.projectId !== projectId) continue
+        if (ownerId !== undefined && pending.ownerId !== ownerId) continue
+        clearTimeout(pending.timer)
+        entries.delete(key)
+      }
     }
   }
 
@@ -260,18 +272,58 @@ export class BotControlService {
 
   private async pair(request: IncomingMessage, response: ServerResponse) {
     response.setHeader('cache-control', 'no-store')
-    let code: unknown
-    try { code = (await body(request, 1024)).code }
+    let input: Record<string, unknown>
+    try { input = await body(request, 1024) }
     catch { return json(response, 400, { error: 'Invalid pairing request' }) }
+    const { code, staged, expectedProjectId } = input
     const key = createHash('sha256').update(typeof code === 'string' ? code : '').digest('hex')
     const pending = this.codes.get(key)
     if (!pending || pending.expires <= Date.now() || this.stopping) {
       return json(response, 401, { error: 'Invalid or expired pairing code' })
     }
+    if (expectedProjectId !== undefined && expectedProjectId !== pending.projectId) {
+      return json(response, 409, { error: 'Pairing code belongs to a different project' })
+    }
+    if (pending.ownerId && staged !== true) {
+      return json(response, 409, { error: 'Upgrade the CLI to transfer task history using staged pairing' })
+    }
     this.codes.delete(key)
     clearTimeout(pending.timer)
-    const id = randomUUID()
     const token = randomBytes(32).toString('hex')
+    const pairedUntil = Date.now() + 24 * 60 * 60_000
+    const credentials = { token, projectId: pending.projectId, expiresAt: new Date(pairedUntil).toISOString() }
+    if (staged === true) {
+      const lifetime = 2 * 60_000
+      const timer = setTimeout(() => this.pendingPairings.delete(token), lifetime).unref()
+      this.pendingPairings.set(token, { ...pending, pairedUntil, expires: Date.now() + lifetime, timer })
+      return json(response, 200, { ...credentials, pending: true })
+    }
+    this.activatePairing(token, pending, pairedUntil)
+    return json(response, 200, credentials)
+  }
+
+  private confirmPairing(request: IncomingMessage, response: ServerResponse) {
+    response.setHeader('cache-control', 'no-store')
+    const header = request.headers.authorization
+    const token = header?.startsWith('Bearer ') ? header.slice(7) : ''
+    const pending = this.pendingPairings.get(token)
+    if (pending) {
+      this.pendingPairings.delete(token)
+      clearTimeout(pending.timer)
+      if (!this.stopping && pending.expires > Date.now()) {
+        this.activatePairing(token, pending, pending.pairedUntil)
+      }
+    }
+    const session = this.tokens.get(token)?.session
+    if (!session?.pairing || session.id !== session.pairing.rootId) {
+      return json(response, 401, { error: 'Invalid or expired pairing token' })
+    }
+    this.checkPairing(session.pairing)
+    return json(response, 200, { confirmed: true })
+  }
+
+  private activatePairing(token: string, pending: PairingCode, pairedUntil: number) {
+    const id = randomUUID()
     const ownerId = pending.ownerId ?? 'cli:' + randomUUID()
     if (!pending.ownerId) {
       appendFileSync(this.ownerRegistry(pending.cwd, pending.projectId), ownerId + '\n', { mode: 0o600 })
@@ -284,14 +336,11 @@ export class BotControlService {
       id, token, ownerId, cwd: pending.cwd, projectId: pending.projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
     }
-    const lifetime = 24 * 60 * 60_000
-    const pairedUntil = Date.now() + lifetime
-    const timer = setTimeout(() => this.discard(id), lifetime).unref()
+    const timer = setTimeout(() => this.discard(id), pairedUntil - Date.now()).unref()
     session.closed.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
     this.sessions.set(id, session)
-    session.pairing = { rootId: id, expires: pairedUntil }
+    session.pairing = { rootId: id, expires: pairedUntil, signal: session.closed.signal }
     this.tokens.set(token, { session })
-    return json(response, 200, { token, projectId: pending.projectId, expiresAt: new Date(pairedUntil).toISOString() })
   }
 
   private readonly sessions = new Map<string, BotSession>()
@@ -504,6 +553,7 @@ export class BotControlService {
   }
 
   private checkPairing(pairing: BotSession['pairing']) {
+    pairing?.signal.throwIfAborted()
     if (pairing && Date.now() >= pairing.expires) {
       this.discard(pairing.rootId)
       throw new BotScopeClosed('Expired pairing')
@@ -779,7 +829,7 @@ export class BotControlService {
             task, agent, model, prompt, environment: {},
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
-            ...(session.pairing ? { admissionSignal: session.closed.signal } : {}),
+            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           }))
         } catch (error) {
           delegated.release()
@@ -799,11 +849,14 @@ export class BotControlService {
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
       const url = new URL(request.url ?? '/', this.baseUrl)
-      if (url.pathname === '/v1/pair') {
+      if (url.pathname === '/v1/pair' || url.pathname === '/v1/pair/confirm') {
         if (request.headers.origin !== undefined || request.headers['sec-fetch-site'] !== undefined) {
           return json(response, 403, { error: 'Browser pairing is unavailable' })
         }
-        if (request.method === 'POST') return await this.pair(request, response)
+        if (request.method === 'POST') {
+          if (url.pathname === '/v1/pair/confirm') return this.confirmPairing(request, response)
+          return await this.pair(request, response)
+        }
       }
       const authorization = this.authorization(request)
       if (!authorization) return json(response, 401, { error: 'Invalid Bot token' })
@@ -834,6 +887,7 @@ export class BotControlService {
       this.checkPairing(session.pairing)
       if (session.pairing && !authorization.delegatedNamedTasks) {
         if (request.method === 'DELETE' && url.pathname === '/v1/pair') {
+          this.cancelCodes(session.projectId, session.ownerId)
           this.discard(session.id)
           return json(response, 200, { revoked: true })
         }
@@ -923,7 +977,7 @@ export class BotControlService {
             task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), environment: {},
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
-            ...(session.pairing ? { admissionSignal: session.closed.signal } : {}),
+            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           })
           return json(response, 202, result)
         }
@@ -936,7 +990,7 @@ export class BotControlService {
           return json(response, 202, await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
             environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
-            ...(session.pairing ? { admissionSignal: session.closed.signal } : {}),
+            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           }))
         }
       }
