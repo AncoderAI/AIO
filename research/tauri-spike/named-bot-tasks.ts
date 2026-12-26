@@ -81,6 +81,7 @@ export type NamedBotTaskRunner = (turn: NamedBotTaskRun) => Promise<NamedBotTask
 export type NamedBotWorkspaceResolver = (cwd: string, projectId?: string) => Promise<NamedBotWorkspaceIdentity>
 
 export interface StartNamedBotTaskInput {
+  admissionSignal?: AbortSignal
   task: string
   agent: NamedBotTaskAgent
   prompt: string
@@ -92,6 +93,7 @@ export interface StartNamedBotTaskInput {
 }
 
 export interface ContinueNamedBotTaskOptions {
+  admissionSignal?: AbortSignal
   environment?: Record<string, string>
   trustedEnvironment?: Record<string, string>
   onSettled?(): void | Promise<void>
@@ -252,6 +254,9 @@ export class NamedBotTaskService {
         await assertNamedBotWorkspace(task.workspace, await this.resolveWorkspace(task.cwd, task.projectId))
         workspaceVerified = true
         if (this.closing || task.generation !== generation || !task.interrupted) continue
+        if (task.phase === 'admitted' && task.ownerId.startsWith('cli:')) {
+          throw new Error('Continue this CLI task explicitly to authorize execution after restart')
+        }
         if (task.phase === 'admitted' && task.generation > 1 && task.recoveryId && this.recovery.restoreEnvironment) {
           const capability = await this.recovery.restoreEnvironment(task)
           if (this.closing || task.generation !== generation || !task.interrupted) {
@@ -261,7 +266,9 @@ export class NamedBotTaskService {
           task.status = 'running'
           delete task.interrupted
           delete task.error
-          this.launch(task, task.prompt, {}, capability.environment, capability.release, capability.bindCapacity)
+          this.launch(task, task.prompt, {
+            trustedEnvironment: capability.environment, onSettled: capability.release, onCapacityLease: capability.bindCapacity,
+          })
           continue
         }
         if (!this.recovery.reconcile || task.phase === 'admitted') continue
@@ -371,7 +378,7 @@ export class NamedBotTaskService {
       this.state.tasks.splice(this.state.tasks.indexOf(task), 1)
       throw error
     }
-    this.launch(task, input.prompt, input.environment, input.trustedEnvironment, input.onSettled, input.onCapacityLease)
+    this.launch(task, input.prompt, input)
     return summary(task)
   }
 
@@ -428,7 +435,7 @@ export class NamedBotTaskService {
       Object.assign(task, saved)
       throw error
     }
-    this.launch(task, prompt, options.environment ?? {}, options.trustedEnvironment, options.onSettled, options.onCapacityLease)
+    this.launch(task, prompt, options)
     return summary(task)
   }
 
@@ -460,12 +467,9 @@ export class NamedBotTaskService {
   private launch(
     task: StoredNamedBotTask,
     prompt: string,
-    environment: Record<string, string>,
-    trustedEnvironment?: Record<string, string>,
-    onSettled?: () => void | Promise<void>,
-    onCapacityLease?: (lease: CapacityLease) => void,
+    options: ContinueNamedBotTaskOptions,
   ): void {
-    const turn = this.run(task, prompt, environment, trustedEnvironment, onSettled, onCapacityLease)
+    const turn = this.run(task, prompt, options)
     this.turns.set(turn, task.projectId)
     void turn.finally(() => this.turns.delete(turn)).catch(() => undefined)
   }
@@ -480,13 +484,11 @@ export class NamedBotTaskService {
   private async run(
     task: StoredNamedBotTask,
     prompt: string,
-    environment: Record<string, string>,
-    trustedEnvironment?: Record<string, string>,
-    onSettled?: () => void | Promise<void>,
-    onCapacityLease?: (lease: CapacityLease) => void,
+    { environment = {}, trustedEnvironment, onSettled, onCapacityLease, admissionSignal }: ContinueNamedBotTaskOptions,
   ): Promise<NamedBotTaskSummary> {
     const key = this.key(task.ownerId, task.task)
     const controller = new AbortController()
+    const admission = admissionSignal ? AbortSignal.any([controller.signal, admissionSignal]) : controller.signal
     let capacityLease: CapacityLease | undefined
     this.active.set(key, controller)
     const checkpoint = (resume: string): void => {
@@ -500,17 +502,26 @@ export class NamedBotTaskService {
       capacityLease = await this.capacity?.acquire({
         projectId: task.projectId ?? task.ownerId,
         ...(task.workspace?.managed?.ownerProjectId ? { ownerProjectId: task.workspace.managed.ownerProjectId } : {}),
-        signal: controller.signal,
+        signal: admission,
       })
+      admission.throwIfAborted()
       if (capacityLease) onCapacityLease?.(capacityLease)
       if (task.phase === 'admitted') {
         // Once this write commits, a restart must reconcile before any replay.
         task.phase = 'dispatched'
         await this.persist()
-        controller.signal.throwIfAborted()
+      }
+      if (task.workspace && this.resolveWorkspace) {
+        try {
+          await assertNamedBotWorkspace(task.workspace, await this.resolveWorkspace(task.cwd, task.projectId))
+        } catch (error) {
+          task.continuationBlocked = true
+          throw error
+        }
       }
       const isolatedEnvironment = Object.fromEntries(Object.entries(environment).filter(([name]) => !name.startsWith('AIO_BOT_')))
       if (trustedEnvironment) Object.assign(isolatedEnvironment, trustedEnvironment)
+      admission.throwIfAborted()
       const execution = this.runners[task.agent]({
         agent: task.agent, cwd: task.cwd, projectId: task.projectId, prompt, model: task.model,
         resume: task.resume, recoveryId: task.recoveryId, environment: isolatedEnvironment, signal: controller.signal, onResume: checkpoint,

@@ -1388,6 +1388,9 @@ export interface PrimeWorkApi {
     diffAgentWorktree?(cwd: string, id: string): Promise<GitDiff>
     openWorktree(cwd: string, path: string, harness?: HarnessId): Promise<ProjectRecord>
     openFolder?(projectId: string): Promise<void>
+    listPairingOwners?(projectId: string): Promise<{ ownerId: string; tasks: string[] }[]>
+    issuePairingCode?(projectId: string, ownerId?: string): Promise<{ code: string; expiresAt: string }>
+    revokePairings?(projectId: string): Promise<boolean>
     createWorktree(cwd: string, branch: string, harness?: HarnessId): Promise<ProjectRecord | null>
     add(harness?: HarnessId): Promise<ProjectRecord | null>
     grantInferred(path: string, harness?: HarnessId): Promise<ProjectRecord>

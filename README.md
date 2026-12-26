@@ -2,7 +2,7 @@
 
 **All in One, 0 Friction**
 
-[English](#english) · [简体中文](#简体中文) · [GitHub Releases](https://github.com/AncoderAI/AIO/releases)
+[English](#english) · [简体中文](#简体中文) · [AIO SDK & CLI](packages/aio-sdk/README.md) · [架构方案](packages/aio-sdk/ARCHITECTURE.md) · [GitHub Releases](https://github.com/AncoderAI/AIO/releases)
 
 ## English
 

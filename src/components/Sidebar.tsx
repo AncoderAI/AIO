@@ -265,7 +265,7 @@ function hasVisibleUpdate(state: AppUpdateState): boolean {
     || (state.phase === 'error' && Boolean(state.version))
 }
 
-async function copySessionUuid(id: string): Promise<void> {
+async function copySidebarText(id: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(id)
@@ -285,6 +285,79 @@ async function copySessionUuid(id: string): Promise<void> {
   if (!copied) throw new Error('Copy is unavailable')
 }
 
+function PairingDialog({ project, onClose }: { project: ProjectRecord; onClose(): void }) {
+  const { t } = useI18n()
+  const [pending, setPending] = useState(false)
+  const [owners, setOwners] = useState<{ ownerId: string; tasks: string[] }[]>([])
+  const [ownerId, setOwnerId] = useState('')
+  const [pair, setPair] = useState<{ code: string; expiresAt: string }>()
+  const [status, setStatus] = useState('')
+  useEffect(() => {
+    let active = true
+    window.prime.projects.listPairingOwners?.(project.id).then(
+      rows => { if (active) setOwners(rows) },
+      () => { if (active) setStatus(t('sidebar.pair.error')) },
+    )
+    return () => { active = false }
+  }, [project.id, t])
+  useEffect(() => {
+    if (!pair) return
+    const timer = window.setTimeout(() => {
+      setPair(undefined)
+      setStatus('')
+    }, Date.parse(pair.expiresAt) - Date.now())
+    return () => window.clearTimeout(timer)
+  }, [pair])
+
+  async function run(action: 'issue' | 'revoke' | 'copy') {
+    setPending(true)
+    setStatus('')
+    try {
+      const projects = window.prime.projects
+      if (!projects.issuePairingCode || !projects.revokePairings) throw new Error('CLI pairing is unavailable')
+      if (action === 'issue') {
+        setPair(ownerId ? await projects.issuePairingCode(project.id, ownerId) : await projects.issuePairingCode(project.id))
+      }
+      if (action === 'revoke') {
+        await projects.revokePairings(project.id)
+        setPair(undefined)
+        setStatus(t('sidebar.pair.revoked'))
+      }
+      if (action === 'copy' && pair) {
+        await copySidebarText(pair.code)
+        setStatus(t('common.copied'))
+      }
+    } catch {
+      setStatus(t('sidebar.pair.error'))
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return <Modal title={t('sidebar.pair.title')} onClose={onClose} footer={<>
+    <button type="button" className="button button--danger" disabled={pending} onClick={() => void run('revoke')}>{t('sidebar.pair.revoke')}</button>
+    <button type="button" className="button" onClick={onClose}>{t('common.close')}</button>
+    <button type="button" className="button button--primary" disabled={pending} onClick={() => void run(pair ? 'copy' : 'issue')}>{pair ? t('common.copy') : t('sidebar.pair.issue')}</button>
+  </>}>
+    <p>{t('sidebar.pair.info', { path: project.primaryFolder })}</p>
+    {!pair ? <label className="field">
+      <span>{t('sidebar.pair.owner')}</span>
+      <select value={ownerId} disabled={pending} onChange={event => setOwnerId(event.currentTarget.value)}>
+        <option value="">{t('sidebar.pair.fresh')}</option>
+        {owners.map(owner => <option key={owner.ownerId} value={owner.ownerId}>
+          {owner.ownerId.slice(4, 12)} · {owner.tasks.join(', ')}
+        </option>)}
+      </select>
+      <small>{t(ownerId ? 'sidebar.pair.transfer' : 'sidebar.pair.legacy')}</small>
+    </label> : null}
+    {pair ? <label className="field">
+      <span>{t('sidebar.pair.expires', { time: new Date(pair.expiresAt).toLocaleTimeString() })}</span>
+      <input readOnly value={pair.code} onFocus={event => event.currentTarget.select()} />
+    </label> : null}
+    <div role="status">{status}</div>
+  </Modal>
+}
+
 function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, headlessSessions, trashedWorktrees, runningHeadlessJobs = [], activeHeadlessSessionId, activeProjectBotOwnerId, onOpenProjectBot, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, expandedHistoryProjects, pendingHistoryProjects, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onOpenProjectFolder, onWarmProjectHistory, onCloseProjects, onSelectSession, onManageCliPlugin, onRestoreTerminal, onOpenHeadlessSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const warmTimer = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(warmTimer.current), [])
@@ -296,6 +369,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const [searchOpen, setSearchOpen] = useState(false)
   const sidebarRef = useFocusTrap<HTMLElement>(overlay, onClose)
   const [projectMenu, setProjectMenu] = useState<string | null>(null)
+  const [pairTarget, setPairTarget] = useState<ProjectRecord | null>(null)
   const [selectedProjectIds, setSelectedProjectIds] = useState<ReadonlySet<string>>(() => new Set())
   const [sessionMenu, setSessionMenu] = useState<string | null>(null)
   const [renameTarget, setRenameTarget] = useState<SessionRecord | null>(null)
@@ -532,6 +606,10 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                 {onOpenProjectFolder && !project.inferred ? <IconButton size="small" className="project-row__open-folder row-action" label={t('sidebar.project.openFolder', { name: project.name })} onClick={() => { setProjectMenu(null); onOpenProjectFolder(project) }}><FolderOpen size={13} /></IconButton> : null}
                 <IconButton size="small" className="project-row__new-session row-action" label={t('sidebar.project.newSessionIn', { name: project.name })} onClick={() => { setProjectMenu(null); onNewSession(project) }}><NotebookPen size={13} /></IconButton>
                 {projectMenu === project.id ? <div className="project-row__menu" role="menu" aria-label={t('sidebar.project.optionsAria', { name: project.name })}>
+                  {!project.inferred && window.prime?.projects?.issuePairingCode && window.prime.projects.revokePairings ? <button type="button" role="menuitem" onClick={() => {
+                    setProjectMenu(null)
+                    setPairTarget(project)
+                  }}>{t('sidebar.pair.title')}</button> : null}
                   <button type="button" role="menuitem" className="project-row__move-category" onClick={() => { setProjectMenu(null); setMoveProjectTarget(project) }}><FolderTree size={12} /> {t('sidebar.category.moveProject')}</button>
                   {onCloseProjects ? <button type="button" role="menuitem" className="project-row__hide" onClick={() => {
                     setProjectMenu(null)
@@ -624,7 +702,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                         }}
                       >{archiveTarget?.id === session.id ? <Check size={13} /> : <Archive size={13}/>}</IconButton>
                       <IconButton size="small" className="session-row__more" label={t('sidebar.session.optionsAria', { title: session.title })} onClick={() => setSessionMenu((current) => current === session.id ? null : session.id)}><MoreHorizontal size={13}/></IconButton>
-                      {sessionMenu === session.id ? <div className="session-row__menu" aria-label={t('sidebar.session.optionsMenuAria')}><button type="button" onClick={() => { void copySessionUuid(session.id); setSessionMenu(null) }}><Copy size={12}/> {t('sidebar.session.copyUuid')}</button><button type="button" onClick={() => { setRenameTarget(session); setRenameValue(session.title); setSessionMenu(null) }}><SquarePen size={12}/> {t('common.rename')}</button></div> : null}
+                      {sessionMenu === session.id ? <div className="session-row__menu" aria-label={t('sidebar.session.optionsMenuAria')}><button type="button" onClick={() => { void copySidebarText(session.id); setSessionMenu(null) }}><Copy size={12}/> {t('sidebar.session.copyUuid')}</button><button type="button" onClick={() => { setRenameTarget(session); setRenameValue(session.title); setSessionMenu(null) }}><SquarePen size={12}/> {t('common.rename')}</button></div> : null}
                     </div>
                   ))}
                   {nextSessionCount > 0 ? <button type="button" className="session-list__show-more" onClick={() => setVisibleSessionLimits((current) => ({
@@ -695,6 +773,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
         </div>
       </Modal> : null}
       {deleteCategoryId ? <Modal title={t('sidebar.category.deleteTitle')} onClose={() => setDeleteCategoryId(null)} footer={<><button type="button" className="button" onClick={() => setDeleteCategoryId(null)}>{t('common.cancel')}</button><button type="button" className="button button--danger" onClick={() => { setCategoryState((current) => deleteProjectCategory(current, deleteCategoryId)); setDeleteCategoryId(null) }}>{t('common.delete')}</button></>}><p>{t('sidebar.category.deleteBody')}</p></Modal> : null}
+      {pairTarget ? <PairingDialog project={pairTarget} onClose={() => setPairTarget(null)} /> : null}
       {removeTarget ? <Modal title={t('sidebar.project.remove')} onClose={() => setRemoveTarget(null)} footer={<><button type="button" className="button" onClick={() => setRemoveTarget(null)}>{t('common.cancel')}</button><button type="button" className="button button--danger" onClick={() => { const target = removeTarget; setRemoveTarget(null); onRemoveProject(target) }}>{t('common.remove')}</button></>}><p>{t('sidebar.removeProject.body', { name: removeTarget.name, product: HARNESS_PRODUCT_NAMES[activeHarness] })}</p></Modal> : null}
       {confirmUpdate ? <Modal title={updateConfirm.title} onClose={() => setConfirmUpdate(false)} footer={<><button type="button" className="button" onClick={() => setConfirmUpdate(false)}>{t('common.no')}</button><button type="button" className="button button--primary" onClick={() => { setConfirmUpdate(false); void onUpdateAction?.() }}>{t('common.yes')}</button></>}><p>{updateConfirm.body}</p></Modal> : null}
     </aside>

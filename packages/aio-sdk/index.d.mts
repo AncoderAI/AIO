@@ -1,0 +1,100 @@
+export type AgentId = 'omp' | 'claude' | 'codex' | 'grok-build' | 'pi'
+
+export interface AioAgent {
+  id: AgentId
+  label: string
+  ready: boolean
+  reason?: string
+  defaultModel?: string
+}
+
+export interface AioModel {
+  id: string
+  label: string
+  description?: string
+  isDefault?: boolean
+  route?: { candidates: number; strategy: 'order' | 'rotate' }
+}
+
+export interface AioTask {
+  task: string
+  agent: AgentId
+  cwd: string
+  projectId?: string
+  model?: string
+  status: 'running' | 'idle' | 'failed'
+  generation: number
+  createdAt: string
+  updatedAt: string
+  lastResult?: string
+  error?: string
+}
+
+export interface AioTaskOutcome extends AioTask {
+  inputPending?: true
+  timedOut?: true
+}
+
+export interface StartTaskInput {
+  task: string
+  agent: AgentId
+  prompt: string
+  model?: string
+  timeoutMs?: number
+}
+
+export interface ContinueTaskInput {
+  task: string
+  prompt: string
+  timeoutMs?: number
+}
+
+export interface PlanTaskInput extends Omit<StartTaskInput, 'timeoutMs'> {
+  reason?: string
+  replaces?: string
+}
+
+export type AioPlanResult =
+  | { id: string; status: 'started'; tasks: AioTask[] }
+  | { id: string; status: 'failed'; tasks: AioTask[]; error: string }
+
+export interface AioEvent {
+  type: string
+  terminalId?: string
+  event?: Record<string, unknown>
+  [key: string]: unknown
+}
+
+export interface AioStatus {
+  connected: boolean
+  mode: 'bot' | 'desktop'
+  expiresAt?: string
+  projectId?: string
+}
+
+export interface AioClientOptions {
+  expectedProjectId?: string
+}
+
+export interface AioDisconnectResult extends AioStatus {
+  connected: false
+  mode: 'desktop'
+  remoteRevoked: boolean
+}
+
+export interface AioClient {
+  connect(code: string): Promise<AioStatus>
+  status(): Promise<AioStatus>
+  disconnect(): Promise<AioDisconnectResult>
+  getTask(task: string): Promise<AioTaskOutcome>
+  listAgents(): Promise<{ agents: AioAgent[] }>
+  listModels(agent: AgentId): Promise<{ models: AioModel[] }>
+  listTasks(): Promise<{ tasks: AioTask[] }>
+  startTask(input: StartTaskInput): Promise<AioTaskOutcome>
+  continueTask(input: ContinueTaskInput): Promise<AioTaskOutcome>
+  waitTask(task: string, timeoutMs?: number): Promise<AioTaskOutcome>
+  planTasks(tasks: readonly PlanTaskInput[]): Promise<AioPlanResult>
+  events(): Promise<{ events: AioEvent[]; inputPending?: true }>
+}
+
+export function createAioClient(options?: AioClientOptions): AioClient

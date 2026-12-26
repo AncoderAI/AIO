@@ -57,6 +57,40 @@ async function renderSidebar() {
 }
 
 describe('sidebar project categories', () => {
+  it('issues and revokes CLI access only after explicit actions for the selected project', async () => {
+    const issuePairingCode = vi.fn().mockResolvedValue({ code: 'one-time', expiresAt: new Date(Date.now() + 60_000).toISOString() })
+    const revokePairings = vi.fn().mockResolvedValue(true)
+    const listPairingOwners = vi.fn().mockResolvedValue([{ ownerId: 'cli:previous', tasks: ['demo'] }])
+    vi.stubGlobal('prime', { projects: { issuePairingCode, revokePairings, listPairingOwners } })
+    try {
+      await renderSidebar()
+      const row = [...container.querySelectorAll('.project-row')].find(item => item.textContent?.includes('Beta'))
+      if (!row) throw new Error('Missing Beta project')
+      await act(async () => { row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })) })
+      await click(button('CLI access'))
+      expect(document.body.textContent).toContain(projects[1].primaryFolder)
+      expect(listPairingOwners).toHaveBeenCalledWith('beta')
+      expect(issuePairingCode).not.toHaveBeenCalled()
+      await click(button('Create one-time code'))
+      expect(issuePairingCode).toHaveBeenCalledWith('beta')
+      expect(document.querySelector<HTMLInputElement>('.modal input')?.value).toBe('one-time')
+      await click(button('Revoke all CLI access'))
+      expect(revokePairings).toHaveBeenCalledWith('beta')
+      expect(document.querySelector('.modal input')).toBeNull()
+      const select = document.querySelector<HTMLSelectElement>('.modal select')!
+      expect(select.value).toBe('')
+      expect(select.textContent).toContain('demo')
+      await act(async () => {
+        select.value = 'cli:previous'
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await click(button('Create one-time code'))
+      expect(issuePairingCode).toHaveBeenLastCalledWith('beta', 'cli:previous')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('creates nested categories, moves projects, persists, and collapses the tree', async () => {
     await renderSidebar()
     await click(container.querySelector('[aria-label="Add project category"]')!)

@@ -1239,12 +1239,28 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
     case 'projects:search-project-files': return context.projectSearch.searchFiles(first, second, third)
     case 'projects:cancel-project-search': return context.projectSearch.cancel(first)
     case 'projects:add-selected': return addSelectedProject(context, first)
+    case 'projects:revoke-pairings': {
+      if (!context.botControl) throw new Error('CLI pairing is unavailable')
+      context.botControl.revokePairings(requireId(first, 'project id'))
+      return true
+    }
+    case 'projects:list-pairing-owners':
+    case 'projects:issue-pairing-code':
     case 'projects:open-folder': {
       const id = requireId(first, 'project id')
       const project = context.store.getProjects().find((candidate) => candidate.id === id)
       if (!project) throw new Error('Project folder is unavailable')
       const folder = await authorizedCwd(context, project.primaryFolder, project.id)
       if (!(await stat(folder)).isDirectory()) throw new Error('Project folder is unavailable')
+      if (request.channel === 'projects:list-pairing-owners') {
+        if (!context.botControl) throw new Error('CLI pairing is unavailable')
+        return context.botControl.listPairingOwners(folder, project.id)
+      }
+      if (request.channel === 'projects:issue-pairing-code') {
+        if (!context.botControl) throw new Error('CLI pairing is unavailable')
+        const ownerId = second === undefined ? undefined : requireString(second, 'CLI task owner', { min: 1, max: 64 })
+        return context.botControl.issuePairingCode(folder, project.id, ownerId)
+      }
       return folder
     }
     case 'projects:touch': {
@@ -1264,6 +1280,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       await context.agents.stopForProjectRoots(project.folders)
       await context.terminals?.killForProjectRoots(project.folders)
       await context.codeReader.closeForRoots(project.folders)
+      context.botControl?.revokePairings(id)
       return context.store.update((state) => {
         const previousLength = state.projects.length
         state.projects = state.projects.filter((candidate) => candidate.id !== id)
@@ -2256,6 +2273,7 @@ After context compaction or a restart, use task-list --json to find your existin
   }, { acquire: acquireCapacity })
   context.namedTasks = namedTasks
   context.botControl = new BotControlService(undefined, {
+    discoveryFile: join(homedir(), '.aio', 'control-v1.json'),
     directory: resolve(appDataPath, 'bot-task-queues-v1'),
     namedTasks,
     readProject: async (scope, command, query) => {

@@ -1,0 +1,28 @@
+{
+  "name": "@ancoder/aio-sdk",
+  "version": "0.2.1",
+  "description": "Node.js SDK and aio CLI for AIO desktop and Bot sessions",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.mts",
+      "default": "./index.mjs"
+    }
+  },
+  "types": "./index.d.mts",
+  "bin": {
+    "aio": "cli.mjs"
+  },
+  "files": [
+    "cli.mjs",
+    "control.mjs",
+    "index.mjs",
+    "index.d.mts"
+  ],
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "scripts": {
+    "test": "node --test test.mjs"
+  }
+}
