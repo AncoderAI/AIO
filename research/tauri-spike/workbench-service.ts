@@ -40,6 +40,8 @@ import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { AgentCliInstaller, canInstallAgentCli } from './cli-plugins/install-cli'
 import { HeadlessService, parseCodexReasoningEffort } from './headless-service'
+import { FeishuHost } from './feishu-host'
+import { createFeishuTransport } from './feishu-transport'
 import { HeadlessStartRequests } from './headless-start-requests'
 import { AdaptiveCapacityController, type CapacityRequest } from './adaptive-capacity'
 import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage, ompHistoryId, visibleHeadlessPrompt } from './headless-history'
@@ -106,6 +108,7 @@ interface ServiceContext {
   gateway: LlmGatewayService
   gatewayAgents: GatewayAgentConfig
   headless: HeadlessService
+  feishu: FeishuHost
   headlessStarts: HeadlessStartRequests
   headlessCapacity: AdaptiveCapacityController
   agentWorktrees: AgentWorktreeManager
@@ -841,6 +844,13 @@ async function dispatchModels(context: ServiceContext, agent: HeadlessProvider, 
 async function dispatch(context: ServiceContext, request: WireRequest): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
+    case 'feishu:status': return context.feishu.status()
+    case 'feishu:configure': return context.feishu.configure(first, second)
+    case 'feishu:pair': return context.feishu.pair(requireId(first, 'headless job id'))
+    case 'feishu:confirm':
+      if (request.args.length !== 1 || typeof first !== 'string') throw new TypeError('请指定唯一的飞书配对申请')
+      return context.feishu.confirm(first)
+    case 'feishu:disable': return context.feishu.disable()
     case 'grok-build:status': return context.grokBuild.status()
     case 'grok-build:list-models': return context.grokBuild.listModels()
     case 'grok-build:login': return context.grokBuild.login()
@@ -1866,6 +1876,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     closeBot: (id) => context.botControl?.close(id) ?? Promise.resolve(),
     diagnostic: (message) => diagnostic(message),
     publish: (job: HeadlessJob) => {
+      context.feishu.onJob(job)
       if (job.status === 'idle' && job.role === 'bot' && job.projectId) {
         const projectId = job.projectId
         const settling = headlessRecovery.clearProject(projectId)
@@ -1898,6 +1909,9 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       }
     },
   })
+  const feishu = new FeishuHost(headless, createFeishuTransport, (projectId) =>
+    context.shuttingDown || recoveringHeadlessProjects.has(projectId)
+    || startingWorktreeProjects.has(projectId) || settlingWorktreeProjects.has(projectId))
   let worktreeRetryActive = false
   const worktreeRetryTimer = setInterval(() => {
     if (worktreeRetryActive || context.shuttingDown) return
@@ -1951,7 +1965,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   context = { store, discovery, initialDiscovery, quota, sessions, ompHistory, catalog, agents, git, codeReader, projectSearch, desktopIdes, gateway, gatewayAgents, coding, codingCliHistory, launchLedger, codingPlugins, cliInstaller, plugins: new PluginService(
     () => discovery.executable('omp') ?? null,
     (path) => authorizedCwd(context, path),
-  ), ompHeadless, grokBuild, headless, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => {
+  ), ompHeadless, grokBuild, headless, feishu, agentWorktrees, worktreeAutomation, terminalWorktreeDelivery, settlingWorktreeProjects, startingWorktreeProjects, recoveringHeadlessProjects, stopWorktreeRetry: () => {
     clearInterval(worktreeRetryTimer)
     clearInterval(disposalTimer)
     return disposalTask ?? Promise.resolve()
@@ -2303,6 +2317,7 @@ After context compaction or a restart, use task-list --json to find your existin
   ])
   // Panel reads must not queue behind checkout or agent startup.
   const panelReads = new Set(['subscriptions:list', 'projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
+    'feishu:status', 'feishu:configure', 'feishu:pair', 'feishu:confirm', 'feishu:disable',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
     'headless:dispatch-status', 'headless:list-running-jobs',
     'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'app:open-document', 'git:status', 'git:diff', 'git:history'])
@@ -2365,6 +2380,7 @@ After context compaction or a restart, use task-list --json to find your existin
     return completed
   }
   context.shuttingDown = true
+  context.feishu.disable()
   usageWorker.close()
   const admittedWrites = Promise.all([queue, context.stopWorktreeRetry()])
   context.worktreeAutomation.closeAdmission()
