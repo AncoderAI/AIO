@@ -188,7 +188,18 @@ export default function App() {
   const sidebarHiddenForPage = UTILITY_VIEWS.has(view)
   const [gitGraphOpen, setGitGraphOpen] = useState(false)
   const [gitGraphMounted, setGitGraphMounted] = useState(false)
+  const predictionSequence = useRef(0)
+  const [predictionPanel, setPredictionPanel] = useState<{
+    id: number
+    projectId: string
+    cwd: string
+    action: Prediction
+    settle(success: boolean): void
+    status?: GitStatus
+  }>()
   const gitGraphVisible = gitGraphOpen && view === 'session'
+  const gitPrediction = predictionPanel?.action.type === 'git' ? predictionPanel : undefined
+  const sessionHiddenByGit = gitGraphVisible && !gitPrediction
   const historyOpenRequest = useRef(0)
   const cancelHistoryOpen = useCallback(() => { historyOpenRequest.current++ }, [])
   const setView = useCallback((nextView: WorkspaceView) => {
@@ -601,7 +612,7 @@ export default function App() {
     reconcileTranscriptForEvent: workspace.reconcileTranscriptForEvent,
     showExtensionUi: extension.showExtensionUi, clearExtensionUi: extension.clearExtensionUi,
     refreshGit, refreshGitOnTerminalEvent: Boolean(activeCwd),
-    activeSessionVisible: view === 'session' && !gitGraphVisible,
+    activeSessionVisible: view === 'session' && !sessionHiddenByGit,
   })
 
   useEffect(() => { void refreshGit(); return () => { gitRequestRef.current += 1 } }, [refreshGit])
@@ -755,20 +766,12 @@ export default function App() {
     if (gitSnapshot.cwd === activeCwd) void refreshGit()
   }, [activeCwd, gitSnapshot.cwd, refreshGit, setView])
   const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
-  const predictionSequence = useRef(0)
-  const [predictionPanel, setPredictionPanel] = useState<{
-    id: number
-    projectId: string
-    cwd: string
-    action: Prediction
-    settle(success: boolean): void
-    status?: GitStatus
-  }>()
+  const [headlessPredictionScope, setHeadlessPredictionScope] = useState<string>()
   const settlePrediction = predictionPanel?.settle
   useLayoutEffect(() => () => settlePrediction?.(false), [settlePrediction])
   useLayoutEffect(() => {
     setPredictionPanel(undefined)
-  }, [activeProjectId, activeCwd, workspace.activeSessionId, activeHeadlessHistoryId, view])
+  }, [activeProjectId, activeCwd, workspace.activeSessionId, headlessPredictionScope, view])
   useLayoutEffect(() => {
     if (predictionPanel && !(predictionPanel.action.type === 'git' ? gitGraphOpen : filesOpen)) setPredictionPanel(undefined)
   }, [filesOpen, gitGraphOpen, predictionPanel])
@@ -807,7 +810,6 @@ export default function App() {
   const fileProject = useMemo(() => activeProject && filePrediction && filePrediction.cwd !== activeProject.primaryFolder
     ? { ...activeProject, id: filePrediction.projectId, primaryFolder: filePrediction.cwd, folders: [filePrediction.cwd] }
     : activeProject, [activeProject, filePrediction])
-  const gitPrediction = predictionPanel?.action.type === 'git' ? predictionPanel : undefined
   const hideSidebarOnExit = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (!autoHidePanels) return
     if (event.relatedTarget instanceof Element && event.relatedTarget.closest('.auto-hide-panel--sidebar, [data-testid="sidebar-hover-trigger"]')) return
@@ -1877,7 +1879,7 @@ export default function App() {
           {gitPrediction ? <GitWorkspace key={gitPrediction.cwd} active={gitGraphVisible} projectRoot={gitPrediction.cwd} projectName={gitPrediction.cwd} status={gitPrediction.status ?? { isRepo: false, files: [] }} statusPending={!gitPrediction.status} onPredictionReady={gitPrediction.settle} onRefreshStatus={refreshPredictionGit} /> : <GitWorkspace key={activeCwd} active={gitGraphVisible} projectRoot={activeCwd} projectName={activeProject?.name} status={git} statusPending={Boolean(bridge && activeCwd && !activeProject?.inferred && gitSnapshot.cwd !== activeCwd)} onRefreshStatus={refreshGit} />}
         </Suspense>
       </section> : null}
-      <div className="workbench__content" hidden={gitGraphVisible && !gitPrediction}><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
+      <div className="workbench__content" hidden={sessionHiddenByGit}><div ref={layout.workspaceRowRef} className="session-workspace" style={{ '--inspector-width': `${layout.inspectorWidth}px`, '--terminal-height': `${layout.terminalHeight}px` } as CSSProperties}>
         <div ref={layout.sessionWorkspaceRef} className="conversation-column">
           {dualWorkspaceEnabled ? <>
             <div className="dual-workspace-viewport" hidden={view !== 'session'}>
@@ -1921,6 +1923,7 @@ export default function App() {
                   resolveModelRoute={resolveGatewayRoute}
                   renderModelPicker={headlessModelPicker}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
+                  onPredictionScopeChange={setHeadlessPredictionScope}
                   onActiveProjectBotChange={setActiveProjectBotOwnerId}
                   onTrashChange={refreshTrashedWorktrees}
                   onNavigate={cancelHistoryOpen}

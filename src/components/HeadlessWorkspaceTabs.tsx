@@ -2,7 +2,7 @@ import { ArrowLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, 
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import type { Prediction } from '@/lib/prediction'
-import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
+import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle, usePredictionHistoryScope } from './HeadlessBotWorkspace'
 import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from './HeadlessWorkspaceOverview'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
 import { errorMessage, isWorktreeBaseUnavailable } from '@/lib/errors'
@@ -383,13 +383,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   resolveModelRoute?(provider: HeadlessProvider, fallback?: string): Promise<string | undefined>
   renderModelPicker?(provider: HeadlessProvider | undefined, role: 'ordinary' | 'bot', disabled: boolean, route?: string, companion?: boolean): ReactNode
   onActiveHistoryChange?(id?: string): void
+  onPredictionScopeChange?(scope: string): void
   onNavigate?(): void
   onActiveProjectBotChange?(activeOwnerId?: string): void
   onTrashChange?(): void
   onError?(error: unknown): void
   onPredictionAction?(action: Prediction, target: { projectId: string; cwd: string }): Promise<boolean> | undefined
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projects, projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, skills, onEnableSkill, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onNavigate, onActiveProjectBotChange, onTrashChange, onError, onPredictionAction, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ projects, projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, skills, onEnableSkill, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onPredictionScopeChange, onNavigate, onActiveProjectBotChange, onTrashChange, onError, onPredictionAction, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -1063,6 +1064,11 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     if (delay) hoverTimer.current = window.setTimeout(load, delay)
     else load()
   }
+  const predictionScope = usePredictionHistoryScope(
+    JSON.stringify([panelScope, panelId, selectedTab?.projectId, selectedTab?.cwd, selectedTab?.provider, selectedTab?.botConversationId]),
+    selectedTab?.initialSession, selectedTab?.resume, selectedTab?.botConversationId,
+  )
+  useLayoutEffect(() => { onPredictionScopeChange?.(predictionScope) }, [onPredictionScopeChange, predictionScope])
   const activeHistoryId = selectedTab && historyId(selectedTab)
   useLayoutEffect(() => { onActiveHistoryChange?.(activeHistoryId) }, [activeHistoryId, onActiveHistoryChange])
   useLayoutEffect(() => {
