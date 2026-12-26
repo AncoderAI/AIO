@@ -321,7 +321,8 @@ describe('sidebar terminal restoration', () => {
       expandedHistoryProjects={new Set([firstProject.id])} pendingHistoryProjects={new Set([firstProject.id])}
     />) })
     expect(container.textContent).toContain('OMP')
-    expect(container.textContent).toContain('Loading conversation titles')
+    expect(container.querySelector('.project-row [role="status"]')?.textContent).toContain('Loading conversation titles')
+    expect(container.querySelector('.session-list [role="status"]')).toBeNull()
     expect(container.querySelectorAll('.session-row-wrap')).toHaveLength(8)
     expect(container.textContent).toContain('Conversation 9')
     expect(container.textContent).not.toContain('Finished')

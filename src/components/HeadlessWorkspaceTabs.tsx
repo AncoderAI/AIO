@@ -45,6 +45,8 @@ interface HeadlessWorkspaceTab {
   grokBuildModel?: string
   initialSession?: HeadlessSession
   readOnly?: boolean
+  archiveOnly?: boolean
+  needsValidation?: boolean
   lastUserInput?: string
   resume?: string
   handoffPendingResume?: boolean
@@ -106,6 +108,7 @@ function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab |
     ...(role === 'bot' && tab.handoffPendingResume === true ? { handoffPendingResume: true } : {}),
     ...(!projectBot && storedText(tab.branch, 255) ? { branch: storedText(tab.branch, 255) } : {}),
     ...(!projectBot && storedText(tab.worktreeId, 256) ? { worktreeId: storedText(tab.worktreeId, 256) } : {}),
+    ...(!projectBot && tab.needsValidation === true ? { needsValidation: true } : {}),
     ...(typeof tab.submitted === 'boolean' ? { submitted: tab.submitted } : {}),
     ...(tab.closed === true && projectBot ? { closed: true } : {}),
     ...(typeof tab.lastActivityAt === 'number' && Number.isFinite(tab.lastActivityAt)
@@ -120,6 +123,10 @@ function activityTimestamp(value?: string): number | undefined {
 
 function tabActivityTime(tab: HeadlessWorkspaceTab): number | undefined {
   return Math.max(tab.lastActivityAt ?? 0, activityTimestamp(tab.initialSession?.updatedAt) ?? 0) || undefined
+}
+
+function matchesWorktree(tab: HeadlessWorkspaceTab, target: { projectId: string; cwd: string }, id?: string) {
+  return Boolean(id && tab.worktreeId === id && tab.projectId === target.projectId && tab.cwd === target.cwd)
 }
 
 function historyId(tab: HeadlessWorkspaceTab): string | undefined {
@@ -153,7 +160,7 @@ function snapshotTab(tab: HeadlessWorkspaceTab) {
     ordinal: tab.ordinal, codexModel: tab.codexModel, codexReasoningEffort: tab.codexReasoningEffort,
     grokBuildModel: tab.grokBuildModel, resume: tab.resume, branch: tab.branch,
     handoffPendingResume: tab.handoffPendingResume,
-    worktreeId: tab.worktreeId, submitted: tab.submitted, lastActivityAt: tabActivityTime(tab),
+    needsValidation: tab.needsValidation, worktreeId: tab.worktreeId, submitted: tab.submitted, lastActivityAt: tabActivityTime(tab),
   }
 }
 
@@ -240,6 +247,7 @@ interface TabPreparation {
 
 export interface HeadlessWorkspaceTabsHandle {
   prefetchProject(projectId: string, cwd: string, summaries: Promise<HeadlessSessionSummary[]>): void
+  loadedSession(summary: HeadlessSessionSummary, projectCwd: string, options?: { suspendWrites: boolean }): HeadlessSession | undefined
   selectLoadedSession(summary: HeadlessSessionSummary, projectCwd: string): boolean
   openTab(provider: HeadlessProvider, role?: 'bot'): void
   openProjectBot(ownerProjectId: string, primaryFolder: string): void
@@ -366,6 +374,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   projectId?: string
   cwd?: string
   branch?: string
+  previewSession?: HeadlessSession
   sessionWorktreeUnavailable?: boolean
   projects?: readonly { id: string; primaryFolder: string }[]
   defaultProvider?: TerminalAgent
@@ -390,7 +399,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   onError?(error: unknown): void
   onPredictionAction?(action: Prediction, target: { projectId: string; cwd: string }): Promise<boolean> | undefined
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
-}>(function HeadlessWorkspaceTabs({ projects, projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, skills, onEnableSkill, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onPredictionScopeChange, onNavigate, onActiveProjectBotChange, onTrashChange, onError, onPredictionAction, onOpenFileLink }, forwardedRef) {
+}>(function HeadlessWorkspaceTabs({ previewSession, projects, projectId, cwd, branch, sessionWorktreeUnavailable, defaultProvider, cliPlugins, skills, onEnableSkill, legacy, legacyTitle, legacyUpdatedAt, legacyMessages, cardsLayout = false, onCardsLayoutChange, messageEnterAction, getModelRoute, resolveModelRoute, renderModelPicker, onActiveHistoryChange, onPredictionScopeChange, onNavigate, onActiveProjectBotChange, onTrashChange, onError, onPredictionAction, onOpenFileLink }, forwardedRef) {
   const { locale, t } = useI18n()
   const grokBuild = useGrokBuildStatus()
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
@@ -597,17 +606,34 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     showDetail(ownerProjectId, id)
   }, [cwd, defaultProvider, projectId, showDetail])
 
-  const selectLoadedSession = useCallback((summary: HeadlessSessionSummary, projectCwd: string) => {
+  const loadedTab = useCallback((summary: HeadlessSessionSummary, projectCwd: string) => {
     const key = scopeKey(summary.projectId, projectCwd)
-    if (!key || !reconciledTrash) return false
+    if (!key || !reconciledTrash) return
     const tab = scopesRef.current[key]?.tabs.find((item) => item.initialSession?.id === summary.id
-      && !item.readOnly && !item.hydrationError && item.initialSession.updatedAt === summary.updatedAt
+      && !item.hydrationError && item.initialSession.updatedAt === summary.updatedAt
+      && item.initialSession.botConversationId === summary.botConversationId
       && item.initialSession.resume === summary.resume && item.cwd === summary.cwd && item.provider === summary.pluginId && item.role === summary.role)
-    if (!tab || closingTabs.current.has(runtimeTabKey(key, tab.id))) return false
+    if (!tab || closingTabs.current.has(runtimeTabKey(key, tab.id))) return
+    return { key, tab }
+  }, [reconciledTrash])
+
+  const loadedSession = useCallback((summary: HeadlessSessionSummary, projectCwd: string, options?: { suspendWrites: boolean }) => {
+    const loaded = loadedTab(summary, projectCwd)
+    // Ending a preview (including navigation or a rejected check) is not authorization to send.
+    if (options?.suspendWrites && loaded && !loaded.tab.readOnly && !loaded.tab.needsValidation) {
+      updateTab(loaded.key, loaded.tab.id, { needsValidation: true })
+    }
+    return loaded?.tab.initialSession
+  }, [loadedTab, updateTab])
+
+  const selectLoadedSession = useCallback((summary: HeadlessSessionSummary, projectCwd: string) => {
+    const loaded = loadedTab(summary, projectCwd)
+    if (!loaded || loaded.tab.readOnly || loaded.tab.needsValidation) return false
+    const { key, tab } = loaded
     setScopes((current) => ({ ...current, [key]: { ...current[key], activeId: tab.id } }))
     showDetail(summary.projectId, key)
     return true
-  }, [reconciledTrash, showDetail])
+  }, [loadedTab, showDetail])
 
   const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string, readOnly = false) => {
     if (isProjectBot(session, ownerProjectId)) {
@@ -624,12 +650,24 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           && session.botConversationId && tab.botConversationId === session.botConversationId)
         ?? scope.tabs.find((tab) => !historyId(tab) && tab.provider === session.pluginId && tab.role === session.role
           && (session.resume ? tab.resume === session.resume : !tab.resume && worktreeId && tab.worktreeId === worktreeId))
-      if (existing && !readOnly && !existing.readOnly) {
+      // A reused path cannot establish identity. Keep downgraded workspaces mounted for drafts and jobs.
+      if (existing && (readOnly || existing.readOnly || (existing.worktreeId && !matchesWorktree(existing, session, worktreeId)))) {
+        const archived = readOnly || !matchesWorktree(existing, session, worktreeId)
+        const updated = {
+          ...existing, initialSession: session, hydrationError: undefined, readOnly: archived,
+          needsValidation: undefined, resume: archived ? undefined : session.resume,
+        }
+        return { ...current, [key]: { ...scope, activeId: existing.id,
+          tabs: scope.tabs.map((tab) => tab === existing ? updated : tab),
+        } }
+      }
+      if (existing) {
         if (existing.role === 'bot' && (existing.provider !== session.pluginId || existing.handoffPendingResume)) {
           return { ...current, [key]: { ...scope, activeId: existing.id } }
         }
         const hydrated: HeadlessWorkspaceTab = {
           ...existing,
+          needsValidation: undefined,
           hydrationError: undefined,
           initialSession: session,
           submitted: true,
@@ -643,7 +681,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         } }
       }
       const tab: HeadlessWorkspaceTab = {
-        id: existing?.id ?? `history-${session.id}`,
+        id: `history-${session.id}`,
         projectId: session.projectId,
         cwd: session.cwd,
         ownerProjectId,
@@ -658,9 +696,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         running: false,
         initialSession: session,
         submitted: true,
-        ...(readOnly ? { readOnly: true } : { resume: session.resume, worktreeId }),
+        ...(readOnly ? { readOnly: true, archiveOnly: true } : { resume: session.resume, worktreeId }),
       }
-      const tabs = existing ? scope.tabs.map((candidate) => candidate === existing ? tab : candidate) : [...scope.tabs, tab]
+      const tabs = [...scope.tabs, tab]
       return { ...current, [key]: { ...scope, tabs, activeId: tab.id } }
     })
     // Publish ownership before a concurrent close checks the last committed scopes.
@@ -677,8 +715,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const key = scopeKey(tab.ownerProjectId, projectCwd)!
     const current = scopesRef.current
     const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
-    const tabs = scope.tabs.filter((candidate) => !candidate.readOnly || (candidate.id !== tab.id && candidate.cwd !== tab.cwd))
-    const existing = tabs.find((candidate) => candidate.id === tab.id || candidate.worktreeId === tab.worktreeId)
+    const tabs = scope.tabs.filter((candidate) => !candidate.archiveOnly || candidate.id !== tab.id)
+      .map((candidate) => candidate.readOnly && candidate.id === tab.id && matchesWorktree(candidate, tab, tab.worktreeId)
+        ? { ...candidate, readOnly: false, resume: tab.resume } : candidate)
+    const existing = tabs.find((candidate) => candidate.id === tab.id || (!candidate.readOnly && matchesWorktree(candidate, tab, tab.worktreeId)))
     const next = { ...current, [key]: { ...scope, tabs: existing ? tabs : [...tabs, tab], activeId: existing?.id ?? tab.id } }
     persistScopes(next)
     scopesRef.current = next
@@ -721,7 +761,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const hydrateTab = useCallback(async (key: string, tab: HeadlessWorkspaceTab, prefetch = false) => {
     const projectBot = isProjectBot(tab, tab.ownerProjectId)
     const pendingHandoff = tab.role === 'bot' && tab.handoffPendingResume ? tab.botConversationId : undefined
-    if (tab.closed || (projectBot ? tab.historyChecked : !tab.resume && !historyId(tab) && !pendingHandoff)
+    if ((prefetch && tab.archiveOnly) || tab.closed || (projectBot ? tab.historyChecked : !tab.resume && !historyId(tab) && !pendingHandoff)
       || tab.initialSession || tab.running || tab.preparing || tab.preparationError || tab.hydrationError) return
     const runtimeKey = runtimeTabKey(key, tab.id)
     const pending = hydratingTabs.current.get(runtimeKey)
@@ -749,6 +789,13 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         return
       }
       if (!readSession) return
+      if (tab.archiveOnly) {
+        const session = await readSession(tab.ownerProjectId, historyId(tab)!)
+        if (!session || session.id !== historyId(tab) || session.cwd !== tab.cwd) {
+          apply({ hydrationError: locale === 'zh-CN' ? '?????' : 'This conversation is unavailable' })
+        } else apply({ initialSession: session })
+        return
+      }
       const cached = warmSessionList.current
       let summary = !projectBot && cached?.projectId === tab.ownerProjectId && cached.expiresAt > Date.now()
         ? findHistorySession(cached.summaries, tab) : undefined
@@ -801,8 +848,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     if (tab) void hydrateTab(key, tab, true)
   }, [cardsLayout, hydrateTab, reconciledTrash])
 
-  useImperativeHandle(forwardedRef, () => ({ openTab, openProjectBot, showConversation, selectLoadedSession, restoreSession, restoreWorktreeTab, prefetchProject }),
-    [openTab, openProjectBot, showConversation, selectLoadedSession, restoreSession, restoreWorktreeTab, prefetchProject])
+  useImperativeHandle(forwardedRef, () => ({ openTab, openProjectBot, showConversation, loadedSession, selectLoadedSession, restoreSession, restoreWorktreeTab, prefetchProject }),
+    [openTab, openProjectBot, showConversation, loadedSession, selectLoadedSession, restoreSession, restoreWorktreeTab, prefetchProject])
 
   useEffect(() => {
     const list = window.prime?.projects?.listTrashedAgentWorktrees
@@ -886,7 +933,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const claim = window.prime?.projects?.claimAgentWorktree
     if (!claim) return
     for (const scope of Object.values(scopes)) for (const tab of scope.tabs) {
-      if (isProjectBot(tab, tab.ownerProjectId) || !tab.worktreeId || claimedTabs.current.has(tab.worktreeId)) continue
+      if (tab.readOnly || tab.needsValidation || isProjectBot(tab, tab.ownerProjectId) || !tab.worktreeId || claimedTabs.current.has(tab.worktreeId)) continue
       const id = tab.worktreeId
       claimedTabs.current.add(id)
       void claim(tab.sourceCwd, id).catch(() => { claimedTabs.current.delete(id) })
@@ -1056,6 +1103,18 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   }
   const allTabs = reconciledTrash ? Object.entries(scopes).flatMap(([scope, value]) =>
     value.tabs.filter((tab) => !tab.closed).map((tab) => ({ scope, tab }))) : []
+  // Only swap the displayed page. Selection, persistence and hydration follow the committed panel.
+  const preview = previewSession && allTabs.find(({ scope, tab }) =>
+    scope === currentScope && tab.ownerProjectId === projectId && tab.initialSession === previewSession)?.tab
+  // A tab opened as an archive has never accepted input. Keep its identity for on-demand reload.
+  useEffect(() => {
+    for (const { scope, tab } of allTabs) {
+      if (tab.archiveOnly && tab.initialSession && tab !== selectedTab && tab !== preview) {
+        updateTab(scope, tab.id, { initialSession: undefined, lastActivityAt: tabActivityTime(tab) })
+      }
+    }
+  }, [allTabs, preview, selectedTab, updateTab])
+  const showOverviewPage = overviewVisible && !preview
   const bottomTabs = allTabs.filter(({ scope }) => scope === currentScope || scope === projectBotScope)
   const codexQuotaLow = useCodexQuotaLow(allTabs.some(({ tab }) => tab.role === 'bot' && tab.provider === 'codex'))
 
@@ -1272,19 +1331,19 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     </div>
   )
 
-  return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs" data-cards-view={cardsLayout ? overviewVisible ? 'overview' : 'detail' : undefined}>
-    {cardsLayout && <div className="headless-workspace-tabs__overview" hidden={!overviewVisible}><HeadlessWorkspaceOverview
+  return <section className="headless-workspace-tabs" data-testid="headless-workspace-tabs" data-cards-view={cardsLayout ? showOverviewPage ? 'overview' : 'detail' : undefined}>
+    {cardsLayout && <div className="headless-workspace-tabs__overview" hidden={!showOverviewPage}><HeadlessWorkspaceOverview
       key={projectId}
       locale={locale}
-      visible={overviewVisible}
+      visible={showOverviewPage}
       entries={overviewEntries}
     >{layoutSwitch}</HeadlessWorkspaceOverview></div>}
-    {cardsLayout && !overviewVisible && <header className="headless-workspace-tabs__detail">
+    {cardsLayout && !showOverviewPage && <header className="headless-workspace-tabs__detail">
       <button type="button" className="button button--compact" onClick={showOverview}>
         <ArrowLeft size={14} aria-hidden="true" />
         {locale === 'zh-CN' ? '返回会话总览' : 'Back to sessions'}
       </button>
-      <strong title={focusedTitle}>{focusedTitle}</strong>
+      <strong title={preview?.initialSession?.title ?? focusedTitle}>{preview?.initialSession?.title ?? focusedTitle}</strong>
     </header>}
     {!cardsLayout && layoutSwitch && <div className="headless-workspace-overview__actions">{layoutSwitch}</div>}
     {!cardsLayout && (legacyTitle || bottomTabs.length) ? <header className="headless-workspace-tabs__bar">
@@ -1297,7 +1356,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             onPointerEnter={(event) => { if (event.pointerType === 'mouse' || event.pointerType === 'pen') prefetchTab(scope, tab, 60) }}
             onPointerLeave={cancelTabPrefetch}
             onFocus={() => prefetchTab(scope, tab)}
-            onClick={() => select(tab.id, scope)}>
+            disabled={tab === preview} onClick={() => select(tab.id, scope)}>
             {tabName(tab)}
             {tab.running ? <span className="headless-workspace-tab__running" title={copy.running} aria-hidden="true" /> : null}
             {tab.branch ? <small>{tab.branch.split('/').at(-1)}</small> : null}
@@ -1307,8 +1366,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       </div>
     </header> : null}
     <div className="headless-workspace-tabs__pages">
-      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={!legacyVisible}>{legacy(legacyVisible, creationMenus(), visibleScope.codexModel, visibleScope.codexReasoningEffort)}</div>
-      {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} hidden={scope !== panelScope || panelId !== tab.id} key={runtimeTabKey(scope, tab.id)}>
+      <div className="headless-workspace-tabs__page" data-headless-tab={LEGACY_ID} hidden={!!preview || !legacyVisible}>{legacy(legacyVisible, creationMenus(), visibleScope.codexModel, visibleScope.codexReasoningEffort)}</div>
+      {allTabs.map(({ scope, tab }) => <div className="headless-workspace-tabs__page" data-headless-tab={tab.id} key={runtimeTabKey(scope, tab.id)}
+        hidden={preview ? preview !== tab : scope !== panelScope || panelId !== tab.id}
+        inert={preview === tab || undefined} aria-busy={preview === tab || undefined}>
         {tab.preparationError && <button className="button button--compact" type="button" onClick={() => {
           const entry = preparations.current.get(runtimeTabKey(scope, tab.id))
           if (!entry) return
@@ -1321,11 +1382,12 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             void hydrateTab(scope, { ...tab, hydrationError: undefined })
           }}>{locale === 'zh-CN' ? '重新读取会话' : 'Retry session history'}</button>
         </div>}
-        {isProjectBot(tab, tab.ownerProjectId) && !tab.historyChecked
+        {(tab.archiveOnly && !tab.initialSession) || (isProjectBot(tab, tab.ownerProjectId) && !tab.historyChecked)
           ? !tab.hydrationError && <p role="status">{t('sidebar.sessionHistory.loading')}</p>
           : <HeadlessBotWorkspace
           readOnly={tab.readOnly}
-          key={tab.readOnly ? `history:${tab.initialSession?.id}:${tab.initialSession?.updatedAt}` : isProjectBot(tab, tab.ownerProjectId) ? tab.initialSession?.id : undefined}
+          needsValidation={tab.needsValidation}
+          key={isProjectBot(tab, tab.ownerProjectId) ? tab.initialSession?.id : undefined}
           skills={skills} onEnableSkill={onEnableSkill}
           ref={(value) => {
             const key = runtimeTabKey(scope, tab.id)
@@ -1371,9 +1433,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           available={!optionDisabled(tab.provider)}
           unavailableDetail={unavailableDetail(tab.provider)}
           messageEnterAction={messageEnterAction}
-          visible={scope === panelScope && panelId === tab.id}
+          preview={preview === tab}
+          visible={preview !== tab && scope === panelScope && panelId === tab.id}
           onRunningChange={(running, route) => setRunning(scope, tab.id, running, route)}
-          onPredictionAction={scope === panelScope && panelId === tab.id && onPredictionAction && !tab.preparing && !tab.preparationError
+          onPredictionAction={!preview && scope === panelScope && panelId === tab.id && onPredictionAction && !tab.preparing && !tab.preparationError
             ? (action) => onPredictionAction(action, { projectId: tab.projectId, cwd: tab.cwd }) : undefined}
           onOpenFileLink={onOpenFileLink}
         />}

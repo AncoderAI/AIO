@@ -371,6 +371,103 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     }
   })
 
+  it.each([false, true])('renders the loaded transcript without activating its composer during preview (cards=%s)', async (cardsLayout) => {
+    window.localStorage.clear()
+    const ref = createRef<HeadlessWorkspaceTabsHandle>()
+    const session = {
+      id: 'preview', projectId: 'isolated', cwd: '/tree', pluginId: 'omp' as const, resume: 'one',
+      title: 'Preview', updatedAt: '2026-12-10T13:00:00Z', messages: [{ role: 'assistant' as const, text: 'saved answer' }],
+    }
+    const render = (preview: boolean) => act(async () => root.render(
+      <HeadlessWorkspaceTabs ref={ref} projectId="a" cwd="/a" cardsLayout={cardsLayout}
+        previewSession={preview ? session : undefined} legacy={() => <span>original</span>} />,
+    ))
+    await render(false)
+    await act(async () => ref.current?.restoreSession(session, '/a', 'a', 'tree'))
+    await act(async () => ref.current?.showConversation('a', '/a'))
+    const visible = () => container.querySelector('[data-headless-tab]:not([hidden])')
+    expect(visible()?.textContent).toContain('original')
+    await render(true)
+    expect(visible()?.textContent).toContain('saved answer')
+    expect(visible()?.matches('[inert][aria-busy="true"]')).toBe(true)
+    expect(visible()?.querySelector('textarea')?.disabled).toBe(true)
+    await render(false)
+    expect(visible()?.textContent).toContain('original')
+  })
+
+  it('releases inactive cold archives and never grants writes to a replacement at the same path', async () => {
+    window.localStorage.clear()
+    const ref = createRef<HeadlessWorkspaceTabsHandle>()
+    const session = {
+      id: 'old', projectId: 'a', cwd: '/tree', pluginId: 'omp' as const, title: 'Old',
+      updatedAt: '2026-12-10T13:00:00Z', messages: [{ role: 'assistant' as const, text: 'saved reply' }],
+    }
+    const { readSession } = historyBridge(vi.fn().mockResolvedValue(session))
+    await act(async () => root.render(<HeadlessWorkspaceTabs ref={ref} projectId="a" cwd="/a" legacy={() => null} />))
+    await act(async () => ref.current?.restoreSession(session, '/a', 'a', undefined, true))
+    expect(ref.current?.loadedSession(session, '/a')).toBe(session)
+    await act(async () => ref.current?.showConversation('a', '/a'))
+    expect(ref.current?.loadedSession(session, '/a')).toBeUndefined()
+    expect(container.querySelector('[data-headless-tab="history-old"] [data-testid="headless-bot-workspace"]')).toBeNull()
+    expect(readSession).not.toHaveBeenCalled()
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="tab"]')?.click())
+    expect(readSession).toHaveBeenCalledExactlyOnceWith('a', 'old')
+    expect(container.textContent).toContain('saved reply')
+    await act(async () => ref.current?.restoreSession({ ...session, projectId: 'replacement' }, '/a', 'a', 'new-id'))
+    expect(container.querySelector('[data-headless-tab="history-old"] textarea')).toBeNull()
+    expect(ref.current?.selectLoadedSession(session, '/a')).toBe(false)
+  })
+
+  it('keeps writes suspended across restart until the original worktree is verified', async () => {
+    window.localStorage.clear()
+    const ref = createRef<HeadlessWorkspaceTabsHandle>()
+    const session = {
+      id: 'pending', projectId: 'isolated', cwd: '/tree', pluginId: 'omp' as const,
+      title: 'Pending', resume: 'resume-pending', updatedAt: '2026-12-10T13:00:00Z', messages: [],
+    }
+    const show = (key: string) => act(async () => root.render(
+      <HeadlessWorkspaceTabs key={key} ref={ref} projectId="a" cwd="/a" legacy={() => null} />,
+    ))
+    const editor = () => container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')
+    await show('first')
+    await act(async () => ref.current?.restoreSession(session, '/a', 'a', 'tree'))
+    expect(editor()?.disabled).toBe(false)
+    act(() => { ref.current?.loadedSession({ ...session, projectId: 'a' }, '/a', { suspendWrites: true }) })
+    expect(editor()?.disabled).toBe(true)
+    await show('restart')
+    expect(editor()?.disabled).toBe(true)
+    await act(async () => ref.current?.restoreSession(session, '/a', 'a', 'tree'))
+    expect(editor()?.disabled).toBe(false)
+  })
+
+  it('preserves a draft through archive checks and requires the original worktree to resume', async () => {
+    window.localStorage.clear()
+    const ref = createRef<HeadlessWorkspaceTabsHandle>()
+    await act(async () => root.render(<HeadlessWorkspaceTabs ref={ref} projectId="a" cwd="/a" legacy={() => null} />))
+    const session = {
+      id: 'one', projectId: 'isolated', cwd: '/tree', pluginId: 'omp' as const, resume: 'one',
+      title: 'One', updatedAt: '2026-12-10T13:00:00Z', messages: [{ role: 'assistant' as const, text: 'saved' }],
+    }
+    const restore = (tree?: string, archived = false) => act(async () =>
+      ref.current?.restoreSession(session, '/a', 'a', tree, archived))
+    const editor = () => container.querySelector<HTMLTextAreaElement>('[data-headless-tab]:not([hidden]) textarea')
+    await restore('original')
+    const input = editor()!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'unfinished')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await restore(undefined, true)
+    expect(editor()).toBeNull()
+    expect(ref.current?.selectLoadedSession({ ...session, projectId: 'a' }, '/a')).toBe(false)
+    await act(async () => ref.current?.showConversation('a', '/a'))
+    expect(ref.current?.loadedSession({ ...session, projectId: 'a' }, '/a')).toBe(session)
+    await restore('replacement')
+    expect(editor()).toBeNull()
+    await restore('original')
+    expect(editor()?.value).toBe('unfinished')
+  })
+
   it('refreshes stale snapshots and keeps archived history out of writable fast selection', async () => {
     window.localStorage.clear()
     const ref = createRef<HeadlessWorkspaceTabsHandle>()
