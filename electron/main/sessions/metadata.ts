@@ -1,3 +1,4 @@
+import { predictionRequestId, visibleAnswer, visiblePrompt } from '../../../src/lib/prediction-protocol'
 import { createReadStream, type Stats } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { basename } from 'node:path'
@@ -98,6 +99,7 @@ function createAccumulator(filePath: string, fileStat: Stats): MetadataAccumulat
 
 /** The subset of accumulator state that `message` records update, shared by every session dialect. */
 export interface MessageActivityAccumulator {
+  predictionId?: string
   lastUserInput?: string
   createdAt: string
   lastUserMessageAt?: string
@@ -112,8 +114,11 @@ export function ingestMessageActivity(state: MessageActivityAccumulator, record:
   const message = record.message
   if (typeof message.role === 'string') state.lastRole = message.role
   if (typeof message.stopReason === 'string') state.stopReason = message.stopReason
-  const text = textFromContent(message.content, 4_096)
+  const id = message.role === 'assistant' ? state.predictionId : undefined
+  const raw = textFromContent(message.content, 4_096)
+  const text = message.role === 'user' ? visiblePrompt(raw) : visibleAnswer(raw, false, id)
   if (message.role === 'user') {
+    state.predictionId = predictionRequestId(raw)
     if (text) state.lastUserInput = text
     if (!state.firstUser && text) state.firstUser = text
     state.lastUserMessageAt = validTimestamp(message.timestamp, validTimestamp(record.timestamp, state.lastUserMessageAt ?? state.createdAt))

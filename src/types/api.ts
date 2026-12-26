@@ -1010,6 +1010,7 @@ export interface BotDispatchSummary {
 }
 
 export interface HeadlessStartOptions {
+  predictionId?: string
   pluginId: HeadlessProvider
   projectId: string
   cwd: string
@@ -1061,6 +1062,9 @@ export interface FeishuState {
 }
 
 export interface HeadlessJob {
+  prediction?: import('../lib/prediction-protocol').Prediction
+  predictionId?: string
+  inputPredictionAvailable?: boolean
   id: string
   pluginId: HeadlessProvider
   projectId?: string
@@ -1337,6 +1341,10 @@ export interface PrimeWorkApi {
     chooseExecutable(): Promise<string | null>
   }
   headless?: {
+    setPredictionEnabled?(enabled: boolean): Promise<void>
+    predictAfterAction?(id: string, action: import('../lib/prediction-protocol').Prediction): Promise<import('../lib/prediction-protocol').Prediction | undefined>
+    setInputPredictionEnabled?(enabled: boolean): Promise<void>
+    predictInput?(id: string, draft: string, cursor: number): Promise<string | undefined>
     run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void, signal?: AbortSignal): Promise<HeadlessTask>
     listCodexModels?(cwd: string): Promise<CodexHeadlessModel[]>
     start(options: HeadlessStartOptions): Promise<HeadlessJob>

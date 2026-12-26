@@ -1,3 +1,4 @@
+import { predictionRequestId, visibleParts } from '../../../src/lib/prediction-protocol'
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import type { MessagePart, TranscriptMessage } from '../../../src/types/api'
@@ -33,6 +34,11 @@ export function boundedString(value: string, max: number): string {
 export function textFromContent(content: unknown, max = MAX_PART_TEXT_CHARS): string {
   if (typeof content === 'string') return boundedString(content, max)
   if (!Array.isArray(content)) return ''
+  // Metadata filters by role after extraction. Keep the frame intact until then.
+  if (content.length > 1 && content.some((part) => isRecord(part) && part.type === 'text' && typeof part.text === 'string' && part.text.includes('['))) {
+    const joined = content.flatMap((part) => isRecord(part) && part.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('')
+    if (joined.includes('[AIO prediction ')) return boundedString(joined, max)
+  }
   let text = ''
   for (const part of content) {
     if (!isRecord(part)) continue
@@ -126,7 +132,8 @@ function partsFromMessage(message: JsonRecord): MessagePart[] {
       isError: typeof message.exitCode === 'number' && message.exitCode !== 0,
     }]
   }
-  return parts.length ? parts : [{ type: 'text', text: '' }]
+  const visible = message.role === 'user' ? visibleParts(parts, 'user') : parts
+  return visible.length ? visible : [{ type: 'text', text: '' }]
 }
 
 function boundedTranscript(transcript: TranscriptMessage[]): TranscriptMessage[] {
@@ -287,6 +294,8 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
   branch.reverse()
   const transcript: TranscriptMessage[] = []
   let activeAssistant: TranscriptMessage | undefined
+  let predictionId: string | undefined
+  const requests = new Map<TranscriptMessage, string>()
   // First toolCall part index per id for the active turn: tool results resolve
   // their call in O(1) instead of scanning the accumulated parts.
   let toolCallIndexById = new Map<string, number>()
@@ -390,6 +399,7 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
     const timestamp = typeof rawTimestamp === 'string' ? boundedString(rawTimestamp, 128) : rawTimestamp
     const completedAt = entryTimestamp ?? timestamp
     const parts = partsFromMessage(message)
+    if (role === 'user') predictionId = predictionRequestId(textFromContent(message.content, 4096))
     if (role === 'tool' && activeAssistant) {
       const toolCallId = typeof message.toolCallId === 'string' ? boundedString(message.toolCallId, 1_024) : undefined
       const callIndex = toolCallId !== undefined ? toolCallIndexById.get(toolCallId) ?? -1 : -1
@@ -411,6 +421,7 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
         beginAssistantTurn()
         registerToolCalls(0, parts)
         activeAssistant = { id: safeId, role, timestamp, startedAt: timestamp, completedAt, parts }
+        if (predictionId) requests.set(activeAssistant, predictionId)
         transcript.push(activeAssistant)
       }
       continue
@@ -420,6 +431,9 @@ async function readTranscriptWithDialect(dialect: TranscriptDialect, filePath: s
     activeAssistant = undefined
   }
   if (isStreaming && activeAssistant) { activeAssistant.streaming = true; activeAssistant.completedAt = undefined }
+  for (const [message, id] of requests) {
+    message.parts = visibleParts(message.parts, 'assistant', message.streaming, id)
+  }
   return boundedTranscript(transcript)
 }
 

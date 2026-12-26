@@ -1,3 +1,4 @@
+import { observePrediction } from '@/lib/prediction'
 import { useEffect } from 'react'
 import { contextUsageFromEvent } from '@/app/agent-events'
 import { applySessionLifecycleEvent, sessionLifecycleChange } from '@/app/session-attention'
@@ -85,6 +86,7 @@ export function useAgentEvents({
         }
       }
 
+      observePrediction(runtimeId, event)
       queueAgentEvent(event)
       reconcileTranscriptForEvent(runtimeId, event)
       if (type === 'agent_start') {

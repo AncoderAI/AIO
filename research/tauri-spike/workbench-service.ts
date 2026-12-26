@@ -1,3 +1,4 @@
+import { predictionPrompt, validPredictionId } from '../../src/lib/prediction-protocol'
 import { execFile } from 'node:child_process'
 import { listUnassignedIntegrations, releaseUnassignedIntegration } from './unassigned-integrations'
 import { randomUUID } from 'node:crypto'
@@ -991,6 +992,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
         const projectId = requireId(first.projectId, 'project id')
         if (!isTerminalAgent(first.pluginId) && first.pluginId !== 'grok-build') throw new TypeError('Invalid headless plugin')
         const options: HeadlessStartOptions = {
+          ...(validPredictionId(first.predictionId) ? { predictionId: first.predictionId } : {}),
           pluginId: first.pluginId,
           projectId,
           cwd: requireString(first.cwd, 'project directory', { min: 1, max: 4096 }),
@@ -1114,6 +1116,10 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       }
       return turns
     }
+    case 'headless:set-prediction-enabled': return context.headless.setPredictionEnabled(first)
+    case 'headless:predict-after-action': return context.headless.predictAfterAction(first, second)
+    case 'headless:set-input-prediction-enabled': return context.headless.setInputPredictionEnabled(first)
+    case 'headless:predict-input': return context.headless.predictInput(first, second, third)
     case 'headless:get': return context.headless.get(first)
     case 'headless:cancel': {
       let projectId: string | undefined
@@ -1524,11 +1530,17 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
       const { harness: _harness, ...options } = first
       return context.agents.start(options)
     }
-    case 'agent:command':
+    case 'agent:command': {
       if (isRecord(second) && second.type === 'switch_session' && typeof second.sessionPath === 'string') {
         await assertOrdinaryResume(context, 'omp', second.sessionPath)
       }
-      return context.agents.command(first, second)
+      if (!isRecord(second) || !('predictionId' in second)) return context.agents.command(first, second)
+      const { predictionId, ...command } = second
+      if (typeof command.message === 'string' && ['prompt', 'steer', 'follow_up'].includes(String(command.type))) {
+        command.message = predictionPrompt(command.message, predictionId as string)
+      }
+      return context.agents.command(first, command)
+    }
     case 'agent:stop': return context.agents.stop(first)
     case 'agent:list': return context.agents.listInteractive()
     case 'terminal:list-restorable': {
@@ -1937,7 +1949,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     capacityController: headlessCapacity,
     authorize: (projectId, cwd) => authorizedCwd(context, cwd, projectId),
     requireReady: (id) => id === 'grok-build' ? grokBuild.requireReady() : codingPlugins.requireReady(id),
-    startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable, codexReasoningEffort, role) => {
+    startCoding: async (pluginId, cwd, prompt, images, model, resume, onAdmitted, environment, executable, codexReasoningEffort, role, onFinalAnswer) => {
       return coding.send(
         { provider: pluginId, cwd, prompt, images, model, sessionId: resume },
         (session) => {
@@ -1945,7 +1957,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
           onAdmitted(session)
         },
         executable,
-        { environment, role, codexReasoningEffort,
+        { environment, role, codexReasoningEffort, onFinalAnswer,
           ...(pluginId === 'pi' ? { run: runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
             await grokBuild.requireReady()
             return grokBuild.provider.run(turn)
@@ -2467,7 +2479,8 @@ After context compaction or a restart, use task-list --json to find your existin
   const panelReads = new Set(['subscriptions:list', 'projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
     'feishu:status', 'feishu:configure', 'feishu:pair', 'feishu:confirm', 'feishu:disable',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
-    'headless:dispatch-status', 'headless:list-running-jobs',
+    'headless:predict-after-action', 'headless:set-prediction-enabled',
+    'headless:dispatch-status', 'headless:list-running-jobs', 'headless:predict-input', 'headless:set-input-prediction-enabled',
     'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'app:open-document', 'git:status', 'git:diff', 'git:history'])
   lines.on('line', (line) => {
     try {

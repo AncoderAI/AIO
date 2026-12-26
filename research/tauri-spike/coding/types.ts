@@ -32,4 +32,5 @@ export interface CodingReceipt {
   nativeId: string
   text: string
   finalText: string
+  actualModel?: string
 }

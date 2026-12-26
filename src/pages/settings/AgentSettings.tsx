@@ -5,6 +5,7 @@ import { errorMessage } from '@/lib/errors'
 import { HARNESS_AGENT_NAMES, HARNESS_PRODUCT_NAMES } from '@/lib/harness'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { detectRendererPlatform, shortcutLabel } from '@/lib/platform-shortcuts'
+import { setInputPredictionEnabled, setPredictionEnabled, useInputPredictionEnabled, usePredictionEnabled } from '@/lib/prediction'
 import type { SettingsMetaSectionProps } from './contracts'
 import { DraftSettingField } from './DraftSettingField'
 import { SettingsToggle } from './SettingsToggle'
@@ -26,6 +27,8 @@ const RESOURCE_FIELDS = [
 
 export function AgentSettings({ settings, meta, onUpdate, onRefreshHarnesses }: SettingsMetaSectionProps) {
   const { t } = useI18n()
+  const predictionEnabled = usePredictionEnabled()
+  const inputPredictionEnabled = useInputPredictionEnabled()
   const activeHarness = settings.activeHarness
   const detectedHarnesses = HARNESS_IDS.filter((harness) => Boolean(meta?.harnesses[harness].path))
   const [refreshing, setRefreshing] = useState(false)
@@ -63,6 +66,20 @@ export function AgentSettings({ settings, meta, onUpdate, onRefreshHarnesses }: 
             {OMP_APPROVAL_MODES.map((mode) => <option key={mode} value={mode}>{t(APPROVAL_MODE_LABEL_KEYS[mode])}</option>)}
           </select>
         </label>
+        <SettingsToggle
+          checked={predictionEnabled}
+          onChange={setPredictionEnabled}
+          label={t('settings.agent.prediction.label')}
+          description={t('settings.agent.prediction.description')}
+        />
+        {predictionEnabled && (
+          <SettingsToggle
+            checked={inputPredictionEnabled}
+            onChange={setInputPredictionEnabled}
+            label={t('settings.agent.inputPrediction.label')}
+            description={t('settings.agent.inputPrediction.description')}
+          />
+        )}
       </section>
       <section className="settings-group">
         <div className="settings-group__heading">

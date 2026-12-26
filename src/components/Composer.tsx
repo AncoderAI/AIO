@@ -1,3 +1,5 @@
+import { usePrediction } from '@/hooks/usePrediction'
+import type { Prediction } from '@/lib/prediction'
 import { ArrowUp, AtSign, Brain, Check, ChevronDown, Clock3, Command, Edit3, FolderGit2, Gauge, ImageIcon, MessageCirclePlus, Paperclip, Plus, Square, SquareTerminal, Trash2, X, Zap } from 'lucide-react'
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
@@ -34,6 +36,7 @@ import { SelectedSkillChips, SlashSkillPicker, useSlashSkillPicker, withSelected
 import { IconButton, MenuSelect, type MenuSelectGroup } from './ui'
 
 interface ComposerProps {
+  onPredictionAction?(action: Prediction): Promise<boolean> | undefined
   runtimePicker?: ReactNode
   botPicker?: ReactNode
   terminalTarget?: string
@@ -124,6 +127,7 @@ const EMPTY_ANNOTATIONS: BrowserAnnotation[] = []
 const noop = () => undefined
 
 export const Composer = memo(function Composer({
+  onPredictionAction,
   runtimePicker,
   botPicker,
   terminalTarget,
@@ -578,8 +582,15 @@ export const Composer = memo(function Composer({
     }
   }
 
+  const prediction = usePrediction({
+    ref: textareaRef, scope: JSON.stringify([model, activeWorktreePath, effort]), ordinary: true,
+    blocked: Boolean(terminalMode || disabled || loading || menu || worktreeMenuOpen || annotationsOpen || terminalSelectionOpen || images.length || annotations.length || terminalSelection?.text),
+    value, update: setValue, action: onPredictionAction,
+  })
   return (
     <div className="composer-wrap">
+      {prediction.info}
+      {prediction.card}
       {queuedMessages.length ? (
         <section className="composer-queue" aria-label={t('composer.queue.title')} aria-live="polite">
           <div className="composer-queue__header">
@@ -610,6 +621,7 @@ export const Composer = memo(function Composer({
           <textarea
             onMouseDown={preserveSelectionForRightClickPaste}
             onContextMenu={pasteIntoTextarea}
+            {...prediction.handlers}
             ref={textareaRef}
             value={value}
             disabled={disabled || loading}
@@ -626,8 +638,8 @@ export const Composer = memo(function Composer({
               if (terminalMode) skillPicker.update(event.target.value, event.target.selectionStart, (event.nativeEvent as InputEvent).isComposing)
             }}
             onClick={(event) => { if (terminalMode) skillPicker.update(value, event.currentTarget.selectionStart) }}
-            onCompositionStart={() => { if (terminalMode) skillPicker.update(value, textareaRef.current?.selectionStart ?? value.length, true) }}
-            onCompositionEnd={(event) => { if (terminalMode) skillPicker.update(event.currentTarget.value, event.currentTarget.selectionStart) }}
+            onCompositionStart={() => { prediction.handlers.onCompositionStart(); if (terminalMode) skillPicker.update(value, textareaRef.current?.selectionStart ?? value.length, true) }}
+            onCompositionEnd={(event) => { prediction.handlers.onCompositionEnd(); if (terminalMode) skillPicker.update(event.currentTarget.value, event.currentTarget.selectionStart) }}
             onPaste={(event) => {
               const files = [...event.clipboardData.items]
                 .filter((item) => item.kind === 'file')
@@ -643,6 +655,7 @@ export const Composer = memo(function Composer({
             }}
             onKeyDown={(event) => {
               if (terminalMode && skillPicker.onKeyDown(event)) return
+              if (prediction.onKeyDown(event)) return
               if (event.key === 'Backspace') acceptedMentionRef.current = null
               if (menu && suggestions.length && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
                 event.preventDefault()
@@ -675,6 +688,7 @@ export const Composer = memo(function Composer({
               }
             }}
           />
+          {prediction.ghost}
         </div>
         {terminalMode ? <SelectedSkillChips skills={selectedSkills} locale={locale} onRemove={(index) => setSelectedSkills((current) => current.filter((_, itemIndex) => itemIndex !== index))} /> : null}
         {menu && suggestions.length ? (
