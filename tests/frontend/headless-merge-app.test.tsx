@@ -28,16 +28,15 @@ vi.mock('@/components/GitWorkspace', () => ({
   GitWorkspace: ({ projectRoot }: { projectRoot: string }) => <span data-git-root={projectRoot} />,
 }))
 vi.mock('@/components/HeadlessWorkspaceTabs', () => ({
-  HeadlessWorkspaceTabs: ({ onPredictionAction, onPredictionScopeChange }: {
-    onPredictionAction(action: { type: 'git' }, target: { projectId: string; cwd: string }): void
-    onPredictionScopeChange(scope: string): void
-  }) => <>
-    <button type="button" id="predict" onClick={() => onPredictionAction({ type: 'git' }, { projectId: 'tree', cwd: '/tree' })}>Git</button>
-    <button type="button" id="switch" onClick={() => onPredictionScopeChange('second')}>Switch</button>
-  </>,
+  HeadlessWorkspaceTabs: (props: Record<string, unknown>) => (
+    <span data-tabs data-action={typeof props.onPredictionAction} />
+  ),
+}))
+vi.mock('@/components/inspector/FilesPanel', () => ({
+  FilesPanel: ({ project }: { project: ProjectRecord }) => <span data-files-root={project.primaryFolder} />,
 }))
 
-it('keeps the session in the foreground for predicted Git and releases the worktree on tab change', async () => {
+it('exposes no prediction actions and opens project panels only through manual navigation', async () => {
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   const empty = async () => []
@@ -78,13 +77,17 @@ it('keeps the session in the foreground for predicted Git and releases the workt
   try {
     setPredictionEnabled(true)
     await act(async () => root.render(<App />))
-    await click('#predict')
-    expect(host.querySelector('[data-git-root]')?.getAttribute('data-git-root')).toBe('/tree')
+    expect(host.querySelector('[data-tabs]')?.getAttribute('data-action')).toBe('undefined')
+    expect(host.querySelector('#workbench-git-pane, #inspector-panel-files')).toBeNull()
     expect(host.querySelector('.session-workspace')?.closest('[hidden]')).toBeNull()
     expect(events.mock.lastCall?.[0].activeSessionVisible).toBe(true)
-    await click('#switch')
+    await click('#workbench-git-button')
     expect(host.querySelector('[data-git-root]')?.getAttribute('data-git-root')).toBe(SAMPLE_PROJECTS[0].primaryFolder)
     expect(events.mock.lastCall?.[0].activeSessionVisible).toBe(false)
+    await click('#workbench-files-button')
+    expect(host.querySelector('#workbench-git-pane')?.hasAttribute('hidden')).toBe(true)
+    expect(host.querySelector('[data-files-root]')?.getAttribute('data-files-root')).toBe(SAMPLE_PROJECTS[0].primaryFolder)
+    expect(events.mock.lastCall?.[0].activeSessionVisible).toBe(true)
   } finally {
     act(() => root.unmount())
     host.remove()

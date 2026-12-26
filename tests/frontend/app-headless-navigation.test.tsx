@@ -6,10 +6,8 @@ import { expect, it, vi } from 'vitest'
 import App from '../../src/App'
 import { DEFAULT_SETTINGS, SAMPLE_PROJECTS } from '../../src/lib/data'
 import type { HeadlessSessionSummary } from '../../src/types/api'
-import type { Prediction } from '../../src/lib/prediction'
 
 let openHistory: (summary: HeadlessSessionSummary) => Promise<void>
-let predict: (action: Prediction) => Promise<boolean> | undefined
 vi.mock('../../src/components/Sidebar', async (original) => ({
   ...await original<typeof import('../../src/components/Sidebar')>(),
   Sidebar: ({ onOpenHeadlessSession }: { onOpenHeadlessSession: typeof openHistory }) => {
@@ -19,16 +17,9 @@ vi.mock('../../src/components/Sidebar', async (original) => ({
 }))
 vi.mock('../../src/components/HeadlessBotWorkspace', async (original) => ({
   ...await original<typeof import('../../src/components/HeadlessBotWorkspace')>(),
-  HeadlessBotWorkspace: ({ onPredictionAction }: { onPredictionAction?: typeof predict }) => {
-    if (onPredictionAction) predict = onPredictionAction
-    return null
-  },
-}))
-vi.mock('../../src/components/inspector/FilesPanel', () => ({
-  FilesPanel: ({ predictionTarget }: { predictionTarget?: unknown }) => predictionTarget ? <span data-predicted /> : null,
-}))
-vi.mock('../../src/components/GitWorkspace', () => ({
-  GitWorkspace: ({ onPredictionReady }: { onPredictionReady?: unknown }) => onPredictionReady ? <span data-predicted /> : null,
+  HeadlessBotWorkspace: (props: Record<string, unknown>) => (
+    <span data-workspace data-action={typeof props.onPredictionAction} />
+  ),
 }))
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -155,36 +146,15 @@ it.each([['unrelated', 1], ['same', 2]] as const)('handles closing the %s tab du
   })
 })
 
-it('keeps history pending when a prediction cannot open a panel', async () => {
+it('keeps manual history navigation independent of prediction actions', async () => {
   await withTabs(async (container, resolve) => {
     const opening = openHistory(summary)
-    expect(predict({ type: 'info', value: 'Note' })).toBeUndefined()
+    expect(container.querySelector('[data-headless-tab="first"] [data-workspace]')?.getAttribute('data-action')).toBe('undefined')
     await act(async () => {
       resolve()
       await opening
     })
     expect(container.querySelector('[data-headless-tab="history-previous"]:not([hidden])')).not.toBeNull()
-  })
-})
-
-it.each([{ type: 'file', path: 'a.ts' }, { type: 'git' }] as const)('supersedes history and drops a $type prediction on fresh tab switch', async (action) => {
-  await withTabs(async (container, resolve) => {
-    const opening = openHistory(summary)
-    let result: Promise<boolean> | undefined
-    await act(async () => { result = predict(action) })
-    expect(result).toBeInstanceOf(Promise)
-    await vi.waitFor(async () => {
-      await act(async () => { await new Promise(requestAnimationFrame) })
-      expect(container.querySelector('[data-predicted]')).not.toBeNull()
-    })
-    await act(async () => {
-      resolve()
-      await opening
-    })
-    expect(container.querySelector('[data-headless-tab="first"]:not([hidden])')).not.toBeNull()
-    expect(container.querySelector('[data-predicted]')).not.toBeNull()
-    await act(async () => container.querySelectorAll<HTMLButtonElement>('.headless-workspace-tab [role="tab"]')[1].click())
-    expect(container.querySelector('[data-predicted]')).toBeNull()
-    await expect(result).resolves.toBe(false)
+    expect(container.querySelector('#workbench-git-pane, #inspector-panel-files')).toBeNull()
   })
 })

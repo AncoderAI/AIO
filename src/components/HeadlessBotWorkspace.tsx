@@ -1,5 +1,4 @@
 import { usePrediction } from '@/hooks/usePrediction'
-import type { Prediction } from '@/lib/prediction'
 import { interleaveSteeredInputs } from '../lib/steered-inputs'
 import { Square, Send, X } from 'lucide-react'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
@@ -445,7 +444,7 @@ function BotTaskResults({ projectId, cwd, conversationId, empty }: {
 }
 
 // A live turn can acquire its first history row after its prediction has arrived.
-export function usePredictionHistoryScope(base: string, session?: HeadlessSession, resume?: string, conversation?: string) {
+function usePredictionHistoryScope(base: string, session?: HeadlessSession, resume?: string, conversation?: string) {
   const id = session?.id
   const [previous, setPrevious] = useState({ base, id, resume, conversation, revision: 0 })
   let revision = previous.revision
@@ -499,7 +498,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   onRunningChange?(running: boolean, route?: string): void
   onDraftContentChange?(hasContent: boolean): void
   onMessageAccepted?(text: string): void
-  onPredictionAction?(action: Prediction): Promise<boolean> | undefined
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
 }>(function HeadlessBotWorkspace({
   tabId,
@@ -536,7 +534,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   onRunningChange,
   onDraftContentChange,
   onMessageAccepted,
-  onPredictionAction,
   onOpenFileLink,
 }, forwardedRef) {
   const { locale, t } = useI18n()
@@ -777,11 +774,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }, [predictionScope])
   const prediction = usePrediction({
     ref: draftRef, scope: predictionScope,
-    blocked: skillPicker.open || !visible || !canCompose || !available || Boolean(editing || scope?.images?.length),
+    visible, blocked: skillPicker.open || !canCompose || !available || Boolean(editing || scope?.images?.length),
     inputJob: !busy && scope?.job?.inputPredictionAvailable && issuedPrediction.current?.scope === predictionScope
       && issuedPrediction.current.id === scope.job.predictionId && issuedPrediction.current.verifiedJob === scope.job.id
       ? scope.job.id : undefined,
-    value: scope?.draft ?? '', action: onPredictionAction,
+    value: scope?.draft ?? '',
     update: (draft) => {
       onDraftContentChange?.(Boolean(draft.trim()))
       if (key) patch(key, (current) => ({ ...current, draft }))
@@ -2213,7 +2210,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         </form> : null}
       </article>
       })}
-      {prediction.info}
       </div>
       {showLatestMessages ? <button type="button" className="headless-bot-workspace__latest" onClick={() => {
         followMessages.current = true
@@ -2256,7 +2252,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         if (key) patch(key, (current) => ({ ...current, queuePaused: false, handoffBlocked: undefined }))
       }}>{locale === 'zh-CN' ? '继续发送' : 'Resume queue'}</button>
     </div> : null}
-    {!readOnly && prediction.card}
     {readOnly ? <div className="headless-bot-workspace__hint">
       {t('headlessBot.readOnlyWorktreeHistory')}
       {scope?.error && <p className="headless-bot-workspace__error" role="alert">{scope.error}</p>}

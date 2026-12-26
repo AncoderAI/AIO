@@ -15,37 +15,6 @@
   user-select: none;
 }
 
-.prediction-ghost span,
-.prediction-info,
-.prediction-card span {
+.prediction-ghost span {
   color: var(--text-tertiary);
-}
-
-.prediction-info {
-  padding: 4px 12px;
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
-
-.prediction-card {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin: 4px 10px;
-  padding: 7px 10px;
-  background: var(--canvas);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  font-size: 13px;
-}
-
-.prediction-card strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.prediction-card span {
-  margin-left: auto;
-  white-space: nowrap;
 }

@@ -1342,7 +1342,6 @@ export interface PrimeWorkApi {
   }
   headless?: {
     setPredictionEnabled?(enabled: boolean): Promise<void>
-    predictAfterAction?(id: string, action: import('../lib/prediction-protocol').Prediction): Promise<import('../lib/prediction-protocol').Prediction | undefined>
     setInputPredictionEnabled?(enabled: boolean): Promise<void>
     predictInput?(id: string, draft: string, cursor: number): Promise<string | undefined>
     run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void, signal?: AbortSignal): Promise<HeadlessTask>
