@@ -40,6 +40,16 @@ async function fixture() {
 }
 
 describe('automatic Bot dispatch', () => {
+  it('defaults new Codex tasks and their summaries without querying the model catalog', async () => {
+    const { request, listModels, summarize } = await fixture()
+    const response = await request('/v1/tasks', { task: 'review', agent: 'codex', prompt: 'Review changes' })
+    expect(response.status).toBe(202)
+    const assignment = { task: 'review', agent: 'codex', model: 'gpt-6.3-astra' }
+    expect(await response.json()).toMatchObject(assignment)
+    expect(summarize).toHaveBeenCalledWith(expect.objectContaining({ assignments: [expect.objectContaining(assignment)] }))
+    expect(listModels).not.toHaveBeenCalled()
+  })
+
   it('exposes scoped, lazy catalog discovery and starts a validated batch directly', async () => {
     const { request, start, listModels, summarize } = await fixture()
     expect((await request('/v1/agents', undefined, 'bogus-token')).status).toBe(401)

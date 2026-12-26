@@ -66,6 +66,7 @@ import { GrokBuildProvider } from './cli-plugins/grok-build/client'
 import type { CodingCliExecutableHost } from './cli-plugins/adapter'
 import { OmpHeadlessExecution } from './cli-plugins/omp/headless'
 import { OmpTerminalModelSwitch } from './omp-terminal-model-switch'
+import { defaultBotModel } from './bot-model'
 import { runOmpQueueTask } from './cli-plugins/omp/queue-runner'
 import { AgentWorktreeManager, isAgentWorktreeInput } from './agent-worktrees'
 import { SessionWorktreeAutomation } from './session-worktree-automation'
@@ -370,22 +371,23 @@ async function createAgentTerminal(context: ServiceContext, request: AgentTermin
   const cwd = await authorizedCwd(context, previous?.cwd ?? request.cwd, request.projectId)
   const managed = !context.smoke && request.projectId && request.purpose !== 'worker'
     ? await context.agentWorktrees.findByProjectId(request.projectId) : undefined
+  const requestedModel = request.model ?? (request.purpose === 'bot' && !previous ? defaultBotModel(request.agent) : undefined)
   const entry: SavedTerminalRestore | undefined = previous ?? (request.projectId && (request.purpose === 'user' || managed) ? {
     id: randomUUID(), projectId: request.projectId, cwd, agent: request.agent,
     ...(request.ownerProjectId ? { ownerProjectId: request.ownerProjectId } : {}),
     ...(request.branch ? { branch: request.branch } : {}),
-    ...(request.model ? { model: request.model } : {}),
+    ...(requestedModel ? { model: requestedModel } : {}),
     ...(request.purpose === 'bot' ? { role: 'bot' } as const : {}),
     ...adapter.createSessionIdentity(),
   } : undefined)
   const requiresSelection = previous?.pendingTask && adapter.restoreSelectionRequired(previous)
   const gatewayAgent = request.agent === 'codex' ? undefined : request.agent
-  const useGatewayDefault = gatewayAgent && !request.model
+  const useGatewayDefault = gatewayAgent && !requestedModel
     && (!context.smoke || context.liveCli) && context.gateway.status().phase === 'running'
   const gatewayRoute = useGatewayDefault ? (await context.gatewayAgents.state())[gatewayAgent]?.model : undefined
   const model = gatewayRoute
     ? gatewayAgent === 'claude' ? CLAUDE_TERMINAL_ROUTE : `magpie/${gatewayRoute}`
-    : request.model
+    : requestedModel
   const launch = await resolveTerminalAgent(context, request.agent, requiresSelection ? true : request.fresh, entry, Boolean(previous && !requiresSelection), model)
   const bot = request.purpose === 'bot' ? await context.botControl?.prepare(cwd, request.projectId) : undefined
   if (bot) {
@@ -900,7 +902,7 @@ async function dispatchAgents(context: ServiceContext): Promise<BotDispatchAgent
   const agents: BotDispatchAgent[] = plugins.map(({ id, name, ready, installed, enabled, compatible }) => {
     const route = id === 'codex' || context.gateway.status().phase !== 'running' || !wiring[id]?.applied
       ? undefined : wiring[id]?.model
-    const defaultModel = route && id !== 'claude' ? `magpie/${route}` : route
+    const defaultModel = defaultBotModel(id) ?? (route && id !== 'claude' ? `magpie/${route}` : route)
     return {
       id, label: name, ready, ...(defaultModel ? { defaultModel } : {}),
       ...(!ready ? { reason: !installed ? 'Plugin is not installed' : !enabled ? 'Plugin is disabled'

@@ -181,7 +181,9 @@ describe('BotControlService', () => {
       expect(summary).toMatchObject({ status: 'completed', total: 1, counts: { completed: 1 } })
       expect(summary).not.toHaveProperty('tasks')
       expect(runOmp).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: 'D:\\worktree' }))
-      expect(runCodex).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd: 'D:\\worktree', prompt: expect.stringContaining('Review the existing task changes') }))
+      expect(runCodex).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        cwd: 'D:\\worktree', model: 'gpt-6.3-astra', prompt: expect.stringContaining('Review the existing task changes'),
+      }))
       expect(createWorkspace).toHaveBeenCalledOnce()
       expect(create).not.toHaveBeenCalled()
     } finally {

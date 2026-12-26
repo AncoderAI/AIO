@@ -8,6 +8,7 @@ import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
 import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 import type { CapacityLease } from './adaptive-capacity'
 import { isProjectBotCommand, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
+import { defaultBotModel } from './bot-model'
 
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_QUEUE_BODY_BYTES = 32 * 1024 * 1024
@@ -459,8 +460,9 @@ export class BotControlService {
       const closing = this.workerClosures.get(queue)
       if (closing) await Promise.all(closing)
       if (this.stopping || !task.isActive()) return
+      const model = defaultBotModel(task.agent)
       session.onDispatchSummary?.({
-        id: task.attemptId, assignments: [{ task: task.id, agent: task.agent, phase: task.phase }],
+        id: task.attemptId, assignments: [{ task: task.id, agent: task.agent, model, phase: task.phase }],
       })
       const outcomes = task.phase === 'review' ? 'approved, changes_requested, or failed' : 'completed or failed'
       const prompt = [
@@ -469,7 +471,7 @@ export class BotControlService {
         `Deliver your report in your final response. Put the outcome on the first line as AIO status: <status>, using ${outcomes}. Start the next line with your findings or the reason for failure.`,
         'AIO records this response automatically. Use the final response for the report even if the task mentions the AIO Bot CLI. Avoid a shell command for report delivery.',
       ].join('\n\n')
-      const result = await runHeadless({ ...workspace, prompt, environment: this.workerEnvironment(token), signal: abort.signal })
+      const result = await runHeadless({ ...workspace, prompt, model, environment: this.workerEnvironment(token), signal: abort.signal })
       if (!this.queueWorkers.has(id)) return
       await this.recordHeadlessOutcome(queue, task, result, provider)
     } catch (error) {
@@ -616,7 +618,10 @@ export class BotControlService {
       }
       session.closed.signal.throwIfAborted()
       const id = randomUUID()
-      const resolved = tasks.map((choice) => ({ ...choice, model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel }))
+      const resolved = tasks.map((choice) => ({
+        ...choice,
+        model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent),
+      }))
       session.onDispatchSummary?.({
         id,
         assignments: resolved.map(({ task, agent, model, reason, replaces }) => {
@@ -752,7 +757,7 @@ export class BotControlService {
               ? json(response, 202, result.tasks[0])
               : json(response, 400, { error: result.error ?? 'Task could not be started' })
           }
-          const { task, agent, prompt, model } = input
+          const { task, agent, prompt, model = defaultBotModel(agent) } = input
           const delegated = this.delegatedNamedTaskEnvironment(session, task)
           const result = await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
             task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), environment: {},

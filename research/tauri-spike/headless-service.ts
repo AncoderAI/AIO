@@ -8,6 +8,7 @@ import { applyCodingActivityUpdate } from '../../src/lib/coding-activities'
 import { errorMessage } from '../../src/lib/errors'
 import { parseBotConversationId, PROJECT_BOT_PREFIX } from './bot-conversation'
 import { nativeKey } from './bot-conversation-index'
+import { defaultBotModel } from './bot-model'
 import {
   AdaptiveCapacityController,
   type CapacityLease,
@@ -233,6 +234,7 @@ export class HeadlessService {
   async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal): Promise<HeadlessJob> {
     throwIfAborted(signal)
     const options = startOptions(raw)
+    if (options.role === 'bot' && !options.resume) options.model ??= defaultBotModel(options.pluginId)
     const projectBotId = options.botConversationId?.startsWith(PROJECT_BOT_PREFIX) ? options.botConversationId : undefined
     if (options.botConversationId && options.role !== 'bot') throw new TypeError('Bot conversation id requires the Bot role')
     if (projectBotId) {

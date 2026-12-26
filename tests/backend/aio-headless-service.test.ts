@@ -155,6 +155,27 @@ describe('headless coding CLI service', () => {
     }
   })
 
+  it.each([
+    ['bot', undefined, undefined, 'gpt-6.3-astra'],
+    ['bot', 'explicit', undefined, 'explicit'],
+    ['bot', undefined, 'existing', undefined],
+    ['bot', 'explicit', 'existing', 'explicit'],
+    [undefined, undefined, undefined, undefined],
+  ] as const)('selects the Codex model for role %s, model %s and resume %s', async (role, model, resume, expected) => {
+    const startCoding = vi.fn(async () => ({ ...runningSession(), provider: 'codex' as const }))
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/codex',
+      prepareBot: async () => ({ id: 'bot', environment: {}, systemPrompt: 'Bot' }),
+      startCoding, cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    await service.start({ pluginId: 'codex', projectId: 'project', cwd: '/project', prompt: 'task', role, model, resume })
+    expect(startCoding).toHaveBeenCalledWith(
+      'codex', '/project', expect.any(String), undefined, expected, resume, expect.any(Function),
+      role ? {} : undefined, '/bin/codex', undefined, role,
+    )
+  })
+
   it('reserves capacity atomically across concurrent asynchronous starts', async () => {
     let releaseAuthorization!: () => void
     const authorization = new Promise<void>((resolve) => { releaseAuthorization = resolve })
