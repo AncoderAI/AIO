@@ -8,7 +8,7 @@ import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
 import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 import type { CapacityLease } from './adaptive-capacity'
-import { isProjectBotCommand, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
+import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
 import { defaultBotModel } from './bot-model'
 
 const MAX_BODY_BYTES = 128 * 1024
@@ -75,6 +75,7 @@ export interface BotQueueOptions {
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
   namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
+  sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
   readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
   acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
   catalog?: {
@@ -864,11 +865,25 @@ export class BotControlService {
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
       }
+      if (url.pathname === '/v1/project-send') {
+        const send = this.queueOptions?.sendProjectBot
+        if (!authorization.projectBot || !session.projectId || !send || request.method !== 'POST') {
+          return json(response, 403, { error: 'Sending to another Bot requires a Project Bot token' })
+        }
+        const data = await body(request)
+        const { id, prompt } = data
+        if (url.search || Object.keys(data).length !== 2 || !isProjectSessionId(id)
+          || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024) {
+          throw new TypeError('Expected a Bot session id and a non-empty prompt')
+        }
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        return json(response, 202, await waitInScope(session, response, (signal) => send(scope, id, prompt, signal), true))
+      }
       const projectCommand = url.pathname.slice('/v1/'.length)
       if (url.pathname.startsWith('/v1/project-') && isProjectBotCommand(projectCommand)) {
         const readProject = this.queueOptions?.readProject
         if (!authorization.projectBot || !session.projectId || !readProject || request.method !== 'GET') {
-          return json(response, 403, { error: 'Project queries require a read-only Project Bot token' })
+          return json(response, 403, { error: 'Project queries require a Project Bot token' })
         }
         const scope = { projectId: session.projectId, cwd: session.cwd }
         return json(response, 200, await waitInScope(session, response,
@@ -878,7 +893,7 @@ export class BotControlService {
         const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
           || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
         if (!allowed) return json(response, 403, { error: authorization.projectBot
-          ? 'Project Bot token can only query its project and manage its own follow-up inputs'
+          ? 'Project Bot token can only query its project, send tasks to existing project Bots and manage its own follow-up inputs'
           : 'This token can only manage follow-up inputs' })
       }
       const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)

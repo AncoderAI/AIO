@@ -3,7 +3,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createBotClient } from '../../research/tauri-spike/bot-cli'
+import { Readable } from 'node:stream'
+import { createBotClient, runBotCli } from '../../research/tauri-spike/bot-cli'
 import { BotControlService, type BotTerminalCreate } from '../../research/tauri-spike/bot-control'
 import type { ContinueNamedBotTaskOptions, StartNamedBotTaskInput } from '../../research/tauri-spike/named-bot-tasks'
 
@@ -24,6 +25,30 @@ async function request(env: Record<string, string>, path: string, init: RequestI
 }
 
 describe('BotControlService', () => {
+  it('allows only the Project Bot to send a prompt, with scope supplied by the host', async () => {
+    const sendProjectBot = vi.fn(async () => ({ id: 'job:started' }))
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot })
+    active.push(service)
+    const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const ordinary = await service.prepare('/owner', 'owner')
+    const inbox = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { inputsOnly: true })
+    const child = service.restoreNamedTaskEnvironment({ ownerId: 'owner', cwd: '/owner', projectId: 'owner', task: 'child' })
+    const data = { id: 'coding:original', prompt: 'first\nsecond' }
+    const post = (env: Record<string, string>, body = data) =>
+      request(env, '/v1/project-send', { method: 'POST', body: JSON.stringify(body) })
+    for (const env of [ordinary.env, inbox.env, child.environment]) expect((await post(env)).status).toBe(403)
+    child.release()
+    for (const invalid of [{ ...data, projectId: 'other' }, { ...data, id: 'task:child' }, { ...data, prompt: ' ' }]) {
+      expect((await post(project.env, invalid)).status).toBe(400)
+    }
+    expect(sendProjectBot).not.toHaveBeenCalled()
+    const args = ['project-send', '--id', data.id, '--stdin', '--json']
+    expect(JSON.parse(await runBotCli(args, project.env, Readable.from([data.prompt])))).toEqual({ id: 'job:started' })
+    expect(sendProjectBot).toHaveBeenCalledWith({ projectId: 'owner', cwd: '/owner' }, data.id, data.prompt, expect.any(AbortSignal))
+    await service.close(project.id)
+    expect((await post(project.env)).status).toBe(401)
+  })
+
   it('isolates Project Bot queries from ordinary and input-only tokens and revokes pending reads', async () => {
     let finish!: (value: string) => void
     const readProject = vi.fn(() => new Promise<string>((resolve) => { finish = resolve }))
@@ -399,7 +424,12 @@ describe('BotControlService', () => {
     const service = new BotControlService({ create: vi.fn(), submit: vi.fn(), kill: vi.fn(async () => true) }, {
       directory,
       createWorkspace: async () => ({ cwd: 'D:\\worktree', projectId: 'worktree-project' }),
-      runGrok: async ({ signal }) => {
+      sendProjectBot: vi.fn(),
+      runGrok: async ({ signal, environment }) => {
+        const response = await request(environment, '/v1/project-send', {
+          method: 'POST', body: JSON.stringify({ id: 'coding:original', prompt: 'forbidden' }),
+        })
+        expect(response.status).toBe(403)
         signals.push(signal)
         await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
         return ''

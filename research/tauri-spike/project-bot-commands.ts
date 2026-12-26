@@ -9,6 +9,10 @@ export function isProjectBotCommand(value: unknown): value is ProjectBotCommand 
   return PROJECT_BOT_COMMANDS.some((command) => command === value)
 }
 
+export function isProjectSessionId(id: unknown): id is string {
+  return typeof id === 'string' && /^(coding|omp):[A-Za-z0-9_.:@-]{1,129}$/.test(id)
+}
+
 export function projectBotQuery(command: ProjectBotCommand, params: URLSearchParams) {
   const id = params.get('id') ?? undefined
   const before = params.get('before') ?? undefined

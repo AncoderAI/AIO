@@ -7,7 +7,7 @@ import { projectBotConversationId } from '../../research/tauri-spike/bot-convers
 import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
 import { type ProjectBotCommand, projectBotQuery } from '../../research/tauri-spike/project-bot-commands'
 import {
-  checkProjectBotResume, type HistoryScope, ownsTranscript, readProjectBot, validateProjectBotScope,
+  checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, validateProjectBotScope,
 } from '../../research/tauri-spike/project-bot-service'
 import { ProjectBotTerminalView } from '../../research/tauri-spike/project-bot-terminal-view'
 import type { AgentWorktreeRecord } from '../../src/types/api'
@@ -54,6 +54,27 @@ async function fixture() {
 }
 
 describe('Project Bot scope', () => {
+  it('requires an indexed ordinary Bot in the owner grant and rejects self, spoofed and foreign sessions', async () => {
+    const { deps, cwd, root } = await fixture()
+    const index = new BotConversationIndex(join(root, 'index.json'))
+    const target = { id: 'coding:original', projectId: 'owner', cwd, pluginId: 'codex' as const,
+      role: 'bot' as const, botConversationId: 'original', resume: 'original', title: '', updatedAt: '', messages: [] }
+    const resolveTarget = (session: typeof target | null) => projectBotTarget({
+      ...deps, readSession: async () => session,
+    }, index, { projectId: 'owner', cwd }, target.id, 'continue')
+    await expect(resolveTarget(null)).rejects.toThrow(/another existing Bot/)
+    await expect(resolveTarget(target)).rejects.toThrow(/another existing Bot/)
+    await index.bind('codex', 'self', 'owner', cwd, id)
+    await index.bind('codex', 'other', 'foreign', cwd, 'other')
+    await index.bind('codex', 'original', 'owner', cwd, 'original')
+    for (const [resume, botConversationId] of [['self', id], ['other', 'other'], ['original', 'spoofed']]) {
+      await expect(resolveTarget({ ...target, resume, botConversationId })).rejects.toThrow(/another existing Bot/)
+    }
+    await expect(resolveTarget(target)).resolves.toMatchObject({
+      projectId: 'owner', cwd, resume: 'original', role: 'bot', botConversationId: 'original', prompt: 'continue',
+    })
+  })
+
   it.each([false, true])('rejects an independent owner grant aliasing a managed checkout (trash %s)', async (trashed) => {
     const { deps, root, cwd, tree, records, project, query } = await fixture()
     const alias = join(root, 'alias')
