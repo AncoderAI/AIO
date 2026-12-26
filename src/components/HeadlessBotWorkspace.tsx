@@ -166,7 +166,7 @@ interface HeadlessBotScope {
   pendingDelivery?: QueuedMessage
   olderCursor?: string
   loadingOlder?: boolean
-  history?: { session: HeadlessSession; messages: HeadlessBotMessage[] }
+  history?: { session: HeadlessSession; loadedCount: number }
   handoffRequest?: BotHandoffRequest
   handoff?: BotHandoffRequest & { from: HeadlessProvider; awaitingFirstTurn: boolean }
   handoffUnavailable?: HeadlessProvider
@@ -178,16 +178,24 @@ type ScopeMap = Record<string, HeadlessBotScope>
 
 // A hidden project's tabs consume the same host response. Keep retries on one
 // timer so even an immediately resolved bridge call is shared on each tick.
-const hiddenQueries = new Map<string, Promise<HeadlessActiveTurn[]>>()
+const hiddenQueries = new Map<string, {
+  result: Promise<HeadlessActiveTurn[]>
+  settled: Set<string>
+}>()
 const hiddenRetries = new Set<() => void>()
 let hiddenTimer: number | undefined
 
 function queryHiddenTurns(projectId: string, active: (id: string) => Promise<HeadlessActiveTurn[]>) {
   const pending = hiddenQueries.get(projectId)
-  if (pending) return pending
-  const query = active(projectId).finally(() => hiddenQueries.delete(projectId))
-  hiddenQueries.set(projectId, query)
-  return query
+  if (pending) return pending.result
+  // A new effect can join this same request after a completion event.
+  // Discard only obsolete jobs, retaining results for the other tabs.
+  const settled = new Set<string>()
+  const result = active(projectId)
+    .then((turns) => turns.filter((turn) => !turn.job || !settled.has(turn.job.id)))
+    .finally(() => hiddenQueries.delete(projectId))
+  hiddenQueries.set(projectId, { result, settled })
+  return result
 }
 
 function retryHiddenTurn(retry: () => void) {
@@ -548,7 +556,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       resume: saved ? undefined : historyResume,
       botConversationId: saved ? id : session?.botConversationId,
       olderCursor: session?.olderCursor,
-      history: session ? { session, messages } : undefined,
+      history: session ? { session, loadedCount: messages.length } : undefined,
       handoff: saved && choice !== 'none'
         ? { from: saved.from, reason: saved.reason, target: choice, awaitingFirstTurn: true } : undefined,
     } }
@@ -590,7 +598,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   )
   runningChangeRef.current = onRunningChange
   const scope = key ? scopes[key] ?? { draft: '', messages: [] } : undefined
-  // Paging advances the history-owned array. Local turns replace only messages.
+  // Only paging advances the boundary between loaded history and local turns.
   const pendingHistoryPages = useRef(new Map<string, symbol>())
   useLayoutEffect(() => {
     if (!key || !initialSession) return
@@ -603,9 +611,17 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (sameHistory && !receivedFirstPage && previous.session.updatedAt === initialSession.updatedAt
       && previous.session.resume === initialSession.resume) return
     if (!projectBot && !initialSession.messages.length && !sameHistory) return
-    if (live && (live.job?.status === 'running' || live.processing
-      || (live.messages.length && (!sameHistory || live.messages !== previous.messages)))) return
+    if (live?.job?.status === 'running' || live?.processing || (live?.messages.length && !sameHistory)) return
     const messages = restoredMessages(initialSession.messages, initialSession.pluginId, role === 'bot')
+    if (sameHistory && live && live.messages.length > previous.loadedCount) {
+      // The saved turn may already be followed by newer messages. Wait for
+      // the entire local suffix so a partial save cannot erase live output.
+      const local = live.messages.slice(previous.loadedCount)
+      if (!messages.some((_, start) => local.every(({ role, text }, index) => {
+        const saved = messages[start + index]
+        return saved?.role === role && saved.text === text
+      }))) return
+    }
     pendingHistoryPages.current.delete(key)
     setScopes((current) => {
       const existing = current[key]
@@ -615,7 +631,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         [key]: {
           ...(existing ?? { draft: '' }),
           messages,
-          history: { session: initialSession, messages },
+          history: { session: initialSession, loadedCount: messages.length },
           loadingOlder: false,
           resume: existing?.handoff ? existing.resume : projectBot ? historyResume : initialSession.resume ?? existing?.resume,
           botConversationId: existing?.handoff ? existing.botConversationId : initialSession.botConversationId ?? existing?.botConversationId,
@@ -800,6 +816,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   /** Apply a terminal snapshot and release every gate that blocks the queue. */
   const settleAdoptedJob = useStableCallback((target: string, job: HeadlessJob) => {
     if (!mounted.current) return
+    if (projectId) hiddenQueries.get(projectId)?.settled.add(job.id)
     ignoredJobs.current.delete(job.id)
     const succeeded = job.status === 'completed' || job.status === 'idle'
     const retry = quotaTarget && job.pluginId === 'codex' && job.status === 'failed' && CODEX_QUOTA_EXHAUSTED.test(job.error ?? '')
@@ -872,9 +889,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const adoptJob = useStableCallback((target: string, job: HeadlessJob) => {
     if (!mounted.current || ignoredJobs.current.has(job.id)) return
     patch(target, (current) => {
-      if (job.status !== 'running') {
-        return current
-      }
+      // A late snapshot cannot reopen the same terminal job.
+      if (job.status !== 'running' || (current.job?.id === job.id && current.job.status !== 'running')) return current
       // A local delivery is authoritative while it is being admitted.
       if (current.pendingDelivery) return current
       const adopted = current.adoptedJobId === job.id
@@ -1274,7 +1290,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         const history = current.history
         return {
           ...current, messages, olderCursor: page.olderCursor, loadingOlder: false,
-          history: history?.messages === current.messages ? { ...history, messages } : history,
+          history: history && { ...history, loadedCount: history.loadedCount + page.messages.length },
         }
       })
       failedHistoryPositionLoad.current = undefined
@@ -1547,6 +1563,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         void task.cancel().then(pendingCancel.resolve, () => pendingCancel.resolve(false)).finally(() => pendingCancels.current.delete(key))
       }
       const final = await task.result
+      hiddenQueries.get(projectId)?.settled.add(final.id)
       const succeeded = final.status === 'completed' || final.status === 'idle'
       const retry = final.status === 'failed' ? quotaRetry(final.error ?? '') : undefined
       const retryMessage = retry ? {

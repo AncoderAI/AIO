@@ -184,6 +184,87 @@ function storedSession(value: unknown): value is StoredSession {
         && message.activities.every(isCodingActivity))))
 }
 
+// Only the last nonblank line can be a frame. Keep its raw text for final
+// reconciliation, but inspect each incoming character just once.
+class PredictionStream {
+  pending = ''
+  private readonly marker: string
+  private lineStart = 0
+  private lastContent = 0
+  private phase: 'marker' | 'payload' | 'null' | 'object' | 'closed' | 'ordinary' = 'marker'
+  private matched = 0
+  private depth = 0
+  private quoted = false
+  private escaped = false
+
+  constructor(private readonly id: string) {
+    this.marker = `[AIO prediction ${id}]`
+  }
+
+  push(delta: string): string {
+    const offset = this.pending.length
+    let release = 0
+    for (let i = 0; i < delta.length; i++) {
+      const char = delta[i]
+      const end = offset + i + 1
+      if (char === '\n') {
+        this.lineStart = end
+        this.phase = 'marker'
+        this.matched = 0
+        continue
+      }
+      const space = /\s/.test(char)
+      if (!space) {
+        // A new nonblank line makes any earlier candidate ordinary output.
+        if (this.lastContent <= this.lineStart) release = this.lastContent
+        this.lastContent = end
+      }
+      switch (this.phase) {
+        case 'marker':
+          if (char !== this.marker[this.matched++]) this.phase = 'ordinary'
+          else if (this.matched === this.marker.length) this.phase = 'payload'
+          break
+        case 'payload':
+          if (space) break
+          if (char === '{') {
+            this.phase = 'object'
+            this.depth = 1
+            this.quoted = this.escaped = false
+          } else if (char === 'n') {
+            this.phase = 'null'
+            this.matched = 1
+          } else this.phase = 'ordinary'
+          break
+        case 'null':
+          if (char !== 'null'[this.matched++]) this.phase = 'ordinary'
+          break
+        case 'object':
+          if (this.escaped) this.escaped = false
+          else if (this.quoted && char === '\\') this.escaped = true
+          else if (char === '"') this.quoted = !this.quoted
+          else if (!this.quoted && char === '{') this.depth++
+          else if (!this.quoted && char === '}' && --this.depth === 0) {
+            // Only a complete outer object can expose an unrecognized type.
+            const line = this.lineStart < offset
+              ? this.pending.slice(this.lineStart) + delta.slice(0, i + 1)
+              : delta.slice(this.lineStart - offset, i + 1)
+            const rest = delta.slice(i + 1)
+            this.phase = (/^[^\S\n]*(?:\n|$)/.test(rest) && visibleAnswer(line, true, this.id)) ? 'ordinary' : 'closed'
+          }
+          break
+      }
+      if (!space && this.phase === 'ordinary') release = end
+    }
+    this.pending += delta
+    if (!release) return ''
+    const visible = this.pending.slice(0, release)
+    this.pending = this.pending.slice(release)
+    this.lastContent -= release
+    this.lineStart = Math.max(0, this.lineStart - release)
+    return visible
+  }
+}
+
 export class CodingCliService {
   private readonly sessions = new Map<string, StoredSession>()
   private readonly active = new Map<string, ActiveTurn>()
@@ -652,7 +733,7 @@ export class CodingCliService {
     const predictionId = predictionRequestId(prompt)
     // Keep a possible final frame outside the session. Every checkpoint, including
     // first output and shutdown, serializes the same visible text as live snapshots.
-    let pending = ''
+    const prediction = predictionId ? new PredictionStream(predictionId) : undefined
     let isolatedPool: CodingHeadlessRunnerPool | undefined
     const rememberNativeId = (nativeId: string): boolean => {
       if (!nativeId || nativeId.length > 128 || (session.nativeId && session.nativeId !== nativeId)) {
@@ -689,12 +770,8 @@ export class CodingCliService {
           const deltaBytes = Buffer.byteLength(delta)
           if (answerBytes + deltaBytes > MAX_MESSAGE_BYTES) throw new Error('Assistant reply exceeds the 8 MiB message limit')
           answerBytes += deltaBytes
-          if (predictionId) {
-            const chunk = pending + delta
-            const visible = !offset || chunk.includes('\n') ? visibleAnswer(chunk, true, predictionId) : chunk
-            const held = visible.length < chunk.length ? visible.length : chunk.trimEnd().length
-            delta = chunk.slice(0, held)
-            pending = chunk.slice(held)
+          if (prediction) {
+            delta = prediction.push(delta)
             if (!delta) return
           }
           const firstOutput = !answer.text
@@ -724,10 +801,10 @@ export class CodingCliService {
         throw new Error('Assistant reply exceeds the 8 MiB message limit')
       }
       if (!signal.aborted) trusted?.onFinalAnswer?.(receipt.finalText ?? '', receipt.nativeId, receipt.actualModel)
-      answer.text = visibleAnswer(receipt.text || answer.text + pending, signal.aborted, predictionId)
+      answer.text = visibleAnswer(receipt.text || answer.text + (prediction?.pending ?? ''), signal.aborted, predictionId)
       session.status = signal.aborted ? 'cancelled' : 'idle'
     } catch (error) {
-      answer.text = visibleAnswer(answer.text + pending, true, predictionId)
+      answer.text = visibleAnswer(answer.text + (prediction?.pending ?? ''), true, predictionId)
       session.status = signal.aborted ? 'cancelled' : 'failed'
       if (!signal.aborted) session.error = (error instanceof Error ? error.message : String(error)).slice(0, 400)
     } finally {

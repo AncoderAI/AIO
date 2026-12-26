@@ -189,10 +189,14 @@ export default function App() {
   const [gitGraphOpen, setGitGraphOpen] = useState(false)
   const [gitGraphMounted, setGitGraphMounted] = useState(false)
   const gitGraphVisible = gitGraphOpen && view === 'session'
-  const historyOpenRequest = useRef(0)
-  const cancelHistoryOpen = useCallback(() => { historyOpenRequest.current++ }, [])
+  const historyOpenRequest = useRef<{ projectId: string; summary?: HeadlessSessionSummary } | undefined>(undefined)
+  const cancelHistoryOpen = useCallback((matches?: (projectId: string, summary?: HeadlessSessionSummary) => boolean) => {
+    const target = historyOpenRequest.current
+    if (matches && (!target || !matches(target.projectId, target.summary))) return
+    historyOpenRequest.current = undefined
+  }, [])
   const setView = useCallback((nextView: WorkspaceView) => {
-    historyOpenRequest.current++
+    historyOpenRequest.current = undefined
     setPageHistory((history) => {
       if (nextView === 'session') return history.length ? [] : history
       const currentView = history.at(-1) ?? 'session'
@@ -755,6 +759,7 @@ export default function App() {
     if (gitSnapshot.cwd === activeCwd) void refreshGit()
   }, [activeCwd, gitSnapshot.cwd, refreshGit, setView])
   const [activeHeadlessHistoryId, setActiveHeadlessHistoryId] = useState<string>()
+  const [headlessPredictionScope, setHeadlessPredictionScope] = useState<string>()
   const predictionSequence = useRef(0)
   const [predictionPanel, setPredictionPanel] = useState<{
     id: number
@@ -768,7 +773,7 @@ export default function App() {
   useLayoutEffect(() => () => settlePrediction?.(false), [settlePrediction])
   useLayoutEffect(() => {
     setPredictionPanel(undefined)
-  }, [activeProjectId, activeCwd, workspace.activeSessionId, activeHeadlessHistoryId, view])
+  }, [activeProjectId, activeCwd, workspace.activeSessionId, headlessPredictionScope, view])
   useLayoutEffect(() => {
     if (predictionPanel && !(predictionPanel.action.type === 'git' ? gitGraphOpen : filesOpen)) setPredictionPanel(undefined)
   }, [filesOpen, gitGraphOpen, predictionPanel])
@@ -799,10 +804,11 @@ export default function App() {
       setFilesPaneMounted(true)
       setFilesOpen(true)
     } else return
+    cancelHistoryOpen()
     return new Promise<boolean>((settle) => {
       setPredictionPanel({ id: ++predictionSequence.current, action, projectId, cwd, settle })
     })
-  }, [activeProjectId, activeCwd, view, bridge])
+  }, [activeProjectId, activeCwd, view, bridge, cancelHistoryOpen])
   const filePrediction = predictionPanel?.action.type !== 'git' ? predictionPanel : undefined
   const fileProject = useMemo(() => activeProject && filePrediction && filePrediction.cwd !== activeProject.primaryFolder
     ? { ...activeProject, id: filePrediction.projectId, primaryFolder: filePrediction.cwd, folders: [filePrediction.cwd] }
@@ -1319,7 +1325,8 @@ export default function App() {
     || backgroundSidebarSessions[id]?.some((session) => session.status === 'running') === true)
   const [activeProjectBotOwnerId, setActiveProjectBotOwnerId] = useState<string>()
   const openProjectBot = useStableCallback(async (project: ProjectRecord) => {
-    const request = ++historyOpenRequest.current
+    const request = { projectId: project.id }
+    historyOpenRequest.current = request
     const generation = workspace.workspaceRef.current.generation
     try {
       const owner = project.inferred ? await grantProject(project) : project
@@ -1457,7 +1464,8 @@ export default function App() {
       await openProjectBot(project)
       return
     }
-    const request = ++historyOpenRequest.current
+    const request = { projectId: project.id, summary }
+    historyOpenRequest.current = request
     const generation = workspace.workspaceRef.current.generation
     const isCurrent = () => historyOpenRequest.current === request && workspace.workspaceRef.current.generation === generation
     const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
@@ -1921,6 +1929,7 @@ export default function App() {
                   resolveModelRoute={resolveGatewayRoute}
                   renderModelPicker={headlessModelPicker}
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
+                  onPredictionScopeChange={setHeadlessPredictionScope}
                   onActiveProjectBotChange={setActiveProjectBotOwnerId}
                   onTrashChange={refreshTrashedWorktrees}
                   onNavigate={cancelHistoryOpen}

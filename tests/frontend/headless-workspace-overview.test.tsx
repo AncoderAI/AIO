@@ -158,6 +158,28 @@ describe('HeadlessWorkspaceTabs card overview', () => {
     })
   })
 
+  it.each([
+    ['same project', 'tree-a', '/alias', false],
+    ['same directory', 'other', '/tree/a', false],
+    ['unrelated', 'other', '/other', true],
+  ] as const)('checks writable siblings without ledger ids before recycling (%s)', async (_, projectId, cwd, recycle) => {
+    const trashAgentWorktree = vi.fn().mockResolvedValue(true)
+    Object.defineProperty(window, 'prime', { configurable: true, value: { projects: { trashAgentWorktree } } })
+    window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
+      version: 1,
+      scopes: {
+        'project-a\0/repo/a': { activeId: sourceATab.id, tabs: [{ ...sourceATab, cwd: '/tree/a', worktreeId: 'worktree' }] },
+        'project-a\0/repo/b': { activeId: sourceBTab.id, tabs: [{ ...sourceBTab, projectId, cwd }] },
+      },
+    }))
+    await render()
+    const close = container.querySelector<HTMLButtonElement>('.headless-workspace-tab.is-active .headless-workspace-tab__close')
+    if (!close) throw new Error('Missing active tab close button')
+    await act(async () => close.click())
+    expect(container.querySelector('[data-headless-tab="source-a-tab"]')).toBeNull()
+    expect(trashAgentWorktree).toHaveBeenCalledTimes(recycle ? 1 : 0)
+  })
+
   it('keeps the bottom tab bar as the default layout', async () => {
     await render()
 

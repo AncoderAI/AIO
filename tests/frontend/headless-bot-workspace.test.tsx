@@ -1183,6 +1183,64 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('local reply')
   })
 
+  it('accepts authoritative history once it contains the paged local turn, keeping the draft', async () => {
+    Object.assign(window.prime!.headless!, { readSession: async () => ({
+      ...pagedSession, olderCursor: undefined, messages: [{ role: 'user', text: 'earlier' }],
+    }) })
+    await renderHistory(pagedSession)
+    await typeAndSend('local input')
+    await act(async () => earlierButton().click())
+    const draft = await typeDraft('still composing')
+    const task = pending.get('job-claude-0')!
+    await act(async () => task.update?.({
+      id: 'job-claude-0', pluginId: 'claude', status: 'running', text: 'live output',
+    }))
+    await renderHistory({
+      ...pagedSession, updatedAt: '2026-12-08T00:00:30Z', messages: [{ role: 'user', text: 'local input' }],
+    })
+    expect(container.textContent).toContain('live output')
+    await act(async () => task.result.resolve({
+      id: 'job-claude-0', pluginId: 'claude', status: 'completed', text: 'local reply',
+    }))
+    expect(container.textContent).toContain('local reply')
+    await renderHistory({
+      ...refreshedSession, messages: [
+        { role: 'user', text: 'local input' }, { role: 'assistant', text: 'local reply' },
+        ...refreshedSession.messages,
+      ],
+    })
+    expect(container.textContent).toContain('new tail')
+    expect(container.textContent?.match(/local input/g)).toHaveLength(1)
+    expect(container.textContent?.match(/local reply/g)).toHaveLength(1)
+    expect(draft.value).toBe('still composing')
+    expect(earlierButton().disabled).toBe(false)
+  })
+
+  it('ignores a shared hidden poll that returns running after the completion event', async () => {
+    const stale = deferred<HeadlessActiveTurn[]>()
+    const job: HeadlessJob = {
+      id: 'late', projectId: 'project-a', pluginId: 'claude', role: 'bot', botConversationId: 'conversation-1',
+      cwd: '/repo', status: 'running', text: 'stale output',
+    }
+    let emit: ((job: HeadlessJob) => void) | undefined
+    const active = vi.fn().mockReturnValueOnce(stale.promise).mockResolvedValue([])
+    Object.assign(window.prime!.headless!, {
+      active, onEvent: (listener: (job: HeadlessJob) => void) => { emit = listener; return () => { emit = undefined } },
+    })
+    await render('project-a', '/repo', 'conversation-1', undefined, false)
+    await act(async () => emit?.(job))
+    await act(async () => emit?.({ ...job, status: 'completed', text: 'final output' }))
+    expect(active).toHaveBeenCalledTimes(1)
+    await act(async () => stale.resolve([{
+      projectId: 'project-a', state: 'running', jobId: job.id, pluginId: 'claude', job,
+    }]))
+    await render()
+    expect(container.textContent).toContain('final output')
+    expect(container.textContent).not.toContain('stale output')
+    expect(container.querySelectorAll('.headless-bot-message.is-assistant')).toHaveLength(1)
+    expect(container.querySelector('[data-testid="headless-bot-cancel"]')).toBeNull()
+  })
+
   it('shares hidden project polling and immediately queries a newly visible workspace', async () => {
     vi.useFakeTimers()
     const active = vi.fn(async (): Promise<HeadlessActiveTurn[]> => { throw new Error('retry') })

@@ -31,13 +31,46 @@ export function boundedString(value: string, max: number): string {
   return `${value.slice(0, head)}${TRUNCATION_MARKER}${value.slice(-(available - head))}`
 }
 
+// Match across text block boundaries without joining an unbounded record.
+function predictionContent(content: unknown[], max: number): string | undefined {
+  const prefix = '[AIO prediction '
+  let carry = ''
+  let found = false
+  let length = 0
+  for (const part of content) {
+    if (!isRecord(part) || part.type !== 'text' || typeof part.text !== 'string') continue
+    const text = part.text
+    length += text.length
+    if (found) continue
+    found = text.includes(prefix) || (carry + text.slice(0, prefix.length - 1)).includes(prefix)
+    carry = text.length >= prefix.length ? text.slice(1 - prefix.length) : (carry + text).slice(1 - prefix.length)
+  }
+  if (!found) return
+
+  // Reproduce boundedString's head and tail, skipping the discarded middle.
+  const truncated = length > max && max > TRUNCATION_MARKER.length
+  const head = truncated ? Math.floor((max - TRUNCATION_MARKER.length) / 3) : 0
+  const tailStart = truncated ? length - (max - TRUNCATION_MARKER.length - head) : Math.max(0, length - max)
+  let start = ''
+  let end = ''
+  let offset = 0
+  for (const part of content) {
+    if (!isRecord(part) || part.type !== 'text' || typeof part.text !== 'string') continue
+    if (offset < head) start += part.text.slice(0, head - offset)
+    if (offset + part.text.length > tailStart) end += part.text.slice(Math.max(0, tailStart - offset))
+    offset += part.text.length
+  }
+  return truncated ? start + TRUNCATION_MARKER + end : end
+}
+
 export function textFromContent(content: unknown, max = MAX_PART_TEXT_CHARS): string {
+  if (max <= 0) return ''
   if (typeof content === 'string') return boundedString(content, max)
   if (!Array.isArray(content)) return ''
   // Metadata filters by role after extraction. Keep the frame intact until then.
-  if (content.length > 1 && content.some((part) => isRecord(part) && part.type === 'text' && typeof part.text === 'string' && part.text.includes('['))) {
-    const joined = content.flatMap((part) => isRecord(part) && part.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('')
-    if (joined.includes('[AIO prediction ')) return boundedString(joined, max)
+  if (content.length > 1) {
+    const framed = predictionContent(content, max)
+    if (framed !== undefined) return framed
   }
   let text = ''
   for (const part of content) {
