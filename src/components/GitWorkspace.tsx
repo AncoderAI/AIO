@@ -118,10 +118,7 @@ function CommitDetails({ details, loading, graphWidth, continuationLanes, compar
   </aside>
 }
 
-export function GitWorkspace({ projectRoot, projectName, status, statusPending = false, active = true, onRefreshStatus, onPredictionReady }: { projectRoot?: string; projectName?: string; status: GitStatus; statusPending?: boolean; active?: boolean; onRefreshStatus(): Promise<void> | void; onPredictionReady?(success: boolean): void }) {
-  useEffect(() => {
-    if (active && !statusPending) onPredictionReady?.(status.isRepo && !status.error)
-  }, [active, statusPending, status, onPredictionReady])
+export function GitWorkspace({ projectRoot, projectName, status, statusPending = false, active = true, onRefreshStatus }: { projectRoot?: string; projectName?: string; status: GitStatus; statusPending?: boolean; active?: boolean; onRefreshStatus(): Promise<void> | void }) {
   const { t } = useI18n()
   const [history, setHistory] = useState<GitHistory>()
   const [selectedHash, setSelectedHash] = useState<string>()

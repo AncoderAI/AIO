@@ -583,8 +583,9 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                   if (controlledHistory) onToggleSessionHistory?.(project.id)
                   else setCollapsed((value) => ({ ...value, [project.id]: !isCollapsed }))
                 }}>
-                  {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                  {historyPending ? <LoaderCircle aria-hidden="true" className="spin" size={13} /> : isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 </button>
+                {historyPending ? <span className="sr-only" role="status">{t('sidebar.sessionHistory.loading')}</span> : null}
                 <button className="project-row__main" type="button" aria-pressed={onCloseProjects ? selected : undefined} onClick={(event) => {
                   setProjectMenu(null)
                   if (onCloseProjects && event.ctrlKey) {
@@ -660,7 +661,6 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                       </div>
                     </div>
                   })}
-                  {historyPending ? <div className="session-history-loading" role="status"><LoaderCircle className="spin" size={12}/>{t('sidebar.sessionHistory.loading')}</div> : null}
                   {displayedHeadless.map((session) => {
                     const selected = !activeProjectBotOwnerId && session.id === activeHeadlessSessionId && activeView === 'session'
                     const provider = headlessAgentName(cliPluginsById, session)
