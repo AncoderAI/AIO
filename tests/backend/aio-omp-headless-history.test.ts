@@ -151,7 +151,8 @@ describe('OMP headless history', () => {
       expect(history).toHaveLength(2)
       const listed = history.find(({ resume }) => resume === selected)!
       expect(listed).toMatchObject({ title: 'Selected title', updatedAt: updated.toISOString(), cwd: project })
-      expect(history.find(({ resume }) => resume === legacy)).toMatchObject({ cwd: deletedWorktree, title: 'message-0' })
+      const deleted = history.find(({ resume }) => resume === legacy)!
+      expect(deleted).toMatchObject({ cwd: deletedWorktree, title: 'message-0' })
       const listing = await readFile(trace, 'utf8')
       expect(listing).not.toContain(ompBucket(foreign))
       expect(listing).not.toContain('unbounded')
@@ -179,6 +180,10 @@ describe('OMP headless history', () => {
       const operations = (await readFile(trace, 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
       expect(operations.length).toBeGreaterThan(0)
       expect(operations.every(([kind, path]) => kind !== 'list' && join(sessions, path) === selected)).toBe(true)
+
+      const deletedTranscript = await request<HeadlessSession>('headless:read-session', first.id, deleted.id)
+      expect(deletedTranscript).toMatchObject({ id: deleted.id, cwd: deletedWorktree, resume: legacy })
+      expect(deletedTranscript.messages.at(-1)).toMatchObject({ role: 'assistant', text: 'message-999' })
 
       const otherId = ompHeadlessSummary(second.id, {
         id: 'native-id', harness: 'omp', filePath: other, projectPath: foreign, title: 'Foreign title',

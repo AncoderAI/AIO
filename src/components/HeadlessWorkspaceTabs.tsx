@@ -42,6 +42,7 @@ interface HeadlessWorkspaceTab {
   codexReasoningEffort?: string
   grokBuildModel?: string
   initialSession?: HeadlessSession
+  readOnly?: boolean
   lastUserInput?: string
   resume?: string
   branch?: string
@@ -192,10 +193,10 @@ function persistScopes(scopes: Record<string, TabScope>): void {
     const stored = Object.fromEntries(Object.entries(scopes).flatMap(([key, scope]) => {
       // A tab that is still creating its worktree cannot be restored safely:
       // reopening it would create a second worktree.
-      const tabs = scope.tabs.filter((tab) => !tab.preparing && !tab.preparationError)
+      const tabs = scope.tabs.filter((tab) => !tab.preparing && !tab.preparationError && !tab.readOnly)
       if (!tabs.length) return []
       return [[key, {
-        activeId: scope.activeId,
+        activeId: scope.tabs.some((tab) => tab.id === scope.activeId && tab.readOnly) ? tabs[0].id : scope.activeId,
         ...(scope.detailActive ? { detailActive: true } : {}),
         tabs: tabs.map((tab) => ({ ...snapshotTab(tab), ...(tab.closed ? { closed: true } : {}) })),
         ...(scope.codexModel ? { codexModel: scope.codexModel } : {}),
@@ -230,7 +231,7 @@ export interface HeadlessWorkspaceTabsHandle {
   openTab(provider: HeadlessProvider, role?: 'bot'): void
   openProjectBot(ownerProjectId: string, primaryFolder: string): void
   showConversation(projectId?: string, cwd?: string): void
-  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string): void
+  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string, readOnly?: boolean): void
   restoreWorktreeTab(tab: AgentWorktreeTrashTab, projectCwd: string): void
 }
 
@@ -474,7 +475,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     showDetail(ownerProjectId, id)
   }, [cwd, defaultProvider, projectId, showDetail])
 
-  const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string) => {
+  const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string, readOnly = false) => {
     if (isProjectBot(session, ownerProjectId)) {
       openProjectBot(ownerProjectId, projectCwd, session)
       return
@@ -483,9 +484,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const existing = scope.tabs.find((tab) => (worktreeId && tab.worktreeId === worktreeId) || historyId(tab) === session.id || (
-        session.resume && tab.resume === session.resume && tab.provider === session.pluginId && tab.role === session.role
+        session.resume && (tab.resume ?? tab.initialSession?.resume) === session.resume && tab.provider === session.pluginId && tab.role === session.role
       ))
-      if (existing) {
+      if (existing && !readOnly && !existing.readOnly) {
         const hydrated: HeadlessWorkspaceTab = {
           ...existing,
           initialSession: session,
@@ -499,14 +500,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           tabs: scope.tabs.map((tab) => tab.id === existing.id ? hydrated : tab),
         } }
       }
-      // A disposed worktree's history is stamped with the owner project id.
-      // Reusing it for the recreated worktree would duplicate the owner's
-      // identity, so the host gets a fresh id to register the worktree under.
-      const disposedWorktree = !worktreeId && session.projectId === ownerProjectId && session.cwd !== projectCwd
-        && /[\\/](?:omp|claude|codex|grok-build|pi)(?:-bot)?-[0-9a-f]{8}$/.test(session.cwd)
       const tab: HeadlessWorkspaceTab = {
-        id: `history-${session.id}`,
-        projectId: disposedWorktree ? crypto.randomUUID() : session.projectId,
+        id: existing?.id ?? `history-${session.id}`,
+        projectId: session.projectId,
         cwd: session.cwd,
         ownerProjectId,
         sourceCwd: projectCwd,
@@ -520,10 +516,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         running: false,
         initialSession: session,
         submitted: true,
-        resume: session.resume,
-        ...(worktreeId ? { worktreeId } : {}),
+        ...(readOnly ? { readOnly: true } : { resume: session.resume, worktreeId }),
       }
-      return { ...current, [key]: { ...scope, tabs: [...scope.tabs, tab], activeId: tab.id } }
+      const tabs = existing ? scope.tabs.map((candidate) => candidate === existing ? tab : candidate) : [...scope.tabs, tab]
+      return { ...current, [key]: { ...scope, tabs, activeId: tab.id } }
     })
     showDetail(ownerProjectId, key)
   }, [defaultProvider, openProjectBot, showDetail])
@@ -534,8 +530,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const key = scopeKey(tab.ownerProjectId, projectCwd)!
     const current = scopesRef.current
     const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
-    const existing = scope.tabs.find((candidate) => candidate.id === tab.id || candidate.worktreeId === tab.worktreeId)
-    const next = { ...current, [key]: { ...scope, tabs: existing ? scope.tabs : [...scope.tabs, tab], activeId: existing?.id ?? tab.id } }
+    const tabs = scope.tabs.filter((candidate) => !candidate.readOnly || (candidate.id !== tab.id && candidate.cwd !== tab.cwd))
+    const existing = tabs.find((candidate) => candidate.id === tab.id || candidate.worktreeId === tab.worktreeId)
+    const next = { ...current, [key]: { ...scope, tabs: existing ? tabs : [...tabs, tab], activeId: existing?.id ?? tab.id } }
     persistScopes(next)
     scopesRef.current = next
     setScopes(next)
@@ -664,7 +661,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       setScopes((current) => {
         const next = { ...current }
         for (const [key, scope] of Object.entries(current)) {
-          const tabs = scope.tabs.filter((tab) => isProjectBot(tab, tab.ownerProjectId)
+          const tabs = scope.tabs.filter((tab) => tab.readOnly || isProjectBot(tab, tab.ownerProjectId)
             || !entries.some((entry) => entry.id === tab.worktreeId || entry.tab.projectId === tab.projectId))
           if (tabs.length !== scope.tabs.length) next[key] = {
             ...scope, tabs, activeId: tabs.some((tab) => tab.id === scope.activeId) ? scope.activeId : LEGACY_ID,
@@ -687,7 +684,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const pending = new Map<string, { id: string; key: string; projectId: string; cwd: string }[]>()
     for (const [scopeKeyValue, scope] of Object.entries(scopes)) for (const tab of scope.tabs) {
       const key = runtimeTabKey(scopeKeyValue, tab.id)
-      if (tab.worktreeId || isProjectBot(tab, tab.ownerProjectId) || backfilledTabs.current.has(key) || backfillInFlight.current.has(key)) continue
+      if (tab.readOnly || tab.worktreeId || isProjectBot(tab, tab.ownerProjectId) || backfilledTabs.current.has(key) || backfillInFlight.current.has(key)) continue
       backfillInFlight.current.add(key)
       const tabs = pending.get(tab.sourceCwd) ?? []
       tabs.push({ id: tab.id, key, projectId: tab.projectId, cwd: tab.cwd })
@@ -716,7 +713,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             let scopeChanged = false
             const updated = scope.tabs.map((tab) => {
               const worktreeId = ids.get(runtimeTabKey(key, tab.id))
-              if (!worktreeId || tab.worktreeId) return tab
+              if (!worktreeId || tab.worktreeId || tab.readOnly) return tab
               scopeChanged = true
               return { ...tab, worktreeId }
             })
@@ -783,11 +780,11 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         return
       }
       const projects = window.prime?.projects
-      const recorded = !entry?.target && !tab.worktreeId && tab.cwd !== tab.sourceCwd
+      const recorded = !tab.readOnly && !entry?.target && !tab.worktreeId && tab.cwd !== tab.sourceCwd
         ? (await projects?.listAgentWorktrees?.(tab.sourceCwd, false))?.find((record) => record.projectId === tab.projectId || record.cwd === tab.cwd)
         : undefined
       const target = entry?.target ?? recorded
-      const worktreeId = target?.id ?? tab.worktreeId
+      const worktreeId = tab.readOnly ? undefined : target?.id ?? tab.worktreeId
       if (worktreeId) {
         const snapshot: AgentWorktreeTrashTab = { ...snapshotTab(tab), worktreeId,
           ...(target ? { projectId: target.projectId, cwd: target.cwd, branch: target.branch } : {}),
@@ -1117,7 +1114,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         {isProjectBot(tab, tab.ownerProjectId) && !tab.historyChecked
           ? !tab.hydrationError && <p role="status">{t('sidebar.sessionHistory.loading')}</p>
           : <HeadlessBotWorkspace
-          key={isProjectBot(tab, tab.ownerProjectId) ? tab.initialSession?.id : undefined}
+          readOnly={tab.readOnly}
+          key={tab.readOnly ? 'history' : isProjectBot(tab, tab.ownerProjectId) ? tab.initialSession?.id : undefined}
           skills={skills} onEnableSkill={onEnableSkill}
           ref={(value) => {
             const key = runtimeTabKey(scope, tab.id)

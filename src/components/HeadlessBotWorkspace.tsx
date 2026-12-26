@@ -376,6 +376,7 @@ function BotTaskResults({ projectId, cwd, conversationId, empty }: {
 
 export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId?: string
+  readOnly?: boolean
   preparing?: boolean
   preparationError?: string
   projectId?: string
@@ -409,6 +410,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
 }>(function HeadlessBotWorkspace({
   tabId,
+  readOnly = false,
   preparing = false,
   preparationError,
   projectId,
@@ -534,7 +536,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const conversationId = role === 'bot'
     ? projectBot ? botConversationId : scope?.botConversationId ?? botConversationId ?? generatedBotConversationId.current
     : undefined
-  const draftProjectId = ownerProjectId ?? projectId
+  const draftProjectId = readOnly ? undefined : ownerProjectId ?? projectId
+  const historyProjectId = readOnly ? ownerProjectId ?? initialSession?.projectId : projectId
   // Bot turns persist against their conversation. An ordinary tab persists per
   // tab; the non-tab workspace uses its working directory, which survives a
   // restart and can be hydrated directly.
@@ -585,7 +588,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   // Composing never depends on provider readiness: a temporary CLI detection
   // failure must not lock every composer. Sending stays gated below, and the
   // queue dispatches as soon as the provider becomes available again.
-  const canCompose = Boolean(key && !preparationError && canContinue)
+  const canCompose = Boolean(!readOnly && key && !preparationError && canContinue)
   const canSend = Boolean(canCompose && available && window.prime?.headless?.run)
   const canDispatch = Boolean(canSend && !preparing && projectId && cwd)
   const canSubmit = canCompose && (hasDraft || Boolean(!busy && scope?.queuePaused && queuedCount))
@@ -792,7 +795,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   // did not start. Events are the fast path; this poll is the fallback when an
   // event is lost across a reload or a host restart.
   useEffect(() => {
-    if (!key || !projectId) return
+    if (readOnly || !key || !projectId) return
     const canQueryHost = Boolean(window.prime?.headless?.active || window.prime?.headless?.get)
     if (!canQueryHost) {
       setHostReconciledKey(key)
@@ -816,18 +819,18 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [key, projectId, scope?.processing, scope?.restoredJobId, scope?.waitingForWorktree, syncActiveTurn])
+  }, [key, projectId, readOnly, scope?.processing, scope?.restoredJobId, scope?.waitingForWorktree, syncActiveTurn])
 
   useEffect(() => {
     const subscribe = window.prime?.headless?.onEvent
-    if (!subscribe || !key || !projectId) return
+    if (readOnly || !subscribe || !key || !projectId) return
     return subscribe((job) => {
       if (!ownsJob(job)) return
       if (inFlight.current.has(key) || tasks.current.has(key)) return
       if (job.status === 'running') adoptJob(key, job)
       else settleAdoptedJob(key, job)
     })
-  }, [adoptJob, key, ownsJob, projectId, settleAdoptedJob])
+  }, [adoptJob, key, ownsJob, projectId, readOnly, settleAdoptedJob])
 
   useEffect(() => pendingInputStorageKey ? registerActivePendingInput(pendingInputStorageKey) : undefined, [pendingInputStorageKey])
 
@@ -1038,7 +1041,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
 
   const pendingHistoryPages = useRef(new Set<string>())
   const loadOlderHistory = useStableCallback(async () => {
-    if (!key || !projectId || !initialSession || !scope?.olderCursor || scope.loadingOlder) return false
+    if (!key || !historyProjectId || !initialSession || !scope?.olderCursor || scope.loadingOlder) return false
     const readSession = window.prime?.headless?.readSession
     if (!readSession) return false
     // Scroll and button events can arrive before React commits loadingOlder.
@@ -1051,7 +1054,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
     patch(key, (current) => ({ ...current, loadingOlder: true }))
     try {
-      const page = await readSession(projectId, initialSession.id, scope.olderCursor)
+      const page = await readSession(historyProjectId, initialSession.id, scope.olderCursor)
       if (page?.messages.length) followMessages.current = false
       patch(key, (current) => current.olderCursor !== scope.olderCursor ? current : page ? {
         ...current,
@@ -1409,7 +1412,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }
 
   const cancel = useStableCallback(async (pausePending = true): Promise<boolean> => {
-    if (!key) return false
+    if (readOnly || !key) return false
     const task = tasks.current.get(key)
     if (pausePending && role !== 'bot' && (task || inFlight.current.has(key))) patch(key, (current) => ({ ...current, queuePaused: true }))
     if (!task && inFlight.current.has(key)) {
@@ -1529,8 +1532,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const pendingHistoryWrite = useRef<{ key: string; position?: HistoryReadingPosition } | undefined>(undefined)
   const historyWriteFrame = useRef<number | undefined>(undefined)
   const historyWriteTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const historyPositionKey = projectId && initialSession
-    ? `${HISTORY_POSITION_PREFIX}${encodeURIComponent(projectId)}:${encodeURIComponent(initialSession.id)}`
+  const historyPositionKey = historyProjectId && initialSession
+    ? `${HISTORY_POSITION_PREFIX}${encodeURIComponent(historyProjectId)}:${encodeURIComponent(initialSession.id)}`
     : undefined
   const flushHistoryPosition = useStableCallback(() => {
     if (historyWriteFrame.current !== undefined) {
@@ -1697,11 +1700,11 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           ? locale === 'zh-CN' ? '正在加载…' : 'Loading…'
           : locale === 'zh-CN' ? '加载更早内容' : 'Load earlier output'}
       </button> : null}
-      {role === 'bot' && projectId && cwd && conversationId && choice !== 'none'
+      {!readOnly && role === 'bot' && projectId && cwd && conversationId && choice !== 'none'
         ? <BotTaskResults key={JSON.stringify([projectId, cwd, choice, conversationId])} projectId={projectId} cwd={cwd}
           conversationId={conversationId} empty={showEmpty && !displayedMessages.length
             ? <p className="headless-bot-workspace__empty">{t('headlessBot.empty', { bot: providerName })}</p> : null} />
-        : showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot')
+        : !readOnly && showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot')
           ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
       {displayedMessages.map((message, index) => {
         const candidateDate = message.timestamp === undefined ? undefined : new Date(message.timestamp)
@@ -1836,7 +1839,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         if (key) patch(key, (current) => ({ ...current, queuePaused: false }))
       }}>{locale === 'zh-CN' ? '继续发送' : 'Resume queue'}</button>
     </div> : null}
-    <form className="headless-bot-workspace__composer" onSubmit={submit}>
+    {readOnly ? <div className="headless-bot-workspace__hint">
+      {t('headlessBot.readOnlyWorktreeHistory')}
+      {scope?.error && <p className="headless-bot-workspace__error" role="alert">{scope.error}</p>}
+    </div> : <form className="headless-bot-workspace__composer" onSubmit={submit}>
       {skillPicker.open ? <SlashSkillPicker skills={skillPicker.filtered} selected={skillPicker.selected} locale={locale} onChoose={skillPicker.choose} /> : null}
       <SelectedSkillChips skills={scope?.selectedSkills ?? []} locale={locale} onRemove={(index) => {
         if (key) patch(key, (current) => ({ ...current, selectedSkills: current.selectedSkills?.filter((_, itemIndex) => itemIndex !== index) }))
@@ -1896,6 +1902,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         {busy && !hasDraft ? <IconButton label={t('headlessBot.stop')} className="headless-bot-workspace__stop" data-testid="headless-bot-cancel" onClick={() => void cancel(role !== 'bot')}><Square size={14} /></IconButton>
           : <button type="submit" className="icon-button" aria-label={t('headlessBot.send')} disabled={!canSubmit}><Send size={14} /></button>}
       </footer>
-    </form>
+    </form>}
   </section>
 })

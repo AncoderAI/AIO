@@ -33,7 +33,7 @@ import { absoluteProjectPath, type FilePreviewLink, type FilePreviewRequest } fr
 import { resolveProjectPath } from '@/lib/long-run-intent'
 import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
 import { openExternalUrl, revealPath } from '@/lib/desktop-actions'
-import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
+import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, headlessHistoryWorktree, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
 import { isProjectBot } from '@/lib/project-bot'
 import { SAMPLE_GIT, SAMPLE_PROJECTS, SAMPLE_SESSIONS, SAMPLE_SKILLS, SAMPLE_TRANSCRIPT } from '@/lib/data'
 import { HARNESS_AGENT_NAMES, HARNESS_PRODUCT_NAMES, HARNESS_SHORT_NAMES } from '@/lib/harness'
@@ -1412,11 +1412,7 @@ export default function App() {
         restored.cwd !== project.primaryFolder ? bridge.projects.listTrashedAgentWorktrees?.() ?? [] : [],
       ])
       if (historyOpenRequest.current !== request || workspace.workspaceRef.current.generation !== generation) return
-      if (trash.some((entry) => entry.ownerProjectId === project.id && entry.cwd === restored.cwd)) {
-        setRailPage('trash')
-        return
-      }
-      const worktree = worktrees.find((entry) => entry.cwd === restored.cwd)
+      const { worktree, readOnly } = headlessHistoryWorktree(project, restored.cwd, worktrees, trash, platform)
       const isolatedSession = worktree ? { ...restored, projectId: worktree.projectId } : restored
       const inCurrentProject = workspace.workspaceRef.current.project?.id === project.id
       // The tab scope is keyed by the same cwd the workbench renders with. Using
@@ -1424,7 +1420,7 @@ export default function App() {
       // user never sees, which made clicking a history tab look like a no-op.
       const sourceCwd = inCurrentProject ? activeCwd ?? project.primaryFolder : project.primaryFolder
       if (!inCurrentProject) void selectProject(project)
-      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id)
+      headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly)
       expandHeadlessPane()
       setGitGraphOpen(false)
       setView('session')
