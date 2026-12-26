@@ -1,5 +1,5 @@
 import { ArrowLeft, Bot, BrainCircuit, Grid2X2, PanelBottom, SlidersHorizontal, SquareTerminal, X } from 'lucide-react'
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { HeadlessBotWorkspace, type HeadlessBotWorkspaceHandle } from './HeadlessBotWorkspace'
 import { HeadlessWorkspaceOverview, type HeadlessWorkspaceOverviewEntry } from './HeadlessWorkspaceOverview'
@@ -46,6 +46,7 @@ interface HeadlessWorkspaceTab {
   readOnly?: boolean
   lastUserInput?: string
   resume?: string
+  handoffPendingResume?: boolean
   branch?: string
   preparing?: boolean
   preparationError?: string
@@ -100,7 +101,8 @@ function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab |
     ...(storedText(tab.codexModel, 256) ? { codexModel: storedText(tab.codexModel, 256) } : {}),
     ...(storedText(tab.codexReasoningEffort, 64) ? { codexReasoningEffort: storedText(tab.codexReasoningEffort, 64) } : {}),
     ...(storedText(tab.grokBuildModel, 256) ? { grokBuildModel: storedText(tab.grokBuildModel, 256) } : {}),
-    ...((!projectBot || tab.submitted === true) && storedText(tab.resume) ? { resume: storedText(tab.resume) } : {}),
+    ...(tab.handoffPendingResume !== true && (!projectBot || tab.submitted === true) && storedText(tab.resume) ? { resume: storedText(tab.resume) } : {}),
+    ...(role === 'bot' && tab.handoffPendingResume === true ? { handoffPendingResume: true } : {}),
     ...(!projectBot && storedText(tab.branch, 255) ? { branch: storedText(tab.branch, 255) } : {}),
     ...(!projectBot && storedText(tab.worktreeId, 256) ? { worktreeId: storedText(tab.worktreeId, 256) } : {}),
     ...(typeof tab.submitted === 'boolean' ? { submitted: tab.submitted } : {}),
@@ -129,10 +131,17 @@ function findHistorySession(summaries: HeadlessSessionSummary[], tab: HeadlessWo
       item.projectId === tab.ownerProjectId && isProjectBot(item, tab.ownerProjectId)
         && (!latest || item.updatedAt > latest.updatedAt) ? item : latest, undefined)
   }
+  if (tab.role === 'bot' && tab.handoffPendingResume) {
+    return summaries.find((item) => item.role === 'bot' && item.cwd === tab.cwd
+      && tab.botConversationId && item.botConversationId === tab.botConversationId)
+  }
   // Interrupted first turns may have persisted output before the provider assigned a resume token.
   const id = historyId(tab)
-  return summaries.find((item) => item.pluginId === tab.provider && item.role === tab.role
+  const matchingSession = summaries.find((item) => item.pluginId === tab.provider && item.role === tab.role
     && (id ? item.id === id : Boolean(tab.resume) && item.resume === tab.resume))
+  if (matchingSession || tab.role !== 'bot' || tab.resume || !tab.botConversationId) return matchingSession
+  const conversation = summaries.filter((item) => item.role === 'bot' && item.botConversationId === tab.botConversationId)
+  return conversation.find((item) => item.pluginId === tab.provider) ?? conversation[0]
 }
 
 function snapshotTab(tab: HeadlessWorkspaceTab) {
@@ -142,6 +151,7 @@ function snapshotTab(tab: HeadlessWorkspaceTab) {
     companionProvider: tab.companionProvider, role: tab.role, botConversationId: tab.botConversationId,
     ordinal: tab.ordinal, codexModel: tab.codexModel, codexReasoningEffort: tab.codexReasoningEffort,
     grokBuildModel: tab.grokBuildModel, resume: tab.resume, branch: tab.branch,
+    handoffPendingResume: tab.handoffPendingResume,
     worktreeId: tab.worktreeId, submitted: tab.submitted, lastActivityAt: tabActivityTime(tab),
   }
 }
@@ -240,6 +250,104 @@ export interface HeadlessWorkspaceTabsHandle {
 const LEGACY_ID = 'conversation'
 const LAYOUT_SWITCH_STARTUP_MS = 30_000
 const PROVIDER_NAMES: Record<HeadlessProvider, string> = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' }
+const BOT_HANDOFF_PROVIDERS: HeadlessProvider[] = ['claude', 'omp', 'pi', 'codex', 'grok-build']
+const AUTO_TARGETS = BOT_HANDOFF_PROVIDERS.filter((id) => id !== 'codex' && id !== 'grok-build')
+const AUTO_TARGETS_KEY = 'aio.bot.auto-handoff.v1'
+
+function loadAutoTargets() {
+  const projects = new Map<string, HeadlessProvider[]>()
+  try {
+    const stored = JSON.parse(window.localStorage.getItem(AUTO_TARGETS_KEY) ?? '{}')
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+      for (const [id, targets] of Object.entries(stored)) {
+        if (Array.isArray(targets)) projects.set(id, AUTO_TARGETS.filter((target) => targets.includes(target)))
+      }
+    }
+  } catch {
+    // Missing or unreadable preferences grant no permissions.
+  }
+  return projects
+}
+
+function AutoHandoffSettings({ chinese, allowed, ready, onChange }: {
+  chinese: boolean
+  allowed: HeadlessProvider[]
+  ready: HeadlessProvider[]
+  onChange: (targets: HeadlessProvider[]) => void
+}) {
+  const id = useId()
+  const title = chinese ? '自动交接' : 'Auto handoff'
+  return <>
+    <button type="button" className="button button--compact" popoverTarget={id}>
+      {title} · {allowed.length || (chinese ? '关' : 'Off')}
+    </button>
+    <div id={id} popover="auto" className="headless-auto-handoff" aria-label={title} role="group">
+      <strong>{chinese ? '本项目的自动交接目标' : 'Auto handoff targets for this project'}</strong>
+      <p>{chinese
+        ? 'Codex 额度不足时，会将对话历史和当前附件发送给下方首个已勾选且就绪的 CLI。取消勾选即可撤销授权。手动交接不受影响。'
+        : 'When Codex quota runs low, conversation history and current attachments go to the first checked CLI that is ready. Uncheck to revoke access. Manual handoffs are unaffected.'}</p>
+      {AUTO_TARGETS.map((target) => <label key={target}>
+        <input type="checkbox" value={target} checked={allowed.includes(target)}
+          onChange={(event) => onChange(event.target.checked ? [...allowed, target] : allowed.filter((id) => id !== target))} />
+        {PROVIDER_NAMES[target]}
+        {!ready.includes(target) && <small>{chinese ? '未就绪' : 'Not ready'}</small>}
+      </label>)}
+      <button type="button" className="button button--compact" popoverTarget={id} popoverTargetAction="hide">
+        {chinese ? '完成' : 'Done'}
+      </button>
+    </div>
+  </>
+}
+const CODEX_USAGE_REFRESH_MS = 60_000
+
+function useCodexQuotaLow(enabled: boolean): boolean {
+  const [low, setLow] = useState(false)
+
+  useEffect(() => {
+    const subscriptions = window.prime?.subscriptions
+    if (!enabled || !subscriptions) {
+      setLow(false)
+      return
+    }
+    let disposed = false
+    let refreshTimer: number | undefined
+    let expiryTimer: number | undefined
+    const refresh = async () => {
+      const usage = await subscriptions.list().catch(() => [])
+      if (disposed) return
+      const now = Date.now()
+      // Account indices are display positions. We cannot identify the CLI's active account.
+      const accounts = usage.filter(({ provider }) => provider.toLowerCase() === 'codex')
+      let lowUntil = accounts.length ? Infinity : now
+      for (const { limits } of accounts) {
+        let accountLowUntil = now
+        for (const { remainingPercent, resetsAt } of limits) {
+          if (remainingPercent !== undefined && Number.isFinite(remainingPercent)
+            && remainingPercent >= 0 && remainingPercent <= 5
+            && resetsAt !== undefined && Number.isFinite(resetsAt)) {
+            accountLowUntil = Math.max(accountLowUntil, resetsAt)
+          }
+        }
+        lowUntil = Math.min(lowUntil, accountLowUntil)
+      }
+      const remaining = lowUntil - now
+      window.clearTimeout(expiryTimer)
+      setLow(remaining > 0)
+      if (remaining > 0 && remaining <= 2_147_483_647) {
+        expiryTimer = window.setTimeout(() => setLow(false), remaining)
+      }
+      refreshTimer = window.setTimeout(refresh, CODEX_USAGE_REFRESH_MS)
+    }
+    void refresh()
+    return () => {
+      disposed = true
+      window.clearTimeout(refreshTimer)
+      window.clearTimeout(expiryTimer)
+    }
+  }, [enabled])
+
+  return enabled && low
+}
 const EFFORT_LABELS: Record<string, [string, string]> = {
   none: ['关闭', 'None'], minimal: ['极低', 'Minimal'], low: ['低', 'Low'], medium: ['中', 'Medium'],
   high: ['高', 'High'], xhigh: ['超高', 'Extra high'], max: ['最高', 'Max'], ultra: ['极限', 'Ultra'],
@@ -285,6 +393,20 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const grokBuildReady = grokBuild?.status === 'logged-in' && grokBuild.enabled !== false
   const cliFrequency = useChoiceFrequency('headless-cli')
   const botFrequency = useChoiceFrequency('headless-bot')
+  const [autoTargets, setAutoTargets] = useState(loadAutoTargets)
+  const changeAutoTargets = (owner: string, targets: HeadlessProvider[]) => {
+    const next = new Map(autoTargets)
+    if (targets.length) next.set(owner, targets)
+    else next.delete(owner)
+    try {
+      window.localStorage.setItem(AUTO_TARGETS_KEY, JSON.stringify(Object.fromEntries(next)))
+    } catch (error) {
+      onError?.(error)
+      // Keep revocations effective for this session even if persistence failed.
+      next.set(owner, targets.filter((target) => autoTargets.get(owner)?.includes(target)))
+    }
+    setAutoTargets(next)
+  }
   const [scopes, setScopes] = useState<Record<string, TabScope>>(loadScopes)
   useLayoutEffect(() => {
     if (!projects) return
@@ -451,9 +573,11 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const id = projectBotConversationId(ownerProjectId)
     setScopes((current) => {
       const existing = current[id]?.tabs[0]
+      // A history selection can still point to the source of an in-progress handoff.
+      const restored = existing?.handoffPendingResume ? undefined : session
       const previousScope = current[scopeKey(ownerProjectId, projectId === ownerProjectId ? cwd ?? primaryFolder : primaryFolder)!]
       const previousTab = previousScope?.tabs.find((tab) => tab.id === previousScope.activeId)
-      const provider = session?.pluginId ?? existing?.provider ?? previousTab?.provider ?? defaultProvider ?? 'omp'
+      const provider = restored?.pluginId ?? existing?.provider ?? previousTab?.provider ?? defaultProvider ?? 'omp'
       const tab: HeadlessWorkspaceTab = {
         companionProvider: previousTab?.companionProvider ?? defaultProvider,
         codexModel: previousTab?.codexModel ?? previousScope?.codexModel,
@@ -463,7 +587,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         id, provider, role: 'bot', botConversationId: id, ownerProjectId, projectId: ownerProjectId,
         cwd: primaryFolder, sourceCwd: primaryFolder, closed: false, hydrationError: undefined,
         branch: undefined, sourceBranch: undefined, worktreeId: undefined,
-        ...(session ? { initialSession: session, resume: session.resume, submitted: true, historyChecked: true } : {}),
+        ...(restored ? { initialSession: restored, resume: restored.resume, submitted: true, historyChecked: true } : {}),
       }
       return { ...current, [id]: { tabs: [tab], activeId: id, detailActive: true } }
     })
@@ -493,9 +617,14 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const restore = () => setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const existing = scope.tabs.find((tab) => historyId(tab) === session.id)
+        ?? scope.tabs.find((tab) => !readOnly && !tab.readOnly && session.role === 'bot' && tab.role === 'bot'
+          && session.botConversationId && tab.botConversationId === session.botConversationId)
         ?? scope.tabs.find((tab) => !historyId(tab) && tab.provider === session.pluginId && tab.role === session.role
           && (session.resume ? tab.resume === session.resume : !tab.resume && worktreeId && tab.worktreeId === worktreeId))
       if (existing && !readOnly && !existing.readOnly) {
+        if (existing.role === 'bot' && (existing.provider !== session.pluginId || existing.handoffPendingResume)) {
+          return { ...current, [key]: { ...scope, activeId: existing.id } }
+        }
         const hydrated: HeadlessWorkspaceTab = {
           ...existing,
           hydrationError: undefined,
@@ -588,7 +717,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   const hydrateTab = useCallback(async (key: string, tab: HeadlessWorkspaceTab, prefetch = false) => {
     const projectBot = isProjectBot(tab, tab.ownerProjectId)
-    if (tab.closed || (projectBot ? tab.historyChecked : !tab.resume && !historyId(tab))
+    const pendingHandoff = tab.role === 'bot' && tab.handoffPendingResume ? tab.botConversationId : undefined
+    if (tab.closed || (projectBot ? tab.historyChecked : !tab.resume && !historyId(tab) && !pendingHandoff)
       || tab.initialSession || tab.running || tab.preparing || tab.preparationError || tab.hydrationError) return
     const runtimeKey = runtimeTabKey(key, tab.id)
     const pending = hydratingTabs.current.get(runtimeKey)
@@ -604,7 +734,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         const scope = current[key]
         const latest = scope?.tabs.find((candidate) => candidate.id === tab.id)
         // Discard a result if the tab closed, restored a session or started a new turn.
-        if (!scope || !latest || latest.closed || latest.initialSession || latest.running || latest.resume !== tab.resume
+        if (!scope || !latest || latest.closed || latest.initialSession || latest.running || latest.provider !== tab.provider
+          || latest.resume !== tab.resume || latest.handoffPendingResume !== tab.handoffPendingResume
           || latest.lastActivityAt !== tab.lastActivityAt || latest.projectId !== tab.projectId || (!projectBot && latest.cwd !== tab.cwd)) return current
         return { ...current, [key]: { ...scope, tabs: scope.tabs.map((candidate) => candidate === latest ? { ...candidate, ...changes } : candidate) } }
       })
@@ -625,20 +756,23 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       }
       if (!summary) {
         if (projectBot) apply({ historyChecked: true, resume: undefined, submitted: false })
-        else if (request.foreground) apply({ hydrationError: locale === 'zh-CN' ? '未找到这次会话的记录' : 'This conversation is no longer available' })
+        else if (request.foreground && !pendingHandoff) apply({ hydrationError: locale === 'zh-CN' ? '未找到这次会话的记录' : 'This conversation is no longer available' })
         return
       }
       const session = await readSession(tab.ownerProjectId, summary.id)
+      if (!projectBot && pendingHandoff && (session?.role !== 'bot' || session.cwd !== tab.cwd || session.botConversationId !== pendingHandoff)) return
       if (!session || (projectBot && (session.id !== summary.id || session.projectId !== tab.ownerProjectId
         || !isProjectBot(session, tab.ownerProjectId)))) {
         if (request.foreground) apply({ hydrationError: locale === 'zh-CN' ? '这次会话的记录不可用' : 'This conversation is unavailable' })
         return
       }
+      const resume = tab.handoffPendingResume ? undefined : projectBot ? session.resume
+        : session.pluginId === tab.provider ? session.resume ?? tab.resume : undefined
       apply({
-        initialSession: session,
+        initialSession: { ...session, resume },
         submitted: true,
-        resume: projectBot ? session.resume : session.resume ?? tab.resume,
-        ...(projectBot ? { provider: session.pluginId, historyChecked: true }
+        resume,
+        ...(projectBot ? { provider: tab.handoffPendingResume ? tab.provider : session.pluginId, historyChecked: true }
           : { botConversationId: session.botConversationId ?? tab.botConversationId }),
       })
     } catch (error) {
@@ -852,6 +986,33 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const plugin = status(provider)
     return !plugin?.installed || !plugin.enabled || !plugin.compatible || !plugin.ready
   }
+  const handoffProviders = BOT_HANDOFF_PROVIDERS.filter((provider) => (
+    (provider === 'grok-build' || status(provider)?.available) && !optionDisabled(provider)
+  ))
+  const handoffBotTab = (scope: string, id: string, provider: HeadlessProvider) => {
+    if (!handoffProviders.includes(provider)) return
+    setScopes((current) => {
+      const stored = current[scope]
+      const tab = stored?.tabs.find((item) => item.id === id)
+      if (tab?.role !== 'bot' || tab.provider === provider) return current
+      const ordinals = stored.tabs.filter((item) => item.provider === provider && item.role === 'bot').map((item) => item.ordinal)
+      const ordinal = tab.ordinal > 0 && ordinals.includes(tab.ordinal) ? Math.max(...ordinals) + 1 : tab.ordinal
+      const next: HeadlessWorkspaceTab = {
+        ...tab,
+        provider,
+        ordinal,
+        resume: undefined,
+        handoffPendingResume: true,
+        initialSession: tab.initialSession && { ...tab.initialSession, resume: undefined },
+        hydrationError: undefined,
+        runningModelRoute: undefined,
+        codexModel: undefined,
+        codexReasoningEffort: undefined,
+        grokBuildModel: undefined,
+      }
+      return { ...current, [scope]: { ...stored, tabs: stored.tabs.map((item) => item === tab ? next : item) } }
+    })
+  }
   const unavailableDetail = (provider: HeadlessProvider): string => {
     if (provider === 'grok-build') return grokBuildReady ? '' : (locale === 'zh-CN' ? 'Grok Build 未就绪' : 'Grok Build is not ready')
     const plugin = status(provider)
@@ -881,6 +1042,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const allTabs = reconciledTrash ? Object.entries(scopes).flatMap(([scope, value]) =>
     value.tabs.filter((tab) => !tab.closed).map((tab) => ({ scope, tab }))) : []
   const bottomTabs = allTabs.filter(({ scope }) => scope === currentScope || scope === projectBotScope)
+  const codexQuotaLow = useCodexQuotaLow(allTabs.some(({ tab }) => tab.role === 'bot' && tab.provider === 'codex'))
 
   useLayoutEffect(() => {
     activeTabRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
@@ -1011,7 +1173,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         : provider === 'codex' && !tab?.role ? codexPicker('ordinary') : renderModelPicker?.(provider, 'ordinary', !currentScope, tab && !tab.role && tab.running ? tab.runningModelRoute : undefined, Boolean(tab?.role))}
       <div data-testid="headless-new-bot"><MenuSelect compact label={copy.bot} icon={<Bot size={13} />}
         value={bot ?? 'none'} valueLabel={t(`bot.option.${bot ?? 'none'}`)}
-        disabled={!currentScope || Boolean(projectBot && (tab?.submitted || tab?.running))}
+        disabled={!currentScope || Boolean(projectBot && (tab?.submitted || tab?.running || tab?.handoffPendingResume))}
         groups={[{ key: 'bot', options: botFrequency.rankOptions([...menuOptions(true), ...(!projectBot ? [{ value: 'none', label: t('bot.option.none') }] : [])]) }]}
         onChange={(value) => {
           botFrequency.countSelection(value)
@@ -1025,6 +1187,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         }} /></div>
       {bot === 'grok-build' && tab ? grokPicker(tab)
         : bot === 'codex' ? codexPicker('bot') : renderModelPicker?.(bot, 'bot', !currentScope || !bot, tab?.role === 'bot' && tab.running ? tab.runningModelRoute : undefined)}
+      {tab?.role === 'bot' && <AutoHandoffSettings chinese={locale === 'zh-CN'}
+        allowed={autoTargets.get(tab.ownerProjectId) ?? []} ready={handoffProviders}
+        onChange={(targets) => changeAutoTargets(tab.ownerProjectId, targets)} />}
     </div>
   }
 
@@ -1167,13 +1332,21 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           initialSession={tab.initialSession}
           initialResume={tab.resume}
           botConversationId={tab.botConversationId}
+          onBotHandoff={tab.role === 'bot' ? (target) => handoffBotTab(scope, tab.id, target) : undefined}
+          handoffProviders={tab.role === 'bot' ? handoffProviders.filter((provider) => provider !== tab.provider) : undefined}
+          autoHandoffProviders={tab.role === 'bot' ? handoffProviders.filter((provider) =>
+            autoTargets.get(tab.ownerProjectId)?.includes(provider)) : []}
+          codexQuotaLow={tab.role === 'bot' && tab.provider === 'codex' && codexQuotaLow}
           onBotConversationIdChange={(botConversationId) => {
             if (!isProjectBot(tab, tab.ownerProjectId) && botConversationId !== tab.botConversationId) updateTab(scope, tab.id, { botConversationId })
           }}
           onResumeChange={(resume) => setScopes((current) => {
             const stored = current[scope]
             if (!stored) return current
-            return { ...current, [scope]: { ...stored, tabs: stored.tabs.map((item) => item.id === tab.id ? { ...item, resume } : item) } }
+            const tabs = stored.tabs.map((item) => item.id === tab.id && item.provider === tab.provider
+              ? { ...item, resume, handoffPendingResume: undefined }
+              : item)
+            return { ...current, [scope]: { ...stored, tabs } }
           })}
           available={!optionDisabled(tab.provider)}
           unavailableDetail={unavailableDetail(tab.provider)}

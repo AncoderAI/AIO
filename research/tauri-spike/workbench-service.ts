@@ -42,7 +42,7 @@ import type { CodingCliLaunchObserver } from './coding/types'
 import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { AgentCliInstaller, canInstallAgentCli } from './cli-plugins/install-cli'
-import { HeadlessService, parseCodexReasoningEffort } from './headless-service'
+import { HeadlessService, parseBotHandoffFrom, parseCodexReasoningEffort } from './headless-service'
 import { FeishuHost } from './feishu-host'
 import { createFeishuTransport } from './feishu-transport'
 import { HeadlessStartRequests } from './headless-start-requests'
@@ -624,10 +624,19 @@ async function projectHistoryScope(context: ServiceContext, value: unknown) {
     }
     return allowed
   }
-  return { projectId, ownsCwd, catalogRoots: [...roots.map(({ root }) => root), ...historyDirectories] }
+  // History belongs to the owner, but Bot bindings use the exact worktree grant.
+  const grants = new Map(managed.map((record) => [resolve(record.cwd), record.projectId]))
+  const restoreBot = <T extends import('../../src/types/api').HeadlessSessionSummary>(session: T) =>
+    restoreIndexedBotSession(context.botConversations, session, grants.get(resolve(session.cwd))
+      ?? (isWorktreeHistoryCwd(historyDirectories, session.cwd) ? null : projectId))
+  return { projectId, ownsCwd, restoreBot, catalogRoots: [...roots.map(({ root }) => root), ...historyDirectories] }
 }
 
-type OmpHistoryScope = HistoryScope
+type OmpHistoryScope = HistoryScope & { restoreBot?: Awaited<ReturnType<typeof projectHistoryScope>>['restoreBot'] }
+
+function restoreHistoryBot<T extends import('../../src/types/api').HeadlessSessionSummary>(context: ServiceContext, scope: OmpHistoryScope, session: T) {
+  return scope.restoreBot?.(session) ?? restoreIndexedBotSession(context.botConversations, session, null)
+}
 
 const MAX_OMP_HISTORY_FILES = 5_000
 
@@ -741,7 +750,7 @@ async function listOmpHeadlessHistory(context: ServiceContext, scope: OmpHistory
   if (context.smoke && !context.liveCli) return []
   context.startSessionChanges()
   const summaries = await context.ompHistory.list(context, scope)
-  return Promise.all(summaries.map((summary) => restoreIndexedBotSession(context.botConversations, summary)))
+  return Promise.all(summaries.map((summary) => restoreHistoryBot(context, scope, summary)))
 }
 
 async function listProjectHeadlessSessions(context: ServiceContext, scope: OmpHistoryScope) {
@@ -752,7 +761,7 @@ async function listProjectHeadlessSessions(context: ServiceContext, scope: OmpHi
   ])
   const allowed = scope.discarded?.length && await Promise.all(coding.map((row) => ownsTranscript(scope, row.cwd, row.pluginId, row.resume)))
   const visible = allowed ? coding.filter((_, i) => allowed[i]) : coding
-  const indexedCoding = await Promise.all(visible.map((summary) => restoreIndexedBotSession(context.botConversations, summary)))
+  const indexedCoding = await Promise.all(visible.map((summary) => restoreHistoryBot(context, scope, summary)))
   return [...indexedCoding, ...omp].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
 }
 
@@ -763,7 +772,7 @@ async function readProjectHeadlessSession(context: ServiceContext, scope: OmpHis
       scope.discarded?.some((job) => job.pluginId !== 'omp' && job.resume === token && relative(job.cwd, cwd) === '') || scope.ownsCwd(cwd), before, compactLimit)
     if (session && scope.discarded?.length && !await ownsTranscript(scope, session.cwd, session.pluginId, session.resume)) return null
     if (!session?.resume) return session
-    return restoreIndexedBotSession(context.botConversations, session)
+    return restoreHistoryBot(context, scope, session)
   }
   if (!/^omp:[0-9a-f]{64}$/.test(id) || (context.smoke && !context.liveCli)) return null
   context.startSessionChanges()
@@ -779,7 +788,7 @@ async function readProjectHeadlessSession(context: ServiceContext, scope: OmpHis
   const latestUserMessage = transcript[userIndex]
   const lastUserInput = latestUserMessage && visibleHeadlessPrompt(latestUserMessage.parts
     .flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n')).trim().slice(0, 512)
-  return restoreIndexedBotSession(context.botConversations, {
+  return restoreHistoryBot(context, scope, {
     ...summary,
     ...(fallbackTitle ? { title: fallbackTitle } : {}),
     ...(botConversationId ? { role: 'bot' as const, botConversationId } : {}),
@@ -992,6 +1001,7 @@ async function dispatch(context: ServiceContext, request: WireRequest): Promise<
           resume: first.resume === undefined ? undefined : requireString(first.resume, 'resume token', { min: 1, max: 4096 }),
           role: first.role === undefined ? undefined : first.role === 'bot' ? 'bot' as const : (() => { throw new TypeError('Invalid headless role') })(),
           botConversationId: parseBotConversationId(first.botConversationId),
+          botHandoffFrom: parseBotHandoffFrom(first.botHandoffFrom),
           worktreeId: first.worktreeId === undefined ? undefined : requireId(first.worktreeId, 'worktree id'),
         }
         await checkProjectBotResume(context.botConversations, options)
@@ -1955,8 +1965,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       await validateProjectBotScope(context, options.projectId, cwd, id)
       await botConversations.claimProjectBot(id)
     },
-    resolveBotConversation: (pluginId, resume, cwd) => botConversations.find(pluginId, resume, cwd),
-    resolveBotConversationId: (pluginId, conversationId, cwd) => botConversations.findConversation(pluginId, conversationId, cwd),
+    resolveBotConversation: (pluginId, resume, cwd, projectId) => botConversations.find(pluginId, resume, cwd, projectId),
+    resolveBotConversationId: (pluginId, conversationId, cwd, projectId) => botConversations.findConversation(pluginId, conversationId, cwd, projectId),
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),
     offerBotInput: (id, inputId, text) => context.botControl?.offerInput(id, inputId, text) ?? false,
     prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary, withYieldedCapacity) => {

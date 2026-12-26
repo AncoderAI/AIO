@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CodingSession } from '../../src/types/coding'
-import type { BotDispatchSummary, HeadlessJob, RuntimeInfo } from '../../src/types/api'
+import type { BotDispatchSummary, HeadlessJob, HeadlessProvider, RuntimeInfo } from '../../src/types/api'
 import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
 import { AdaptiveCapacityController } from '../../research/tauri-spike/adaptive-capacity'
@@ -1047,6 +1047,71 @@ describe('headless coding CLI service', () => {
     expect(starts[2]).toMatchObject({ plugin: 'claude', resume: claude.resume, environment: { AIO_OWNER: claudeConversation } })
     expect(prepareBot.mock.calls[2][2]).toBe(claudeConversation)
     expect(service.get(codex.id)).toMatchObject({ status: 'running', resume: codex.resume })
+  })
+
+  it('keeps the logical Bot ID across repeated handoffs and starts a fresh native session each time', async () => {
+    const starts: Array<string | undefined> = []
+    const bindings = new Map<string, string>()
+    const prepareBot = vi.fn(async () => ({ id: 'scope', environment: {}, systemPrompt: 'bot' }))
+    const resolveBotConversationId = vi.fn(async (provider, id, cwd, projectId) => bindings.get(JSON.stringify([provider, id, cwd, projectId])))
+    const resolveBotConversation = vi.fn(async () => 'native-owner')
+    const service = new HeadlessService({
+      authorize: async (_projectId, cwd) => cwd,
+      requireReady: async () => '/bin/agent',
+      startCoding: async (provider, cwd, _prompt, _images, _model, resume, onAdmitted) => {
+        starts.push(resume)
+        const session = { ...runningSession(resume ?? `native-${starts.length}`), provider, cwd }
+        onAdmitted(session)
+        return session
+      },
+      cancelCoding: vi.fn(),
+      startOmp: vi.fn(),
+      cancelOmp: vi.fn(),
+      prepareBot,
+      resolveBotConversation,
+      resolveBotConversationId,
+      bindBotConversation: async (provider, _resume, projectId, cwd, id) => {
+        bindings.set(JSON.stringify([provider, id, cwd, projectId]), id)
+      },
+      publish: vi.fn(),
+    })
+    const options = { projectId: 'project-1', cwd: '/project', prompt: 'coordinate', role: 'bot' }
+    const start = async (provider: HeadlessProvider, extra: Record<string, unknown> = {}) => {
+      const job = await service.start({ ...options, pluginId: provider, ...extra })
+      service.onCodingSession({ ...runningSession(job.resume), status: 'idle', revision: 2 })
+      return job
+    }
+    const first = await start('codex')
+    const botConversationId = first.botConversationId
+    for (const [source, target] of [['codex', 'claude'], ['claude', 'codex'], ['codex', 'claude']] as const) {
+      const job = await start(target, { botHandoffFrom: source, botConversationId })
+      expect(job.botConversationId).toBe(botConversationId)
+      expect(job).not.toHaveProperty('requestedBotConversationId')
+      expect(resolveBotConversationId).toHaveBeenLastCalledWith(source, botConversationId, options.cwd, options.projectId)
+      expect(prepareBot).toHaveBeenLastCalledWith(options.cwd, options.projectId, botConversationId, expect.any(Function), expect.any(Function), expect.any(Function))
+    }
+    expect(starts).toEqual([undefined, undefined, undefined, undefined])
+
+    for (const extra of [
+      { botHandoffFrom: 'pi' },
+      { botHandoffFrom: 'codex' },
+      { botHandoffFrom: 'claude', projectId: 'other-project' },
+      { botHandoffFrom: 'claude', cwd: '/other' },
+      { projectId: 'other-project' },
+    ]) {
+      const job = await start('codex', { botConversationId, ...extra })
+      expect(job.botConversationId).not.toBe(botConversationId)
+      expect(job.requestedBotConversationId).toBe(botConversationId)
+    }
+    resolveBotConversationId.mockClear()
+    const resumed = await start('codex', { resume: 'native-resume', botConversationId, botHandoffFrom: 'claude' })
+    expect(resumed.botConversationId).toBe('native-owner')
+    expect(resolveBotConversation).toHaveBeenCalledExactlyOnceWith('codex', 'native-resume', options.cwd, options.projectId)
+    const noId = await start('codex', { botHandoffFrom: 'claude' })
+    expect(noId.botConversationId).not.toBe(botConversationId)
+    const ordinary = await start('codex', { role: undefined, botHandoffFrom: 'claude' })
+    expect(ordinary.botConversationId).toBeUndefined()
+    expect(resolveBotConversationId).not.toHaveBeenCalled()
   })
 
   it('closes a prepared Bot scope when a headless start fails', async () => {

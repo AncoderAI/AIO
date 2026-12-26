@@ -70,9 +70,9 @@ export interface HeadlessServiceDependencies {
   /** Override the follow-up inbox timeout (tests use a short value). */
   followUpInboxTimeoutMs?: number
   offerBotInput?(botId: string, inputId: string, text: string): boolean
-  resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string): Promise<string | undefined>
   authorizeBotIdentity?(options: HeadlessStartOptions, cwd: string): Promise<void>
-  resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string): Promise<string | undefined>
+  resolveBotConversation?(pluginId: HeadlessProvider, resume: string, cwd: string, projectId: string): Promise<string | undefined>
+  resolveBotConversationId?(pluginId: HeadlessProvider, conversationId: string, cwd: string, projectId: string): Promise<string | undefined>
   bindBotConversation?(pluginId: HeadlessProvider, resume: string, projectId: string, cwd: string, conversationId: string): Promise<void>
   closeBot?(id: string): Promise<void>
   /** Records a non-fatal service diagnostic without failing the running turn. */
@@ -163,9 +163,13 @@ class LiveText {
   }
 }
 
-function pluginId(value: unknown): HeadlessProvider {
-  if (value !== 'omp' && value !== 'claude' && value !== 'codex' && value !== 'grok-build' && value !== 'pi') throw new TypeError('Invalid headless plugin')
+function pluginId(value: unknown, message = 'Invalid headless plugin'): HeadlessProvider {
+  if (value !== 'omp' && value !== 'claude' && value !== 'codex' && value !== 'grok-build' && value !== 'pi') throw new TypeError(message)
   return value
+}
+
+export function parseBotHandoffFrom(value: unknown): HeadlessProvider | undefined {
+  return value === undefined ? undefined : pluginId(value, 'Invalid Bot handoff provider')
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -196,6 +200,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
     resume: value.resume === undefined ? undefined : requireString(value.resume, 'resume token', { min: 1, max: 4096 }),
     role: value.role === undefined ? undefined : value.role === 'bot' ? 'bot' : (() => { throw new TypeError('Invalid headless role') })(),
     botConversationId: parseBotConversationId(value.botConversationId),
+    botHandoffFrom: parseBotHandoffFrom(value.botHandoffFrom),
   }
 }
 
@@ -342,11 +347,8 @@ export class HeadlessService {
     throwIfAborted(signal)
     await this.dependencies.authorizeBotIdentity?.(options, cwd)
     throwIfAborted(signal)
-    const indexedConversationId = options.role === 'bot' && options.resume
-      ? await this.dependencies.resolveBotConversation?.(options.pluginId, options.resume, cwd)
-      : options.role === 'bot' && options.botConversationId
-        ? await this.dependencies.resolveBotConversationId?.(options.pluginId, options.botConversationId, cwd)
-      : undefined
+    const conversationLookup = this.resolveBotConversation(options, cwd)
+    const indexedConversationId = conversationLookup ? await conversationLookup : undefined
     const projectBotId = options.botConversationId?.startsWith(PROJECT_BOT_PREFIX) ? options.botConversationId : undefined
     throwIfAborted(signal)
     if (projectBotId && indexedConversationId && indexedConversationId !== projectBotId) {
@@ -505,6 +507,14 @@ export class HeadlessService {
     } finally {
       signal?.removeEventListener('abort', abort)
     }
+  }
+
+  private resolveBotConversation(options: HeadlessStartOptions, cwd: string): Promise<string | undefined> | undefined {
+    const { role, resume, pluginId, projectId, botConversationId, botHandoffFrom } = options
+    if (role !== 'bot') return undefined
+    if (resume) return this.dependencies.resolveBotConversation?.(pluginId, resume, cwd, projectId)
+    if (!botConversationId || botHandoffFrom === pluginId) return undefined
+    return this.dependencies.resolveBotConversationId?.(botHandoffFrom ?? pluginId, botConversationId, cwd, projectId)
   }
 
   get(value: unknown): HeadlessJob {

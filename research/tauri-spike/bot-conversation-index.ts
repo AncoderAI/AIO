@@ -67,16 +67,32 @@ export class BotConversationIndex {
     await this.loaded
   }
 
-  async find(pluginId: HeadlessProvider, resume: string, cwd: string): Promise<string | undefined> {
-    const entry = await this.findNative(pluginId, resume)
-    return entry?.cwd === resolve(cwd) ? entry.conversationId : undefined
+  async find(pluginId: HeadlessProvider, resume: string, cwd: string, projectId?: string): Promise<string | undefined> {
+    const matches = await this.nativeBindings(pluginId, resume)
+    const [first] = matches
+    const path = resolve(cwd)
+    if (!first || first.cwd !== path || (projectId !== undefined && first.projectId !== projectId)
+      || (projectId === undefined && first.conversationId.startsWith(PROJECT_BOT_PREFIX))
+      || matches.some((item) => item.projectId !== first.projectId || item.cwd !== path || item.conversationId !== first.conversationId)) {
+      return undefined
+    }
+    return this.conversationConflicts(first.conversationId, path, first.projectId) ? undefined : first.conversationId
   }
 
   async findNative(pluginId: HeadlessProvider, resume: string): Promise<BotConversationBinding | undefined> {
+    const matches = await this.nativeBindings(pluginId, resume)
+    const [first] = matches
+    if (first && matches.some((item) => item.projectId !== first.projectId || item.cwd !== first.cwd || item.conversationId !== first.conversationId)) {
+      throw new Error('Conflicting native session bindings in Bot conversation index')
+    }
+    return first
+  }
+
+  private async nativeBindings(pluginId: HeadlessProvider, resume: string): Promise<BotConversationBinding[]> {
     await this.load()
     const canonical = pluginId === 'omp' ? await realpath(resume).catch(() => resume) : resume
     await this.writes.catch(() => undefined)
-    return this.state.bindings.find((item) => item.pluginId === pluginId
+    return this.state.bindings.filter((item) => item.pluginId === pluginId
       && (nativeKey(pluginId, item.resume) === nativeKey(pluginId, canonical) || nativeKey(pluginId, item.resume) === nativeKey(pluginId, resume)))
   }
 
@@ -87,26 +103,44 @@ export class BotConversationIndex {
     })
   }
 
-  async findConversation(pluginId: HeadlessProvider, conversationId: string, cwd: string): Promise<string | undefined> {
+  async findConversation(pluginId: HeadlessProvider, conversationId: string, cwd: string, projectId: string): Promise<string | undefined> {
     await this.load()
     await this.writes.catch(() => undefined)
     const path = resolve(cwd)
-    return this.state.bindings.some((item) => item.pluginId === pluginId && item.conversationId === conversationId && item.cwd === path)
-      ? conversationId
-      : undefined
+    const bindings = this.state.bindings
+    if (this.conversationConflicts(conversationId, path, projectId)) return undefined
+    // A source must have at least one native session that resolves unambiguously.
+    const sources = new Set<string>()
+    const otherOwners = new Set<string>()
+    for (const item of bindings) {
+      if (item.pluginId !== pluginId) continue
+      const key = nativeKey(pluginId, pluginId === 'omp' ? await realpath(item.resume).catch(() => item.resume) : item.resume)
+      if (item.conversationId === conversationId) sources.add(key)
+      else otherOwners.add(key)
+    }
+    for (const resume of sources) {
+      if (!otherOwners.has(resume)) return conversationId
+    }
+    return undefined
+  }
+
+  private conversationConflicts(conversationId: string, cwd: string, projectId: string): boolean {
+    return this.state.bindings.some((item) => item.conversationId === conversationId && (item.projectId !== projectId || item.cwd !== cwd))
   }
 
   async bind(pluginId: HeadlessProvider, resume: string, projectId: string, cwd: string, conversationId: string): Promise<void> {
     const path = resolve(cwd)
     await this.update(async (state) => {
       const canonical = pluginId === 'omp' ? await realpath(resume).catch(() => resume) : resume
-      const existing = state.bindings.find((item) => item.pluginId === pluginId && nativeKey(pluginId, item.resume) === nativeKey(pluginId, canonical))
-      if (existing) {
-        if (existing.cwd !== path || existing.projectId !== projectId || existing.conversationId !== conversationId) {
-          throw new Error('Bot conversation binding conflicts with an existing native session')
-        }
-        return state
+      const existing = state.bindings.filter((item) => item.pluginId === pluginId
+        && (nativeKey(pluginId, item.resume) === nativeKey(pluginId, canonical) || nativeKey(pluginId, item.resume) === nativeKey(pluginId, resume)))
+      if (existing.some((item) => item.cwd !== path || item.projectId !== projectId || item.conversationId !== conversationId)) {
+        throw new Error('Bot conversation binding conflicts with an existing native session')
       }
+      if (this.conversationConflicts(conversationId, path, projectId)) {
+        throw new Error('Bot conversation binding conflicts with an existing project or directory')
+      }
+      if (existing.length) return state
       return { ...state, bindings: [...state.bindings,
         { pluginId, resume: canonical, projectId, cwd: path, conversationId, updatedAt: new Date().toISOString() }] }
     })
@@ -136,11 +170,17 @@ export class BotConversationIndex {
   }
 }
 
-export async function restoreIndexedBotSession<T extends HeadlessSessionSummary>(index: BotConversationIndex, session: T): Promise<T> {
-  const stored = session.resume ? await index.findNative(session.pluginId, session.resume) : undefined
-  if (stored && stored.cwd === resolve(session.cwd)
-    && (!stored.conversationId.startsWith(PROJECT_BOT_PREFIX) || stored.projectId === session.projectId)) {
-    return { ...session, role: 'bot', botConversationId: stored.conversationId }
+/** A null grant is for authorized history whose worktree grant is no longer available. */
+export async function restoreIndexedBotSession<T extends HeadlessSessionSummary>(
+  index: BotConversationIndex, session: T, bindingProjectId: string | null | undefined = session.projectId,
+): Promise<T> {
+  const { pluginId, resume, cwd, projectId } = session
+  if (resume && projectId) {
+    const botConversationId = await index.find(pluginId, resume, cwd, bindingProjectId ?? projectId)
+      ?? (bindingProjectId === null ? await index.find(pluginId, resume, cwd) : undefined)
+    if (botConversationId && (!botConversationId.startsWith(PROJECT_BOT_PREFIX) || (bindingProjectId ?? projectId) === projectId)) {
+      return { ...session, role: 'bot', botConversationId }
+    }
   }
   return session.botConversationId?.startsWith(PROJECT_BOT_PREFIX) ? { ...session, botConversationId: undefined } : session
 }

@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
 
 const require = createRequire(import.meta.url)
 const esbuild = require(require.resolve('esbuild', {
@@ -310,6 +311,48 @@ describe('named Bot tasks through a restarted workbench process', () => {
     } finally {
       await service.close().catch(() => undefined)
       await rm(root, { recursive: true, force: true, maxRetries: 3 })
+    }
+  }, 90_000)
+
+  it('validates and forwards a provider handoff through headless:start', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-handoff-'))
+    const profile = join(root, 'profile')
+    let service: WorkbenchProcess | undefined
+    try {
+      await mkdir(profile)
+      const sidecars = await buildSidecars(root)
+      await configureCodex(profile)
+      const start = () => new WorkbenchProcess(spawn(process.execPath, [sidecars.service, profile, root, '--live-cli-ui'], {
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      }))
+      service = start()
+      const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      await service.close()
+      service = undefined
+      await writeFile(join(project.primaryFolder, 'app-server'), fakeCodex)
+      const conversationId = 'existing-bot-conversation'
+      const indexPath = join(profile, 'bot-conversations-v1.json')
+      await new BotConversationIndex(indexPath).bind('claude', 'source-session', project.id, project.primaryFolder, conversationId)
+
+      service = start()
+      const options = {
+        pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
+        prompt: 'Continue the Bot task', role: 'bot', botConversationId: conversationId,
+      }
+      await expect(service.request('headless:start', { ...options, botHandoffFrom: 'unknown' }))
+        .rejects.toThrow('Invalid Bot handoff provider')
+      const job = await service.request<{ id: string; botConversationId: string; resume: string }>(
+        'headless:start', { ...options, botHandoffFrom: 'claude' },
+      )
+      expect(job.botConversationId).toBe(conversationId)
+      expect(job.resume).toBeTruthy()
+      expect(job.resume).not.toBe('source-session')
+      expect(await waitForJob(service, job.id)).toMatchObject({ status: 'idle', botConversationId: conversationId })
+      await expect(new BotConversationIndex(indexPath).find('codex', job.resume, project.primaryFolder, project.id))
+        .resolves.toBe(conversationId)
+    } finally {
+      await service?.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true })
     }
   }, 90_000)
 

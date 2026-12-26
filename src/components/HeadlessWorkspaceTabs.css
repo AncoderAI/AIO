@@ -10,6 +10,22 @@
 .headless-workspace-tabs__list > .headless-workspace-tab > [role="tab"]:only-child { padding-right: 8px; }
 .headless-workspace-tab__running { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
 .headless-workspace-tabs__menus { display: flex; flex: 0 0 auto; gap: 5px; }
+.headless-auto-handoff {
+  width: min(340px, 80vw);
+  padding: 16px;
+  border: var(--border-width) solid var(--terminal-border);
+  border-radius: 8px;
+  background: var(--canvas);
+  color: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: normal;
+}
+.headless-auto-handoff::backdrop { background: rgb(0 0 0 / 25%); }
+.headless-auto-handoff label { display: flex; align-items: center; gap: 6px; padding-block: 4px; cursor: pointer; }
+.headless-auto-handoff input { accent-color: var(--accent); }
+.headless-auto-handoff small { margin-left: auto; }
+.headless-auto-handoff button { margin-top: 12px; }
 .headless-workspace-tabs__pages, .headless-workspace-tabs__page { grid-area: 1 / 1 / -1 / 2; min-width: 0; min-height: 0; display: grid; grid-template-rows: subgrid; }
 .headless-workspace-tabs__page[hidden] { display: none; }
 .headless-workspace-tabs__page > :is(.headless-bot-workspace, .conversation-pane) {

@@ -9,6 +9,7 @@ import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentWorktreeRecord, HeadlessSession, HeadlessSessionSummary } from '../../src/types/api'
+import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
 import { HeadlessWorktreeRecovery } from '../../research/tauri-spike/headless-worktree-recovery'
 
 const require = createRequire(import.meta.url)
@@ -285,6 +286,63 @@ async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ cwd?
 }
 
 describe('headless worktree process recovery', () => {
+  it('restores managed worktree Bot history only under its grant for both list and read', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'aio-history-grant-')))
+    roots.push(root)
+    const source = join(root, 'source')
+    const profile = join(root, 'profile')
+    await mkdir(source)
+    await git(source, 'init', '-q')
+    await git(source, 'commit', '--allow-empty', '-qm', 'initial')
+    const servicePath = await buildService(root)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, HOME: root, USERPROFILE: root },
+    }))
+    const setup = start()
+    let tree: AgentWorktreeRecord
+    try {
+      const owner = await setup.request<{ id: string }>('projects:add-selected', source)
+      tree = await setup.request<AgentWorktreeRecord>('projects:create-agent-worktree', source, {
+        kind: 'headless', agent: 'codex', role: 'bot',
+      })
+      expect(tree.ownerProjectId).toBe(owner.id)
+      expect(tree.projectId).not.toBe(owner.id)
+    } finally {
+      await setup.close()
+    }
+    const { cwd, projectId, ownerProjectId } = tree
+    const index = new BotConversationIndex(join(profile, 'bot-conversations-v1.json'))
+    const bucket = join(root, '.omp', 'agent', 'sessions', `--${cwd.replace(/[:\\/]/g, '-').replace(/^-+|-+$/g, '')}--`)
+    await mkdir(bucket, { recursive: true })
+    const omp = join(bucket, '2026-01-01T00-00-00-000Z_aaaa.jsonl')
+    await writeFile(omp, [
+      { type: 'session', version: 3, id: 'native', cwd, timestamp: '2026-01-01T00:00:00.000Z' },
+      { type: 'message', id: '1', parentId: null, message: { role: 'user', content: [{ type: 'text', text: 'hello' }] } },
+    ].map((entry) => JSON.stringify(entry)).join('\n') + '\n')
+    await writeFile(join(profile, 'coding-sessions.json'), JSON.stringify(['valid', 'wrong-owner'].map((id) => ({
+      id, nativeId: id, provider: 'codex', cwd, revision: 1, status: 'idle', messages: [],
+    }))))
+    await index.bind('omp', omp, projectId, cwd, 'omp-bot')
+    await index.bind('codex', 'valid', projectId, cwd, 'codex-bot')
+    await index.bind('codex', 'wrong-owner', ownerProjectId, cwd, 'wrong-bot')
+    const service = start()
+    try {
+      const list = await service.request<HeadlessSessionSummary[]>('headless:list-sessions', ownerProjectId)
+      for (const [resume, expected] of [[omp, 'omp-bot'], ['valid', 'codex-bot'], ['wrong-owner', undefined]] as const) {
+        const summary = list.find((item) => item.resume === resume)!
+        expect(summary).toMatchObject({ cwd, projectId: ownerProjectId })
+        const page = await service.request<HeadlessSessionSummary>('headless:read-session', ownerProjectId, summary.id)
+        for (const item of [summary, page]) {
+          expect(item.projectId).toBe(ownerProjectId)
+          expect(item.botConversationId).toBe(expected)
+          expect(item.role).toBe(expected ? 'bot' : undefined)
+        }
+      }
+    } finally {
+      await service.close()
+    }
+  }, 120_000)
+
   it('restores closed worktree tabs across restart and clears only safe recycle bin entries', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-trash-'))
     roots.push(root)

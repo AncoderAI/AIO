@@ -1023,6 +1023,7 @@ export interface HeadlessStartOptions {
   worktreeId?: string
   /** Stable owner for child tasks delegated by a Bot across headless turns. */
   botConversationId?: string
+  botHandoffFrom?: HeadlessProvider
 }
 
 export interface HeadlessToolProgress {
