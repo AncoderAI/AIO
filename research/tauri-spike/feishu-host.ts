@@ -28,7 +28,7 @@ export class FeishuHost {
   private connection = '已关闭'
   private grant?: Grant
   private notice?: string
-  private receiptVersion = 0
+  private receipts = { failed: false }
   private generation = 0
   private readonly seen = new Map<string, number>()
   private readonly writing = new Set<string>()
@@ -61,14 +61,14 @@ export class FeishuHost {
       jobId: grant?.jobId, code: grant?.code, expiresAt: grant?.expiresAt,
       pending: grant?.pending && describe(grant.pending),
       pendingId: grant?.pending?.id,
-      notice: this.notice,
+      notice: this.receipts.failed ? (this.notice ?? '') + '飞书回执发送失败，请在桌面核对。' : this.notice,
       bound: grant?.bound && describe(grant.bound),
     }
   }
 
   disable() {
     this.generation++
-    this.receiptVersion++
+    this.receipts = { failed: false }
     this.notice = undefined
     const previous = this.transport
     this.transport = undefined
@@ -111,7 +111,7 @@ export class FeishuHost {
   pair(jobId: string) {
     if (!this.transport || !this.running(jobId)) throw new Error('请先配置飞书并选择运行中的任务')
     const since = Date.now()
-    this.receiptVersion++
+    this.receipts = { failed: false }
     this.notice = undefined
     this.grant = {
       jobId, since, code: String(randomInt(10_000_000, 100_000_000)), expiresAt: since + 300_000,
@@ -125,6 +125,7 @@ export class FeishuHost {
     if (!grant?.pending || grant.pending.id !== pendingId || !this.running(grant.jobId)) {
       throw new Error('配对已失效或任务不可用，请重新配对')
     }
+    this.receipts = { failed: false }
     this.notice = undefined
     this.grant = { jobId: grant.jobId, since: Date.now(), bound: grant.pending, inputs: grant.inputs, recent: grant.recent }
     void this.reply(grant.pending.chatId, `已绑定当前任务。${help}`)
@@ -162,13 +163,11 @@ export class FeishuHost {
   }
 
   private async reply(chatId: string, text: string) {
-    const version = ++this.receiptVersion
+    const receipts = this.receipts
     try {
       await this.transport?.send(chatId, text)
     } catch {
-      if (version !== this.receiptVersion) return
-      const warning = '飞书回执发送失败，请在桌面核对。'
-      if (!this.notice?.includes(warning)) this.notice = (this.notice ?? '') + warning
+      receipts.failed = true
     }
   }
 
@@ -239,6 +238,7 @@ export class FeishuHost {
           grant.inputs.add(inputId)
           receipt = '追问已入箱，等待本轮处理。'
         } else {
+          grant.recent.delete(digest)
           receipt = '追问提交失败，当前任务无法接收。'
         }
       } else {

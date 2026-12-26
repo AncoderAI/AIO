@@ -146,6 +146,71 @@ describe('Feishu desktop authorization', () => {
     expect(steer).toHaveBeenCalledTimes(2)
   })
 
+  it('allows a fresh retry after explicit rejection but never replays either ID', async () => {
+    const { bind, message, steer, offerBotInput, host } = setup()
+    await bind()
+    steer.mockResolvedValue(false)
+    offerBotInput.mockReturnValueOnce(false)
+    await message('追问 retry', { eventId: 'event', messageId: 'input' })
+    await message('追问 retry', { eventId: 'event' })
+    await message('追问 retry', { messageId: 'input' })
+    expect(steer).toHaveBeenCalledTimes(1)
+    await message('追问 retry')
+    expect(host.status().notice).toContain('入箱')
+    await message('追问 retry')
+    expect(steer).toHaveBeenCalledTimes(2)
+    expect(offerBotInput).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps duplicate protection when inbox acceptance is uncertain', async () => {
+    const { bind, message, steer, offerBotInput, host } = setup()
+    await bind()
+    steer.mockResolvedValue(false)
+    offerBotInput.mockImplementationOnce(() => { throw new Error('private') })
+    await message('追问 retry')
+    await message('追问 retry')
+    expect(host.status().notice).toContain('未知')
+    expect(offerBotInput).toHaveBeenCalledTimes(1)
+    expect(steer).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps late receipt failures alongside current notices without sending the warning', async () => {
+    const { bind, message, host, job, send, offerBotInput } = setup()
+    job.role = 'bot'
+    await bind()
+    let reject!: (reason: Error) => void
+    send.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail }))
+    const pending = message('追问 first')
+    await message('追问 second')
+    reject(new Error('private'))
+    await pending
+    expect(host.status().notice).toContain('入箱')
+    expect(host.status().notice).toContain('回执发送失败')
+    await message('追问 third')
+    expect(host.status().notice).toContain('回执发送失败')
+    host.onJob({ ...job, handledInputIds: [offerBotInput.mock.calls[0][1]] })
+    expect(host.status().notice).toContain('已处理')
+    expect(host.status().notice).toContain('回执发送失败')
+    host.onJob({ ...job, status: 'idle' })
+    expect(host.status().notice).toContain('重发')
+    expect(host.status().notice).toContain('回执发送失败')
+    expect(host.status().notice).not.toContain('private')
+    expect(JSON.stringify(send.mock.calls)).not.toContain('回执发送失败')
+    expect(host.pair(job.id).notice).toBeUndefined()
+  })
+
+  it.each(['disable', 'configure'] as const)('ignores pending send failures after %s', async action => {
+    const { bind, host, message, send } = setup()
+    await bind()
+    let reject!: (reason: Error) => void
+    send.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail }))
+    const pending = message('状态')
+    const current = action === 'disable' ? host.disable() : host.configure('new', 'secret')
+    reject(new Error('private'))
+    await pending
+    expect(host.status()).toEqual(current)
+  })
+
   it('reports inbox rejection and tracks fallback until the matching handled id', async () => {
     const { bind, host, steer, offerBotInput, message, job, send } = setup()
     await bind()
