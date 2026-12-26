@@ -244,11 +244,6 @@ async function installBridge(page, fixture) {
         case 'headless:list-running-jobs': return { jobs: [] }
         case 'headless:set-input-prediction-enabled': return true
         case 'headless:set-prediction-enabled': return true
-        case 'headless:predict-after-action': {
-          if (args[1]?.type === 'directory') return { type: 'text', value: 'Review this folder' }
-          if (args[1]?.type === 'git') return { type: 'text', value: 'Review changes' }
-          return null
-        }
         case 'headless:start': {
           const turn = args[0]
           if (state.holdHeadlessAdmission) await new Promise((resolve) => { state.releaseHeadlessAdmission = resolve })
@@ -257,10 +252,9 @@ async function installBridge(page, fixture) {
           const job = { id, pluginId: turn.pluginId, role: turn.role, prompt: turn.prompt, resume: turn.resume ?? id, status: hold ? 'running' : 'completed', text: hold ? '' : 'Fixture Bot reply: ' + turn.prompt }
           if (turn.predictionId) Object.assign(job, {
             projectId: turn.projectId, cwd: turn.cwd, predictionId: turn.predictionId,
-            inputPredictionAvailable: turn.prompt === 'Folder' || turn.prompt === 'Act',
-            prediction: turn.prompt === 'Folder' ? { type: 'directory', path: 'src' }
-              : turn.prompt === 'Act' ? { type: 'git' }
-              : turn.prompt === 'Note' ? { type: 'info', value: 'Test note' } : { type: 'text', value: 'Continue draft' },
+            prediction: turn.prompt === 'Act' ? { type: 'git' }
+              : turn.prompt === 'Folder' ? { type: 'directory', path: 'src' }
+                : turn.prompt === 'Note' ? { type: 'info', value: 'Test note' } : { type: 'text', value: 'Continue draft' },
           })
           state.jobs[id] = job
           return job
@@ -1724,63 +1718,31 @@ async function verifyPredictions(browser, catalog) {
     }
     await verifyPermissions(true, true)
     const input = page.locator('[data-workspace-pane="headless"] [data-testid="headless-bot-input"]:visible')
-    const git = page.locator('#workbench-git-pane')
-    const followUps = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
-      .filter((call) => call.channel === 'headless:predict-after-action').map((call) => call.args))
-    for (const key of ['Escape', 'Tab']) {
-      await input.fill('Folder')
-      await input.press('Enter')
-      await page.locator('.prediction-card:visible').waitFor()
-      await input.press(key)
-      await page.locator('.prediction-card').waitFor({ state: 'hidden' })
-      if (key === 'Escape') {
-        assert.deepEqual(await followUps(), [])
-        continue
-      }
-      await page.getByText('preview.ts', { exact: true }).first().waitFor()
-      await page.locator('.prediction-ghost:visible').waitFor()
-      assert.equal(await input.inputValue(), '')
-      await page.keyboard.press('Tab')
-      assert.equal(await input.inputValue(), 'Review this folder')
-      assert.deepEqual(await followUps(), [['headless-2', { type: 'directory', path: 'src' }]])
-    }
-    for (const [prompt, kind, key] of [
-      ['Draft', 'ghost', 'Tab'], ['Note', 'info', 'Escape'], ['Act', 'card', 'Escape'], ['Act', 'card', 'Tab'],
-    ]) {
+    for (const prompt of ['Act', 'Folder', 'Note']) {
       await input.fill(prompt)
       await input.press('Enter')
-      const candidate = page.locator('.prediction-' + kind + ':visible')
-      await candidate.waitFor()
+      await page.getByText('Fixture Bot reply: ' + prompt, { exact: true }).first().waitFor()
+      assert.equal(await page.locator('.prediction-card, .prediction-info, .prediction-ghost').count(), 0)
+      await input.press('Tab')
+      assert.equal(await page.locator('#workbench-git-pane:visible, #inspector-panel-files:visible').count(), 0)
       assert.equal(await input.inputValue(), '')
-      await input.press(key)
-      await candidate.waitFor({ state: 'hidden' })
-      if (kind === 'ghost') assert.equal(await input.inputValue(), 'Continue draft')
-      if (kind === 'card') await git.waitFor({ state: key === 'Tab' ? 'visible' : 'hidden' })
     }
-    await page.evaluate(() => { window.__AIO_PLUGIN_TEST__.settings.showFileChangesPopup = true })
-    await page.locator('#workbench-git-button').click()
-    await input.fill('Act')
+    await input.fill('Draft')
     await input.press('Enter')
-    await page.locator('.prediction-card:visible').waitFor()
-    await input.press('Tab')
-    await git.waitFor({ state: 'visible' })
     await page.locator('.prediction-ghost:visible').waitFor()
-    await page.keyboard.press('Tab')
-    assert.equal(await input.inputValue(), 'Review changes')
-    assert.deepEqual(await followUps(), [
-      ['headless-2', { type: 'directory', path: 'src' }],
-      ['headless-7', { type: 'git' }],
-    ])
-    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.jobSequence), 7)
+    assert.equal(await input.inputValue(), '')
+    await input.press('Tab')
+    assert.equal(await input.inputValue(), 'Continue draft')
+    assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.jobSequence), 4)
     // Finish with focus elsewhere. Restoring focus must not ask the Agent again.
     await input.fill('Fixture streaming focus')
     await input.press('Enter')
-    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.jobs['headless-8']?.status === 'running')
+    await page.waitForFunction(() => window.__AIO_PLUGIN_TEST__.jobs['headless-5']?.status === 'running')
     const other = page.locator('#workbench-files-button')
     await other.focus()
     await page.evaluate(() => {
       const state = window.__AIO_PLUGIN_TEST__
-      const job = state.jobs['headless-8']
+      const job = state.jobs['headless-5']
       Object.assign(job, { status: 'completed', text: 'Background completion' })
       for (const entry of state.listeners) entry.listener({ payload: { event: 'headless:event', payload: job } })
     })
@@ -1812,7 +1774,7 @@ async function verifyPredictions(browser, catalog) {
     await page.reload()
     await verifyPermissions(false, false)
     console.log('Prediction defaults and saved opt-outs passed')
-    console.log('Prediction preview, draft acceptance, information, cancellation and Git navigation passed')
+    console.log('Text-only prediction passed: Tab fills a draft and legacy actions are ignored')
   } finally {
     await page.close()
   }

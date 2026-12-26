@@ -13,13 +13,10 @@ describe('Composer prediction interactions', () => {
   let root: Root
   let input: HTMLTextAreaElement
   const send = vi.fn()
-  const action = vi.fn()
   const ghost = () => host.querySelector('.prediction-ghost')
-  const card = () => host.querySelector('.prediction-card')
 
   beforeEach(() => {
     send.mockReset()
-    action.mockReset()
     setPredictionEnabled(true)
     host = document.body.appendChild(document.createElement('div'))
     root = createRoot(host)
@@ -32,7 +29,7 @@ describe('Composer prediction interactions', () => {
       <Composer key={session} predictionSessionId={session} predictionRuntimeId={runtimeId} loading={loading} busy={false} model="auto" effort="medium" modelsByProvider={new Map()}
         providers={[]} reasoningLevels={['medium']} fast={false} fastSupported={false} fastAvailable={false}
         imageInputSupported skills={[]} onModelChange={vi.fn()} onEffortChange={vi.fn()} onFastChange={vi.fn()}
-        onSend={send} onStop={vi.fn()} onPredictionAction={action} />,
+        onSend={send} onStop={vi.fn()} />,
     ))
     const textarea = host.querySelector('textarea')
     if (!textarea) throw new Error('Composer did not mount its textarea')
@@ -120,47 +117,47 @@ describe('Composer prediction interactions', () => {
 
   it('invalidates a cached turn if a different runtime takes over the same file', () => {
     mount('one', false, 'old')
-    finish(begin('old', 'one'), { type: 'git' })
+    finish(begin('old', 'one'), { type: 'text', value: 'Review' })
     mount('one', false, 'new')
     act(() => input.focus())
-    expect(card()).toBeNull()
+    expect(ghost()).toBeNull()
     mount('one', false, 'old')
-    expect(card()).toBeNull()
+    expect(ghost()).toBeNull()
   })
 
   it('forgets closed background runtimes', () => {
     mount('one')
-    finish(begin('r', 'one'), { type: 'git' })
+    finish(begin('r', 'one'), { type: 'text', value: 'Review' })
     mount('two')
     act(() => observePrediction('r', { type: 'runtime_exit' }))
     mount('one')
     act(() => input.focus())
-    expect(card()).toBeNull()
+    expect(ghost()).toBeNull()
   })
 
-  it('suspends an action behind a modal and while the window is inactive', async () => {
+  it('suspends a suggestion behind a modal and while the window is inactive', async () => {
     const modal = document.createElement('div')
     modal.setAttribute('aria-modal', 'true')
     await act(async () => { document.body.append(modal) })
-    finish(begin(), { type: 'git' })
-    expect(card()).toBeNull()
+    finish(begin(), { type: 'text', value: 'Review' })
+    expect(ghost()).toBeNull()
     expect(key('Tab')).toBe(false)
     await act(async () => modal.remove())
-    expect(card()).toBeTruthy()
+    expect(ghost()).toBeTruthy()
     act(() => { window.dispatchEvent(new Event('blur')) })
-    expect(card()).toBeNull()
+    expect(ghost()).toBeNull()
     expect(key('Tab')).toBe(false)
-    expect(action).not.toHaveBeenCalled()
     act(() => { window.dispatchEvent(new Event('focus')) })
     expect(key('Tab')).toBe(true)
-    expect(action).toHaveBeenCalledOnce()
+    expect(input.value).toBe('Review')
+    expect(send).not.toHaveBeenCalled()
   })
 
-  it('replaces a visible action on the next turn and sends only the explicitly edited draft on Enter', async () => {
-    finish(begin(), { type: 'git' })
-    expect(card()).toBeTruthy()
+  it('replaces a visible suggestion on the next turn and sends only the explicitly edited draft on Enter', async () => {
+    finish(begin(), { type: 'text', value: 'Review' })
+    expect(ghost()).toBeTruthy()
     const next = begin()
-    expect(card()).toBeNull()
+    expect(ghost()).toBeNull()
     expect(key('Tab')).toBe(false)
     finish(next, { type: 'text', value: 'Check changes' })
     expect(ghost()?.textContent).toBe('Check changes')
@@ -170,7 +167,6 @@ describe('Composer prediction interactions', () => {
     expect(ghost()).toBeNull()
     expect(key('Tab')).toBe(false)
     expect(send).not.toHaveBeenCalled()
-    expect(action).not.toHaveBeenCalled()
     edit('Check changes first')
     await act(async () => { key('Enter') })
     expect(send).toHaveBeenCalledTimes(1)
@@ -181,14 +177,13 @@ describe('Composer prediction interactions', () => {
     const old = begin(runtime)
     const next = begin()
     expect(next.id).not.toBe(old.id)
-    finish(old, { type: 'git' })
-    expect(card()).toBeNull()
-    finish(next, { type: 'file', path: 'src/App.tsx', line: 8 })
-    expect(card(), 'The late agent_end discarded the newer turn’s file prediction').not.toBeNull()
-    expect(card()?.textContent).toContain('src/App.tsx:8')
+    finish(old, { type: 'text', value: 'Review' })
+    expect(ghost()).toBeNull()
+    finish(next, { type: 'text', value: 'New turn' })
+    expect(ghost()?.textContent).toBe('New turn')
     expect(key('Tab')).toBe(true)
     expect(key('Tab')).toBe(false)
-    expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'file', path: 'src/App.tsx', line: 8 })
+    expect(input.value).toBe('New turn')
     expect(send).not.toHaveBeenCalled()
   })
 
@@ -196,14 +191,14 @@ describe('Composer prediction interactions', () => {
     'keeps the candidate pending across a superseded unframed end $messages', ({ messages }) => {
       begin()
       const next = begin()
-      const content = `Done\n[AIO prediction ${next.id}] {"type":"git"}`
+      const content = `Done\n[AIO prediction ${next.id}] {"type":"text","value":"Review"}`
       act(() => observePrediction(next.runtime, { type: 'message_end', message: { role: 'assistant', content } }))
       act(() => observePrediction(next.runtime, { type: 'agent_end', messages }))
-      expect(card()).toBeNull()
+      expect(ghost()).toBeNull()
       act(() => observePrediction(next.runtime, { type: 'agent_end' }))
-      expect(card()).toBeTruthy()
+      expect(ghost()).toBeTruthy()
       expect(key('Tab')).toBe(true)
-      expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'git' })
+      expect(input.value).toBe('Review')
     },
   )
 
@@ -225,21 +220,20 @@ describe('Composer prediction interactions', () => {
     expect(ghost()?.textContent).toBe('Review')
     const pending = begin()
     refocus()
-    finish(pending, { type: 'git' })
-    expect(card()).toBeTruthy()
+    finish(pending, { type: 'text', value: 'Review' })
+    expect(ghost()).toBeTruthy()
     expect(key('Escape')).toBe(true)
     expect(input.value).toBe('')
-    expect(action).not.toHaveBeenCalled()
     expect(send).not.toHaveBeenCalled()
   })
 
   it('leaves Tab and Escape to the add-context menu even with an empty focused input', () => {
-    finish(begin(), { type: 'git' })
-    expect(card()).toBeTruthy()
+    finish(begin(), { type: 'text', value: 'Review' })
+    expect(ghost()).toBeTruthy()
     act(() => host.querySelector<HTMLButtonElement>('[data-composer-menu-trigger]')?.click())
     expect(document.activeElement).toBe(input)
     expect(input.getAttribute('aria-expanded')).toBe('true')
-    expect(card()).toBeNull()
+    expect(ghost()).toBeNull()
     finish(begin(), { type: 'text', value: 'Ignored' })
     expect(ghost()).toBeNull()
     expect(key('Tab')).toBe(false)
@@ -247,7 +241,6 @@ describe('Composer prediction interactions', () => {
     expect(host.querySelector('[role=listbox]')).toBeNull()
     expect(key('Tab')).toBe(false)
     expect(input.value).toBe('')
-    expect(action).not.toHaveBeenCalled()
     expect(send).not.toHaveBeenCalled()
   })
 
@@ -255,14 +248,13 @@ describe('Composer prediction interactions', () => {
     const pending = begin()
     edit('/rev')
     expect(host.querySelector('[role=option]')?.textContent).toContain('/review')
-    finish(pending, { type: 'git' })
-    expect(card()).toBeNull()
+    finish(pending, { type: 'text', value: 'Review' })
+    expect(ghost()).toBeNull()
     expect(key('Tab')).toBe(false)
     expect(input.value).toBe('/rev')
     expect(key('Enter')).toBe(true)
     expect(input.value).toBe('/review ')
     expect(host.querySelector('[role=listbox]')).toBeNull()
-    expect(action).not.toHaveBeenCalled()
     expect(send).not.toHaveBeenCalled()
   })
 })

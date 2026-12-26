@@ -13,8 +13,8 @@ describe.each([false, true])('Runtime predictions with showOmpSettings=%s', (sho
   afterEach(() => localStorage.clear())
 
   it.each([
-    { locale: 'en', approval: 'OMP approval mode', label: 'Predict next steps', inputLabel: 'Suggest completions as you type', disclosure: ['unsent draft to the current Agent', 'only with supported adapters'] },
-    { locale: 'zh-CN', approval: 'OMP 审批模式', label: '预测下一步', inputLabel: '输入续写', disclosure: ['未发送的草稿交给当前 Agent', '仅在支持续写的适配器上可用'] },
+    { locale: 'en', approval: 'OMP approval mode', label: 'Predict my next message', inputLabel: 'Suggest completions as you type', disclosure: ['unsent draft to the current Agent', 'only with supported adapters'] },
+    { locale: 'zh-CN', approval: 'OMP 审批模式', label: '预测下一句', inputLabel: '输入续写', disclosure: ['未发送的草稿交给当前 Agent', '仅在支持续写的适配器上可用'] },
   ] as const)('allows disabling both predictions in $locale', ({ locale, label, inputLabel, disclosure, approval }) => {
     const container = document.createElement('div')
     const root = createRoot(container)

@@ -12,7 +12,6 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 describe('prediction in focused composers', () => {
   let root: Root
   let host: HTMLDivElement
-  const action = vi.fn()
   const send = vi.fn()
   const input = () => host.querySelector('textarea')!
   const key = (key: string, options: KeyboardEventInit = {}) => {
@@ -31,7 +30,6 @@ describe('prediction in focused composers', () => {
     window.localStorage.clear()
     host = document.body.appendChild(document.createElement('div'))
     root = createRoot(host)
-    action.mockReset()
     send.mockReset()
   })
   afterEach(() => {
@@ -46,7 +44,7 @@ describe('prediction in focused composers', () => {
       <Composer busy={false} model="auto" effort="medium" modelsByProvider={new Map()}
         providers={[]} reasoningLevels={['medium']} fast={false} fastSupported={false} fastAvailable={false}
         imageInputSupported skills={[]} onModelChange={vi.fn()} onEffortChange={vi.fn()} onFastChange={vi.fn()}
-        onSend={send} onStop={vi.fn()} onPredictionAction={action} /></main>))
+        onSend={send} onStop={vi.fn()} /></main>))
     act(() => { input().focus() })
   }
   function answer(item: unknown) {
@@ -94,27 +92,19 @@ describe('prediction in focused composers', () => {
     expect(key('Tab')).toBe(true)
     expect(input().value).toBe('请检查')
     expect(send).not.toHaveBeenCalled()
-    expect(action).not.toHaveBeenCalled()
   })
-  it('keeps notes in the transcript, rejects stale actions and consumes Tab once', () => {
-    setPredictionEnabled(true)
+  it.each([
+    { type: 'git' }, { type: 'info', value: 'Note' },
+    { type: 'directory', path: 'src' }, { type: 'file', path: 'src/App.tsx' },
+  ])('ignores legacy $type results without consuming Tab', (item) => {
     ordinary()
-    answer({ type: 'info', value: '需要检查' })
-    expect(host.querySelector('.transcript__inner')?.textContent).toContain(' · 需要检查')
+    answer({ type: 'text', value: 'Previous' })
+    expect(host.querySelector('.prediction-ghost')).toBeTruthy()
+    answer(item)
+    expect(host.querySelector('.prediction-info, .prediction-card, .prediction-ghost')).toBeNull()
     expect(key('Tab')).toBe(false)
-    key('Escape')
-    expect(host.querySelector('.prediction-info')).toBeNull()
-    answer({ type: 'git' })
-    key('Escape')
-    expect(key('Tab')).toBe(false)
-    answer({ type: 'file', path: 'src/App.tsx', line: 4 })
-    key('Tab')
-    key('Tab', { repeat: true })
-    expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'file', path: 'src/App.tsx', line: 4 })
-    answer({ type: 'git' })
-    act(() => setPredictionEnabled(false))
-    expect(host.querySelector('.prediction-card')).toBeNull()
     expect(input().value).toBe('')
+    expect(send).not.toHaveBeenCalled()
   })
   it('discards failed, wrong-runtime and edited turns without reappearing on focus', () => {
     setPredictionEnabled(true)
@@ -122,14 +112,14 @@ describe('prediction in focused composers', () => {
     for (const reason of ['error', 'wrong-runtime', 'draft', 'switch']) {
       act(() => {
         const { predictionId } = predictionCommand('runtime')
-        const content = 'answer\n[AIO prediction ' + predictionId + '] {"type":"git"}'
+        const content = 'answer\n[AIO prediction ' + predictionId + '] {"type":"text","value":"Review"}'
         if (reason === 'draft') { type('修改'); type('') }
         if (reason === 'switch') { setPredictionEnabled(false); setPredictionEnabled(true) }
         observePrediction(reason === 'wrong-runtime' ? 'other' : 'runtime', {
           type: 'agent_end', messages: [{ role: 'assistant', content, stopReason: reason === 'error' ? 'error' : 'stop' }],
         })
       })
-      expect(host.querySelector('.prediction-card'), reason).toBeNull()
+      expect(host.querySelector('.prediction-ghost'), reason).toBeNull()
     }
   })
   it.each(['bot', 'ordinary'] as const)('isolates %s completion, preserves suffix and ignores a late result', async (role) => {
@@ -139,18 +129,18 @@ describe('prediction in focused composers', () => {
     const run = vi.fn(async (options: HeadlessStartOptions) => {
       const job: HeadlessJob = {
         id: 'job', projectId: 'p', cwd: '/repo', pluginId: 'claude', status: role === 'bot' ? 'idle' : 'completed',
-        text: 'done', predictionId: options.predictionId, prediction: { type: 'git' }, inputPredictionAvailable: true,
+        text: 'done', predictionId: options.predictionId, prediction: { type: 'text', value: 'Review' }, inputPredictionAvailable: true,
       }
       return { id: 'job', result: Promise.resolve(job), cancel: vi.fn() }
     })
     Object.defineProperty(window, 'prime', { configurable: true, value: { headless: { run, predictInput } } })
-    const render = (visible: boolean) => act(async () => root.render(<HeadlessBotWorkspace visible={visible} projectId="p" cwd="/repo" choice="claude" role={role} onPredictionAction={action} />))
+    const render = (visible: boolean) => act(async () => root.render(<HeadlessBotWorkspace visible={visible} projectId="p" cwd="/repo" choice="claude" role={role} />))
     await render(true)
     act(() => { input().focus() })
     type('任务')
     await act(async () => { input().closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
     expect(run.mock.calls[0][0].prompt).toBe('任务')
-    expect(host.querySelector('.prediction-card')).toBeTruthy()
+    expect(host.querySelector('.prediction-ghost')).toBeTruthy()
     key('Escape')
     vi.useFakeTimers()
     type('请检查。', 3)
@@ -178,7 +168,6 @@ describe('prediction in focused composers', () => {
     key('Escape')
     await act(async () => resolve('迟到'))
     expect(host.querySelector('.prediction-ghost')).toBeNull()
-    expect(action).not.toHaveBeenCalled()
     expect(run).toHaveBeenCalledTimes(1)
   })
 })

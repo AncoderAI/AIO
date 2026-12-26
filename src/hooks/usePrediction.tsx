@@ -1,6 +1,5 @@
 import { useI18n } from '@/lib/i18n'
 import { type KeyboardEvent, type RefObject, useCallback, useLayoutEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import {
   type Prediction, dismissPrediction, readInputPredictionEnabled, readPredictionEnabled, subscribePrediction, subscribePredictionSettings,
   useInputPredictionEnabled, usePredictionEnabled,
@@ -18,9 +17,8 @@ interface Options {
   inputJob?: string
   value: string
   update(value: string): void
-  action?(item: Prediction): Promise<boolean> | undefined
 }
-type Candidate = { item: Prediction; draft: string; cursor: number }
+type Candidate = { text: string; draft: string; cursor: number }
 
 function eligible(input: HTMLTextAreaElement | null): input is HTMLTextAreaElement {
   return Boolean(input && !document.hidden && document.hasFocus() && !input.disabled && document.activeElement === input
@@ -28,7 +26,7 @@ function eligible(input: HTMLTextAreaElement | null): input is HTMLTextAreaEleme
     && !document.querySelector('[aria-modal=true],dialog[open]'))
 }
 
-export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visible = true, inputJob, value, update, action }: Options) {
+export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visible = true, inputJob, value, update }: Options) {
   const { locale } = useI18n()
   const chinese = locale === 'zh-CN'
   const subscribedSession = visible ? ordinary : undefined
@@ -42,12 +40,10 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
   const composing = useRef(false)
   const pending = useRef<{ draft: string; cursor: number; job: string } | undefined>(undefined)
   const caret = useRef<number | undefined>(undefined)
-  const actionJob = useRef<string | undefined>(undefined)
   const windowBlurred = useRef(false)
   const [focused, setFocused] = useState(false)
   const refresh = useCallback(() => setFocused(!windowBlurred.current && eligible(ref.current)), [ref])
   const reset = useCallback(() => {
-    actionJob.current = undefined
     turn.current = undefined
     pending.current = undefined
     version.current++
@@ -69,9 +65,9 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
     if (!id || turn.current !== id) return
     turn.current = undefined
     const item = validatePrediction(prediction)
-    if (!item || !readPredictionEnabled()) return
+    if (item?.type !== 'text' || !readPredictionEnabled()) return
     if (ref.current?.value || composing.current) return cancel()
-    show({ item, draft: '', cursor: 0 })
+    show({ text: item.value, draft: '', cursor: 0 })
   }, [ref, cancel])
   useLayoutEffect(() => {
     reset()
@@ -140,7 +136,6 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
       ref.current?.setSelectionRange(caret.current, caret.current)
       caret.current = undefined
     }
-    if (actionJob.current && actionJob.current !== inputJob) cancel()
     if (pending.current && (!inputEnabled || pending.current.draft !== value || pending.current.job !== inputJob)) cancel()
     if (candidate && (candidate.draft !== value || (candidate.draft && !inputEnabled))) cancel()
   }, [ref, value, candidate, inputEnabled, inputJob, cancel])
@@ -159,39 +154,19 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
       try {
         const suffix = await window.prime?.headless?.predictInput?.(inputJob, draft, cursor)
         const item = validatePrediction({ type: 'text', value: suffix })
-        if (item && sequence === version.current && readInputPredictionEnabled()) show({ item, draft, cursor })
+        if (item?.type === 'text' && sequence === version.current && readInputPredictionEnabled()) show({ text: item.value, draft, cursor })
       } catch { /* Never retry through the active conversation. */ }
     }, 400)
   }
   const active = enabled && visible && focused && candidate?.draft === value ? candidate : undefined
-  const item = active?.item
   const input = ref.current
-  const info = item?.type === 'info' ? <div className="prediction-info" role="note">{chinese ? '预测' : 'Prediction'} · {item.value}</div> : null
-  const transcript = ordinary !== undefined && info ? input?.closest('.conversation-pane')?.querySelector('.transcript__inner') : null
-  const label = item?.type === 'git' ? (chinese ? '查看 Git 变更' : 'View Git changes')
-    : item?.type === 'directory' ? `${chinese ? '展开目录' : 'Expand directory'} ${item.path}`
-      : item?.type === 'file' ? `${chinese ? '查看文件' : 'View file'} ${item.path}${item.line ? ':' + item.line : ''}` : undefined
-
-  async function navigate(item: Prediction, input: HTMLTextAreaElement) {
-    const sequence = version.current
-    actionJob.current = inputJob
-    const valid = () => version.current === sequence && !windowBlurred.current && readPredictionEnabled() && eligible(input)
-      && ref.current === input && !input.value && !composing.current
-    try {
-      const success = await action?.(item)
-      if (success !== true || !inputJob || !valid()) return
-      const next = validatePrediction(await window.prime?.headless?.predictAfterAction?.(inputJob, item))
-      if (next && version.current === sequence && readPredictionEnabled()) show({ item: next, draft: '', cursor: 0 })
-    } catch { /* Never retry through the active conversation. */ }
-  }
-
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || composing.current) return true
     if (event.defaultPrevented
       || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return false
     if (event.key !== 'Tab' && event.key !== 'Escape') return false
     if (!visible || windowBlurred.current || !eligible(input) || input !== event.currentTarget) return false
-    if (!active || !item) {
+    if (!active) {
       if (event.key === 'Escape') cancel()
       return false
     }
@@ -200,26 +175,21 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
       cancel()
       return false
     }
-    if (event.key === 'Tab' && (item.type === 'info' || (label && !action))) return false
     event.preventDefault()
     event.stopPropagation()
     cancel()
     if (event.key === 'Escape') return true
-    if (item.type === 'text') {
-      input.setRangeText(item.value, active.cursor, active.cursor, 'end')
-      caret.current = input.selectionStart
-      update(input.value)
-      schedule(input)
-    } else if (label) void navigate(item, input)
+    input.setRangeText(active.text, active.cursor, active.cursor, 'end')
+    caret.current = input.selectionStart
+    update(input.value)
+    schedule(input)
     return true
   }
 
   return {
     begin, finish, cancel, onKeyDown,
-    info: transcript ? createPortal(info, transcript) : info,
-    card: label && action ? <div className="prediction-card"><strong>{label}</strong><span>{chinese ? 'Tab 执行 · Esc 取消' : 'Tab to open · Esc to dismiss'}</span></div> : null,
-    ghost: item?.type === 'text' && active && input
-      ? <Ghost input={input} draft={value} cursor={active.cursor} text={item.value} /> : null,
+    ghost: active && input
+      ? <Ghost input={input} draft={value} cursor={active.cursor} text={active.text} /> : null,
     handlers: {
       title: enabled && inputEnabled && !inputJob
         ? (chinese ? '当前会话暂不支持隔离续写，仅提供轮末预测。' : 'Isolated completion is unavailable for this session. Only end-of-turn predictions are available.')

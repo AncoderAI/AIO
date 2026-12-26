@@ -1,5 +1,5 @@
 import { usePrediction } from '@/hooks/usePrediction'
-import { type Prediction, predictionScope } from '@/lib/prediction'
+import { predictionScope } from '@/lib/prediction'
 import { ArrowUp, AtSign, Brain, Check, ChevronDown, Clock3, Command, Edit3, FolderGit2, Gauge, ImageIcon, MessageCirclePlus, Paperclip, Plus, Square, SquareTerminal, Trash2, X, Zap } from 'lucide-react'
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
@@ -38,7 +38,6 @@ import { IconButton, MenuSelect, type MenuSelectGroup } from './ui'
 interface ComposerProps {
   predictionSessionId?: string
   predictionRuntimeId?: string
-  onPredictionAction?(action: Prediction): Promise<boolean> | undefined
   runtimePicker?: ReactNode
   botPicker?: ReactNode
   terminalTarget?: string
@@ -131,7 +130,6 @@ const noop = () => undefined
 export const Composer = memo(function Composer({
   predictionSessionId = '',
   predictionRuntimeId,
-  onPredictionAction,
   runtimePicker,
   botPicker,
   terminalTarget,
@@ -589,12 +587,10 @@ export const Composer = memo(function Composer({
     ref: textareaRef, scope: predictionScope(model, activeWorktreePath, effort), visible: !loading,
     ordinary: predictionSessionId, runtimeId: predictionRuntimeId,
     blocked: Boolean(terminalMode || disabled || menu || worktreeMenuOpen || annotationsOpen || terminalSelectionOpen || images.length || annotations.length || terminalSelection?.text),
-    value, update: setValue, action: onPredictionAction,
+    value, update: setValue,
   })
   return (
     <div className="composer-wrap">
-      {prediction.info}
-      {prediction.card}
       {queuedMessages.length ? (
         <section className="composer-queue" aria-label={t('composer.queue.title')} aria-live="polite">
           <div className="composer-queue__header">

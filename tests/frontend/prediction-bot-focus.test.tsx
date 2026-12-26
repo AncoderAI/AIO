@@ -23,12 +23,11 @@ const run = vi.fn(async (_options: HeadlessStartOptions) => ({
   cancel: vi.fn(),
 }))
 const predictInput = vi.fn()
-const predictAfterAction = vi.fn()
 
 beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal('prime', {
-    headless: { run, predictInput, predictAfterAction },
+    headless: { run, predictInput },
   })
   setPredictionEnabled(true)
   outside = document.body.appendChild(document.createElement('button'))
@@ -113,7 +112,6 @@ function ghost() {
 function expectNoReplay() {
   expect(run).toHaveBeenCalledOnce()
   expect(predictInput).not.toHaveBeenCalled()
-  expect(predictAfterAction).not.toHaveBeenCalled()
 }
 
 it('restores a background result only in its original Bot without stealing focus or replaying it', async () => {
