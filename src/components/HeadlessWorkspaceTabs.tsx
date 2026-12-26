@@ -789,7 +789,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       if (tab.archiveOnly) {
         const session = await readSession(tab.ownerProjectId, historyId(tab)!)
         if (!session || session.id !== historyId(tab) || session.cwd !== tab.cwd) {
-          apply({ hydrationError: locale === 'zh-CN' ? '?????' : 'This conversation is unavailable' })
+          apply({ hydrationError: locale === 'zh-CN' ? '此会话暂不可用' : 'This conversation is unavailable' })
         } else apply({ initialSession: session })
         return
       }
