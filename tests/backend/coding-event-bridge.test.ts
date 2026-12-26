@@ -26,6 +26,46 @@ function setup(count: number) {
 describe('Tauri coding event transport', () => {
   afterEach(() => { vi.useRealTimers() })
 
+  it('rejoins split code points across flushes and running snapshots at UTF-16 offsets', () => {
+    const { frames, publish, flush } = setup(2)
+    const base = { id: '0', provider: 'codex' as const, cwd: '/repo', messageIndex: 0 }
+    function send(revision: number, offset: number, chunk: string) {
+      publish({ event: 'coding:delta', payload: { ...base, revision, offset, chunk } })
+      flush()
+    }
+    send(2, 0, 'a\ud83d')
+    expect(JSON.parse(frames[0]).payload.chunk).toBe('a')
+    send(3, 2, '\ude80b')
+    expect(JSON.parse(frames[1]).payload).toMatchObject({ offset: 1, chunk: '\ud83d\ude80b' })
+    publish({ event: 'coding:changed', payload: { ...session('0'), revision: 4,
+      messages: [{ role: 'assistant', text: 'abc\ud83d' }] } })
+    expect(JSON.parse(frames[2]).payload.messages[0].text).toBe('abc')
+    send(5, 4, '\ude80')
+    expect(JSON.parse(frames[3]).payload).toMatchObject({ offset: 3, chunk: '\ud83d\ude80' })
+    send(6, 5, '\ud83d')
+    expect(frames).toHaveLength(4)
+    send(7, 6, '\ude80')
+    expect(JSON.parse(frames[4]).payload).toMatchObject({ offset: 5, chunk: '\ud83d\ude80' })
+  })
+
+  it('keeps interleaved activity tails independent and sanitizes terminal fields', () => {
+    const { frames, publish, flush } = setup(2)
+    const base = { id: '0', provider: 'codex' as const, cwd: '/repo', messageIndex: 1 }
+    for (const [index, delta] of ['start\ud83d', '\ude80'].entries()) {
+      publish({ event: 'coding:activity', payload: { ...base, revision: index + 2, updates: [
+        { type: 'reasoning-delta', id: 'r', delta },
+        { type: 'command-output', id: 'c', delta: index ? '\udf0d' : '\ud83c' },
+      ] } })
+      flush()
+      const updates = JSON.parse(frames[index]).payload.updates
+      expect(updates[0].delta).toBe(index ? '\ud83d\ude80' : 'start')
+      expect(updates[1].delta).toBe(index ? '\ud83c\udf0d' : '')
+    }
+    publish({ event: 'coding:changed', payload: { ...session('0'), revision: 4, status: 'failed',
+      error: 'failed\ud800', messages: [{ role: 'assistant', text: '\udc00end' }] } })
+    expect(JSON.parse(frames[2]).payload).toMatchObject({ error: 'failed\ufffd', messages: [{ text: '\ufffdend' }] })
+  })
+
   it('sends first output immediately and replays every interleaved revision in order before completion', () => {
     const { frames, ids, publish } = setup(16)
     const events = Array.from({ length: 40 }, (_, i) => ids.map((id) => stream(id, i + 2))).flat()

@@ -705,6 +705,33 @@ describe('headless coding CLI service', () => {
     expect(service.get(job.id)).toMatchObject({ status: 'cancelled', text: 'replacement', textStartOffset: undefined })
   })
 
+  it('keeps oversized tails valid and rebases new activities after eviction', async () => {
+    const published: HeadlessJob[] = []
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/claude',
+      startCoding: async () => runningSession(), cancelCoding: vi.fn(),
+      startOmp: vi.fn(), cancelOmp: vi.fn(), publish: (job) => { published.push(job) },
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'p', cwd: '/project', prompt: 'task' })
+    const first = 'a'.repeat(4 * 1024 * 1024 + 2) + '\ud83d'
+    const base = { id: 'coding-session', provider: 'claude' as const, cwd: '/project', messageIndex: 1 }
+    service.onCodingDelta({ ...base, offset: 0, chunk: first, revision: 2 })
+    for (const frame of [published.at(-1), service.get(job.id)]) {
+      expect(frame?.textStartOffset).toBe(5)
+      expect(frame?.text).not.toMatch(/[\ud800-\udfff]/u)
+    }
+    service.onCodingActivity({ ...base, revision: 3, updates: [8, 2].map((textOffset) => ({
+      type: 'upsert', activity: { id: String(textOffset), kind: 'reasoning', status: 'running', text: '\ud83d', textOffset },
+    })) })
+    expect(published.at(-1)?.activities?.map((a) => a.textOffset)).toEqual([3, 0])
+    expect(JSON.stringify(service.get(job.id))).not.toContain('\\ud83d')
+    service.onCodingDelta({ ...base, offset: first.length, chunk: '\ude80', revision: 4 })
+    const result = service.get(job.id)
+    expect(result.text.endsWith('\ud83d\ude80')).toBe(true)
+    expect(result.textStartOffset).toBe(6)
+    expect(result.activities?.map((a) => a.textOffset)).toEqual([2, 0])
+  })
+
   it('counts a surrogate pair split across deltas once before evicting the next code point', async () => {
     const service = new HeadlessService({
       authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/claude',
@@ -715,6 +742,7 @@ describe('headless coding CLI service', () => {
     const first = `${'a'.repeat(4 * 1024 * 1024 - 4)}\ud83d`
     const base = { id: 'coding-session', provider: 'claude' as const, cwd: '/project', messageIndex: 1 }
     service.onCodingDelta({ ...base, offset: 0, chunk: first, revision: 2 })
+    expect(/[\ud800-\udfff]/u.test(service.get(job.id).text)).toBe(false)
     service.onCodingDelta({ ...base, offset: first.length, chunk: '\ude80', revision: 3 })
     expect(service.get(job.id).textStartOffset).toBeUndefined()
     service.onCodingDelta({ ...base, offset: first.length + 1, chunk: '!', revision: 4 })

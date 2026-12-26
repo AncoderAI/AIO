@@ -40,12 +40,16 @@ function messageText(content: unknown): string {
     .map((part) => part.text).join('')
 }
 
+export function supportsNamedBotNativeHistory(agent: HeadlessProvider): boolean {
+  return agent === 'omp' || agent === 'pi'
+}
+
 /** Recover only a completed, unambiguous generation. Reading history never starts an Agent. */
 export async function reconcileNamedBotNativeHistory(
   input: RecoveryInput,
   options: { ompSessionsRoot?: string; piSessionsRoot?: string } = {},
 ): Promise<{ result?: string; error?: string }> {
-  if (input.agent !== 'omp' && input.agent !== 'pi') return { error: 'This Agent has no verified per-turn history recovery adapter.' }
+  if (!supportsNamedBotNativeHistory(input.agent)) return { error: 'This Agent has no verified per-turn history recovery adapter.' }
   if (!TURN_MARKER.test(input.prompt) || !Number.isFinite(Date.parse(input.startedAt))) {
     return { error: 'No recorded generation marker is available to identify this turn.' }
   }

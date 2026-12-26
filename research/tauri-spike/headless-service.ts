@@ -10,6 +10,7 @@ import { isRecord, requireId, requireString } from '../../electron/main/validati
 import { applyCodingActivityUpdate } from '../../src/lib/coding-activities'
 import { errorMessage } from '../../src/lib/errors'
 import { parseBotConversationId, PROJECT_BOT_PREFIX } from './bot-conversation'
+import { unicodeSnapshot } from './coding-event-bridge'
 import { nativeKey } from './bot-conversation-index'
 import { defaultBotModel } from './bot-model'
 import {
@@ -128,7 +129,7 @@ class LiveText {
       this.length = 0
       this.trailingHigh = false
       // No earlier code unit can fit. Detach the suffix from oversized input.
-      if (text.length > MAX_TEXT_BYTES) text = Buffer.from(text.slice(-MAX_TEXT_BYTES)).toString()
+      if (text.length > MAX_TEXT_BYTES) text = Buffer.from(text.slice(-MAX_TEXT_BYTES), 'utf16le').toString('utf16le')
     }
     this.cached = undefined
     this.bytes += Buffer.byteLength(text)
@@ -210,7 +211,10 @@ function startOptions(value: unknown): HeadlessStartOptions {
 }
 
 function snapshot(job: HeadlessJob): HeadlessJob {
-  return { ...job, text: visibleAnswer(job.text, job.status !== 'completed' && job.status !== 'idle', job.predictionId), ...(job.activities ? { activities: job.activities.map((activity) => ({ ...activity })) } : {}) }
+  return unicodeSnapshot({
+    ...job,
+    text: visibleAnswer(job.text, job.status !== 'completed' && job.status !== 'idle', job.predictionId),
+  })
 }
 
 const afterActionInstructions = [
@@ -713,7 +717,14 @@ export class HeadlessService {
     const job = this.jobs.get(jobId)
     if (!job || job.pluginId !== delta.provider || job.status !== 'running' || !delta.updates.length) return
     let activities = job.activities ?? []
-    for (const update of delta.updates) activities = applyCodingActivityUpdate(activities, update)
+    for (const update of delta.updates) {
+      if (update.type === 'upsert' && job.textStartOffset && update.activity.textOffset !== undefined) {
+        const textOffset = shiftedTextOffset(update.activity.textOffset, job.textStartOffset)
+        activities = applyCodingActivityUpdate(activities, { ...update, activity: { ...update.activity, textOffset } })
+      } else {
+        activities = applyCodingActivityUpdate(activities, update)
+      }
+    }
     if (activities === job.activities) return
     job.activities = activities
     if (delta.updates.some((update) => update.type === 'upsert')) this.publish(job)

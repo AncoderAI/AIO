@@ -436,7 +436,12 @@ describe('named Bot tasks through a restarted workbench process', () => {
         prompt: 'INSPECT KILLED TASK', role: 'bot', botConversationId: interrupted.botConversationId,
       })
       const inspection = await waitForJob(service, inspected.id)
+      expect(inspection.status).toBe('idle')
       expect(inspection.text).toContain('interrupted-child')
+      expect(JSON.parse(inspection.text).tasks).toContainEqual(expect.objectContaining({
+        task: 'interrupted-child', agent: 'codex', status: 'failed', generation: 1,
+        error: 'AIO stopped while this task was running',
+      }))
       expect(inspection.text).toContain('AIO stopped while this task was running')
       expect((await readFile(invocationFile, 'utf8').then((text) => text.match(/hang-before-result/g)?.length))).toBe(1)
 

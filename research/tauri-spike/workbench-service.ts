@@ -43,6 +43,7 @@ import type { CodingCliLaunchObserver } from './coding/types'
 import { WindowsClaudeDiscovery } from './coding/windows-claude-discovery'
 import { CodingCliPluginRegistry } from './cli-plugins/registry'
 import { AgentCliInstaller, canInstallAgentCli } from './cli-plugins/install-cli'
+import { waitForConflictResolver } from './worktree-conflict-resolver'
 import { HeadlessService, parseBotHandoffFrom, parseCodexReasoningEffort } from './headless-service'
 import { FeishuHost } from './feishu-host'
 import { createFeishuTransport } from './feishu-transport'
@@ -61,7 +62,7 @@ import { checkProjectBotResume, type HistoryScope, ownsTranscript, readProjectBo
 import { ProjectBotTerminalView } from './project-bot-terminal-view'
 import { ProjectActivity } from './project-activity'
 import { NamedBotTaskService, type NamedBotTaskRunner } from './named-bot-tasks'
-import { reconcileNamedBotNativeHistory } from './named-bot-native-recovery'
+import { reconcileNamedBotNativeHistory, supportsNamedBotNativeHistory } from './named-bot-native-recovery'
 import { resolveNamedBotWorkspaceIdentity } from './named-bot-workspace'
 import { CODING_CLI_IDS, codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { detectPi, runPi } from './cli-plugins/pi/adapter'
@@ -1876,19 +1877,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         'Finish only after every listed conflict marker is removed, then stage the resolved conflict files. Do not commit.',
       ].join('\n')
       try {
-        let job = await headless.start({ pluginId: record.agent, projectId: project.id, cwd: path, prompt,
+        const job = await headless.start({ pluginId: record.agent, projectId: project.id, cwd: path, prompt,
           ...(record.agent === 'pi' && record.role === 'bot' ? { role: 'bot' } : {}),
         }, record.ownerProjectId)
-        const deadline = Date.now() + 10 * 60_000
-        while (job.status === 'running' && Date.now() < deadline) {
-          await new Promise((resolveWait) => setTimeout(resolveWait, 100))
-          job = headless.get(job.id)
-        }
-        if (job.status === 'running') {
-          await headless.cancel(job.id)
-          throw new Error('Conflict resolution agent timed out')
-        }
-        if (job.status !== 'completed') throw new Error(job.error ?? 'Conflict resolution agent did not complete')
+        await waitForConflictResolver(headless, job)
       } finally {
         if (!existed) await context.store.update((state) => {
           state.projects = state.projects.filter((candidate) => candidate.id !== project.id)
@@ -2284,13 +2276,17 @@ After context compaction or a restart, use task-list --json to find your existin
     },
   }), {
     onResultsChanged: () => emit({ event: 'headless:bot-results-changed', payload: null }),
-    reconcile: (input) => reconcileNamedBotNativeHistory({
-      agent: input.agent,
-      cwd: input.cwd,
-      resume: input.resume,
-      prompt: nestedTaskPrompt(input.prompt, input.recoveryId),
-      startedAt: input.startedAt,
-    }),
+    reconcile: async (input) => {
+      // A resume checkpoint alone cannot establish the outcome of the interrupted turn.
+      if (!supportsNamedBotNativeHistory(input.agent)) return {}
+      return reconcileNamedBotNativeHistory({
+        agent: input.agent,
+        cwd: input.cwd,
+        resume: input.resume,
+        prompt: nestedTaskPrompt(input.prompt, input.recoveryId),
+        startedAt: input.startedAt,
+      })
+    },
     restoreEnvironment: async (task) => {
       const control = context.botControl
       if (!control) throw new Error('Bot control is unavailable')
