@@ -6,7 +6,7 @@ import { detectRendererPlatform } from '@/lib/platform-shortcuts'
 import { BrowserGlobe, Modal } from '@/components/ui'
 import type { AppMeta, AppSettings, DiagnosticsExportResult, DiagnosticsSummary, PrimeModelCatalog } from '@/types/api'
 import { AboutSettings } from './settings/AboutSettings'
-import { AgentSettings } from './settings/AgentSettings'
+import { AgentSettings, PredictionSettings } from './settings/AgentSettings'
 import { AppearanceSettings } from './settings/AppearanceSettings'
 import { BrowserSettings } from './settings/BrowserSettings'
 import type { SettingsSection, SettingsUpdate } from './settings/contracts'
@@ -81,7 +81,12 @@ export function SettingsPage({ cliSettings, showOmpSettings = true, settings, me
     switch (section) {
       case 'general': return <GeneralSettings settings={settings} onUpdate={onUpdate} platform={platform} />
       case 'appearance': return <AppearanceSettings settings={settings} onUpdate={onUpdate} />
-      case 'agent': return <>{cliSettings}{showOmpSettings && <AgentSettings settings={settings} meta={meta} onUpdate={onUpdate} onRefreshHarnesses={onRefreshHarnesses} />}<HeadlessDispatchPreferences settings={settings} onUpdate={onUpdate} /></>
+      case 'agent': return <>
+        {cliSettings}
+        <PredictionSettings />
+        {showOmpSettings && <AgentSettings settings={settings} meta={meta} onUpdate={onUpdate} onRefreshHarnesses={onRefreshHarnesses} />}
+        <HeadlessDispatchPreferences settings={settings} onUpdate={onUpdate} />
+      </>
       case 'providers': return <>
         {hasGrokBuild ? <GrokBuildProviderSettings /> : null}
         {showOmpSettings ? <ProvidersSettings harness={settings.activeHarness} catalog={providerCatalog} onRefresh={onRefreshProviders} onSetEnabled={onSetProviderEnabled} onSetAllEnabled={onSetAllProvidersEnabled} onSetAllDisabled={onSetAllProvidersDisabled} onSetModelEnabled={onSetModelEnabled} onOpenDocs={onOpenDocs} /> : hasGrokBuild ? null : cliSettings}

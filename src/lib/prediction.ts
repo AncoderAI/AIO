@@ -8,7 +8,10 @@ const key = 'aio.prediction.enabled'
 const draftKey = 'aio.prediction.input'
 const changed = 'aio-prediction-settings'
 function read(name: string) {
-  try { return window.localStorage.getItem(name) === 'true' } catch { return false }
+  try {
+    const value = window.localStorage.getItem(name)
+    return value === null || value === 'true'
+  } catch { return false }
 }
 function set(name: string, value: boolean) {
   try {

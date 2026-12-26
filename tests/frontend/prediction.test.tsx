@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Composer } from '../../src/components/Composer'
 import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
-import { observePrediction, predictionCommand, readPredictionEnabled, setInputPredictionEnabled, setPredictionEnabled } from '../../src/lib/prediction'
+import { observePrediction, predictionCommand, readInputPredictionEnabled, readPredictionEnabled, setInputPredictionEnabled, setPredictionEnabled } from '../../src/lib/prediction'
 import type { HeadlessJob, HeadlessStartOptions } from '../../src/types/api'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -57,8 +57,32 @@ describe('prediction in focused composers', () => {
       observePrediction('runtime', { type: 'agent_end' })
     })
   }
-  it('defaults off, updates immediately and accepts only editable text', () => {
+  it.each(['false', '', '1', 'TRUE'])('keeps stored %j off for either switch', (value) => {
+    localStorage.setItem('aio.prediction.input', value)
+    expect(readPredictionEnabled()).toBe(true)
+    expect(readInputPredictionEnabled()).toBe(false)
+    localStorage.removeItem('aio.prediction.input')
+    localStorage.setItem('aio.prediction.enabled', value)
+    expect(readPredictionEnabled()).toBe(false)
+    expect(readInputPredictionEnabled()).toBe(false)
+    expect(predictionCommand('runtime')).toEqual({})
+  })
+
+  it('keeps predictions off when storage cannot be read', () => {
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked') })
+    try {
+      expect(readPredictionEnabled()).toBe(false)
+      expect(readInputPredictionEnabled()).toBe(false)
+    } finally {
+      read.mockRestore()
+    }
+  })
+
+  it('defaults on, updates immediately and accepts only editable text', () => {
     ordinary()
+    expect(readPredictionEnabled()).toBe(true)
+    expect(readInputPredictionEnabled()).toBe(true)
+    act(() => setPredictionEnabled(false))
     expect(readPredictionEnabled()).toBe(false)
     expect(predictionCommand('runtime')).toEqual({})
     act(() => setPredictionEnabled(true))

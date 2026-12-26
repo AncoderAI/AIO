@@ -1714,10 +1714,15 @@ async function verifyPredictions(browser, catalog) {
     'C:\\fixtures\\first/src': [{ path: 'src/preview.ts', type: 'file' }],
   })
   try {
-    await page.evaluate(() => {
-      localStorage.setItem('aio.prediction.enabled', 'true')
-      window.dispatchEvent(new Event('aio-prediction-settings'))
-    })
+    const verifyPermissions = async (master, input) => {
+      const channels = ['headless:set-prediction-enabled', 'headless:set-input-prediction-enabled']
+      await page.waitForFunction((names) => names.every((name) =>
+        window.__AIO_PLUGIN_TEST__.calls.some(({ channel }) => channel === name)), channels)
+      const values = await page.evaluate((names) => names.map((name) => window.__AIO_PLUGIN_TEST__.calls
+        .filter(({ channel }) => channel === name).map(({ args }) => args[0])), channels)
+      assert.deepEqual(values.map((items) => [...new Set(items)]), [[master], [input]])
+    }
+    await verifyPermissions(true, true)
     const input = page.locator('[data-workspace-pane="headless"] [data-testid="headless-bot-input"]:visible')
     const git = page.locator('#workbench-git-pane')
     const followUps = () => page.evaluate(() => window.__AIO_PLUGIN_TEST__.calls
@@ -1767,6 +1772,16 @@ async function verifyPredictions(browser, catalog) {
       ['headless-7', { type: 'git' }],
     ])
     assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.jobSequence), 7)
+    await page.evaluate(() => localStorage.setItem('aio.prediction.input', 'false'))
+    await page.reload()
+    await verifyPermissions(true, false)
+    await page.evaluate(() => {
+      localStorage.removeItem('aio.prediction.input')
+      localStorage.setItem('aio.prediction.enabled', 'false')
+    })
+    await page.reload()
+    await verifyPermissions(false, false)
+    console.log('Prediction defaults and saved opt-outs passed')
     console.log('Prediction preview, draft acceptance, information, cancellation and Git navigation passed')
   } finally {
     await page.close()
