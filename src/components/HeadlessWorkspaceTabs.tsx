@@ -11,7 +11,7 @@ import { MenuSelect } from './ui'
 import { useChoiceFrequency } from '@/hooks/useChoiceFrequency'
 import { useGrokBuildStatus } from '@/hooks/useGrokBuildStatus'
 import { useModelCatalog } from '@/hooks/useModelCatalog'
-import type { AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, SkillRecord, TerminalAgent, TranscriptMessage } from '@/types/api'
+import type { AgentWorktreeRecord, AgentWorktreeTrashTab, CodingCliPluginStatus, HeadlessProvider, HeadlessSession, HeadlessSessionSummary, MessageEnterAction, SkillRecord, TerminalAgent, TranscriptMessage } from '@/types/api'
 import './HeadlessWorkspaceTabs.css'
 
 function latestExchange(messages?: readonly ({ role: string; text: string } | TranscriptMessage)[]) {
@@ -54,6 +54,8 @@ interface HeadlessWorkspaceTab {
   handoffPendingResume?: boolean
   branch?: string
   preparing?: boolean
+  // Keep the ability to request isolation across restarts until the tab has a grant.
+  lazyWorktree?: boolean
   preparationError?: string
   worktreeId?: string
   hydrationError?: string
@@ -110,6 +112,7 @@ function parseStoredTab(value: unknown, ordinal: number): HeadlessWorkspaceTab |
     ...(role === 'bot' && tab.handoffPendingResume === true ? { handoffPendingResume: true } : {}),
     ...(!projectBot && storedText(tab.branch, 255) ? { branch: storedText(tab.branch, 255) } : {}),
     ...(!projectBot && storedText(tab.worktreeId, 256) ? { worktreeId: storedText(tab.worktreeId, 256) } : {}),
+    ...(!projectBot && role === 'bot' && tab.lazyWorktree === true && !tab.worktreeId ? { lazyWorktree: true } : {}),
     ...(!projectBot && tab.needsValidation === true ? { needsValidation: true } : {}),
     ...(typeof tab.submitted === 'boolean' ? { submitted: tab.submitted } : {}),
     ...(tab.closed === true && projectBot ? { closed: true } : {}),
@@ -162,6 +165,7 @@ function snapshotTab(tab: HeadlessWorkspaceTab) {
     ordinal: tab.ordinal, codexModel: tab.codexModel, codexReasoningEffort: tab.codexReasoningEffort,
     grokBuildModel: tab.grokBuildModel, resume: tab.resume, branch: tab.branch,
     handoffPendingResume: tab.handoffPendingResume,
+    lazyWorktree: tab.lazyWorktree,
     needsValidation: tab.needsValidation, worktreeId: tab.worktreeId, submitted: tab.submitted, lastActivityAt: tabActivityTime(tab),
   }
 }
@@ -241,10 +245,15 @@ interface TabPreparation {
   scope: string
   root: string
   provider: HeadlessProvider
-  role?: 'bot'
   generation: number
   target?: { id: string; projectId: string; cwd: string; branch: string; createdFrom?: string }
   pending?: Promise<void>
+}
+
+function canRequestWorktree(tab: HeadlessWorkspaceTab) {
+  return tab.lazyWorktree && tab.role === 'bot' && !isProjectBot(tab, tab.ownerProjectId)
+    && !tab.readOnly && !tab.needsValidation && !tab.closed && !tab.worktreeId
+    && tab.projectId === tab.ownerProjectId && tab.cwd === tab.sourceCwd
 }
 
 export interface HeadlessWorkspaceTabsHandle {
@@ -438,6 +447,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
   const scopesRef = useRef(scopes)
   useLayoutEffect(() => { scopesRef.current = scopes }, [scopes])
   const closingTabs = useRef(new Set<string>())
+  const replacingTabs = useRef(new Set<string>())
   // A ledger read started before trash can resolve even after the tab disappears.
   const unavailableWorktrees = useRef(new Map<string, { ownerProjectId: string; cwd: string }>())
   const [reconciledTrash, setReconciledTrash] = useState(() => !window.prime?.projects?.listTrashedAgentWorktrees)
@@ -513,17 +523,15 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     try {
       const create = window.prime?.projects.createAgentWorktree
       if (!create) throw new Error('Session worktree creation is unavailable')
-      const target = await create(entry.root, { kind: 'headless', agent: entry.provider, role: entry.role })
+      const target = await create(entry.root, { kind: 'headless', agent: entry.provider })
       if (!current()) {
         discardWorktree(entry.root, target.id)
         return
       }
-      const createdFrom = entry.role === 'bot' ? target.targetBranch || target.baseCommit?.slice(0, 8) : undefined
-      entry.target = { ...target, createdFrom }
+      entry.target = target
       if (!closingTabs.current.has(runtimeKey)) {
         updateTab(entry.scope, id, {
           preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
-          ...(createdFrom ? { sourceBranch: createdFrom, createdFrom } : {}),
         })
       }
     } catch (error) {
@@ -538,6 +546,84 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     }
   }, [discardWorktree, onError, updateTab])
 
+  const requestWorktree = async (scope: string, tab: HeadlessWorkspaceTab, baseBranch?: string): Promise<AgentWorktreeRecord> => {
+    const key = runtimeTabKey(scope, tab.id)
+    const current = () => {
+      const latest = scopesRef.current[scope]?.tabs.find((item) => item.id === tab.id)
+      return workspaceRefs.current.has(key) && latest?.provider === tab.provider && canRequestWorktree(latest)
+    }
+    const create = window.prime?.projects.createAgentWorktree
+    if (!create || !current() || closingTabs.current.has(key) || preparations.current.has(key)) {
+      throw new Error('Session worktree creation is unavailable')
+    }
+    const entry: TabPreparation = { scope, root: tab.sourceCwd, provider: tab.provider, generation: 0 }
+    preparations.current.set(key, entry)
+    try {
+      const pending = create(entry.root, { kind: 'headless', agent: tab.provider, role: 'bot', ...(baseBranch ? { baseBranch } : {}) })
+      // Close waits for the grant and recycles it even if replay was cancelled.
+      entry.pending = pending.then(() => {}, () => {})
+      const target = await pending
+      if (!current() || preparations.current.get(key) !== entry) {
+        discardWorktree(entry.root, target.id)
+        throw new Error('The Bot workspace changed during worktree creation')
+      }
+      entry.target = target
+      if (closingTabs.current.has(key)) throw new Error('The Bot workspace is closing')
+      updateTab(scope, tab.id, {
+        lazyWorktree: undefined, resume: undefined, initialSession: undefined,
+        projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
+        sourceBranch: target.createdFrom, createdFrom: target.createdFrom,
+      })
+      return target
+    } finally {
+      if (!entry.target && preparations.current.get(key) === entry) preparations.current.delete(key)
+    }
+  }
+
+  const replaceWorktree = async (scope: string, tab: HeadlessWorkspaceTab, baseBranch: string) => {
+    const key = runtimeTabKey(scope, tab.id)
+    const projects = window.prime?.projects
+    const oldId = tab.worktreeId
+    if (!oldId || !projects?.createAgentWorktree || !projects.trashAgentWorktree || !projects.listAgentWorktrees
+      || closingTabs.current.has(key) || replacingTabs.current.has(key)) throw new Error('Worktree replacement unavailable')
+    const check = async () => {
+      const records = await projects.listAgentWorktrees?.(tab.sourceCwd, true)
+      const old = records?.find(item => item.id === oldId && item.projectId === tab.projectId && item.cwd === tab.cwd)
+      const current = scopesRef.current[scope]?.tabs.find(item => item.id === tab.id)
+      if (!old || old.status !== 'ready' || old.dirty || old.changeCount || current?.worktreeId !== oldId
+        || current.provider !== tab.provider || !workspaceRefs.current.has(key)
+        || Object.values(scopesRef.current).some(group => group.tabs.some(other => other !== current && !other.closed
+          && !other.readOnly && (other.worktreeId === oldId || other.cwd === tab.cwd)))) {
+        throw new Error(locale === 'zh-CN' ? '原工作树有改动、被共享或不可用，已保留。' : 'Original worktree is dirty, shared or unavailable. It was preserved.')
+      }
+      return current
+    }
+    replacingTabs.current.add(key)
+    try {
+      await check()
+      const target = await projects.createAgentWorktree(tab.sourceCwd, { kind: 'headless', agent: tab.provider, role: 'bot', baseBranch })
+      try {
+        const current = await check()
+        if (!await projects.trashAgentWorktree(tab.sourceCwd, oldId, {
+          ...snapshotTab(current), id: crypto.randomUUID(), worktreeId: oldId,
+        })) throw new Error(locale === 'zh-CN' ? '无法回收原工作树，已取消切换。' : 'Cannot recycle original worktree. Switch cancelled.')
+      } catch (error) {
+        discardWorktree(tab.sourceCwd, target.id)
+        throw error
+      }
+      preparations.current.delete(key)
+      updateTab(scope, tab.id, {
+        projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
+        sourceBranch: target.createdFrom, createdFrom: target.createdFrom, resume: undefined, initialSession: undefined,
+        botConversationId: crypto.randomUUID(),
+      })
+      onTrashChange?.()
+      return target
+    } finally {
+      replacingTabs.current.delete(key)
+    }
+  }
+
   const openTab = useCallback((provider: HeadlessProvider, role?: 'bot') => {
     onNavigate?.()
     if (!projectId || !cwd) return
@@ -546,7 +632,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     // Tab ids also scope persisted pending input. A random id prevents a new
     // tab from inheriting a stale queue left by an earlier AIO run.
     const id = crypto.randomUUID()
-    const preparing = !sessionWorktreeUnavailable
+    const preparing = role !== 'bot' && !sessionWorktreeUnavailable
     setScopes((current) => {
       const scope = current[key] ?? { tabs: [], activeId: LEGACY_ID }
       const activeTab = scope.tabs.find((candidate) => candidate.id === scope.activeId)
@@ -559,6 +645,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         sourceCwd: cwd,
         sourceBranch: branch,
         preparing,
+        lazyWorktree: role === 'bot' && !sessionWorktreeUnavailable,
         provider,
         ...(role === 'bot' ? { companionProvider: activeTab && !activeTab.role ? activeTab.provider : defaultProvider } : {}),
         role,
@@ -571,7 +658,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     })
     showDetail(projectId, key)
     if (preparing) {
-      const entry: TabPreparation = { scope: key, root: cwd, provider, role, generation: 0 }
+      const entry: TabPreparation = { scope: key, root: cwd, provider, generation: 0 }
       preparations.current.set(runtimeTabKey(key, id), entry)
       entry.pending = prepareTab(id, entry)
     }
@@ -1002,7 +1089,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
 
   const close = async (scopeKeyValue: string, id: string) => {
     const runtimeKey = runtimeTabKey(scopeKeyValue, id)
-    if (closingTabs.current.has(runtimeKey)) return
+    if (closingTabs.current.has(runtimeKey) || replacingTabs.current.has(runtimeKey)) return
     const closing = scopesRef.current[scopeKeyValue]?.tabs.find((tab) => tab.id === id)
     if (!closing) return
     closingTabs.current.add(runtimeKey)
@@ -1427,6 +1514,9 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           readOnly={tab.readOnly}
           needsValidation={tab.needsValidation}
           onRecoverWorktree={tab.readOnly && tab.recoverySessionId ? () => recoverWorktree(scope, tab) : undefined}
+          onRequestWorktree={canRequestWorktree(tab) ? (baseBranch) => requestWorktree(scope, tab, baseBranch) : undefined}
+          onReplaceWorktree={tab.role === 'bot' && tab.worktreeId && !tab.readOnly && !tab.needsValidation && !isProjectBot(tab, tab.ownerProjectId)
+            ? (baseBranch) => replaceWorktree(scope, tab, baseBranch) : undefined}
           key={isProjectBot(tab, tab.ownerProjectId) ? tab.initialSession?.id : undefined}
           skills={skills} onEnableSkill={onEnableSkill}
           ref={(value) => {

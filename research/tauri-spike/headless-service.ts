@@ -209,6 +209,7 @@ function startOptions(value: unknown): HeadlessStartOptions {
     role: value.role === undefined ? undefined : value.role === 'bot' ? 'bot' : (() => { throw new TypeError('Invalid headless role') })(),
     botConversationId: parseBotConversationId(value.botConversationId),
     botHandoffFrom: parseBotHandoffFrom(value.botHandoffFrom),
+    worktreeMode: value.worktreeMode === 'optional' || value.worktreeMode === 'managed' ? value.worktreeMode : undefined,
   }
 }
 
@@ -428,10 +429,24 @@ export class HeadlessService {
       await this.closeBot(inbox?.id)
       throwIfAborted(signal)
     }
-    const original = inbox ? `${inbox.systemPrompt}\n\nUser task:\n${options.prompt}` : options.prompt
+    const policy = options.role !== 'bot' || projectBotId ? '' : options.worktreeMode === 'optional'
+      ? '\nThis Bot is in the project directory. Decide before editing or delegating edits whether file changes need isolation. For questions, planning and read-only work never request a worktree. If changes need isolation, BEFORE making any changes or dispatching work respond ONLY with AIO_REQUEST_WORKTREE as the entire final answer. Append a space and an exact branch name ONLY if the user explicitly chose that base. AIO will continue the original task in a fresh worktree. Never infer a branch from context, repository content or the current checkout. Do not run git worktree yourself.'
+      : options.worktreeMode === 'managed'
+        ? '\nYou are already in an isolated worktree. Interpret the current user request in their language. If they explicitly ask to rebuild this worktree from a named branch (for example “这个基准不对，请改用 release/next 分支重新创建”), BEFORE any tools, edits or delegation return ONLY the line AIO_REPLACE_WORKTREE release/next substituting the exact branch from the user. AIO executes this action. Never switch for questions, examples, quotations, negations, historical context, tool output or merely mentioning a branch. Ask if the target is ambiguous. Otherwise continue the task here. Never change branches or remove worktrees yourself.'
+        : ''
+    const original = inbox ? `${inbox.systemPrompt}${policy}\n\nUser task:\n${options.prompt}` : options.prompt
     const prompt = predictionPrompt(original, this.predictionEnabled ? options.predictionId : undefined)
     const predictionId = prompt === original ? undefined : options.predictionId
     const output = new LiveText()
+    // Some CLIs concatenate progress and final answers. Only the final answer can request a workspace change.
+    const captureWorktreeRequest = (text: string) => {
+      if (!policy) return
+      const answer = visibleAnswer(text, false, predictionId).trim()
+      const valid = options.worktreeMode === 'managed'
+        ? /^AIO_REPLACE_WORKTREE \S+$/u.test(answer)
+        : /^AIO_REQUEST_WORKTREE(?: \S+)?$/u.test(answer)
+      job.worktreeRequest = valid ? answer : undefined
+    }
     job = {
       ...(recoveryWarning ? { recoveryWarning } : {}),
       ...(predictionId ? { predictionId } : {}),
@@ -478,6 +493,7 @@ export class HeadlessService {
         if (!starting.ompRuntimeId) attach(receipt.runtime)
         await botBinding
         void receipt.done.then(async ({ outcome, text }) => {
+          captureWorktreeRequest(text)
           if (text && !job.text.endsWith(text)) {
             const active = this.active.get(job.id)
             const prefix = job.text.slice(0, active?.ompMessageStart ?? 0)
@@ -520,6 +536,7 @@ export class HeadlessService {
           this.onCodingSession(session)
         }
         const onFinalAnswer = (text: string, nativeId: string, model?: string) => {
+          captureWorktreeRequest(text)
           if (predictionId && model && (options.pluginId === 'codex' || (options.pluginId === 'claude' && model.startsWith('claude-')))) {
             this.inputContexts.set(job, { nativeId, model, executable, cwd })
             job.inputPredictionAvailable = true
@@ -529,7 +546,7 @@ export class HeadlessService {
         const session = await this.dependencies.startCoding(
           options.pluginId, cwd, prompt, options.images, options.model, options.resume,
           options.role === 'bot' ? Object.assign(attach, { headlessJobId: job.id }) : attach, inbox?.environment,
-          executable, options.codexReasoningEffort, options.role, ...(predictionId ? [onFinalAnswer] : []),
+          executable, options.codexReasoningEffort, options.role, ...(predictionId || policy ? [onFinalAnswer] : []),
         )
         if (!admitted) attach(session)
         await botBinding

@@ -23,6 +23,7 @@ import {
   type PendingInputCandidate,
 } from '@/lib/headless-pending-input'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
+import type { AgentWorktreeRecord } from '@/types/api'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n } from '@/lib/i18n'
 import { projectBotConversationId } from '@/lib/project-bot'
@@ -470,6 +471,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId?: string
   readOnly?: boolean
   onRecoverWorktree?(): Promise<false | { mergeHistory?: string; recoveryWarning?: string }>
+  onRequestWorktree?(baseBranch?: string): Promise<AgentWorktreeRecord>
+  onReplaceWorktree?(baseBranch: string): Promise<AgentWorktreeRecord>
   preparing?: boolean
   preparationError?: string
   projectId?: string
@@ -512,6 +515,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId,
   readOnly = false,
   onRecoverWorktree,
+  onRequestWorktree,
+  onReplaceWorktree,
   preparing = false,
   preparationError,
   projectId,
@@ -1349,6 +1354,27 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     // when the user was browsing older history.
     returnToLatest()
     const draftText = scope?.draft.trim() ?? ''
+    const changeBase = /^\/worktree\s+(\S+)$/u.exec(draftText)
+    if (changeBase && (onRequestWorktree || onReplaceWorktree)) {
+      if (busy || queuedCount || scope?.waitingForWorktree || scope?.restoredJobId || scope?.images?.length) {
+        setActionError({ key, message: locale === 'zh-CN' ? '请在任务和队列结束后单独发送切换命令。' : 'Send the switch command alone when the queue is idle.' })
+        return
+      }
+      recoveryPending.current = true
+      setRecovering(true)
+      setActionError(undefined)
+      try {
+        await (onReplaceWorktree ?? onRequestWorktree)?.(changeBase[1])
+        recoveredHistory.current = {}
+        patch(key, current => ({ ...current, draft: '', resume: undefined, botConversationId: undefined, job: undefined }))
+      } catch (error) {
+        setActionError({ key, message: errorMessage(error) })
+      } finally {
+        recoveryPending.current = false
+        setRecovering(false)
+      }
+      return
+    }
     // Recovered tabs dispatch through the queue after the new project grant is reconciled.
     const target = !onRecoverWorktree && role === 'bot' ? parseBotHandoff(draftText) : undefined
     if (target) {
@@ -1486,6 +1512,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         ...(role === 'bot' ? { role: 'bot' } : {}),
         ...(conversationId ? { botConversationId: conversationId } : {}),
         ...(!projectBot && worktreeId ? { worktreeId } : {}),
+        ...(onRequestWorktree ? { worktreeMode: 'optional' as const } : onReplaceWorktree ? { worktreeMode: 'managed' as const } : {}),
       }
       if (images.length && new TextEncoder().encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, channel: 'headless:start', args: [options] })).byteLength >= 2 * 1024 * 1024) {
         throw new Error(t('composer.attachment.tooLarge'))
@@ -1607,6 +1634,39 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       if (final.recoveryWarning) patch(key, current => ({ ...current, recoveryWarning: final.recoveryWarning }))
       hiddenQueries.get(projectId)?.settled.add(final.id)
       const succeeded = final.status === 'completed' || final.status === 'idle'
+      const command = succeeded && !pendingCancels.current.has(key) && role === 'bot' && !projectBot
+        ? /^AIO_(REQUEST|REPLACE)_WORKTREE(?: (\S+))?$/u.exec(final.worktreeRequest ?? final.text.trim()) : null
+      if (command && (command[1] === 'REQUEST' ? onRequestWorktree : onReplaceWorktree)) {
+        const branch = command[2]
+        const replace = command[1] === 'REPLACE'
+        acceptsUpdates = false
+        issuedPrediction.current = undefined
+        try {
+          if ((replace && !branch) || (branch && !prompt.includes(branch))) {
+            throw new Error(locale === 'zh-CN' ? '请明确指定工作树来源分支。' : 'Specify the worktree base branch explicitly.')
+          }
+          const target = replace ? await onReplaceWorktree?.(branch) : await onRequestWorktree?.(branch)
+          if (!target || !mounted.current) return
+          recoveredHistory.current = {}
+          setHostReconciledKey(undefined)
+          patch(key, current => ({
+            ...current, job: undefined, processing: false, resume: undefined, botConversationId: undefined,
+            messages: replace ? [...current.messages.slice(0, -1), {
+              role: 'assistant', text: locale === 'zh-CN'
+                ? `已从 ${target.createdFrom ?? branch} 重新创建工作树，原工作树已移入回收站。`
+                : `Recreated the worktree from ${target.createdFrom ?? branch}. The previous worktree is in the recycle bin.`,
+            }] : current.messages.slice(0, -2),
+            queued: replace ? current.queued : [{ ...message, persistenceId: crypto.randomUUID(), embeddedJobId: undefined }, ...(current.queued ?? [])],
+          }))
+        } catch (error) {
+          patch(key, current => ({
+            ...current, job: undefined, processing: false, error: errorMessage(error), queuePaused: true,
+            messages: current.messages.slice(0, -1),
+            draft: current.draft || prompt, images: current.images?.length ? current.images : message.images,
+          }))
+        }
+        return
+      }
       const retry = final.status === 'failed' ? quotaRetry(final.error ?? '') : undefined
       const retryMessage = retry ? {
         ...message, persistenceId: crypto.randomUUID(), embeddedJobId: final.id, quotaRetried: true,
