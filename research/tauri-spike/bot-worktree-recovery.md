@@ -13,6 +13,17 @@ Windows 上执行 Git 工作树删除时，目录被占用可能导致 Git 已�
 3. 有可信的原始基线时可从该提交恢复。若无法确认历史版本，使用本地目标分支或源仓库当前提交，并在对话中提示实际使用的版本。恢复不依赖远端拉取。
 4. 仓库不可访问、没有可用提交或工作树身份冲突时，保留原文件并报告具体错误。未提交且已删除的文件无法仅凭 Git 提交还原。
 
+## 退出、中断与再次打开
+
+| 场景 | 预期行为 |
+| --- | --- |
+| 正常关闭后重新打开 | 校验原项目授权和 Git 签出，保留未提交文件。同一会话反复打开不会重建有效工作树。 |
+| 恢复期间异常退出 | 在移动 `.omx` 前写入备份标识，在签出前记录预计提交。再次启动时核对路径和提交，补完状态目录恢复及项目注册。 |
+| 普通任务中断 | 恢复前再核对检查点、工作树 ID、角色、项目与分支。错误分支不能启动任务。 |
+| Bot 任务中断 | 不自动重放可能已产生副作用的提示词。只允许原会话的明确后续请求接管检查点。 |
+| 网络断开或发送结果不明 | 保留有会话标识的中断检查点。暂停已排队的后续消息，重新连接或刷新后仍需用户明确恢复队列。 |
+| 原目标分支被删除 | 允许恢复可确认的会话内容，提示原目标不可用，不把其他分支设为原交付目标。 |
+
 ## 执行过程与复测方法
 
 在临时 Git 仓库中创建独立 Bot，提交后删除工作树，再推进主分支。分别保留会话分支、仅保留交付记录、仅保留合并记录、移除全部历史线索。恢复后对比实际 HEAD、目录、项目 ID 和分支，并检查提示及消息发送次数。
@@ -21,5 +32,12 @@ Windows 上执行 Git 工作树删除时，目录被占用可能导致 Git 已�
 
 ```powershell
 npm.cmd run typecheck
-npm.cmd test -- tests/backend/aio-agent-worktrees.test.ts tests/backend/aio-headless-worktree-recovery.test.ts tests/backend/aio-bot-workspace-identity.test.ts tests/frontend/headless-workspace-worktrees.test.tsx --maxWorkers=1
+npm.cmd run check
+npm.cmd test -- tests/backend/aio-agent-worktrees.test.ts tests/backend/aio-headless-worktree-recovery.test.ts tests/backend/aio-bot-workspace-identity.test.ts tests/backend/aio-headless-service.test.ts tests/frontend/headless-bot-workspace.test.tsx tests/frontend/headless-workspace-worktrees.test.tsx --maxWorkers=2 --testTimeout=90000
 ```
+
+## 本次回归结果
+
+在 Windows 上使用 Node 24.15.0 分批运行上述六个套件，共 285 项通过。其中工作树管理器 52 项、命名任务工作区身份 6 项、工作台服务与前端四个套件 227 项。项目类型检查与检查脚本通过，检查脚本仍输出警告和提示。
+
+异常退出用隔离的工作台服务进程强制终止验证。文件移动和注册中断用持久化中间状态复现。断网通过模拟网络错误、发送响应丢失和重连验证。没有对用户运行中的 AIO 强制退出或关闭实际网卡。恢复能力受本地 Git 对象和有效项目授权限制。
