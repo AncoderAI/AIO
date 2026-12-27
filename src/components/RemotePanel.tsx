@@ -21,6 +21,7 @@ function ProjectRemotePanel({ cwd, request }: RemotePanelProps) {
   const [canSend, setCanSend] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [statusError, setStatusError] = useState('')
   const current = useRef(request)
   const version = useRef(0)
   const pending = useRef(false)
@@ -37,11 +38,15 @@ function ProjectRemotePanel({ cwd, request }: RemotePanelProps) {
     try {
       const next = await current.current(action, { cwd, ...fields }) as RemoteStatus
       if (version.current === id) {
+        setStatusError('')
         setStatus(next)
         if (action === 'pair' || action === 'stop') setCanSend(false)
       }
     } catch (reason) {
-      if (version.current === id) setError(reason instanceof Error ? reason.message : String(reason))
+      if (version.current === id) {
+        const showError = action === 'status' ? setStatusError : setError
+        showError(reason instanceof Error ? reason.message : String(reason))
+      }
     } finally {
       if (version.current === id) {
         pending.current = false
@@ -51,11 +56,17 @@ function ProjectRemotePanel({ cwd, request }: RemotePanelProps) {
   }, [cwd])
 
   useEffect(() => {
-    void run('status')
-    const timer = window.setInterval(() => { void run('status') }, 3000)
+    let stopped = false
+    let timer: number | undefined
+    const poll = async () => {
+      await run('status')
+      if (!stopped) timer = window.setTimeout(poll, 3000)
+    }
+    void poll()
     return () => {
+      stopped = true
       version.current++
-      window.clearInterval(timer)
+      window.clearTimeout(timer)
     }
   }, [run])
 
@@ -65,9 +76,10 @@ function ProjectRemotePanel({ cwd, request }: RemotePanelProps) {
   return (
     <section className="remote-panel" aria-label="远程工作台">
       <header><strong>远程工作台</strong>
-        <span>{!status ? '正在查询' : status.running ? '共享中' : '已关闭'}</span>
+        <span>{!status ? (statusError ? '查询失败' : '正在查询') : status.running ? '共享中' : '已关闭'}</span>
       </header>
       {error && <p role="alert">{error}</p>}
+      {statusError && <p role="alert">{statusError}</p>}
       {status && !status.running && (
         <form onSubmit={(event) => {
           event.preventDefault()

@@ -60,6 +60,22 @@ async function submit(host: HTMLElement) {
 afterEach(() => vi.restoreAllMocks())
 
 describe('WorkflowPanel', () => {
+  it.each(['loading', 'failed'] as const)('blocks starts and avoids a false empty state while the first query is %s', async (initialQuery) => {
+    const view = render([], { initialQuery })
+    try {
+      expect(view.host.querySelector('.workflow-panel__empty')).toBeNull()
+      expect(view.host.querySelector('[role="status"]')?.textContent).toContain(initialQuery === 'failed' ? '重试' : '加载')
+      const goal = view.host.querySelector('textarea')
+      if (!goal) throw new Error('Missing workflow goal')
+      await enter(goal, 'ship feature')
+      expect(view.host.querySelector<HTMLButtonElement>('[data-testid="workflow-start"]')?.disabled).toBe(true)
+      await submit(view.host)
+      expect(view.onStart).not.toHaveBeenCalled()
+    } finally {
+      view.unmount()
+    }
+  })
+
   it('starts a four-stage workflow with the selected agent', async () => {
     const view = render()
     const input = view.host.querySelector<HTMLTextAreaElement>('[data-testid="workflow-goal"]')!
