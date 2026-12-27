@@ -1,3 +1,4 @@
+import { nativeDispatchGuide } from './cli-plugins/adapters'
 import { predictionPrompt, validPredictionId } from '../../src/lib/prediction-protocol'
 import { execFile } from 'node:child_process'
 import { listUnassignedIntegrations, releaseUnassignedIntegration } from './unassigned-integrations'
@@ -305,7 +306,7 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 
 declare const AIO_BOT_SKILL_TEXT: string
 declare const AIO_OMP_MODEL_SWITCH_EXTENSION: string
-const BOT_SYSTEM_PROMPT = `You are the AIO Bot for this workspace. Follow the bundled skill below.\n${AIO_BOT_SKILL_TEXT}`
+const BOT_SYSTEM_PROMPT = `You are the AIO Bot for this workspace. Follow the bundled skill below.\n${AIO_BOT_SKILL_TEXT}\n${nativeDispatchGuide}`
 const FOLLOW_UP_SYSTEM_PROMPT = `${AIO_FOLLOW_UP_INTRO} AIO may deliver follow-up user inputs while you are working.
 
 Before starting work, after lengthy operations, and before your final reply, run the AIO input command with the shell syntax for this environment:
@@ -1828,7 +1829,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }
   const codingPlugins = new CodingCliPluginRegistry(
     resolve(appDataPath, 'coding-cli-plugins.json'),
-    (id, options) => id === 'pi' ? detectPi() : smoke && !liveCli ? Promise.resolve(process.execPath) : codingCliAdapter(id).detectExecutable(options, executableHost),
+    (id, options) => smoke && !liveCli ? Promise.resolve(process.execPath) : id === 'pi' ? detectPi() : codingCliAdapter(id).detectExecutable(options, executableHost),
   )
   const cliInstaller = new AgentCliInstaller({
     detect: async () => {
@@ -1950,7 +1951,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
         },
         executable,
         { environment, role, codexReasoningEffort, onFinalAnswer,
-          ...(pluginId === 'pi' ? { run: runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
+          ...(pluginId === 'pi' ? { run: smoke && !liveCli ? smokeRunner : runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
             await grokBuild.requireReady()
             return grokBuild.provider.run(turn)
           } } : {}),
@@ -2202,6 +2203,8 @@ async function main(): Promise<void> {
   }
   const nestedTaskPrompt = (prompt: string, recoveryId?: string): string => `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}
 
+When delegating, honor explicit Agent and feature requests first. Otherwise choose by task: task-team for independent work, /loop N for repeated checks, /goal N for verified convergence. Use ordinary calls for simple work. Use only supported headless commands.
+${nativeDispatchGuide}
 You may delegate bounded implementation or verification work through your temporary AIO Bot capability. Start an OMP, Claude Code, Codex, Grok Build, or PI child task by piping its full UTF-8 prompt to:
 & $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-start <task-name> <omp|claude|codex|grok-build|pi> --stdin --json
 In Bash, invoke "$AIO_BOT_NODE" "$AIO_BOT_CLI" with the same arguments.
@@ -2221,22 +2224,25 @@ After context compaction or a restart, use task-list --json to find your existin
       return { text: result.text, resume: result.nativeId }
     }
     const executable = await context.codingPlugins.requireReady(agent)
+    const input = {
+      executable, cwd: workspace, prompt, model: turn.model, nativeId: turn.resume,
+      role: 'bot' as const, signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta: () => undefined,
+    }
+    if (turn.nativeCommand) {
+      const run = codingCliAdapter(agent).native.run
+      if (!run) throw new Error('Unsupported native command')
+      const result = await run(input, turn.nativeCommand, (body) => nestedTaskPrompt(body, turn.recoveryId))
+      return { text: result.text, resume: result.nativeId }
+    }
     if (agent === 'pi') {
-      const result = await runPi({
-        executable, cwd: workspace, prompt, model: turn.model, nativeId: turn.resume,
-        role: 'bot', signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta: () => undefined,
-      })
+      const result = await runPi(input)
       return { text: result.text, resume: result.nativeId }
     }
     const runner = agent === 'codex'
       ? (await import('./cli-plugins/codex/coding')).createCodexRunner(codexRunnerOptions())
       : (await import('./cli-plugins/claude/coding')).createClaudeRunner(claudeRunnerOptions())
     try {
-      const result = await runner.run({
-        executable, cwd: workspace, prompt, model: turn.model,
-        nativeId: turn.resume, role: 'bot', signal: turn.signal, environment,
-        onNativeSession: turn.onResume, onDelta: () => undefined,
-      })
+      const result = await runner.run(input)
       turn.onResume(result.nativeId)
       return { text: result.text, resume: result.nativeId }
     } finally {
@@ -2247,6 +2253,10 @@ After context compaction or a restart, use task-list --json to find your existin
     omp: async (turn) => {
       const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
       turn.signal.throwIfAborted()
+      if (turn.nativeCommand) {
+        await context.codingPlugins.requireReady('omp')
+        return context.ompHeadless.operation(workspace, turn.resume, turn.nativeCommand, turn.signal)
+      }
       const receipt = await context.ompHeadless.start(
         workspace, nestedTaskPrompt(turn.prompt, turn.recoveryId), undefined, turn.model, turn.resume, turn.environment,
         (runtime) => { if (runtime.sessionFile) turn.onResume(runtime.sessionFile) },

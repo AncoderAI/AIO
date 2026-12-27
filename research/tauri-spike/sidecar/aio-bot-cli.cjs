@@ -24,6 +24,75 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
+// cli-plugins/claude/command.ts
+function schemaPrefix(input) {
+  let depth = 0;
+  if (input.startsWith("{")) {
+    for (const token of input.matchAll(/"(?:[^"\\]|\\.)*"|[{}]/g)) {
+      if (token[0] === "{") depth++;
+      if (token[0] !== "}" || --depth !== 0) continue;
+      const schema = input.slice(0, token.index + 1);
+      if (input.length > schema.length && !/\s/.test(input[schema.length])) break;
+      try {
+        JSON.parse(schema);
+      } catch {
+        break;
+      }
+      return schema;
+    }
+  }
+  throw new TypeError("Expected a JSON object for --json-schema");
+}
+function parseClaudeCommand(command) {
+  const flags = [];
+  let prompt = command.trimStart();
+  while (prompt.startsWith("-")) {
+    if (/^--\s/.test(prompt)) {
+      prompt = prompt.slice(3);
+      break;
+    }
+    const match = /^(--agent|--effort|--max-budget-usd|--max-turns|--json-schema)\s+/.exec(prompt);
+    if (!match) throw new TypeError("Unknown or incomplete Claude Code option");
+    const [, flag] = match;
+    prompt = prompt.slice(match[0].length);
+    const value = flag === "--json-schema" ? schemaPrefix(prompt) : /^\S+/.exec(prompt)?.[0] ?? "";
+    const valid = flag === "--agent" ? /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,255}$/.test(value) : flag === "--effort" ? /^(low|medium|high|xhigh|max)$/.test(value) : flag === "--max-turns" ? /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) : flag === "--json-schema" || /^\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value)) && Number(value) > 0;
+    if (!valid || flags.includes(flag)) throw new TypeError(`Invalid or duplicate Claude Code option: ${flag}`);
+    flags.push(flag, value);
+    prompt = prompt.slice(value.length).trimStart();
+  }
+  const nativeCommand = /^\/(?:context|list-agents)$|^\/compact(?:\s|$)|^\/goal\s+\S/.test(prompt.trim());
+  if (!nativeCommand && (!flags.length || !prompt.trim() || prompt.trimStart().startsWith("/"))) {
+    throw new TypeError("Expected /context, /list-agents, /compact [instructions], /goal objective, or Claude Code options and a prompt");
+  }
+  return { flags, prompt, nativeCommand };
+}
+function claudeFeatures(operation) {
+  const features = [];
+  let parsed;
+  try {
+    parsed = parseClaudeCommand(operation);
+  } catch {
+    return features;
+  }
+  const { flags, prompt, nativeCommand } = parsed;
+  for (let i = 0; i < flags.length; i += 2) {
+    if (flags[i] === "--agent") features.push("Agent");
+    if (flags[i] === "--effort") features.push(`Thinking \xB7 ${flags[i + 1]}`);
+    if (flags[i] === "--json-schema") features.push("JSON Schema");
+    if (flags[i] === "--max-turns") features.push(`Turns \u2264${flags[i + 1]}`);
+  }
+  if (nativeCommand) {
+    const name = prompt.trim().slice(1).split(/\s/, 1)[0];
+    features.push(name === "goal" ? "Goal" : name);
+  }
+  return features;
+}
+var init_command = __esm({
+  "cli-plugins/claude/command.ts"() {
+  }
+});
+
 // cli-plugins/diagnostic-tail.ts
 function appendDiagnosticTail(previous, chunk, limit) {
   const tail = chunk.subarray(Math.max(0, chunk.length - limit));
@@ -233,7 +302,8 @@ var init_coding_task_summary = __esm({
 var coding_exports = {};
 __export(coding_exports, {
   createClaudeRunner: () => createClaudeRunner,
-  runClaude: () => runClaude
+  runClaude: () => runClaude,
+  runClaudeCommand: () => runClaudeCommand
 });
 function abortError() {
   const error = new Error("Claude Code turn was cancelled");
@@ -269,7 +339,7 @@ async function botSettingsFile() {
   await (0, import_promises.writeFile)(path, JSON.stringify({ ...settings, hooks: {} }), { encoding: "utf8", mode: 384 });
   return path;
 }
-async function commandArgs(turn) {
+async function commandArgs(turn, options) {
   const { nativeId, model } = turn;
   const bot = turn.role === "bot";
   const tools = bot ? "Read,Glob,Grep,Edit,Write,Bash,Agent,Skill" : "Read,Glob,Grep,Edit,Write,Bash";
@@ -300,7 +370,8 @@ async function commandArgs(turn) {
     if (settingsFile) args.push("--settings", settingsFile);
     else args.push("--settings", '{"hooks":{}}');
   } else {
-    args.push("--safe-mode", "--disable-slash-commands");
+    args.push("--safe-mode");
+    if (!options?.nativeCommand) args.push("--disable-slash-commands");
     const settings = claudeSettingsPath();
     if (settings) {
       try {
@@ -312,6 +383,7 @@ async function commandArgs(turn) {
   }
   if (model) args.push("--model", model);
   if (nativeId) args.push("--resume", nativeId);
+  if (options) args.push(...options.flags);
   return { args, ...settingsFile ? { settingsFile } : {} };
 }
 function boundedError(value) {
@@ -471,18 +543,33 @@ function createClaudeRunner(options = {}) {
     }
   };
 }
-async function runClaude(turn) {
+async function runOnce(turn, options) {
   validateTurn(turn);
-  const connection = await ClaudeConnection.start(turn);
+  const connection = await ClaudeConnection.start(turn, void 0, options);
   try {
     return await connection.run(turn);
   } finally {
     await connection.close();
   }
 }
+async function runClaude(turn) {
+  return runOnce(turn);
+}
+async function runClaudeCommand(turn, command, decorate) {
+  const { flags, prompt, nativeCommand } = parseClaudeCommand(command);
+  const input = nativeCommand ? { ...turn, prompt: prompt.trim(), onSteerReady: void 0 } : { ...turn, prompt: decorate?.(prompt) ?? prompt };
+  const receipt = await runOnce(input, { flags, nativeCommand });
+  if (flags.includes("--json-schema")) {
+    if (!receipt.finalText) throw new Error("Claude Code returned no structured output");
+    JSON.parse(receipt.finalText);
+    return { ...receipt, text: receipt.finalText };
+  }
+  return receipt;
+}
 var import_node_child_process, import_node_crypto, import_promises, import_node_os2, import_node_path2, import_node_string_decoder, MAX_PROMPT_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_LINE_BYTES, MAX_CONNECTIONS, IDLE_TTL_MS, NATIVE_ID_PATTERN, ClaudeText, ClaudeConnection;
 var init_coding = __esm({
   "cli-plugins/claude/coding.ts"() {
+    init_command();
     import_node_child_process = require("node:child_process");
     import_node_crypto = require("node:crypto");
     import_promises = require("node:fs/promises");
@@ -592,8 +679,8 @@ var init_coding = __esm({
       _sessionId;
       closed = false;
       lastUsed = Date.now();
-      static async start(turn, onLaunch) {
-        const command = await commandArgs(turn);
+      static async start(turn, onLaunch, options) {
+        const command = await commandArgs(turn, options);
         if (turn.signal.aborted) {
           if (command.settingsFile) await (0, import_promises.unlink)(command.settingsFile).catch(() => void 0);
           throw abortError();
@@ -789,7 +876,7 @@ var init_coding = __esm({
         }
         if (message.type !== "result") return;
         active.resultFailed = message.is_error === true || message.subtype !== "success";
-        active.resultText = typeof message.result === "string" ? message.result : "";
+        active.resultText = !active.resultFailed && message.structured_output != null ? JSON.stringify(message.structured_output) : typeof message.result === "string" ? message.result : "";
         if (Array.isArray(message.errors)) {
           active.resultError = boundedError(message.errors.find((value) => typeof value === "string") ?? "");
         }
@@ -943,29 +1030,67 @@ __export(coding_exports2, {
   CodexAdapterError: () => CodexAdapterError,
   createCodexRunner: () => createCodexRunner,
   listCodexHeadlessModels: () => listCodexHeadlessModels,
-  runCodex: () => runCodex
+  runCodex: () => runCodex,
+  runCodexCommand: () => runCodexCommand
 });
 async function listCodexHeadlessModels(executable, cwd) {
   await Promise.all([requireFile(executable), requireDirectory(cwd)]);
   const client = await spawnClient(executable, cwd, MAX_STDERR_BYTES2);
   try {
-    await client.initialize({ signal: new AbortController().signal });
-    return await client.listModels();
+    const turn = { signal: new AbortController().signal };
+    await client.initialize(turn);
+    return await client.listModels(turn);
   } finally {
     await client.dispose();
   }
 }
 async function runCodex(turn) {
+  return runOnce2(turn);
+}
+async function runCodexCommand(turn, command, decorate) {
+  if (turn.nativeId !== void 0 && !/^[\w-]{1,256}$/.test(turn.nativeId)) {
+    throw new CodexAdapterError("invalid-input", "Codex commands require an existing session");
+  }
+  const think = /^think\s+(none|minimal|low|medium|high|xhigh)\s+(\S[\s\S]*)$/.exec(command);
+  if (think) {
+    const [, codexReasoningEffort, body] = think;
+    return runOnce2({ ...turn, codexReasoningEffort, prompt: decorate ? decorate(body) : body }, turn.nativeId ? "think" : void 0);
+  }
+  if (!turn.nativeId) throw new CodexAdapterError("invalid-input", "Codex queries require an existing session");
+  if (command === "thread/read" || command === "skills/list" || command === "model/list" || command === "experimentalFeature/list" || command === "account/rateLimits/read") {
+    return runOnce2({ ...turn, prompt: command }, command);
+  }
+  throw new CodexAdapterError("invalid-input", "Use /codex think <level> <prompt> or a supported Codex query");
+}
+function rateWindow(value) {
+  if (!value || !Number.isFinite(value.usedPercent)) return null;
+  return {
+    usedPercent: value.usedPercent,
+    windowDurationMins: Number.isFinite(value.windowDurationMins) ? value.windowDurationMins : null,
+    resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : null
+  };
+}
+async function runOnce2(turn, command) {
   validateTurn2(turn);
   if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
   await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)]);
   const client = await spawnClient(turn.executable, turn.cwd, MAX_STDERR_BYTES2, turn.environment);
   try {
     await client.initialize(turn);
+    if (command === "think") {
+      if (!turn.nativeId) throw new CodexAdapterError("invalid-input", "Codex thinking requires an existing session");
+      await client.sessionSummary(turn, turn.nativeId, "thread/read");
+    } else if (command && turn.nativeId) {
+      const text = JSON.stringify(await client.sessionSummary(turn, turn.nativeId, command));
+      turn.onDelta(text);
+      return { nativeId: turn.nativeId, text, finalText: text };
+    }
     const nativeId = await client.openThread(turn);
     return await client.runTurn(turn, nativeId);
   } catch (error) {
-    throw normalizeError(error, turn);
+    const failure = normalizeError(error, turn);
+    if (command && failure.code !== "invalid-input") throw new CodexAdapterError(failure.code, "Codex " + command + " failed");
+    throw failure;
   } finally {
     await client.dispose();
   }
@@ -1161,6 +1286,9 @@ function normalizeError(error, turn) {
   if (turn.signal.aborted) return new CodexAdapterError("aborted", abortMessage(turn.signal), { cause: error });
   return new CodexAdapterError("protocol", errorMessage(error), { cause: error });
 }
+function sameDirectory(path, cwd) {
+  return typeof path === "string" && (0, import_node_path4.isAbsolute)(path) && (0, import_node_path4.relative)(cwd, path) === "";
+}
 function pathContains(root, candidate) {
   if (root === candidate) return true;
   const path = (0, import_node_path4.relative)(root, candidate);
@@ -1285,12 +1413,61 @@ var init_coding2 = __esm({
         this.notify("initialized", {});
         this.initialized = true;
       }
-      async listModels() {
+      async sessionSummary(turn, threadId, command) {
+        this.phase = "thread";
+        const result = await this.startupRequest(turn, "thread/read", { threadId, includeTurns: false }, REQUEST_TIMEOUT_MS);
+        const thread = result?.thread;
+        if (thread?.id !== threadId || !sameDirectory(thread.cwd, turn.cwd)) {
+          throw new CodexAdapterError("invalid-input", "Codex thread or project does not match the session");
+        }
+        if (command === "thread/read") {
+          return {
+            id: threadId,
+            cwd: turn.cwd,
+            status: readString(thread, ["status", "type"]),
+            createdAt: typeof thread.createdAt === "number" ? thread.createdAt : void 0,
+            updatedAt: typeof thread.updatedAt === "number" ? thread.updatedAt : void 0
+          };
+        }
+        if (command === "model/list") {
+          return (await this.listModels(turn)).map(({ model, isDefault, defaultReasoningEffort }) => ({ model, isDefault, defaultReasoningEffort }));
+        }
+        if (command === "account/rateLimits/read") {
+          const result2 = await this.startupRequest(turn, command, { excludeResetCreditDetails: true }, REQUEST_TIMEOUT_MS);
+          if (!result2?.rateLimits) throw new CodexAdapterError("protocol", "Invalid Codex rate limits");
+          return { primary: rateWindow(result2.rateLimits.primary), secondary: rateWindow(result2.rateLimits.secondary) };
+        }
+        if (command === "experimentalFeature/list") {
+          const features = [];
+          const cursors = /* @__PURE__ */ new Set();
+          let cursor;
+          do {
+            const page = await this.startupRequest(turn, command, { limit: 100, cursor }, REQUEST_TIMEOUT_MS);
+            if (!Array.isArray(page?.data)) throw new CodexAdapterError("protocol", "Invalid Codex features");
+            for (const feature of page.data) {
+              if (typeof feature?.name === "string" && /^[\w.-]{1,128}$/.test(feature.name) && typeof feature.enabled === "boolean") {
+                features.push({ name: feature.name, enabled: feature.enabled });
+              }
+            }
+            cursor = page.nextCursor ?? void 0;
+            if (cursor && (typeof cursor !== "string" || cursors.has(cursor) || cursors.size >= 100)) {
+              throw new CodexAdapterError("protocol", "Invalid Codex feature cursor");
+            }
+            if (cursor) cursors.add(cursor);
+          } while (cursor);
+          return features;
+        }
+        const catalog = await this.startupRequest(turn, "skills/list", { cwds: [turn.cwd] }, REQUEST_TIMEOUT_MS);
+        const entry = Array.isArray(catalog?.data) && catalog.data.find((item) => sameDirectory(item?.cwd, turn.cwd));
+        if (!entry || !Array.isArray(entry.skills)) throw new CodexAdapterError("protocol", "Invalid Codex skills catalog");
+        return entry.skills.filter((skill) => typeof skill?.name === "string" && typeof skill.enabled === "boolean").map(({ name, enabled }) => ({ name, enabled }));
+      }
+      async listModels(turn) {
         const models = /* @__PURE__ */ new Map();
         const cursors = /* @__PURE__ */ new Set();
         let cursor;
         do {
-          const result = await this.request("model/list", { limit: 100, includeHidden: false, cursor }, 1e4);
+          const result = await this.startupRequest(turn, "model/list", { limit: 100, includeHidden: false, cursor }, 1e4);
           if (!Array.isArray(result?.data)) throw new CodexAdapterError("protocol", "Codex returned an invalid model catalog");
           for (const entry of result.data) {
             if (!entry || entry.hidden === true || typeof entry.model !== "string" || !entry.model.trim()) continue;
@@ -1351,7 +1528,8 @@ var init_coding2 = __esm({
         const onAbort = () => this.fail(new CodexAdapterError("aborted", "Codex " + this.phase + " cancelled: " + abortMessage(turn.signal)));
         turn.signal.addEventListener("abort", onAbort, { once: true });
         try {
-          if (turn.signal.aborted) onAbort();
+          if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
+          if (this.terminalError) throw this.terminalError;
           return await this.request(method, params, timeoutMs);
         } finally {
           turn.signal.removeEventListener("abort", onAbort);
@@ -1740,6 +1918,7 @@ var import_promises4 = require("node:fs/promises");
 var import_node_http = require("node:http");
 
 // cli-plugins/claude/adapter.ts
+init_command();
 var import_node_crypto2 = require("node:crypto");
 var import_node_path3 = require("node:path");
 
@@ -1791,6 +1970,15 @@ function codingCliResourceLimits() {
 // cli-plugins/claude/adapter.ts
 var systemPromptArgs = (prompt) => ["--append-system-prompt", prompt];
 var claudeAdapter = {
+  native: {
+    guide: "For exploration use /claude --agent Explore -- work. For hard reasoning use /claude --effort high -- work. Combine with --max-turns N, --max-budget-usd N or --json-schema followed by inline JSON for structured results. Native /claude /goal objective, /claude /context, /claude /list-agents and /claude /compact [instructions] are separate from Team. Do not nest automatic continuations.",
+    queries: ["/context", "/list-agents"],
+    describe: claudeFeatures,
+    async run(turn, command, decorate) {
+      const { runClaudeCommand: runClaudeCommand2 } = await Promise.resolve().then(() => (init_coding(), coding_exports));
+      return runClaudeCommand2(turn, command, decorate);
+    }
+  },
   id: "claude",
   label: "Claude Code",
   headless: {
@@ -1859,6 +2047,20 @@ var import_node_path5 = require("node:path");
 var withInteractiveConfig = (args) => ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "-c", "disable_paste_burst=true", ...args];
 var systemPromptArgs2 = (prompt) => ["-c", `developer_instructions=${JSON.stringify(prompt)}`];
 var codexAdapter = {
+  native: {
+    guide: "Use /codex think high <work> for complex diagnosis. Existing session queries: thread/read, skills/list, model/list, experimentalFeature/list, account/rateLimits/read. Prefix each with /codex .",
+    queries: ["thread/read", "skills/list", "model/list", "experimentalFeature/list", "account/rateLimits/read"],
+    describe(command) {
+      const think = /^think\s+(none|minimal|low|medium|high|xhigh)\s/.exec(command);
+      if (think) return [`Thinking \xB7 ${think[1]}`];
+      const [name] = command.split(/\s/, 1);
+      return this.queries.includes(name) ? [name] : [];
+    },
+    async run(turn, command, decorate) {
+      const { runCodexCommand: runCodexCommand2 } = await Promise.resolve().then(() => (init_coding2(), coding_exports2));
+      return runCodexCommand2(turn, command, decorate);
+    }
+  },
   id: "codex",
   label: "Codex",
   headless: {
@@ -1913,6 +2115,15 @@ var codexAdapter = {
 // cli-plugins/omp/adapter.ts
 var systemPromptArgs3 = (prompt) => [`--append-system-prompt=${prompt}`];
 var ompAdapter = {
+  native: {
+    guide: "Use /omp goal get or /omp get_subagents for existing task status. Other /omp operations: get_session_stats, get_tree, get_available_commands, get_last_assistant_text, get_available_models, get_available_thinking_levels, compact. Only on explicit request: goal pause, goal drop, steer_subagent ID message, cancel_subagent ID. Child controls require a live unattended session.",
+    queries: ["get_session_stats", "get_available_commands", "get_tree", "get_subagents", "goal get", "get_available_models", "get_available_thinking_levels", "get_last_assistant_text"],
+    describe(command) {
+      if (/^goal (get|pause|drop)$/.test(command)) return [command];
+      const [name] = command.split(/\s/, 1);
+      return this.queries.includes(name) || ["compact", "steer_subagent", "cancel_subagent"].includes(name) ? [name] : [];
+    }
+  },
   id: "omp",
   label: "OMP",
   headless: { transport: "omp-rpc" },
@@ -1944,11 +2155,14 @@ var ompAdapter = {
 };
 
 // cli-plugins/pi/adapter.ts
+var import_node_child_process4 = require("node:child_process");
 var import_promises3 = require("node:fs/promises");
 var import_node_os3 = require("node:os");
 var import_node_path6 = require("node:path");
 init_validation();
 var MAX_RECORD = 32 * 1024 * 1024;
+var HANDSHAKE_TIMEOUT = 15e3;
+var STOP_TIMEOUT = 3e3;
 var TURN_TIMEOUT = 30 * 6e4;
 var PACKAGE = "@earendil-works/pi-coding-agent";
 async function packageEntry(directory) {
@@ -1985,6 +2199,17 @@ async function detectPi() {
   }
 }
 var piAdapter = {
+  native: {
+    guide: "Use /pi think high <work> for complex reasoning. Existing /pi operations: get_session_stats, get_commands, get_tree, get_fork_messages, get_entries [sinceEntryId], get_last_assistant_text, get_available_thinking_levels, get_available_models, compact [instructions], set_session_name <name>.",
+    queries: ["get_session_stats", "get_commands", "get_tree", "get_last_assistant_text", "get_available_thinking_levels", "get_available_models"],
+    describe(command) {
+      const think = /^think\s+(off|minimal|low|medium|high|xhigh|max)\s/.exec(command);
+      if (think) return [`Thinking \xB7 ${think[1]}`];
+      const [name] = command.split(/\s/, 1);
+      return this.queries.includes(name) || ["get_entries", "get_fork_messages", "compact", "set_session_name"].includes(name) ? [name] : [];
+    },
+    run: runPi
+  },
   id: "pi",
   label: "PI",
   headless: { transport: "pi-rpc" },
@@ -2002,6 +2227,187 @@ var piAdapter = {
   systemPromptArgs: (prompt) => ["--append-system-prompt", prompt],
   workerArgs: () => []
 };
+var sessionCommands = /* @__PURE__ */ new Set([
+  "get_session_stats",
+  "get_commands",
+  "get_tree",
+  "get_fork_messages",
+  "get_last_assistant_text",
+  "get_available_thinking_levels",
+  "get_available_models",
+  "compact"
+]);
+function modelIds(data) {
+  const models = isRecord(data) && Array.isArray(data.models) ? data.models : [];
+  return models.flatMap((model) => {
+    if (!isRecord(model) || typeof model.provider !== "string" || typeof model.id !== "string" || !/^[\w.-]+$/.test(model.provider) || !/^[\w./:+-]+$/.test(model.id) || model.id.includes("://")) return [];
+    return [`${model.provider}/${model.id}`];
+  });
+}
+function sessionMetadata(data, key) {
+  if (!isRecord(data) || !Array.isArray(data[key])) throw new Error("Invalid PI session metadata");
+  const pending = [...data[key]].reverse();
+  const entries = [];
+  while (pending.length) {
+    const item = pending.pop();
+    if (!isRecord(item)) throw new Error("Invalid PI session entry");
+    const entry = key === "tree" ? item.entry : item;
+    if (!isRecord(entry) || typeof entry.id !== "string") throw new Error("Invalid PI session entry");
+    entries.push({
+      id: entry.id,
+      parentId: typeof entry.parentId === "string" ? entry.parentId : null,
+      type: typeof entry.type === "string" ? entry.type : void 0,
+      timestamp: typeof entry.timestamp === "string" ? entry.timestamp : void 0
+    });
+    if (key === "tree" && Array.isArray(item.children)) {
+      for (let i = item.children.length - 1; i >= 0; i--) pending.push(item.children[i]);
+    }
+  }
+  return { [key]: entries, leafId: typeof data.leafId === "string" ? data.leafId : null };
+}
+async function runPi(turn, command, decorate) {
+  turn.signal.throwIfAborted();
+  const input = command?.trim() ?? "";
+  const think = /^think\s+(off|minimal|low|medium|high|xhigh|max)\s+([\s\S]+)$/.exec(input);
+  const compact = /^compact(?:\s+([\s\S]+))?$/.exec(input);
+  const rename = /^set_session_name[ \t]+([^\r\n]+)$/.exec(input);
+  const entries = /^get_entries(?:\s+([\w-]+))?$/.exec(input);
+  const operation = rename ? "set_session_name" : entries ? "get_entries" : compact ? "compact" : input;
+  if (command !== void 0 && !think && (!turn.nativeId || !rename && !entries && !sessionCommands.has(operation))) {
+    throw new Error(`Use /pi with an existing session and one of: ${[...sessionCommands, "set_session_name <name>", "get_entries [sinceEntryId]", "think <level> <prompt>"].join(", ")}`);
+  }
+  const prompt = think ? decorate?.(think[2]) ?? think[2] : turn.prompt;
+  const args = ["--mode", "rpc"];
+  if (turn.nativeId) args.push("--session", turn.nativeId);
+  if (turn.model) args.push("--model", turn.model);
+  const launcher = /\.[cm]?js$/i.test(turn.executable);
+  const child = (0, import_node_child_process4.spawn)(launcher ? process.execPath : turn.executable, launcher ? [turn.executable, ...args] : args, {
+    cwd: turn.cwd,
+    env: { ...process.env, ...turn.environment },
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  return new Promise((resolve3, reject) => {
+    let nativeId = "";
+    let expected = "state";
+    let text = "";
+    let finalText = "";
+    let runError;
+    let stderr = "";
+    let pending = "";
+    let outcome;
+    let killTimer;
+    let timeout = setTimeout(() => finish(new Error("PI RPC handshake timed out")), HANDSHAKE_TIMEOUT);
+    function finish(error) {
+      if (outcome) return;
+      outcome = { error };
+      clearTimeout(timeout);
+      turn.signal.removeEventListener("abort", abort);
+      child.stdin.end();
+      killTimer = setTimeout(() => child.kill(), STOP_TIMEOUT);
+      killTimer.unref();
+    }
+    function send(id, type, payload = {}) {
+      child.stdin.write(JSON.stringify({ id, type, ...payload }) + "\n");
+    }
+    function sendPrompt() {
+      expected = "prompt";
+      send("prompt", "prompt", { message: prompt, images: turn.images?.map((image) => ({ ...image, type: "image" })) });
+    }
+    function abort() {
+      if (outcome) return;
+      clearTimeout(timeout);
+      timeout = setTimeout(() => finish(new Error("PI run cancelled")), STOP_TIMEOUT);
+      send("clear", "clear_queue");
+    }
+    function receive(record) {
+      if (!isRecord(record) || outcome) return;
+      if (turn.signal.aborted) {
+        if (record.type === "response" && record.id === "clear") send("abort", "abort");
+        if (record.type === "agent_settled") finish(new Error("PI run cancelled"));
+        return;
+      }
+      if (record.type === "response") {
+        if (record.id !== expected) return;
+        if (record.success !== true) {
+          finish(new Error(typeof record.error === "string" ? record.error : "PI rejected an RPC command"));
+          return;
+        }
+        if (record.id === "thinking") return sendPrompt();
+        if (record.id === "operation") {
+          const data = operation === "get_tree" ? sessionMetadata(record.data, "tree") : operation === "get_entries" ? sessionMetadata(record.data, "entries") : operation === "get_available_models" ? { models: modelIds(record.data) } : record.data ?? null;
+          finalText = JSON.stringify(data);
+          finish();
+          return;
+        }
+        if (record.id === "prompt") {
+          if (isRecord(record.data) && record.data.disposition === "handled") finish();
+          return;
+        }
+        if (!isRecord(record.data) || typeof record.data.sessionId !== "string" || !record.data.sessionId || turn.nativeId && record.data.sessionId !== turn.nativeId) {
+          finish(new Error("PI returned an unexpected session identity"));
+          return;
+        }
+        nativeId = record.data.sessionId;
+        clearTimeout(timeout);
+        timeout = setTimeout(() => finish(new Error("PI run timed out")), TURN_TIMEOUT);
+        if (think) {
+          expected = "thinking";
+          send(expected, "set_thinking_level", { level: think[1] });
+        } else if (operation) {
+          expected = "operation";
+          send(expected, operation, rename ? { name: rename[1] } : entries?.[1] ? { since: entries[1] } : compact?.[1] ? { customInstructions: compact[1] } : {});
+        } else sendPrompt();
+      } else if (expected === "prompt" && record.type === "message_update" && isRecord(record.assistantMessageEvent)) {
+        const event = record.assistantMessageEvent;
+        if (event.type === "text_delta" && typeof event.delta === "string") {
+          turn.onDelta(event.delta);
+          text += event.delta;
+        }
+      } else if (expected === "prompt" && record.type === "message_end" && isRecord(record.message) && record.message.role === "assistant") {
+        const message = record.message;
+        runError = message.stopReason === "error" || message.stopReason === "aborted" ? typeof message.errorMessage === "string" ? message.errorMessage : "PI could not complete the turn" : void 0;
+        finalText = Array.isArray(message.content) ? message.content.filter((part) => isRecord(part) && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("") : "";
+      } else if (record.type === "agent_settled" && expected === "prompt") {
+        if (text || finalText) turn.onNativeSession?.(nativeId);
+        finish(runError || record.aborted ? new Error(runError ?? "PI run aborted") : void 0);
+      } else if (record.type === "extension_ui_request" && (record.method === "select" || record.method === "confirm" || record.method === "input" || record.method === "editor")) {
+        finish(new Error("A PI extension requested interactive input"));
+      }
+    }
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      if (outcome) return;
+      try {
+        pending += chunk;
+        const records = pending.split("\n");
+        pending = records.pop();
+        if (pending.length > MAX_RECORD) throw new Error("PI RPC record exceeds the size limit");
+        for (const line of records) {
+          if (line.length > MAX_RECORD) throw new Error("PI RPC record exceeds the size limit");
+          if (line.trim()) receive(JSON.parse(line));
+        }
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-400);
+    });
+    child.stdin.on("error", (error) => finish(error));
+    child.on("error", (error) => finish(error));
+    child.on("close", (code) => {
+      const result = outcome;
+      finish();
+      clearTimeout(killTimer);
+      if ((!result || result.error) && operation === "get_available_models" && !turn.signal.aborted) reject(new Error("PI could not list models"));
+      else if (!result || result.error) reject(result?.error ?? new Error(stderr.trim() || `PI exited before completing the request (${code})`));
+      else resolve3({ nativeId, text: text || finalText, finalText });
+    });
+    turn.signal.addEventListener("abort", abort, { once: true });
+    if (turn.signal.aborted) abort();
+    else send("state", "get_state");
+  });
+}
 
 // cli-plugins/adapters.ts
 var ADAPTERS = /* @__PURE__ */ new Map([
@@ -2014,6 +2420,11 @@ var CODING_CLI_IDS = [...ADAPTERS.keys()];
 function isTerminalAgent(value) {
   return typeof value === "string" && ADAPTERS.has(value);
 }
+function codingCliAdapter(value) {
+  if (!isTerminalAgent(value)) throw new TypeError("Invalid terminal agent");
+  return ADAPTERS.get(value);
+}
+var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
 // project-bot-commands.ts
 var PROJECT_BOT_COMMANDS = [
@@ -2079,6 +2490,7 @@ Usage:
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
   aio-bot task-plan --stdin [--json]
+  aio-bot task-team --stdin [--json]
   aio-bot task-list [--json]
   aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
   aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
@@ -2175,8 +2587,8 @@ function parseBotCliArgs(argv) {
     if (values.length !== 1 || !isTerminalAgent(agent) && agent !== "grok-build") fail("agent-models requires a supported agent");
     return { command, args: { agent }, json };
   }
-  if (command === "task-plan") {
-    if (values.length !== 1 || values[0] !== "--stdin") fail("task-plan requires a JSON plan on --stdin");
+  if (command === "task-plan" || command === "task-team") {
+    if (values.length !== 1 || values[0] !== "--stdin") fail(`${command} requires a JSON plan on --stdin`);
     return { command, args: { stdin: true }, json };
   }
   if (command === "input-list") {
@@ -2304,12 +2716,26 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
   if (parsed.command === "agent-models") {
     return request(baseUrl, token, `/v1/agents/${encodeURIComponent(String(parsed.args.agent))}/models`, "GET", void 0, Math.max(timeoutMs, 3e4));
   }
-  if (parsed.command === "task-plan") {
+  if (parsed.command === "task-plan" || parsed.command === "task-team") {
     const result = await request(baseUrl, token, "/v1/task-plans", "POST", { tasks: parsed.args.tasks }, Math.max(timeoutMs, 3e4));
     if (typeof result.id !== "string" || !TASK_NAME.test(result.id) || result.status !== "started" && result.status !== "failed") {
       fail("AIO Bot control returned an invalid dispatch result");
     }
-    return result;
+    if (parsed.command === "task-plan") return result;
+    if (!Array.isArray(result.tasks)) fail("AIO Bot control returned invalid team receipts");
+    const tasks = [];
+    for (const receipt of result.tasks) {
+      if (typeof receipt?.task !== "string" || !TASK_NAME.test(receipt.task)) fail("Invalid team task name");
+      try {
+        tasks.push(await waitForNamedTask(baseUrl, token, receipt.task, receipt));
+      } catch (error) {
+        tasks.push({ ...receipt, status: "failed", error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const inputPending = tasks.some((task) => task.inputPending === true);
+    const failed = result.status === "failed" || tasks.some((task) => task.status === "failed");
+    const status = failed ? "failed" : tasks.some((task) => task.status === "running") ? "running" : "completed";
+    return { ...result, dispatchStatus: result.status, status, tasks, ...inputPending ? { inputPending } : {} };
   }
   if (parsed.command === "task-start") {
     path = "/v1/tasks";
@@ -2547,15 +2973,16 @@ async function runBotCli(argv, env, stdin = process.stdin) {
     }
     if (!value.trim()) fail(`No ${parsed.command === "report" ? "report summary" : "task text"} on stdin`);
     delete parsed.args.stdin;
-    if (parsed.command === "task-plan") {
+    if (parsed.command === "task-plan" || parsed.command === "task-team") {
       let plan;
+      const invalidPlan = `${parsed.command} stdin must contain a JSON object with a tasks array`;
       try {
         plan = JSON.parse(value);
       } catch {
-        fail("task-plan stdin must contain a JSON object with a tasks array");
+        fail(invalidPlan);
       }
       if (!plan || typeof plan !== "object" || !("tasks" in plan) || !Array.isArray(plan.tasks)) {
-        fail("task-plan stdin must contain a JSON object with a tasks array");
+        fail(invalidPlan);
       }
       parsed.args.tasks = plan.tasks;
     } else if (parsed.command === "task-start" || parsed.command === "task-continue" || parsed.command === "project-send") parsed.args.prompt = value;

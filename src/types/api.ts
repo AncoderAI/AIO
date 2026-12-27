@@ -995,6 +995,8 @@ export interface BotDispatchTask {
 }
 
 export interface BotDispatchAssignment {
+  continued?: boolean
+  features?: string[]
   task: string
   agent: HeadlessProvider
   model?: string

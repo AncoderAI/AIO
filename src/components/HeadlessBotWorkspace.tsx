@@ -2141,14 +2141,17 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         {message.role === 'assistant' ? <>
           {message.dispatchSummaries?.map((summary) => <section className="headless-bot-dispatch" key={summary.id}
             aria-label={summary.assignments.some(({ previous }) => previous) ? dispatchCopy.update : dispatchCopy.plan}>
-            <strong>{summary.assignments.some(({ previous }) => previous) ? dispatchCopy.update : dispatchCopy.plan}</strong>
-            <ul>{summary.assignments.map(({ task, agent, model, reason, previous, phase }) =>
+            <strong>{summary.assignments.some(({ previous }) => previous) ? dispatchCopy.update : dispatchCopy.plan}
+              {summary.assignments.length > 1 ? ` · Team ×${summary.assignments.length}` : ''}
+            </strong>
+            <ul>{summary.assignments.map(({ task, agent, model, reason, previous, phase, features, continued }) =>
               <li key={task}>
                 <span>{task}{phase ? ` · ${dispatchCopy[phase]}` : ''}</span>
                 {previous ? <span>
                   {previous.task} · {PROVIDER_NAMES[previous.agent]} · {previous.model ?? dispatchCopy.model}{' → '}
                 </span> : null}
                 <span>{PROVIDER_NAMES[agent]} · {model ?? dispatchCopy.model}</span>
+                <small>{[continued ? (locale === 'zh-CN' ? '续接' : 'Continued') : (locale === 'zh-CN' ? '子代理' : 'Subagent'), ...(features ?? [])].join(' · ')}</small>
                 {reason ? <small>{reason}</small> : null}
               </li>)}</ul>
           </section>)}

@@ -1,3 +1,4 @@
+import { claudeFeatures } from './command'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, join } from 'node:path'
 
@@ -7,6 +8,15 @@ import { codingCliResourceLimits } from '../resource-limits'
 const systemPromptArgs = (prompt: string) => ['--append-system-prompt', prompt]
 
 export const claudeAdapter: CodingCliAdapter = {
+  native: {
+    guide: 'For exploration use /claude --agent Explore -- work. For hard reasoning use /claude --effort high -- work. Combine with --max-turns N, --max-budget-usd N or --json-schema followed by inline JSON for structured results. Native /claude /goal objective, /claude /context, /claude /list-agents and /claude /compact [instructions] are separate from Team. Do not nest automatic continuations.',
+    queries: ['/context', '/list-agents'],
+    describe: claudeFeatures,
+    async run(turn, command, decorate) {
+      const { runClaudeCommand } = await import('./coding')
+      return runClaudeCommand(turn, command, decorate)
+    },
+  },
   id: 'claude',
   label: 'Claude Code',
   headless: {

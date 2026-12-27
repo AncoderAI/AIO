@@ -2,9 +2,9 @@ import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { tmpdir } from 'node:os'
 import { PassThrough } from 'node:stream'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
-import { createClaudeRunner, runClaude } from '../../research/tauri-spike/cli-plugins/claude/coding'
+import { createClaudeRunner, runClaude, runClaudeCommand } from '../../research/tauri-spike/cli-plugins/claude/coding'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
 const start = vi.mocked(spawn)
@@ -42,7 +42,72 @@ function fakeClaude(frames: (turn: number) => unknown[]) {
   return { input: () => input }
 }
 
-beforeEach(() => start.mockReset())
+beforeEach(() => {
+  start.mockReset()
+  // The no-settings fixture must not inherit a developer's local Claude profile.
+  vi.stubEnv('CLAUDE_CONFIG_DIR', 'relative-fixture')
+})
+afterEach(() => vi.unstubAllEnvs())
+
+function commandTurn() {
+  return {
+    executable: process.execPath, cwd: tmpdir(), prompt: 'outer command', nativeId: sessionId,
+    signal: new AbortController().signal, onDelta: vi.fn(), onSteerReady: vi.fn(),
+  }
+}
+
+it('passes only validated Claude options on argv and preserves the nested prompt in stdin', async () => {
+  const cli = fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'done' }])
+  const prompt = '  inspect "a b"\r\n--settings evil\n[AIO task turn 123]  '
+  const turn = commandTurn()
+  const receipt = await runClaudeCommand(turn, `--agent Explore --effort xhigh --max-budget-usd 0.25 -- ${prompt}`)
+  expect(receipt).toEqual({ nativeId: sessionId, text: 'done', finalText: 'done' })
+  expect(JSON.parse(cli.input())).toMatchObject({ session_id: sessionId, message: { content: [{ type: 'text', text: prompt }] } })
+  const args = start.mock.calls[0]?.[1] as string[]
+  expect(args.slice(-8)).toEqual(['--resume', sessionId, '--agent', 'Explore', '--effort', 'xhigh', '--max-budget-usd', '0.25'])
+  expect(args).toContain('--disable-slash-commands')
+  expect(args).not.toContain('evil')
+  expect(turn.onSteerReady).toHaveBeenCalledOnce()
+})
+
+it.each(['/context', '/list-agents', '/compact keep\nthese notes', '/goal verify tests'])('runs %s in safe mode with the same tools', async (command) => {
+  const cli = fakeClaude(() => [{ type: 'result', subtype: 'success', session_id: sessionId, result: 'ok' }])
+  const turn = commandTurn()
+  await runClaudeCommand(turn, command)
+  const args = start.mock.calls[0]?.[1] as string[]
+  expect(args).toContain('--safe-mode')
+  expect(args).not.toContain('--disable-slash-commands')
+  expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Glob,Grep,Edit,Write,Bash')
+  expect(JSON.parse(cli.input()).message.content[0].text).toBe(command)
+  expect(turn.onSteerReady).not.toHaveBeenCalled()
+})
+
+it('passes an inline schema and turn limit without changing permissions and returns structured JSON', async () => {
+  const schema = JSON.stringify({ type: 'object', properties: { ok: { type: 'boolean', description: 'a "}" value' } } }, null, 2)
+  const cli = fakeClaude(() => [
+    { type: 'assistant', session_id: sessionId, message: { content: [{ type: 'text', text: 'Checking files' }] } },
+    { type: 'result', subtype: 'success', session_id: sessionId, result: 'fallback', structured_output: { ok: false } },
+  ])
+  const receipt = await runClaudeCommand(commandTurn(), `--json-schema ${schema} --max-turns 3 -- check`)
+  expect(receipt).toMatchObject({ text: '{"ok":false}', finalText: '{"ok":false}' })
+  const args = start.mock.calls[0]?.[1] as string[]
+  expect(args.slice(-4)).toEqual(['--json-schema', schema, '--max-turns', '3'])
+  expect(args.slice(args.indexOf('--permission-mode'), args.indexOf('--tools')))
+    .toEqual(['--permission-mode', 'bypassPermissions', '--permission-prompts', 'none'])
+  expect(JSON.parse(cli.input()).message.content[0].text).toBe('check')
+})
+
+it.each([
+  '--json-schema bad task', '--json-schema {bad} task', '--json-schema [] task', '--json-schema {}task',
+  '--json-schema {} --json-schema {} task', '--max-turns 0 task', '--max-turns 1.5 task', '--max-turns -1 task',
+  '--max-turns 9007199254740992 task', '--max-turns 1 --max-turns 2 task',
+  '/login', '/goal', '/context extra', '--settings bad', '--agent --tools foo', '--agent Explore',
+  '--effort huge task', '--effort low --effort high task', '--agent Plan -- /login',
+  '--max-budget-usd 0 task', '--max-budget-usd Infinity task', '--max-budget-usd -1 task',
+])('rejects invalid Claude command %s before launch', async (command) => {
+  await expect(runClaudeCommand(commandTurn(), command)).rejects.toThrow(TypeError)
+  expect(start).not.toHaveBeenCalled()
+})
 
 it('keeps parallel native subagent and Skill streams out of the parent result', async () => {
   fakeClaude(() => [

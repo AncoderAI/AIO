@@ -1095,8 +1095,14 @@ describe('HeadlessBotWorkspace', () => {
     const job = { id: 'job-claude-0', pluginId: 'claude', status: 'running', text: '' } as const
     const active = pending.get(job.id)!
     const original = { id: 'plan-a', assignments: [{ task: 'analysis', agent: 'codex', model: 'strong', reason: 'Analyze the risks first' }] } as const
-    const initial = { ...original, assignments: [...original.assignments] }
+    const initial = { ...original, assignments: [
+      { ...original.assignments[0], features: ['Loop ×3'] },
+      { task: 'verify', agent: 'pi' as const, features: ['Goal ≤5'] },
+    ] }
     await act(async () => active.update?.({ ...job, dispatchSummaries: [initial] }))
+    expect(container.textContent).toContain('Team ×2')
+    expect(container.textContent).toContain('Subagent · Loop ×3')
+    expect(container.textContent).toContain('Subagent · Goal ≤5')
     expect(container.querySelector('[aria-label="Dispatch plan"]')?.textContent).toContain('Codex · strong')
     expect(container.textContent).toContain('Analyze the risks first')
     await act(async () => active.update?.({ ...job, dispatchSummaries: [initial, {
@@ -1107,8 +1113,14 @@ describe('HeadlessBotWorkspace', () => {
     expect(change?.textContent).toContain('Codex · strong →')
     expect(change?.textContent).toContain('PI · magpie/value')
     expect(change?.textContent).toContain('Use a compatible fallback')
+    await act(async () => active.update?.({ ...job, dispatchSummaries: [initial, {
+      id: 'continued', assignments: [{ task: 'analysis', agent: 'codex', continued: true, features: ['thread/read'] }],
+    }] }))
+    expect(container.textContent).toContain('Continued · thread/read')
+    expect(container.textContent).not.toContain('Subagent · thread/read')
     await act(async () => active.result.resolve({ ...job, status: 'idle', text: 'Finished' }))
     expect(container.querySelectorAll('.headless-bot-dispatch')).toHaveLength(2)
+    expect(container.textContent?.match(/Loop ×3/g)).toHaveLength(1)
   })
 
   const pagedSession: HeadlessSession = {

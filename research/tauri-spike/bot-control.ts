@@ -6,7 +6,7 @@ import { dirname, resolve } from 'node:path'
 import type { BotDispatchAgent, BotDispatchModel, BotDispatchSummary, BotDispatchTask, HeadlessProvider, TerminalAgent, TerminalExitEvent } from '../../src/types/api'
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
-import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
+import { dispatchFeatures, NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 import type { CapacityLease } from './adaptive-capacity'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
 import { defaultBotModel } from './bot-model'
@@ -814,28 +814,32 @@ export class BotControlService {
         ...choice,
         model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent),
       }))
-      session.onDispatchSummary?.({
-        id,
-        assignments: resolved.map(({ task, agent, model, reason, replaces }) => {
-          const prior = replaces ? known.get(replaces) : undefined
-          return { task, agent, model, reason, ...(prior ? { previous: { task: prior.task, agent: prior.agent, model: prior.model } } : {}) }
-        }),
-      })
       const started: NamedBotTaskSummary[] = []
-      for (const { task, agent, model, prompt } of resolved) {
-        if (session.closed.signal.aborted) return { id, status: 'failed', tasks: started, error: 'Bot session closed during dispatch' }
-        const delegated = this.delegatedNamedTaskEnvironment(session, task)
-        try {
-          started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
-            task, agent, model, prompt, environment: {},
-            trustedEnvironment: delegated.environment, onSettled: delegated.release,
-            onCapacityLease: delegated.bindCapacity,
-            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
-          }))
-        } catch (error) {
-          delegated.release()
-          return { id, status: 'failed', tasks: started, error: message(error) }
+      try {
+        for (const { task, agent, model, prompt } of resolved) {
+          if (session.closed.signal.aborted) return { id, status: 'failed', tasks: started, error: 'Bot session closed during dispatch' }
+          const delegated = this.delegatedNamedTaskEnvironment(session, task)
+          try {
+            started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
+              task, agent, model, prompt, environment: {},
+              trustedEnvironment: delegated.environment, onSettled: delegated.release,
+              onCapacityLease: delegated.bindCapacity,
+              ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
+            }))
+          } catch (error) {
+            delegated.release()
+            return { id, status: 'failed', tasks: started, error: message(error) }
+          }
         }
+      } finally {
+        if (started.length) session.onDispatchSummary?.({
+          id,
+          assignments: resolved.slice(0, started.length).map(({ task, agent, model, prompt, reason, replaces }) => {
+            const prior = replaces ? known.get(replaces) : undefined
+            const features = dispatchFeatures(prompt)
+            return { task, agent, model, reason, ...(features.length ? { features } : {}), ...(prior ? { previous: { task: prior.task, agent: prior.agent, model: prior.model } } : {}) }
+          }),
+        })
       }
       return { id, status: 'started', tasks: started }
     })
@@ -994,6 +998,7 @@ export class BotControlService {
             onCapacityLease: delegated.bindCapacity,
             ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           })
+          session.onDispatchSummary?.({ id: randomUUID(), assignments: [{ task, agent, model: result.model, features: dispatchFeatures(prompt) }] })
           return json(response, 202, result)
         }
         if (request.method === 'POST' && taskRoute[1] && taskRoute[2] === 'input') {
@@ -1002,11 +1007,16 @@ export class BotControlService {
           const prompt = data.prompt
           if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')
           const delegated = this.delegatedNamedTaskEnvironment(session, taskRoute[1])
-          return json(response, 202, await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
+          const result = await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
             environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
             ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
-          }))
+          })
+          const features = dispatchFeatures(prompt)
+          if (features.length) session.onDispatchSummary?.({
+            id: randomUUID(), assignments: [{ task: result.task, agent: result.agent, model: result.model, continued: true, features }],
+          })
+          return json(response, 202, result)
         }
       }
       const queueRoute = /^\/v1\/queues\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(\/(?:resume|pause))?$/.exec(url.pathname)

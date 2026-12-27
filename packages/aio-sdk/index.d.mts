@@ -58,6 +58,15 @@ export type AioPlanResult =
   | { id: string; status: 'started'; tasks: AioTask[] }
   | { id: string; status: 'failed'; tasks: AioTask[]; error: string }
 
+export interface AioTeamResult {
+  id: string
+  dispatchStatus: AioPlanResult['status']
+  status: 'completed' | 'running' | 'failed'
+  tasks: AioTaskOutcome[]
+  inputPending?: true
+  error?: string
+}
+
 export interface AioEvent {
   type: string
   terminalId?: string
@@ -102,6 +111,7 @@ export interface AioClient {
   continueTask(input: ContinueTaskInput): Promise<AioTaskOutcome>
   waitTask(task: string, timeoutMs?: number): Promise<AioTaskOutcome>
   planTasks(tasks: readonly PlanTaskInput[]): Promise<AioPlanResult>
+  runTeam(tasks: readonly PlanTaskInput[]): Promise<AioTeamResult>
   events(): Promise<{ events: AioEvent[]; inputPending?: true }>
 }
 
