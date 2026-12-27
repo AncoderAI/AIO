@@ -192,6 +192,56 @@ describe('RemoteService', () => {
     expect((await client((await start()).url)('/bots', {}, token)).status).toBe(401)
   })
 
+  it('reclaims unconfirmed browser sessions without consuming another code or expiring legacy clients', async () => {
+    const { post, token: legacy, manage, callbacks } = await paired(true)
+    const code = (await manage('pair', { canSend: true })).pairing?.code
+    const grant = { code, name: 'phone', confirmOnRead: true }
+    expect((await post('/pair', { ...grant, confirmOnRead: 'true' })).status).toBe(400)
+    const { token } = await (await post('/pair', grant)).json()
+    expect((await post('/pair', grant)).status).toBe(401)
+    expect((await post('/send', { botId: 'one', text: 'hi' }, token)).status).toBe(403)
+    expect(callbacks.sendMessage).not.toHaveBeenCalled()
+    expect((await post('/messages', { botId: 'other' }, token)).status).toBe(403)
+    callbacks.listBots.mockRejectedValueOnce(new Error('offline'))
+    expect((await post('/bots', {}, token)).status).toBe(503)
+    expect((await manage('status')).devices).toHaveLength(2)
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000)
+    expect((await manage('status')).devices).toHaveLength(1)
+    expect((await post('/bots', {}, token)).status).toBe(401)
+    expect((await post('/send', { botId: 'one', text: 'hi' }, legacy)).status).toBe(200)
+  })
+
+  it.each(['/bots', '/messages'])('confirms on %s without extending the original grant', async (path) => {
+    const { manage, start } = fixture()
+    const post = client((await start()).url)
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const code = (await manage('pair', { canSend: true })).pairing?.code
+    const { token } = await (await post('/pair', { name: 'phone', code, confirmOnRead: true })).json()
+    clock.mockReturnValue(now + 30_000)
+    expect((await post(path, path === '/bots' ? {} : { botId: 'one' }, token)).status).toBe(200)
+    clock.mockReturnValue(now + 61_000)
+    expect((await post('/send', { botId: 'one', text: 'hi' }, token)).status).toBe(200)
+    clock.mockReturnValue(now + 8 * 3600000)
+    expect((await post('/bots', {}, token)).status).toBe(401)
+  })
+
+  it('does not revive a revoked browser session on a late read', async () => {
+    const { manage, start, callbacks } = fixture()
+    const post = client((await start()).url)
+    const code = (await manage('pair')).pairing?.code
+    const { token } = await (await post('/pair', { name: 'phone', code, confirmOnRead: true })).json()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    callbacks.listBots.mockImplementationOnce(async () => { await gate; return [] })
+    const pending = post('/bots', {}, token).catch(() => null)
+    await vi.waitFor(() => expect(callbacks.listBots).toHaveBeenCalledOnce())
+    await manage('revoke', { id: (await manage('status')).devices[0].id })
+    release()
+    expect(await pending).toBeNull()
+    expect((await post('/bots', {}, token)).status).toBe(401)
+  })
+
   it('expires device sessions', async () => {
     const { post, token } = await paired()
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 9 * 3600000)

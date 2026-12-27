@@ -21,6 +21,7 @@ export interface RemoteCallbacks {
 
 interface Session {
   device: RemoteDevice
+  confirmedExpiresAt?: number
   controller: AbortController
   sockets: Set<Socket>
   sending: boolean
@@ -71,7 +72,7 @@ async function tlsOptions({ host, certPath, keyPath }: RemoteStart) {
 }
 
 const routes = new Map([
-  ['/pair', ['code', 'name']],
+  ['/pair', ['code', 'name', 'confirmOnRead']],
   ['/bots', []],
   ['/messages', ['botId']],
   ['/send', ['botId', 'text']],
@@ -249,11 +250,20 @@ export class RemoteService {
         throw new Denied(401)
       }
       if (typeof data.name !== 'string' || !data.name.trim() || data.name.length > 64) throw new Denied(400)
+      if (data.confirmOnRead !== undefined && typeof data.confirmOnRead !== 'boolean') throw new Denied(400)
       if (this.sessions.size >= 16) throw new Denied(429)
       this.pairing = undefined
       const token = randomBytes(32).toString('base64url')
-      const device = { id: randomUUID(), name: data.name.trim(), expiresAt: Date.now() + 8 * 3600000, canSend: grant.canSend }
-      this.sessions.set(token, { device, controller: new AbortController(), sockets: new Set(), sending: false })
+      const now = Date.now()
+      const expiresAt = now + 8 * 3600000
+      const device = {
+        id: randomUUID(), name: data.name.trim(), canSend: grant.canSend,
+        expiresAt: data.confirmOnRead ? now + 60_000 : expiresAt,
+      }
+      this.sessions.set(token, {
+        device, controller: new AbortController(), sockets: new Set(), sending: false,
+        ...(data.confirmOnRead ? { confirmedExpiresAt: expiresAt } : {}),
+      })
       res.end(JSON.stringify({ token, project: basename(scope.cwd), canSend: device.canSend }))
       return
     }
@@ -266,23 +276,31 @@ export class RemoteService {
       this.expire()
       if (session.controller.signal.aborted || scope !== this.scope || res.destroyed) throw new Denied(401)
     }
-    if (path === '/send' && !session.device.canSend) throw new Denied(403)
+    const replyToRead = (payload: unknown) => {
+      const json = JSON.stringify(payload)
+      check()
+      if (session.confirmedExpiresAt !== undefined) {
+        session.device.expiresAt = session.confirmedExpiresAt
+        delete session.confirmedExpiresAt
+      }
+      res.end(json)
+    }
+    if (path === '/send' && (!session.device.canSend || session.confirmedExpiresAt !== undefined)) throw new Denied(403)
     if (await this.callbacks.authorize(scope.cwd) !== scope.projectId) throw new Denied(403)
     check()
     const bots = await this.callbacks.listBots(scope)
     check()
     if (path === '/bots') {
-      res.end(JSON.stringify(bots.map(({ id, title }) => ({ id, title }))))
+      replyToRead(bots.map(({ id, title }) => ({ id, title })))
       return
     }
     const { botId, text } = data
     if (typeof botId !== 'string' || !bots.some((bot) => bot.id === botId)) throw new Denied(403)
     if (path === '/messages') {
       const rows = await this.callbacks.readMessages(scope, botId)
-      check()
-      res.end(JSON.stringify(rows.slice(-100)
+      replyToRead(rows.slice(-100)
         .filter(({ role, text }) => (role === 'user' || role === 'assistant') && typeof text === 'string')
-        .map(({ role, text }) => ({ role, text: text.slice(0, 32768) }))))
+        .map(({ role, text }) => ({ role, text: text.slice(0, 32768) })))
       return
     }
     if (path !== '/send' || typeof text !== 'string' || !text.trim() || text.length > 16000) throw new Denied(400)
