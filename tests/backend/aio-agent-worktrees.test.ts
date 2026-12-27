@@ -63,6 +63,79 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  const botOptions = { kind: 'headless', agent: 'codex', role: 'bot' } as const
+
+  async function remoteRepository(name = 'origin') {
+    const { root, cwd } = await repository()
+    const remote = join(root, 'remote')
+    await git(cwd, 'branch', '-M', 'trunk')
+    await git(root, 'clone', '-q', cwd, remote)
+    await git(cwd, 'remote', 'add', name, remote)
+    await git(cwd, 'fetch', name)
+    await git(remote, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'fresh')
+    const tip = (await git(remote, 'rev-parse', 'HEAD')).stdout.trim()
+    return { root, cwd, remote, tip }
+  }
+
+  it('pins a fresh origin HEAD while preserving the matching local merge target and source label', async () => {
+    const { root, cwd, tip } = await remoteRepository()
+    await git(cwd, 'remote', 'add', 'another', join(root, 'missing'))
+    await git(cwd, 'switch', '-c', 'other')
+    expect((await git(cwd, 'rev-parse', 'origin/trunk')).stdout.trim()).not.toBe(tip)
+    const bot = await managerFor(root).create(cwd, botOptions, intent => expect(intent.baseCommit).toBe(tip))
+    expect(bot).toMatchObject({ baseCommit: tip, createdFrom: 'origin/trunk', targetBranch: 'trunk' })
+    expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(tip)
+    expect((await managerFor(root).list(cwd, false))[0].createdFrom).toBe('origin/trunk')
+    expect((await git(cwd, 'rev-parse', 'trunk')).stdout.trim()).not.toBe(tip)
+  }, 30_000)
+
+  it('selects an exact remote branch on the sole remote and never targets an unrelated checkout', async () => {
+    const { root, cwd, remote, tip } = await remoteRepository('upstream')
+    await git(remote, 'branch', 'release/one', tip)
+    await git(remote, 'switch', '-c', 'default', 'HEAD~1')
+    const manager = managerFor(root)
+    const bot = await manager.create(cwd, { ...botOptions, baseBranch: 'release/one' })
+    expect(bot).toMatchObject({ baseCommit: tip, createdFrom: 'upstream/release/one' })
+    expect(bot.targetBranch).toBeUndefined()
+    await git(cwd, 'branch', 'release/one', 'HEAD')
+    const same = await manager.create(cwd, { ...botOptions, baseBranch: 'release/one' })
+    expect(same).toMatchObject({ baseCommit: tip, targetBranch: 'release/one' })
+    await expect(manager.create(cwd, { ...botOptions, baseBranch: 'one' })).rejects.toThrow(/not found/)
+  }, 30_000)
+
+  it('uses an exact local-only branch with and without a remote, and fails closed when offline', async () => {
+    const { root, cwd } = await remoteRepository()
+    await git(cwd, 'branch', 'local/topic')
+    const local = (await git(cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    await git(cwd, 'commit', '--allow-empty', '-qm', 'different')
+    const manager = managerFor(root)
+    const options = { ...botOptions, baseBranch: 'local/topic' }
+    const expected = { baseCommit: local, targetBranch: 'local/topic', createdFrom: 'local/topic' }
+    expect(await manager.create(cwd, options)).toMatchObject(expected)
+    await git(cwd, 'remote', 'set-url', 'origin', join(root, 'missing'))
+    await expect(manager.create(cwd, options)).rejects.toThrow(/ls-remote/)
+    await expect(manager.create(cwd, botOptions)).rejects.toThrow(/ls-remote/)
+    const ordinary = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    expect(ordinary.targetBranch).toBe('trunk')
+    await git(cwd, 'remote', 'remove', 'origin')
+    expect(await manager.create(cwd, options)).toMatchObject(expected)
+    await expect(manager.create(cwd, { ...botOptions, baseBranch: 'trunk~1' })).rejects.toThrow()
+  }, 30_000)
+
+  it('follows a changed remote HEAD without merging into an unrelated same-name branch', async () => {
+    const { root, cwd, remote, tip } = await remoteRepository()
+    await git(remote, 'switch', '-c', 'new-default')
+    await git(cwd, 'switch', '--orphan', 'new-default')
+    await git(cwd, 'commit', '--allow-empty', '-qm', 'independent root')
+    const manager = managerFor(root)
+    const bot = await manager.create(cwd, botOptions)
+    expect(bot).toMatchObject({ baseCommit: tip, createdFrom: 'origin/new-default' })
+    expect(bot.targetBranch).toBeUndefined()
+    await git(cwd, 'remote', 'rename', 'origin', 'one')
+    await git(cwd, 'remote', 'add', 'two', remote)
+    await expect(manager.create(cwd, botOptions)).rejects.toThrow(/multiple remotes/)
+  }, 30_000)
+
   it.each([false, true])('bases a new Bot on the main checkout from a linked worktree (detached=%s)', async (detached) => {
     const { root, cwd } = await repository()
     const linked = join(root, 'linked')

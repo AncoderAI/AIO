@@ -1109,6 +1109,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
           botConversationId: parseBotConversationId(first.botConversationId),
           botHandoffFrom: parseBotHandoffFrom(first.botHandoffFrom),
           worktreeId: first.worktreeId === undefined ? undefined : requireId(first.worktreeId, 'worktree id'),
+          worktreeMode: first.worktreeMode === 'optional' || first.worktreeMode === 'managed' ? first.worktreeMode : undefined,
         }
         await checkProjectBotResume(context.botConversations, options)
         if (options.botConversationId?.startsWith(PROJECT_BOT_PREFIX)) {
