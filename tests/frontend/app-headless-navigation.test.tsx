@@ -31,6 +31,12 @@ const summary = {
   title: 'Previous', updatedAt: '2026-12-10T13:00:00Z',
 }
 
+function toolsButton(container: HTMLElement) {
+  const button = container.querySelector<HTMLButtonElement>('#workbench-project-tools-button')
+  if (!button) throw new Error('Missing project tools button')
+  return button
+}
+
 async function withTabs(check: (container: HTMLElement, resolve: () => void) => Promise<void>) {
   let resolve!: () => void
   const pending = new Promise<void>((done) => { resolve = done })
@@ -226,7 +232,8 @@ it.each(['writable', 'archived', 'failure', 'navigate'])('previews a loaded work
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab [role="tab"]')!.click())
     const pending = deferred<{ ownerProjectId: string; cwd: string }[]>()
     trash.mockReturnValueOnce(pending.promise)
-    await act(async () => container.querySelector<HTMLButtonElement>('#workbench-project-tools-button')!.click())
+    const toolsToggle = toolsButton(container)
+    await act(async () => toolsToggle.click())
     expect(container.querySelector('.project-tools')).not.toBeNull()
     list.mockClear()
     read.mockClear()
@@ -234,7 +241,11 @@ it.each(['writable', 'archived', 'failure', 'navigate'])('previews a loaded work
     act(() => { opening = openHistory(entry) })
     expect(highlighted(container)).toBe(entry.id)
     expect(container.querySelector('.headless-history-loading, .headless-history-content[inert]')).toBeNull()
-    expect(container.querySelector('#workbench-project-tools-button, .project-tools')).toBeNull()
+    expect(container.querySelector('#workbench-project-tools-button')).toBe(toolsToggle)
+    expect(toolsToggle.disabled).toBe(false)
+    expect(toolsToggle.getAttribute('aria-expanded')).toBe('true')
+    await act(async () => toolsToggle.click())
+    expect(container.querySelector('.project-tools')).toBeNull()
     const preview = visibleTab(container)
     expect(preview?.getAttribute('data-headless-tab')).toBe('history-tree-session')
     expect(preview?.hasAttribute('inert')).toBe(true)
@@ -253,6 +264,7 @@ it.each(['writable', 'archived', 'failure', 'navigate'])('previews a loaded work
       await opening
     })
     expect(container.querySelector('.project-tools')).toBeNull()
+    expect(toolsToggle.disabled).toBe(false)
     expect(container.querySelector('[data-headless-tab][inert], [data-headless-tab][aria-busy]')).toBeNull()
     if (outcome === 'navigate' || outcome === 'failure') {
       expect(visibleTab(container)?.getAttribute('data-headless-tab')).toBe(outcome === 'navigate' ? 'second' : 'first')
@@ -271,6 +283,34 @@ it.each(['writable', 'archived', 'failure', 'navigate'])('previews a loaded work
 })
 
 const tree = { ...summary, id: 'tree', cwd: '/tree', title: 'Tree conversation' }
+
+it('keeps the rail in place and allows project tools during same-project history switches', async () => {
+  await withTabs(async (container, resolve) => {
+    const toolsToggle = toolsButton(container)
+    const clock = toolsToggle.previousElementSibling
+    const ide = clock?.previousElementSibling
+    expect(ide?.matches('.desktop-ide-menu')).toBe(true)
+    expect(clock?.matches('.long-run-panel--rail')).toBe(true)
+    await act(async () => toolsToggle.click())
+    const panel = container.querySelector('#workbench-project-tools')
+    expect(panel).not.toBeNull()
+    const openings: Promise<void>[] = []
+    for (const target of [tree, summary]) {
+      act(() => { openings.push(openHistory(target)) })
+      expect(container.querySelector('#workbench-project-tools-button')).toBe(toolsToggle)
+      expect(toolsToggle.previousElementSibling).toBe(clock)
+      expect(clock?.previousElementSibling).toBe(ide)
+      expect(toolsToggle.disabled).toBe(false)
+      expect(container.querySelector('#workbench-project-tools')).toBe(panel)
+    }
+    await act(async () => { resolve(); await Promise.all(openings) })
+    expect(highlighted(container)).toBe(summary.id)
+    expect(toolsToggle.disabled).toBe(false)
+    expect(container.querySelector('#workbench-project-tools')).toBe(panel)
+    await act(async () => toolsToggle.click())
+    expect(container.querySelector('.project-tools')).toBeNull()
+  })
+})
 
 it('shows only the latest target while sharing pending checks and blocking old input', async () => {
   await withTabs(async (container, resolve) => {
@@ -297,6 +337,8 @@ it.each(['cancel', 'navigate', 'failed'])('clears pending worktree history on %s
   await withTabs(async (container, resolve) => {
     let opening!: Promise<void>
     await act(async () => { opening = openHistory({ ...tree, id: action }) })
+    const toolsToggle = toolsButton(container)
+    expect(toolsToggle.disabled).toBe(false)
     expect(container.querySelector('.headless-history-loading')).not.toBeNull()
     if (action !== 'failed') {
       await act(async () => container.querySelector<HTMLButtonElement>(action === 'cancel'
@@ -304,6 +346,9 @@ it.each(['cancel', 'navigate', 'failed'])('clears pending worktree history on %s
       expect(container.querySelector('.headless-history-loading')).toBeNull()
     }
     await act(async () => { resolve(); await opening })
+    expect(toolsToggle.disabled).toBe(false)
+    expect(container.querySelector('#workbench-project-tools')).toBeNull()
+    expect(window.prime?.projectTools?.request).not.toHaveBeenCalled()
     expect(container.querySelector('.headless-history-loading, [data-pending], .headless-history-content[inert]')).toBeNull()
     expect(container.querySelector('[data-headless-tab="first"]:not([hidden])')).not.toBeNull()
   })
@@ -343,6 +388,7 @@ it('cancels a cross-project history open when Bot collapses', async () => {
     let opening!: Promise<void>
     await act(async () => { opening = openHistory({ ...tree, projectId: 'other' }) })
     expect(container.querySelector('[data-pending="tree"]')).not.toBeNull()
+    expect(toolsButton(container).disabled).toBe(true)
     const toggle = container.querySelector<HTMLButtonElement>('[data-testid="toggle-headless-workspace"]')!
     await act(async () => toggle.click())
     expect(container.querySelector('[data-pending]')).toBeNull()

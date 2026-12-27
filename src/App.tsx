@@ -2,7 +2,7 @@ import { predictionSession } from '@/lib/prediction'
 import { createRef, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
 import { prewarmMemory, ProjectMemoryDialog } from '@/components/ProjectMemoryDialog'
-import { BookOpen, ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2, Wallet, Wrench } from 'lucide-react'
+import { BookOpen, ChartColumn, GitBranch, MonitorCloud, Network, PanelLeft, Settings, Trash2, Wallet, X } from 'lucide-react'
 import { readSidebarHistoryState, Sidebar, writeSidebarHistoryState } from '@/components/Sidebar'
 import { WorktreeTrash } from '@/components/WorktreeTrash'
 import { SubscriptionPanel } from '@/components/SubscriptionPanel'
@@ -411,7 +411,7 @@ export default function App() {
     key: workflowProjectKey,
     pendingStart: createRef<Promise<WorkflowRun>>(),
   }), [workflowProjectKey])
-  const projectToolsAvailable = view === 'session' && !pendingHistory && !!workflowProjectKey && !!(bridge?.projectTools || bridge?.workflows)
+  const projectToolsAvailable = view === 'session' && !!workflowProjectKey && !!(bridge?.projectTools || bridge?.workflows)
   const codingSelectorAvailable = typeof window !== 'undefined'
     && Boolean((window as typeof window & { __TAURI__?: unknown }).__TAURI__)
   const mentionableSessions = useMemo(() => sessions.filter((session) => !session.archived
@@ -529,6 +529,7 @@ export default function App() {
     reportError(t('transcript.filePreviewOutside'))
   }, [activeProject, bridge, reportError, showPreview, t])
   const [filesDockWidth, setFilesDockWidth] = useState(() => readStoredPaneSize('aio.files-dock-width.v1', FILES_DOCK_DEFAULT))
+  const [projectToolsWidth, setProjectToolsWidth] = useState(320)
   const [filesTreeWidth, setFilesTreeWidth] = useState(() => readStoredPaneSize('aio.files-tree-width.v1', FILES_TREE_DEFAULT))
   const hideAutomaticSidebar = useCallback(() => {
     setSidebarVisibility((current) => current === 'automatic' ? 'hidden' : current)
@@ -1307,15 +1308,8 @@ export default function App() {
     || backgroundSidebarSessions[id]?.some((session) => session.status === 'running') === true)
   const [activeProjectBotOwnerId, setActiveProjectBotOwnerId] = useState<string>()
   const [projectToolsScope, setProjectToolsScope] = useState<string>()
-  const currentToolsScope = JSON.stringify([
-    workflowProjectKey, workspace.workspaceGeneration, workspace.activeSessionId,
-    activeHeadlessHistoryId, activeProjectBotOwnerId, activeTerminalGroup?.activeTabId, filesOpen,
-  ])
-  const projectToolsOpen = projectToolsAvailable && !railPage && !gitGraphVisible && projectToolsScope === currentToolsScope
-  const navigateHeadless = useCallback((...args: Parameters<typeof cancelHistoryOpen>) => {
-    setProjectToolsScope(undefined)
-    cancelHistoryOpen(...args)
-  }, [cancelHistoryOpen])
+  const switchingProject = !!pendingHistory && pendingHistory.summary.projectId !== activeProjectId
+  const projectToolsOpen = projectToolsAvailable && !switchingProject && !railPage && !gitGraphVisible && projectToolsScope === workflowProjectKey
   useLayoutEffect(() => {
     if (!projectToolsOpen) setProjectToolsScope(undefined)
   }, [projectToolsOpen])
@@ -1669,7 +1663,11 @@ export default function App() {
         setBrowserGeneration((value) => value + 1)
       }} onOpenDocs={() => openExternal(HARNESS_PROVIDER_DOCS[activeHarness])} onDiagnosticsSummary={() => bridge ? bridge.diagnostics.summary() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onExportDiagnostics={() => bridge ? bridge.diagnostics.export() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} onRevealDiagnostics={() => bridge ? bridge.diagnostics.reveal() : Promise.reject(new Error(t('app.error.diagnosticsDesktopOnly')))} /> : null
 
-  const filesDockMax = Math.max(FILES_DOCK_MIN, window.innerWidth - 44 - (sidebarVisible ? 280 : 0) - 80)
+  const availableWidth = window.innerWidth - 44 - (sidebarVisible ? 280 : 0)
+  const toolsMax = Math.max(260, Math.min(460, availableWidth - 380))
+  const toolsWidth = Math.min(projectToolsWidth, toolsMax)
+  const toolsDockWidth = projectToolsOpen && window.innerWidth > 760 ? toolsWidth : 0
+  const filesDockMax = Math.max(FILES_DOCK_MIN, availableWidth - toolsDockWidth - 80)
   const boundedFilesDockWidth = Math.min(filesDockMax, Math.max(FILES_DOCK_MIN, filesDockWidth))
   const filesTreeMax = Math.max(FILES_TREE_MIN, Math.min(520, window.innerWidth - 480, boundedFilesDockWidth - 108))
   const boundedFilesTreeWidth = Math.min(filesTreeMax, Math.max(FILES_TREE_MIN, filesTreeWidth))
@@ -1883,7 +1881,7 @@ export default function App() {
     </main>
   )
   const workbenchPage = <div className="workbench-page"><Suspense fallback={<LoadingPanel label={view} />}>{page}</Suspense></div>
-  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" style={{ '--files-pane-user-width': `${filesPaneWidth}px`, '--files-pane-min-width': `${filesPaneMin}px` } as CSSProperties} data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
+  return <I18nProvider preference={settingsState.settings.locale}><div className="app-shell" style={{ '--project-tools-width': `${toolsDockWidth}px`, '--files-pane-user-width': `${filesPaneWidth}px`, '--files-pane-min-width': `${filesPaneMin}px` } as CSSProperties} data-platform={platform} data-native-titlebar={codingSelectorAvailable || undefined} data-terminal-visible={terminalVisible || undefined} data-ready={workspaceReady ? 'true' : 'false'}
     onPointerDownCapture={(event) => {
       terminalOwnsKeyboard.current = terminalVisible && event.target instanceof Element && Boolean(event.target.closest('.terminal-surface:not([hidden])'))
     }}
@@ -1919,17 +1917,6 @@ export default function App() {
         if (gitGraphVisible) setGitGraphOpen(false)
         else openChanges()
       }}><GitBranch size={17} /></IconButton>
-      {projectToolsAvailable ? <IconButton
-        id="workbench-project-tools-button"
-        label={t('projectTools.toggle')}
-        aria-expanded={projectToolsOpen}
-        aria-controls="workbench-project-tools"
-        className={projectToolsOpen ? 'is-active' : ''}
-        onClick={() => {
-          setGitGraphOpen(false)
-          setProjectToolsScope(projectToolsOpen ? undefined : currentToolsScope)
-        }}
-      ><Wrench size={17} /></IconButton> : null}
       <DesktopIdeMenu projectRoot={activeProject?.primaryFolder} />
       {dualWorkspaceEnabled ? <LongRunPanel
         placement="rail"
@@ -1941,11 +1928,23 @@ export default function App() {
         modelsByProvider={provider.modelsByProvider}
         providers={provider.catalog?.providers ?? EMPTY_PROVIDERS}
       /> : null}
-      <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(subscriptionsOpen ? null : 'subscriptions') }}><Wallet size={17} /></IconButton>
-      {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-haspopup="dialog" aria-expanded={worktreeTrashOpen} className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(worktreeTrashOpen ? null : 'trash') }}><Trash2 size={17} /></IconButton> : null}
+      {projectToolsAvailable ? <IconButton
+        id="workbench-project-tools-button"
+        label={t('projectTools.toggle')}
+        disabled={switchingProject}
+        aria-expanded={projectToolsOpen}
+        aria-controls="workbench-project-tools"
+        className={projectToolsOpen ? 'is-active' : ''}
+        onClick={() => {
+          setGitGraphOpen(false)
+          setProjectToolsScope(projectToolsOpen ? undefined : workflowProjectKey)
+        }}
+      ><MonitorCloud size={17} /></IconButton> : null}
       <IconButton id="workbench-memory-button" label={t('nav.memory')} className={activeRailView === 'memory' ? 'is-active' : ''} aria-current={activeRailView === 'memory' ? 'page' : undefined}
         onPointerEnter={() => prewarmMemory(activeProjectId)} onFocus={() => prewarmMemory(activeProjectId)}
         onClick={() => setView('memory')}><BookOpen size={17} /></IconButton>
+      <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(subscriptionsOpen ? null : 'subscriptions') }}><Wallet size={17} /></IconButton>
+      {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-haspopup="dialog" aria-expanded={worktreeTrashOpen} className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(worktreeTrashOpen ? null : 'trash') }}><Trash2 size={17} /></IconButton> : null}
       <IconButton id="workbench-usage-button" label={t('usage.title')} className={activeRailView === 'usage' ? 'is-active' : ''} aria-current={activeRailView === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
       <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={activeRailView === 'gateway' ? 'is-active' : ''} aria-current={activeRailView === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
       <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={activeRailView === 'settings' ? 'is-active' : ''} aria-current={activeRailView === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>
@@ -1953,6 +1952,28 @@ export default function App() {
     <div className="workbench-content" inert={railPage !== null || undefined}>
     {autoHidePanels || sidebarVisible ? <div className="auto-hide-panel auto-hide-panel--sidebar" data-collapsed={autoHidePanels && !sidebarVisible ? true : undefined} inert={autoHidePanels && !sidebarVisible ? true : undefined} onPointerEnter={cancelSidebarHide} onPointerLeave={hideSidebarOnExit} onBlur={(event) => handlePanelBlur(event, 'sidebar')}><Sidebar onOpenProjectFolder={codingSelectorAvailable && bridge?.projects.openFolder ? openSidebarProjectFolder : undefined} onWarmProjectHistory={warmProjectHistory} pendingHistoryProjects={pendingHistoryProjects} cliPlugins={registry ? cliPlugins : undefined} onManageCliPlugin={manageCliPlugins} projects={sidebarProjects} sessions={sidebarSessions} terminalSessions={codingSelectorAvailable ? terminalRestoreRows : undefined} pendingTerminalRestores={pendingTerminalRestores} onRestoreTerminal={restoreTerminal} headlessSessions={headlessHistory} trashedWorktrees={trashedWorktrees} runningHeadlessJobs={runningHeadlessJobs} pendingHeadlessSession={currentHistory?.summary} activeHeadlessSessionId={activeHeadlessHistoryId} onOpenHeadlessSession={openHeadlessHistory} activeProjectBotOwnerId={activeProjectBotOwnerId} onOpenProjectBot={dualWorkspaceEnabled ? openProjectBot : undefined} catalogLoading={!initialized} expandedHistoryProjects={bridge ? expandedHistoryProjects : undefined} onToggleSessionHistory={toggleSessionHistory} onCloseProjects={codingSelectorAvailable ? closeSidebarProjects : undefined} clearedAttention={clearedAttention} activeProjectId={activeProjectId} activeSessionId={workspace.activeSessionId} activeView={view} activeHarness={activeHarness} harnesses={meta?.harnesses ?? null} updateState={appUpdates.state} onUpdateAction={appUpdates.act} onSelectHarness={selectHarness} {...sidebarActions} onClose={sidebarPinned ? undefined : sidebarActions.onClose} overlay={!autoHidePanels && layout.compactLayout} platform={platform} /></div> : null}
     {!autoHidePanels && sidebarVisible ? <button type="button" className="panel-scrim panel-scrim--sidebar" aria-label={t('app.closeSidebarAria')} onClick={toggleSidebar} /> : null}
+    {projectToolsOpen && activeProjectId && activeCwd ? (
+      <section id="workbench-project-tools" key={workflowScope.key} className="project-tools-panel" aria-labelledby="workbench-project-tools-button">
+        <header>
+          <MonitorCloud size={16} />
+          <strong>{t('projectTools.title')}</strong>
+          <IconButton label={t('projectTools.close')} onClick={() => setProjectToolsScope(undefined)}><X size={16} /></IconButton>
+        </header>
+        <div className="project-tools-panel__scroll">
+          {bridge?.projectTools ? <ProjectTools api={bridge.projectTools} projectId={activeProjectId} cwd={activeCwd} /> : null}
+          {bridge?.workflows ? <ProjectWorkflows
+            pendingStart={workflowScope.pendingStart}
+            workflows={bridge.workflows}
+            projectId={activeProjectId}
+            cwd={activeCwd}
+            reportError={reportError}
+            onRevealWorkspace={revealInFileManager}
+          /> : null}
+        </div>
+        <footer>{t('projectTools.resizeHint')}</footer>
+        <ResizeHandle orientation="vertical" inverted label={t('projectTools.resize')} value={toolsWidth} min={260} max={toolsMax} defaultValue={320} containerSelector=".app-shell" cssVariable="--project-tools-width" testId="project-tools-resize" onChange={setProjectToolsWidth} />
+      </section>
+    ) : null}
     {filesPaneMounted ? <aside id="inspector-panel-files" className={filesOpen ? 'workbench-files-pane' : undefined} hidden={!filesOpen} aria-labelledby="workbench-files-button">
       <Suspense fallback={<LoadingPanel label="files" />}><FilesPanel project={activeProject} git={git} visible={filesOpen} treeWidth={boundedFilesTreeWidth} treeWidthMax={filesTreeMax} onTreeWidthChange={resizeFilesTree} onPreviewVisibilityChange={setFilePreviewOpen} onReveal={revealInFileManager} previewRequest={filePreviewRequest} /></Suspense>
     </aside> : null}
@@ -1960,19 +1981,6 @@ export default function App() {
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
       <TitleToolbar notice={view === 'session' && dualWorkspaceEnabled ? changesCard : undefined} project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} showInspector={!gitGraphVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} terminalOpen={terminalVisible} onToggleTerminal={toggleTerminal} onCreateTerminal={codingSelectorAvailable ? createTerminal : undefined} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
-        {projectToolsOpen && activeProjectId && activeCwd ? (
-          <div id="workbench-project-tools" key={workflowScope.key}>
-            {bridge?.projectTools ? <ProjectTools api={bridge.projectTools} projectId={activeProjectId} cwd={activeCwd} /> : null}
-            {bridge?.workflows ? <ProjectWorkflows
-              pendingStart={workflowScope.pendingStart}
-              workflows={bridge.workflows}
-              projectId={activeProjectId}
-              cwd={activeCwd}
-              reportError={reportError}
-              onRevealWorkspace={revealInFileManager}
-            /> : null}
-          </div>
-        ) : null}
         <NightTaskList
           tasks={nightTasks}
           onPause={pauseNightTask}
@@ -2042,7 +2050,7 @@ export default function App() {
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   onActiveProjectBotChange={setActiveProjectBotOwnerId}
                   onTrashChange={refreshTrashedWorktrees}
-                  onNavigate={navigateHeadless}
+                  onNavigate={cancelHistoryOpen}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacyUpdatedAt={activeSession?.updatedAt}
                   legacyMessages={workspace.messages}

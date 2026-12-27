@@ -1,5 +1,18 @@
-.project-tools { display: flex; gap: 6px; width: min(calc(100% - 28px), clamp(760px, 56cqi, 980px)); margin: 6px auto 0; }
-.project-tools > button, .project-tools > dialog > header > button { background: var(--surface-raised); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; color: var(--text-secondary); font-size: 12px; }
+.project-tools-panel { position: relative; display: flex; flex-direction: column; flex: 0 0 var(--project-tools-width, 320px); min-width: 0; min-height: 0; background: var(--surface); border-inline: 1px solid var(--border); }
+.project-tools-panel > header { display: flex; align-items: center; gap: 9px; flex: none; height: 52px; padding: 0 13px; border-bottom: 1px solid var(--border-subtle); font-size: 14px; }
+.project-tools-panel > header strong { flex: 1; }
+.project-tools-panel > header > svg, .project-tools > button > svg:first-child { color: var(--accent); }
+.project-tools-panel__scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 12px; }
+.project-tools-panel > footer { padding: 12px; color: var(--text-tertiary); border-top: 1px solid var(--border-subtle); font-size: 12px; }
+.project-tools-panel > .resize-handle { position: absolute; inset: 0 -4px 0 auto; margin: 0; z-index: 31; }
+@media (max-width: 760px) {
+  .project-tools-panel { position: fixed; inset: 0 auto 0 var(--sidebar-rail-width); z-index: 84; width: min(320px, calc(100vw - var(--sidebar-rail-width))); box-shadow: 8px 0 24px rgb(0 0 0 / 32%); }
+  .project-tools-panel > footer, .project-tools-panel > .resize-handle { display: none; }
+}
+.project-tools { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.project-tools > button { display: flex; align-items: center; gap: 9px; background: transparent; padding: 11px 9px; color: var(--text); border-radius: 6px; font-size: 13px; }
+.project-tools > button > svg:last-child { margin-left: auto; color: var(--text-tertiary); }
+.project-tools > dialog > header > button { background: var(--surface-raised); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; color: var(--text-secondary); font-size: 12px; }
 .project-tools > button:hover, .project-tools > dialog > header > button:hover { color: var(--text); background: var(--surface-hover); }
 .project-tools > dialog { margin: auto; width: min(880px, 94vw); max-height: 86vh; overflow: auto; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-raised); color: var(--text); }
 .project-tools > dialog::backdrop { background: rgb(0 0 0 / 38%); }

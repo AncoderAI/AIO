@@ -16,6 +16,8 @@
 .headless-bot-dispatch small { display: block; color: var(--text-secondary); }
 .headless-bot-message.is-user > p { width: fit-content; max-width: min(92%, 680px); margin: 0; padding: 8px 11px; border-radius: 8px; background: var(--surface-hover); white-space: pre-wrap; }
 .headless-bot-message.is-assistant > .prose { color: var(--text); font-family: "OpenAI Sans", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; font-size: 15px; line-height: 1.65; }
+:root[data-theme="dark"] .headless-bot-message.is-assistant > .prose,
+:root[data-theme="dark"] .headless-bot-message.is-user > p { color: var(--text-secondary); }
 .headless-bot-message.is-assistant > .prose strong { font-weight: 600; }
 .headless-message-date { display: block; margin: 3px 0 18px; color: var(--text-tertiary); text-align: center; font-size: 12px; }
 .headless-message-duration { margin: 0 0 10px; color: var(--text-tertiary); font-size: 12px; }

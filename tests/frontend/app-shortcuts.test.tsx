@@ -27,6 +27,19 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const sidebarPinnedKey = 'aio.sidebar-pinned.v1'
 let previousSidebarPreference: string | null
 
+function expectLowerRailOrder(container: HTMLElement, withTrash: boolean) {
+  const expected = [
+    'workbench-memory-button',
+    'workbench-subscriptions-button',
+    ...(withTrash ? ['workbench-worktree-trash-button'] : []),
+    'workbench-usage-button',
+    'workbench-gateway-button',
+    'workbench-settings-button',
+  ]
+  const ids = Array.from(container.querySelectorAll('.sidebar-rail > *'), (item) => item.id)
+  expect(ids.slice(-expected.length)).toEqual(expected)
+}
+
 beforeEach(() => {
   previousSidebarPreference = window.localStorage.getItem(sidebarPinnedKey)
   window.localStorage.setItem(sidebarPinnedKey, 'false')
@@ -110,6 +123,7 @@ describe('app keyboard shortcuts lifecycle', () => {
       expect(container.querySelector('.workbench-content')?.hasAttribute('inert')).toBe(true)
       const rail = container.querySelector<HTMLElement>('.sidebar-rail')
       expect(rail).not.toBeNull()
+      expectLowerRailOrder(container, true)
       expect(rail!.closest('[hidden], [inert], [aria-hidden="true"]')).toBeNull()
       expect(getComputedStyle(rail!).display).not.toBe('none')
       expect(getComputedStyle(rail!).visibility).not.toBe('hidden')
@@ -247,6 +261,7 @@ describe('app keyboard shortcuts lifecycle', () => {
     let root = createRoot(container)
     const trigger = () => container.querySelector<HTMLButtonElement>('[data-testid="sidebar-hover-trigger"]')!
     const verifySidebarOnUtilityPages = async () => {
+      expectLowerRailOrder(container, false)
       const before = trigger().getAttribute('aria-expanded')
       const preference = window.localStorage.getItem(sidebarPinnedKey)
       for (const id of ['workbench-memory-button', 'workbench-usage-button', 'workbench-gateway-button', 'workbench-settings-button']) {

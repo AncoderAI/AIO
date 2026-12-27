@@ -1,3 +1,4 @@
+import { ChevronRight, Monitor, Terminal } from 'lucide-react'
 import { useCallback, useRef, useState } from 'react'
 import type { PrimeWorkApi } from '@/types/api'
 import { AcpPanel } from './AcpPanel'
@@ -23,8 +24,8 @@ export function ProjectTools({ api, projectId, cwd }: Props) {
   }
   return (
     <div className="project-tools">
-      <button type="button" onClick={() => open('acp')}>ACP Agent</button>
-      <button type="button" onClick={() => open('remote')}>远程工作台</button>
+      <button type="button" onClick={() => open('acp')}><Terminal size={16} />ACP Agent<ChevronRight size={14} /></button>
+      <button type="button" onClick={() => open('remote')}><Monitor size={16} />远程工作台<ChevronRight size={14} /></button>
       <dialog ref={dialog} aria-label={tool === 'acp' ? 'ACP Agent' : '远程工作台'} onClose={() => setTool(null)}>
         <header>
           <strong title={cwd}>{cwd}</strong>
