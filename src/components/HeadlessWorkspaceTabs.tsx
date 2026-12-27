@@ -721,7 +721,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       projectId: record.projectId, cwd: record.cwd, branch: record.branch, worktreeId: record.id,
       readOnly: false, archiveOnly: false, resume: undefined,
     })
-    return { mergeHistory: record.mergeHistory }
+    return { mergeHistory: record.mergeHistory, recoveryWarning: record.recoveryWarning }
   }
 
   const restoreWorktreeTab = useCallback((snapshot: AgentWorktreeTrashTab, projectCwd: string) => {

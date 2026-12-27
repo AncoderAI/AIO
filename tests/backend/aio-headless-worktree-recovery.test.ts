@@ -638,10 +638,90 @@ describe('headless worktree process recovery', () => {
         id: tree.id, projectId: tree.projectId, cwd: tree.cwd, status: 'ready',
       })
       expect(await readFile(join(tree.cwd, 'README.md'), 'utf8')).toContain('source')
+      await writeFile(join(tree.cwd, 'in-progress.txt'), 'unfinished')
+      expect(await service.request('projects:recover-session-agent-worktree', owner.id, tree.cwd)).toMatchObject({
+        id: tree.id, projectId: tree.projectId, cwd: tree.cwd, branch: tree.branch,
+      })
+      expect(await readFile(join(tree.cwd, 'in-progress.txt'), 'utf8')).toBe('unfinished')
+      const lost = join(dirname(tree.cwd), 'codex-bot-abcdef12')
+      const fallback = await service.request<AgentWorktreeRecord>('projects:recover-session-agent-worktree', owner.id, lost)
+      expect(fallback.recoveryWarning).toContain(tree.baseCommit.slice(0, 12))
+      expect(fallback.cwd).toBe(lost)
+      expect((await git(lost, 'branch', '--show-current')).stdout.trim()).toBe(fallback.branch)
     } finally {
       await service.close().catch(() => undefined)
     }
   }, 60_000)
+
+  it('preserves interrupted turns on shutdown and only restarts an authorized ordinary checkout', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'aio-interrupted-turns-')))
+    roots.push(root)
+    const source = join(root, 'source')
+    const profile = join(root, 'profile')
+    const cwdLog = join(root, 'cwd.log')
+    const checkpoint = join(profile, 'headless-worktree-recovery-v1.json')
+    const pending = () => new HeadlessWorktreeRecovery(checkpoint).list()
+    await mkdir(source)
+    await git(source, 'init', '-q')
+    await git(source, 'commit', '--allow-empty', '-qm', 'initial')
+    const servicePath = await buildService(root)
+    const runtime = join(dirname(servicePath), 'grok-build-runtime')
+    await mkdir(runtime)
+    await writeFile(join(runtime, 'grok-build-worker.cjs'), fakeGrokWorker)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      env: { ...process.env, AIO_TEST_CWD_FILE: cwdLog, AIO_TEST_GROK_RELEASE_FILE: join(root, 'hold') },
+    }))
+    let service = start()
+    try {
+      await service.request('projects:add-selected', source)
+      const bot = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', source, {
+        kind: 'headless', agent: 'grok-build', role: 'bot',
+      })
+      const ordinary = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', source, {
+        kind: 'headless', agent: 'grok-build',
+      })
+      await service.request('headless:start', {
+        pluginId: 'grok-build', projectId: bot.projectId, cwd: bot.cwd, role: 'bot',
+        botConversationId: 'interrupted-bot', prompt: 'DO NOT REPLAY',
+      })
+      await vi.waitFor(async () => expect(await readFile(cwdLog, 'utf8')).toBe(`${bot.cwd}\n`), { timeout: 10_000 })
+      await service.close()
+      expect(await pending()).toMatchObject([{ worktreeId: bot.id, prompt: 'DO NOT REPLAY' }])
+
+      // A missing Bot checkout must not erase the conversation's interruption guard.
+      await git(source, 'worktree', 'remove', bot.cwd)
+      await new HeadlessWorktreeRecovery(checkpoint).checkpoint(ordinary, {
+        pluginId: 'grok-build', projectId: ordinary.projectId, cwd: ordinary.cwd, prompt: 'RESUME ON ORIGINAL BRANCH',
+      })
+      await git(ordinary.cwd, 'switch', '-c', 'unrelated')
+      service = start()
+      await vi.waitFor(async () => {
+        expect(await pending()).toMatchObject([
+          { worktreeId: bot.id, role: 'bot' },
+          { worktreeId: ordinary.id, lastError: expect.stringContaining('different branch') },
+        ])
+      }, { timeout: 15_000, interval: 100 })
+      expect(await readFile(cwdLog, 'utf8')).toBe(`${bot.cwd}\n`)
+      await expect(service.request('headless:start', {
+        pluginId: 'grok-build', projectId: bot.projectId, cwd: bot.cwd, role: 'bot',
+        botConversationId: 'different-bot', prompt: 'UNRELATED TURN',
+      })).rejects.toThrow('pending background turn')
+      await service.close()
+
+      await git(ordinary.cwd, 'switch', ordinary.branch)
+      service = start()
+      await vi.waitFor(async () => {
+        expect(await readFile(cwdLog, 'utf8')).toBe(`${bot.cwd}\n${ordinary.cwd}\n`)
+      }, { timeout: 15_000, interval: 100 })
+    } finally {
+      await service.close()
+    }
+    expect(await pending()).toMatchObject([
+      { worktreeId: expect.any(String), prompt: 'DO NOT REPLAY' },
+      { worktreeId: expect.any(String), prompt: 'RESUME ON ORIGINAL BRANCH' },
+    ])
+  }, 90_000)
 
   it.each(['codex', 'grok-build'] as const)('recreates a discarded %s worktree in place when its tab resumes', async (agent) => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-worktree-process-'))

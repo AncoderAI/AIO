@@ -983,6 +983,7 @@ it.each(['original', undefined])('recovers a cleaned bot once after retry with r
     expect(recover).toHaveBeenCalledTimes(2)
     expect(run).not.toHaveBeenCalled()
     await act(async () => pending.resolve({
+      recoveryWarning: 'Resumed from main (abc123)',
       mergeHistory: 'ab12345 merged feature',
       id: 'tree', ownerProjectId: 'source', projectId: 'isolated', cwd: removedCwd,
       branch: 'aio/bot', baseCommit: 'base', kind: 'headless', agent: 'omp', role: 'bot', status: 'ready',
@@ -993,6 +994,7 @@ it.each(['original', undefined])('recovers a cleaned bot once after retry with r
       pluginId: 'omp', role: 'bot', projectId: 'isolated', cwd: removedCwd, worktreeId: 'tree',
       botConversationId: 'conversation',
     })
+    expect(page.textContent).toContain('Resumed from main (abc123)')
     expect(run.mock.calls[0][0].prompt).toContain('ab12345 merged feature')
     expect(run.mock.calls[0][0].resume).toBeUndefined()
     expect(run.mock.calls[0][0].prompt).toContain('Saved reply')

@@ -38,6 +38,11 @@ Use headless commands only. Give a concise reason for the choice. Show the
 dispatched features once in the assignment summary, without live counters
 or token data. Verify the receipt and outcome before reporting success.
 
+Keep the managed session checkout on its authorized branch. Leave worktree removal
+and restoration to AIO. If workspace identity or branch authorization fails, stop
+edits and report the mismatch. Do not create a replacement checkout or keep
+editing in an unauthorized directory.
+
 ## Control command
 
 The environment variables `AIO_BOT_NODE` and `AIO_BOT_CLI` point to AIO's bundled Node runtime and control script. Use named headless tasks for coding, review, and verification with OMP, Claude Code, Codex, Grok Build, or PI. The primary Bot chooses the Agent and model automatically using the user's instructions and the available catalog.

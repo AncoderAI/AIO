@@ -303,7 +303,7 @@ export class HeadlessService {
     return lease ? lease.runYielded(task, signal) : task()
   }
 
-  async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal): Promise<HeadlessJob> {
+  async start(raw: unknown, ownerProjectId?: string, signal?: AbortSignal, recoveryWarning?: string): Promise<HeadlessJob> {
     throwIfAborted(signal)
     const options = startOptions(raw)
     if (options.role === 'bot' && !options.resume) options.model ??= defaultBotModel(options.pluginId)
@@ -340,7 +340,7 @@ export class HeadlessService {
         if (requestedResumeKey && this.activeResumes.has(requestedResumeKey)) {
           throw new Error('This headless session is already running')
         }
-        return await this.startReserved(options, ownerProjectId, capacityLease, signal)
+        return await this.startReserved(options, ownerProjectId, capacityLease, signal, recoveryWarning)
       } catch (error) {
         capacityLease.release()
         throw error
@@ -356,6 +356,7 @@ export class HeadlessService {
     ownerProjectId: string | undefined,
     capacityLease: CapacityLease,
     signal?: AbortSignal,
+    recoveryWarning?: string,
   ): Promise<HeadlessJob> {
     throwIfAborted(signal)
     const [executable, cwd] = await Promise.all([
@@ -432,6 +433,7 @@ export class HeadlessService {
     const predictionId = prompt === original ? undefined : options.predictionId
     const output = new LiveText()
     job = {
+      ...(recoveryWarning ? { recoveryWarning } : {}),
       ...(predictionId ? { predictionId } : {}),
       id: randomUUID(), pluginId: options.pluginId, projectId: options.projectId, cwd,
       ...(ownerProjectId ? { ownerProjectId } : {}),

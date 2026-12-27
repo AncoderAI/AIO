@@ -145,6 +145,7 @@ interface BotHandoffRequest {
 const CODEX_QUOTA_EXHAUSTED = /(?:usage[ _-]limit|quota)(?:[ _-]| has been )(?:reached|exceeded|exhausted)|(?:hit|reached|exceeded|exhausted)[^\n]{0,40}(?:usage limit|quota)|insufficient[_ -]quota|(?:run out of|out of) credits|(?:额度|配额)已?(?:用完|耗尽)/i
 
 interface HeadlessBotScope {
+  recoveryWarning?: string
   draft: string
   selectedSkills?: SkillRecord[]
   images?: DraftImage[]
@@ -467,7 +468,7 @@ function usePredictionHistoryScope(base: string, session?: HeadlessSession, resu
 export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId?: string
   readOnly?: boolean
-  onRecoverWorktree?(): Promise<false | { mergeHistory?: string }>
+  onRecoverWorktree?(): Promise<false | { mergeHistory?: string; recoveryWarning?: string }>
   preparing?: boolean
   preparationError?: string
   projectId?: string
@@ -555,7 +556,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     : scopeKey(projectId, cwd, choice, role))
   const [editing, setEditing] = useState<{ key: string; index: number; text: string }>()
   const [actionError, setActionError] = useState<{ key: string; message: string }>()
-  const recoveredHistory = useRef<{ mergeHistory?: string } | undefined>(undefined)
+  const recoveredHistory = useRef<{ mergeHistory?: string; recoveryWarning?: string } | undefined>(undefined)
   const recoveryPending = useRef(false)
   const [recovering, setRecovering] = useState(false)
   const [hostReconciledKey, setHostReconciledKey] = useState<string>()
@@ -1502,6 +1503,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       ...(fromDraft ? { draft: '', selectedSkills: undefined, images: undefined, queuePaused: false } : {}),
       queued: current.queued?.filter(({ id }) => id !== message.id),
       pendingDelivery: delivery,
+      recoveryWarning: recovery?.recoveryWarning,
       job: undefined,
       modelRoute: undefined,
       processing: true,
@@ -1540,6 +1542,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         patch(key, (current) => ({
           ...current,
           job,
+          recoveryWarning: job.recoveryWarning ?? current.recoveryWarning,
           resume: job.resume ?? current.resume,
           botConversationId: job.botConversationId ?? current.botConversationId,
           messages: updateAssistant(current.messages, job),
@@ -1648,6 +1651,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         void task.cancel().then(pendingCancel.resolve, () => pendingCancel.resolve(false)).finally(() => pendingCancels.current.delete(key))
       }
       const final = await task.result
+      if (final.recoveryWarning) patch(key, current => ({ ...current, recoveryWarning: final.recoveryWarning }))
       hiddenQueries.get(projectId)?.settled.add(final.id)
       const succeeded = final.status === 'completed' || final.status === 'idle'
       const retry = final.status === 'failed' ? quotaRetry(final.error ?? '') : undefined
@@ -2368,6 +2372,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {t('headlessBot.readOnlyWorktreeHistory')}
       {scope?.error && <p className="headless-bot-workspace__error" role="alert">{scope.error}</p>}
     </div> : <form className="headless-bot-workspace__composer" onSubmit={submit}>
+      {scope?.recoveryWarning && <p className="headless-bot-workspace__hint" role="status">{scope.recoveryWarning}</p>}
       {onRecoverWorktree && <p className="headless-bot-workspace__hint" role="status">
         {t(recovering ? 'headlessBot.recoveringWorktree' : 'headlessBot.recoverOnSend')}
       </p>}
