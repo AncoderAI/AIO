@@ -47,6 +47,17 @@ export async function detectPi(): Promise<string | undefined> {
 }
 
 export const piAdapter: CodingCliAdapter = {
+  native: {
+    guide: 'Use /pi think high <work> for complex reasoning. Existing /pi operations: get_session_stats, get_commands, get_tree, get_fork_messages, get_entries [sinceEntryId], get_last_assistant_text, get_available_thinking_levels, get_available_models, compact [instructions], set_session_name <name>.',
+    queries: ['get_session_stats', 'get_commands', 'get_tree', 'get_last_assistant_text', 'get_available_thinking_levels', 'get_available_models'],
+    describe(command) {
+      const think = /^think\s+(off|minimal|low|medium|high|xhigh|max)\s/.exec(command)
+      if (think) return [`Thinking · ${think[1]}`]
+      const [name] = command.split(/\s/, 1)
+      return this.queries.includes(name) || ['get_entries', 'get_fork_messages', 'compact', 'set_session_name'].includes(name) ? [name] : []
+    },
+    run: runPi,
+  },
   id: 'pi', label: 'PI', headless: { transport: 'pi-rpc' },
   executable: { configurable: false, preferCached: true },
   sessionDirectoryRequired: true, supportsInitialPrompt: false,
@@ -62,8 +73,53 @@ export const piAdapter: CodingCliAdapter = {
   workerArgs: () => [],
 }
 
-export async function runPi(turn: CodingTurn): Promise<CodingReceipt> {
+const sessionCommands = new Set([
+  'get_session_stats', 'get_commands', 'get_tree', 'get_fork_messages',
+  'get_last_assistant_text', 'get_available_thinking_levels', 'get_available_models', 'compact',
+])
+
+function modelIds(data: unknown) {
+  const models = isRecord(data) && Array.isArray(data.models) ? data.models : []
+  return models.flatMap((model) => {
+    if (!isRecord(model) || typeof model.provider !== 'string' || typeof model.id !== 'string'
+      || !/^[\w.-]+$/.test(model.provider) || !/^[\w./:+-]+$/.test(model.id) || model.id.includes('://')) return []
+    return [`${model.provider}/${model.id}`]
+  })
+}
+
+function sessionMetadata(data: unknown, key: 'tree' | 'entries') {
+  if (!isRecord(data) || !Array.isArray(data[key])) throw new Error('Invalid PI session metadata')
+  const pending = [...data[key]].reverse()
+  const entries = []
+  while (pending.length) {
+    const item = pending.pop()
+    if (!isRecord(item)) throw new Error('Invalid PI session entry')
+    const entry = key === 'tree' ? item.entry : item
+    if (!isRecord(entry) || typeof entry.id !== 'string') throw new Error('Invalid PI session entry')
+    entries.push({
+      id: entry.id, parentId: typeof entry.parentId === 'string' ? entry.parentId : null,
+      type: typeof entry.type === 'string' ? entry.type : undefined,
+      timestamp: typeof entry.timestamp === 'string' ? entry.timestamp : undefined,
+    })
+    if (key === 'tree' && Array.isArray(item.children)) {
+      for (let i = item.children.length - 1; i >= 0; i--) pending.push(item.children[i])
+    }
+  }
+  return { [key]: entries, leafId: typeof data.leafId === 'string' ? data.leafId : null }
+}
+
+export async function runPi(turn: CodingTurn, command?: string, decorate?: (prompt: string) => string): Promise<CodingReceipt> {
   turn.signal.throwIfAborted()
+  const input = command?.trim() ?? ''
+  const think = /^think\s+(off|minimal|low|medium|high|xhigh|max)\s+([\s\S]+)$/.exec(input)
+  const compact = /^compact(?:\s+([\s\S]+))?$/.exec(input)
+  const rename = /^set_session_name[ \t]+([^\r\n]+)$/.exec(input)
+  const entries = /^get_entries(?:\s+([\w-]+))?$/.exec(input)
+  const operation = rename ? 'set_session_name' : entries ? 'get_entries' : compact ? 'compact' : input
+  if (command !== undefined && !think && (!turn.nativeId || (!rename && !entries && !sessionCommands.has(operation)))) {
+    throw new Error(`Use /pi with an existing session and one of: ${[...sessionCommands, 'set_session_name <name>', 'get_entries [sinceEntryId]', 'think <level> <prompt>'].join(', ')}`)
+  }
+  const prompt = think ? decorate?.(think[2]) ?? think[2] : turn.prompt
   const args = ['--mode', 'rpc']
   if (turn.nativeId) args.push('--session', turn.nativeId)
   if (turn.model) args.push('--model', turn.model)
@@ -78,6 +134,7 @@ export async function runPi(turn: CodingTurn): Promise<CodingReceipt> {
 
   return new Promise((resolve, reject) => {
     let nativeId = ''
+    let expected = 'state'
     let text = ''
     let finalText = ''
     let runError: string | undefined
@@ -101,6 +158,11 @@ export async function runPi(turn: CodingTurn): Promise<CodingReceipt> {
       child.stdin.write(JSON.stringify({ id, type, ...payload }) + '\n')
     }
 
+    function sendPrompt() {
+      expected = 'prompt'
+      send('prompt', 'prompt', { message: prompt, images: turn.images?.map((image) => ({ ...image, type: 'image' })) })
+    }
+
     function abort() {
       if (outcome) return
       clearTimeout(timeout)
@@ -116,9 +178,18 @@ export async function runPi(turn: CodingTurn): Promise<CodingReceipt> {
         return
       }
       if (record.type === 'response') {
-        if (record.id !== 'state' && record.id !== 'prompt') return
+        if (record.id !== expected) return
         if (record.success !== true) {
           finish(new Error(typeof record.error === 'string' ? record.error : 'PI rejected an RPC command'))
+          return
+        }
+        if (record.id === 'thinking') return sendPrompt()
+        if (record.id === 'operation') {
+          const data = operation === 'get_tree' ? sessionMetadata(record.data, 'tree')
+            : operation === 'get_entries' ? sessionMetadata(record.data, 'entries')
+            : operation === 'get_available_models' ? { models: modelIds(record.data) } : record.data ?? null
+          finalText = JSON.stringify(data)
+          finish()
           return
         }
         if (record.id === 'prompt') {
@@ -133,14 +204,22 @@ export async function runPi(turn: CodingTurn): Promise<CodingReceipt> {
         nativeId = record.data.sessionId
         clearTimeout(timeout)
         timeout = setTimeout(() => finish(new Error('PI run timed out')), TURN_TIMEOUT)
-        send('prompt', 'prompt', { message: turn.prompt, images: turn.images?.map((image) => ({ ...image, type: 'image' })) })
-      } else if (record.type === 'message_update' && isRecord(record.assistantMessageEvent)) {
+        if (think) {
+          expected = 'thinking'
+          send(expected, 'set_thinking_level', { level: think[1] })
+        } else if (operation) {
+          expected = 'operation'
+          send(expected, operation, rename ? { name: rename[1] }
+            : entries?.[1] ? { since: entries[1] }
+            : compact?.[1] ? { customInstructions: compact[1] } : {})
+        } else sendPrompt()
+      } else if (expected === 'prompt' && record.type === 'message_update' && isRecord(record.assistantMessageEvent)) {
         const event = record.assistantMessageEvent
         if (event.type === 'text_delta' && typeof event.delta === 'string') {
           turn.onDelta(event.delta)
           text += event.delta
         }
-      } else if (record.type === 'message_end' && isRecord(record.message) && record.message.role === 'assistant') {
+      } else if (expected === 'prompt' && record.type === 'message_end' && isRecord(record.message) && record.message.role === 'assistant') {
         const message = record.message
         runError = message.stopReason === 'error' || message.stopReason === 'aborted'
           ? typeof message.errorMessage === 'string' ? message.errorMessage : 'PI could not complete the turn'
@@ -148,7 +227,7 @@ export async function runPi(turn: CodingTurn): Promise<CodingReceipt> {
         finalText = Array.isArray(message.content) ? message.content
           .filter((part) => isRecord(part) && part.type === 'text' && typeof part.text === 'string')
           .map((part) => part.text).join('') : ''
-      } else if (record.type === 'agent_settled' && nativeId) {
+      } else if (record.type === 'agent_settled' && expected === 'prompt') {
         // Pi creates the session file lazily on the first assistant message.
         if (text || finalText) turn.onNativeSession?.(nativeId)
         finish(runError || record.aborted ? new Error(runError ?? 'PI run aborted') : undefined)
@@ -180,7 +259,8 @@ export async function runPi(turn: CodingTurn): Promise<CodingReceipt> {
       const result = outcome
       finish()
       clearTimeout(killTimer)
-      if (!result || result.error) reject(result?.error ?? new Error(stderr.trim() || `PI exited before completing the request (${code})`))
+      if ((!result || result.error) && operation === 'get_available_models' && !turn.signal.aborted) reject(new Error('PI could not list models'))
+      else if (!result || result.error) reject(result?.error ?? new Error(stderr.trim() || `PI exited before completing the request (${code})`))
       else resolve({ nativeId, text: text || finalText, finalText })
     })
     turn.signal.addEventListener('abort', abort, { once: true })

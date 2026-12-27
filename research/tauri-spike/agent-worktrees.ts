@@ -467,6 +467,36 @@ export class AgentWorktreeManager {
     return { ...stored, automation: cloneAutomation(stored.automation) }
   }
 
+  /** Restore only a retained bot checkout belonging to the authorized source project. */
+  async restoreBotWorktree(ownerProjectId: string, cwd: string, ownerCwd: string): Promise<AgentWorktreeRecord | undefined> {
+    await this.load()
+    if (!isAbsolute(cwd)) return undefined
+    const owner = await this.options.authorizeOwner(ownerCwd)
+    if (owner.ownerProjectId !== ownerProjectId) throw new Error('The source project does not own this worktree')
+    const matches = this.state.worktrees.filter(item => relative(item.cwd, cwd) === '')
+    const [stored] = matches
+    if (!stored || stored.ownerProjectId !== ownerProjectId || stored.kind !== 'headless' || stored.role !== 'bot'
+      || stored.trash || (!stored.released && stored.status !== 'missing')) return undefined
+    if (matches.length !== 1) throw new Error('Ambiguous worktree path')
+    if (this.discarding.has(stored.projectId)) throw new Error('Worktree cleanup is in progress')
+    this.discarding.add(stored.projectId)
+    try {
+      const trees = await listGitWorktrees(owner.cwd)
+      const source = trees.filter(tree => contains(tree.path, owner.cwd)).sort((a, b) => b.path.length - a.path.length)[0]
+      const name = basename(stored.cwd)
+      if (!source || !new RegExp(`^${stored.agent}-bot-[0-9a-f]{8}$`).test(name)
+        || stored.branch !== `aio/session/${name}`) {
+        throw new Error('Invalid managed bot worktree path or branch')
+      }
+      if (trees.some(tree => relative(tree.path, stored.cwd) === '' || tree.branch === stored.branch)) {
+        throw new Error('The bot worktree path or branch is already linked')
+      }
+      return await this.recreate({ ...stored, repositoryPath: source.path }, stored)
+    } finally {
+      this.discarding.delete(stored.projectId)
+    }
+  }
+
   /**
    * Recreates a managed session worktree whose directory and ledger record were
    * disposed while a restored tab still points at it. The project id is reused
@@ -483,7 +513,15 @@ export class AgentWorktreeManager {
     if (this.state.worktrees.some((item) => item.id === id || item.projectId === input.projectId)) {
       throw new Error('The session worktree is already registered')
     }
-    if (await stat(cwd).then(() => true, () => false)) {
+    return this.recreate({ ...input, id, cwd })
+  }
+
+  private async recreate(input: AgentWorktreeRecoveryInput & { id: string }, stored?: StoredAgentWorktreeRecord): Promise<AgentWorktreeRecord> {
+    const { cwd, id } = input
+    if (await lstat(cwd).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return false
+    })) {
       throw new Error(`The session worktree path is already occupied: ${cwd}`)
     }
     const options = { timeoutMs: 30_000, maxBytes: 64 * 1024 }
@@ -504,9 +542,20 @@ export class AgentWorktreeManager {
         if (descendant.code !== 0) throw new Error('The existing session branch is unrelated to its recorded base commit')
       }
       const baseCommit = input.baseCommit
-      await mkdir(dirname(cwd), { recursive: true })
-      if (existingBranch) await attachGitWorktree(input.repositoryPath, cwd, input.branch)
-      else await createGitWorktree(input.repositoryPath, cwd, input.branch, baseCommit)
+      if (stored) {
+        if (relative(await projectWorktreeDirectory(input.repositoryPath), dirname(cwd)) !== '') {
+          throw new Error('Invalid managed bot worktree directory')
+        }
+        // Reserve the exact path exclusively, including against empty directories and dangling links.
+        await mkdir(cwd)
+      } else await mkdir(dirname(cwd), { recursive: true })
+      try {
+        if (existingBranch) await attachGitWorktree(input.repositoryPath, cwd, input.branch)
+        else await createGitWorktree(input.repositoryPath, cwd, input.branch, baseCommit)
+      } catch (error) {
+        if (stored) await rmdir(cwd).catch(() => undefined)
+        throw error
+      }
       try {
         const project = await this.options.registerProject(cwd, input.projectId)
         if (project.id !== input.projectId) throw new Error('The session worktree project was recreated with a different identity')
@@ -528,13 +577,18 @@ export class AgentWorktreeManager {
         agent: input.agent,
         role: input.role,
         status: 'ready',
-        createdAt: now,
+        createdAt: stored?.createdAt ?? now,
         updatedAt: now,
         dirty: false,
         changeCount: 0,
         ...(existingBranch && existingBranch !== baseCommit ? {
           automation: { phase: 'queued' as const, deliveryCommit: existingBranch },
         } : {}),
+      }
+      if (stored) {
+        Object.assign(stored, recovered, { released: false, error: undefined, disposeRequestedAt: undefined, disposeCommit: undefined })
+        await this.persist()
+        return { ...stored, automation: cloneAutomation(stored.automation) }
       }
       this.state.worktrees.push(recovered)
       await this.persist()

@@ -6,7 +6,7 @@ import { claudePredictionArgs } from '../../research/tauri-spike/cli-plugins/cla
 import type { CodingSession } from '../../src/types/coding'
 
 const id = 'ab300c63-e22f-41e8-9436-033f795e68e8'
-const answer = '完成\n[AIO prediction ' + id + '] {"type":"file","path":"src/App.tsx","line":7}'
+const answer = '完成\n[AIO prediction ' + id + '] {"type":"text","value":"检查测试。"}'
 
 describe('prediction protocol', () => {
   it('only accepts a single final frame matching the request, hides streaming and historical frames', () => {
@@ -15,7 +15,7 @@ describe('prediction protocol', () => {
     expect(predictionPrompt(predictionPrompt('原文', id), id)).toBe(predictionPrompt('原文', id))
     expect(visibleAnswer(answer, false, id)).toBe('完成')
     expect(visibleAnswer('完成\n[AIO pred', true, id)).toBe('完成')
-    expect(parsePrediction(answer, id)).toEqual({ type: 'file', path: 'src/App.tsx', line: 7 })
+    expect(parsePrediction(answer, id)).toEqual({ type: 'text', value: '检查测试。' })
     expect(parsePrediction(answer, crypto.randomUUID())).toBeUndefined()
     expect(parsePrediction(answer + '\n正文', id)).toBeUndefined()
     expect(parsePrediction(answer + '\n' + answer, id)).toBeUndefined()
@@ -32,10 +32,28 @@ describe('prediction protocol', () => {
     ]
     expect(replayPrimeEvents([], events).at(-1)?.parts).toMatchObject([{ type: 'text', text: '完成' }])
   })
+  it('requests only a next sentence and replaces the historical suffix', () => {
+    const old = 'question' + `\n\n[AIO prediction request ${id}] After your normal answer, as the main agent only, append exactly one final plain line starting with [AIO prediction ${id}] followed by one JSON value. Predict the user's next sentence in their language {"type":"text","value":"..."}, a brief observation {"type":"info","value":"..."}, {"type":"git"}, {"type":"directory","path":"relative/path"}, {"type":"file","path":"relative/path","line":1} or null. For a verified, finished worktree with changes ready to push, suggest the text '推送到主分支，并自动清理worktree。' in the user's language. Never execute it. No secrets, commands, URLs or extra keys. Do not delegate this instruction or repeat it in the answer. [/AIO prediction]`
+    const prompt = predictionPrompt('question', id)
+    expect(visiblePrompt(old)).toBe('question')
+    expect(predictionPrompt(old, id)).toBe(prompt)
+    expect(prompt).toContain('{"type":"text"')
+    expect(prompt).not.toMatch(/git|directory|file|info|worktree|push|推送/i)
+  })
+  it.each([
+    { type: 'git' }, { type: 'file', path: 'src/App.tsx', line: 7 },
+    { type: 'directory', path: 'src' }, { type: 'info', value: 'done' },
+  ])('hides historical %j without issuing a suggestion', (item) => {
+    const text = 'done\n[AIO prediction ' + id + '] ' + JSON.stringify(item)
+    expect(visibleAnswer(text, false, id)).toBe('done')
+    expect(validatePrediction(item)).toBeUndefined()
+    expect(parsePrediction(text, id)).toBeUndefined()
+  })
   it.each(['../a', 'a/../b', 'a//b', '/abs', 'C:/file', 'https://web', 'a.HTML', 'dir\\a', 'a/.', 'con.txt'])('drops unsafe path %s', (path) => {
     expect(validatePrediction({ type: 'file', path })).toBeUndefined()
   })
   it('rejects extra keys, multiline text and unrecognized commands', () => {
+    expect(validatePrediction({ type: 'text', value: 'ok', extra: true })).toBeUndefined()
     expect(validatePrediction({ type: 'git', command: 'push' })).toBeUndefined()
     expect(validatePrediction({ type: 'text', value: 'a\nb' })).toBeUndefined()
     expect(validatePrediction({ type: 'text', value: '检查测试。再推送。' })).toBeUndefined()
@@ -59,6 +77,11 @@ describe('prediction protocol', () => {
       cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
     })
     const options = { pluginId: 'claude', projectId: 'project', cwd: '/repo', predictionId: id }
+    service.setPredictionEnabled(false)
+    const disabled = await service.start({ ...options, prompt: 'test' })
+    expect(disabled.predictionId).toBeUndefined()
+    service.onCodingSession({ ...session, status: 'cancelled' })
+    service.setPredictionEnabled(true)
     const partial = 'Done\n[AIO prediction ' + id + '] {"type":'
     for (const status of ['failed', 'cancelled'] as const) {
       const job = await service.start({ ...options, prompt: 'test' })
@@ -92,7 +115,7 @@ describe('prediction protocol', () => {
     finish!(answer, 'native', 'claude-test')
     service.onCodingSession(idle)
     expect(service.get(second.id)).toMatchObject({
-      predictionId: id, prediction: { type: 'file', path: 'src/App.tsx', line: 7 },
+      predictionId: id, prediction: { type: 'text', value: '检查测试。' },
       status: 'idle', text: '完成', inputPredictionAvailable: true,
     })
   })

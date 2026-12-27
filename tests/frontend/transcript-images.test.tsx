@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -35,6 +36,20 @@ function openLightbox(): HTMLElement {
 }
 
 describe('transcript image lightbox', () => {
+  it('shows the complete expanded image without clipping its corners', () => {
+    const style = document.createElement('style')
+    style.textContent = readFileSync('src/styles/transcript.css', 'utf8')
+    document.head.append(style)
+    try {
+      const image = openLightbox().querySelector('img')!
+      const css = getComputedStyle(image)
+      expect(css.objectFit).toBe('contain')
+      expect(css.borderRadius || '0px').toBe('0px')
+    } finally {
+      style.remove()
+    }
+  })
+
   it('opens the original image in an accessible modal and keeps clicks on the image open', () => {
     const dialog = openLightbox()
     const expanded = dialog.querySelector('.image-lightbox__image') as HTMLImageElement

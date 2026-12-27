@@ -255,7 +255,10 @@ async function findSessionFile(root: string): Promise<string | undefined> {
 
 async function waitForSessionFile(root: string): Promise<string> {
   let found: string | undefined
-  await waitFor(async () => Boolean(found = await findSessionFile(root)), 10_000, () => 'OMP TUI created no session file')
+  await waitFor(async () => {
+    found = await findSessionFile(root)
+    return Boolean(found)
+  }, 10_000, () => 'OMP TUI created no session file')
   return found!
 }
 

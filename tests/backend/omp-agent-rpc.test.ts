@@ -82,6 +82,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     } })
   } else if (command.type === 'get_session_stats') {
     send({ id: command.id, type: 'response', command: 'get_session_stats', success: true, data: { contextUsage: { tokens: 12000, contextWindow: 200000, percent: 6 } } })
+  } else if (['get_available_commands', 'get_subagents', 'goal', 'cancel_subagent', 'steer_subagent',
+    'get_available_models', 'get_available_thinking_levels', 'compact'].includes(command.type)) {
+    send({ id: command.id, type: 'response', command: command.type, success: true, data: command })
   } else if (command.type === 'get_last_assistant_text') {
     send({ id: command.id, type: 'response', command: 'get_last_assistant_text', success: true, data: { text: ${JSON.stringify(options.lastAssistantText ?? 'fixture answer')} } })
   } else if (command.type === 'branch' || command.type === 'get_branch_messages') {
@@ -363,6 +366,37 @@ describe('OMP RPC handshake', () => {
     await waitUntil(() => events.some((event) => event.type === 'fake_argv'))
     const argv = (events.find((event) => event.type === 'fake_argv') as { argv: string[] }).argv
     expect(argv).not.toContain('--approval-mode')
+  })
+
+  it('restricts native operations to the matching unattended session and sends only allowlisted fields', async () => {
+    const fake = fakeOmpAgent({ promptScript: `streaming = true; send({ type: 'agent_start' })` })
+    const manager = ompManager(fake.executable)
+    const sessionPath = join(fake.cwd, 'session.jsonl')
+    writeFileSync(sessionPath, '')
+    const { runtimeId } = await manager.startUnattended({ cwd: fake.cwd, sessionPath }, 'write', { promptOnly: true })
+    for (const [input, data] of [
+      ['get_available_commands', { type: 'get_available_commands' }],
+      ['get_available_models', { type: 'get_available_models' }],
+      ['get_available_thinking_levels', { type: 'get_available_thinking_levels' }],
+      ['get_last_assistant_text', { text: 'fixture answer' }],
+      ['compact', { type: 'compact' }],
+      ['get_subagents', { type: 'get_subagents' }],
+      ['goal pause', { type: 'goal', op: 'pause' }],
+      ['goal drop', { type: 'goal', op: 'drop' }],
+      ['cancel_subagent a-1', { type: 'cancel_subagent', subagentId: 'a-1' }],
+      ['steer_subagent a-1 check it', { type: 'steer_subagent', subagentId: 'a-1', message: 'check it' }],
+    ] as const) {
+      await expect(manager.ompOperation(runtimeId, sessionPath, input)).resolves.toMatchObject({ success: true, data })
+    }
+    await expect(manager.command(runtimeId, { type: 'goal', op: 'drop' })).rejects.toThrow()
+    await expect(manager.ompOperation(runtimeId, sessionPath, 'bash')).rejects.toThrow('Unsupported')
+    await expect(manager.ompOperation(runtimeId, fake.cwd, 'goal drop')).rejects.toThrow('unattended')
+    await manager.command(runtimeId, { type: 'prompt', message: 'fixture' })
+    await waitUntil(() => manager.list()[0]?.isStreaming === true)
+    await expect(manager.ompOperation(runtimeId, sessionPath, 'compact')).rejects.toThrow('idle')
+    await manager.stop(runtimeId)
+    const interactive = await manager.start({ cwd: fake.cwd, sessionPath })
+    await expect(manager.ompOperation(interactive.runtimeId, sessionPath, 'goal drop')).rejects.toThrow('unattended')
   })
 
   it('passes long-run extras through startUnattended without exposing them on start()', async () => {

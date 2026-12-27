@@ -463,4 +463,3 @@ it('resolves host identity before claiming a lease and keeps an unknown host fen
     })
   } finally { lookup.mockRestore() }
 })
-

@@ -673,7 +673,7 @@ export class GitService {
     if (!/^[0-9a-f]{40,64}$/i.test(commitHash)) throw new Error('Git commit details returned an invalid record')
     const parents = fields[1] ? fields[1].split(' ') : []
     if (parents.some((parent) => !/^[0-9a-f]{40,64}$/i.test(parent))) throw new Error('Git commit details returned invalid parent ids')
-    const changedArgs = ['diff-tree', '--no-commit-id', '--name-status', '-r', '-z', '-M', '--no-ext-diff', '--no-textconv']
+    const changedArgs = ['diff-tree', '--no-commit-id', '--name-status', '-r', '-z', '-M', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none']
     if (parents[0]) changedArgs.push(parents[0], commitHash)
     else changedArgs.push('--root', commitHash)
     const changed = await runGit(cwd, changedArgs, { timeoutMs: 15_000, maxBytes: GIT_STATUS_OUTPUT_LIMIT }, overrides)
@@ -693,7 +693,7 @@ export class GitService {
     const target = GitService.requireCommitish(targetValue, 'target commit')
     const { cwd, overrides } = await this.withRepositoryGuards(cwdValue)
     const result = await runGit(cwd, ['diff-tree', '--no-commit-id', '--name-status', '-r', '-z', '-M',
-      '--no-ext-diff', '--no-textconv', `${base}^{commit}`, `${target}^{commit}`],
+      '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', `${base}^{commit}`, `${target}^{commit}`],
     { timeoutMs: 15_000, maxBytes: GIT_STATUS_OUTPUT_LIMIT }, overrides)
     requireProcessSuccess('Git commit comparison', result)
     return parseCommitFiles(result.stdout)
@@ -712,7 +712,7 @@ export class GitService {
     // Both endpoints are Git objects, so no worktree file or clean/smudge filter is read.
     const { cwd, overrides } = await this.withRepositoryGuards(cwdValue)
     return this.readDiff(cwd, ['diff-tree', '--no-commit-id', '-r', '-p', '-M', '--no-ext-diff',
-      '--no-textconv', '--no-color', '--submodule=short', ...revisions, '--', ...paths], overrides, path, false)
+      '--no-textconv', '--no-color', '--ignore-submodules=none', '--submodule=short', ...revisions, '--', ...paths], overrides, path, false)
   }
 
   private static requireCommitish(value: unknown, label: string): string {

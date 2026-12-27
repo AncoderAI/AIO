@@ -38,6 +38,7 @@ Legacy commands (Bot required except agent-* and task-list/start/continue/wait):
   agent-list [--json]
   agent-models <omp|claude|codex|grok-build|pi> [--json]
   task-plan --stdin [--json]
+  task-team --stdin [--json]
   task-list [--json]
   task-wait <task> [--timeout-ms <milliseconds>] [--json]
   task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]

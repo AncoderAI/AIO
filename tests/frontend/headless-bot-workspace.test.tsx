@@ -58,12 +58,12 @@ describe('HeadlessBotWorkspace', () => {
   })
 
   const render = async (
-    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true, skills?: SkillRecord[],
+    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true, skills?: SkillRecord[], readOnly = false, needsValidation = false,
   ) => {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
-          visible={visible}
+          visible={visible} readOnly={readOnly} needsValidation={needsValidation}
           skills={skills}
           initialSession={initialSession}
           botConversationId={role === 'bot' ? conversationId : undefined} botPicker={<span>Picker</span>} />
@@ -605,7 +605,108 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="status"]')).toBeNull()
   })
 
-  it('adopts a running host turn and sends the queued input when it ends', async () => {
+  it.each([
+    { settled: false, saved: '' },
+    { settled: false, saved: 'live reply' },
+    { settled: true, saved: 'live reply' },
+  ])('merges delayed Bot history after adoption (settled=$settled, saved=$saved)', async ({ settled, saved }) => {
+    const job: HeadlessJob = {
+      id: 'adopted', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'live reply', resume: 'resume-1',
+    }
+    let emit!: (job: HeadlessJob) => void
+    Object.assign(window.prime!.headless!, {
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    getJob.mockResolvedValue(job)
+    await render()
+    await act(async () => emit(job))
+    expect(container.textContent).toContain('live reply')
+    if (settled) await act(async () => emit({ ...job, status: 'idle' }))
+    const session: HeadlessSession = {
+      id: 'delayed', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'Delayed',
+      botConversationId: 'conversation-1', resume: 'resume-1', updatedAt: '2026-12-08T00:00:00Z',
+      messages: [{ role: 'user', text: 'earlier request' }],
+    }
+    if (saved) session.messages.push({ role: 'assistant', text: saved, headlessJobId: job.id })
+    for (const mismatch of [{ botConversationId: 'other' }, { cwd: '/other' }, { projectId: 'other' }, { pluginId: 'omp' as const }]) {
+      await render('project-a', '/repo', 'conversation-1', { ...session, ...mismatch })
+      expect(container.textContent).not.toContain('earlier request')
+    }
+    await render('project-a', '/repo', 'conversation-1', session)
+    expect(container.textContent).toMatch(/earlier request.*live reply/s)
+    expect(container.textContent?.match(/live reply/g)).toHaveLength(1)
+    if (!settled) {
+      await act(async () => emit({ ...job, status: 'idle', text: 'final reply' }))
+      expect(container.textContent).toMatch(/earlier request.*final reply/s)
+      expect(container.textContent).not.toContain('live reply')
+    }
+  })
+
+  it.each([
+    { historyFirst: true, saved: 'live reply', followUp: false },
+    { historyFirst: true, saved: 'live', followUp: false },
+    { historyFirst: false, saved: 'live', followUp: false },
+    { historyFirst: false, saved: '', followUp: true },
+    { historyFirst: false, saved: 'live', followUp: true },
+  ])('reconciles a saved Bot turn with the live transcript %o', async ({ historyFirst, saved, followUp }) => {
+    const job: HeadlessJob = {
+      id: 'current', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'live reply', resume: 'resume-1',
+    }
+    const session: HeadlessSession = {
+      id: 'delayed', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'Delayed',
+      botConversationId: 'conversation-1', resume: 'resume-1', updatedAt: '2026-12-08T00:00:00Z',
+      messages: [
+        { role: 'user', text: 'old request' },
+        { role: 'assistant', text: 'old answer', headlessJobId: 'previous' },
+        { role: 'user', text: 'current request' },
+        { role: 'assistant', text: saved, headlessJobId: job.id },
+      ],
+    }
+    let emit!: (job: HeadlessJob) => void
+    Object.assign(window.prime!.headless!, {
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    getJob.mockResolvedValue(job)
+    await render('project-a', '/repo', 'conversation-1', historyFirst ? session : undefined)
+    await act(async () => emit(job))
+    if (followUp) {
+      await typeAndSend('additional input')
+      if (saved) session.messages.splice(-1, 0, {
+        role: 'user', text: 'additional input', assistantOffset: saved.length, headlessJobId: job.id,
+      })
+    }
+    if (!historyFirst) await render('project-a', '/repo', 'conversation-1', session)
+    expect(container.textContent).toMatch(/old request.*old answer.*current request.*live reply/s)
+    expect(container.textContent?.match(/live/g)).toHaveLength(1)
+    if (followUp) expect(container.textContent?.match(/additional input/g)).toHaveLength(1)
+    await act(async () => emit({ ...job, status: 'idle', text: 'live reply finished' }))
+    expect(container.textContent).toContain('finished')
+    expect(container.textContent?.match(/live/g)).toHaveLength(1)
+  })
+
+  it('preserves an identical answer from an earlier Bot turn', async () => {
+    const job: HeadlessJob = {
+      id: 'current', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'same answer', resume: 'resume-1',
+    }
+    let emit!: (job: HeadlessJob) => void
+    Object.assign(window.prime!.headless!, {
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    getJob.mockResolvedValue(job)
+    await render()
+    await act(async () => emit(job))
+    await render('project-a', '/repo', 'conversation-1', {
+      id: 'delayed', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'Delayed',
+      botConversationId: 'conversation-1', resume: 'resume-1', updatedAt: '2026-12-08T00:00:00Z',
+      messages: [{ role: 'user', text: 'old request' }, { role: 'assistant', text: 'same answer', headlessJobId: 'previous' }],
+    })
+    expect(container.textContent?.match(/same answer/g)).toHaveLength(2)
+  })
+
+  it.each(['writable', 'archive', 'failed validation'])('settles an adopted host turn and protects queued input (%s)', async (access) => {
     role = 'ordinary'
     const initialSession: HeadlessSession = {
       id: 'session-holder', projectId: 'project-a', cwd: '/repo', pluginId: 'claude',
@@ -631,9 +732,23 @@ describe('HeadlessBotWorkspace', () => {
     expect(run).not.toHaveBeenCalled()
     expect(container.textContent).toContain('after the blocker')
     expect(container.querySelector('[role="alert"]')).toBeNull()
+    if (access !== 'writable') await render('project-a', '/repo', 'conversation-1', initialSession, true, undefined,
+      access === 'archive', access === 'failed validation')
     await act(async () => emit?.({
-      ...holder, status: 'idle', text: 'finished', completedAt: Date.now(),
+      ...holder, status: 'idle', text: 'working finished', completedAt: Date.now(),
     }))
+    if (access === 'failed validation') {
+      expect(run).not.toHaveBeenCalled()
+      expect(container.querySelector('textarea')?.disabled).toBe(true)
+      expect(container.textContent).toContain('after the blocker')
+      await render('project-a', '/repo', 'conversation-1', initialSession)
+    }
+    if (access === 'archive') {
+      expect(container.textContent).toContain('finished')
+      expect(container.querySelector('textarea')).toBeNull()
+      expect(run).not.toHaveBeenCalled()
+      return
+    }
     expect(run).toHaveBeenCalledTimes(1)
     expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'after the blocker' })
   })
@@ -1095,8 +1210,14 @@ describe('HeadlessBotWorkspace', () => {
     const job = { id: 'job-claude-0', pluginId: 'claude', status: 'running', text: '' } as const
     const active = pending.get(job.id)!
     const original = { id: 'plan-a', assignments: [{ task: 'analysis', agent: 'codex', model: 'strong', reason: 'Analyze the risks first' }] } as const
-    const initial = { ...original, assignments: [...original.assignments] }
+    const initial = { ...original, assignments: [
+      { ...original.assignments[0], features: ['Loop ×3'] },
+      { task: 'verify', agent: 'pi' as const, features: ['Goal ≤5'] },
+    ] }
     await act(async () => active.update?.({ ...job, dispatchSummaries: [initial] }))
+    expect(container.textContent).toContain('Team ×2')
+    expect(container.textContent).toContain('Subagent · Loop ×3')
+    expect(container.textContent).toContain('Subagent · Goal ≤5')
     expect(container.querySelector('[aria-label="Dispatch plan"]')?.textContent).toContain('Codex · strong')
     expect(container.textContent).toContain('Analyze the risks first')
     await act(async () => active.update?.({ ...job, dispatchSummaries: [initial, {
@@ -1107,8 +1228,14 @@ describe('HeadlessBotWorkspace', () => {
     expect(change?.textContent).toContain('Codex · strong →')
     expect(change?.textContent).toContain('PI · magpie/value')
     expect(change?.textContent).toContain('Use a compatible fallback')
+    await act(async () => active.update?.({ ...job, dispatchSummaries: [initial, {
+      id: 'continued', assignments: [{ task: 'analysis', agent: 'codex', continued: true, features: ['thread/read'] }],
+    }] }))
+    expect(container.textContent).toContain('Continued · thread/read')
+    expect(container.textContent).not.toContain('Subagent · thread/read')
     await act(async () => active.result.resolve({ ...job, status: 'idle', text: 'Finished' }))
     expect(container.querySelectorAll('.headless-bot-dispatch')).toHaveLength(2)
+    expect(container.textContent?.match(/Loop ×3/g)).toHaveLength(1)
   })
 
   const pagedSession: HeadlessSession = {

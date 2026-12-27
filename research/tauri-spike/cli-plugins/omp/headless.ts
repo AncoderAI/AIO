@@ -4,7 +4,9 @@ import { realpath, stat } from 'node:fs/promises'
 import { basename, dirname, resolve } from 'node:path'
 
 import type { AgentRpcManager } from '../../../../electron/main/agent-rpc/manager'
-import type { PrimeEventEnvelope, PromptImage, RuntimeInfo } from '../../../../src/types/api'
+import { parseOmpOperation } from '../../../../electron/main/agent-rpc/command-schema'
+import { canonicalSessionPath } from '../../../../electron/main/session-paths'
+import { PRIME_THINKING_LEVELS, type PrimeEventEnvelope, type PromptImage, type RuntimeInfo } from '../../../../src/types/api'
 import { fileToolDetails } from '../../../../src/lib/coding-activities'
 import { isRecord } from '../../../../electron/main/validation'
 import type { HeadlessOmpUpdate, OmpStartReceipt } from '../../headless-service'
@@ -14,7 +16,7 @@ interface OmpSessionMetadata { projectPath: string }
 export interface OmpHeadlessOptions {
   smoke: boolean
   smokePromptPrefix?: string
-  agents: Pick<AgentRpcManager, 'startUnattended' | 'runPromptWithOutcome' | 'command' | 'stop' | 'has' | 'list'>
+  agents: Pick<AgentRpcManager, 'startUnattended' | 'runPromptWithOutcome' | 'command' | 'ompOperation' | 'stop' | 'has' | 'list'>
   requireSessionPath(path: string): Promise<string>
   summaryReader?: (path: string, stat: Stats) => Promise<OmpSessionMetadata>
   publishText(runtimeId: string, update: HeadlessOmpUpdate): void
@@ -35,6 +37,45 @@ function responseText(value: unknown): string {
 function isOmpConfigCompatibilityFailure(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
   return /OMP (?:RPC exited|does not support RPC protocol)/i.test(message)
+}
+
+function operationData(type: unknown, data: unknown) {
+  if (type === 'get_tree') return treeSummary(data)
+  // Never forward model headers, compaction summaries or extra message fields.
+  if (type === 'compact') return { compacted: true }
+  if (type === 'get_last_assistant_text') {
+    if (!isRecord(data) || (data.text !== null && typeof data.text !== 'string')) throw new Error('Invalid OMP text')
+    return { text: data.text }
+  }
+  if (type === 'get_available_models') {
+    if (!isRecord(data) || !Array.isArray(data.models)) throw new Error('Invalid OMP models')
+    return { models: data.models.flatMap((model) => {
+      if (!isRecord(model) || typeof model.provider !== 'string' || typeof model.id !== 'string') return []
+      return [{ provider: model.provider, id: model.id, name: typeof model.name === 'string' ? model.name : undefined }]
+    }) }
+  }
+  if (type === 'get_available_thinking_levels') {
+    if (!isRecord(data) || !Array.isArray(data.levels)) throw new Error('Invalid OMP thinking levels')
+    return { levels: data.levels.filter((level) => PRIME_THINKING_LEVELS.includes(level)) }
+  }
+  return data
+}
+
+// Native tree entries include private thinking, tool output and message bodies.
+function treeSummary(data: unknown) {
+  if (!isRecord(data) || !Array.isArray(data.tree)) throw new Error('Invalid OMP tree')
+  const pending: unknown[] = [...data.tree].reverse()
+  const entries = []
+  while (pending.length) {
+    const node = pending.pop()
+    if (!isRecord(node) || !isRecord(node.entry)) continue
+    const { id, parentId, type, timestamp } = node.entry
+    entries.push({ id, parentId, type, timestamp })
+    if (Array.isArray(node.children)) {
+      for (let i = node.children.length - 1; i >= 0; i--) pending.push(node.children[i])
+    }
+  }
+  return { leafId: data.leafId, entries }
 }
 
 export class OmpHeadlessExecution {
@@ -82,6 +123,36 @@ export class OmpHeadlessExecution {
     return { runtime, done }
   }
 
+  async operation(cwd: string, resume: string | undefined, input: string, signal?: AbortSignal): Promise<{ text: string; resume: string }> {
+    signal?.throwIfAborted()
+    if (!resume || this.options.smoke) throw new Error('/omp requires an existing native OMP session')
+    const command = parseOmpOperation(input)
+    const sessionPath = await this.validateResume(cwd, resume)
+    if (!sessionPath) throw new Error('Missing OMP session path')
+    signal?.throwIfAborted()
+    const { agents } = this.options
+    const existing = agents.list().find((entry) => entry.sessionFile === canonicalSessionPath(sessionPath))
+    if (!existing && (command.type === 'steer_subagent' || command.type === 'cancel_subagent')) {
+      throw new Error('Subagent control requires a live OMP session')
+    }
+    const runtime = existing ?? await agents.startUnattended(
+      { cwd, sessionPath }, 'write', { evictIdle: false, promptOnly: true, noTitle: true },
+    )
+    const stop = () => agents.stop(runtime.runtimeId).catch(() => false)
+    if (!existing) signal?.addEventListener('abort', stop, { once: true })
+    try {
+      signal?.throwIfAborted()
+      const response = await agents.ompOperation(runtime.runtimeId, sessionPath, input)
+      signal?.throwIfAborted()
+      if (response.success !== true) throw new Error(typeof response.error === 'string' ? response.error : 'OMP operation failed')
+      const data = operationData(command.type, response.data)
+      return { text: JSON.stringify(data ?? null), resume: sessionPath }
+    } finally {
+      signal?.removeEventListener('abort', stop)
+      if (!existing) await stop()
+    }
+  }
+
   async cancel(runtimeId: string): Promise<boolean> {
     const smokeController = this.smokeCancels.get(runtimeId)
     if (smokeController) { smokeController.abort(); return true }
@@ -103,7 +174,7 @@ export class OmpHeadlessExecution {
     if (update) this.options.publishText(envelope.runtimeId, update)
   }
 
-  private async validateResume(cwd: string, resume?: string): Promise<void> {
+  private async validateResume(cwd: string, resume?: string): Promise<string | undefined> {
     if (!resume) return
     const safePath = await this.options.requireSessionPath(resume)
     const reader = this.options.summaryReader
@@ -111,6 +182,7 @@ export class OmpHeadlessExecution {
     const metadata = await reader(safePath, await stat(safePath))
     const sessionCwd = await realpath(resolve(metadata.projectPath)).catch(() => '')
     if (sessionCwd !== cwd) throw new Error('OMP session belongs to a different project')
+    return safePath
   }
 
   private startSmoke(cwd: string, prompt: string, resume?: string): OmpStartReceipt {

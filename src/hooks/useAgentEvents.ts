@@ -66,6 +66,7 @@ export function useAgentEvents({
             : session))
         }
       }
+      observePrediction(runtimeId, event)
       showExtensionUi(runtimeId, event)
       if (type === 'runtime_exit') clearExtensionUi(runtimeId)
       if (runtimeIdRef.current !== runtimeId) {
@@ -86,7 +87,6 @@ export function useAgentEvents({
         }
       }
 
-      observePrediction(runtimeId, event)
       queueAgentEvent(event)
       reconcileTranscriptForEvent(runtimeId, event)
       if (type === 'agent_start') {

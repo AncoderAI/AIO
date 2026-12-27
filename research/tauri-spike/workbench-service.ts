@@ -1,5 +1,7 @@
 import { AcpService } from './acp-service'
 import { RemoteService, type RemoteScope } from './remote-service'
+import { nativeDispatchGuide } from './cli-plugins/adapters'
+import { worktreeMergeHistory } from './worktree-merge-history'
 import { predictionPrompt, validPredictionId } from '../../src/lib/prediction-protocol'
 import { execFile } from 'node:child_process'
 import { listUnassignedIntegrations, releaseUnassignedIntegration } from './unassigned-integrations'
@@ -54,13 +56,13 @@ import { AdaptiveCapacityController, type CapacityRequest } from './adaptive-cap
 import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage, ompHistoryId, visibleHeadlessPrompt } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
-import { authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder } from './project-access'
+import { authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder, readTranscriptFile } from './project-access'
 import { reconcileTerminalRestores } from './terminal-restore'
 import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
 import { BotControlService } from './bot-control'
 import { botConversationOwnerId, parseBotConversationId, PROJECT_BOT_PREFIX, projectBotConversationId } from './bot-conversation'
 import { BotConversationIndex, restoreIndexedBotSession } from './bot-conversation-index'
-import { checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, validateProjectBotScope } from './project-bot-service'
+import { checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope } from './project-bot-service'
 import { ProjectBotTerminalView } from './project-bot-terminal-view'
 import { ProjectActivity } from './project-activity'
 import { NamedBotTaskService, type NamedBotTaskRunner } from './named-bot-tasks'
@@ -310,7 +312,7 @@ async function terminalService(context: ServiceContext): Promise<TerminalService
 
 declare const AIO_BOT_SKILL_TEXT: string
 declare const AIO_OMP_MODEL_SWITCH_EXTENSION: string
-const BOT_SYSTEM_PROMPT = `You are the AIO Bot for this workspace. Follow the bundled skill below.\n${AIO_BOT_SKILL_TEXT}`
+const BOT_SYSTEM_PROMPT = `You are the AIO Bot for this workspace. Follow the bundled skill below.\n${AIO_BOT_SKILL_TEXT}\n${nativeDispatchGuide}`
 const FOLLOW_UP_SYSTEM_PROMPT = `${AIO_FOLLOW_UP_INTRO} AIO may deliver follow-up user inputs while you are working.
 
 Before starting work, after lengthy operations, and before your final reply, run the AIO input command with the shell syntax for this environment:
@@ -814,7 +816,7 @@ async function assertOrdinaryResume(context: ServiceContext, provider: HeadlessP
 const enumSettings: Partial<Record<keyof AppSettings, readonly unknown[]>> = {
   theme: ['system', 'light', 'dark'], locale: ['system', 'en', 'zh-CN'],
   interfaceFontScale: [105, 110, 115], defaultInspectorTab: ['summary', 'changes', 'files', 'browser'],
-  messageEnterAction: ['send', 'queue'], activeHarness: ['omp'],
+  messageEnterAction: ['queue', 'steer'], activeHarness: ['omp'],
   ompApprovalMode: ['inherit', 'always-ask', 'write', 'yolo'],
 }
 
@@ -1220,7 +1222,6 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       return turns
     }
     case 'headless:set-prediction-enabled': return context.headless.setPredictionEnabled(first)
-    case 'headless:predict-after-action': return context.headless.predictAfterAction(first, second)
     case 'headless:set-input-prediction-enabled': return context.headless.setInputPredictionEnabled(first)
     case 'headless:predict-input': return context.headless.predictInput(first, second, third)
     case 'headless:get': return context.headless.get(first)
@@ -1304,6 +1305,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     }
     case 'app:reveal-path': return resolveAuthorizedFolder(context.store, requireString(first, 'path', { min: 1, max: 4096 }))
     case 'app:open-document': return resolveAuthorizedDocument(context.store, first).catch(() => null)
+    case 'app:read-transcript-file': return readTranscriptFile(first)
     case 'app:list-desktop-ides': return context.desktopIdes.list()
     case 'app:open-desktop-ide': return context.desktopIdes.open(first, second)
     case 'app:list-coding-cli-history': return context.codingCliHistory.list()
@@ -1359,6 +1361,17 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'projects:search-project-code': return context.projectSearch.searchCode(first, second, third)
     case 'projects:search-project-files': return context.projectSearch.searchFiles(first, second, third)
     case 'projects:cancel-project-search': return context.projectSearch.cancel(first)
+    case 'projects:memory': {
+      const id = requireId(first, 'project id')
+      const project = context.store.getProjects().find((entry) => entry.id === id && entry.harness === 'omp')
+      if (!project) throw new TypeError('Project was not found')
+      await validateProjectBotScope(context, id, project.primaryFolder, projectBotConversationId(id))
+      if (second && typeof second === 'object' && 'action' in second &&
+        (second.action === 'settings' || second.action === 'configure')) {
+        return memoryModule().memorySettings(projectMemoryPath(context), id, second as Record<string, unknown>)
+      }
+      return memoryModule().manageProjectMemory(projectMemoryPath(context), id, second)
+    }
     case 'projects:add-selected': return addSelectedProject(context, first)
     case 'projects:revoke-pairings': {
       if (!context.botControl) throw new Error('CLI pairing is unavailable')
@@ -1417,6 +1430,29 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         if (isNotARepositoryFailure(error)) return []
         throw error
       }
+    }
+    case 'projects:recover-session-agent-worktree': {
+      const ownerId = requireId(first, 'owner project id')
+      const cwd = requireString(second, 'cwd', { min: 1, max: 4096 })
+      const owner = context.store.getProjects().find(project => project.id === ownerId)
+      if (!owner) throw new Error('The owner project is unavailable')
+      const previous = (await context.agentWorktrees.all()).find(item => item.ownerProjectId === ownerId && relative(item.cwd, cwd) === '')
+      const restored = await context.agentWorktrees.restoreBotWorktree(ownerId, cwd, owner.primaryFolder)
+      if (restored) {
+        const mergeHistory = await worktreeMergeHistory(owner.primaryFolder, previous ?? restored)
+        return { ...restored, mergeHistory }
+      }
+      // Once the ledger is gone, create an isolated checkout instead of trusting the old path.
+      const agent = /^(omp|claude|codex|grok-build|pi)-bot-[0-9a-f]{8}$/.exec(basename(cwd))?.[1]
+      const roots = projectWorktreeHistoryDirectories(owner, resolve(context.appDataPath, 'session-worktrees'))
+      if (!agent || !roots.some(root => relative(root, dirname(cwd)) === '')
+        || (await context.agentWorktrees.all()).some(item => relative(item.cwd, cwd) === '')
+        || (await context.agentWorktrees.listTrash()).some(item => relative(item.cwd, cwd) === '')) {
+        throw new Error('The saved worktree is no longer available for recovery')
+      }
+      const input = { kind: 'headless', role: 'bot', agent }
+      if (!isAgentWorktreeInput(input)) throw new TypeError('Invalid bot worktree')
+      return context.agentWorktrees.create(owner.primaryFolder, input)
     }
     case 'projects:create-agent-worktree': {
       const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
@@ -1791,6 +1827,46 @@ function publishCompletedHeadlessWorktree(context: ServiceContext, record: Agent
     })
 }
 
+function projectMemoryPath(context: ServiceContext) {
+  return resolve(context.appDataPath, 'project-memory.sqlite3')
+}
+
+type MemoryModule = typeof import('./project-memory-module')
+
+function memoryModule(): MemoryModule {
+  // Production resolves this entry to the independently replaceable sidecar.
+  const engine = require('./project-memory-module') as MemoryModule
+  if (engine.apiVersion !== 1 || typeof engine.prepareMemory !== 'function' ||
+    typeof engine.manageProjectMemory !== 'function' || typeof engine.memorySettings !== 'function') {
+    throw new Error('Incompatible project memory module. Expected API 1.')
+  }
+  return engine
+}
+
+async function prepareProjectMemory(context: ServiceContext, projectId: string, manager: boolean,
+  query: string, session: string, resume?: string) {
+  const db = projectMemoryPath(context)
+  try {
+    const owner = manager ? projectId : await resolveMemoryOwner(projectId, id => context.agentWorktrees.findByProjectId(id))
+    if (!owner) throw new Error('Project memory owner unavailable')
+    return await memoryModule().prepareMemory(db, owner, query, session, resume, manager ? async () => {
+      const scope = await projectHistoryScope(context, owner)
+      return {
+        list: () => listProjectHeadlessSessions(context, scope),
+        read: async (id, before) => {
+          const page = await readProjectHeadlessSession(context, scope, id, before)
+          if (!page) throw new Error('Session unavailable')
+          return { messages: page.messages.map(({ role, text }) => ({ role, text })), before: page.olderCursor }
+        },
+      }
+    } : undefined, error => diagnostic(`[project-memory] refresh failed: ${errorMessage(error)}`))
+  } catch (error) {
+    diagnostic(`[project-memory] refresh failed: ${errorMessage(error)}`)
+    // An unresolved worktree must never fall back to a different project's policy.
+    return { text: '', commit: () => {} }
+  }
+}
+
 async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean, liveCli: boolean): Promise<ServiceContext> {
   if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Workbench paths must be absolute')
   await mkdir(appDataPath, { recursive: true })
@@ -1937,7 +2013,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   }
   const codingPlugins = new CodingCliPluginRegistry(
     resolve(appDataPath, 'coding-cli-plugins.json'),
-    (id, options) => id === 'pi' ? detectPi() : smoke && !liveCli ? Promise.resolve(process.execPath) : codingCliAdapter(id).detectExecutable(options, executableHost),
+    (id, options) => smoke && !liveCli ? Promise.resolve(process.execPath) : id === 'pi' ? detectPi() : codingCliAdapter(id).detectExecutable(options, executableHost),
   )
   const cliInstaller = new AgentCliInstaller({
     detect: async () => {
@@ -2059,8 +2135,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
           onAdmitted(session)
         },
         executable,
-        { environment, role, codexReasoningEffort, onFinalAnswer,
-          ...(pluginId === 'pi' ? { run: runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
+        { environment, role, headlessJobId: onAdmitted.headlessJobId, codexReasoningEffort, onFinalAnswer,
+          ...(pluginId === 'pi' ? { run: smoke && !liveCli ? smokeRunner : runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
             await grokBuild.requireReady()
             return grokBuild.provider.run(turn)
           } } : {}),
@@ -2083,8 +2159,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     resolveBotConversationId: (pluginId, conversationId, cwd, projectId) => botConversations.findConversation(pluginId, conversationId, cwd, projectId),
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),
     offerBotInput: (id, inputId, text) => context.botControl?.offerInput(id, inputId, text) ?? false,
-    prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary, withYieldedCapacity) => {
+    prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary, withYieldedCapacity, turn) => {
       const projectBot = conversationId === projectBotConversationId(projectId)
+      const memory = await prepareProjectMemory(context, projectId, projectBot, turn?.prompt ?? '',
+        JSON.stringify([projectId, conversationId, turn?.pluginId]), turn?.resume)
       const bot = await context.botControl?.prepare(
         cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, dispatchSummary, { withYieldedCapacity, projectBot },
       )
@@ -2092,7 +2170,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       return {
         id: bot.id,
         environment: { ...bot.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
-        systemPrompt: projectBot ? PROJECT_BOT_SYSTEM_PROMPT : BOT_SYSTEM_PROMPT,
+        systemPrompt: (projectBot ? PROJECT_BOT_SYSTEM_PROMPT : BOT_SYSTEM_PROMPT) + memory.text,
+        commitMemory: memory.commit,
       }
     },
     prepareFollowUp: async (cwd, projectId, conversationId, inputHandled) => {
@@ -2312,6 +2391,8 @@ async function main(): Promise<void> {
   }
   const nestedTaskPrompt = (prompt: string, recoveryId?: string): string => `${prompt}${recoveryId ? `\n\n[AIO task turn ${recoveryId}]` : ''}
 
+When delegating, honor explicit Agent and feature requests first. Otherwise choose by task: task-team for independent work, /loop N for repeated checks, /goal N for verified convergence. Use ordinary calls for simple work. Use only supported headless commands.
+${nativeDispatchGuide}
 You may delegate bounded implementation or verification work through your temporary AIO Bot capability. Start an OMP, Claude Code, Codex, Grok Build, or PI child task by piping its full UTF-8 prompt to:
 & $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-start <task-name> <omp|claude|codex|grok-build|pi> --stdin --json
 In Bash, invoke "$AIO_BOT_NODE" "$AIO_BOT_CLI" with the same arguments.
@@ -2331,22 +2412,25 @@ After context compaction or a restart, use task-list --json to find your existin
       return { text: result.text, resume: result.nativeId }
     }
     const executable = await context.codingPlugins.requireReady(agent)
+    const input = {
+      executable, cwd: workspace, prompt, model: turn.model, nativeId: turn.resume,
+      role: 'bot' as const, signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta: () => undefined,
+    }
+    if (turn.nativeCommand) {
+      const run = codingCliAdapter(agent).native.run
+      if (!run) throw new Error('Unsupported native command')
+      const result = await run(input, turn.nativeCommand, (body) => nestedTaskPrompt(body, turn.recoveryId))
+      return { text: result.text, resume: result.nativeId }
+    }
     if (agent === 'pi') {
-      const result = await runPi({
-        executable, cwd: workspace, prompt, model: turn.model, nativeId: turn.resume,
-        role: 'bot', signal: turn.signal, environment, onNativeSession: turn.onResume, onDelta: () => undefined,
-      })
+      const result = await runPi(input)
       return { text: result.text, resume: result.nativeId }
     }
     const runner = agent === 'codex'
       ? (await import('./cli-plugins/codex/coding')).createCodexRunner(codexRunnerOptions())
       : (await import('./cli-plugins/claude/coding')).createClaudeRunner(claudeRunnerOptions())
     try {
-      const result = await runner.run({
-        executable, cwd: workspace, prompt, model: turn.model,
-        nativeId: turn.resume, role: 'bot', signal: turn.signal, environment,
-        onNativeSession: turn.onResume, onDelta: () => undefined,
-      })
+      const result = await runner.run(input)
       turn.onResume(result.nativeId)
       return { text: result.text, resume: result.nativeId }
     } finally {
@@ -2357,6 +2441,10 @@ After context compaction or a restart, use task-list --json to find your existin
     omp: async (turn) => {
       const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
       turn.signal.throwIfAborted()
+      if (turn.nativeCommand) {
+        await context.codingPlugins.requireReady('omp')
+        return context.ompHeadless.operation(workspace, turn.resume, turn.nativeCommand, turn.signal)
+      }
       const receipt = await context.ompHeadless.start(
         workspace, nestedTaskPrompt(turn.prompt, turn.recoveryId), undefined, turn.model, turn.resume, turn.environment,
         (runtime) => { if (runtime.sessionFile) turn.onResume(runtime.sessionFile) },
@@ -2421,6 +2509,10 @@ After context compaction or a restart, use task-list --json to find your existin
     }),
     namedTasks,
     sendProjectBot: (scope, id, prompt, signal) => sendExistingBot(context, scope, id, prompt, signal),
+    projectMemory: async (scope, data) => {
+      await validateProjectBotScope(context, scope.projectId, scope.cwd, projectBotConversationId(scope.projectId))
+      return memoryModule().manageProjectMemory(projectMemoryPath(context), scope.projectId, data)
+    },
     readProject: async (scope, command, query) => {
       if (command === 'project-changes') {
         await validateProjectBotScope(context, scope.projectId, scope.cwd, projectBotConversationId(scope.projectId))
@@ -2628,7 +2720,7 @@ After context compaction or a restart, use task-list --json to find your existin
   const panelReads = new Set(['subscriptions:list', 'projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
     'feishu:status', 'feishu:configure', 'feishu:pair', 'feishu:confirm', 'feishu:disable',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
-    'headless:predict-after-action', 'headless:set-prediction-enabled',
+    'headless:set-prediction-enabled',
     'headless:dispatch-status', 'headless:list-running-jobs', 'headless:predict-input', 'headless:set-input-prediction-enabled',
     'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'app:open-document', 'git:status', 'git:diff', 'git:history'])
   lines.on('line', (line) => {

@@ -6,7 +6,7 @@ import { dirname, resolve } from 'node:path'
 import type { BotDispatchAgent, BotDispatchModel, BotDispatchSummary, BotDispatchTask, HeadlessProvider, TerminalAgent, TerminalExitEvent } from '../../src/types/api'
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
-import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
+import { dispatchFeatures, NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 import type { CapacityLease } from './adaptive-capacity'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
 import { defaultBotModel } from './bot-model'
@@ -82,6 +82,7 @@ export interface BotQueueOptions {
   runCodex?: HeadlessQueueRunner
   namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
   sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
+  projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
   acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
   catalog?: {
@@ -899,28 +900,32 @@ export class BotControlService {
         ...choice,
         model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent),
       }))
-      session.onDispatchSummary?.({
-        id,
-        assignments: resolved.map(({ task, agent, model, reason, replaces }) => {
-          const prior = replaces ? known.get(replaces) : undefined
-          return { task, agent, model, reason, ...(prior ? { previous: { task: prior.task, agent: prior.agent, model: prior.model } } : {}) }
-        }),
-      })
       const started: NamedBotTaskSummary[] = []
-      for (const { task, agent, model, prompt } of resolved) {
-        if (session.closed.signal.aborted) return { id, status: 'failed', tasks: started, error: 'Bot session closed during dispatch' }
-        const delegated = this.delegatedNamedTaskEnvironment(session, task)
-        try {
-          started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
-            task, agent, model, prompt, environment: {},
-            trustedEnvironment: delegated.environment, onSettled: delegated.release,
-            onCapacityLease: delegated.bindCapacity,
-            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
-          }))
-        } catch (error) {
-          delegated.release()
-          return { id, status: 'failed', tasks: started, error: message(error) }
+      try {
+        for (const { task, agent, model, prompt } of resolved) {
+          if (session.closed.signal.aborted) return { id, status: 'failed', tasks: started, error: 'Bot session closed during dispatch' }
+          const delegated = this.delegatedNamedTaskEnvironment(session, task)
+          try {
+            started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
+              task, agent, model, prompt, environment: {},
+              trustedEnvironment: delegated.environment, onSettled: delegated.release,
+              onCapacityLease: delegated.bindCapacity,
+              ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
+            }))
+          } catch (error) {
+            delegated.release()
+            return { id, status: 'failed', tasks: started, error: message(error) }
+          }
         }
+      } finally {
+        if (started.length) session.onDispatchSummary?.({
+          id,
+          assignments: resolved.slice(0, started.length).map(({ task, agent, model, prompt, reason, replaces }) => {
+            const prior = replaces ? known.get(replaces) : undefined
+            const features = dispatchFeatures(prompt)
+            return { task, agent, model, reason, ...(features.length ? { features } : {}), ...(prior ? { previous: { task: prior.task, agent: prior.agent, model: prior.model } } : {}) }
+          }),
+        })
       }
       return { id, status: 'started', tasks: started }
     })
@@ -950,6 +955,16 @@ export class BotControlService {
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
       }
+      if (url.pathname === '/v1/project-memory') {
+        const projectMemory = this.queueOptions?.projectMemory
+        if (!authorization.projectBot || !session.projectId || !projectMemory || request.method !== 'POST') {
+          return json(response, 403, { error: 'Project memory requires a Project Bot token' })
+        }
+        if (url.search) throw new TypeError('Project memory accepts JSON body parameters only')
+        const data = await body(request)
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        return json(response, 200, await waitInScope(session, response, () => projectMemory(scope, data)))
+      }
       if (url.pathname === '/v1/project-send') {
         const send = this.queueOptions?.sendProjectBot
         if (!authorization.projectBot || !session.projectId || !send || request.method !== 'POST') {
@@ -978,7 +993,7 @@ export class BotControlService {
         const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
           || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
         if (!allowed) return json(response, 403, { error: authorization.projectBot
-          ? 'Project Bot token can only query its project, send tasks to existing project Bots and manage its own follow-up inputs'
+          ? 'Project Bot token can only query its project, manage project memory, send tasks to existing project Bots and manage its own follow-up inputs'
           : 'This token can only manage follow-up inputs' })
       }
       const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)
@@ -1098,6 +1113,7 @@ export class BotControlService {
             onCapacityLease: delegated.bindCapacity,
             ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           })
+          session.onDispatchSummary?.({ id: randomUUID(), assignments: [{ task, agent, model: result.model, features: dispatchFeatures(prompt) }] })
           return json(response, 202, result)
         }
         if (request.method === 'POST' && taskRoute[1] && taskRoute[2] === 'input') {
@@ -1106,11 +1122,16 @@ export class BotControlService {
           const prompt = data.prompt
           if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')
           const delegated = this.delegatedNamedTaskEnvironment(session, taskRoute[1])
-          return json(response, 202, await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
+          const result = await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
             environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
             ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
-          }))
+          })
+          const features = dispatchFeatures(prompt)
+          if (features.length) session.onDispatchSummary?.({
+            id: randomUUID(), assignments: [{ task: result.task, agent: result.agent, model: result.model, continued: true, features }],
+          })
+          return json(response, 202, result)
         }
       }
       const queueRoute = /^\/v1\/queues\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(\/(?:resume|pause))?$/.exec(url.pathname)

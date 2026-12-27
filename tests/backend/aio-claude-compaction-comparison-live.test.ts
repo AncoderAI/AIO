@@ -357,6 +357,7 @@ async function waitFor(check: () => boolean | Promise<boolean>, label: string, t
 }
 
 function stripAnsi(text: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI escape sequences begin with ESC.
   return text.replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '')
 }
 

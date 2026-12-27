@@ -1,9 +1,9 @@
 import { expect, it, vi } from 'vitest'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
-import { predictClaudeAfterAction, predictClaudeInput } from '../../research/tauri-spike/cli-plugins/claude/prediction'
+import { predictClaudeInput } from '../../research/tauri-spike/cli-plugins/claude/prediction'
 import type { CodingSession } from '../../src/types/coding'
 
-vi.mock('../../research/tauri-spike/cli-plugins/claude/prediction', () => ({ predictClaudeInput: vi.fn(), predictClaudeAfterAction: vi.fn() }))
+vi.mock('../../research/tauri-spike/cli-plugins/claude/prediction', () => ({ predictClaudeInput: vi.fn() }))
 
 async function setup() {
   vi.clearAllMocks()
@@ -106,53 +106,23 @@ it('does not revive an older grant after a failed resume', async () => {
   expect(await predict()).toBe('fresh')
 })
 
-it('withholds the action on a mismatched project grant', async () => {
-  const { service, authorize, job } = await setup()
-  service.setPredictionEnabled(true)
-  authorize.mockResolvedValueOnce('/other')
-  expect(await service.predictAfterAction(job.id, { type: 'git' })).toBeUndefined()
-  expect(predictClaudeAfterAction).not.toHaveBeenCalled()
-})
-
-it('binds actions to the issued suggestion and uses only the general permission', async () => {
-  const { service, job, authorize } = await setup()
-  expect(service.get(job.id).text).not.toContain('[AIO prediction')
-  const action = { type: 'git' }
-  const predict = () => service.predictAfterAction(job.id, action)
-  expect(() => service.setPredictionEnabled(1)).toThrow(TypeError)
+it('withholds the draft on a mismatched project grant', async () => {
+  const { service, authorize, predict } = await setup()
   service.setInputPredictionEnabled(true)
+  authorize.mockResolvedValueOnce('/other')
   expect(await predict()).toBeUndefined()
-  service.setPredictionEnabled(true)
-  service.setInputPredictionEnabled(false)
-  expect(await service.predictAfterAction(job.id, { type: 'file', path: 'other' })).toBeUndefined()
-  expect(await service.predictAfterAction(job.id, { ...action, extra: true })).toBeUndefined()
-  expect(authorize).not.toHaveBeenCalled()
-  const next = { type: 'directory', path: 'src' } as const
-  const adapter = vi.mocked(predictClaudeAfterAction)
-  adapter.mockResolvedValueOnce(next).mockResolvedValueOnce({ type: 'git' })
-  const pending = predict()
-  expect(await predict()).toBeUndefined()
-  expect(await pending).toEqual(next)
-  expect(adapter).toHaveBeenCalledWith(expect.objectContaining({ nativeId: 'native', model: 'claude-test' }),
-    action, expect.any(String), expect.any(AbortSignal))
-  expect(await service.predictAfterAction(job.id, next)).toBeUndefined()
-  expect(await predict()).toBeUndefined()
-  expect(adapter).toHaveBeenCalledTimes(2)
+  expect(predictClaudeInput).not.toHaveBeenCalled()
 })
 
-it('drops an action result after revocation even when immediately re-enabled', async () => {
-  const { service, job } = await setup()
+it('ignores historical actions and keeps draft permission independent', async () => {
+  const { service, job, predict } = await setup()
+  expect(service.get(job.id).prediction).toBeUndefined()
+  expect(service).not.toHaveProperty('predictAfterAction')
+  expect(() => service.setPredictionEnabled(1)).toThrow(TypeError)
   service.setPredictionEnabled(true)
-  const adapter = vi.mocked(predictClaudeAfterAction)
-  let finish!: () => void
-  adapter.mockImplementationOnce(() => new Promise((resolve) => {
-    finish = () => resolve({ type: 'info', value: 'done' })
-  }))
-  const pending = service.predictAfterAction(job.id, { type: 'git' })
-  await vi.waitFor(() => expect(adapter).toHaveBeenCalledOnce())
+  expect(await predict()).toBeUndefined()
+  service.setInputPredictionEnabled(true)
   service.setPredictionEnabled(false)
-  service.setPredictionEnabled(true)
-  expect(adapter.mock.calls[0][3].aborted).toBe(true)
-  finish()
-  expect(await pending).toBeUndefined()
+  vi.mocked(predictClaudeInput).mockResolvedValueOnce('world')
+  expect(await predict()).toBe('world')
 })

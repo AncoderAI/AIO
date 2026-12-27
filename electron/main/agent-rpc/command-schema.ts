@@ -11,6 +11,27 @@ const SIMPLE_COMMANDS = new Set([
 ])
 const THINKING_LEVELS: ReadonlySet<string> = new Set(PRIME_THINKING_LEVELS)
 
+// Internal only. Never accept arbitrary JSON or session paths from task text.
+export function parseOmpOperation(input: string): RpcObject {
+  const operation = input.trim()
+  if ([
+    'get_available_commands', 'get_session_stats', 'get_tree', 'get_subagents',
+    'get_last_assistant_text', 'get_available_models', 'get_available_thinking_levels', 'compact',
+  ].includes(operation)) {
+    return { type: operation }
+  }
+  // create/resume can schedule model turns that outlive a one-shot RPC.
+  const goal = /^goal\s+(get|pause|drop)$/.exec(operation)
+  if (goal) return { type: 'goal', op: goal[1] }
+  const child = /^(cancel_subagent|steer_subagent)\s+([\w.:-]{1,128})(?:\s+([\s\S]+))?$/.exec(operation)
+  if (child) {
+    const [, type, subagentId, message] = child
+    if (type === 'cancel_subagent' && !message) return { type, subagentId }
+    if (type === 'steer_subagent' && message && message.length <= 64 * 1024) return { type, subagentId, message }
+  }
+  throw new TypeError('Unsupported /omp operation or invalid arguments')
+}
+
 function validateImageData(data: string, mimeType: string): void {
   if (data.length % 4 !== 0 || !/^[a-z\d+/]*={0,2}$/i.test(data)) throw new TypeError('Image data must be canonical base64')
   const decoded = Buffer.from(data, 'base64')
