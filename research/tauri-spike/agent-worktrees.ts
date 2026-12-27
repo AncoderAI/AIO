@@ -618,26 +618,38 @@ export class AgentWorktreeManager {
   }
 
   /** Restore only a retained bot checkout belonging to the authorized source project. */
-  async restoreBotWorktree(ownerProjectId: string, cwd: string, ownerCwd: string): Promise<AgentWorktreeRecord | undefined> {
+  async restoreBotWorktree(
+    ownerProjectId: string, cwd: string, ownerCwd: string, options: { includeTrash?: boolean } = {},
+  ): Promise<AgentWorktreeRecord | undefined> {
     await this.load()
     if (!isAbsolute(cwd)) return undefined
     const owner = await this.options.authorizeOwner(ownerCwd)
     if (owner.ownerProjectId !== ownerProjectId) throw new Error('The source project does not own this worktree')
     const matches = this.state.worktrees.filter(item => relative(item.cwd, cwd) === '')
     const [stored] = matches
+    if (stored?.trash && options.includeTrash && (stored.ownerProjectId !== ownerProjectId
+      || stored.kind !== 'headless' || stored.role !== 'bot' || stored.status === 'failed')) {
+      throw new Error('The saved worktree is no longer available for recovery')
+    }
     if (!stored || stored.ownerProjectId !== ownerProjectId || stored.kind !== 'headless' || stored.role !== 'bot'
-      || stored.trash) return undefined
+      || (stored.trash && !options.includeTrash)) return undefined
     if (matches.length !== 1) throw new Error('Ambiguous worktree path')
+    const name = basename(stored.cwd)
+    if (!new RegExp(`^${stored.agent}-bot-[0-9a-f]{8}$`).test(name) || stored.branch !== `aio/session/${name}`) {
+      throw new Error('Invalid managed bot worktree path or branch')
+    }
+    if (stored.trash) {
+      // restoreTrash owns the cleanup lock and validates the checkout before clearing trash.
+      await this.restoreTrash(owner.cwd, stored.id)
+      if (stored.trash || stored.released || stored.status !== 'ready') throw new Error('The session worktree is unavailable')
+      return { ...stored, automation: cloneAutomation(stored.automation) }
+    }
     if (this.discarding.has(stored.projectId)) throw new Error('Worktree cleanup is in progress')
     this.discarding.add(stored.projectId)
     try {
       const trees = await listGitWorktrees(owner.cwd)
       const source = trees.filter(tree => contains(tree.path, owner.cwd)).sort((a, b) => b.path.length - a.path.length)[0]
-      const name = basename(stored.cwd)
-      if (!source || !new RegExp(`^${stored.agent}-bot-[0-9a-f]{8}$`).test(name)
-        || stored.branch !== `aio/session/${name}`) {
-        throw new Error('Invalid managed bot worktree path or branch')
-      }
+      if (!source) throw new Error('Invalid managed bot worktree path or branch')
       const linked = trees.find(tree => relative(tree.path, stored.cwd) === '')
       if (linked && await lstat(join(stored.cwd, '.git')).then(() => true, () => false)) {
         return await this.restore(stored, source.path)

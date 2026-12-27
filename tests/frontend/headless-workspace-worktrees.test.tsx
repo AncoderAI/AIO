@@ -646,7 +646,7 @@ it('backfills the worktree id of a persisted tab from the host ledger', async ()
   }
 })
 
-it('hides a tab left in renderer storage after its worktree entered the recycle bin', async () => {
+it.each(['id', 'owner and cwd', 'failed check'])('guards stale tabs on restart by %s', async (match) => {
   const tab: AgentWorktreeTrashTab = {
     id: 'stale', projectId: 'tree-project', cwd: '/tree/1', ownerProjectId: 'source', sourceCwd: '/source',
     provider: 'claude', ordinal: 1, worktreeId: 'tree-1',
@@ -654,7 +654,10 @@ it('hides a tab left in renderer storage after its worktree entered the recycle 
   window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
     version: 1, scopes: { 'source\0/source': { activeId: tab.id, tabs: [tab] } },
   }))
-  const list = vi.fn().mockResolvedValue([{ id: 'tree-1', tab }])
+  const list = match === 'failed check' ? vi.fn().mockRejectedValue(new Error('trash unavailable'))
+    : vi.fn().mockResolvedValue([match === 'id' ? { id: 'tree-1', tab } : {
+      id: 'old-tree', ownerProjectId: 'source', cwd: tab.cwd, tab: { ...tab, projectId: 'old-project' },
+    }])
   const claim = vi.fn().mockResolvedValue(true)
   Object.defineProperty(window, 'prime', { configurable: true, value: {
     projects: { listTrashedAgentWorktrees: list, claimAgentWorktree: claim },
@@ -666,11 +669,16 @@ it('hides a tab left in renderer storage after its worktree entered the recycle 
       projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
     expect(list).toHaveBeenCalledOnce()
     expect(claim).not.toHaveBeenCalled()
+    if (match === 'failed check') {
+      expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toContain('"needsValidation":true')
+      return
+    }
     expect(container.querySelector('[data-headless-tab="stale"]')).toBeNull()
     expect(window.localStorage.getItem('aio.headless-workspace-tabs.v1')).toBeNull()
   } finally {
     act(() => root.unmount())
     container.remove()
+    window.localStorage.clear()
     Reflect.deleteProperty(window, 'prime')
   }
 })
@@ -979,7 +987,11 @@ it('keeps persisted history tabs unnumbered after a restart', async () => {
 const historyProject = { id: 'source', path: '/source', primaryFolder: '/source', folders: ['/source', '/other-folder'] }
 const removedCwd = '/source.worktrees/omp-bot-af1496dc'
 
-it.each(['original', undefined])('recovers a cleaned bot once after retry with resume %s', async (resume) => {
+it.each([
+  { state: 'cleaned', resume: 'original' },
+  { state: 'cleaned', resume: undefined },
+  { state: 'trashed', resume: 'original' },
+])('recovers a $state bot once after retry with resume $resume', async ({ state, resume }) => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
@@ -989,17 +1001,23 @@ it.each(['original', undefined])('recovers a cleaned bot once after retry with r
     messages: [{ role: 'assistant', text: 'Saved reply' }], olderCursor: 'earlier',
   }
   const pending = deferred<AgentWorktreeRecord & { mergeHistory?: string }>()
+  const onTrashChange = vi.fn()
+  const trash: AgentWorktreeTrashEntry[] = state === 'trashed' ? [{
+    id: 'tree', ownerProjectId: 'source', cwd: removedCwd, branch: 'aio/bot', trashedAt: session.updatedAt,
+    tab: { id: 'old', ownerProjectId: 'source', sourceCwd: '/source', projectId: 'isolated', cwd: removedCwd,
+      provider: 'omp', role: 'bot', ordinal: 1, worktreeId: 'tree' },
+  }] : []
   const recover = vi.fn().mockRejectedValueOnce(new Error('checkout busy')).mockReturnValue(pending.promise)
   const run = vi.fn().mockResolvedValue({ id: 'job', result: new Promise(() => {}), cancel: async () => true })
   const active = vi.fn().mockResolvedValue([])
   const readSession = vi.fn().mockResolvedValue({ ...session, olderCursor: undefined, messages: [{ role: 'user', text: 'Earlier prompt' }] })
   Object.defineProperty(window, 'prime', { configurable: true, value: {
-    headless: { run, active, readSession }, projects: { recoverSessionAgentWorktree: recover },
+    headless: { run, active, readSession }, projects: { recoverSessionAgentWorktree: recover, listTrashedAgentWorktrees: async () => trash },
   } })
   try {
     await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs ref={ref}
-      projectId="source" cwd="/source" legacy={() => null} /></I18nProvider>))
-    const { readOnly, recoverable } = headlessHistoryWorktree(historyProject, session.cwd, [], [], 'linux')
+      projectId="source" cwd="/source" onTrashChange={onTrashChange} legacy={() => null} /></I18nProvider>))
+    const { readOnly, recoverable } = headlessHistoryWorktree(historyProject, session.cwd, [], trash, 'linux')
     await act(async () => ref.current!.restoreSession(session, '/source', 'source', undefined, readOnly, recoverable))
     const page = container.querySelector('[data-headless-tab="history-saved"]')!
     const earlier = [...page.querySelectorAll('button')].find((button) => button.textContent === 'Load earlier output')!
@@ -1015,6 +1033,7 @@ it.each(['original', undefined])('recovers a cleaned bot once after retry with r
     await act(async () => input.form!.requestSubmit())
     expect(recover).toHaveBeenCalledExactlyOnceWith('source', removedCwd)
     expect(page.querySelector('[role="alert"]')?.textContent).toContain('checkout busy')
+    expect(onTrashChange).not.toHaveBeenCalled()
     expect(input.value).toBe('continue')
     await act(async () => {
       input.form!.requestSubmit()
@@ -1029,6 +1048,7 @@ it.each(['original', undefined])('recovers a cleaned bot once after retry with r
       branch: 'aio/bot', baseCommit: 'base', kind: 'headless', agent: 'omp', role: 'bot', status: 'ready',
       createdAt: '', updatedAt: '', dirty: false, changeCount: 0,
     }))
+    expect(onTrashChange).toHaveBeenCalledOnce()
     expect(run).toHaveBeenCalledTimes(1)
     expect(run.mock.calls[0][0]).toMatchObject({
       pluginId: 'omp', role: 'bot', projectId: 'isolated', cwd: removedCwd, worktreeId: 'tree',
@@ -1086,11 +1106,15 @@ it.each(['trashed', 'removed without a resume token'] as const)('opens saved his
     await act(async () => ref.current!.restoreSession(session, '/source', 'source', worktree?.id, readOnly, recoverable))
     const page = container.querySelector('[data-headless-tab="history-session-2"]:not([hidden])')!
     expect(page.textContent).toContain('Saved reply')
+    expect(page.querySelector('[data-testid="headless-bot-input"]')).not.toBeNull()
     if (state === 'trashed') {
-      expect(page.textContent).toContain('Read-only')
-      expect(page.querySelector('form')).toBeNull()
-    } else {
-      expect(page.querySelector('[data-testid="headless-bot-input"]')).not.toBeNull()
+      const entry = entries[0]!
+      expect(headlessHistoryWorktree(historyProject, removedCwd, [], [
+        { ...entry, ownerProjectId: 'other', cwd: removedCwd },
+      ], 'linux')).toEqual({ readOnly: true })
+      expect(headlessHistoryWorktree(historyProject, session.cwd, [], [
+        { ...entry, tab: { ...snapshot, role: undefined } },
+      ], 'linux')).toEqual({ readOnly: true, recoverable: false })
     }
     const earlier = [...page.querySelectorAll('button')].find((button) => button.textContent === 'Load earlier output')!
     await act(async () => earlier.click())

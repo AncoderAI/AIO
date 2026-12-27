@@ -718,14 +718,15 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     const recover = window.prime?.projects?.recoverSessionAgentWorktree
     if (!recover) throw new Error(t('headlessBot.recoveryUnavailable'))
     const record = await recover(tab.ownerProjectId, tab.cwd)
+    unavailableWorktrees.current.delete(record.id)
+    onTrashChange?.()
     const current = scopesRef.current[scope]?.tabs.find((item) => item.id === tab.id)
     if (closingTabs.current.has(runtimeTabKey(scope, tab.id)) || !current?.readOnly
       || current.recoverySessionId !== tab.recoverySessionId || current.cwd !== tab.cwd) return false
-    unavailableWorktrees.current.delete(record.id)
     updateTab(scope, tab.id, {
       projectId: record.projectId, cwd: record.cwd, branch: record.branch, worktreeId: record.id,
       createdFrom: undefined, sourceBranch: record.targetBranch ?? record.baseCommit?.slice(0, 8),
-      readOnly: false, archiveOnly: false, resume: undefined,
+      readOnly: false, archiveOnly: false, needsValidation: undefined, recoverySessionId: undefined, resume: undefined,
     })
     return { mergeHistory: record.mergeHistory, recoveryWarning: record.recoveryWarning }
   }
@@ -890,14 +891,24 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         const next = { ...current }
         for (const [key, scope] of Object.entries(current)) {
           const tabs = scope.tabs.filter((tab) => tab.readOnly || isProjectBot(tab, tab.ownerProjectId)
-            || !entries.some((entry) => entry.id === tab.worktreeId || entry.tab.projectId === tab.projectId))
+            || !entries.some((entry) => entry.id === tab.worktreeId || entry.tab?.projectId === tab.projectId
+              || (entry.ownerProjectId === tab.ownerProjectId && entry.cwd === tab.cwd)))
           if (tabs.length !== scope.tabs.length) next[key] = {
             ...scope, tabs, activeId: tabs.some((tab) => tab.id === scope.activeId) ? scope.activeId : LEGACY_ID,
           }
         }
         return next
       })
-    }).catch((error: unknown) => { if (!disposed) onError?.(error) })
+    }).catch((error: unknown) => {
+      if (disposed) return
+      // A failed restart check must not grant writes or claim a potentially trashed tree.
+      setScopes((current) => Object.fromEntries(Object.entries(current).map(([key, scope]) => [key, {
+        ...scope,
+        tabs: scope.tabs.map((tab) => !tab.readOnly && !isProjectBot(tab, tab.ownerProjectId)
+          && (tab.worktreeId || tab.cwd !== tab.sourceCwd) ? { ...tab, needsValidation: true } : tab),
+      }])))
+      onError?.(error)
+    })
       .finally(() => { if (!disposed) setReconciledTrash(true) })
     return () => { disposed = true }
   }, [onError])

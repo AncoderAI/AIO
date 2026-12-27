@@ -441,6 +441,19 @@ describe('headless worktree process recovery', () => {
       expect(await readFile(join(dirty.cwd, 'untracked.txt'), 'utf8')).toBe('keep')
       expect(await readFile(join(ignored.cwd, 'local-secrets', 'settings.txt'), 'utf8')).toBe('keep ignored')
       expect((await git(unmerged.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(unmergedHead)
+      const recover = (ownerId: string) => service.request('projects:recover-session-agent-worktree', ownerId, unmerged.cwd)
+      await expect(recover(otherOwner.id)).rejects.toThrow()
+      await git(unmerged.cwd, 'switch', '-c', 'unexpected-branch')
+      await expect(recover(owner.id)).rejects.toThrow('different branch')
+      expect(await service.request('projects:list-trashed-agent-worktrees')).toHaveLength(2)
+      await git(unmerged.cwd, 'switch', unmerged.branch)
+      await expect(recover(owner.id)).resolves.toMatchObject({
+        id: unmerged.id, ownerProjectId: owner.id, projectId: unmerged.projectId, cwd: unmerged.cwd,
+        branch: unmerged.branch, kind: 'headless', role: 'bot', agent: unmerged.agent, status: 'ready',
+      })
+      expect(await service.request('projects:list-trashed-agent-worktrees')).toMatchObject([{ id: ignored.id }])
+      expect((await git(unmerged.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(unmergedHead)
+      expect(await service.request('projects:list-agent-worktrees', source, false)).toHaveLength(3)
       await expect(stat(active.cwd)).resolves.toBeDefined()
     } finally {
       await service.close().catch(() => undefined)
@@ -476,6 +489,7 @@ describe('headless worktree process recovery', () => {
         id: 'busy-tab', ordinal: 1, projectId: worktree.projectId, cwd: worktree.cwd,
         ownerProjectId: owner.id, sourceCwd: owner.primaryFolder, provider: 'grok-build', worktreeId: worktree.id,
       })).toBe(true)
+      await expect(service.request('projects:recover-session-agent-worktree', owner.id, worktree.cwd)).rejects.toThrow()
       expect(await service.request('projects:clear-agent-worktree-trash')).toEqual({
         removed: [], retained: [{ id: worktree.id, reason: 'busy' }],
       })

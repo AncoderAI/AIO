@@ -74,7 +74,10 @@ export function headlessHistoryWorktree(
     return platform === 'win32' ? normalized.toLowerCase() : normalized
   }
   const target = pathKey(cwd)
-  if (trash.some((entry) => entry.ownerProjectId === project.id && pathKey(entry.cwd) === target)) return { readOnly: true }
+  const trashed = trash.find((entry) => entry.ownerProjectId === project.id && pathKey(entry.cwd) === target)
+  if (trashed) return { readOnly: true, recoverable: trashed.tab?.role === 'bot' }
+  // A foreign trash entry must not fall through to the removed-directory heuristic.
+  if (trash.some((entry) => pathKey(entry.cwd) === target)) return { readOnly: true }
   const worktree = worktrees.find((entry) => pathKey(entry.cwd) === target)
   if (worktree) return worktree.status === 'missing' || worktree.released ? { readOnly: true, recoverable: worktree.ownerProjectId === project.id && worktree.role === 'bot' } : { worktree, readOnly: false }
   const projectFolder = [project.primaryFolder, project.path, ...project.folders].some((folder) => pathKey(folder) === target)

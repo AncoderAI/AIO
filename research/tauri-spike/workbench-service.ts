@@ -1439,7 +1439,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       const owner = context.store.getProjects().find(project => project.id === ownerId)
       if (!owner) throw new Error('The owner project is unavailable')
       const previous = (await context.agentWorktrees.all()).find(item => item.ownerProjectId === ownerId && relative(item.cwd, cwd) === '')
-      const restored = await context.agentWorktrees.restoreBotWorktree(ownerId, cwd, owner.primaryFolder)
+      const restored = await context.agentWorktrees.restoreBotWorktree(ownerId, cwd, owner.primaryFolder, { includeTrash: true })
       if (restored) {
         await authorizedCwd(context, restored.cwd, restored.projectId)
         const mergeHistory = await worktreeMergeHistory(owner.primaryFolder, previous ?? restored)
