@@ -1,0 +1,9 @@
+# Keep files checked by the release formatter stable across Windows and Unix.
+scripts/release/*.mjs text eol=lf
+scripts/release/*.cjs text eol=lf
+scripts/release/*.json text eol=lf
+electron.vite.config.ts text eol=lf
+playwright.config.ts text eol=lf
+vitest.config.ts text eol=lf
+tests/release-scripts.test.ts text eol=lf
+.github/workflows/*.yml text eol=lf

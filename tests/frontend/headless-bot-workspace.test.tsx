@@ -1240,7 +1240,7 @@ describe('HeadlessBotWorkspace', () => {
       .toEqual(['original task', 'steer then fail'])
   })
 
-  it('does not let an unconfirmed input block later queued inputs', async () => {
+  it('allows an explicit new send after unconfirmed admission', async () => {
     let rejectStart!: (error: Error) => void
     run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
     await render()
@@ -1253,16 +1253,78 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('unknown delivery')
   })
 
-  it('ignores a stale paused flag when restoring a Bot queue', async () => {
+  const resumeQueue = async () => {
+    const button = [...container.querySelectorAll('button')].find((item) => item.textContent === 'Resume queue')
+    expect(button).toBeDefined()
+    await act(async () => button!.click())
+  }
+
+  it('holds an existing follow-up when the Bot admission response is lost', async () => {
+    let rejectStart!: (error: Error) => void
+    run.mockImplementationOnce(() => new Promise<HeadlessTask>((_resolve, reject) => { rejectStart = reject }))
+    await render()
+    await typeAndSend('unknown delivery')
+    await typeAndSend('already waiting')
+    await act(async () => rejectStart(new Error('connection closed')))
+    expect(container.textContent).toContain('Delivery needs confirmation')
+    expect(run).toHaveBeenCalledTimes(1)
+    await resumeQueue()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'already waiting' })
+  })
+
+  it('holds queued Bot input through a simulated provider disconnect, reconnect and reload', async () => {
+    await render()
+    await typeAndSend('work in progress')
+    await typeAndSend('verify the change')
+    await act(async () => {
+      window.dispatchEvent(new Event('offline'))
+      pending.get('job-claude-0')!.result.resolve({
+        id: 'job-claude-0', pluginId: 'claude', status: 'failed', text: 'partial', resume: 'native-1',
+        error: 'Network request failed: ECONNRESET',
+      })
+    })
+    await act(async () => { window.dispatchEvent(new Event('online')) })
+    expect(run).toHaveBeenCalledTimes(1)
+    act(() => root.unmount())
+    root = createRoot(container)
+    await render()
+    expect(run).toHaveBeenCalledTimes(1)
+    await resumeQueue()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(run.mock.calls[1][0]).toMatchObject({ prompt: 'verify the change', resume: 'native-1' })
+  })
+
+  it.each(['missing', 'network failure', 'unconfirmed admission'])('pauses restored Bot follow-ups after %s', async (reason) => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    const uncertain = reason === 'unconfirmed admission'
+    savePendingInputs(window.localStorage, key, 'claude', [
+      ...(uncertain ? [{ id: 'first', text: 'unknown delivery', status: 'uncertain' as const }] : []),
+      { id: 'second', text: 'follow-up', status: 'pending' },
+    ], { cwd: '/repo', resume: 'native-1', jobId: uncertain ? undefined : 'old-job' })
+    Object.assign(window.prime!.headless!, { active: vi.fn(async () => []) })
+    if (reason === 'missing') getJob.mockRejectedValue(new Error('job not found'))
+    else getJob.mockResolvedValue({
+      id: 'old-job', pluginId: 'claude', role: 'bot', botConversationId: 'conversation-1',
+      status: 'failed', text: '', error: 'Connection lost',
+    })
+    await render()
+    expect(run).not.toHaveBeenCalled()
+    await resumeQueue()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'follow-up', resume: 'native-1' })
+  })
+
+  it('honors a saved Bot pause until explicitly resumed', async () => {
     const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
     savePendingInputs(window.localStorage, key, 'claude', [
-      { id: 'stale-paused', text: 'send despite stale pause', status: 'pending' },
+      { id: 'paused', text: 'wait for resume', status: 'pending' },
     ], { cwd: '/repo', resume: 'resume-bot', paused: true })
     await render()
-    // Bot queues have no visible pause/resume controls, so honouring a stored
-    // pause would strand this input without any way to release it.
+    expect(run).not.toHaveBeenCalled()
+    await resumeQueue()
     await vi.waitFor(() => expect(run).toHaveBeenCalledWith(
-      expect.objectContaining({ prompt: 'send despite stale pause', resume: 'resume-bot' }),
+      expect.objectContaining({ prompt: 'wait for resume', resume: 'resume-bot' }),
       expect.any(Function),
       expect.any(AbortSignal),
     ))

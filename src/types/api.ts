@@ -480,6 +480,7 @@ export interface AgentWorktreeCreateOptions {
 }
 
 export interface AgentWorktreeRecord {
+  recoveryWarning?: string
   id: string
   ownerProjectId: string
   /** Project grant used to authorize processes inside the worktree. */
@@ -1064,6 +1065,7 @@ export interface FeishuState {
 }
 
 export interface HeadlessJob {
+  recoveryWarning?: string
   prediction?: import('../lib/prediction-protocol').Prediction
   predictionId?: string
   inputPredictionAvailable?: boolean

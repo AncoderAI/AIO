@@ -9,6 +9,8 @@ type ResumeAction = 'continue' | 'retry' | 'confirm'
 
 interface WorkflowPanelProps {
   runs: readonly WorkflowRun[]
+  initialQuery?: 'loading' | 'failed' | 'ready'
+  starting?: boolean
   disabled?: boolean
   issues?: readonly WorkflowIssue[]
   onLoadMore?(): Promise<void>
@@ -43,7 +45,7 @@ function actionableStage(run: WorkflowRun): WorkflowStage | undefined {
 }
 
 export function WorkflowPanel({
-  runs, disabled, onStart, onResume, onRevealWorkspace, issues = [], onLoadMore, onResolveIssue, onReport,
+  runs, disabled, initialQuery = 'ready', starting, onStart, onResume, onRevealWorkspace, issues = [], onLoadMore, onResolveIssue, onReport,
 }: WorkflowPanelProps) {
   const { locale } = useI18n()
   const zh = locale === 'zh-CN'
@@ -52,6 +54,7 @@ export function WorkflowPanel({
   const { prompt } = draft
   const [agent, setAgent] = useState<WorkflowAgent>('codex')
   const [busy, setBusy] = useState<string>()
+  const startDisabled = disabled || starting || Boolean(busy) || initialQuery !== 'ready' || !prompt.trim()
   const [report, setReport] = useState<{ id: string; text: string }>()
   const [summaries, setSummaries] = useState<Record<string, string>>({})
   const [authorizations, setAuthorizations] = useState<Record<string, boolean>>({})
@@ -85,7 +88,7 @@ export function WorkflowPanel({
             onSubmit={(event) => {
               event.preventDefault()
               const value = prompt.trim()
-              if (!value || disabled || busy) return
+              if (startDisabled) return
               void invoke('start', () => onStart({ prompt: value, agent })).then((succeeded) => {
                 if (succeeded) setDraft((current) => (current === draft ? { prompt: '' } : current))
               })
@@ -105,8 +108,8 @@ export function WorkflowPanel({
               <option value="claude">Claude</option>
               <option value="grok-build">Grok Build</option>
             </select>
-            <button type="submit" data-testid="workflow-start" className="button button--primary" disabled={disabled || Boolean(busy) || !prompt.trim()}>
-              {busy === 'start' ? (zh ? '启动中…' : 'Starting…') : zh ? '启动' : 'Start'}
+            <button type="submit" data-testid="workflow-start" className="button button--primary" disabled={startDisabled}>
+              {starting || busy === 'start' ? (zh ? '启动中…' : 'Starting…') : zh ? '启动' : 'Start'}
             </button>
           </form>
           {issues.length > 0 && (
@@ -313,7 +316,13 @@ export function WorkflowPanel({
               })}
             </div>
           ) : (
-            <p className="workflow-panel__empty">{zh ? '尚无工作流。启动后每次只执行一个阶段，结果会持久保存。' : 'No workflows yet. Each action runs one stage and saves its result.'}</p>
+            initialQuery === 'ready' ? (
+              <p className="workflow-panel__empty">{zh ? '尚无工作流。启动后每次只执行一个阶段，结果会持久保存。' : 'No workflows yet. Each action runs one stage and saves its result.'}</p>
+            ) : (
+              <p role="status">{initialQuery === 'failed'
+                ? zh ? '工作流加载失败，正在重试…' : 'Could not load workflows. Retrying…'
+                : zh ? '正在加载工作流…' : 'Loading workflows…'}</p>
+            )
           )}
           {onLoadMore && (
             <button

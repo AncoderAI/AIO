@@ -11,7 +11,11 @@ import type { SessionRecord } from '../../src/types/api'
 import { waitUntil } from '../helpers/wait'
 
 const dirs: string[] = []
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+const stores: JsonStateStore[] = []
+afterEach(async () => {
+  for (const store of stores.splice(0)) await store.beginShutdown()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
 const temp = (prefix: string) => { const dir = mkdtempSync(join(tmpdir(), prefix)); dirs.push(dir); return dir }
 const identities = (...paths: string[]) => Object.fromEntries(paths.map((path) => { const info = lstatSync(path, { bigint: true }); return [realpathSync(path), { dev: info.dev.toString(), ino: info.ino.toString() }] }))
 describe('security boundaries', () => {
@@ -29,6 +33,7 @@ describe('security boundaries', () => {
     const dir = temp('prime-work-project-')
     const folder = join(dir, 'project'); mkdirSync(folder)
     const store = new JsonStateStore(join(dir, 'state.json'))
+    stores.push(store)
     await store.update((state) => { state.projects.push({ id: 'project-1', harness: 'omp', name: 'Project', path: folder, folders: [folder], primaryFolder: folder, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(folder) }) })
     const service = new ProjectService(store, () => null)
     service.bindProviders({
@@ -46,6 +51,7 @@ describe('security boundaries', () => {
     const dir = temp('prime-work-inferred-')
     const folder = join(dir, 'project'); mkdirSync(folder)
     const store = new JsonStateStore(join(dir, 'state.json'))
+    stores.push(store)
     const service = new ProjectService(store, () => null)
     let branchCalls = 0
     service.bindProviders({

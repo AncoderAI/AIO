@@ -32,6 +32,7 @@ interface HeadlessWorkspaceTab {
   ownerProjectId: string
   sourceCwd: string
   sourceBranch?: string
+  createdFrom?: string
   provider: HeadlessProvider
   companionProvider?: HeadlessProvider
   role?: 'bot'
@@ -242,7 +243,7 @@ interface TabPreparation {
   provider: HeadlessProvider
   role?: 'bot'
   generation: number
-  target?: { id: string; projectId: string; cwd: string; branch: string }
+  target?: { id: string; projectId: string; cwd: string; branch: string; createdFrom?: string }
   pending?: Promise<void>
 }
 
@@ -517,9 +518,13 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         discardWorktree(entry.root, target.id)
         return
       }
-      entry.target = target
+      const createdFrom = entry.role === 'bot' ? target.targetBranch || target.baseCommit?.slice(0, 8) : undefined
+      entry.target = { ...target, createdFrom }
       if (!closingTabs.current.has(runtimeKey)) {
-        updateTab(entry.scope, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id })
+        updateTab(entry.scope, id, {
+          preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
+          ...(createdFrom ? { sourceBranch: createdFrom, createdFrom } : {}),
+        })
       }
     } catch (error) {
       if (!current()) return
@@ -719,9 +724,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     unavailableWorktrees.current.delete(record.id)
     updateTab(scope, tab.id, {
       projectId: record.projectId, cwd: record.cwd, branch: record.branch, worktreeId: record.id,
+      createdFrom: undefined, sourceBranch: record.targetBranch ?? record.baseCommit?.slice(0, 8),
       readOnly: false, archiveOnly: false, resume: undefined,
     })
-    return { mergeHistory: record.mergeHistory }
+    return { mergeHistory: record.mergeHistory, recoveryWarning: record.recoveryWarning }
   }
 
   const restoreWorktreeTab = useCallback((snapshot: AgentWorktreeTrashTab, projectCwd: string) => {
@@ -1026,6 +1032,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
             : other.projectId === (target?.projectId ?? tab.projectId) || other.cwd === (target?.cwd ?? tab.cwd))))) {
         const snapshot: AgentWorktreeTrashTab = { ...snapshotTab(tab), worktreeId,
           ...(target ? { projectId: target.projectId, cwd: target.cwd, branch: target.branch } : {}),
+          ...(entry?.target?.createdFrom ? { sourceBranch: entry.target.createdFrom } : {}),
         }
         if (projects?.trashAgentWorktree) {
           unavailableWorktrees.current.set(worktreeId, { ownerProjectId: tab.ownerProjectId, cwd: snapshot.cwd })
@@ -1055,7 +1062,10 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
       setScopes(next)
     } catch (error) {
       const target = preparations.current.get(runtimeKey)?.target
-      if (target) updateTab(scopeKeyValue, id, { preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id })
+      if (target) updateTab(scopeKeyValue, id, {
+        preparing: false, projectId: target.projectId, cwd: target.cwd, branch: target.branch, worktreeId: target.id,
+        ...(target.createdFrom ? { sourceBranch: target.createdFrom, createdFrom: target.createdFrom } : {}),
+      })
       onError?.(error)
     } finally {
       closingTabs.current.delete(runtimeKey)
@@ -1423,6 +1433,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           sourceCwd={tab.sourceCwd}
           worktreeId={tab.worktreeId}
           sourceBranch={tab.sourceBranch}
+          createdFrom={tab.readOnly ? undefined : tab.createdFrom}
           choice={tab.provider}
           model={tab.provider === 'grok-build' ? tab.grokBuildModel
             : tab.provider === 'codex' ? tab.codexModel : getModelRoute?.(tab.provider)}

@@ -63,6 +63,134 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it.each([false, true])('bases a new Bot on the main checkout from a linked worktree (detached=%s)', async (detached) => {
+    const { root, cwd } = await repository()
+    const linked = join(root, 'linked')
+    await git(cwd, 'worktree', 'add', '-q', '-b', 'linked-topic', linked)
+    const linkedHead = (await git(linked, 'rev-parse', 'HEAD')).stdout.trim()
+    await git(cwd, 'checkout', '-q', '-b', 'release/current')
+    await git(cwd, 'commit', '--allow-empty', '-qm', 'main checkout only')
+    if (detached) await git(cwd, 'checkout', '-q', '--detach')
+    const mainHead = (await git(cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    const manager = managerFor(root)
+    const bot = await manager.create(linked, { kind: 'headless', agent: 'codex', role: 'bot' })
+    expect(bot.baseCommit).toBe(mainHead)
+    expect(bot.targetBranch).toBe(detached ? undefined : 'release/current')
+    expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(mainHead)
+    const ordinary = await manager.create(linked, { kind: 'headless', agent: 'codex' })
+    expect(ordinary).toMatchObject({ baseCommit: linkedHead, targetBranch: 'linked-topic' })
+    if (detached) {
+      await git(linked, 'worktree', 'remove', bot.cwd)
+      const restored = await managerFor(root, 'fresh').recover({ ...bot, repositoryPath: linked })
+      expect(restored.targetBranch).toBeUndefined()
+      expect(restored.baseCommit).toBe(mainHead)
+    }
+  }, 30_000)
+
+  it('finishes registration after a crash following checkout of an advanced session tip', async () => {
+    const { root, cwd } = await repository()
+    const profile = 'registration-retry'
+    const manager = managerFor(root, profile)
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    await git(bot.cwd, 'commit', '--allow-empty', '-qm', 'tip')
+    const head = (await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    const state = join(root, profile, 'agent-worktrees-v1.json')
+    const ledger = JSON.parse(await readFile(state, 'utf8'))
+    Object.assign(ledger.worktrees[0], { released: true, status: 'missing', restoringHead: head })
+    await writeFile(state, JSON.stringify(ledger))
+    for (let i = 0; i < 2; i++) {
+      expect(await managerFor(root, profile).restoreBotWorktree('owner', bot.cwd, cwd))
+        .toMatchObject({ id: bot.id, status: 'ready', released: false })
+      expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(head)
+    }
+    expect(JSON.parse(await readFile(state, 'utf8')).worktrees[0].restoringHead).toBeUndefined()
+  }, 60_000)
+
+  it('rejects a linked session after its ref is deleted', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    await git(cwd, 'update-ref', '-d', `refs/heads/${bot.branch}`)
+    await expect(manager.restore(bot, cwd)).rejects.toThrow()
+  }, 30_000)
+
+  it.each([false, true])('recovers .omx after interruption and repeated reopen (checkout attached: %s)', async attached => {
+    const { root, cwd } = await repository()
+    const profile = 'interrupted-residue'
+    const manager = managerFor(root, profile)
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    if (!attached) {
+      await git(cwd, 'worktree', 'remove', bot.cwd)
+      await mkdir(bot.cwd)
+    }
+    const state = join(root, profile, 'agent-worktrees-v1.json')
+    const ledger = JSON.parse(await readFile(state, 'utf8'))
+    const token = '1dc80b32-8483-4324-87e1-ea92937b117a'
+    ledger.worktrees[0].residueToken = token
+    await writeFile(state, JSON.stringify(ledger))
+    const backup = `${bot.cwd}.omx-${token}`
+    await mkdir(backup)
+    await writeFile(join(backup, 'keep'), 'preserved')
+    for (let i = 0; i < 2; i++) {
+      const reopened = managerFor(root, profile)
+      expect(await reopened.restore(bot, cwd)).toMatchObject({ id: bot.id, status: 'ready' })
+      expect(await readFile(join(bot.cwd, '.omx', 'keep'), 'utf8')).toBe('preserved')
+      expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(bot.baseCommit)
+      expect(JSON.parse(await readFile(state, 'utf8')).worktrees[0].residueToken).toBeUndefined()
+    }
+  }, 60_000)
+
+  it('repairs stale ready Bot residue at the session tip without resetting active checkouts', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    await git(bot.cwd, 'commit', '--allow-empty', '-qm', 'session tip')
+    const tip = (await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    await git(cwd, 'worktree', 'remove', bot.cwd)
+    await mkdir(join(bot.cwd, '.omx'), { recursive: true })
+    await writeFile(join(bot.cwd, '.omx', 'keep'), 'state')
+    await manager.restore(bot, cwd)
+    expect(await readFile(join(bot.cwd, '.omx', 'keep'), 'utf8')).toBe('state')
+    expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(tip)
+    await manager.restore(bot, cwd)
+    await git(bot.cwd, 'switch', '-c', 'other')
+    await expect(manager.restore(bot, cwd)).rejects.toThrow('different branch')
+    expect((await git(bot.cwd, 'branch', '--show-current')).stdout.trim()).toBe('other')
+  }, 30_000)
+
+  it('reattaches a manually deleted Bot with stale Git registration', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    await rm(bot.cwd, { recursive: true })
+    await manager.restore(bot, cwd)
+    expect((await git(bot.cwd, 'branch', '--show-current')).stdout.trim()).toBe(bot.branch)
+  }, 30_000)
+
+  it.each(['delivery', 'merge', 'fallback'])('recovers a deleted Bot from %s', async source => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    await git(bot.cwd, 'commit', '--allow-empty', '-qm', 'session tip')
+    const tip = (await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    if (source === 'delivery') await manager.updateAutomation(bot.id, { phase: 'queued', deliveryCommit: tip })
+    if (source === 'merge') await git(cwd, 'merge', '--no-ff', '-m', `Merge branch '${bot.branch}'`, bot.branch)
+    await git(cwd, 'worktree', 'remove', bot.cwd)
+    await git(cwd, 'branch', '-D', bot.branch)
+    await git(cwd, 'commit', '--allow-empty', '-qm', 'later')
+    const restored = source === 'fallback'
+      ? await managerFor(root, 'fresh').recover({ ...bot, repositoryPath: cwd, baseCommit: undefined, targetBranch: 'gone' })
+      : await manager.restoreBotWorktree('owner', bot.cwd, cwd)
+    expect(restored?.id).toBe(bot.id)
+    const target = (await git(cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(source === 'fallback' ? target : tip)
+    if (source === 'fallback') {
+      expect(restored?.targetBranch).toBe('gone')
+      expect(restored).toHaveProperty('recoveryWarning', expect.stringContaining(target.slice(0, 12)))
+    }
+    else expect(restored).not.toHaveProperty('recoveryWarning')
+  }, 30_000)
+
   it('restores a released bot by owner and original cwd with the same identity and advanced branch', async () => {
     const { root, cwd } = await repository()
     const manager = managerFor(root)

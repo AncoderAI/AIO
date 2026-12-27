@@ -185,6 +185,15 @@ export class HeadlessWorktreeRecovery {
     await this.persist()
   }
 
+  async pauseInterruptedBot(projectId: string): Promise<void> {
+    await this.load()
+    const pending = this.state.pending.find(item => item.projectId === projectId && item.role === 'bot' && !item.completed)
+    if (!pending) return
+    if (!pending.resume && !pending.botConversationId) return this.clearProject(projectId)
+    this.interruptedBots.add(pending.worktreeId)
+    await this.recordRestartFailure(pending.worktreeId, 'Bot connection interrupted. Check the previous turn before continuing.')
+  }
+
   async clearProject(projectId: string): Promise<void> {
     await this.load()
     const previous = this.state.pending.length

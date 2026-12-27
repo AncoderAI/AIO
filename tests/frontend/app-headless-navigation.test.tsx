@@ -85,6 +85,7 @@ async function withTabs(check: (container: HTMLElement, resolve: () => void) => 
       listAgentWorktrees: vi.fn(async () => [{ id: 'existing', projectId: project.id, cwd: project.primaryFolder }]),
       listTrashedAgentWorktrees: vi.fn(empty),
     },
+    projectTools: { request: vi.fn() },
     headless: { run: vi.fn(), readSession, listSessions: empty, onEvent: subscribe },
     sessions: { list: empty, onChanged: subscribe },
     agent: { list: empty, onEvent: subscribe },
@@ -225,12 +226,15 @@ it.each(['writable', 'archived', 'failure', 'navigate'])('previews a loaded work
     await act(async () => container.querySelector<HTMLButtonElement>('.headless-workspace-tab [role="tab"]')!.click())
     const pending = deferred<{ ownerProjectId: string; cwd: string }[]>()
     trash.mockReturnValueOnce(pending.promise)
+    await act(async () => container.querySelector<HTMLButtonElement>('#workbench-project-tools-button')!.click())
+    expect(container.querySelector('.project-tools')).not.toBeNull()
     list.mockClear()
     read.mockClear()
     let opening!: Promise<void>
     act(() => { opening = openHistory(entry) })
     expect(highlighted(container)).toBe(entry.id)
     expect(container.querySelector('.headless-history-loading, .headless-history-content[inert]')).toBeNull()
+    expect(container.querySelector('#workbench-project-tools-button, .project-tools')).toBeNull()
     const preview = visibleTab(container)
     expect(preview?.getAttribute('data-headless-tab')).toBe('history-tree-session')
     expect(preview?.hasAttribute('inert')).toBe(true)
@@ -248,6 +252,7 @@ it.each(['writable', 'archived', 'failure', 'navigate'])('previews a loaded work
       else pending.resolve(archived ? [{ ownerProjectId: 'owner', cwd: entry.cwd }] : [])
       await opening
     })
+    expect(container.querySelector('.project-tools')).toBeNull()
     expect(container.querySelector('[data-headless-tab][inert], [data-headless-tab][aria-busy]')).toBeNull()
     if (outcome === 'navigate' || outcome === 'failure') {
       expect(visibleTab(container)?.getAttribute('data-headless-tab')).toBe(outcome === 'navigate' ? 'second' : 'first')

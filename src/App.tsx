@@ -1,8 +1,8 @@
 import { predictionSession } from '@/lib/prediction'
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createRef, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
 import { prewarmMemory, ProjectMemoryDialog } from '@/components/ProjectMemoryDialog'
-import { BookOpen, ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2, Wallet } from 'lucide-react'
+import { BookOpen, ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2, Wallet, Wrench } from 'lucide-react'
 import { readSidebarHistoryState, Sidebar, writeSidebarHistoryState } from '@/components/Sidebar'
 import { WorktreeTrash } from '@/components/WorktreeTrash'
 import { SubscriptionPanel } from '@/components/SubscriptionPanel'
@@ -407,6 +407,11 @@ export default function App() {
   }, [])
   const activeCwd = workspaceCwd(activeProject, activeSession)
   const workflowProjectKey = activeProjectId && activeCwd ? `${activeProjectId}\0${activeCwd}` : ''
+  const workflowScope = useMemo(() => ({
+    key: workflowProjectKey,
+    pendingStart: createRef<Promise<WorkflowRun>>(),
+  }), [workflowProjectKey])
+  const projectToolsAvailable = view === 'session' && !pendingHistory && !!workflowProjectKey && !!(bridge?.projectTools || bridge?.workflows)
   const codingSelectorAvailable = typeof window !== 'undefined'
     && Boolean((window as typeof window & { __TAURI__?: unknown }).__TAURI__)
   const mentionableSessions = useMemo(() => sessions.filter((session) => !session.archived
@@ -1301,6 +1306,19 @@ export default function App() {
   const shouldLoadSidebarProject = useStableCallback((id: string) => expandedHistoryProjects.has(id)
     || backgroundSidebarSessions[id]?.some((session) => session.status === 'running') === true)
   const [activeProjectBotOwnerId, setActiveProjectBotOwnerId] = useState<string>()
+  const [projectToolsScope, setProjectToolsScope] = useState<string>()
+  const currentToolsScope = JSON.stringify([
+    workflowProjectKey, workspace.workspaceGeneration, workspace.activeSessionId,
+    activeHeadlessHistoryId, activeProjectBotOwnerId, activeTerminalGroup?.activeTabId, filesOpen,
+  ])
+  const projectToolsOpen = projectToolsAvailable && !railPage && !gitGraphVisible && projectToolsScope === currentToolsScope
+  const navigateHeadless = useCallback((...args: Parameters<typeof cancelHistoryOpen>) => {
+    setProjectToolsScope(undefined)
+    cancelHistoryOpen(...args)
+  }, [cancelHistoryOpen])
+  useLayoutEffect(() => {
+    if (!projectToolsOpen) setProjectToolsScope(undefined)
+  }, [projectToolsOpen])
   const openProjectBot = useStableCallback(async (project: ProjectRecord) => {
     cancelHistoryOpen()
     const generation = workspace.workspaceRef.current.generation
@@ -1901,6 +1919,17 @@ export default function App() {
         if (gitGraphVisible) setGitGraphOpen(false)
         else openChanges()
       }}><GitBranch size={17} /></IconButton>
+      {projectToolsAvailable ? <IconButton
+        id="workbench-project-tools-button"
+        label={t('projectTools.toggle')}
+        aria-expanded={projectToolsOpen}
+        aria-controls="workbench-project-tools"
+        className={projectToolsOpen ? 'is-active' : ''}
+        onClick={() => {
+          setGitGraphOpen(false)
+          setProjectToolsScope(projectToolsOpen ? undefined : currentToolsScope)
+        }}
+      ><Wrench size={17} /></IconButton> : null}
       <DesktopIdeMenu projectRoot={activeProject?.primaryFolder} />
       {dualWorkspaceEnabled ? <LongRunPanel
         placement="rail"
@@ -1931,17 +1960,19 @@ export default function App() {
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
       <TitleToolbar notice={view === 'session' && dualWorkspaceEnabled ? changesCard : undefined} project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} showInspector={!gitGraphVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} terminalOpen={terminalVisible} onToggleTerminal={toggleTerminal} onCreateTerminal={codingSelectorAvailable ? createTerminal : undefined} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
-        {bridge?.projectTools && activeProjectId && activeCwd && view === 'session' ? (
-          <ProjectTools key={workflowProjectKey} api={bridge.projectTools} projectId={activeProjectId} cwd={activeCwd} />
+        {projectToolsOpen && activeProjectId && activeCwd ? (
+          <div id="workbench-project-tools" key={workflowScope.key}>
+            {bridge?.projectTools ? <ProjectTools api={bridge.projectTools} projectId={activeProjectId} cwd={activeCwd} /> : null}
+            {bridge?.workflows ? <ProjectWorkflows
+              pendingStart={workflowScope.pendingStart}
+              workflows={bridge.workflows}
+              projectId={activeProjectId}
+              cwd={activeCwd}
+              reportError={reportError}
+              onRevealWorkspace={revealInFileManager}
+            /> : null}
+          </div>
         ) : null}
-        {bridge?.workflows && activeProjectId && activeCwd ? <ProjectWorkflows
-          key={workflowProjectKey}
-          workflows={bridge.workflows}
-          projectId={activeProjectId}
-          cwd={activeCwd}
-          reportError={reportError}
-          onRevealWorkspace={revealInFileManager}
-        /> : null}
         <NightTaskList
           tasks={nightTasks}
           onPause={pauseNightTask}
@@ -2011,7 +2042,7 @@ export default function App() {
                   onActiveHistoryChange={setActiveHeadlessHistoryId}
                   onActiveProjectBotChange={setActiveProjectBotOwnerId}
                   onTrashChange={refreshTrashedWorktrees}
-                  onNavigate={cancelHistoryOpen}
+                  onNavigate={navigateHeadless}
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacyUpdatedAt={activeSession?.updatedAt}
                   legacyMessages={workspace.messages}
@@ -2093,27 +2124,52 @@ export default function App() {
   </div></I18nProvider>
 }
 
-function ProjectWorkflows({ workflows, projectId, cwd, reportError, onRevealWorkspace }: {
+function ProjectWorkflows({ workflows, projectId, cwd, pendingStart, reportError, onRevealWorkspace }: {
   workflows: WorkflowsApi
+  pendingStart: { current: Promise<WorkflowRun> | null }
   projectId: string
   cwd: string
   reportError(error: unknown): void
   onRevealWorkspace(path: string): void
 }) {
   const [page, setPage] = useState<WorkflowPage>({ runs: [], revision: '', issues: [] })
+  const [initialQuery, setInitialQuery] = useState<'loading' | 'failed' | 'ready'>('loading')
+  const [starting, setStarting] = useState(false)
   const revision = useRef<string | undefined>(undefined)
   const sequence = useRef(0)
   const active = useRef(false)
   const loadingHistory = useRef(false)
 
-  // The parent keys this component by project and cwd, including when switching back.
+  const applyRun = useCallback((run: WorkflowRun) => {
+    sequence.current += 1
+    setPage((previous) => ({ ...previous, runs: [run, ...previous.runs.filter((item) => item.id !== run.id)] }))
+  }, [])
+
+  // Keep the promise until a mounted panel in this workspace receives its result.
+  const observeStart = useCallback(async (request: Promise<WorkflowRun>) => {
+    setStarting(true)
+    const current = () => active.current && pendingStart.current === request
+    try {
+      const run = await request
+      if (current()) applyRun(run)
+    } catch (error) {
+      if (current()) reportError(error)
+    } finally {
+      if (current()) {
+        pendingStart.current = null
+        setStarting(false)
+      }
+    }
+  }, [applyRun, pendingStart, reportError])
+
   useLayoutEffect(() => {
     active.current = true
+    if (pendingStart.current) void observeStart(pendingStart.current)
     return () => {
       active.current = false
       sequence.current += 1
     }
-  }, [])
+  }, [observeStart, pendingStart])
 
   const refreshPage = useCallback(async (cursor?: string) => {
     const request = ++sequence.current
@@ -2121,7 +2177,10 @@ function ProjectWorkflows({ workflows, projectId, cwd, reportError, onRevealWork
     try {
       if (!workflows.page) {
         const runs = await workflows.list(projectId, cwd)
-        if (current()) setPage({ runs, revision: '', issues: [] })
+        if (current()) {
+          setPage({ runs, revision: '', issues: [] })
+          setInitialQuery('ready')
+        }
         return
       }
       const query = cursor ? { cursor } : revision.current === undefined ? {} : { revision: revision.current }
@@ -2142,8 +2201,12 @@ function ProjectWorkflows({ workflows, projectId, cwd, reportError, onRevealWork
       }
       revision.current = result.revision
       setPage(result)
+      setInitialQuery('ready')
     } catch (error) {
-      if (current()) throw error
+      if (current()) {
+        setInitialQuery((state) => state === 'ready' ? state : 'failed')
+        throw error
+      }
     }
   }, [cwd, projectId, workflows])
 
@@ -2181,19 +2244,23 @@ function ProjectWorkflows({ workflows, projectId, cwd, reportError, onRevealWork
     }
   }
 
-  async function updateRun(action: () => Promise<WorkflowRun>) {
-    const run = await perform(action)
-    if (!active.current) return
-    sequence.current += 1
-    setPage((previous) => ({ ...previous, runs: [run, ...previous.runs.filter((item) => item.id !== run.id)] }))
-  }
-
   return (
     <WorkflowPanel
+      initialQuery={initialQuery}
+      starting={starting}
       runs={page.runs}
       issues={page.issues}
-      onStart={(input) => updateRun(() => workflows.start(projectId, cwd, input))}
-      onResume={(id, input) => updateRun(() => workflows.resume(projectId, cwd, id, input))}
+      onStart={async (input) => {
+        if (pendingStart.current) return
+        const request = Promise.resolve().then(() => workflows.start(projectId, cwd, input))
+        pendingStart.current = request
+        void observeStart(request)
+        await request
+      }}
+      onResume={async (id, input) => {
+        const run = await perform(() => workflows.resume(projectId, cwd, id, input))
+        if (active.current) applyRun(run)
+      }}
       onRevealWorkspace={onRevealWorkspace}
       onLoadMore={page.nextCursor ? async () => {
         loadingHistory.current = true

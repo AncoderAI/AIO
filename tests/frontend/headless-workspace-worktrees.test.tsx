@@ -13,6 +13,41 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 beforeEach(() => { window.localStorage.clear() })
 
+it.each([
+  ['en', 'release/current', 'Worktree created from release/current'],
+  ['zh-CN', undefined, '已从 abcdef01 创建工作树'],
+] as const)('shows the actual new Bot worktree source only after creation (%s)', async (locale, targetBranch, message) => {
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const ref = createRef<HeadlessWorkspaceTabsHandle>()
+  const pending = deferred<Partial<AgentWorktreeRecord>>()
+  Object.defineProperty(window, 'prime', { configurable: true, value: {
+    headless: {}, projects: { createAgentWorktree: () => pending.promise },
+  } })
+  try {
+    await act(async () => root.render(<I18nProvider preference={locale}><HeadlessWorkspaceTabs ref={ref}
+      projectId="source" cwd="/linked" branch="linked-topic" legacy={() => null}
+    /></I18nProvider>))
+    await act(async () => ref.current!.openTab('codex', 'bot'))
+    expect(container.textContent).not.toContain(message)
+    await act(async () => pending.resolve({
+      id: 'tree', projectId: 'grant', cwd: '/tree', branch: 'aio/session/codex-bot-12345678',
+      baseCommit: 'abcdef01'.repeat(5), targetBranch,
+    }))
+    expect(container.textContent).toContain(message)
+    expect(container.textContent).not.toContain('linked-topic')
+    await act(async () => root.render(<I18nProvider preference={locale}><HeadlessWorkspaceTabs key="restored"
+      projectId="source" cwd="/linked" branch="linked-topic" legacy={() => null}
+    /></I18nProvider>))
+    expect(container.querySelector('[data-worktree-id="tree"]')).toBeTruthy()
+    expect(container.textContent).not.toContain(message)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
 it.each([undefined, 'bot'] as const)('opens PI from the %s headless menu and routes submissions to its worktree', async (role) => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
@@ -983,6 +1018,7 @@ it.each(['original', undefined])('recovers a cleaned bot once after retry with r
     expect(recover).toHaveBeenCalledTimes(2)
     expect(run).not.toHaveBeenCalled()
     await act(async () => pending.resolve({
+      recoveryWarning: 'Resumed from main (abc123)',
       mergeHistory: 'ab12345 merged feature',
       id: 'tree', ownerProjectId: 'source', projectId: 'isolated', cwd: removedCwd,
       branch: 'aio/bot', baseCommit: 'base', kind: 'headless', agent: 'omp', role: 'bot', status: 'ready',
@@ -993,6 +1029,7 @@ it.each(['original', undefined])('recovers a cleaned bot once after retry with r
       pluginId: 'omp', role: 'bot', projectId: 'isolated', cwd: removedCwd, worktreeId: 'tree',
       botConversationId: 'conversation',
     })
+    expect(page.textContent).toContain('Resumed from main (abc123)')
     expect(run.mock.calls[0][0].prompt).toContain('ab12345 merged feature')
     expect(run.mock.calls[0][0].resume).toBeUndefined()
     expect(run.mock.calls[0][0].prompt).toContain('Saved reply')

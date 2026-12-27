@@ -101,10 +101,11 @@ describe('RemoteService', () => {
       const address = new URL(url)
       const status = await new Promise((resolve, reject) => {
         get({
-          hostname: '127.0.0.1', port: address.port, ca: readFileSync(certPath), headers: { Host: address.host },
+          hostname: '127.0.0.1', port: address.port, agent: false, ca: readFileSync(certPath), headers: { Host: address.host },
         }, (response) => {
+          response.once('error', reject)
+          response.once('end', () => resolve(response.statusCode))
           response.resume()
-          resolve(response.statusCode)
         }).on('error', reject)
       })
       expect(status).toBe(200)
