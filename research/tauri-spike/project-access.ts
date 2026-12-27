@@ -1,8 +1,10 @@
 import { lstat, realpath, stat } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, relative, resolve } from 'node:path'
 
 import type { PersistedProject } from '../../electron/main/store'
 import { isPathWithin, requireString } from '../../electron/main/validation'
+import { CodeReaderService } from '../../electron/main/code-reader'
+import { canPreviewExternalFile } from '../../src/lib/code-file-kind'
 import { canOpenDocument } from '../../src/lib/open-document'
 import { projectBotConversationId } from './bot-conversation'
 
@@ -57,6 +59,26 @@ export async function resolveAuthorizedFolder(store: ProjectStore, value: string
 function isAbsoluteLocalPath(path: string): boolean {
   // On Windows require a drive-qualified path and exclude device paths, UNC paths, and alternate data streams.
   return process.platform === 'win32' ? /^[a-z]:[/\\][^:]*$/i.test(path) : isAbsolute(path)
+}
+
+export async function readTranscriptFile(value: unknown): Promise<string> {
+  const input = requireString(value, 'transcript file', { min: 1, max: 4096 })
+  if (!isAbsoluteLocalPath(input) || !canPreviewExternalFile(input)) throw new TypeError('Invalid local file')
+  const path = await realpath(input)
+  if (!isAbsoluteLocalPath(path) || !canPreviewExternalFile(path) || relative(input, path) !== '') {
+    throw new TypeError('Redirected files cannot be previewed')
+  }
+  const info = await lstat(path)
+  if (!info.isFile() || info.size > 512 * 1024) throw new TypeError('Expected a regular file up to 512 KiB')
+
+  // Keep the handle private to this request. No project authorizations or reusable handles escape.
+  const reader = new CodeReaderService(async () => ({ root: path, path }))
+  try {
+    const file = await reader.openCodeFile(path, path)
+    return await reader.readCodeText(file.id)
+  } finally {
+    await reader.closeAll()
+  }
 }
 
 export async function resolveAuthorizedDocument(store: ProjectStore, value: unknown): Promise<string> {

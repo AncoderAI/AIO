@@ -142,8 +142,9 @@ let threadId
 let turn = 0
 let resumed = false
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\n')
-const runCli = (args) => new Promise((resolve, reject) => {
-  const child = spawn(process.env.AIO_BOT_NODE, [process.env.AIO_BOT_CLI, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env })
+const runCli = (args, input) => new Promise((resolve, reject) => {
+  const child = spawn(process.env.AIO_BOT_NODE, [process.env.AIO_BOT_CLI, ...args], { stdio: ['pipe', 'pipe', 'pipe'], env: process.env })
+  child.stdin.end(input)
   let stdout = ''
   let stderr = ''
   child.stdout.on('data', (chunk) => { stdout += chunk })
@@ -206,6 +207,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       text = await runCli(['task-list', '--json'])
     } else if (prompt.includes('RECOVER KILLED TASK') || prompt.includes('TRY UNKNOWN TASK')) {
       text = await runCli(['task-continue', 'interrupted-child', 'recall-secret', '--json'])
+    } else if (prompt.includes('QUERY PROJECT BOT') && resumed) {
+      const memory = JSON.parse(await runCli(['project-memory', 'read', '--path', 'decisions/build', '--json']))
+      text = JSON.stringify({ memory, recalled: prompt.includes('长期约定-123') })
     } else if (prompt.includes('QUERY PROJECT BOT')) {
       const commands = [
         ['project-status'],
@@ -223,9 +227,15 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       const restricted = await runCli(['task-list', '--json']).then(() => false, (error) => String(error).includes('Project Bot token can only query'))
       const denied = await runCli(['project-send', '--id', foreignId, 'must fail']).then(() => false, () => true)
       const sent = await runCli(['project-send', '--id', ordinary.id, 'PROJECT DELIVERY', '--json'])
-      text = JSON.stringify({ reports, restricted, denied, sent: JSON.parse(sent) })
+      const page = ['--path', 'decisions/build', '--json']
+      if (!resumed) await runCli(['project-memory', 'put', ...page, '--stdin'], '长期约定-123')
+      const memory = JSON.parse(await runCli(['project-memory', 'read', ...page]))
+      text = JSON.stringify({ reports, restricted, denied, sent: JSON.parse(sent), memory, recalled: prompt.includes('长期约定-123') })
     } else if (prompt.includes('PROJECT DELIVERY')) {
       text = resumed ? 'ORIGINAL BOT RECEIVED' : 'WRONG SESSION'
+    } else if (prompt.includes('CHECK SHARED MEMORY')) {
+      const denied = await runCli(['project-memory', 'list', '--json']).then(() => false, () => true)
+      text = JSON.stringify({ denied, recalled: prompt.includes('长期约定-123') })
     } else if (prompt.includes('CHECK ORDINARY ISOLATION')) {
       text = await runCli(['project-status', '--json']).then(() => 'UNEXPECTED PROJECT ACCESS', (error) => String(error))
     } else if (prompt.includes('OVERLAP ')) {
@@ -296,7 +306,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
       })
       await waitForJob(service, unrelatedStart.id)
       const [foreign] = await service.request<Array<{ id: string }>>('headless:list-sessions', unrelated.id)
-      const bot = { ...ordinary, botConversationId: `project-bot-${owner.id}`, prompt: `QUERY PROJECT BOT FOREIGN_ID=${foreign.id}` }
+      const bot = { ...ordinary, botConversationId: `project-bot-${owner.id}`, prompt: `QUERY PROJECT BOT build FOREIGN_ID=${foreign.id}` }
       const subdirectory = join(owner.primaryFolder, 'subdirectory')
       await mkdir(subdirectory)
       await expect(service.request('headless:start', { ...bot, cwd: subdirectory })).rejects.toThrow(/primary folder/)
@@ -315,6 +325,8 @@ describe('named Bot tasks through a restarted workbench process', () => {
       const index = JSON.parse(await readFile(join(profile, 'bot-conversations-v1.json'), 'utf8'))
       expect(index.projectBots).toEqual([bot.botConversationId])
       expect(JSON.parse(result.text)).toMatchObject({
+        memory: { content: '长期约定-123' },
+        recalled: false,
         restricted: true,
         reports: [
           { projectId: owner.id },
@@ -338,7 +350,24 @@ describe('named Bot tasks through a restarted workbench process', () => {
       await expect(service.request('headless:start', { ...ordinary, resume: result.resume })).rejects.toThrow(/requires its authorized identity/)
       await expect(service.request('coding:send', { provider: 'codex', cwd: owner.primaryFolder, sessionId: result.resume, prompt: 'spoof' })).rejects.toThrow(/requires its authorized identity/)
       const resumed = await service.request<{ id: string }>('headless:start', { ...bot, resume: result.resume })
-      expect(await waitForJob(service, resumed.id)).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
+      const afterRestart = await waitForJob(service, resumed.id)
+      expect(afterRestart).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
+      expect(JSON.parse(afterRestart.text)).toMatchObject({ memory: { content: '长期约定-123' }, recalled: true })
+      const memory = (action: string, fields = {}) => service.request('projects:memory', owner.id, {
+        action, path: 'decisions/build', ...fields,
+      })
+      await expect(memory('put', { path: 'CON', content: 'invalid' })).rejects.toThrow(/Unsafe/)
+      await expect(memory('put', { content: 'stale', expectedVersion: 0 })).rejects.toThrow(/conflict/)
+      await memory('delete', { expectedVersion: 1 })
+      expect(await memory('history')).toMatchObject({ items: [{ content: null }, { content: '长期约定-123' }] })
+      await memory('restore', { version: 1, expectedVersion: 2 })
+      expect(await memory('read')).toMatchObject({ content: '长期约定-123' })
+      await expect(service.request('projects:memory', unrelated.id, { action: 'read', path: 'decisions/build' }))
+        .rejects.toThrow(/not found/)
+      const shared = await service.request<{ id: string }>('headless:start', {
+        ...ordinary, resume: ordinaryResult.resume, prompt: 'CHECK SHARED MEMORY build',
+      })
+      expect(JSON.parse((await waitForJob(service, shared.id)).text)).toEqual({ denied: true, recalled: true })
     } finally {
       await service.close().catch(() => undefined)
       await rm(root, { recursive: true, force: true, maxRetries: 3 })

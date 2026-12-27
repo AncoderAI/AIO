@@ -15,3 +15,6 @@ test-results
 __pycache__/
 .claude/settings.local.json
 .claude/launch.json
+/research/tauri-spike/memory-dist/
+/research/tauri-spike/sidecar/project-memory.cjs
+/research/tauri-spike/sidecar/project-memory-worker.cjs

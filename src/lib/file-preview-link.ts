@@ -1,4 +1,5 @@
-import { codeFileKind } from './code-file-kind'
+import { canPreviewExternalFile, codeFileKind } from './code-file-kind'
+import { resolveProjectPath } from './long-run-intent'
 
 export interface FilePreviewLink {
   path: string
@@ -41,6 +42,18 @@ export function parseFilePreviewLink(href: string): FilePreviewLink | undefined 
     ...(Number.isSafeInteger(line) && line > 0 ? { line } : {}),
     ...(Number.isSafeInteger(line) && line > 0 && Number.isSafeInteger(column) && column > 0 ? { column } : {}),
   }
+}
+
+export function transcriptFileTarget(file: FilePreviewLink, cwd: string, folders: readonly string[]) {
+  const path = file.absolute ? file.path : absoluteProjectPath(cwd, file.path)
+  for (const root of [...folders, cwd]) {
+    const relativePath = resolveProjectPath(path, root).path
+    if (!relativePath) continue
+    if (/\.html?$/i.test(path)) return { kind: 'html', path } as const
+    return { kind: 'project', root, relativePath } as const
+  }
+  if (file.absolute && canPreviewExternalFile(path)) return { kind: 'external', path } as const
+  return undefined
 }
 
 export function absoluteProjectPath(root: string, path: string): string {

@@ -635,7 +635,7 @@ it('hides a tab left in renderer storage after its worktree entered the recycle 
   }
 })
 
-function seedRestoredTab() {
+function seedRestoredTab(botConversationId?: string) {
   window.localStorage.setItem('aio.headless-workspace-tabs.v1', JSON.stringify({
     version: 1,
     scopes: {
@@ -643,7 +643,7 @@ function seedRestoredTab() {
         activeId: 'restored',
         tabs: [{
           id: 'restored', projectId: 'tree-project', cwd: '/tree/1', ownerProjectId: 'source',
-          sourceCwd: '/source', provider: 'claude', role: 'bot', resume: 'resume-1', ordinal: 1,
+          sourceCwd: '/source', provider: 'claude', role: 'bot', resume: 'resume-1', ordinal: 1, botConversationId,
         }],
       },
     },
@@ -678,6 +678,45 @@ it('hydrates a restored tab transcript on startup', async () => {
     act(() => root.unmount())
     container.remove()
     window.localStorage.clear()
+    Reflect.deleteProperty(window, 'prime')
+  }
+})
+
+it.each([false, true])('restores earlier turns after Bot adoption (settled before history = %s)', async (settled) => {
+  seedRestoredTab('bot-live')
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  const history = deferred<HeadlessSession>()
+  const job: HeadlessJob = {
+    id: 'live', pluginId: 'claude', projectId: 'tree-project', cwd: '/tree/1',
+    role: 'bot', status: 'running', text: 'live reply', resume: 'resume-1', botConversationId: 'bot-live',
+  }
+  let emit!: (job: HeadlessJob) => void
+  const headless = {
+    onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    listSessions: async () => [restoredSummary],
+    readSession: () => history.promise,
+    active: async () => [{ projectId: job.projectId, state: 'running', jobId: job.id, pluginId: job.pluginId, job }],
+  }
+  Object.defineProperty(window, 'prime', { configurable: true, value: { headless } })
+  try {
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      projectId="source" cwd="/source" branch="main" legacy={() => null} /></I18nProvider>))
+    expect(container.textContent).toContain('live reply')
+    if (settled) {
+      await act(async () => emit({ ...job, status: 'idle', text: 'live reply finished' }))
+      expect(container.textContent).toContain('live reply finished')
+    }
+    await act(async () => history.resolve({
+      ...restoredSummary, botConversationId: 'bot-live', messages: [
+        { role: 'user', text: 'old question' }, { role: 'assistant', text: 'old answer' },
+        { role: 'user', text: 'current question' },
+      ],
+    }))
+    expect(container.textContent).toMatch(/old question.*old answer.*current question.*live reply/s)
+  } finally {
+    act(() => root.unmount())
+    container.remove()
     Reflect.deleteProperty(window, 'prime')
   }
 })

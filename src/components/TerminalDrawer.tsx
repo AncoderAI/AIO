@@ -1,11 +1,13 @@
 import { ChevronDown, ClipboardPaste, Copy, Maximize2, Minimize2, Plus, Terminal as TerminalIcon, Trash2, X } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Terminal, type ITheme } from '@xterm/xterm'
+import type { ITheme, Terminal } from '@xterm/xterm'
+import { WorkbenchTerminal } from '@/lib/workbench-terminal'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { readClipboardText, writeClipboardText } from '@/lib/clipboard'
 import { detectRendererPlatform } from '@/lib/platform-shortcuts'
+import { createTerminalColorNormalizer } from '@/lib/terminal-colors'
 import { boundTerminalText, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS } from '@/lib/terminal-context'
 import { isTerminalCopyShortcut, isTerminalPasteShortcut } from '@/lib/terminal-paste'
 import type { TerminalAgent, TerminalPromptContext, TerminalSelectionContext } from '@/types/api'
@@ -349,7 +351,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     const container = containerRef.current
     if (!container) return
     const generation = ++mountGeneration.current
-    const terminal = new Terminal({
+    const terminal = new WorkbenchTerminal({
       cursorBlink: true,
       cursorStyle: 'bar',
       // Include a CJK face. The IME composition view copies this family; a Latin-only
@@ -473,9 +475,10 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
     })
 
     if (window.prime && cwd) {
+      const normalizeColors = createTerminalColorNormalizer()
       // Subscribe before create resolves: a fast shell can emit its prompt or exit before the IPC reply.
       offData = window.prime.terminal.onData((event) => {
-        if (event.terminalId === terminalIdRef.current) terminal.write(event.data, () => {
+        if (event.terminalId === terminalIdRef.current) terminal.write(normalizeColors(event.data), () => {
           checkStartupOutput()
           scheduleActiveContext()
         })
@@ -504,7 +507,7 @@ const TerminalView = forwardRef<TerminalViewHandle, TerminalViewProps>(function 
           if (sessionPathRef.current) await window.prime.terminal.bindSession(terminalId, sessionPathRef.current)
           scheduleActiveContext()
         }
-        if (initialOutput) terminal.write(initialOutput, () => {
+        if (initialOutput) terminal.write(normalizeColors(initialOutput), () => {
           checkStartupOutput()
           void bindCurrentSession().catch(() => undefined)
         })

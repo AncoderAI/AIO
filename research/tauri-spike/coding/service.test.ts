@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { CodingDelta, CodingSession } from '../../../src/types/coding'
 import { CodingCliService, detectCodingExecutable, type CodingRunner } from './service'
+import { HeadlessService } from '../headless-service'
 
 const testService = async (run: CodingRunner, opts: { available?: boolean; retention?: number } = {}) => {
   const directory = await mkdtemp(join(tmpdir(), 'aio-coding-'))
@@ -195,6 +196,53 @@ test('streams replies and resumes the original provider session after restart', 
   await restored.send({ cwd: harness.cwd, provider: 'codex', sessionId: started.id, prompt: 'next' })
   assert.equal((await settled).messages.length, 4)
   assert.deepEqual(inputs, [undefined, 'native-id'])
+})
+
+test('Bot history keeps the actual job ID on replies and accepted steers across pages and restart', async (t) => {
+  const harness = await testService(async (turn) => {
+    turn.onDelta('reply')
+    await new Promise<void>((resolve) => {
+      turn.onSteerReady?.(async () => { resolve(); return true })
+      turn.signal.addEventListener('abort', () => resolve(), { once: true })
+    })
+    return { nativeId: 'native', text: 'reply', finalText: 'reply' }
+  })
+  const coding = harness.make()
+  t.after(async () => { await coding.stopAll(); await harness.cleanup() })
+  const headless = new HeadlessService({
+    authorize: async (_, cwd) => cwd,
+    requireReady: async () => process.execPath,
+    prepareBot: async () => ({ id: 'bot', environment: {}, systemPrompt: 'Bot' }),
+    startCoding: (provider, cwd, prompt, _images, _model, _resume, admitted, _env, executable, _effort, role) =>
+      coding.send({ provider, cwd, prompt, headlessJobId: 'forged' }, admitted, executable,
+        { role, headlessJobId: admitted.headlessJobId }),
+    cancelCoding: (id) => coding.cancel(id),
+    startOmp: async () => { throw new Error('Unexpected OMP launch') },
+    cancelOmp: async () => false,
+    publish: () => {},
+  })
+  const settled = harness.terminal()
+  const job = await headless.start({
+    projectId: 'project', cwd: harness.cwd, pluginId: 'codex', role: 'bot', prompt: 'task', headlessJobId: 'forged',
+  })
+  assert.ok(job.resume)
+  assert.equal(await coding.steer(job.resume, 'more context'), true)
+  await settled
+  await coding.stopAll()
+  const reopened = harness.make()
+  await reopened.restore()
+  const read = (before?: string, limit?: number) =>
+    reopened.readHeadlessHistory('project', job.resume!, async () => true, before, limit)
+  const history = await read()
+  assert.deepEqual(history?.messages.map(({ role, headlessJobId }) => [role, headlessJobId]), [
+    ['user', undefined], ['user', job.id], ['assistant', job.id],
+  ])
+  const latest = await read(undefined, 1)
+  assert.equal(latest?.messages[0].headlessJobId, job.id)
+  assert.ok(latest?.olderCursor)
+  const previous = await read(latest.olderCursor, 1)
+  assert.equal(previous?.messages[0].text, 'more context')
+  assert.equal(previous?.messages[0].headlessJobId, job.id)
 })
 
 test('persists steered input between the reply text streamed before and after it', async (t) => {

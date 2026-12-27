@@ -11,13 +11,13 @@ type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | '
 
 const MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024
 const MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1000
-const MAX_REPORT_BODY_BYTES = 128 * 1024
+const MAX_BODY_BYTES = 128 * 1024
 const MAX_EVENT_RESPONSE_BYTES = 32 * 1024 * 1024
 const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const TASK_NAME = BATCH_ID
 
 interface ParsedCommand {
-  command: BotCommand | ProjectBotCommand | 'project-send'
+  command: BotCommand | ProjectBotCommand | 'project-send' | 'project-memory'
   args: Record<string, unknown>
   json: boolean
 }
@@ -35,6 +35,7 @@ Usage:
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
   aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
   aio-bot project-send --id <session-id> <prompt>|--stdin [--json]
+  aio-bot project-memory --help
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
@@ -52,6 +53,18 @@ Usage:
 
 Commands operate within the current AIO Bot session.`
 
+const MEMORY_HELP = `Usage: aio-bot project-memory <command> [--json]
+  list [--path <prefix>] [--offset N]
+  search --query <text> [--offset N]
+  read --path <path>
+  put --path <path> --stdin [--expected-version N]    Pipe UTF-8 content. Omit N only to create.
+  delete --path <path> --expected-version N
+  history --path <path> [--offset N]    List version summaries
+  history --path <path> --version N     Read one full version
+  restore --path <path> --version N --expected-version CURRENT
+  Use version from read or currentVersion from history. On conflict, read again and merge.
+  sync    Sync project memory files`
+
 function fail(message: string): never {
   throw new Error(message)
 }
@@ -63,13 +76,54 @@ function hasControlCharacter(value: string): boolean {
   })
 }
 
-export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } {
+export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; topic?: 'project-memory' } {
   const values = [...argv]
   const jsonIndex = values.indexOf('--json')
   const json = jsonIndex >= 0
   if (json) values.splice(jsonIndex, 1)
-  if (values.includes('--help') || values.includes('-h') || values.length === 0) return { help: true }
+  if (values.includes('--help') || values.includes('-h') || values.length === 0) {
+    return values[0] === 'project-memory' ? { help: true, topic: 'project-memory' } : { help: true }
+  }
   const command = values.shift()
+  if (command === 'project-memory') {
+    const action = values.shift()
+    if (!action || !['list', 'search', 'read', 'put', 'delete', 'history', 'restore', 'sync'].includes(action)) {
+      fail('project-memory requires list, search, read, put, delete, history, restore or sync')
+    }
+    const flags = action === 'history' ? ['--path', '--offset', '--version']
+      : action === 'restore' ? ['--path', '--version', '--expected-version']
+      : action === 'put' || action === 'delete' ? ['--path', '--expected-version']
+      : action === 'sync' ? []
+      : ['--path', '--query', '--offset']
+    const args: Record<string, unknown> = { action }
+    for (let index = 0; index < values.length; index++) {
+      const flag = values[index]
+      if (flag === '--stdin' && !args.stdin) {
+        args.stdin = true
+        continue
+      }
+      const key = flag === '--expected-version' ? 'expectedVersion' : flag.slice(2)
+      const value = values[++index]
+      if (!flags.includes(flag) || key in args || value === undefined || value.startsWith('--')) {
+        fail('Invalid option for project-memory')
+      }
+      if (key === 'offset' || key === 'version' || key === 'expectedVersion') {
+        const number = Number(value)
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || (key === 'version' && number < 1)) {
+          fail(`Invalid project-memory ${key}`)
+        }
+        args[key] = number
+      } else {
+        args[key] = value
+      }
+    }
+    if ((action === 'history' || action === 'restore') && !args.path) fail(`project-memory ${action} requires --path`)
+    if (action === 'history' && 'version' in args && 'offset' in args) fail('Use either --version or --offset')
+    if (action === 'restore' && !args.version) fail('project-memory restore requires --version')
+    if (action === 'put' && !args.stdin) fail('project-memory put requires --stdin')
+    if (action !== 'put' && args.stdin) fail('Only project-memory put accepts --stdin')
+    return { command, args, json }
+  }
   if (command === 'project-send') {
     const [flag, id, prompt] = values
     if (values.length !== 3 || flag !== '--id' || !isProjectSessionId(id)
@@ -226,9 +280,35 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
   fail(`Unknown command: ${command}`)
 }
 
+async function requestMemoryHistory(baseUrl: string, token: string, args: ParsedCommand['args']) {
+  const { version, ...query } = args
+  // The shared UI endpoint returns full revisions, newest first.
+  for (;;) {
+    const { items, hasMore, currentVersion } = await request(baseUrl, token, '/v1/project-memory', 'POST', query, 0)
+    if (!Array.isArray(items)) fail('Invalid project memory history')
+    if (version === undefined) {
+      return {
+        currentVersion,
+        items: items.map(({ version, updatedAt, content }) => ({
+          version, updatedAt, deleted: content === null,
+          summary: content === null ? '' : Array.from(String(content).replace(/\s+/g, ' ').trim()).slice(0, 120).join(''),
+        })),
+        hasMore,
+      }
+    }
+    const match = items.find((item) => item.version === version)
+    if (match) return match
+    if (!hasMore || !items.length || items.at(-1).version < Number(version)) fail('Project memory version not found')
+    query.offset = Number(query.offset ?? 0) + items.length
+  }
+}
+
 export async function requestBotControl(baseUrl: string, token: string, parsed: ParsedCommand, timeoutMs = 10_000): Promise<unknown> {
-  if (parsed.command === 'project-send') {
-    return request(baseUrl, token, '/v1/project-send', 'POST', parsed.args, 0)
+  if (parsed.command === 'project-memory' && parsed.args.action === 'history') {
+    return requestMemoryHistory(baseUrl, token, parsed.args)
+  }
+  if (parsed.command === 'project-send' || parsed.command === 'project-memory') {
+    return request(baseUrl, token, `/v1/${parsed.command}`, 'POST', parsed.args, 0)
   }
   if (isProjectBotCommand(parsed.command)) {
     return request(baseUrl, token, `/v1/${parsed.command}?${parsed.args.query}`, 'GET', undefined, timeoutMs)
@@ -507,20 +587,32 @@ function renderResult(value: unknown): string {
 export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: Readable = process.stdin): Promise<string> {
   const parsed = parseBotCliArgs(argv)
   if ('help' in parsed) {
-    return HELP
+    return parsed.topic === 'project-memory' ? MEMORY_HELP : HELP
   }
   const baseUrl = env.AIO_BOT_API_URL
   const token = env.AIO_BOT_CAPABILITY
   if (!baseUrl || !token) fail('This command must run inside an AIO Bot session')
-  if (parsed.args.stdin) {
-    if ((stdin as Readable & { isTTY?: boolean }).isTTY) fail(`Pipe UTF-8 text to ${parsed.command} --stdin`)
+  if (parsed.args.stdin && (stdin as Readable & { isTTY?: boolean }).isTTY) fail(`Pipe UTF-8 text to ${parsed.command} --stdin`)
+  if (parsed.args.stdin && parsed.command === 'project-memory') {
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    let content = ''
+    let bytes = 0
+    for await (const chunk of stdin) {
+      const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+      bytes += buffer.byteLength
+      if (bytes > MAX_BODY_BYTES) fail('Project memory exceeds the request limit')
+      content += decoder.decode(buffer, { stream: true })
+    }
+    parsed.args.content = content + decoder.decode()
+    delete parsed.args.stdin
+  } else if (parsed.args.stdin) {
     stdin.setEncoding('utf8')
     let value = ''
     for await (const chunk of stdin) {
       const text = String(chunk)
       value += text
       if (parsed.command !== 'report' && value.length > 64 * 1024) fail('Task text exceeds 64 KiB')
-      if (parsed.command === 'report' && Buffer.byteLength(value) > MAX_REPORT_BODY_BYTES) fail('Report summary exceeds the request limit')
+      if (parsed.command === 'report' && Buffer.byteLength(value) > MAX_BODY_BYTES) fail('Report summary exceeds the request limit')
     }
     if (!value.trim()) fail(`No ${parsed.command === 'report' ? 'report summary' : 'task text'} on stdin`)
     delete parsed.args.stdin
@@ -534,7 +626,7 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
       parsed.args.tasks = plan.tasks
     } else if (parsed.command === 'task-start' || parsed.command === 'task-continue' || parsed.command === 'project-send') parsed.args.prompt = value
     else {
-      if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_REPORT_BODY_BYTES) {
+      if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_BODY_BYTES) {
         fail('Report summary exceeds the request limit after JSON encoding')
       }
       parsed.args.summary = value

@@ -125,6 +125,29 @@ describe('session worktree automatic integration', () => {
     expect(git(current.repositoryPath, 'log', '--merges', '--format=%P', 'main').split(/\r?\n/).some((line) => line.includes(second.commit))).toBe(true)
   }, 30_000)
 
+  it('preserves leading spaces in the first NUL-delimited conflict path through staging', async () => {
+    const current = fixture()
+    const filename = '  conflict.txt'
+    const first = delivery(current.root, current.repositoryPath, 'space-first', (path) => writeFileSync(join(path, filename), 'first\n'))
+    const second = delivery(current.root, current.repositoryPath, 'space-second', (path) => writeFileSync(join(path, filename), 'second\n'))
+    const observed: string[][] = []
+    const result = await integrateSessionWorktrees({
+      repositoryPath: current.repositoryPath,
+      targetBranch: 'main',
+      integrationId: 'space-resolution',
+      managedRoot: current.managedRoot,
+      deliveries: [first, second],
+      resolveConflict: async (path, conflicts) => {
+        observed.push([...conflicts])
+        writeFileSync(join(path, filename), 'resolved\n')
+      },
+      verify: async () => undefined,
+    })
+    expect(observed).toEqual([[filename]])
+    expect(result.status).toBe('completed')
+    expect(git(current.repositoryPath, 'show', `main:${filename}`)).toBe('resolved')
+  }, 180_000)
+
   it('retains a conflicted integration for an agent and leaves the target untouched', async () => {
     const current = fixture()
     const first = delivery(current.root, current.repositoryPath, 'first-conflict', (path) => writeFileSync(join(path, 'shared.txt'), 'first\n'))

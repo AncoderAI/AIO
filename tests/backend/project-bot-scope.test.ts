@@ -7,12 +7,17 @@ import { projectBotConversationId } from '../../research/tauri-spike/bot-convers
 import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
 import { type ProjectBotCommand, projectBotQuery } from '../../research/tauri-spike/project-bot-commands'
 import {
-  checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, validateProjectBotScope,
+  checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope,
 } from '../../research/tauri-spike/project-bot-service'
 import { ProjectBotTerminalView } from '../../research/tauri-spike/project-bot-terminal-view'
 import type { AgentWorktreeRecord } from '../../src/types/api'
 
 const roots: string[] = []
+it('only falls back to local memory after a successful lookup without a worktree', async () => {
+  expect(await resolveMemoryOwner('child', async () => ({ ownerProjectId: 'parent' }))).toBe('parent')
+  expect(await resolveMemoryOwner('standalone', async () => undefined)).toBe('standalone')
+  expect(await resolveMemoryOwner('child', async () => { throw new Error('offline') })).toBeUndefined()
+})
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
 })

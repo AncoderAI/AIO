@@ -36,6 +36,29 @@ function repository(): string {
 }
 
 describe('GitService history', () => {
+  it('shows committed gitlink changes even when the submodule is ignored', async () => {
+    const cwd = repository()
+    const service = new GitService(async (candidate) => candidate)
+    const before = git(cwd, 'rev-parse', 'HEAD~1')
+    const after = git(cwd, 'rev-parse', 'HEAD')
+    writeFileSync(join(cwd, '.gitmodules'), '[submodule "demo"]\n  path = lib\n  url = ./lib\n  ignore = all\n')
+    git(cwd, 'add', '.gitmodules')
+    git(cwd, 'update-index', '--add', '--cacheinfo', `160000,${before},lib`)
+    git(cwd, 'commit', '-qm', 'add submodule')
+    const base = git(cwd, 'rev-parse', 'HEAD')
+    git(cwd, 'update-index', '--cacheinfo', `160000,${after},lib`)
+    git(cwd, 'commit', '-qm', 'update submodule')
+    const target = git(cwd, 'rev-parse', 'HEAD')
+    const file = { path: 'lib', status: 'M' }
+    expect((await service.commitDetails(cwd, target)).files).toEqual([file])
+    expect(await service.compareCommits(cwd, base, target)).toEqual([file])
+    for (const from of [undefined, base]) {
+      const patch = await service.commitDiff(cwd, target, file, from)
+      expect(patch.text).toContain(`-Subproject commit ${before}`)
+      expect(patch.text).toContain(`+Subproject commit ${after}`)
+    }
+  })
+
   it('returns a bounded graph with parent links, branch refs and a truncation signal', async () => {
     const cwd = repository()
     const service = new GitService(async (candidate) => candidate)

@@ -24,7 +24,7 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// cli-plugins/claude/command.ts
+// research/tauri-spike/cli-plugins/claude/command.ts
 function schemaPrefix(input) {
   let depth = 0;
   if (input.startsWith("{")) {
@@ -89,22 +89,22 @@ function claudeFeatures(operation) {
   return features;
 }
 var init_command = __esm({
-  "cli-plugins/claude/command.ts"() {
+  "research/tauri-spike/cli-plugins/claude/command.ts"() {
   }
 });
 
-// cli-plugins/diagnostic-tail.ts
+// research/tauri-spike/cli-plugins/diagnostic-tail.ts
 function appendDiagnosticTail(previous, chunk, limit) {
   const tail = chunk.subarray(Math.max(0, chunk.length - limit));
   const remaining = limit - tail.length;
   return Buffer.concat([previous.subarray(Math.max(0, previous.length - remaining)), tail]);
 }
 var init_diagnostic_tail = __esm({
-  "cli-plugins/diagnostic-tail.ts"() {
+  "research/tauri-spike/cli-plugins/diagnostic-tail.ts"() {
   }
 });
 
-// ../../electron/main/lib/async.ts
+// electron/main/lib/async.ts
 function createAdmissionQueue(options) {
   if (!Number.isInteger(options.maxConcurrent) || options.maxConcurrent < 1) throw new RangeError("maxConcurrent must be a positive integer");
   if (!Number.isInteger(options.maxPending) || options.maxPending < 0) throw new RangeError("maxPending must be a non-negative integer");
@@ -169,11 +169,11 @@ function createAdmissionQueue(options) {
   };
 }
 var init_async = __esm({
-  "../../electron/main/lib/async.ts"() {
+  "electron/main/lib/async.ts"() {
   }
 });
 
-// ../../electron/main/process-utils.ts
+// electron/main/process-utils.ts
 function safeChildEnvironment(extra = {}, options = {}) {
   const env = { ...process.env, ...extra };
   for (const key of [
@@ -192,7 +192,7 @@ function safeChildEnvironment(extra = {}, options = {}) {
 }
 var PROCESS_CONCURRENCY_LIMIT, PROCESS_QUEUE_LIMIT, PROCESS_INPUT_LIMIT, processAdmission;
 var init_process_utils = __esm({
-  "../../electron/main/process-utils.ts"() {
+  "electron/main/process-utils.ts"() {
     init_async();
     PROCESS_CONCURRENCY_LIMIT = 8;
     PROCESS_QUEUE_LIMIT = 64;
@@ -206,16 +206,16 @@ var init_process_utils = __esm({
   }
 });
 
-// ../../electron/main/validation.ts
+// electron/main/validation.ts
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 var init_validation = __esm({
-  "../../electron/main/validation.ts"() {
+  "electron/main/validation.ts"() {
   }
 });
 
-// ../../src/lib/coding-activities.ts
+// src/lib/coding-activities.ts
 function fileToolDetails(name, args) {
   if (!args || typeof args !== "object") return {};
   const input = args;
@@ -228,13 +228,13 @@ function fileToolDetails(name, args) {
 }
 var MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS;
 var init_coding_activities = __esm({
-  "../../src/lib/coding-activities.ts"() {
+  "src/lib/coding-activities.ts"() {
     MAX_CODING_ACTIVITIES = 200;
     MAX_CODING_ACTIVITY_CHARS = 32 * 1024;
   }
 });
 
-// ../../src/lib/terminal-context.ts
+// src/lib/terminal-context.ts
 function splitTerminalContextBlock(text) {
   const currentBegin = text.indexOf(TERMINAL_CONTEXT_BEGIN);
   const legacyBegin = text.indexOf(LEGACY_TERMINAL_CONTEXT_BEGIN);
@@ -252,7 +252,7 @@ function splitTerminalContextBlock(text) {
 }
 var TERMINAL_CONTEXT_BEGIN, TERMINAL_CONTEXT_END, LEGACY_TERMINAL_CONTEXT_BEGIN, LEGACY_TERMINAL_CONTEXT_END, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS;
 var init_terminal_context = __esm({
-  "../../src/lib/terminal-context.ts"() {
+  "src/lib/terminal-context.ts"() {
     TERMINAL_CONTEXT_BEGIN = "===== BEGIN TERMINAL SELECTION CONTEXT =====";
     TERMINAL_CONTEXT_END = "===== END TERMINAL SELECTION CONTEXT =====";
     LEGACY_TERMINAL_CONTEXT_BEGIN = "===== BEGIN ACTIVE TERMINAL CONTEXT =====";
@@ -262,7 +262,7 @@ var init_terminal_context = __esm({
   }
 });
 
-// ../../src/lib/coding-task-summary.ts
+// src/lib/coding-task-summary.ts
 function summarizeCodingTask(value) {
   const characters = [];
   let pendingSpace = false;
@@ -292,13 +292,13 @@ function summarizeCodingTask(value) {
 }
 var CODING_TASK_SUMMARY_MAX_CHARS;
 var init_coding_task_summary = __esm({
-  "../../src/lib/coding-task-summary.ts"() {
+  "src/lib/coding-task-summary.ts"() {
     init_terminal_context();
     CODING_TASK_SUMMARY_MAX_CHARS = 140;
   }
 });
 
-// cli-plugins/claude/coding.ts
+// research/tauri-spike/cli-plugins/claude/coding.ts
 var coding_exports = {};
 __export(coding_exports, {
   createClaudeRunner: () => createClaudeRunner,
@@ -568,7 +568,7 @@ async function runClaudeCommand(turn, command, decorate) {
 }
 var import_node_child_process, import_node_crypto, import_promises, import_node_os2, import_node_path2, import_node_string_decoder, MAX_PROMPT_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_LINE_BYTES, MAX_CONNECTIONS, IDLE_TTL_MS, NATIVE_ID_PATTERN, ClaudeText, ClaudeConnection;
 var init_coding = __esm({
-  "cli-plugins/claude/coding.ts"() {
+  "research/tauri-spike/cli-plugins/claude/coding.ts"() {
     init_command();
     import_node_child_process = require("node:child_process");
     import_node_crypto = require("node:crypto");
@@ -961,7 +961,7 @@ var init_coding = __esm({
   }
 });
 
-// system-proxy.ts
+// research/tauri-spike/system-proxy.ts
 function isSet(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -1017,14 +1017,14 @@ function systemProxyEnvironment(options = {}) {
 }
 var import_node_child_process2, REGISTRY_KEY, PROXY_ENV_KEYS;
 var init_system_proxy = __esm({
-  "system-proxy.ts"() {
+  "research/tauri-spike/system-proxy.ts"() {
     import_node_child_process2 = require("node:child_process");
     REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
     PROXY_ENV_KEYS = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
   }
 });
 
-// cli-plugins/codex/coding.ts
+// research/tauri-spike/cli-plugins/codex/coding.ts
 var coding_exports2 = {};
 __export(coding_exports2, {
   CodexAdapterError: () => CodexAdapterError,
@@ -1331,7 +1331,7 @@ async function killWindowsTree(pid) {
 }
 var import_node_child_process3, import_promises2, import_node_path4, import_node_string_decoder2, CodexAdapterError, CodexRequestRejected, MAX_PROMPT_BYTES2, MAX_FRAME_BYTES, MAX_STDERR_BYTES2, STARTUP_TIMEOUT_MS, REQUEST_TIMEOUT_MS, HOT_RUNTIME_IDLE_MS, MAX_HOT_RUNTIMES, CodexRpcClient;
 var init_coding2 = __esm({
-  "cli-plugins/codex/coding.ts"() {
+  "research/tauri-spike/cli-plugins/codex/coding.ts"() {
     import_node_child_process3 = require("node:child_process");
     import_promises2 = require("node:fs/promises");
     import_node_path4 = require("node:path");
@@ -1904,7 +1904,7 @@ var init_coding2 = __esm({
   }
 });
 
-// bot-cli.ts
+// research/tauri-spike/bot-cli.ts
 var bot_cli_exports = {};
 __export(bot_cli_exports, {
   createBotClient: () => createBotClient,
@@ -1917,12 +1917,12 @@ module.exports = __toCommonJS(bot_cli_exports);
 var import_promises4 = require("node:fs/promises");
 var import_node_http = require("node:http");
 
-// cli-plugins/claude/adapter.ts
+// research/tauri-spike/cli-plugins/claude/adapter.ts
 init_command();
 var import_node_crypto2 = require("node:crypto");
 var import_node_path3 = require("node:path");
 
-// cli-plugins/adapter.ts
+// research/tauri-spike/cli-plugins/adapter.ts
 var import_node_os = require("node:os");
 var import_node_path = require("node:path");
 function bracketedSubmission(text, bracketedPasteMode) {
@@ -1955,7 +1955,7 @@ function codingCliExecutableCandidates(name, env, platform) {
   return executableSearchDirectories(env, platform).map((directory) => paths.join(directory, name));
 }
 
-// cli-plugins/resource-limits.ts
+// research/tauri-spike/cli-plugins/resource-limits.ts
 var DEFAULT_LIMITS = {
   claudeMaxTurnOutputMiB: 256,
   claudeMaxConnections: 4,
@@ -1967,7 +1967,7 @@ function codingCliResourceLimits() {
   return readLimits?.() ?? DEFAULT_LIMITS;
 }
 
-// cli-plugins/claude/adapter.ts
+// research/tauri-spike/cli-plugins/claude/adapter.ts
 var systemPromptArgs = (prompt) => ["--append-system-prompt", prompt];
 var claudeAdapter = {
   native: {
@@ -2042,7 +2042,7 @@ var claudeAdapter = {
   }
 };
 
-// cli-plugins/codex/adapter.ts
+// research/tauri-spike/cli-plugins/codex/adapter.ts
 var import_node_path5 = require("node:path");
 var withInteractiveConfig = (args) => ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "-c", "disable_paste_burst=true", ...args];
 var systemPromptArgs2 = (prompt) => ["-c", `developer_instructions=${JSON.stringify(prompt)}`];
@@ -2112,7 +2112,7 @@ var codexAdapter = {
   ]
 };
 
-// cli-plugins/omp/adapter.ts
+// research/tauri-spike/cli-plugins/omp/adapter.ts
 var systemPromptArgs3 = (prompt) => [`--append-system-prompt=${prompt}`];
 var ompAdapter = {
   native: {
@@ -2154,7 +2154,7 @@ var ompAdapter = {
   }
 };
 
-// cli-plugins/pi/adapter.ts
+// research/tauri-spike/cli-plugins/pi/adapter.ts
 var import_node_child_process4 = require("node:child_process");
 var import_promises3 = require("node:fs/promises");
 var import_node_os3 = require("node:os");
@@ -2409,7 +2409,7 @@ async function runPi(turn, command, decorate) {
   });
 }
 
-// cli-plugins/adapters.ts
+// research/tauri-spike/cli-plugins/adapters.ts
 var ADAPTERS = /* @__PURE__ */ new Map([
   ["omp", ompAdapter],
   ["claude", claudeAdapter],
@@ -2426,7 +2426,7 @@ function codingCliAdapter(value) {
 }
 var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
-// project-bot-commands.ts
+// research/tauri-spike/project-bot-commands.ts
 var PROJECT_BOT_COMMANDS = [
   "project-changes",
   "project-status",
@@ -2466,10 +2466,10 @@ function projectBotQuery(command, params) {
   return { id, before, ...since === null ? {} : { since: Number(since) }, offset: Number(offset ?? 0), limit: Number(limit ?? (command === "project-read" ? 8 : 12)) };
 }
 
-// bot-cli.ts
+// research/tauri-spike/bot-cli.ts
 var MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024;
 var MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1e3;
-var MAX_REPORT_BODY_BYTES = 128 * 1024;
+var MAX_BODY_BYTES = 128 * 1024;
 var MAX_EVENT_RESPONSE_BYTES = 32 * 1024 * 1024;
 var BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 var TASK_NAME = BATCH_ID;
@@ -2486,6 +2486,7 @@ Usage:
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
   aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
   aio-bot project-send --id <session-id> <prompt>|--stdin [--json]
+  aio-bot project-memory --help
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
@@ -2502,6 +2503,17 @@ Usage:
   aio-bot queue-pause <batch-id> [--json]
 
 Commands operate within the current AIO Bot session.`;
+var MEMORY_HELP = `Usage: aio-bot project-memory <command> [--json]
+  list [--path <prefix>] [--offset N]
+  search --query <text> [--offset N]
+  read --path <path>
+  put --path <path> --stdin [--expected-version N]    Pipe UTF-8 content. Omit N only to create.
+  delete --path <path> --expected-version N
+  history --path <path> [--offset N]    List version summaries
+  history --path <path> --version N     Read one full version
+  restore --path <path> --version N --expected-version CURRENT
+  Use version from read or currentVersion from history. On conflict, read again and merge.
+  sync    Sync project memory files`;
 function fail(message) {
   throw new Error(message);
 }
@@ -2516,8 +2528,45 @@ function parseBotCliArgs(argv) {
   const jsonIndex = values.indexOf("--json");
   const json = jsonIndex >= 0;
   if (json) values.splice(jsonIndex, 1);
-  if (values.includes("--help") || values.includes("-h") || values.length === 0) return { help: true };
+  if (values.includes("--help") || values.includes("-h") || values.length === 0) {
+    return values[0] === "project-memory" ? { help: true, topic: "project-memory" } : { help: true };
+  }
   const command = values.shift();
+  if (command === "project-memory") {
+    const action = values.shift();
+    if (!action || !["list", "search", "read", "put", "delete", "history", "restore", "sync"].includes(action)) {
+      fail("project-memory requires list, search, read, put, delete, history, restore or sync");
+    }
+    const flags = action === "history" ? ["--path", "--offset", "--version"] : action === "restore" ? ["--path", "--version", "--expected-version"] : action === "put" || action === "delete" ? ["--path", "--expected-version"] : action === "sync" ? [] : ["--path", "--query", "--offset"];
+    const args = { action };
+    for (let index = 0; index < values.length; index++) {
+      const flag = values[index];
+      if (flag === "--stdin" && !args.stdin) {
+        args.stdin = true;
+        continue;
+      }
+      const key = flag === "--expected-version" ? "expectedVersion" : flag.slice(2);
+      const value = values[++index];
+      if (!flags.includes(flag) || key in args || value === void 0 || value.startsWith("--")) {
+        fail("Invalid option for project-memory");
+      }
+      if (key === "offset" || key === "version" || key === "expectedVersion") {
+        const number = Number(value);
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || key === "version" && number < 1) {
+          fail(`Invalid project-memory ${key}`);
+        }
+        args[key] = number;
+      } else {
+        args[key] = value;
+      }
+    }
+    if ((action === "history" || action === "restore") && !args.path) fail(`project-memory ${action} requires --path`);
+    if (action === "history" && "version" in args && "offset" in args) fail("Use either --version or --offset");
+    if (action === "restore" && !args.version) fail("project-memory restore requires --version");
+    if (action === "put" && !args.stdin) fail("project-memory put requires --stdin");
+    if (action !== "put" && args.stdin) fail("Only project-memory put accepts --stdin");
+    return { command, args, json };
+  }
   if (command === "project-send") {
     const [flag, id, prompt] = values;
     if (values.length !== 3 || flag !== "--id" || !isProjectSessionId(id) || !prompt.trim() || prompt.startsWith("--") && prompt !== "--stdin") {
@@ -2672,9 +2721,35 @@ function parseBotCliArgs(argv) {
   }
   fail(`Unknown command: ${command}`);
 }
+async function requestMemoryHistory(baseUrl, token, args) {
+  const { version, ...query } = args;
+  for (; ; ) {
+    const { items, hasMore, currentVersion } = await request(baseUrl, token, "/v1/project-memory", "POST", query, 0);
+    if (!Array.isArray(items)) fail("Invalid project memory history");
+    if (version === void 0) {
+      return {
+        currentVersion,
+        items: items.map(({ version: version2, updatedAt, content }) => ({
+          version: version2,
+          updatedAt,
+          deleted: content === null,
+          summary: content === null ? "" : Array.from(String(content).replace(/\s+/g, " ").trim()).slice(0, 120).join("")
+        })),
+        hasMore
+      };
+    }
+    const match = items.find((item) => item.version === version);
+    if (match) return match;
+    if (!hasMore || !items.length || items.at(-1).version < Number(version)) fail("Project memory version not found");
+    query.offset = Number(query.offset ?? 0) + items.length;
+  }
+}
 async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
-  if (parsed.command === "project-send") {
-    return request(baseUrl, token, "/v1/project-send", "POST", parsed.args, 0);
+  if (parsed.command === "project-memory" && parsed.args.action === "history") {
+    return requestMemoryHistory(baseUrl, token, parsed.args);
+  }
+  if (parsed.command === "project-send" || parsed.command === "project-memory") {
+    return request(baseUrl, token, `/v1/${parsed.command}`, "POST", parsed.args, 0);
   }
   if (isProjectBotCommand(parsed.command)) {
     return request(baseUrl, token, `/v1/${parsed.command}?${parsed.args.query}`, "GET", void 0, timeoutMs);
@@ -2956,20 +3031,32 @@ function renderResult(value) {
 async function runBotCli(argv, env, stdin = process.stdin) {
   const parsed = parseBotCliArgs(argv);
   if ("help" in parsed) {
-    return HELP;
+    return parsed.topic === "project-memory" ? MEMORY_HELP : HELP;
   }
   const baseUrl = env.AIO_BOT_API_URL;
   const token = env.AIO_BOT_CAPABILITY;
   if (!baseUrl || !token) fail("This command must run inside an AIO Bot session");
-  if (parsed.args.stdin) {
-    if (stdin.isTTY) fail(`Pipe UTF-8 text to ${parsed.command} --stdin`);
+  if (parsed.args.stdin && stdin.isTTY) fail(`Pipe UTF-8 text to ${parsed.command} --stdin`);
+  if (parsed.args.stdin && parsed.command === "project-memory") {
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    let content = "";
+    let bytes = 0;
+    for await (const chunk of stdin) {
+      const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      bytes += buffer.byteLength;
+      if (bytes > MAX_BODY_BYTES) fail("Project memory exceeds the request limit");
+      content += decoder.decode(buffer, { stream: true });
+    }
+    parsed.args.content = content + decoder.decode();
+    delete parsed.args.stdin;
+  } else if (parsed.args.stdin) {
     stdin.setEncoding("utf8");
     let value = "";
     for await (const chunk of stdin) {
       const text = String(chunk);
       value += text;
       if (parsed.command !== "report" && value.length > 64 * 1024) fail("Task text exceeds 64 KiB");
-      if (parsed.command === "report" && Buffer.byteLength(value) > MAX_REPORT_BODY_BYTES) fail("Report summary exceeds the request limit");
+      if (parsed.command === "report" && Buffer.byteLength(value) > MAX_BODY_BYTES) fail("Report summary exceeds the request limit");
     }
     if (!value.trim()) fail(`No ${parsed.command === "report" ? "report summary" : "task text"} on stdin`);
     delete parsed.args.stdin;
@@ -2987,7 +3074,7 @@ async function runBotCli(argv, env, stdin = process.stdin) {
       parsed.args.tasks = plan.tasks;
     } else if (parsed.command === "task-start" || parsed.command === "task-continue" || parsed.command === "project-send") parsed.args.prompt = value;
     else {
-      if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_REPORT_BODY_BYTES) {
+      if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_BODY_BYTES) {
         fail("Report summary exceeds the request limit after JSON encoding");
       }
       parsed.args.summary = value;
