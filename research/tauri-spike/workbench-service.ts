@@ -6,6 +6,7 @@ import { predictionPrompt, validPredictionId } from '../../src/lib/prediction-pr
 import { execFile } from 'node:child_process'
 import { listUnassignedIntegrations, releaseUnassignedIntegration } from './unassigned-integrations'
 import { randomUUID } from 'node:crypto'
+import { interruptedBotTurn } from '../../src/lib/bot-interruption'
 import { promisify } from 'node:util'
 import { createInterface } from 'node:readline'
 import { lstat, mkdir, readdir, realpath, stat, unlink, writeFile } from 'node:fs/promises'
@@ -2232,8 +2233,15 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
           .finally(() => { settlingWorktreeProjects.delete(projectId) })
         settlingWorktreeProjects.set(projectId, settling)
       } else if ((job.status === 'failed' || job.status === 'cancelled') && job.projectId && !context.shuttingDown && !recoveringHeadlessProjects.has(job.projectId)) {
-        void headlessRecovery.clearProject(job.projectId)
-          .catch((error) => diagnostic(`[workbench-service] clear finished headless checkpoint: ${errorMessage(error)}`))
+        const projectId = job.projectId
+        const update = job.role === 'bot' && interruptedBotTurn(job)
+          ? headlessRecovery.pauseInterruptedBot(projectId)
+          : headlessRecovery.clearProject(projectId)
+        const settling = update.catch(error => diagnostic(`[workbench-service] update failed turn checkpoint: ${errorMessage(error)}`))
+          .finally(() => {
+            if (settlingWorktreeProjects.get(projectId) === settling) settlingWorktreeProjects.delete(projectId)
+          })
+        settlingWorktreeProjects.set(projectId, settling)
       }
     },
   })

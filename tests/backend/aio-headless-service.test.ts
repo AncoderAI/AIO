@@ -1116,7 +1116,10 @@ describe('headless coding CLI service', () => {
       expect(job.botConversationId).toBe(botConversationId)
       expect(job).not.toHaveProperty('requestedBotConversationId')
       expect(resolveBotConversationId).toHaveBeenLastCalledWith(source, botConversationId, options.cwd, options.projectId)
-      expect(prepareBot).toHaveBeenLastCalledWith(options.cwd, options.projectId, botConversationId, expect.any(Function), expect.any(Function), expect.any(Function))
+      expect(prepareBot).toHaveBeenLastCalledWith(
+        options.cwd, options.projectId, botConversationId, expect.any(Function), expect.any(Function), expect.any(Function),
+        { pluginId: target, prompt: options.prompt, resume: undefined },
+      )
     }
     expect(starts).toEqual([undefined, undefined, undefined, undefined])
 

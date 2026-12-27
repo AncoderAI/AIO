@@ -201,6 +201,10 @@ describe('named Bot workspace identity', () => {
     managed = { ...managed!, id: 'replacement-id' }
     await expect(restarted.continue('owner', 'implementation', 'wrong worktree')).rejects.toThrow('managed worktree identity')
     managed = { ...managed!, id: 'managed-id' }
+    const savedTip = git(worktree, 'rev-parse', 'HEAD')
+    git(repository, 'update-ref', '-d', 'refs/heads/aio/session/test')
+    await expect(restarted.continue('owner', 'implementation', 'deleted ref')).rejects.toThrow('Managed Git HEAD')
+    git(repository, 'update-ref', 'refs/heads/aio/session/test', savedTip)
     git(worktree, 'checkout', '--detach')
     await expect(restarted.continue('owner', 'implementation', 'detached')).rejects.toThrow('branch')
     git(worktree, 'switch', 'aio/session/test')

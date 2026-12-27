@@ -42,6 +42,23 @@ const record = (cwd: string): AgentWorktreeRecord => ({
 })
 
 describe('HeadlessWorktreeRecovery', () => {
+  it('preserves an interrupted Bot checkpoint through two restarts until an explicit matching follow-up', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-offline-'))
+    roots.push(root)
+    const path = join(root, 'turn.json')
+    const active = new HeadlessWorktreeRecovery(path)
+    const options = { pluginId: 'claude', role: 'bot', projectId: 'grant', cwd: root, prompt: 'before disconnect', botConversationId: 'same' } as const
+    await active.checkpoint(record(root), options)
+    await active.pauseInterruptedBot('grant')
+    for (const state of [active, new HeadlessWorktreeRecovery(path), new HeadlessWorktreeRecovery(path)]) {
+      expect(await state.list()).toMatchObject([{ prompt: options.prompt, lastError: expect.stringContaining('interrupted') }])
+      await expect(state.checkpoint(record(root), { ...options, botConversationId: 'other' })).rejects.toThrow('pending')
+    }
+    const reopened = new HeadlessWorktreeRecovery(path)
+    await reopened.checkpoint(record(root), { ...options, prompt: 'continue' })
+    expect(await reopened.list()).toMatchObject([{ prompt: 'continue' }])
+  })
+
   it('persists one resumable turn per managed worktree across service instances', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-recovery-'))
     roots.push(root)
@@ -177,6 +194,12 @@ class WorkbenchProcess {
       this.pending.set(id, { resolve: resolveRequest as (value: unknown) => void, reject, timer })
       this.child.stdin.write(`${JSON.stringify({ id, channel, args })}\n`)
     })
+  }
+
+  async crash(): Promise<void> {
+    const exited = once(this.child, 'exit')
+    expect(this.child.kill('SIGKILL')).toBe(true)
+    await exited
   }
 
   async close(): Promise<void> {
@@ -707,7 +730,9 @@ describe('headless worktree process recovery', () => {
         pluginId: 'grok-build', projectId: bot.projectId, cwd: bot.cwd, role: 'bot',
         botConversationId: 'different-bot', prompt: 'UNRELATED TURN',
       })).rejects.toThrow('pending background turn')
-      await service.close()
+      // Simulate a hard service exit with a blocked ordinary task and an interrupted Bot.
+      await service.crash()
+      expect(await pending()).toHaveLength(2)
 
       await git(ordinary.cwd, 'switch', ordinary.branch)
       service = start()
