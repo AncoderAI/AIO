@@ -76,3 +76,33 @@ it('pairs in the browser, renders messages as text and sends to the selected Bot
   }))
   expect(input.value).toBe('')
 })
+
+it('waits for slow status responses and clears only recovered polling errors', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  document.body.append(host)
+  const request = vi.fn(async (action: string) => {
+    if (action !== 'status') throw new Error('start failed')
+    await new Promise((resolve) => window.setTimeout(resolve, 4000))
+    return { running: false }
+  }).mockRejectedValueOnce(new Error('offline'))
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  try {
+    await act(async () => root.render(<RemotePanel cwd="/a" request={request} />))
+    expect(host.textContent).toContain('offline')
+    await advance(7000)
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(host.textContent).not.toContain('offline')
+    expect(host.textContent).toContain('已关闭')
+    await act(async () => host.querySelector<HTMLButtonElement>('button')!.click())
+    await advance(7000)
+    expect(host.textContent).toContain('start failed')
+  } finally {
+    act(() => root.unmount())
+    host.remove()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})

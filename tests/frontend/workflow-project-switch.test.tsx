@@ -4,27 +4,39 @@ import { act, useLayoutEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import App from '../../src/App'
-import { DEFAULT_SETTINGS, SAMPLE_PROJECTS } from '../../src/lib/data'
-import type { ProjectRecord } from '../../src/types/api'
+import { DEFAULT_SETTINGS, SAMPLE_PROJECTS, SAMPLE_SESSIONS } from '../../src/lib/data'
+import type { ProjectRecord, SessionRecord } from '../../src/types/api'
 import type { WorkflowRun } from '../../src/types/workflow'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-let activateProject: ((project: ProjectRecord) => void) | undefined
+type ActivateProject = (project: ProjectRecord, session?: SessionRecord) => void
+let activateProject: ActivateProject | undefined
+let bootstrapProjects = SAMPLE_PROJECTS
+let replaceProjects: ((projects: ProjectRecord[]) => void) | undefined
 
 vi.mock('@/hooks/useAgentEvents', () => ({ useAgentEvents: vi.fn() }))
 vi.mock('@/hooks/useBootstrap', () => ({
-  useBootstrap({ setProjects, activateWorkspace }: { setProjects(projects: ProjectRecord[]): void; activateWorkspace(project: ProjectRecord): void }) {
+  useBootstrap({ setProjects, activateWorkspace }: { setProjects(projects: ProjectRecord[]): void; activateWorkspace: ActivateProject }) {
     activateProject = activateWorkspace
     useLayoutEffect(() => {
-      setProjects(SAMPLE_PROJECTS)
-      activateWorkspace(SAMPLE_PROJECTS[0])
+      replaceProjects = setProjects
+      setProjects(bootstrapProjects)
+      activateWorkspace(bootstrapProjects[0])
+      return () => { replaceProjects = undefined }
     }, [setProjects, activateWorkspace])
     return { initialized: true, workspaceReady: true }
   },
 }))
 
-it.each(['success', 'failure'])('discards a late workflow start %s after switching projects', async (outcome) => {
+it.each([
+  ...['reopen success', 'reopen failure', 'hidden failure', 'offline'].map((outcome) => ({ outcome, page: '', open: false })),
+  ...['toggle', 'success', 'failure', 'normal restart', 'crash recovery', 'consecutive restarts', 'worktree recovery']
+    .map((outcome) => ({ outcome, page: '', open: false })),
+  ...['gateway', 'usage', 'settings', 'memory'].flatMap((page) =>
+    [false, true].map((open) => ({ outcome: `enter ${page} with tools ${open ? 'open' : 'closed'}`, page, open })),
+  ),
+])('handles project tools ($outcome)', async ({ outcome, page, open }) => {
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
   vi.stubGlobal(
     'ResizeObserver',
@@ -36,6 +48,7 @@ it.each(['success', 'failure'])('discards a late workflow start %s after switchi
   )
   const subscribe = () => () => undefined
   const empty = async () => []
+  const list = vi.fn(empty)
   let rejectStart: (error: Error) => void
   let resolveStart: ((run: WorkflowRun) => void) | undefined
   const start = vi.fn(
@@ -65,12 +78,123 @@ it.each(['success', 'failure'])('discards a late workflow start %s after switchi
     subscriptions: { list: empty },
     terminal: {},
     git: { status: async () => ({ isRepo: true, files: [] }) },
-    workflows: { list: empty, start, resume: vi.fn() },
+    projectTools: { request: vi.fn() },
+    workflows: { list, start, resume: vi.fn() },
   })
   const host = document.body.appendChild(document.createElement('div'))
-  const root = createRoot(host)
+  let root = createRoot(host)
   try {
+    if (outcome === 'worktree recovery') {
+      const project = SAMPLE_PROJECTS[0]
+      const cwd = `${project.primaryFolder}/.worktrees/restored`
+      bootstrapProjects = [{ ...project, primaryFolder: cwd, folders: [...project.folders, cwd] }]
+    }
     await act(async () => root.render(<App />))
+    const click = async (selector: string) => act(async () => host.querySelector<HTMLButtonElement>(selector)!.click())
+    const toggleTools = () => click('.sidebar-rail #workbench-project-tools-button')
+    const expectTools = (open: boolean) => {
+      const toggle = host.querySelector<HTMLButtonElement>('#workbench-project-tools-button')!
+      expect(host.querySelectorAll('#workbench-project-tools-button')).toHaveLength(1)
+      expect(toggle.title).toBeTruthy()
+      expect(toggle.getAttribute('aria-expanded')).toBe(String(open))
+      expect(toggle.classList.contains('is-active')).toBe(open)
+      expect(host.querySelectorAll('#workbench-project-tools')).toHaveLength(open ? 1 : 0)
+      expect(Array.from(host.querySelectorAll('.project-tools > button'), (button) => button.textContent))
+        .toEqual(open ? ['ACP Agent', '远程工作台'] : [])
+      expect(host.querySelectorAll('.workflow-panel')).toHaveLength(open ? 1 : 0)
+    }
+    const expectFreshMount = () => {
+      expectTools(false)
+      expect(host.querySelector('.project-tools')).toBeNull()
+      expect(list).not.toHaveBeenCalled()
+    }
+    expectFreshMount()
+    if (page) {
+      const button = `.sidebar-rail #workbench-${page}-button`
+      const expectNoPanels = () => {
+        expect(document.querySelectorAll('.project-tools, .workflow-panel, #workbench-project-tools')).toHaveLength(0)
+        // No night tasks in this fixture, so even an empty tool wrapper would be a leftover.
+        expect(document.querySelectorAll('.night-task-global-entry > *')).toHaveLength(0)
+      }
+      if (open) await toggleTools()
+      expectTools(open)
+      await click(button)
+      expect(document.querySelector(button)?.getAttribute('aria-current')).toBe('page')
+      expect(document.querySelectorAll('#workbench-project-tools-button, [aria-controls="workbench-project-tools"]')).toHaveLength(0)
+      expectNoPanels()
+      await click('.title-toolbar__close-page')
+      expectTools(false)
+      expectNoPanels()
+      return
+    }
+    if (outcome === 'offline') list.mockRejectedValueOnce(new Error('Offline query'))
+    await toggleTools()
+    expectTools(true)
+    if (outcome === 'offline') {
+      expect(host.textContent).toContain('Offline query')
+      expect(host.querySelector('.workflow-panel__empty')).toBeNull()
+      await toggleTools()
+      await toggleTools()
+      expect(host.querySelector('.workflow-panel__empty')).not.toBeNull()
+      return
+    }
+    if (['normal restart', 'crash recovery', 'consecutive restarts', 'worktree recovery'].includes(outcome)) {
+      const project = bootstrapProjects[0]
+      expect(list).toHaveBeenCalledWith(project.id, project.primaryFolder)
+      const restart = async (crashed: boolean) => {
+        // A crashed renderer cannot persist changes from React's unmount cleanup.
+        const snapshot = crashed ? Object.entries(window.localStorage) : undefined
+        if (!crashed) window.dispatchEvent(new Event('beforeunload'))
+        act(() => root.unmount())
+        if (snapshot) {
+          window.localStorage.clear()
+          for (const [key, value] of snapshot) window.localStorage.setItem(key, value)
+        }
+        list.mockClear()
+        root = createRoot(host)
+        await act(async () => root.render(<App />))
+        expectFreshMount()
+        await toggleTools()
+        expectTools(true)
+        expect(list).toHaveBeenCalledWith(project.id, project.primaryFolder)
+      }
+      await restart(outcome !== 'normal restart')
+      if (outcome === 'consecutive restarts') await restart(false)
+      return
+    }
+    if (outcome === 'toggle') {
+      await toggleTools()
+      expectTools(false)
+      await toggleTools()
+      expectTools(true)
+      await act(async () => activateProject?.(SAMPLE_PROJECTS[1]))
+      expectTools(false)
+      await act(async () => activateProject?.(SAMPLE_PROJECTS[0]))
+      expectTools(false)
+      await toggleTools()
+      expectTools(true)
+      const project = SAMPLE_PROJECTS[0]
+      const folder = `${project.primaryFolder}/other`
+      await act(async () => replaceProjects?.([{ ...project, primaryFolder: folder, folders: [...project.folders, folder] }]))
+      expectTools(false)
+      await act(async () => replaceProjects?.(SAMPLE_PROJECTS))
+      expectTools(false)
+      await toggleTools()
+      expectTools(true)
+      await act(async () => activateProject?.(SAMPLE_PROJECTS[0], SAMPLE_SESSIONS[0]))
+      expectTools(false)
+      await act(async () => activateProject?.(SAMPLE_PROJECTS[0]))
+      expectTools(false)
+      await toggleTools()
+      expectTools(true)
+      await click('#workbench-subscriptions-button')
+      expectTools(false)
+      await click('#workbench-subscriptions-button')
+      expectTools(false)
+      await toggleTools()
+      expectTools(true)
+      return
+    }
     const input = host.querySelector<HTMLTextAreaElement>('[data-testid="workflow-goal"]')!
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'Old project workflow')
@@ -78,7 +202,36 @@ it.each(['success', 'failure'])('discards a late workflow start %s after switchi
     })
     await act(async () => host.querySelector<HTMLFormElement>('.workflow-panel__create')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
     expect(start).toHaveBeenCalledWith(SAMPLE_PROJECTS[0].id, SAMPLE_PROJECTS[0].primaryFolder, expect.anything())
-    await act(async () => activateProject?.(SAMPLE_PROJECTS[1]))
+    const reopen = outcome.startsWith('reopen') || outcome === 'hidden failure'
+    if (reopen) await toggleTools()
+    else await act(async () => activateProject?.(SAMPLE_PROJECTS[1]))
+    expectTools(false)
+    if (outcome === 'hidden failure') await act(async () => rejectStart(new Error('Start failed while hidden')))
+    await toggleTools()
+    expectTools(true)
+    if (outcome === 'hidden failure') {
+      expect(host.textContent).toContain('Start failed while hidden')
+      return
+    }
+    if (reopen) {
+      const next = host.querySelector<HTMLTextAreaElement>('[data-testid="workflow-goal"]')
+      const button = host.querySelector<HTMLButtonElement>('[data-testid="workflow-start"]')
+      if (!next?.form || !button) throw new Error('Missing workflow form')
+      const form = next.form
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(next, 'Old project workflow')
+        next.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      expect(button.disabled).toBe(true)
+      await act(async () => form.requestSubmit())
+      expect(start).toHaveBeenCalledTimes(1)
+      if (outcome === 'reopen failure') {
+        await act(async () => rejectStart(new Error('Reopened start failure')))
+        expect(host.textContent).toContain('Reopened start failure')
+        expect(button.disabled).toBe(false)
+        return
+      }
+    }
     if (outcome === 'failure') {
       await act(async () => rejectStart(new Error('Stale start failure')))
       expect(host.textContent).not.toContain('Stale start failure')
@@ -97,11 +250,12 @@ it.each(['success', 'failure'])('discards a late workflow start %s after switchi
         stages: [],
       }),
     )
-    expect(host.querySelector('[data-workflow-id="stale-run"]')).toBeNull()
+    expect(Boolean(host.querySelector('[data-workflow-id="stale-run"]'))).toBe(reopen)
   } finally {
     act(() => root.unmount())
     host.remove()
     activateProject = undefined
+    bootstrapProjects = SAMPLE_PROJECTS
     vi.unstubAllGlobals()
     window.localStorage.clear()
   }
@@ -210,6 +364,7 @@ it.each(['legacy', 'paged', 'changed cursor', 'late resume', 'late report'])('ha
   const root = createRoot(host)
   try {
     await act(async () => root.render(<App />))
+    await act(async () => host.querySelector<HTMLButtonElement>('#workbench-project-tools-button')!.click())
     expect(host.querySelector('[data-workflow-id="run-1"]')).not.toBeNull()
     if (mode !== 'legacy') {
       const project = SAMPLE_PROJECTS[0]
@@ -221,6 +376,9 @@ it.each(['legacy', 'paged', 'changed cursor', 'late resume', 'late report'])('ha
         await click(mode === 'late resume' ? 'workflow-continue' : 'workflow-report')
         await act(async () => activateProject?.(SAMPLE_PROJECTS[1]))
         await act(async () => activateProject?.(SAMPLE_PROJECTS[0]))
+        expect(host.querySelector('.workflow-panel')).toBeNull()
+        await act(async () => host.querySelector<HTMLButtonElement>('#workbench-project-tools-button')!.click())
+        expect(host.querySelector('.workflow-panel')).not.toBeNull()
         await act(async () => rejectPending(new Error('Stale operation failure')))
         expect(host.textContent).not.toContain('Stale operation failure')
         return
