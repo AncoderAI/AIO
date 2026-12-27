@@ -35,3 +35,4 @@ node research/tauri-spike/verify-cli-plugin-ui.mjs --predictions
 ## 验证结果
 
 在主线 9707c1a7 上，17 个相关测试文件的 204 项用例、130 个前端文件的 1093 项用例全部通过。两组有重叠，不累加。类型检查、仓库标准检查、Git 空白检查和浏览器预测场景通过。浏览器场景验证后台完成不抢焦点、直接输入替换、Esc 取消、恢复焦点不重复请求，以及保留用户关闭的开关。
+合入主线后续的 Bot 排队提示修复 4c1edd32 后，使用同一聚焦命令追加 headless-bot-workspace 和 headless-workspace-worktrees，再次执行 19 个文件共 376 项，全部通过。合并后类型检查、仓库标准检查和 Git 空白检查均通过。以上结果不代表全仓所有后端模块已通过。
