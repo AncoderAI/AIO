@@ -467,6 +467,7 @@ function usePredictionHistoryScope(base: string, session?: HeadlessSession, resu
 export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId?: string
   readOnly?: boolean
+  onRecoverWorktree?(): Promise<false | { mergeHistory?: string }>
   preparing?: boolean
   preparationError?: string
   projectId?: string
@@ -507,6 +508,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
 }>(function HeadlessBotWorkspace({
   tabId,
   readOnly = false,
+  onRecoverWorktree,
   preparing = false,
   preparationError,
   projectId,
@@ -553,6 +555,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     : scopeKey(projectId, cwd, choice, role))
   const [editing, setEditing] = useState<{ key: string; index: number; text: string }>()
   const [actionError, setActionError] = useState<{ key: string; message: string }>()
+  const recoveredHistory = useRef<{ mergeHistory?: string } | undefined>(undefined)
+  const recoveryPending = useRef(false)
+  const [recovering, setRecovering] = useState(false)
   const [hostReconciledKey, setHostReconciledKey] = useState<string>()
   const [recoveryCandidates, setRecoveryCandidates] = useState<PendingInputCandidate[]>([])
   const projectBot = role === 'bot' && ownerProjectId !== undefined && botConversationId === projectBotConversationId(ownerProjectId)
@@ -775,14 +780,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }
   const hasDraft = Boolean(scope?.draft.trim() || scope?.images?.length || scope?.selectedSkills?.length)
   const queuedCount = scope?.queued?.length ?? 0
-  const canContinue = projectBot || !initialSession || Boolean(scope?.resume) || handoffEnabled
+  const canContinue = Boolean(onRecoverWorktree || recoveredHistory.current) || projectBot || !initialSession || Boolean(scope?.resume) || handoffEnabled
   // Composing never depends on provider readiness: a temporary CLI detection
   // failure must not lock every composer. Sending stays gated below, and the
   // queue dispatches as soon as the provider becomes available again.
   const writesBlocked = preview || needsValidation || readOnly
-  const canCompose = Boolean(!writesBlocked && key && !preparationError && canContinue)
+  const canCompose = Boolean(!preview && !needsValidation && (!readOnly || onRecoverWorktree) && !recovering && key && !preparationError && canContinue)
   const canSend = Boolean(canCompose && available && window.prime?.headless?.run)
-  const canDispatch = Boolean(canSend && !preparing && projectId && cwd && !needsHandoffAuthorization)
+  const canDispatch = Boolean(!readOnly && canSend && !preparing && projectId && cwd && !needsHandoffAuthorization)
   const canSubmit = canCompose && (hasDraft || Boolean(!busy && scope?.queuePaused && queuedCount))
 
   const patch = (target: string, change: (current: HeadlessBotScope) => HeadlessBotScope) => {
@@ -1366,15 +1371,32 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
   })
 
-  const submit = (event: FormEvent) => {
+  const submit = async (event: FormEvent) => {
     prediction.cancel()
     event.preventDefault()
-    if (!key || !canSubmit) return
+    if (!key || !canSubmit || recoveryPending.current) return
+    if (onRecoverWorktree) {
+      recoveryPending.current = true
+      setRecovering(true)
+      setActionError(undefined)
+      try {
+        const recovered = await onRecoverWorktree()
+        if (!recovered || !mounted.current) return
+        recoveredHistory.current = recovered
+      } catch (error) {
+        if (mounted.current) setActionError({ key, message: t('headlessBot.recoverFailed', { error: errorMessage(error) }) })
+        return
+      } finally {
+        recoveryPending.current = false
+        if (mounted.current) setRecovering(false)
+      }
+    }
     // Sending always returns to the live edge so the new input is visible even
     // when the user was browsing older history.
     returnToLatest()
     const draftText = scope?.draft.trim() ?? ''
-    const target = role === 'bot' ? parseBotHandoff(draftText) : undefined
+    // Recovered tabs dispatch through the queue after the new project grant is reconciled.
+    const target = !onRecoverWorktree && role === 'bot' ? parseBotHandoff(draftText) : undefined
     if (target) {
       const text = withSelectedSkills(draftText, scope?.selectedSkills ?? [], locale)
       requestManualHandoff(target, text, scope?.images, (current) => ({
@@ -1454,11 +1476,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
     const prompt = delivery.text
     const pendingIds = new Set(scope?.queued?.map(({ id }) => id))
-    const handoffHistory = firstHandoffTurn
+    const recovery = recoveredHistory.current
+    const handoffHistory = firstHandoffTurn || recovery
       ? (scope?.messages ?? [])
         .filter(({ queuedMessageId }) => queuedMessageId === undefined || !pendingIds.has(queuedMessageId))
         .map(({ role, text, restoredHandoffPrompt }) => ({ role, text: restoredHandoffPrompt ?? text }))
       : undefined
+    if (recovery?.mergeHistory) handoffHistory?.push({ role: 'assistant', text: `Git merge history\n${recovery.mergeHistory}` })
     const quotaRetry = (failure: string): BotHandoffRequest | undefined => {
       const target = readyQuotaTarget()
       return choice === 'codex' && target && !message.quotaRetried && CODEX_QUOTA_EXHAUSTED.test(failure)
@@ -1500,10 +1524,10 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         pluginId: choice,
         projectId,
         cwd,
-        prompt: firstHandoffTurn && handoffHistory ? buildBotHandoffPrompt(handoffHistory, firstHandoffTurn.from, prompt) : prompt,
+        prompt: handoffHistory ? buildBotHandoffPrompt(handoffHistory, firstHandoffTurn?.from ?? choice, prompt) : prompt,
         ...(route ? { model: choice === 'omp' || choice === 'pi' ? `magpie/${route}` : route } : {}),
         ...(choice === 'codex' && codexReasoningEffort ? { codexReasoningEffort } : {}),
-        ...(firstHandoffTurn ? { botHandoffFrom: firstHandoffTurn.from } : { resume: scope?.resume }),
+        ...(firstHandoffTurn ? { botHandoffFrom: firstHandoffTurn.from } : { resume: recovery ? undefined : scope?.resume }),
         ...(role === 'bot' ? { role: 'bot' } : {}),
         ...(conversationId ? { botConversationId: conversationId } : {}),
         ...(!projectBot && worktreeId ? { worktreeId } : {}),
@@ -1605,6 +1629,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         }
       }
       admitted = true
+      recoveredHistory.current = undefined
       if (projectBot) onMessageAccepted?.(prompt)
       startingTasks.current.delete(key)
       activeJobId = task.id
@@ -2208,7 +2233,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           : scope?.queued?.find(({ id }) => id === message.queuedMessageId)
         const isPending = Boolean(pendingInput)
         const editableImages = message.images?.every(isDraftImage) ? message.images : undefined
-        const editingAllowed = !isPending && isUser && Boolean(key && canSend && (message.text || editableImages?.length))
+        const editingAllowed = !readOnly && !isPending && isUser && Boolean(key && canSend && (message.text || editableImages?.length))
         return <article ref={(element) => { messageElements.current[index] = element }} data-message-index={index} className={`headless-bot-message is-${message.role}`} key={`${key}:${message.role}:${index}`}>
         {showDate && date ? <time className="headless-message-date" dateTime={date.toISOString()}>
           {date.toDateString() === today ? t('headlessBot.today') : date.toLocaleDateString(locale, { dateStyle: 'medium' })} {formatTime(date.getTime())}
@@ -2222,14 +2247,17 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         {message.role === 'assistant' ? <>
           {message.dispatchSummaries?.map((summary) => <section className="headless-bot-dispatch" key={summary.id}
             aria-label={summary.assignments.some(({ previous }) => previous) ? dispatchCopy.update : dispatchCopy.plan}>
-            <strong>{summary.assignments.some(({ previous }) => previous) ? dispatchCopy.update : dispatchCopy.plan}</strong>
-            <ul>{summary.assignments.map(({ task, agent, model, reason, previous, phase }) =>
+            <strong>{summary.assignments.some(({ previous }) => previous) ? dispatchCopy.update : dispatchCopy.plan}
+              {summary.assignments.length > 1 ? ` · Team ×${summary.assignments.length}` : ''}
+            </strong>
+            <ul>{summary.assignments.map(({ task, agent, model, reason, previous, phase, features, continued }) =>
               <li key={task}>
                 <span>{task}{phase ? ` · ${dispatchCopy[phase]}` : ''}</span>
                 {previous ? <span>
                   {previous.task} · {PROVIDER_NAMES[previous.agent]} · {previous.model ?? dispatchCopy.model}{' → '}
                 </span> : null}
                 <span>{PROVIDER_NAMES[agent]} · {model ?? dispatchCopy.model}</span>
+                <small>{[continued ? (locale === 'zh-CN' ? '续接' : 'Continued') : (locale === 'zh-CN' ? '子代理' : 'Subagent'), ...(features ?? [])].join(' · ')}</small>
                 {reason ? <small>{reason}</small> : null}
               </li>)}</ul>
           </section>)}
@@ -2336,10 +2364,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     {needsValidation && !preview && <p role="status">{locale === 'zh-CN'
       ? '请从侧栏重新打开此会话以验证工作树。'
       : 'Reopen this session from the sidebar to verify its worktree.'}</p>}
-    {readOnly ? <div className="headless-bot-workspace__hint">
+    {readOnly && !onRecoverWorktree ? <div className="headless-bot-workspace__hint">
       {t('headlessBot.readOnlyWorktreeHistory')}
       {scope?.error && <p className="headless-bot-workspace__error" role="alert">{scope.error}</p>}
     </div> : <form className="headless-bot-workspace__composer" onSubmit={submit}>
+      {onRecoverWorktree && <p className="headless-bot-workspace__hint" role="status">
+        {t(recovering ? 'headlessBot.recoveringWorktree' : 'headlessBot.recoverOnSend')}
+      </p>}
       {skillPicker.open ? <SlashSkillPicker skills={skillPicker.filtered} selected={skillPicker.selected} locale={locale} onChoose={skillPicker.choose} /> : null}
       <SelectedSkillChips skills={scope?.selectedSkills ?? []} locale={locale} onRemove={(index) => {
         if (key) patch(key, (current) => ({ ...current, selectedSkills: current.selectedSkills?.filter((_, itemIndex) => itemIndex !== index) }))

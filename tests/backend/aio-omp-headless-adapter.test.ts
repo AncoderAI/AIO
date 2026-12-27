@@ -15,6 +15,7 @@ function fixture(overrides: Partial<OmpHeadlessOptions> = {}) {
       kind: 'success' as const, runtime: { ...runtime, isStreaming: false }, subagentTraces: [],
     })),
     command: vi.fn(async () => ({ result: { content: 'verified OMP answer' } })),
+    ompOperation: vi.fn(async (): Promise<Record<string, unknown>> => ({ success: true, data: { goal: null } })),
     stop: vi.fn(async () => true),
     has: vi.fn(() => true),
     list: vi.fn(() => [runtime]),
@@ -32,6 +33,68 @@ function fixture(overrides: Partial<OmpHeadlessOptions> = {}) {
 }
 
 describe('OMP plugin headless execution', () => {
+  it('uses the validated path for a one-shot operation and closes only its own runtime', async () => {
+    const { execution, agents } = fixture({ requireSessionPath: async () => sessionFile })
+    agents.list.mockReturnValue([])
+    await expect(execution.operation(project, 'alias', 'goal get')).resolves.toEqual({ text: '{"goal":null}', resume: sessionFile })
+    expect(agents.startUnattended).toHaveBeenCalledWith({ cwd: project, sessionPath: sessionFile }, 'write',
+      { evictIdle: false, promptOnly: true, noTitle: true })
+    expect(agents.ompOperation).toHaveBeenCalledWith(runtime.runtimeId, sessionFile, 'goal get')
+    expect(agents.stop).toHaveBeenCalledOnce()
+    expect(agents.runPromptWithOutcome).not.toHaveBeenCalled()
+    agents.ompOperation.mockResolvedValueOnce({ success: false, error: 'unsupported version' })
+    await expect(execution.operation(project, sessionFile, 'get_tree')).rejects.toThrow('unsupported version')
+    expect(agents.stop).toHaveBeenCalledTimes(2)
+  })
+
+  it('only returns public native fields for discovery, last text and compaction', async () => {
+    const { execution, agents } = fixture()
+    agents.list.mockReturnValue([])
+    const model = { provider: 'local', id: 'demo', name: 'Demo' }
+    for (const [input, data, expected] of [
+      ['get_last_assistant_text', { text: 'answer', thinking: 'private' }, { text: 'answer' }],
+      ['get_last_assistant_text', { text: null }, { text: null }],
+      ['get_available_models', { models: [{ ...model, headers: { secret: true } }, { id: {} }] }, { models: [model] }],
+      ['get_available_thinking_levels', { levels: ['off', 'high', {}, 'private'] }, { levels: ['off', 'high'] }],
+      ['compact', { summary: 'private', details: {} }, { compacted: true }],
+    ] as const) {
+      agents.ompOperation.mockResolvedValueOnce({ success: true, data })
+      const result = await execution.operation(project, sessionFile, input)
+      expect(JSON.parse(result.text)).toEqual(expected)
+    }
+    expect(agents.runPromptWithOutcome).not.toHaveBeenCalled()
+  })
+
+  it('rejects unsafe operations, missing or foreign sessions and offline subagent controls before launch', async () => {
+    const { execution, agents } = fixture()
+    agents.list.mockReturnValue([])
+    for (const input of ['prompt hello', 'get_tree extra', 'goal create task', 'goal resume', 'goal get extra',
+      'compact extra', 'get_available_models {}', 'get_available_thinking_levels extra', 'get_last_assistant_text extra',
+      'set_model local demo', 'set_thinking_level high', 'get_messages',
+      'cancel_subagent ../path', 'steer_subagent id', 'cancel_subagent id extra', '{"type":"bash"}']) {
+      await expect(execution.operation(project, sessionFile, input)).rejects.toThrow('Unsupported')
+    }
+    await expect(execution.operation(project, undefined, 'get_session_stats')).rejects.toThrow('existing')
+    await expect(execution.operation(resolve('research'), sessionFile, 'get_tree')).rejects.toThrow('different project')
+    await expect(execution.operation(project, sessionFile, 'cancel_subagent child')).rejects.toThrow('live')
+    await expect(execution.operation(project, sessionFile, 'goal pause', AbortSignal.abort())).rejects.toThrow()
+    expect(agents.startUnattended).not.toHaveBeenCalled()
+    expect(agents.ompOperation).not.toHaveBeenCalled()
+  })
+
+  it('uses the live runtime without stopping it and strips transcript content from the tree', async () => {
+    const { execution, agents } = fixture()
+    agents.ompOperation.mockResolvedValueOnce({ success: true, data: { leafId: 'b', tree: [
+      { entry: { id: 'a', message: 'private' }, children: [{ entry: { id: 'b', parentId: 'a', thinking: 'hidden' } }] },
+    ] } })
+    const result = await execution.operation(project, sessionFile, 'get_tree')
+    expect(JSON.parse(result.text)).toEqual({ leafId: 'b', entries: [{ id: 'a' }, { id: 'b', parentId: 'a' }] })
+    await execution.operation(project, sessionFile, 'steer_subagent child hello')
+    expect(agents.ompOperation).toHaveBeenLastCalledWith(runtime.runtimeId, sessionFile, 'steer_subagent child hello')
+    expect(agents.startUnattended).not.toHaveBeenCalled()
+    expect(agents.stop).not.toHaveBeenCalled()
+  })
+
   it('publishes reply text and file paths without raw thinking, extra arguments, or tool output', () => {
     const { execution, options } = fixture()
     const runtimeId = runtime.runtimeId

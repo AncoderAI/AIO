@@ -272,7 +272,10 @@ test('SDK and aio use direct Bot HTTP with bundled fallback for plans', async (t
     })
     res.setHeader('Content-Type', 'application/json')
     if (req.url === '/v1/agents') return res.end('{"agents":[]}')
-    if (req.url === '/v1/task-plans') return res.end('{"id":"p1","status":"started","tasks":[]}')
+    if (req.url === '/v1/task-plans')
+      return res.end(JSON.stringify({ id: 'p1', status: 'started', tasks: [task] }))
+    if (req.url === '/v1/tasks/example?generation=1&waitMs=0')
+      return res.end(JSON.stringify({ ...task, inputPending: true }))
     if (req.url.startsWith('/v1/tasks')) return res.end(JSON.stringify(task))
     res.writeHead(403)
     res.end('{"error":"denied"}')
@@ -314,8 +317,20 @@ test('SDK and aio use direct Bot HTTP with bundled fallback for plans', async (t
   assert.equal(calls.at(-2).url, '/v1/tasks/example/input')
   assert.equal((await client.waitTask('example', 50)).timedOut, true)
   const tasks = [{ ...input, reason: 'test' }]
-  await client.planTasks(tasks)
+  const plan = await client.planTasks(tasks)
   assert.deepEqual(calls.at(-1).body, { tasks })
+  const team = {
+    ...plan,
+    dispatchStatus: 'started',
+    status: 'running',
+    tasks: [{ ...task, inputPending: true }],
+    inputPending: true,
+  }
+  assert.deepEqual(await client.runTeam(tasks), team)
+  assert.deepEqual(calls.at(-2).body, { tasks })
+  const command = run(process.execPath, [cli, 'task-team', '--stdin', '--json'])
+  command.child.stdin.end(JSON.stringify({ tasks }))
+  assert.deepEqual(JSON.parse((await command).stdout), team)
   await assert.rejects(client.listModels('codex'), /denied/)
   assert.ok(calls.every((call) => call.auth === 'Bearer test-only'))
 })

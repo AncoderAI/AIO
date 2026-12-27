@@ -7,6 +7,20 @@ const withInteractiveConfig = (args: readonly string[]) => ['--sandbox', 'danger
 const systemPromptArgs = (prompt: string) => ['-c', `developer_instructions=${JSON.stringify(prompt)}`]
 
 export const codexAdapter: CodingCliAdapter = {
+  native: {
+    guide: 'Use /codex think high <work> for complex diagnosis. Existing session queries: thread/read, skills/list, model/list, experimentalFeature/list, account/rateLimits/read. Prefix each with /codex .',
+    queries: ['thread/read', 'skills/list', 'model/list', 'experimentalFeature/list', 'account/rateLimits/read'],
+    describe(command) {
+      const think = /^think\s+(none|minimal|low|medium|high|xhigh)\s/.exec(command)
+      if (think) return [`Thinking · ${think[1]}`]
+      const [name] = command.split(/\s/, 1)
+      return this.queries.includes(name) ? [name] : []
+    },
+    async run(turn, command, decorate) {
+      const { runCodexCommand } = await import('./coding')
+      return runCodexCommand(turn, command, decorate)
+    },
+  },
   id: 'codex',
   label: 'Codex',
   headless: {

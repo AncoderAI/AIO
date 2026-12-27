@@ -1523,12 +1523,12 @@ export default function App() {
           status = headlessHistoryWorktree(project, restored.cwd, currentTrees, currentTrash, platform)
         } while (revision !== trashRequest.current)
       }
-      const { worktree, readOnly } = status
+      const { worktree, readOnly, recoverable } = status
       const unverified = restored.cwd !== project.primaryFolder
         && (!bridge.projects.listAgentWorktrees || !bridge.projects.listTrashedAgentWorktrees)
       if (loaded && headlessTabsRef.current?.loadedSession(summary, sourceCwd) !== loaded) return
       const isolatedSession = worktree && restored.projectId !== worktree.projectId ? { ...restored, projectId: worktree.projectId } : restored
-      if (!headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly || unverified)) return
+      if (!headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly || unverified, !unverified && recoverable)) return
       reveal()
     } catch (error) { if (isCurrent()) reportError(error) }
     finally { if (historyOpenRequest.current === request) cancelHistoryOpen() }

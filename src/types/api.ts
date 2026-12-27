@@ -995,6 +995,8 @@ export interface BotDispatchTask {
 }
 
 export interface BotDispatchAssignment {
+  continued?: boolean
+  features?: string[]
   task: string
   agent: HeadlessProvider
   model?: string
@@ -1388,6 +1390,7 @@ export interface PrimeWorkApi {
     trashAgentWorktree?(ownerCwd: string, id: string, tab: AgentWorktreeTrashTab): Promise<boolean>
     listTrashedAgentWorktrees?(): Promise<AgentWorktreeTrashEntry[]>
     restoreTrashedAgentWorktree?(id: string): Promise<AgentWorktreeTrashEntry>
+    recoverSessionAgentWorktree?(ownerProjectId: string, cwd: string): Promise<AgentWorktreeRecord & { mergeHistory?: string }>
     clearAgentWorktreeTrash?(): Promise<AgentWorktreeTrashClearResult>
     listUnassignedIntegrations?(): Promise<UnassignedIntegration[]>
     releaseUnassignedIntegration?(entry: UnassignedIntegration): Promise<boolean | UnassignedIntegrationReleaseResult>

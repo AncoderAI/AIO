@@ -137,9 +137,13 @@ async function waitForFile(path, message, timeoutMs = 12_000) {
   throw new Error(message)
 }
 
+function smokeReply(text) {
+  return text.replace(/^AIO smoke reply: You are running as an AIO headless coding agent\.[\s\S]*?\nUser task:\n/, 'AIO smoke reply: ')
+}
+
 async function installsAllOfficialPluginsInSmokeMode(client) {
   const plugins = await client.request('coding-plugins:list')
-  assert.deepEqual(plugins.map(({ id }) => id), ['omp', 'claude', 'codex'])
+  assert.deepEqual(plugins.map(({ id }) => id), ['omp', 'claude', 'codex', 'pi'])
   for (const plugin of plugins) {
     assert.equal(plugin.installed, true, `${plugin.id} should be installed in the legacy smoke profile`)
     assert.equal(plugin.enabled, true, `${plugin.id} should be enabled in the legacy smoke profile`)
@@ -169,7 +173,7 @@ async function persistsPluginLifecycleAcrossRestart() {
 
 async function supportsProjectsWithNoCodingPlugins() {
   const client = new WireService()
-  for (const id of ['omp', 'claude', 'codex']) await client.request('coding-plugins:set', id, 'uninstall')
+  for (const id of ['omp', 'claude', 'codex', 'pi']) await client.request('coding-plugins:set', id, 'uninstall')
   const plugins = await client.request('coding-plugins:list')
   assert(plugins.every((plugin) => !plugin.ready), 'No plugin should remain ready')
   const projects = await client.request('projects:list-initial', 'omp', true, 10)
@@ -217,12 +221,12 @@ async function isolatesDisabledProviderFromReadyProvider() {
     pluginId: 'claude', projectId: project.id, cwd: project.primaryFolder, prompt: 'provider isolation',
   })
   const completed = started.status === 'completed' ? started : await waitForJob(client, started.id, 'completed')
-  assert.equal(completed.text, 'AIO smoke reply: provider isolation')
+  assert.equal(smokeReply(completed.text), 'AIO smoke reply: provider isolation')
   await client.close()
 }
 
 async function preservesPeerPluginsAcrossEveryPluginLifecycle() {
-  const pluginIds = ['omp', 'claude', 'codex']
+  const pluginIds = ['omp', 'claude', 'codex', 'pi']
   for (const pluginId of pluginIds) {
     const client = new WireService({ dataPath: join(profile, `isolation-${pluginId}`) })
     await installsAllOfficialPluginsInSmokeMode(client)
@@ -281,7 +285,7 @@ async function preservesPeerPluginsAcrossEveryPluginLifecycle() {
         () => output(existingPeerTerminals[index].terminalId).includes(marker),
         `${peerId} existing terminal stopped after uninstalling ${pluginId}`,
       )
-      await openTerminal(peerId)
+      await client.request('terminal:kill', (await openTerminal(peerId)).terminalId)
       const started = await client.request('headless:start', {
         pluginId: peerId,
         projectId: project.id,
@@ -290,7 +294,7 @@ async function preservesPeerPluginsAcrossEveryPluginLifecycle() {
       })
       const completed = started.status === 'completed' ? started : await waitForJob(client, started.id, 'completed')
       assert.equal(completed.status, 'completed')
-      assert.equal(completed.text, `AIO smoke reply: ${pluginId} uninstall must preserve ${peerId}`)
+      assert.equal(smokeReply(completed.text), `AIO smoke reply: ${pluginId} uninstall must preserve ${peerId}`)
     }
 
     const reinstalled = await client.request('coding-plugins:set', pluginId, 'install')
@@ -315,7 +319,7 @@ async function preservesPeerPluginsAcrossEveryPluginLifecycle() {
         `${peerId} existing terminal stopped after reinstalling ${pluginId}`,
       )
     }
-    await openTerminal(pluginId)
+    await client.request('terminal:kill', (await openTerminal(pluginId)).terminalId)
     const restoredJob = await client.request('headless:start', {
       pluginId,
       projectId: project.id,
@@ -324,7 +328,7 @@ async function preservesPeerPluginsAcrossEveryPluginLifecycle() {
     })
     const restored = restoredJob.status === 'completed' ? restoredJob : await waitForJob(client, restoredJob.id, 'completed')
     assert.equal(restored.status, 'completed')
-    assert.equal(restored.text, `AIO smoke reply: ${pluginId} reinstalled`)
+    assert.equal(smokeReply(restored.text), `AIO smoke reply: ${pluginId} reinstalled`)
     await client.close()
     process.stdout.write(`${pluginId} plugin lifecycle preserved both peer plugins\n`)
   }
@@ -332,14 +336,14 @@ async function preservesPeerPluginsAcrossEveryPluginLifecycle() {
 
 async function completesAndResumesEveryHeadlessPlugin() {
   const client = new WireService()
-  for (const id of ['omp', 'claude', 'codex']) await client.request('coding-plugins:set', id, 'install')
+  for (const id of ['omp', 'claude', 'codex', 'pi']) await client.request('coding-plugins:set', id, 'install')
   const [project] = await client.request('projects:list-initial', 'omp', true, 10)
-  for (const pluginId of ['omp', 'claude', 'codex']) {
+  for (const pluginId of ['omp', 'claude', 'codex', 'pi']) {
     const started = await client.request('headless:start', {
       pluginId, projectId: project.id, cwd: project.primaryFolder, prompt: `${pluginId} first`,
     })
     const completed = started.status === 'completed' ? started : await waitForJob(client, started.id, 'completed')
-    assert.equal(completed.text, `AIO smoke reply: ${pluginId} first`)
+    assert.equal(smokeReply(completed.text), `AIO smoke reply: ${pluginId} first`)
     assert.equal(typeof completed.resume, 'string', `${pluginId} should return a resume identity`)
     assert(completed.resume.length > 0, `${pluginId} resume identity should not be empty`)
     const resumed = await client.request('headless:start', {
@@ -347,7 +351,7 @@ async function completesAndResumesEveryHeadlessPlugin() {
       prompt: `${pluginId} resumed`, resume: completed.resume,
     })
     const resumedResult = resumed.status === 'completed' ? resumed : await waitForJob(client, resumed.id, 'completed')
-    assert.equal(resumedResult.text, `AIO smoke reply: ${pluginId} resumed`)
+    assert.equal(smokeReply(resumedResult.text), `AIO smoke reply: ${pluginId} resumed`)
     assert.equal(resumedResult.resume, completed.resume)
   }
   const terminalEvents = client.events.filter(({ event, payload }) => event === 'headless:event' && payload.status === 'completed')
@@ -358,7 +362,7 @@ async function completesAndResumesEveryHeadlessPlugin() {
 async function streamsIncrementalHeadlessUpdates() {
   const client = new WireService()
   const [project] = await client.request('projects:list-initial', 'omp', true, 10)
-  for (const pluginId of ['omp', 'claude', 'codex']) {
+  for (const pluginId of ['omp', 'claude', 'codex', 'pi']) {
     await client.request('coding-plugins:set', pluginId, 'install')
     const started = await client.request('headless:start', {
       pluginId, projectId: project.id, cwd: project.primaryFolder, prompt: 'AIO smoke stream',
@@ -438,7 +442,7 @@ async function rejectsForeignResumeTokensAfterColdRestart() {
   })
   const resumedResult = resumed.status === 'completed' ? resumed : await waitForJob(reopened, resumed.id, 'completed')
   assert.equal(resumedResult.resume, completed.resume)
-  assert.equal(resumedResult.text, 'AIO smoke reply: valid cold resume')
+  assert.equal(smokeReply(resumedResult.text), 'AIO smoke reply: valid cold resume')
   const codexResumed = await reopened.request('headless:start', {
     pluginId: 'codex', projectId: project.id, cwd: project.primaryFolder,
     prompt: 'valid cold Codex resume', resume: codexCompleted.resume,
@@ -447,7 +451,7 @@ async function rejectsForeignResumeTokensAfterColdRestart() {
     ? codexResumed
     : await waitForJob(reopened, codexResumed.id, 'completed')
   assert.equal(codexResumedResult.resume, codexCompleted.resume)
-  assert.equal(codexResumedResult.text, 'AIO smoke reply: valid cold Codex resume')
+  assert.equal(smokeReply(codexResumedResult.text), 'AIO smoke reply: valid cold Codex resume')
   const ompResumed = await reopened.request('headless:start', {
     pluginId: 'omp', projectId: project.id, cwd: project.primaryFolder,
     prompt: 'valid cold OMP resume', resume: ompCompleted.resume,
@@ -456,14 +460,14 @@ async function rejectsForeignResumeTokensAfterColdRestart() {
     ? ompResumed
     : await waitForJob(reopened, ompResumed.id, 'completed')
   assert.equal(ompResumedResult.resume, ompCompleted.resume)
-  assert.equal(ompResumedResult.text, 'AIO smoke reply: valid cold OMP resume')
+  assert.equal(smokeReply(ompResumedResult.text), 'AIO smoke reply: valid cold OMP resume')
   await reopened.close()
 }
 
 async function cancelsAHeadlessJob() {
   const client = new WireService()
   const [project] = await client.request('projects:list-initial', 'omp', true, 10)
-  for (const pluginId of ['omp', 'claude', 'codex']) {
+  for (const pluginId of ['omp', 'claude', 'codex', 'pi']) {
     await client.request('coding-plugins:set', pluginId, 'install')
     const started = await client.request('headless:start', {
       pluginId, projectId: project.id, cwd: project.primaryFolder, prompt: 'AIO smoke wait for cancel',

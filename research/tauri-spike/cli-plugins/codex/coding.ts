@@ -50,24 +50,70 @@ export async function listCodexHeadlessModels(executable: string, cwd: string): 
   await Promise.all([requireFile(executable), requireDirectory(cwd)])
   const client = await spawnClient(executable, cwd, MAX_STDERR_BYTES)
   try {
-    await client.initialize({ signal: new AbortController().signal })
-    return await client.listModels()
+    const turn = { signal: new AbortController().signal }
+    await client.initialize(turn)
+    return await client.listModels(turn)
   } finally {
     await client.dispose()
   }
 }
 
 export async function runCodex(turn: CodingTurn): Promise<CodingReceipt> {
+  return runOnce(turn)
+}
+
+type SessionCommand = 'thread/read' | 'skills/list' | 'model/list' | 'experimentalFeature/list' | 'account/rateLimits/read'
+
+export async function runCodexCommand(
+  turn: CodingTurn, command: string, decorate?: (prompt: string) => string,
+): Promise<CodingReceipt> {
+  if (turn.nativeId !== undefined && !/^[\w-]{1,256}$/.test(turn.nativeId)) {
+    throw new CodexAdapterError('invalid-input', 'Codex commands require an existing session')
+  }
+  const think = /^think\s+(none|minimal|low|medium|high|xhigh)\s+(\S[\s\S]*)$/.exec(command)
+  if (think) {
+    const [, codexReasoningEffort, body] = think
+    return runOnce({ ...turn, codexReasoningEffort, prompt: decorate ? decorate(body) : body }, turn.nativeId ? 'think' : undefined)
+  }
+  if (!turn.nativeId) throw new CodexAdapterError('invalid-input', 'Codex queries require an existing session')
+  if (command === 'thread/read' || command === 'skills/list' || command === 'model/list'
+    || command === 'experimentalFeature/list' || command === 'account/rateLimits/read') {
+    return runOnce({ ...turn, prompt: command }, command)
+  }
+  throw new CodexAdapterError('invalid-input', 'Use /codex think <level> <prompt> or a supported Codex query')
+}
+
+function rateWindow(value?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number } | null) {
+  if (!value || !Number.isFinite(value.usedPercent)) return null
+  return {
+    usedPercent: value.usedPercent,
+    windowDurationMins: Number.isFinite(value.windowDurationMins) ? value.windowDurationMins : null,
+    resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : null,
+  }
+}
+
+async function runOnce(turn: CodingTurn, command?: SessionCommand | 'think'): Promise<CodingReceipt> {
   validateTurn(turn)
   if (turn.signal.aborted) throw new CodexAdapterError('aborted', abortMessage(turn.signal))
   await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)])
   const client = await spawnClient(turn.executable, turn.cwd, MAX_STDERR_BYTES, turn.environment)
   try {
     await client.initialize(turn)
+    if (command === 'think') {
+      if (!turn.nativeId) throw new CodexAdapterError('invalid-input', 'Codex thinking requires an existing session')
+      await client.sessionSummary(turn, turn.nativeId, 'thread/read')
+    } else if (command && turn.nativeId) {
+      const text = JSON.stringify(await client.sessionSummary(turn, turn.nativeId, command))
+      turn.onDelta(text)
+      return { nativeId: turn.nativeId, text, finalText: text }
+    }
     const nativeId = await client.openThread(turn)
     return await client.runTurn(turn, nativeId)
   } catch (error) {
-    throw normalizeError(error, turn)
+    const failure = normalizeError(error, turn)
+    // Server diagnostics can contain private session data.
+    if (command && failure.code !== 'invalid-input') throw new CodexAdapterError(failure.code, 'Codex ' + command + ' failed')
+    throw failure
   } finally {
     await client.dispose()
   }
@@ -285,12 +331,71 @@ class CodexRpcClient {
     this.initialized = true
   }
 
-  async listModels(): Promise<CodexHeadlessModel[]> {
+  async sessionSummary(turn: CodingTurn, threadId: string, command: SessionCommand) {
+    this.phase = 'thread'
+    const result = await this.startupRequest(turn, 'thread/read', { threadId, includeTurns: false }, REQUEST_TIMEOUT_MS) as {
+      thread?: { id?: string; cwd?: string; createdAt?: number; updatedAt?: number }
+    }
+    const thread = result?.thread
+    if (thread?.id !== threadId || !sameDirectory(thread.cwd, turn.cwd)) {
+      throw new CodexAdapterError('invalid-input', 'Codex thread or project does not match the session')
+    }
+    if (command === 'thread/read') {
+      return {
+        id: threadId, cwd: turn.cwd, status: readString(thread, ['status', 'type']),
+        createdAt: typeof thread.createdAt === 'number' ? thread.createdAt : undefined,
+        updatedAt: typeof thread.updatedAt === 'number' ? thread.updatedAt : undefined,
+      }
+    }
+    if (command === 'model/list') {
+      return (await this.listModels(turn)).map(({ model, isDefault, defaultReasoningEffort }) =>
+        ({ model, isDefault, defaultReasoningEffort }))
+    }
+    if (command === 'account/rateLimits/read') {
+      type Window = Parameters<typeof rateWindow>[0]
+      const result = await this.startupRequest(turn, command, { excludeResetCreditDetails: true }, REQUEST_TIMEOUT_MS) as {
+        rateLimits?: { primary?: Window; secondary?: Window }
+      }
+      if (!result?.rateLimits) throw new CodexAdapterError('protocol', 'Invalid Codex rate limits')
+      return { primary: rateWindow(result.rateLimits.primary), secondary: rateWindow(result.rateLimits.secondary) }
+    }
+    if (command === 'experimentalFeature/list') {
+      const features: { name: string; enabled: boolean }[] = []
+      const cursors = new Set<string>()
+      let cursor: string | undefined
+      do {
+        const page = await this.startupRequest(turn, command, { limit: 100, cursor }, REQUEST_TIMEOUT_MS) as {
+          data?: { name: string; enabled: boolean }[]; nextCursor?: string | null
+        }
+        if (!Array.isArray(page?.data)) throw new CodexAdapterError('protocol', 'Invalid Codex features')
+        for (const feature of page.data) {
+          if (typeof feature?.name === 'string' && /^[\w.-]{1,128}$/.test(feature.name) && typeof feature.enabled === 'boolean') {
+            features.push({ name: feature.name, enabled: feature.enabled })
+          }
+        }
+        cursor = page.nextCursor ?? undefined
+        if (cursor && (typeof cursor !== 'string' || cursors.has(cursor) || cursors.size >= 100)) {
+          throw new CodexAdapterError('protocol', 'Invalid Codex feature cursor')
+        }
+        if (cursor) cursors.add(cursor)
+      } while (cursor)
+      return features
+    }
+    const catalog = await this.startupRequest(turn, 'skills/list', { cwds: [turn.cwd] }, REQUEST_TIMEOUT_MS) as {
+      data?: { cwd?: string; skills?: { name: string; enabled: boolean }[] }[]
+    }
+    const entry = Array.isArray(catalog?.data) && catalog.data.find((item) => sameDirectory(item?.cwd, turn.cwd))
+    if (!entry || !Array.isArray(entry.skills)) throw new CodexAdapterError('protocol', 'Invalid Codex skills catalog')
+    return entry.skills.filter((skill) => typeof skill?.name === 'string' && typeof skill.enabled === 'boolean')
+      .map(({ name, enabled }) => ({ name, enabled }))
+  }
+
+  async listModels(turn: Pick<CodingTurn, 'signal'>): Promise<CodexHeadlessModel[]> {
     const models = new Map<string, CodexHeadlessModel>()
     const cursors = new Set<string>()
     let cursor: string | undefined
     do {
-      const result = await this.request('model/list', { limit: 100, includeHidden: false, cursor }, 10_000) as {
+      const result = await this.startupRequest(turn, 'model/list', { limit: 100, includeHidden: false, cursor }, 10_000) as {
         data?: Array<{
           model?: unknown; displayName?: unknown; description?: unknown; isDefault?: unknown; hidden?: unknown
           defaultReasoningEffort?: unknown
@@ -363,7 +468,8 @@ class CodexRpcClient {
     const onAbort = () => this.fail(new CodexAdapterError('aborted', 'Codex ' + this.phase + ' cancelled: ' + abortMessage(turn.signal)))
     turn.signal.addEventListener('abort', onAbort, { once: true })
     try {
-      if (turn.signal.aborted) onAbort()
+      if (turn.signal.aborted) throw new CodexAdapterError('aborted', abortMessage(turn.signal))
+      if (this.terminalError) throw this.terminalError
       return await this.request(method, params, timeoutMs)
     } finally {
       turn.signal.removeEventListener('abort', onAbort)
@@ -813,6 +919,10 @@ function normalizeError(error: unknown, turn: CodingTurn): CodexAdapterError {
   if (error instanceof CodexAdapterError) return error
   if (turn.signal.aborted) return new CodexAdapterError('aborted', abortMessage(turn.signal), { cause: error })
   return new CodexAdapterError('protocol', errorMessage(error), { cause: error })
+}
+
+function sameDirectory(path: unknown, cwd: string): boolean {
+  return typeof path === 'string' && isAbsolute(path) && relative(cwd, path) === ''
 }
 
 function pathContains(root: string, candidate: string): boolean {

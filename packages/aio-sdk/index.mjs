@@ -108,6 +108,7 @@ export function createAioClient(options) {
     continueTask: ({ task, prompt, timeoutMs }) => turn(session, task, timeoutMs, { prompt }),
     waitTask: (task, timeoutMs) => turn(session, task, timeoutMs),
     planTasks: (tasks) => run('task-plan', ['--stdin'], JSON.stringify({ tasks })),
+    runTeam: (tasks) => run('task-team', ['--stdin'], JSON.stringify({ tasks })),
     events: () => run('events'),
   }
 }

@@ -46,6 +46,8 @@ interface HeadlessWorkspaceTab {
   readOnly?: boolean
   archiveOnly?: boolean
   needsValidation?: boolean
+  // Keep the same workspace mounted across recovery so its draft and paged history survive.
+  recoverySessionId?: string
   lastUserInput?: string
   resume?: string
   handoffPendingResume?: boolean
@@ -251,7 +253,7 @@ export interface HeadlessWorkspaceTabsHandle {
   openTab(provider: HeadlessProvider, role?: 'bot'): void
   openProjectBot(ownerProjectId: string, primaryFolder: string): void
   showConversation(projectId?: string, cwd?: string): void
-  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string, readOnly?: boolean): boolean
+  restoreSession(session: HeadlessSession, projectCwd: string, ownerProjectId?: string, worktreeId?: string, readOnly?: boolean, recoverable?: boolean): boolean
   restoreWorktreeTab(tab: AgentWorktreeTrashTab, projectCwd: string): void
 }
 
@@ -632,7 +634,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     return true
   }, [loadedTab, showDetail])
 
-  const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string, readOnly = false) => {
+  const restoreSession = useCallback((session: HeadlessSession, projectCwd: string, ownerProjectId = session.projectId, worktreeId?: string, readOnly = false, recoverable = false) => {
     if (isProjectBot(session, ownerProjectId)) {
       openProjectBot(ownerProjectId, projectCwd, session)
       return true
@@ -652,6 +654,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         const archived = readOnly || !matchesWorktree(existing, session, worktreeId)
         const updated = {
           ...existing, initialSession: session, hydrationError: undefined, readOnly: archived,
+          recoverySessionId: archived && recoverable && session.role === 'bot' ? session.id : undefined,
           needsValidation: undefined, resume: archived ? undefined : session.resume,
         }
         return { ...current, [key]: { ...scope, activeId: existing.id,
@@ -693,7 +696,8 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
         running: false,
         initialSession: session,
         submitted: true,
-        ...(readOnly ? { readOnly: true, archiveOnly: true } : { resume: session.resume, worktreeId }),
+        ...(readOnly ? { readOnly: true, archiveOnly: true, recoverySessionId: recoverable && session.role === 'bot' ? session.id : undefined }
+          : { resume: session.resume, worktreeId }),
       }
       const tabs = [...scope.tabs, tab]
       return { ...current, [key]: { ...scope, tabs, activeId: tab.id } }
@@ -704,6 +708,21 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     showDetail(ownerProjectId, key)
     return true
   }, [defaultProvider, openProjectBot, showDetail])
+
+  const recoverWorktree = async (scope: string, tab: HeadlessWorkspaceTab) => {
+    const recover = window.prime?.projects?.recoverSessionAgentWorktree
+    if (!recover) throw new Error(t('headlessBot.recoveryUnavailable'))
+    const record = await recover(tab.ownerProjectId, tab.cwd)
+    const current = scopesRef.current[scope]?.tabs.find((item) => item.id === tab.id)
+    if (closingTabs.current.has(runtimeTabKey(scope, tab.id)) || !current?.readOnly
+      || current.recoverySessionId !== tab.recoverySessionId || current.cwd !== tab.cwd) return false
+    unavailableWorktrees.current.delete(record.id)
+    updateTab(scope, tab.id, {
+      projectId: record.projectId, cwd: record.cwd, branch: record.branch, worktreeId: record.id,
+      readOnly: false, archiveOnly: false, resume: undefined,
+    })
+    return { mergeHistory: record.mergeHistory }
+  }
 
   const restoreWorktreeTab = useCallback((snapshot: AgentWorktreeTrashTab, projectCwd: string) => {
     const tab = parseStoredTab(snapshot, snapshot.ordinal)
@@ -1386,6 +1405,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           : <HeadlessBotWorkspace
           readOnly={tab.readOnly}
           needsValidation={tab.needsValidation}
+          onRecoverWorktree={tab.readOnly && tab.recoverySessionId ? () => recoverWorktree(scope, tab) : undefined}
           key={isProjectBot(tab, tab.ownerProjectId) ? tab.initialSession?.id : undefined}
           skills={skills} onEnableSkill={onEnableSkill}
           ref={(value) => {

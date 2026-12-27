@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import type { BotRecoveryResult, HeadlessProvider } from '../../src/types/api'
 import { isRecord } from '../../electron/main/validation'
-import { isTerminalAgent } from './cli-plugins/adapters'
+import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { assertNamedBotWorkspace, type NamedBotWorkspaceIdentity } from './named-bot-workspace'
 import type { CapacityLease } from './adaptive-capacity'
 
@@ -31,9 +32,10 @@ interface StoredNamedBotTask extends NamedBotTaskSummary {
   resume?: string
   workspace?: NamedBotWorkspaceIdentity
   prompt?: string
+  round?: number
   startedAt?: string
   recoveryId?: string
-  phase?: 'admitted' | 'dispatched'
+  phase?: 'admitted' | 'dispatched' | 'round-completed'
   interrupted?: boolean
   continuationBlocked?: boolean
   previous: StoredOutcome[]
@@ -64,6 +66,7 @@ interface RecoveryOptions {
 }
 
 export interface NamedBotTaskRun {
+  nativeCommand?: string
   recoveryId?: string
   agent: NamedBotTaskAgent
   cwd: string
@@ -107,6 +110,75 @@ export interface NamedBotTaskCapacity {
 const TASK_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const MAX_RESULT_BYTES = 1024 * 1024
 const MAX_WAIT_MS = 24 * 60 * 60_000
+const MAX_ROUNDS = 100
+
+function nativeCommand(agent: NamedBotTaskAgent, prompt: string) {
+  const match = /^\/([a-z-]+)(?:\s+([\s\S]+))?$/i.exec(prompt.trim())
+  if (!match || !isTerminalAgent(match[1].toLowerCase())) return
+  if (match[1].toLowerCase() !== agent) throw new TypeError(`/${match[1]} cannot run on a ${agent} task`)
+  if (!match[2]) throw new TypeError(`/${agent} requires a command`)
+  return match[2]
+}
+
+function nativeLoopQuery(agent: NamedBotTaskAgent, command: ReturnType<typeof roundCommand>) {
+  if (!command) return
+  const query = nativeCommand(agent, command.body)
+  if (!query) return
+  if (command.goal || !codingCliAdapter(agent).native.queries.includes(query)) {
+    throw new TypeError('Native operations in rounds require /loop and a read-only query')
+  }
+  return query
+}
+
+function roundCommand(prompt: string) {
+  const match = /^\/(loop|goal)(?=\s|$)(?:\s+(\S+))?(?:\s+([\s\S]+))?$/i.exec(prompt.trim())
+  if (!match) return
+  const rounds = Number(match[2])
+  if (!/^[1-9]\d*$/.test(match[2] ?? '') || rounds > MAX_ROUNDS || !match[3]) {
+    throw new TypeError(`Expected /${match[1]} N <prompt> with N from 1 to ${MAX_ROUNDS}`)
+  }
+  const goal = match[1].toLowerCase() === 'goal'
+  const interval = !goal && /^([+-]?[\d.]+)([smh])(?:\s+([\s\S]+))?$/i.exec(match[3])
+  if (!interval) return { goal, rounds, body: match[3], intervalMs: 0 }
+  const unit = interval[2].toLowerCase()
+  const intervalMs = Number(interval[1]) * (unit === 'h' ? 3600000 : unit === 'm' ? 60000 : 1000)
+  if (!/^[1-9]\d*$/.test(interval[1]) || intervalMs > MAX_WAIT_MS || !interval[3]) {
+    throw new TypeError('Expected /loop N <interval> <prompt> with a positive interval in s, m or h up to 24h')
+  }
+  return { goal, rounds, body: interval[3], intervalMs }
+}
+
+const RESUME_ROUNDS = /^\/resume-rounds(?:\s|$)/i
+
+/** Dispatch metadata is visible outside the child session. Never copy prompt text or schema values. */
+export function dispatchFeatures(prompt: string): string[] {
+  const features: string[] = []
+  let body = prompt.trim()
+  if (/^\/(loop|goal)\s/i.test(body)) {
+    const rounds = roundCommand(body)
+    if (rounds) {
+      features.push(`${rounds.goal ? 'Goal ≤' : 'Loop ×'}${rounds.rounds}${rounds.intervalMs ? ' · ' + rounds.intervalMs / 1000 + 's' : ''}`)
+      body = rounds.body
+    }
+  }
+  if (body === '/resume-rounds') features.push('Resume')
+  const native = /^\/([a-z-]+)\s+([\s\S]+)$/i.exec(body)
+  if (native && isTerminalAgent(native[1].toLowerCase())) {
+    features.push(...codingCliAdapter(native[1].toLowerCase()).native.describe(native[2]))
+  }
+  return features
+}
+
+function roundPrompt(command: NonNullable<ReturnType<typeof roundCommand>>, round: number) {
+  const instruction = command.goal
+    ? 'Continue toward the goal. Only when verified, end with a separate line "AIO_GOAL_COMPLETE: " followed by concrete evidence on that line.'
+    : 'Perform this iteration once.'
+  return `Round ${round} of ${command.rounds}. ${instruction}\n\n${command.body}`
+}
+
+function goalComplete(text: string) {
+  return /(?:^|\n)AIO_GOAL_COMPLETE:[ \t]+\S[^\r\n]*$/.test(text.trimEnd())
+}
 
 function limitedResult(text: string): string {
   if (Buffer.byteLength(text) <= MAX_RESULT_BYTES) return text
@@ -150,9 +222,10 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
     workspace,
     previous,
     prompt: typeof value.prompt === 'string' ? value.prompt : undefined,
+    round: typeof value.round === 'number' && Number.isInteger(value.round) && value.round >= 1 && value.round <= MAX_ROUNDS ? value.round : undefined,
     startedAt: typeof value.startedAt === 'string' && Number.isFinite(Date.parse(value.startedAt)) ? value.startedAt : undefined,
     recoveryId: typeof value.recoveryId === 'string' ? value.recoveryId : undefined,
-    phase: value.phase === 'admitted' || value.phase === 'dispatched' ? value.phase : undefined,
+    phase: value.phase === 'admitted' || value.phase === 'dispatched' || value.phase === 'round-completed' ? value.phase : undefined,
     interrupted: value.status === 'running' || value.interrupted === true || value.error === 'AIO stopped while this task was running',
     continuationBlocked: value.continuationBlocked === true,
   }
@@ -193,7 +266,7 @@ function parseWorkspace(value: unknown): NamedBotWorkspaceIdentity | undefined {
 }
 
 function summary(task: StoredNamedBotTask): NamedBotTaskSummary {
-  const { ownerId: _ownerId, resume: _resume, workspace: _workspace, previous: _previous, prompt: _prompt,
+  const { ownerId: _ownerId, resume: _resume, workspace: _workspace, previous: _previous, prompt: _prompt, round: _round,
     interrupted: _interrupted, continuationBlocked: _blocked, startedAt: _startedAt, recoveryId: _recoveryId, phase: _phase, ...visible } = task
   return { ...visible }
 }
@@ -254,6 +327,7 @@ export class NamedBotTaskService {
         await assertNamedBotWorkspace(task.workspace, await this.resolveWorkspace(task.cwd, task.projectId))
         workspaceVerified = true
         if (this.closing || task.generation !== generation || !task.interrupted) continue
+        if (task.phase === 'round-completed') continue
         if (task.phase === 'admitted' && task.ownerId.startsWith('cli:')) {
           throw new Error('Continue this CLI task explicitly to authorize execution after restart')
         }
@@ -272,10 +346,23 @@ export class NamedBotTaskService {
           continue
         }
         if (!this.recovery.reconcile || task.phase === 'admitted') continue
+        const command = roundCommand(task.prompt)
+        const round = task.round ?? 1
         receipt = await this.recovery.reconcile({
           task: task.task, agent: task.agent, cwd: task.cwd, projectId: task.projectId, model: task.model,
-          generation, startedAt: task.startedAt, resume: task.resume, prompt: task.prompt, recoveryId: task.recoveryId,
+          generation, startedAt: task.startedAt, resume: task.resume, recoveryId: task.recoveryId,
+          prompt: command ? roundPrompt(command, round) : task.prompt,
         })
+        if (command && receipt.result !== undefined && !(command.goal ? goalComplete(receipt.result) : round === command.rounds)) {
+          if (this.closing || task.generation !== generation || !task.interrupted) continue
+          if (task.phase === 'dispatched' && task.recoveryId && !receipt.error && round < command.rounds) {
+            task.phase = 'round-completed'
+            task.round = round
+            receipt = { error: `Round ${round} of ${command.rounds} completed. Continue with /resume-rounds.` }
+          } else {
+            receipt = { error: `Round ${round} of ${command.rounds} ended without completing the task. Continue explicitly.` }
+          }
+        }
       } catch (error) {
         receipt = { error: error instanceof Error ? error.message : String(error) }
       }
@@ -284,6 +371,7 @@ export class NamedBotTaskService {
         task.lastResult = limitedResult(receipt.result)
         task.status = 'idle'
         delete task.prompt
+        delete task.round
         delete task.error
         delete task.interrupted
       } else {
@@ -363,6 +451,11 @@ export class NamedBotTaskService {
     this.validateOwner(ownerId, cwd)
     if (!TASK_PATTERN.test(input.task)) throw new TypeError('Task name must contain only letters, digits, underscores, or hyphens')
     if (!input.prompt.trim()) throw new TypeError('Task prompt must not be empty')
+    if (RESUME_ROUNDS.test(input.prompt.trim())) throw new TypeError('/resume-rounds requires an interrupted task')
+    nativeCommand(input.agent, input.prompt)
+    if (nativeLoopQuery(input.agent, roundCommand(input.prompt))) {
+      throw new TypeError('Native query loops require task-continue on an existing session')
+    }
     if (this.find(ownerId, input.task)) throw new NamedBotTaskConflict('A named Bot task with this name already exists')
     const workspace = await this.resolveWorkspace?.(cwd, projectId)
     if (this.find(ownerId, input.task)) throw new NamedBotTaskConflict('A named Bot task with this name already exists')
@@ -393,10 +486,24 @@ export class NamedBotTaskService {
   private async continueInternal(ownerId: string, taskName: string, prompt: string, options: ContinueNamedBotTaskOptions): Promise<NamedBotTaskSummary> {
     await this.load()
     if (!prompt.trim()) throw new TypeError('Task prompt must not be empty')
+    const rounds = roundCommand(prompt)
     const task = this.find(ownerId, taskName)
     if (!task) throw new Error('Named Bot task was not found')
     this.assertAvailable(task, ownerId, taskName)
     if (!task.resume) throw new Error('This named Bot task has no saved continuation point')
+    nativeCommand(task.agent, prompt)
+    nativeLoopQuery(task.agent, rounds)
+    const resuming = RESUME_ROUNDS.test(prompt.trim())
+    if (resuming) {
+      if (!task.prompt) throw new Error('/resume-rounds requires a saved round prompt')
+      const command = roundCommand(task.prompt)
+      if (prompt.trim().toLowerCase() !== '/resume-rounds' || !task.interrupted || task.phase !== 'round-completed'
+        || !task.round || !command || task.round >= command.rounds || !task.workspace || !this.resolveWorkspace
+        || !task.recoveryId || !task.resume.trim()) {
+        throw new Error('/resume-rounds requires a verified completed round with rounds remaining')
+      }
+      prompt = task.prompt
+    }
     const interruptedAtAdmission = task.interrupted
     const generationAtAdmission = task.generation
     if (this.resolveWorkspace) {
@@ -412,14 +519,17 @@ export class NamedBotTaskService {
     const previousError = task.error
     const previousGeneration = task.generation
     const previousResult = task.lastResult
-    const saved = { startedAt: task.startedAt, prompt: task.prompt, interrupted: task.interrupted, updatedAt: task.updatedAt, recoveryId: task.recoveryId, phase: task.phase, continuationBlocked: task.continuationBlocked }
+    const saved = { startedAt: task.startedAt, prompt: task.prompt, round: task.round, interrupted: task.interrupted, updatedAt: task.updatedAt, recoveryId: task.recoveryId, phase: task.phase, continuationBlocked: task.continuationBlocked }
+    if (!resuming) delete task.round
     task.previous.push(outcome(task))
     task.status = 'running'
     task.generation += 1
     task.updatedAt = new Date().toISOString()
-    task.startedAt = task.updatedAt
-    task.recoveryId = randomUUID()
-    task.phase = 'admitted'
+    if (!resuming) {
+      task.startedAt = task.updatedAt
+      task.recoveryId = randomUUID()
+      task.phase = 'admitted'
+    }
     task.prompt = prompt
     delete task.interrupted
     delete task.continuationBlocked
@@ -499,48 +609,82 @@ export class NamedBotTaskService {
       void this.persist().catch(() => undefined)
     }
     try {
-      capacityLease = await this.capacity?.acquire({
-        projectId: task.projectId ?? task.ownerId,
-        ...(task.workspace?.managed?.ownerProjectId ? { ownerProjectId: task.workspace.managed.ownerProjectId } : {}),
-        signal: admission,
-      })
-      admission.throwIfAborted()
-      if (capacityLease) onCapacityLease?.(capacityLease)
-      if (task.phase === 'admitted') {
-        // Once this write commits, a restart must reconcile before any replay.
-        task.phase = 'dispatched'
-        await this.persist()
-      }
-      if (task.workspace && this.resolveWorkspace) {
-        try {
-          await assertNamedBotWorkspace(task.workspace, await this.resolveWorkspace(task.cwd, task.projectId))
-        } catch (error) {
-          task.continuationBlocked = true
-          throw error
-        }
-      }
       const isolatedEnvironment = Object.fromEntries(Object.entries(environment).filter(([name]) => !name.startsWith('AIO_BOT_')))
       if (trustedEnvironment) Object.assign(isolatedEnvironment, trustedEnvironment)
-      admission.throwIfAborted()
-      const execution = this.runners[task.agent]({
-        agent: task.agent, cwd: task.cwd, projectId: task.projectId, prompt, model: task.model,
-        resume: task.resume, recoveryId: task.recoveryId, environment: isolatedEnvironment, signal: controller.signal, onResume: checkpoint,
-      })
-      const result = await execution
-      controller.signal.throwIfAborted()
-      if (task.resume && result.resume !== task.resume) throw new Error('The Agent returned a different continuation point for this named Bot task')
-      task.resume = result.resume
-      task.lastResult = limitedResult(result.text)
+      const command = roundCommand(prompt)
+      const operation = command ? nativeLoopQuery(task.agent, command) : nativeCommand(task.agent, prompt)
+      const rounds = command?.rounds ?? 1
+      const firstRound = task.phase === 'round-completed' && task.round ? task.round + 1 : 1
+      for (let round = firstRound; round <= rounds; round++) {
+        admission.throwIfAborted()
+        if (!capacityLease && this.capacity) {
+          capacityLease = await this.capacity.acquire({
+            projectId: task.projectId ?? task.ownerId,
+            ...(task.workspace?.managed?.ownerProjectId ? { ownerProjectId: task.workspace.managed.ownerProjectId } : {}),
+            signal: admission,
+          })
+          admission.throwIfAborted()
+          onCapacityLease?.(capacityLease)
+        }
+        admission.throwIfAborted()
+        if (task.workspace && this.resolveWorkspace) {
+          try {
+            await assertNamedBotWorkspace(task.workspace, await this.resolveWorkspace(task.cwd, task.projectId))
+          } catch (error) {
+            task.continuationBlocked = true
+            throw error
+          }
+        }
+        admission.throwIfAborted()
+        if (round > 1) {
+          task.round = round
+          task.recoveryId = randomUUID()
+          task.startedAt = new Date().toISOString()
+        }
+        if (task.phase !== 'dispatched') {
+          // Invalidate the completed checkpoint durably before any new side effects.
+          task.phase = 'dispatched'
+          await this.persist()
+        }
+        admission.throwIfAborted()
+        const result = await this.runners[task.agent]({
+          agent: task.agent, cwd: task.cwd, projectId: task.projectId, model: task.model,
+          prompt: command ? roundPrompt(command, round) : prompt,
+          nativeCommand: operation,
+          resume: task.resume, recoveryId: task.recoveryId, environment: isolatedEnvironment, signal: controller.signal, onResume: checkpoint,
+        })
+        controller.signal.throwIfAborted()
+        if (task.resume && result.resume !== task.resume) throw new Error('The Agent returned a different continuation point for this named Bot task')
+        if (command && !result.resume?.trim()) throw new Error('The Agent returned no continuation point for this named Bot task')
+        task.resume = result.resume
+        const complete = command?.goal && goalComplete(result.text)
+        if (complete || round === rounds) {
+          task.lastResult = limitedResult(result.text)
+          if (command?.goal && !complete) throw new Error(`/goal exhausted ${rounds} rounds without AIO_GOAL_COMPLETE evidence`)
+          break
+        }
+        task.round = round
+        task.phase = 'round-completed'
+        if (command?.intervalMs) {
+          capacityLease?.release()
+          capacityLease = undefined
+          await this.persist()
+          await delay(command.intervalMs, undefined, { signal: admission })
+        }
+      }
       task.status = 'idle'
       delete task.error
     } catch (error) {
       task.status = 'failed'
-      task.interrupted = controller.signal.aborted
+      task.interrupted = admission.aborted
       task.error = (error instanceof Error ? error.message : String(error)).slice(0, 500)
     } finally {
       capacityLease?.release()
       this.active.delete(key)
-      if (!task.interrupted) delete task.prompt
+      if (!task.interrupted) {
+        delete task.prompt
+        delete task.round
+      }
       task.updatedAt = new Date().toISOString()
       try { await this.persist() }
       finally {

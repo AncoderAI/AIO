@@ -7,7 +7,7 @@ import type { NamedBotTaskAgent } from './named-bot-tasks'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery } from './project-bot-commands'
 import type { ProjectBotCommand } from './project-bot-commands'
 
-type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | 'input-list' | 'input-handled' | 'input-next-turn' | 'agent-list' | 'agent-models' | 'task-plan' | 'task-list' | 'task-wait' | 'task-start' | 'task-continue' | 'queue-start' | 'queue-status' | 'queue-wait' | 'queue-resume' | 'queue-pause'
+type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | 'input-list' | 'input-handled' | 'input-next-turn' | 'agent-list' | 'agent-models' | 'task-plan' | 'task-team' | 'task-list' | 'task-wait' | 'task-start' | 'task-continue' | 'queue-start' | 'queue-status' | 'queue-wait' | 'queue-resume' | 'queue-pause'
 
 const MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024
 const MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1000
@@ -40,6 +40,7 @@ Usage:
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
   aio-bot task-plan --stdin [--json]
+  aio-bot task-team --stdin [--json]
   aio-bot task-list [--json]
   aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
   aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
@@ -193,8 +194,8 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     if (values.length !== 1 || (!isTerminalAgent(agent) && agent !== 'grok-build')) fail('agent-models requires a supported agent')
     return { command, args: { agent }, json }
   }
-  if (command === 'task-plan') {
-    if (values.length !== 1 || values[0] !== '--stdin') fail('task-plan requires a JSON plan on --stdin')
+  if (command === 'task-plan' || command === 'task-team') {
+    if (values.length !== 1 || values[0] !== '--stdin') fail(`${command} requires a JSON plan on --stdin`)
     return { command, args: { stdin: true }, json }
   }
   if (command === 'input-list') {
@@ -335,13 +336,28 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
   if (parsed.command === 'agent-models') {
     return request(baseUrl, token, `/v1/agents/${encodeURIComponent(String(parsed.args.agent))}/models`, 'GET', undefined, Math.max(timeoutMs, 30_000))
   }
-  if (parsed.command === 'task-plan') {
+  if (parsed.command === 'task-plan' || parsed.command === 'task-team') {
     const result = await request(baseUrl, token, '/v1/task-plans', 'POST', { tasks: parsed.args.tasks }, Math.max(timeoutMs, 30_000))
     if (typeof result.id !== 'string' || !TASK_NAME.test(result.id)
       || (result.status !== 'started' && result.status !== 'failed')) {
       fail('AIO Bot control returned an invalid dispatch result')
     }
-    return result
+    if (parsed.command === 'task-plan') return result
+    if (!Array.isArray(result.tasks)) fail('AIO Bot control returned invalid team receipts')
+    // Members run concurrently, but the parent can yield its capacity lease only once at a time.
+    const tasks: Record<string, unknown>[] = []
+    for (const receipt of result.tasks) {
+      if (typeof receipt?.task !== 'string' || !TASK_NAME.test(receipt.task)) fail('Invalid team task name')
+      try {
+        tasks.push(await waitForNamedTask(baseUrl, token, receipt.task, receipt))
+      } catch (error) {
+        tasks.push({ ...receipt, status: 'failed', error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    const inputPending = tasks.some((task) => task.inputPending === true)
+    const failed = result.status === 'failed' || tasks.some((task) => task.status === 'failed')
+    const status = failed ? 'failed' : tasks.some((task) => task.status === 'running') ? 'running' : 'completed'
+    return { ...result, dispatchStatus: result.status, status, tasks, ...(inputPending ? { inputPending } : {}) }
   }
   if (parsed.command === 'task-start') {
     path = '/v1/tasks'; method = 'POST'
@@ -600,11 +616,12 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
     }
     if (!value.trim()) fail(`No ${parsed.command === 'report' ? 'report summary' : 'task text'} on stdin`)
     delete parsed.args.stdin
-    if (parsed.command === 'task-plan') {
+    if (parsed.command === 'task-plan' || parsed.command === 'task-team') {
       let plan: unknown
-      try { plan = JSON.parse(value) } catch { fail('task-plan stdin must contain a JSON object with a tasks array') }
+      const invalidPlan = `${parsed.command} stdin must contain a JSON object with a tasks array`
+      try { plan = JSON.parse(value) } catch { fail(invalidPlan) }
       if (!plan || typeof plan !== 'object' || !('tasks' in plan) || !Array.isArray(plan.tasks)) {
-        fail('task-plan stdin must contain a JSON object with a tasks array')
+        fail(invalidPlan)
       }
       parsed.args.tasks = plan.tasks
     } else if (parsed.command === 'task-start' || parsed.command === 'task-continue' || parsed.command === 'project-send') parsed.args.prompt = value

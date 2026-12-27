@@ -63,6 +63,79 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it('restores a released bot by owner and original cwd with the same identity and advanced branch', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    expect(await manager.discardClean(cwd, bot.id)).toBe(true)
+    await manager.requestDispose(bot.id)
+    await git(cwd, 'commit', '--allow-empty', '-qm', 'later')
+    const head = (await git(cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    await git(cwd, 'branch', '-f', bot.branch, head)
+    const restarted = managerFor(root)
+    await expect(restarted.restoreBotWorktree('other', bot.cwd, cwd)).rejects.toThrow('does not own')
+    expect(await restarted.restoreBotWorktree('owner', join(bot.cwd, 'other'), cwd)).toBeUndefined()
+    const restored = await restarted.restoreBotWorktree('owner', bot.cwd, cwd)
+    expect(restored).toMatchObject({
+      id: bot.id, projectId: bot.projectId, cwd: bot.cwd, createdAt: bot.createdAt, status: 'ready',
+      released: false, baseCommit: bot.baseCommit, automation: { phase: 'queued', deliveryCommit: head },
+    })
+    expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(head)
+    expect((await git(bot.cwd, 'branch', '--show-current')).stdout.trim()).toBe(bot.branch)
+    const records = await managerFor(root).all()
+    expect(records).toHaveLength(1)
+    expect(records[0].disposeRequestedAt).toBeUndefined()
+    expect(records[0].released).toBe(false)
+  }, 30_000)
+
+  it('recreates a missing bot branch from its recorded base, ignoring the current HEAD', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'claude', role: 'bot' })
+    await git(cwd, 'worktree', 'remove', '--', bot.cwd)
+    await git(cwd, 'branch', '-d', bot.branch)
+    await git(cwd, 'commit', '--allow-empty', '-qm', 'later')
+    expect(await manager.list(cwd)).toMatchObject([{ status: 'missing' }])
+    expect(await manager.restoreBotWorktree('owner', bot.cwd, cwd)).toMatchObject({ id: bot.id, status: 'ready' })
+    expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(bot.baseCommit)
+    expect((await git(bot.cwd, 'branch', '--show-current')).stdout.trim()).toBe(bot.branch)
+  }, 30_000)
+
+  it('refuses occupied and redirected bot paths without changing the released record', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    expect(await manager.release(bot, cwd)).toBe(true)
+    await mkdir(bot.cwd)
+    await expect(manager.restoreBotWorktree('owner', bot.cwd, cwd)).rejects.toThrow('occupied')
+    await writeFile(join(bot.cwd, 'shared.txt'), 'keep')
+    await expect(manager.restoreBotWorktree('owner', bot.cwd, cwd)).rejects.toThrow('occupied')
+    expect(await readFile(join(bot.cwd, 'shared.txt'), 'utf8')).toBe('keep')
+    await rm(dirname(bot.cwd), { recursive: true })
+    const outside = join(root, 'outside')
+    await mkdir(outside)
+    await symlink(outside, dirname(bot.cwd), 'junction')
+    await expect(manager.restoreBotWorktree('owner', bot.cwd, cwd)).rejects.toThrow('sibling')
+    await expect(stat(bot.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+    expect(await manager.findByProjectId(bot.projectId)).toMatchObject({ released: true })
+  }, 30_000)
+
+  it('skips non-bot and archived sessions even when released', async () => {
+    const { root, cwd } = await repository()
+    const manager = managerFor(root)
+    const session = await manager.create(cwd, { kind: 'headless', agent: 'codex' })
+    expect(await manager.release(session, cwd)).toBe(true)
+    expect(await manager.restoreBotWorktree('owner', session.cwd, cwd)).toBeUndefined()
+    const bot = await manager.create(cwd, { kind: 'headless', agent: 'codex', role: 'bot' })
+    expect(await manager.release(bot, cwd)).toBe(true)
+    expect(await manager.trash(cwd, bot.id, {
+      id: 'closed', ordinal: 1, projectId: bot.projectId, cwd: bot.cwd, ownerProjectId: 'owner',
+      sourceCwd: cwd, provider: bot.agent, role: 'bot', worktreeId: bot.id,
+    })).toBe(true)
+    expect(await manager.restoreBotWorktree('owner', bot.cwd, cwd)).toBeUndefined()
+    await expect(stat(bot.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+  }, 30_000)
+
   it('publishes only worktree transitions, including changes after restart', async () => {
     const { root, cwd } = await repository()
     const events: string[][] = []
