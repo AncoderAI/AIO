@@ -1149,7 +1149,7 @@ export interface HeadlessSessionSummary {
 }
 
 export interface HeadlessSession extends HeadlessSessionSummary {
-  messages: CodingMessage[]
+  messages: (CodingMessage & { headlessJobId?: string })[]
   /** Opaque cursor for loading the preceding bounded page. */
   olderCursor?: string
 }
@@ -1362,7 +1362,7 @@ export interface PrimeWorkApi {
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
   }
-  app: { readPasteText?(): Promise<string>; getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; openDocument?(path: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
+  app: { readPasteText?(): Promise<string>; getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; openDocument?(path: string): Promise<boolean>; readTranscriptFile?(path: string): Promise<string>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
   updates: {
     getState(): Promise<AppUpdateState>
     check(): Promise<AppUpdateState>
@@ -1370,6 +1370,7 @@ export interface PrimeWorkApi {
     onChanged(callback: (state: AppUpdateState) => void): () => void
   }
   projects: {
+    memory?(projectId: string, data: Record<string, unknown>): Promise<unknown>
     previewHtml?(path: string): Promise<void>
     list(harness?: HarnessId): Promise<ProjectRecord[]>
     listInitial?(harness?: HarnessId, currentOnly?: boolean, recentLimit?: number): Promise<ProjectRecord[]>

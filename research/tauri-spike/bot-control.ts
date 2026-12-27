@@ -76,6 +76,7 @@ export interface BotQueueOptions {
   runCodex?: HeadlessQueueRunner
   namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
   sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
+  projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
   acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
   catalog?: {
@@ -865,6 +866,16 @@ export class BotControlService {
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
       }
+      if (url.pathname === '/v1/project-memory') {
+        const projectMemory = this.queueOptions?.projectMemory
+        if (!authorization.projectBot || !session.projectId || !projectMemory || request.method !== 'POST') {
+          return json(response, 403, { error: 'Project memory requires a Project Bot token' })
+        }
+        if (url.search) throw new TypeError('Project memory accepts JSON body parameters only')
+        const data = await body(request)
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        return json(response, 200, await waitInScope(session, response, () => projectMemory(scope, data)))
+      }
       if (url.pathname === '/v1/project-send') {
         const send = this.queueOptions?.sendProjectBot
         if (!authorization.projectBot || !session.projectId || !send || request.method !== 'POST') {
@@ -893,7 +904,7 @@ export class BotControlService {
         const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
           || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
         if (!allowed) return json(response, 403, { error: authorization.projectBot
-          ? 'Project Bot token can only query its project, send tasks to existing project Bots and manage its own follow-up inputs'
+          ? 'Project Bot token can only query its project, manage project memory, send tasks to existing project Bots and manage its own follow-up inputs'
           : 'This token can only manage follow-up inputs' })
       }
       const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)

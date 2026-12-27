@@ -289,7 +289,7 @@ export function GitWorkspace({ projectRoot, projectName, status, statusPending =
     <aside className="git-workspace__changes">
       <header><div><GitBranch size={15} /><strong>{projectName ?? t('gitWorkspace.repository')}</strong></div><IconButton size="small" label={t('gitWorkspace.refresh')} onClick={() => void onRefreshStatus()}><RefreshCw size={13} /></IconButton></header>
       <div className="git-workspace__repo"><span>{status.branch ?? t('gitWorkspace.detached')}</span>{status.ahead || status.behind ? <small>{t('gitWorkspace.syncState', { ahead: status.ahead ?? 0, behind: status.behind ?? 0 })}</small> : null}</div>
-      <div className="git-workspace__change-heading"><ChevronDown size={13} /><strong>{t('gitWorkspace.changes')}</strong><span>{status.files.length}</span></div>
+      <div className="git-workspace__change-heading"><ChevronDown size={13} /><strong>{t('gitWorkspace.changes')}</strong><span>{status.truncated ? t('gitWorkspace.partialCount', { count: status.files.length }) : status.files.length}</span></div>
       <div className="git-workspace__change-list scroll-area">
         {status.files.map((file) => <button type="button" className={selectedChange?.path === file.path && selectedChange.staged === file.staged ? 'git-workspace__change is-selected' : 'git-workspace__change'} data-status={file.status} key={`${file.staged}:${file.path}`} title={file.path} onClick={() => setSelectedChange({ path: file.path, staged: file.staged })}><File size={13} /><span>{file.path}</span><small>{file.staged ? t('gitWorkspace.staged') : file.status}</small></button>)}
         {!status.files.length ? <p><Check size={14} />{t('gitWorkspace.clean')}</p> : null}

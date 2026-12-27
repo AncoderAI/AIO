@@ -20,6 +20,18 @@ interface ProjectGrant {
   agentWorktrees: Pick<AgentWorktreeManager, 'findByProjectId' | 'all'>
 }
 
+export async function resolveMemoryOwner(
+  projectId: string, find: (id: string) => Promise<{ ownerProjectId: string } | null | undefined>,
+) {
+  try {
+    const worktree = await find(projectId)
+    return worktree ? worktree.ownerProjectId : projectId
+  } catch {
+    // An unavailable registry is not evidence that this is a standalone project.
+    return undefined
+  }
+}
+
 export interface HistoryScope {
   projectId: string
   ownsCwd(cwd: string, grant?: string): Promise<boolean>

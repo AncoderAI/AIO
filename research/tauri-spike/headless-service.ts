@@ -50,7 +50,7 @@ export interface HeadlessServiceDependencies {
     images: readonly PromptImage[] | undefined,
     model: string | undefined,
     resume: string | undefined,
-    onAdmitted: (session: CodingSession) => void,
+    onAdmitted: ((session: CodingSession) => void) & { headlessJobId?: string },
     environment?: NodeJS.ProcessEnv,
     executable?: string,
     codexReasoningEffort?: string,
@@ -69,7 +69,8 @@ export interface HeadlessServiceDependencies {
     inputHandled: (id: string) => void,
     dispatchSummary: (summary: BotDispatchSummary) => void,
     withYieldedCapacity?: <T>(task: () => Promise<T>, signal?: AbortSignal) => Promise<T>,
-  ): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
+    turn?: Pick<HeadlessStartOptions, 'prompt' | 'pluginId' | 'resume'>,
+  ): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string; commitMemory?(native: string): void }>
   /** Give an ordinary headless turn its own follow-up inbox without Bot delegation instructions. */
   prepareFollowUp?(cwd: string, projectId: string, conversationId: string, inputHandled: (id: string) => void): Promise<{ id: string; environment: Record<string, string>; systemPrompt: string }>
   /** Override the follow-up inbox timeout (tests use a short value). */
@@ -93,6 +94,7 @@ interface ActiveJob {
   codingSessionId?: string
   ompRuntimeId?: string
   botId?: string
+  commitMemory?(native: string): void
   capacityLease: CapacityLease
 }
 
@@ -388,7 +390,7 @@ export class HeadlessService {
     // Follow-up delivery is an optimization for ordinary turns. If its inbox
     // cannot start (or takes too long), the turn still runs and queued inputs
     // start the next turn.
-    let inbox: { id: string; environment: Record<string, string>; systemPrompt: string } | undefined
+    let inbox: { id: string; environment: Record<string, string>; systemPrompt: string; commitMemory?(native: string): void } | undefined
     let job!: HeadlessJob
     if (options.role === 'bot') {
       inbox = await this.dependencies.prepareBot?.(
@@ -398,6 +400,7 @@ export class HeadlessService {
         inputHandled,
         dispatchSummary,
         (task, signal) => job ? this.withYieldedCapacity(job.id, task, signal) : task(),
+        { prompt: options.prompt, pluginId: options.pluginId, resume: options.resume },
       )
         ?? (() => { throw new Error('Headless Bot control is unavailable') })()
     } else if (prepareFollowUp) {
@@ -440,7 +443,7 @@ export class HeadlessService {
       ...(botConversationId ? { botConversationId } : {}),
     }
     this.retain(job)
-    const starting: ActiveJob = { output, capacityLease, botId: inbox?.id }
+    const starting: ActiveJob = { output, capacityLease, botId: inbox?.id, commitMemory: inbox?.commitMemory }
     this.active.set(job.id, starting)
     const abort = () => {
       void this.cancel(job.id).catch((error) => this.diagnostic(errorMessage(error)))
@@ -490,6 +493,7 @@ export class HeadlessService {
             ? job.role === 'bot' ? 'idle' : 'completed'
             : outcome.kind === 'cancelled' ? 'cancelled' : 'failed'
           if (outcome.kind === 'success' && predictionId) job.prediction = parsePrediction(text, predictionId)
+          if (job.status === 'idle' && job.resume) inbox?.commitMemory?.(job.resume)
           if (job.status === 'failed') job.error = outcome.message ?? `OMP ended with ${outcome.kind}`
           const active = this.active.get(job.id)
           this.active.delete(job.id)
@@ -521,7 +525,8 @@ export class HeadlessService {
           if (predictionId) job.prediction = parsePrediction(text, predictionId)
         }
         const session = await this.dependencies.startCoding(
-          options.pluginId, cwd, prompt, options.images, options.model, options.resume, attach, inbox?.environment,
+          options.pluginId, cwd, prompt, options.images, options.model, options.resume,
+          options.role === 'bot' ? Object.assign(attach, { headlessJobId: job.id }) : attach, inbox?.environment,
           executable, options.codexReasoningEffort, options.role, ...(predictionId ? [onFinalAnswer] : []),
         )
         if (!admitted) attach(session)
@@ -648,6 +653,7 @@ export class HeadlessService {
     else if (session.status === 'failed') { job.status = 'failed'; job.error = session.error ?? 'Coding CLI task failed' }
     else if (session.status === 'cancelled') job.status = 'cancelled'
     if (job.status !== 'running') {
+      if (job.status === 'idle') active?.commitMemory?.(session.id)
       this.active.delete(job.id)
       active?.capacityLease.release()
       this.codingJobs.delete(session.id)
