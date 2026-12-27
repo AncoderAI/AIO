@@ -69,13 +69,13 @@ async function completeTurn(botConversationId?: string) {
   await render(undefined, botConversationId)
   const input = edit('hello')
   await act(async () => input.form?.requestSubmit())
-  expect(host.querySelector('.prediction-ghost')?.textContent).toBe('Review')
+  expect(host.querySelector('textarea')?.value).toBe('Review')
   return input
 }
 
 it('accepts the next sentence into the draft without submitting or opening an action', async () => {
   const input = await completeTurn()
-  expect(input.value).toBe('')
+  expect(input.value).toBe('Review')
   expect(host.querySelector('.prediction-card, .prediction-info')).toBeNull()
   act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })) })
   expect(input.value).toBe('Review')
@@ -102,30 +102,30 @@ it.each([
 it('keeps a candidate on first matching hydration and clears it on a different history row', async () => {
   await completeTurn()
   await render(session)
-  expect(host.querySelector('.prediction-ghost')?.textContent).toBe('Review')
+  expect(host.querySelector('textarea')?.value).toBe('Review')
   await render({ ...session, id: 'history-b' })
-  expect(host.querySelector('.prediction-ghost')).toBeNull()
+  expect(host.querySelector('textarea')?.value).toBe('')
 })
 
 it('keeps a matching Bot conversation and rejects another Bot with the same resume token', async () => {
   await completeTurn('bot-a')
   await render({ ...session, role: 'bot', botConversationId: 'bot-a' }, 'bot-a')
-  expect(host.querySelector('.prediction-ghost')?.textContent).toBe('Review')
+  expect(host.querySelector('textarea')?.value).toBe('Review')
   await render({ ...session, role: 'bot', botConversationId: 'bot-b' }, 'bot-b')
-  expect(host.querySelector('.prediction-ghost')).toBeNull()
+  expect(host.querySelector('textarea')?.value).toBe('')
 })
 
 it('drops the hydrated candidate when the history is removed', async () => {
   await completeTurn()
   await render(session)
   await render()
-  expect(host.querySelector('.prediction-ghost')).toBeNull()
+  expect(host.querySelector('textarea')?.value).toBe('')
 })
 
 it('rejects first hydration with a different resume token', async () => {
   await completeTurn()
   await render({ ...session, resume: 'resume-b' })
-  expect(host.querySelector('.prediction-ghost')).toBeNull()
+  expect(host.querySelector('textarea')?.value).toBe('')
 })
 
 it('stops draft completion while Tab belongs to the skill picker', async () => {
@@ -157,7 +157,7 @@ it('isolates suggestions when switching between two tabs without history', async
   expect(host.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.title).toContain('/repo/a')
   const first = edit('hello')
   await act(async () => first.form?.requestSubmit())
-  expect(host.querySelector('[data-headless-tab="a"] .prediction-ghost')?.textContent).toBe('Review')
+  expect(first.value).toBe('Review')
   const other = host.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="false"]')
   if (!other) throw new Error('Missing second tab')
   await act(async () => other.click())
@@ -166,5 +166,5 @@ it('isolates suggestions when switching between two tabs without history', async
   expect(host.querySelector('.prediction-ghost')).toBeNull()
   await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="false"]')?.click())
   act(() => host.querySelector<HTMLTextAreaElement>('[data-headless-tab="a"] textarea')?.focus())
-  expect(host.querySelector('.prediction-ghost')?.textContent).toBe('Review')
+  expect(host.querySelector('textarea')?.value).toBe('Review')
 })

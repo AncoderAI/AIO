@@ -811,14 +811,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }, [predictionScope])
   const prediction = usePrediction({
     ref: draftRef, scope: predictionScope,
-    visible, blocked: skillPicker.open || !canCompose || !available || Boolean(editing || scope?.images?.length),
+    visible, blocked: skillPicker.open || !canCompose || !available || Boolean(editing || scope?.images?.length || scope?.selectedSkills?.length),
     inputJob: !busy && scope?.job?.inputPredictionAvailable && issuedPrediction.current?.scope === predictionScope
       && issuedPrediction.current.id === scope.job.predictionId && issuedPrediction.current.verifiedJob === scope.job.id
       ? scope.job.id : undefined,
     value: scope?.draft ?? '',
-    update: (draft) => {
+    update: (draft, expected) => {
       onDraftContentChange?.(Boolean(draft.trim()))
-      if (key) patch(key, (current) => ({ ...current, draft }))
+      if (key) patch(key, (current) => current.draft === expected ? { ...current, draft } : current)
     },
   })
 
