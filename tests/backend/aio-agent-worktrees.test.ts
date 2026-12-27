@@ -63,6 +63,24 @@ afterEach(async () => {
 })
 
 describe('AgentWorktreeManager', () => {
+  it.each([false, true])('bases a new Bot on the main checkout from a linked worktree (detached=%s)', async (detached) => {
+    const { root, cwd } = await repository()
+    const linked = join(root, 'linked')
+    await git(cwd, 'worktree', 'add', '-q', '-b', 'linked-topic', linked)
+    const linkedHead = (await git(linked, 'rev-parse', 'HEAD')).stdout.trim()
+    await git(cwd, 'checkout', '-q', '-b', 'release/current')
+    await git(cwd, 'commit', '--allow-empty', '-qm', 'main checkout only')
+    if (detached) await git(cwd, 'checkout', '-q', '--detach')
+    const mainHead = (await git(cwd, 'rev-parse', 'HEAD')).stdout.trim()
+    const manager = managerFor(root)
+    const bot = await manager.create(linked, { kind: 'headless', agent: 'codex', role: 'bot' })
+    expect(bot.baseCommit).toBe(mainHead)
+    expect(bot.targetBranch).toBe(detached ? undefined : 'release/current')
+    expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(mainHead)
+    const ordinary = await manager.create(linked, { kind: 'headless', agent: 'codex' })
+    expect(ordinary).toMatchObject({ baseCommit: linkedHead, targetBranch: 'linked-topic' })
+  }, 30_000)
+
   it('publishes only worktree transitions, including changes after restart', async () => {
     const { root, cwd } = await repository()
     const events: string[][] = []

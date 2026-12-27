@@ -473,6 +473,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   sourceCwd?: string
   worktreeId?: string
   sourceBranch?: string
+  createdFrom?: string
   choice: BotChoice | 'grok-build' | 'pi'
   model?: string
   codexReasoningEffort?: string
@@ -512,6 +513,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   sourceCwd,
   worktreeId,
   sourceBranch,
+  createdFrom,
   choice,
   model,
   codexReasoningEffort,
@@ -2261,6 +2263,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {t('headlessBot.readOnlyWorktreeHistory')}
       {scope?.error && <p className="headless-bot-workspace__error" role="alert">{scope.error}</p>}
     </div> : <form className="headless-bot-workspace__composer" onSubmit={submit}>
+      {createdFrom ? <p className="headless-bot-workspace__hint" role="status">
+        {t('headlessBot.worktreeCreated', { source: createdFrom })}
+      </p> : null}
       {skillPicker.open ? <SlashSkillPicker skills={skillPicker.filtered} selected={skillPicker.selected} locale={locale} onChoose={skillPicker.choose} /> : null}
       <SelectedSkillChips skills={scope?.selectedSkills ?? []} locale={locale} onRemove={(index) => {
         if (key) patch(key, (current) => ({ ...current, selectedSkills: current.selectedSkills?.filter((_, itemIndex) => itemIndex !== index) }))

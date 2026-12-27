@@ -268,19 +268,21 @@ export class AgentWorktreeManager {
     const worktrees = await listGitWorktrees(owner.cwd)
     const current = worktrees.filter((item) => contains(item.path, owner.cwd)).sort((left, right) => right.path.length - left.path.length)[0]
     if (!current) throw new Error('The current project is not a linked Git worktree')
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(current.head) || /^0+$/.test(current.head)) {
+    // Git lists the main checkout first. Keep the authorized project's storage and grant.
+    const source = input.kind === 'headless' && input.role === 'bot' ? worktrees[0] : current
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(source.head) || /^0+$/.test(source.head)) {
       throw new Error(WORKTREE_NO_COMMITS_MESSAGE)
     }
     const id = randomUUID()
     const descriptor = `${input.agent}${input.role === 'bot' ? '-bot' : ''}-${id.slice(0, 8)}`
     const branch = `aio/session/${descriptor}`
     const target = join(await projectWorktreeDirectory(current.path), descriptor)
-    await createGitWorktree(current.path, target, branch, current.head)
+    await createGitWorktree(current.path, target, branch, source.head)
     let project: ProjectRecord
     try {
       project = await this.options.registerProject(target)
     } catch (error) {
-      await rollbackCreatedWorktree(current.path, target, branch, current.head, true).catch(() => false)
+      await rollbackCreatedWorktree(current.path, target, branch, source.head, true).catch(() => false)
       throw error
     }
     const now = new Date().toISOString()
@@ -290,8 +292,8 @@ export class AgentWorktreeManager {
       projectId: project.id,
       cwd: project.primaryFolder,
       branch,
-      baseCommit: current.head,
-      targetBranch: current.branch,
+      baseCommit: source.head,
+      targetBranch: source.branch,
       kind: input.kind,
       agent: input.agent,
       role: input.role,
