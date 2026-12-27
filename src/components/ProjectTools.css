@@ -18,3 +18,7 @@
 .project-tools > dialog::backdrop { background: rgb(0 0 0 / 38%); }
 .project-tools > dialog > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; font-size: 12px; }
 .project-tools > dialog > header > strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1; }
+.project-tools > dialog:has(.feishu-settings) { width: min(600px, 94vw); padding: 20px; background: var(--canvas); }
+.project-tools > dialog:has(.feishu-settings) > header { justify-content: flex-end; margin-bottom: 0; }
+.project-tools > dialog > .settings-content { overflow: visible; }
+.project-tools > dialog .feishu-settings:last-child { margin-bottom: 0; }
