@@ -605,6 +605,107 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="status"]')).toBeNull()
   })
 
+  it.each([
+    { settled: false, saved: '' },
+    { settled: false, saved: 'live reply' },
+    { settled: true, saved: 'live reply' },
+  ])('merges delayed Bot history after adoption (settled=$settled, saved=$saved)', async ({ settled, saved }) => {
+    const job: HeadlessJob = {
+      id: 'adopted', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'live reply', resume: 'resume-1',
+    }
+    let emit!: (job: HeadlessJob) => void
+    Object.assign(window.prime!.headless!, {
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    getJob.mockResolvedValue(job)
+    await render()
+    await act(async () => emit(job))
+    expect(container.textContent).toContain('live reply')
+    if (settled) await act(async () => emit({ ...job, status: 'idle' }))
+    const session: HeadlessSession = {
+      id: 'delayed', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'Delayed',
+      botConversationId: 'conversation-1', resume: 'resume-1', updatedAt: '2026-12-08T00:00:00Z',
+      messages: [{ role: 'user', text: 'earlier request' }],
+    }
+    if (saved) session.messages.push({ role: 'assistant', text: saved, headlessJobId: job.id })
+    for (const mismatch of [{ botConversationId: 'other' }, { cwd: '/other' }, { projectId: 'other' }, { pluginId: 'omp' as const }]) {
+      await render('project-a', '/repo', 'conversation-1', { ...session, ...mismatch })
+      expect(container.textContent).not.toContain('earlier request')
+    }
+    await render('project-a', '/repo', 'conversation-1', session)
+    expect(container.textContent).toMatch(/earlier request.*live reply/s)
+    expect(container.textContent?.match(/live reply/g)).toHaveLength(1)
+    if (!settled) {
+      await act(async () => emit({ ...job, status: 'idle', text: 'final reply' }))
+      expect(container.textContent).toMatch(/earlier request.*final reply/s)
+      expect(container.textContent).not.toContain('live reply')
+    }
+  })
+
+  it.each([
+    { historyFirst: true, saved: 'live reply', followUp: false },
+    { historyFirst: true, saved: 'live', followUp: false },
+    { historyFirst: false, saved: 'live', followUp: false },
+    { historyFirst: false, saved: '', followUp: true },
+    { historyFirst: false, saved: 'live', followUp: true },
+  ])('reconciles a saved Bot turn with the live transcript %o', async ({ historyFirst, saved, followUp }) => {
+    const job: HeadlessJob = {
+      id: 'current', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'live reply', resume: 'resume-1',
+    }
+    const session: HeadlessSession = {
+      id: 'delayed', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'Delayed',
+      botConversationId: 'conversation-1', resume: 'resume-1', updatedAt: '2026-12-08T00:00:00Z',
+      messages: [
+        { role: 'user', text: 'old request' },
+        { role: 'assistant', text: 'old answer', headlessJobId: 'previous' },
+        { role: 'user', text: 'current request' },
+        { role: 'assistant', text: saved, headlessJobId: job.id },
+      ],
+    }
+    let emit!: (job: HeadlessJob) => void
+    Object.assign(window.prime!.headless!, {
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    getJob.mockResolvedValue(job)
+    await render('project-a', '/repo', 'conversation-1', historyFirst ? session : undefined)
+    await act(async () => emit(job))
+    if (followUp) {
+      await typeAndSend('additional input')
+      if (saved) session.messages.splice(-1, 0, {
+        role: 'user', text: 'additional input', assistantOffset: saved.length, headlessJobId: job.id,
+      })
+    }
+    if (!historyFirst) await render('project-a', '/repo', 'conversation-1', session)
+    expect(container.textContent).toMatch(/old request.*old answer.*current request.*live reply/s)
+    expect(container.textContent?.match(/live/g)).toHaveLength(1)
+    if (followUp) expect(container.textContent?.match(/additional input/g)).toHaveLength(1)
+    await act(async () => emit({ ...job, status: 'idle', text: 'live reply finished' }))
+    expect(container.textContent).toContain('finished')
+    expect(container.textContent?.match(/live/g)).toHaveLength(1)
+  })
+
+  it('preserves an identical answer from an earlier Bot turn', async () => {
+    const job: HeadlessJob = {
+      id: 'current', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'same answer', resume: 'resume-1',
+    }
+    let emit!: (job: HeadlessJob) => void
+    Object.assign(window.prime!.headless!, {
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    getJob.mockResolvedValue(job)
+    await render()
+    await act(async () => emit(job))
+    await render('project-a', '/repo', 'conversation-1', {
+      id: 'delayed', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'Delayed',
+      botConversationId: 'conversation-1', resume: 'resume-1', updatedAt: '2026-12-08T00:00:00Z',
+      messages: [{ role: 'user', text: 'old request' }, { role: 'assistant', text: 'same answer', headlessJobId: 'previous' }],
+    })
+    expect(container.textContent?.match(/same answer/g)).toHaveLength(2)
+  })
+
   it.each(['writable', 'archive', 'failed validation'])('settles an adopted host turn and protects queued input (%s)', async (access) => {
     role = 'ordinary'
     const initialSession: HeadlessSession = {

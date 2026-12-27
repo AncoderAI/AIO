@@ -50,7 +50,7 @@ export interface HeadlessServiceDependencies {
     images: readonly PromptImage[] | undefined,
     model: string | undefined,
     resume: string | undefined,
-    onAdmitted: (session: CodingSession) => void,
+    onAdmitted: ((session: CodingSession) => void) & { headlessJobId?: string },
     environment?: NodeJS.ProcessEnv,
     executable?: string,
     codexReasoningEffort?: string,
@@ -525,7 +525,8 @@ export class HeadlessService {
           if (predictionId) job.prediction = parsePrediction(text, predictionId)
         }
         const session = await this.dependencies.startCoding(
-          options.pluginId, cwd, prompt, options.images, options.model, options.resume, attach, inbox?.environment,
+          options.pluginId, cwd, prompt, options.images, options.model, options.resume,
+          options.role === 'bot' ? Object.assign(attach, { headlessJobId: job.id }) : attach, inbox?.environment,
           executable, options.codexReasoningEffort, options.role, ...(predictionId ? [onFinalAnswer] : []),
         )
         if (!admitted) attach(session)

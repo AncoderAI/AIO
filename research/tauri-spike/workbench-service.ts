@@ -2000,7 +2000,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
           onAdmitted(session)
         },
         executable,
-        { environment, role, codexReasoningEffort, onFinalAnswer,
+        { environment, role, headlessJobId: onAdmitted.headlessJobId, codexReasoningEffort, onFinalAnswer,
           ...(pluginId === 'pi' ? { run: runPi } : pluginId === 'grok-build' ? { run: async (turn) => {
             await grokBuild.requireReady()
             return grokBuild.provider.run(turn)

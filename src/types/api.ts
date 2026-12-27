@@ -1149,7 +1149,7 @@ export interface HeadlessSessionSummary {
 }
 
 export interface HeadlessSession extends HeadlessSessionSummary {
-  messages: CodingMessage[]
+  messages: (CodingMessage & { headlessJobId?: string })[]
   /** Opaque cursor for loading the preceding bounded page. */
   olderCursor?: string
 }

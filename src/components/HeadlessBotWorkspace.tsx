@@ -35,6 +35,7 @@ import { SelectedSkillChips, SlashSkillPicker, useSlashSkillPicker, withSelected
 import './HeadlessBotWorkspace.css'
 
 interface HeadlessBotMessage {
+  headlessJobId?: string
   restoredHandoffPrompt?: string
   assistantOffset?: number
   role: 'user' | 'assistant'
@@ -294,7 +295,7 @@ function updateAssistant(messages: HeadlessBotMessage[], job: HeadlessJob): Head
     }
   }
   const value: HeadlessBotMessage = {
-    role: 'assistant', text: job.text.slice(skip), provider: job.pluginId,
+    role: 'assistant', text: job.text.slice(skip), provider: job.pluginId, headlessJobId: job.id,
     dispatchSummaries: (continuedFrom
       ? job.dispatchSummaries?.filter(({ id }) => !continuedFrom.dispatchSummaryIds.has(id))
       : job.dispatchSummaries) ?? (continuedFrom ? undefined : last?.dispatchSummaries),
@@ -630,9 +631,32 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (sameHistory && !receivedFirstPage && previous.session.updatedAt === initialSession.updatedAt
       && previous.session.resume === initialSession.resume) return
     if (!projectBot && !initialSession.messages.length && !sameHistory) return
-    if (live?.job?.status === 'running' || live?.processing || (live?.messages.length && !sameHistory)) return
+    // An adopted turn can already contain follow-ups when the first page arrives.
+    // Keep the whole local turn, including its split points and queue references.
+    const job = live?.job
+    const adoptedTurn = (!previous || receivedFirstPage) && role === 'bot' && job && !live.handoff
+      && live.messages[0]?.role === 'assistant' && live.messages[0].headlessJobId === job.id
+      && initialSession.messages.length && initialSession.botConversationId
+      && initialSession.botConversationId === (live.botConversationId ?? botConversationId)
+      && initialSession.projectId === (ownerProjectId ?? projectId) && sameCwd(initialSession.cwd, cwd)
+      && initialSession.pluginId === job.pluginId
+      && (!initialSession.resume || !live.resume || initialSession.resume === live.resume)
+      ? live.messages : undefined
+    if (!adoptedTurn && (job?.status === 'running' || live?.processing || (live?.messages.length && !sameHistory))) return
     const messages = restoredMessages(initialSession.messages, initialSession.pluginId, role === 'bot')
-    if (sameHistory && live && live.messages.length > previous.loadedCount) {
+    const tail = messages.at(-1)
+    if (adoptedTurn && job && tail?.role === 'assistant' && tail.headlessJobId === job.id) {
+      messages.pop()
+      // Steered inputs are stored immediately before the assistant checkpoint.
+      // Remove only echoes of the local inputs, in reverse submission order.
+      for (let i = adoptedTurn.length - 1; i >= 0; i--) {
+        const input = adoptedTurn[i]
+        const saved = messages.at(-1)
+        if (input.role === 'user' && saved?.role === 'user' && saved.assistantOffset !== undefined
+          && saved.headlessJobId === job.id && saved.text === input.text) messages.pop()
+      }
+    }
+    if (!adoptedTurn && sameHistory && live && live.messages.length > previous.loadedCount) {
       // The saved turn may already be followed by newer messages. Wait for
       // the entire local suffix so a partial save cannot erase live output.
       const local = live.messages.slice(previous.loadedCount)
@@ -644,12 +668,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     pendingHistoryPages.current.delete(key)
     setScopes((current) => {
       const existing = current[key]
-      if (existing?.messages !== live?.messages || existing?.job?.status === 'running' || existing?.processing) return current
+      if (existing?.messages !== live?.messages || (!adoptedTurn && (existing?.job?.status === 'running' || existing?.processing))) return current
       return {
         ...current,
         [key]: {
           ...(existing ?? { draft: '' }),
-          messages,
+          messages: adoptedTurn ? [...messages, ...adoptedTurn] : messages,
           history: { session: initialSession, loadedCount: messages.length },
           loadingOlder: false,
           resume: existing?.handoff ? existing.resume : projectBot ? historyResume : initialSession.resume ?? existing?.resume,
@@ -658,7 +682,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         },
       }
     })
-  }, [botConversationId, cwd, historyResume, initialSession, key, projectBot, role, scopes])
+  }, [botConversationId, cwd, historyResume, initialSession, key, ownerProjectId, projectBot, projectId, role, scopes])
   const running = scope?.job?.status === 'running'
   const busy = Boolean(scope?.processing)
   const handoff = handoffEnabled ? scope?.handoff : undefined
@@ -918,13 +942,16 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       // A local delivery is authoritative while it is being admitted.
       if (current.pendingDelivery) return current
       const adopted = current.adoptedJobId === job.id
-      // Append a live assistant bubble on the first snapshot; later events
-      // replace it instead of growing the transcript.
-      const messages = adopted
+      // History may have arrived first with a checkpoint for this same job.
+      const tail = current.messages.at(-1)
+      const checkpoint = !adopted && tail?.role === 'assistant' && tail.headlessJobId === job.id
+      const messages = adopted || checkpoint
         ? updateAssistant(current.messages, job)
         : updateAssistant([...current.messages, { role: 'assistant', text: '' }], job)
       return {
         ...current,
+        history: checkpoint && current.history && current.history.loadedCount === current.messages.length
+          ? { ...current.history, loadedCount: current.messages.length - 1 } : current.history,
         job,
         processing: true,
         restoredJobId: job.id,
