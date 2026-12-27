@@ -113,7 +113,10 @@ npx aio task-continue readme-review "列出最重要的一项" --json
 | `continueTask({ task, prompt, timeoutMs })` | `task-continue <task> --stdin` | 复用任务上下文 |
 | `waitTask(task, timeoutMs)` | `task-wait <task>` | 等待已有任务 |
 | `planTasks(tasks)`（仅 Bot） | `task-plan --stdin` | SDK 接收数组，CLI 接收 `{"tasks":[...]}`，每项包含 task、agent、prompt、reason，可指定 model |
+| `runTeam(tasks)`（仅 Bot） | `task-team --stdin` | 输入同 `task-plan`，并行启动成员并等待，按回执顺序返回 `tasks` |
 | `events()`（仅 Bot） | `events` | 取出当前待处理事件，会消耗事件队列 |
+
+团队结果中的 `dispatchStatus` 表示派发是否成功（`started` 或 `failed`）。`status` 表示整体状态（`completed`、`running` 或 `failed`）。派发或任一成员失败时整体为 `failed`。任一成员等待输入时，顶层也会返回 `inputPending: true`。
 
 SDK 返回 Promise，保留控制端 JSON 结构。命令执行出错时 SDK 拒绝 Promise，CLI 将错误写入标准错误并返回非零退出码。任务本身可能返回 `failed`，批量提交时请检查回执中的已启动任务，避免重复提交。
 

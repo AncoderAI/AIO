@@ -249,7 +249,7 @@ describe('app keyboard shortcuts lifecycle', () => {
     const verifySidebarOnUtilityPages = async () => {
       const before = trigger().getAttribute('aria-expanded')
       const preference = window.localStorage.getItem(sidebarPinnedKey)
-      for (const id of ['workbench-usage-button', 'workbench-gateway-button', 'workbench-settings-button']) {
+      for (const id of ['workbench-memory-button', 'workbench-usage-button', 'workbench-gateway-button', 'workbench-settings-button']) {
         const button = container.querySelector<HTMLButtonElement>(`#${id}`)
         await act(async () => button?.click())
         expect(button?.getAttribute('aria-current')).toBe('page')

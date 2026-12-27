@@ -50,3 +50,5 @@ export type {
   CodingCliWorkerOptions,
   CodingServiceHeadless,
 } from './adapter'
+
+export const nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join('\n')

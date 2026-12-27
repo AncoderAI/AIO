@@ -1,0 +1,7 @@
+.project-tools { display: flex; gap: 6px; width: min(calc(100% - 28px), clamp(760px, 56cqi, 980px)); margin: 6px auto 0; }
+.project-tools > button, .project-tools > dialog > header > button { background: var(--surface-raised); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; color: var(--text-secondary); font-size: 12px; }
+.project-tools > button:hover, .project-tools > dialog > header > button:hover { color: var(--text); background: var(--surface-hover); }
+.project-tools > dialog { margin: auto; width: min(880px, 94vw); max-height: 86vh; overflow: auto; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-raised); color: var(--text); }
+.project-tools > dialog::backdrop { background: rgb(0 0 0 / 38%); }
+.project-tools > dialog > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; font-size: 12px; }
+.project-tools > dialog > header > strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1; }

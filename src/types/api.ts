@@ -9,7 +9,7 @@ import type { UsageQuery, UsageResult } from './usage'
 export const BROWSER_PARTITION = 'persist:prime-work-browser'
 
 export type ThemeMode = 'system' | 'light' | 'dark'
-export type WorkspaceView = 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway' | 'usage'
+export type WorkspaceView = 'memory' | 'session' | 'projects' | 'activity' | 'plugins' | 'skills' | 'settings' | 'gateway' | 'usage'
 export type InspectorTab = 'summary' | 'changes' | 'browser' | 'files'
 export type SessionStatus = 'idle' | 'running' | 'waiting' | 'complete' | 'failed' | 'unknown'
 
@@ -480,6 +480,7 @@ export interface AgentWorktreeCreateOptions {
 }
 
 export interface AgentWorktreeRecord {
+  recoveryWarning?: string
   id: string
   ownerProjectId: string
   /** Project grant used to authorize processes inside the worktree. */
@@ -995,6 +996,8 @@ export interface BotDispatchTask {
 }
 
 export interface BotDispatchAssignment {
+  continued?: boolean
+  features?: string[]
   task: string
   agent: HeadlessProvider
   model?: string
@@ -1062,6 +1065,7 @@ export interface FeishuState {
 }
 
 export interface HeadlessJob {
+  recoveryWarning?: string
   prediction?: import('../lib/prediction-protocol').Prediction
   predictionId?: string
   inputPredictionAvailable?: boolean
@@ -1149,7 +1153,7 @@ export interface HeadlessSessionSummary {
 }
 
 export interface HeadlessSession extends HeadlessSessionSummary {
-  messages: CodingMessage[]
+  messages: (CodingMessage & { headlessJobId?: string })[]
   /** Opaque cursor for loading the preceding bounded page. */
   olderCursor?: string
 }
@@ -1317,6 +1321,10 @@ export interface SubscriptionUsage {
 }
 
 export interface PrimeWorkApi {
+  workflows?: import('./workflow').WorkflowsApi
+  projectTools?: {
+    request(projectId: string, cwd: string, tool: 'acp' | 'remote', action: string, payload: unknown): Promise<unknown>
+  }
   subscriptions?: { list(): Promise<SubscriptionUsage[]> }
   feishu?: {
     status(): Promise<FeishuState>
@@ -1342,7 +1350,6 @@ export interface PrimeWorkApi {
   }
   headless?: {
     setPredictionEnabled?(enabled: boolean): Promise<void>
-    predictAfterAction?(id: string, action: import('../lib/prediction-protocol').Prediction): Promise<import('../lib/prediction-protocol').Prediction | undefined>
     setInputPredictionEnabled?(enabled: boolean): Promise<void>
     predictInput?(id: string, draft: string, cursor: number): Promise<string | undefined>
     run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void, signal?: AbortSignal): Promise<HeadlessTask>
@@ -1363,7 +1370,7 @@ export interface PrimeWorkApi {
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
   }
-  app: { readPasteText?(): Promise<string>; getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; openDocument?(path: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
+  app: { readPasteText?(): Promise<string>; getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; openDocument?(path: string): Promise<boolean>; readTranscriptFile?(path: string): Promise<string>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
   updates: {
     getState(): Promise<AppUpdateState>
     check(): Promise<AppUpdateState>
@@ -1371,6 +1378,7 @@ export interface PrimeWorkApi {
     onChanged(callback: (state: AppUpdateState) => void): () => void
   }
   projects: {
+    memory?(projectId: string, data: Record<string, unknown>): Promise<unknown>
     previewHtml?(path: string): Promise<void>
     list(harness?: HarnessId): Promise<ProjectRecord[]>
     listInitial?(harness?: HarnessId, currentOnly?: boolean, recentLimit?: number): Promise<ProjectRecord[]>
@@ -1388,6 +1396,7 @@ export interface PrimeWorkApi {
     trashAgentWorktree?(ownerCwd: string, id: string, tab: AgentWorktreeTrashTab): Promise<boolean>
     listTrashedAgentWorktrees?(): Promise<AgentWorktreeTrashEntry[]>
     restoreTrashedAgentWorktree?(id: string): Promise<AgentWorktreeTrashEntry>
+    recoverSessionAgentWorktree?(ownerProjectId: string, cwd: string): Promise<AgentWorktreeRecord & { mergeHistory?: string }>
     clearAgentWorktreeTrash?(): Promise<AgentWorktreeTrashClearResult>
     listUnassignedIntegrations?(): Promise<UnassignedIntegration[]>
     releaseUnassignedIntegration?(entry: UnassignedIntegration): Promise<boolean | UnassignedIntegrationReleaseResult>

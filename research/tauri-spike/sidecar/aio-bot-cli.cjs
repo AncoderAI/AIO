@@ -24,18 +24,87 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// cli-plugins/diagnostic-tail.ts
+// research/tauri-spike/cli-plugins/claude/command.ts
+function schemaPrefix(input) {
+  let depth = 0;
+  if (input.startsWith("{")) {
+    for (const token of input.matchAll(/"(?:[^"\\]|\\.)*"|[{}]/g)) {
+      if (token[0] === "{") depth++;
+      if (token[0] !== "}" || --depth !== 0) continue;
+      const schema = input.slice(0, token.index + 1);
+      if (input.length > schema.length && !/\s/.test(input[schema.length])) break;
+      try {
+        JSON.parse(schema);
+      } catch {
+        break;
+      }
+      return schema;
+    }
+  }
+  throw new TypeError("Expected a JSON object for --json-schema");
+}
+function parseClaudeCommand(command) {
+  const flags = [];
+  let prompt = command.trimStart();
+  while (prompt.startsWith("-")) {
+    if (/^--\s/.test(prompt)) {
+      prompt = prompt.slice(3);
+      break;
+    }
+    const match = /^(--agent|--effort|--max-budget-usd|--max-turns|--json-schema)\s+/.exec(prompt);
+    if (!match) throw new TypeError("Unknown or incomplete Claude Code option");
+    const [, flag] = match;
+    prompt = prompt.slice(match[0].length);
+    const value = flag === "--json-schema" ? schemaPrefix(prompt) : /^\S+/.exec(prompt)?.[0] ?? "";
+    const valid = flag === "--agent" ? /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,255}$/.test(value) : flag === "--effort" ? /^(low|medium|high|xhigh|max)$/.test(value) : flag === "--max-turns" ? /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) : flag === "--json-schema" || /^\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value)) && Number(value) > 0;
+    if (!valid || flags.includes(flag)) throw new TypeError(`Invalid or duplicate Claude Code option: ${flag}`);
+    flags.push(flag, value);
+    prompt = prompt.slice(value.length).trimStart();
+  }
+  const nativeCommand = /^\/(?:context|list-agents)$|^\/compact(?:\s|$)|^\/goal\s+\S/.test(prompt.trim());
+  if (!nativeCommand && (!flags.length || !prompt.trim() || prompt.trimStart().startsWith("/"))) {
+    throw new TypeError("Expected /context, /list-agents, /compact [instructions], /goal objective, or Claude Code options and a prompt");
+  }
+  return { flags, prompt, nativeCommand };
+}
+function claudeFeatures(operation) {
+  const features = [];
+  let parsed;
+  try {
+    parsed = parseClaudeCommand(operation);
+  } catch {
+    return features;
+  }
+  const { flags, prompt, nativeCommand } = parsed;
+  for (let i = 0; i < flags.length; i += 2) {
+    if (flags[i] === "--agent") features.push("Agent");
+    if (flags[i] === "--effort") features.push(`Thinking \xB7 ${flags[i + 1]}`);
+    if (flags[i] === "--json-schema") features.push("JSON Schema");
+    if (flags[i] === "--max-turns") features.push(`Turns \u2264${flags[i + 1]}`);
+  }
+  if (nativeCommand) {
+    const name = prompt.trim().slice(1).split(/\s/, 1)[0];
+    features.push(name === "goal" ? "Goal" : name);
+  }
+  return features;
+}
+var init_command = __esm({
+  "research/tauri-spike/cli-plugins/claude/command.ts"() {
+  }
+});
+
+// research/tauri-spike/cli-plugins/diagnostic-tail.ts
 function appendDiagnosticTail(previous, chunk, limit) {
   const tail = chunk.subarray(Math.max(0, chunk.length - limit));
   const remaining = limit - tail.length;
   return Buffer.concat([previous.subarray(Math.max(0, previous.length - remaining)), tail]);
 }
 var init_diagnostic_tail = __esm({
-  "cli-plugins/diagnostic-tail.ts"() {
+  "research/tauri-spike/cli-plugins/diagnostic-tail.ts"() {
   }
 });
 
-// ../../electron/main/lib/async.ts
+// electron/main/lib/async.ts
 function createAdmissionQueue(options) {
   if (!Number.isInteger(options.maxConcurrent) || options.maxConcurrent < 1) throw new RangeError("maxConcurrent must be a positive integer");
   if (!Number.isInteger(options.maxPending) || options.maxPending < 0) throw new RangeError("maxPending must be a non-negative integer");
@@ -100,11 +169,11 @@ function createAdmissionQueue(options) {
   };
 }
 var init_async = __esm({
-  "../../electron/main/lib/async.ts"() {
+  "electron/main/lib/async.ts"() {
   }
 });
 
-// ../../electron/main/process-utils.ts
+// electron/main/process-utils.ts
 function safeChildEnvironment(extra = {}, options = {}) {
   const env = { ...process.env, ...extra };
   for (const key of [
@@ -123,7 +192,7 @@ function safeChildEnvironment(extra = {}, options = {}) {
 }
 var PROCESS_CONCURRENCY_LIMIT, PROCESS_QUEUE_LIMIT, PROCESS_INPUT_LIMIT, processAdmission;
 var init_process_utils = __esm({
-  "../../electron/main/process-utils.ts"() {
+  "electron/main/process-utils.ts"() {
     init_async();
     PROCESS_CONCURRENCY_LIMIT = 8;
     PROCESS_QUEUE_LIMIT = 64;
@@ -137,16 +206,16 @@ var init_process_utils = __esm({
   }
 });
 
-// ../../electron/main/validation.ts
+// electron/main/validation.ts
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 var init_validation = __esm({
-  "../../electron/main/validation.ts"() {
+  "electron/main/validation.ts"() {
   }
 });
 
-// ../../src/lib/coding-activities.ts
+// src/lib/coding-activities.ts
 function fileToolDetails(name, args) {
   if (!args || typeof args !== "object") return {};
   const input = args;
@@ -159,13 +228,13 @@ function fileToolDetails(name, args) {
 }
 var MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS;
 var init_coding_activities = __esm({
-  "../../src/lib/coding-activities.ts"() {
+  "src/lib/coding-activities.ts"() {
     MAX_CODING_ACTIVITIES = 200;
     MAX_CODING_ACTIVITY_CHARS = 32 * 1024;
   }
 });
 
-// ../../src/lib/terminal-context.ts
+// src/lib/terminal-context.ts
 function splitTerminalContextBlock(text) {
   const currentBegin = text.indexOf(TERMINAL_CONTEXT_BEGIN);
   const legacyBegin = text.indexOf(LEGACY_TERMINAL_CONTEXT_BEGIN);
@@ -183,7 +252,7 @@ function splitTerminalContextBlock(text) {
 }
 var TERMINAL_CONTEXT_BEGIN, TERMINAL_CONTEXT_END, LEGACY_TERMINAL_CONTEXT_BEGIN, LEGACY_TERMINAL_CONTEXT_END, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS;
 var init_terminal_context = __esm({
-  "../../src/lib/terminal-context.ts"() {
+  "src/lib/terminal-context.ts"() {
     TERMINAL_CONTEXT_BEGIN = "===== BEGIN TERMINAL SELECTION CONTEXT =====";
     TERMINAL_CONTEXT_END = "===== END TERMINAL SELECTION CONTEXT =====";
     LEGACY_TERMINAL_CONTEXT_BEGIN = "===== BEGIN ACTIVE TERMINAL CONTEXT =====";
@@ -193,7 +262,7 @@ var init_terminal_context = __esm({
   }
 });
 
-// ../../src/lib/coding-task-summary.ts
+// src/lib/coding-task-summary.ts
 function summarizeCodingTask(value) {
   const characters = [];
   let pendingSpace = false;
@@ -223,17 +292,18 @@ function summarizeCodingTask(value) {
 }
 var CODING_TASK_SUMMARY_MAX_CHARS;
 var init_coding_task_summary = __esm({
-  "../../src/lib/coding-task-summary.ts"() {
+  "src/lib/coding-task-summary.ts"() {
     init_terminal_context();
     CODING_TASK_SUMMARY_MAX_CHARS = 140;
   }
 });
 
-// cli-plugins/claude/coding.ts
+// research/tauri-spike/cli-plugins/claude/coding.ts
 var coding_exports = {};
 __export(coding_exports, {
   createClaudeRunner: () => createClaudeRunner,
-  runClaude: () => runClaude
+  runClaude: () => runClaude,
+  runClaudeCommand: () => runClaudeCommand
 });
 function abortError() {
   const error = new Error("Claude Code turn was cancelled");
@@ -269,7 +339,7 @@ async function botSettingsFile() {
   await (0, import_promises.writeFile)(path, JSON.stringify({ ...settings, hooks: {} }), { encoding: "utf8", mode: 384 });
   return path;
 }
-async function commandArgs(turn) {
+async function commandArgs(turn, options) {
   const { nativeId, model } = turn;
   const bot = turn.role === "bot";
   const tools = bot ? "Read,Glob,Grep,Edit,Write,Bash,Agent,Skill" : "Read,Glob,Grep,Edit,Write,Bash";
@@ -300,7 +370,8 @@ async function commandArgs(turn) {
     if (settingsFile) args.push("--settings", settingsFile);
     else args.push("--settings", '{"hooks":{}}');
   } else {
-    args.push("--safe-mode", "--disable-slash-commands");
+    args.push("--safe-mode");
+    if (!options?.nativeCommand) args.push("--disable-slash-commands");
     const settings = claudeSettingsPath();
     if (settings) {
       try {
@@ -312,6 +383,7 @@ async function commandArgs(turn) {
   }
   if (model) args.push("--model", model);
   if (nativeId) args.push("--resume", nativeId);
+  if (options) args.push(...options.flags);
   return { args, ...settingsFile ? { settingsFile } : {} };
 }
 function boundedError(value) {
@@ -471,18 +543,33 @@ function createClaudeRunner(options = {}) {
     }
   };
 }
-async function runClaude(turn) {
+async function runOnce(turn, options) {
   validateTurn(turn);
-  const connection = await ClaudeConnection.start(turn);
+  const connection = await ClaudeConnection.start(turn, void 0, options);
   try {
     return await connection.run(turn);
   } finally {
     await connection.close();
   }
 }
+async function runClaude(turn) {
+  return runOnce(turn);
+}
+async function runClaudeCommand(turn, command, decorate) {
+  const { flags, prompt, nativeCommand } = parseClaudeCommand(command);
+  const input = nativeCommand ? { ...turn, prompt: prompt.trim(), onSteerReady: void 0 } : { ...turn, prompt: decorate?.(prompt) ?? prompt };
+  const receipt = await runOnce(input, { flags, nativeCommand });
+  if (flags.includes("--json-schema")) {
+    if (!receipt.finalText) throw new Error("Claude Code returned no structured output");
+    JSON.parse(receipt.finalText);
+    return { ...receipt, text: receipt.finalText };
+  }
+  return receipt;
+}
 var import_node_child_process, import_node_crypto, import_promises, import_node_os2, import_node_path2, import_node_string_decoder, MAX_PROMPT_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_LINE_BYTES, MAX_CONNECTIONS, IDLE_TTL_MS, NATIVE_ID_PATTERN, ClaudeText, ClaudeConnection;
 var init_coding = __esm({
-  "cli-plugins/claude/coding.ts"() {
+  "research/tauri-spike/cli-plugins/claude/coding.ts"() {
+    init_command();
     import_node_child_process = require("node:child_process");
     import_node_crypto = require("node:crypto");
     import_promises = require("node:fs/promises");
@@ -592,8 +679,8 @@ var init_coding = __esm({
       _sessionId;
       closed = false;
       lastUsed = Date.now();
-      static async start(turn, onLaunch) {
-        const command = await commandArgs(turn);
+      static async start(turn, onLaunch, options) {
+        const command = await commandArgs(turn, options);
         if (turn.signal.aborted) {
           if (command.settingsFile) await (0, import_promises.unlink)(command.settingsFile).catch(() => void 0);
           throw abortError();
@@ -789,7 +876,7 @@ var init_coding = __esm({
         }
         if (message.type !== "result") return;
         active.resultFailed = message.is_error === true || message.subtype !== "success";
-        active.resultText = typeof message.result === "string" ? message.result : "";
+        active.resultText = !active.resultFailed && message.structured_output != null ? JSON.stringify(message.structured_output) : typeof message.result === "string" ? message.result : "";
         if (Array.isArray(message.errors)) {
           active.resultError = boundedError(message.errors.find((value) => typeof value === "string") ?? "");
         }
@@ -874,7 +961,7 @@ var init_coding = __esm({
   }
 });
 
-// system-proxy.ts
+// research/tauri-spike/system-proxy.ts
 function isSet(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -930,42 +1017,80 @@ function systemProxyEnvironment(options = {}) {
 }
 var import_node_child_process2, REGISTRY_KEY, PROXY_ENV_KEYS;
 var init_system_proxy = __esm({
-  "system-proxy.ts"() {
+  "research/tauri-spike/system-proxy.ts"() {
     import_node_child_process2 = require("node:child_process");
     REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
     PROXY_ENV_KEYS = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
   }
 });
 
-// cli-plugins/codex/coding.ts
+// research/tauri-spike/cli-plugins/codex/coding.ts
 var coding_exports2 = {};
 __export(coding_exports2, {
   CodexAdapterError: () => CodexAdapterError,
   createCodexRunner: () => createCodexRunner,
   listCodexHeadlessModels: () => listCodexHeadlessModels,
-  runCodex: () => runCodex
+  runCodex: () => runCodex,
+  runCodexCommand: () => runCodexCommand
 });
 async function listCodexHeadlessModels(executable, cwd) {
   await Promise.all([requireFile(executable), requireDirectory(cwd)]);
   const client = await spawnClient(executable, cwd, MAX_STDERR_BYTES2);
   try {
-    await client.initialize({ signal: new AbortController().signal });
-    return await client.listModels();
+    const turn = { signal: new AbortController().signal };
+    await client.initialize(turn);
+    return await client.listModels(turn);
   } finally {
     await client.dispose();
   }
 }
 async function runCodex(turn) {
+  return runOnce2(turn);
+}
+async function runCodexCommand(turn, command, decorate) {
+  if (turn.nativeId !== void 0 && !/^[\w-]{1,256}$/.test(turn.nativeId)) {
+    throw new CodexAdapterError("invalid-input", "Codex commands require an existing session");
+  }
+  const think = /^think\s+(none|minimal|low|medium|high|xhigh)\s+(\S[\s\S]*)$/.exec(command);
+  if (think) {
+    const [, codexReasoningEffort, body] = think;
+    return runOnce2({ ...turn, codexReasoningEffort, prompt: decorate ? decorate(body) : body }, turn.nativeId ? "think" : void 0);
+  }
+  if (!turn.nativeId) throw new CodexAdapterError("invalid-input", "Codex queries require an existing session");
+  if (command === "thread/read" || command === "skills/list" || command === "model/list" || command === "experimentalFeature/list" || command === "account/rateLimits/read") {
+    return runOnce2({ ...turn, prompt: command }, command);
+  }
+  throw new CodexAdapterError("invalid-input", "Use /codex think <level> <prompt> or a supported Codex query");
+}
+function rateWindow(value) {
+  if (!value || !Number.isFinite(value.usedPercent)) return null;
+  return {
+    usedPercent: value.usedPercent,
+    windowDurationMins: Number.isFinite(value.windowDurationMins) ? value.windowDurationMins : null,
+    resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : null
+  };
+}
+async function runOnce2(turn, command) {
   validateTurn2(turn);
   if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
   await Promise.all([requireFile(turn.executable), requireDirectory(turn.cwd)]);
   const client = await spawnClient(turn.executable, turn.cwd, MAX_STDERR_BYTES2, turn.environment);
   try {
     await client.initialize(turn);
+    if (command === "think") {
+      if (!turn.nativeId) throw new CodexAdapterError("invalid-input", "Codex thinking requires an existing session");
+      await client.sessionSummary(turn, turn.nativeId, "thread/read");
+    } else if (command && turn.nativeId) {
+      const text = JSON.stringify(await client.sessionSummary(turn, turn.nativeId, command));
+      turn.onDelta(text);
+      return { nativeId: turn.nativeId, text, finalText: text };
+    }
     const nativeId = await client.openThread(turn);
     return await client.runTurn(turn, nativeId);
   } catch (error) {
-    throw normalizeError(error, turn);
+    const failure = normalizeError(error, turn);
+    if (command && failure.code !== "invalid-input") throw new CodexAdapterError(failure.code, "Codex " + command + " failed");
+    throw failure;
   } finally {
     await client.dispose();
   }
@@ -1161,6 +1286,9 @@ function normalizeError(error, turn) {
   if (turn.signal.aborted) return new CodexAdapterError("aborted", abortMessage(turn.signal), { cause: error });
   return new CodexAdapterError("protocol", errorMessage(error), { cause: error });
 }
+function sameDirectory(path, cwd) {
+  return typeof path === "string" && (0, import_node_path4.isAbsolute)(path) && (0, import_node_path4.relative)(cwd, path) === "";
+}
 function pathContains(root, candidate) {
   if (root === candidate) return true;
   const path = (0, import_node_path4.relative)(root, candidate);
@@ -1203,7 +1331,7 @@ async function killWindowsTree(pid) {
 }
 var import_node_child_process3, import_promises2, import_node_path4, import_node_string_decoder2, CodexAdapterError, CodexRequestRejected, MAX_PROMPT_BYTES2, MAX_FRAME_BYTES, MAX_STDERR_BYTES2, STARTUP_TIMEOUT_MS, REQUEST_TIMEOUT_MS, HOT_RUNTIME_IDLE_MS, MAX_HOT_RUNTIMES, CodexRpcClient;
 var init_coding2 = __esm({
-  "cli-plugins/codex/coding.ts"() {
+  "research/tauri-spike/cli-plugins/codex/coding.ts"() {
     import_node_child_process3 = require("node:child_process");
     import_promises2 = require("node:fs/promises");
     import_node_path4 = require("node:path");
@@ -1285,12 +1413,61 @@ var init_coding2 = __esm({
         this.notify("initialized", {});
         this.initialized = true;
       }
-      async listModels() {
+      async sessionSummary(turn, threadId, command) {
+        this.phase = "thread";
+        const result = await this.startupRequest(turn, "thread/read", { threadId, includeTurns: false }, REQUEST_TIMEOUT_MS);
+        const thread = result?.thread;
+        if (thread?.id !== threadId || !sameDirectory(thread.cwd, turn.cwd)) {
+          throw new CodexAdapterError("invalid-input", "Codex thread or project does not match the session");
+        }
+        if (command === "thread/read") {
+          return {
+            id: threadId,
+            cwd: turn.cwd,
+            status: readString(thread, ["status", "type"]),
+            createdAt: typeof thread.createdAt === "number" ? thread.createdAt : void 0,
+            updatedAt: typeof thread.updatedAt === "number" ? thread.updatedAt : void 0
+          };
+        }
+        if (command === "model/list") {
+          return (await this.listModels(turn)).map(({ model, isDefault, defaultReasoningEffort }) => ({ model, isDefault, defaultReasoningEffort }));
+        }
+        if (command === "account/rateLimits/read") {
+          const result2 = await this.startupRequest(turn, command, { excludeResetCreditDetails: true }, REQUEST_TIMEOUT_MS);
+          if (!result2?.rateLimits) throw new CodexAdapterError("protocol", "Invalid Codex rate limits");
+          return { primary: rateWindow(result2.rateLimits.primary), secondary: rateWindow(result2.rateLimits.secondary) };
+        }
+        if (command === "experimentalFeature/list") {
+          const features = [];
+          const cursors = /* @__PURE__ */ new Set();
+          let cursor;
+          do {
+            const page = await this.startupRequest(turn, command, { limit: 100, cursor }, REQUEST_TIMEOUT_MS);
+            if (!Array.isArray(page?.data)) throw new CodexAdapterError("protocol", "Invalid Codex features");
+            for (const feature of page.data) {
+              if (typeof feature?.name === "string" && /^[\w.-]{1,128}$/.test(feature.name) && typeof feature.enabled === "boolean") {
+                features.push({ name: feature.name, enabled: feature.enabled });
+              }
+            }
+            cursor = page.nextCursor ?? void 0;
+            if (cursor && (typeof cursor !== "string" || cursors.has(cursor) || cursors.size >= 100)) {
+              throw new CodexAdapterError("protocol", "Invalid Codex feature cursor");
+            }
+            if (cursor) cursors.add(cursor);
+          } while (cursor);
+          return features;
+        }
+        const catalog = await this.startupRequest(turn, "skills/list", { cwds: [turn.cwd] }, REQUEST_TIMEOUT_MS);
+        const entry = Array.isArray(catalog?.data) && catalog.data.find((item) => sameDirectory(item?.cwd, turn.cwd));
+        if (!entry || !Array.isArray(entry.skills)) throw new CodexAdapterError("protocol", "Invalid Codex skills catalog");
+        return entry.skills.filter((skill) => typeof skill?.name === "string" && typeof skill.enabled === "boolean").map(({ name, enabled }) => ({ name, enabled }));
+      }
+      async listModels(turn) {
         const models = /* @__PURE__ */ new Map();
         const cursors = /* @__PURE__ */ new Set();
         let cursor;
         do {
-          const result = await this.request("model/list", { limit: 100, includeHidden: false, cursor }, 1e4);
+          const result = await this.startupRequest(turn, "model/list", { limit: 100, includeHidden: false, cursor }, 1e4);
           if (!Array.isArray(result?.data)) throw new CodexAdapterError("protocol", "Codex returned an invalid model catalog");
           for (const entry of result.data) {
             if (!entry || entry.hidden === true || typeof entry.model !== "string" || !entry.model.trim()) continue;
@@ -1351,7 +1528,8 @@ var init_coding2 = __esm({
         const onAbort = () => this.fail(new CodexAdapterError("aborted", "Codex " + this.phase + " cancelled: " + abortMessage(turn.signal)));
         turn.signal.addEventListener("abort", onAbort, { once: true });
         try {
-          if (turn.signal.aborted) onAbort();
+          if (turn.signal.aborted) throw new CodexAdapterError("aborted", abortMessage(turn.signal));
+          if (this.terminalError) throw this.terminalError;
           return await this.request(method, params, timeoutMs);
         } finally {
           turn.signal.removeEventListener("abort", onAbort);
@@ -1726,7 +1904,7 @@ var init_coding2 = __esm({
   }
 });
 
-// bot-cli.ts
+// research/tauri-spike/bot-cli.ts
 var bot_cli_exports = {};
 __export(bot_cli_exports, {
   createBotClient: () => createBotClient,
@@ -1739,11 +1917,12 @@ module.exports = __toCommonJS(bot_cli_exports);
 var import_promises4 = require("node:fs/promises");
 var import_node_http = require("node:http");
 
-// cli-plugins/claude/adapter.ts
+// research/tauri-spike/cli-plugins/claude/adapter.ts
+init_command();
 var import_node_crypto2 = require("node:crypto");
 var import_node_path3 = require("node:path");
 
-// cli-plugins/adapter.ts
+// research/tauri-spike/cli-plugins/adapter.ts
 var import_node_os = require("node:os");
 var import_node_path = require("node:path");
 function bracketedSubmission(text, bracketedPasteMode) {
@@ -1776,7 +1955,7 @@ function codingCliExecutableCandidates(name, env, platform) {
   return executableSearchDirectories(env, platform).map((directory) => paths.join(directory, name));
 }
 
-// cli-plugins/resource-limits.ts
+// research/tauri-spike/cli-plugins/resource-limits.ts
 var DEFAULT_LIMITS = {
   claudeMaxTurnOutputMiB: 256,
   claudeMaxConnections: 4,
@@ -1788,9 +1967,18 @@ function codingCliResourceLimits() {
   return readLimits?.() ?? DEFAULT_LIMITS;
 }
 
-// cli-plugins/claude/adapter.ts
+// research/tauri-spike/cli-plugins/claude/adapter.ts
 var systemPromptArgs = (prompt) => ["--append-system-prompt", prompt];
 var claudeAdapter = {
+  native: {
+    guide: "For exploration use /claude --agent Explore -- work. For hard reasoning use /claude --effort high -- work. Combine with --max-turns N, --max-budget-usd N or --json-schema followed by inline JSON for structured results. Native /claude /goal objective, /claude /context, /claude /list-agents and /claude /compact [instructions] are separate from Team. Do not nest automatic continuations.",
+    queries: ["/context", "/list-agents"],
+    describe: claudeFeatures,
+    async run(turn, command, decorate) {
+      const { runClaudeCommand: runClaudeCommand2 } = await Promise.resolve().then(() => (init_coding(), coding_exports));
+      return runClaudeCommand2(turn, command, decorate);
+    }
+  },
   id: "claude",
   label: "Claude Code",
   headless: {
@@ -1854,11 +2042,25 @@ var claudeAdapter = {
   }
 };
 
-// cli-plugins/codex/adapter.ts
+// research/tauri-spike/cli-plugins/codex/adapter.ts
 var import_node_path5 = require("node:path");
 var withInteractiveConfig = (args) => ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "-c", "disable_paste_burst=true", ...args];
 var systemPromptArgs2 = (prompt) => ["-c", `developer_instructions=${JSON.stringify(prompt)}`];
 var codexAdapter = {
+  native: {
+    guide: "Use /codex think high <work> for complex diagnosis. Existing session queries: thread/read, skills/list, model/list, experimentalFeature/list, account/rateLimits/read. Prefix each with /codex .",
+    queries: ["thread/read", "skills/list", "model/list", "experimentalFeature/list", "account/rateLimits/read"],
+    describe(command) {
+      const think = /^think\s+(none|minimal|low|medium|high|xhigh)\s/.exec(command);
+      if (think) return [`Thinking \xB7 ${think[1]}`];
+      const [name] = command.split(/\s/, 1);
+      return this.queries.includes(name) ? [name] : [];
+    },
+    async run(turn, command, decorate) {
+      const { runCodexCommand: runCodexCommand2 } = await Promise.resolve().then(() => (init_coding2(), coding_exports2));
+      return runCodexCommand2(turn, command, decorate);
+    }
+  },
   id: "codex",
   label: "Codex",
   headless: {
@@ -1910,9 +2112,18 @@ var codexAdapter = {
   ]
 };
 
-// cli-plugins/omp/adapter.ts
+// research/tauri-spike/cli-plugins/omp/adapter.ts
 var systemPromptArgs3 = (prompt) => [`--append-system-prompt=${prompt}`];
 var ompAdapter = {
+  native: {
+    guide: "Use /omp goal get or /omp get_subagents for existing task status. Other /omp operations: get_session_stats, get_tree, get_available_commands, get_last_assistant_text, get_available_models, get_available_thinking_levels, compact. Only on explicit request: goal pause, goal drop, steer_subagent ID message, cancel_subagent ID. Child controls require a live unattended session.",
+    queries: ["get_session_stats", "get_available_commands", "get_tree", "get_subagents", "goal get", "get_available_models", "get_available_thinking_levels", "get_last_assistant_text"],
+    describe(command) {
+      if (/^goal (get|pause|drop)$/.test(command)) return [command];
+      const [name] = command.split(/\s/, 1);
+      return this.queries.includes(name) || ["compact", "steer_subagent", "cancel_subagent"].includes(name) ? [name] : [];
+    }
+  },
   id: "omp",
   label: "OMP",
   headless: { transport: "omp-rpc" },
@@ -1943,12 +2154,15 @@ var ompAdapter = {
   }
 };
 
-// cli-plugins/pi/adapter.ts
+// research/tauri-spike/cli-plugins/pi/adapter.ts
+var import_node_child_process4 = require("node:child_process");
 var import_promises3 = require("node:fs/promises");
 var import_node_os3 = require("node:os");
 var import_node_path6 = require("node:path");
 init_validation();
 var MAX_RECORD = 32 * 1024 * 1024;
+var HANDSHAKE_TIMEOUT = 15e3;
+var STOP_TIMEOUT = 3e3;
 var TURN_TIMEOUT = 30 * 6e4;
 var PACKAGE = "@earendil-works/pi-coding-agent";
 async function packageEntry(directory) {
@@ -1985,6 +2199,17 @@ async function detectPi() {
   }
 }
 var piAdapter = {
+  native: {
+    guide: "Use /pi think high <work> for complex reasoning. Existing /pi operations: get_session_stats, get_commands, get_tree, get_fork_messages, get_entries [sinceEntryId], get_last_assistant_text, get_available_thinking_levels, get_available_models, compact [instructions], set_session_name <name>.",
+    queries: ["get_session_stats", "get_commands", "get_tree", "get_last_assistant_text", "get_available_thinking_levels", "get_available_models"],
+    describe(command) {
+      const think = /^think\s+(off|minimal|low|medium|high|xhigh|max)\s/.exec(command);
+      if (think) return [`Thinking \xB7 ${think[1]}`];
+      const [name] = command.split(/\s/, 1);
+      return this.queries.includes(name) || ["get_entries", "get_fork_messages", "compact", "set_session_name"].includes(name) ? [name] : [];
+    },
+    run: runPi
+  },
   id: "pi",
   label: "PI",
   headless: { transport: "pi-rpc" },
@@ -2002,8 +2227,189 @@ var piAdapter = {
   systemPromptArgs: (prompt) => ["--append-system-prompt", prompt],
   workerArgs: () => []
 };
+var sessionCommands = /* @__PURE__ */ new Set([
+  "get_session_stats",
+  "get_commands",
+  "get_tree",
+  "get_fork_messages",
+  "get_last_assistant_text",
+  "get_available_thinking_levels",
+  "get_available_models",
+  "compact"
+]);
+function modelIds(data) {
+  const models = isRecord(data) && Array.isArray(data.models) ? data.models : [];
+  return models.flatMap((model) => {
+    if (!isRecord(model) || typeof model.provider !== "string" || typeof model.id !== "string" || !/^[\w.-]+$/.test(model.provider) || !/^[\w./:+-]+$/.test(model.id) || model.id.includes("://")) return [];
+    return [`${model.provider}/${model.id}`];
+  });
+}
+function sessionMetadata(data, key) {
+  if (!isRecord(data) || !Array.isArray(data[key])) throw new Error("Invalid PI session metadata");
+  const pending = [...data[key]].reverse();
+  const entries = [];
+  while (pending.length) {
+    const item = pending.pop();
+    if (!isRecord(item)) throw new Error("Invalid PI session entry");
+    const entry = key === "tree" ? item.entry : item;
+    if (!isRecord(entry) || typeof entry.id !== "string") throw new Error("Invalid PI session entry");
+    entries.push({
+      id: entry.id,
+      parentId: typeof entry.parentId === "string" ? entry.parentId : null,
+      type: typeof entry.type === "string" ? entry.type : void 0,
+      timestamp: typeof entry.timestamp === "string" ? entry.timestamp : void 0
+    });
+    if (key === "tree" && Array.isArray(item.children)) {
+      for (let i = item.children.length - 1; i >= 0; i--) pending.push(item.children[i]);
+    }
+  }
+  return { [key]: entries, leafId: typeof data.leafId === "string" ? data.leafId : null };
+}
+async function runPi(turn, command, decorate) {
+  turn.signal.throwIfAborted();
+  const input = command?.trim() ?? "";
+  const think = /^think\s+(off|minimal|low|medium|high|xhigh|max)\s+([\s\S]+)$/.exec(input);
+  const compact = /^compact(?:\s+([\s\S]+))?$/.exec(input);
+  const rename = /^set_session_name[ \t]+([^\r\n]+)$/.exec(input);
+  const entries = /^get_entries(?:\s+([\w-]+))?$/.exec(input);
+  const operation = rename ? "set_session_name" : entries ? "get_entries" : compact ? "compact" : input;
+  if (command !== void 0 && !think && (!turn.nativeId || !rename && !entries && !sessionCommands.has(operation))) {
+    throw new Error(`Use /pi with an existing session and one of: ${[...sessionCommands, "set_session_name <name>", "get_entries [sinceEntryId]", "think <level> <prompt>"].join(", ")}`);
+  }
+  const prompt = think ? decorate?.(think[2]) ?? think[2] : turn.prompt;
+  const args = ["--mode", "rpc"];
+  if (turn.nativeId) args.push("--session", turn.nativeId);
+  if (turn.model) args.push("--model", turn.model);
+  const launcher = /\.[cm]?js$/i.test(turn.executable);
+  const child = (0, import_node_child_process4.spawn)(launcher ? process.execPath : turn.executable, launcher ? [turn.executable, ...args] : args, {
+    cwd: turn.cwd,
+    env: { ...process.env, ...turn.environment },
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  return new Promise((resolve3, reject) => {
+    let nativeId = "";
+    let expected = "state";
+    let text = "";
+    let finalText = "";
+    let runError;
+    let stderr = "";
+    let pending = "";
+    let outcome;
+    let killTimer;
+    let timeout = setTimeout(() => finish(new Error("PI RPC handshake timed out")), HANDSHAKE_TIMEOUT);
+    function finish(error) {
+      if (outcome) return;
+      outcome = { error };
+      clearTimeout(timeout);
+      turn.signal.removeEventListener("abort", abort);
+      child.stdin.end();
+      killTimer = setTimeout(() => child.kill(), STOP_TIMEOUT);
+      killTimer.unref();
+    }
+    function send(id, type, payload = {}) {
+      child.stdin.write(JSON.stringify({ id, type, ...payload }) + "\n");
+    }
+    function sendPrompt() {
+      expected = "prompt";
+      send("prompt", "prompt", { message: prompt, images: turn.images?.map((image) => ({ ...image, type: "image" })) });
+    }
+    function abort() {
+      if (outcome) return;
+      clearTimeout(timeout);
+      timeout = setTimeout(() => finish(new Error("PI run cancelled")), STOP_TIMEOUT);
+      send("clear", "clear_queue");
+    }
+    function receive(record) {
+      if (!isRecord(record) || outcome) return;
+      if (turn.signal.aborted) {
+        if (record.type === "response" && record.id === "clear") send("abort", "abort");
+        if (record.type === "agent_settled") finish(new Error("PI run cancelled"));
+        return;
+      }
+      if (record.type === "response") {
+        if (record.id !== expected) return;
+        if (record.success !== true) {
+          finish(new Error(typeof record.error === "string" ? record.error : "PI rejected an RPC command"));
+          return;
+        }
+        if (record.id === "thinking") return sendPrompt();
+        if (record.id === "operation") {
+          const data = operation === "get_tree" ? sessionMetadata(record.data, "tree") : operation === "get_entries" ? sessionMetadata(record.data, "entries") : operation === "get_available_models" ? { models: modelIds(record.data) } : record.data ?? null;
+          finalText = JSON.stringify(data);
+          finish();
+          return;
+        }
+        if (record.id === "prompt") {
+          if (isRecord(record.data) && record.data.disposition === "handled") finish();
+          return;
+        }
+        if (!isRecord(record.data) || typeof record.data.sessionId !== "string" || !record.data.sessionId || turn.nativeId && record.data.sessionId !== turn.nativeId) {
+          finish(new Error("PI returned an unexpected session identity"));
+          return;
+        }
+        nativeId = record.data.sessionId;
+        clearTimeout(timeout);
+        timeout = setTimeout(() => finish(new Error("PI run timed out")), TURN_TIMEOUT);
+        if (think) {
+          expected = "thinking";
+          send(expected, "set_thinking_level", { level: think[1] });
+        } else if (operation) {
+          expected = "operation";
+          send(expected, operation, rename ? { name: rename[1] } : entries?.[1] ? { since: entries[1] } : compact?.[1] ? { customInstructions: compact[1] } : {});
+        } else sendPrompt();
+      } else if (expected === "prompt" && record.type === "message_update" && isRecord(record.assistantMessageEvent)) {
+        const event = record.assistantMessageEvent;
+        if (event.type === "text_delta" && typeof event.delta === "string") {
+          turn.onDelta(event.delta);
+          text += event.delta;
+        }
+      } else if (expected === "prompt" && record.type === "message_end" && isRecord(record.message) && record.message.role === "assistant") {
+        const message = record.message;
+        runError = message.stopReason === "error" || message.stopReason === "aborted" ? typeof message.errorMessage === "string" ? message.errorMessage : "PI could not complete the turn" : void 0;
+        finalText = Array.isArray(message.content) ? message.content.filter((part) => isRecord(part) && part.type === "text" && typeof part.text === "string").map((part) => part.text).join("") : "";
+      } else if (record.type === "agent_settled" && expected === "prompt") {
+        if (text || finalText) turn.onNativeSession?.(nativeId);
+        finish(runError || record.aborted ? new Error(runError ?? "PI run aborted") : void 0);
+      } else if (record.type === "extension_ui_request" && (record.method === "select" || record.method === "confirm" || record.method === "input" || record.method === "editor")) {
+        finish(new Error("A PI extension requested interactive input"));
+      }
+    }
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      if (outcome) return;
+      try {
+        pending += chunk;
+        const records = pending.split("\n");
+        pending = records.pop();
+        if (pending.length > MAX_RECORD) throw new Error("PI RPC record exceeds the size limit");
+        for (const line of records) {
+          if (line.length > MAX_RECORD) throw new Error("PI RPC record exceeds the size limit");
+          if (line.trim()) receive(JSON.parse(line));
+        }
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-400);
+    });
+    child.stdin.on("error", (error) => finish(error));
+    child.on("error", (error) => finish(error));
+    child.on("close", (code) => {
+      const result = outcome;
+      finish();
+      clearTimeout(killTimer);
+      if ((!result || result.error) && operation === "get_available_models" && !turn.signal.aborted) reject(new Error("PI could not list models"));
+      else if (!result || result.error) reject(result?.error ?? new Error(stderr.trim() || `PI exited before completing the request (${code})`));
+      else resolve3({ nativeId, text: text || finalText, finalText });
+    });
+    turn.signal.addEventListener("abort", abort, { once: true });
+    if (turn.signal.aborted) abort();
+    else send("state", "get_state");
+  });
+}
 
-// cli-plugins/adapters.ts
+// research/tauri-spike/cli-plugins/adapters.ts
 var ADAPTERS = /* @__PURE__ */ new Map([
   ["omp", ompAdapter],
   ["claude", claudeAdapter],
@@ -2014,8 +2420,13 @@ var CODING_CLI_IDS = [...ADAPTERS.keys()];
 function isTerminalAgent(value) {
   return typeof value === "string" && ADAPTERS.has(value);
 }
+function codingCliAdapter(value) {
+  if (!isTerminalAgent(value)) throw new TypeError("Invalid terminal agent");
+  return ADAPTERS.get(value);
+}
+var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
-// project-bot-commands.ts
+// research/tauri-spike/project-bot-commands.ts
 var PROJECT_BOT_COMMANDS = [
   "project-changes",
   "project-status",
@@ -2055,10 +2466,10 @@ function projectBotQuery(command, params) {
   return { id, before, ...since === null ? {} : { since: Number(since) }, offset: Number(offset ?? 0), limit: Number(limit ?? (command === "project-read" ? 8 : 12)) };
 }
 
-// bot-cli.ts
+// research/tauri-spike/bot-cli.ts
 var MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024;
 var MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1e3;
-var MAX_REPORT_BODY_BYTES = 128 * 1024;
+var MAX_BODY_BYTES = 128 * 1024;
 var MAX_EVENT_RESPONSE_BYTES = 32 * 1024 * 1024;
 var BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 var TASK_NAME = BATCH_ID;
@@ -2075,10 +2486,12 @@ Usage:
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
   aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
   aio-bot project-send --id <session-id> <prompt>|--stdin [--json]
+  aio-bot project-memory --help
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
   aio-bot task-plan --stdin [--json]
+  aio-bot task-team --stdin [--json]
   aio-bot task-list [--json]
   aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
   aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
@@ -2088,8 +2501,22 @@ Usage:
   aio-bot queue-wait <batch-id> --timeout-ms <milliseconds> [--json]
   aio-bot queue-resume <batch-id> [--json]
   aio-bot queue-pause <batch-id> [--json]
+  aio-bot workflow-list [--json]
+  aio-bot workflow-start <omp|claude|codex|grok-build> <prompt>|--stdin [--json]
+  aio-bot workflow-resume <run-id> <continue|retry> <attempt-id> [--json]
 
 Commands operate within the current AIO Bot session.`;
+var MEMORY_HELP = `Usage: aio-bot project-memory <command> [--json]
+  list [--path <prefix>] [--offset N]
+  search --query <text> [--offset N]
+  read --path <path>
+  put --path <path> --stdin [--expected-version N]    Pipe UTF-8 content. Omit N only to create.
+  delete --path <path> --expected-version N
+  history --path <path> [--offset N]    List version summaries
+  history --path <path> --version N     Read one full version
+  restore --path <path> --version N --expected-version CURRENT
+  Use version from read or currentVersion from history. On conflict, read again and merge.
+  sync    Sync project memory files`;
 function fail(message) {
   throw new Error(message);
 }
@@ -2099,13 +2526,59 @@ function hasControlCharacter(value) {
     return code < 32 || code === 127;
   });
 }
+function workflowResumeInput(action, attemptId) {
+  if (action !== "continue" && action !== "retry") {
+    fail("workflow-resume only supports continue or retry; resolve uncertain results in the AIO desktop app");
+  }
+  if (typeof attemptId !== "string" || !/^[\da-f-]{36}$/i.test(attemptId)) {
+    fail("workflow-resume requires a valid attempt id");
+  }
+  return { action, attemptId };
+}
 function parseBotCliArgs(argv) {
   const values = [...argv];
   const jsonIndex = values.indexOf("--json");
   const json = jsonIndex >= 0;
   if (json) values.splice(jsonIndex, 1);
-  if (values.includes("--help") || values.includes("-h") || values.length === 0) return { help: true };
+  if (values.includes("--help") || values.includes("-h") || values.length === 0) {
+    return values[0] === "project-memory" ? { help: true, topic: "project-memory" } : { help: true };
+  }
   const command = values.shift();
+  if (command === "project-memory") {
+    const action = values.shift();
+    if (!action || !["list", "search", "read", "put", "delete", "history", "restore", "sync"].includes(action)) {
+      fail("project-memory requires list, search, read, put, delete, history, restore or sync");
+    }
+    const flags = action === "history" ? ["--path", "--offset", "--version"] : action === "restore" ? ["--path", "--version", "--expected-version"] : action === "put" || action === "delete" ? ["--path", "--expected-version"] : action === "sync" ? [] : ["--path", "--query", "--offset"];
+    const args = { action };
+    for (let index = 0; index < values.length; index++) {
+      const flag = values[index];
+      if (flag === "--stdin" && !args.stdin) {
+        args.stdin = true;
+        continue;
+      }
+      const key = flag === "--expected-version" ? "expectedVersion" : flag.slice(2);
+      const value = values[++index];
+      if (!flags.includes(flag) || key in args || value === void 0 || value.startsWith("--")) {
+        fail("Invalid option for project-memory");
+      }
+      if (key === "offset" || key === "version" || key === "expectedVersion") {
+        const number = Number(value);
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || key === "version" && number < 1) {
+          fail(`Invalid project-memory ${key}`);
+        }
+        args[key] = number;
+      } else {
+        args[key] = value;
+      }
+    }
+    if ((action === "history" || action === "restore") && !args.path) fail(`project-memory ${action} requires --path`);
+    if (action === "history" && "version" in args && "offset" in args) fail("Use either --version or --offset");
+    if (action === "restore" && !args.version) fail("project-memory restore requires --version");
+    if (action === "put" && !args.stdin) fail("project-memory put requires --stdin");
+    if (action !== "put" && args.stdin) fail("Only project-memory put accepts --stdin");
+    return { command, args, json };
+  }
   if (command === "project-send") {
     const [flag, id, prompt] = values;
     if (values.length !== 3 || flag !== "--id" || !isProjectSessionId(id) || !prompt.trim() || prompt.startsWith("--") && prompt !== "--stdin") {
@@ -2149,6 +2622,27 @@ function parseBotCliArgs(argv) {
     if (values.length) fail(`${command} accepts one batch id`);
     return { command, args: { batchId }, json };
   }
+  if (command === "workflow-list") {
+    if (values.length) fail("workflow-list accepts no arguments");
+    return { command, args: {}, json };
+  }
+  if (command === "workflow-start") {
+    const agent = values.shift();
+    if (agent !== "omp" && agent !== "claude" && agent !== "codex" && agent !== "grok-build") {
+      fail("workflow-start requires omp, claude, codex, or grok-build");
+    }
+    if (values.length === 1 && values[0] === "--stdin") return { command, args: { agent, stdin: true }, json };
+    const prompt = values.join(" ");
+    if (!prompt || prompt.startsWith("--")) fail("workflow-start requires a prompt or --stdin");
+    return { command, args: { agent, prompt }, json };
+  }
+  if (command === "workflow-resume") {
+    const [id, action, attemptId, ...extra] = values;
+    if (!id || !/^[\da-f-]{36}$/i.test(id)) fail("workflow-resume requires a valid workflow id");
+    const input = workflowResumeInput(action, attemptId);
+    if (extra.length) fail("workflow-resume accepts only a run id, action, and attempt id");
+    return { command, args: { id, ...input }, json };
+  }
   if (command === "list") {
     if (values.length) fail("list does not accept positional arguments");
     return { command, args: {}, json };
@@ -2175,8 +2669,8 @@ function parseBotCliArgs(argv) {
     if (values.length !== 1 || !isTerminalAgent(agent) && agent !== "grok-build") fail("agent-models requires a supported agent");
     return { command, args: { agent }, json };
   }
-  if (command === "task-plan") {
-    if (values.length !== 1 || values[0] !== "--stdin") fail("task-plan requires a JSON plan on --stdin");
+  if (command === "task-plan" || command === "task-team") {
+    if (values.length !== 1 || values[0] !== "--stdin") fail(`${command} requires a JSON plan on --stdin`);
     return { command, args: { stdin: true }, json };
   }
   if (command === "input-list") {
@@ -2260,9 +2754,35 @@ function parseBotCliArgs(argv) {
   }
   fail(`Unknown command: ${command}`);
 }
+async function requestMemoryHistory(baseUrl, token, args) {
+  const { version, ...query } = args;
+  for (; ; ) {
+    const { items, hasMore, currentVersion } = await request(baseUrl, token, "/v1/project-memory", "POST", query, 0);
+    if (!Array.isArray(items)) fail("Invalid project memory history");
+    if (version === void 0) {
+      return {
+        currentVersion,
+        items: items.map(({ version: version2, updatedAt, content }) => ({
+          version: version2,
+          updatedAt,
+          deleted: content === null,
+          summary: content === null ? "" : Array.from(String(content).replace(/\s+/g, " ").trim()).slice(0, 120).join("")
+        })),
+        hasMore
+      };
+    }
+    const match = items.find((item) => item.version === version);
+    if (match) return match;
+    if (!hasMore || !items.length || items.at(-1).version < Number(version)) fail("Project memory version not found");
+    query.offset = Number(query.offset ?? 0) + items.length;
+  }
+}
 async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
-  if (parsed.command === "project-send") {
-    return request(baseUrl, token, "/v1/project-send", "POST", parsed.args, 0);
+  if (parsed.command === "project-memory" && parsed.args.action === "history") {
+    return requestMemoryHistory(baseUrl, token, parsed.args);
+  }
+  if (parsed.command === "project-send" || parsed.command === "project-memory") {
+    return request(baseUrl, token, `/v1/${parsed.command}`, "POST", parsed.args, 0);
   }
   if (isProjectBotCommand(parsed.command)) {
     return request(baseUrl, token, `/v1/${parsed.command}?${parsed.args.query}`, "GET", void 0, timeoutMs);
@@ -2297,6 +2817,17 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
     body = { id: parsed.args.id };
   }
   if (parsed.command === "task-list") path = "/v1/tasks";
+  if (parsed.command === "workflow-list") path = "/v1/workflows";
+  if (parsed.command === "workflow-start") {
+    path = "/v1/workflows";
+    method = "POST";
+    body = { agent: parsed.args.agent, prompt: parsed.args.prompt };
+  }
+  if (parsed.command === "workflow-resume") {
+    path = `/v1/workflows/${encodeURIComponent(String(parsed.args.id))}/resume`;
+    method = "POST";
+    body = { action: parsed.args.action, attemptId: parsed.args.attemptId };
+  }
   if (parsed.command === "task-wait") {
     return waitForCurrentTask(baseUrl, token, String(parsed.args.task), namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs);
   }
@@ -2304,12 +2835,26 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
   if (parsed.command === "agent-models") {
     return request(baseUrl, token, `/v1/agents/${encodeURIComponent(String(parsed.args.agent))}/models`, "GET", void 0, Math.max(timeoutMs, 3e4));
   }
-  if (parsed.command === "task-plan") {
+  if (parsed.command === "task-plan" || parsed.command === "task-team") {
     const result = await request(baseUrl, token, "/v1/task-plans", "POST", { tasks: parsed.args.tasks }, Math.max(timeoutMs, 3e4));
     if (typeof result.id !== "string" || !TASK_NAME.test(result.id) || result.status !== "started" && result.status !== "failed") {
       fail("AIO Bot control returned an invalid dispatch result");
     }
-    return result;
+    if (parsed.command === "task-plan") return result;
+    if (!Array.isArray(result.tasks)) fail("AIO Bot control returned invalid team receipts");
+    const tasks = [];
+    for (const receipt of result.tasks) {
+      if (typeof receipt?.task !== "string" || !TASK_NAME.test(receipt.task)) fail("Invalid team task name");
+      try {
+        tasks.push(await waitForNamedTask(baseUrl, token, receipt.task, receipt));
+      } catch (error) {
+        tasks.push({ ...receipt, status: "failed", error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const inputPending = tasks.some((task) => task.inputPending === true);
+    const failed = result.status === "failed" || tasks.some((task) => task.status === "failed");
+    const status = failed ? "failed" : tasks.some((task) => task.status === "running") ? "running" : "completed";
+    return { ...result, dispatchStatus: result.status, status, tasks, ...inputPending ? { inputPending } : {} };
   }
   if (parsed.command === "task-start") {
     path = "/v1/tasks";
@@ -2367,6 +2912,10 @@ function createBotClient(env = process.env) {
     if (!TASK_NAME.test(name)) fail("Named tasks require a valid task name");
     return "/v1/tasks/" + encodeURIComponent(name);
   };
+  const workflowPath = (id) => {
+    if (!/^[\da-f-]{36}$/i.test(id)) fail("Workflows require a valid run id");
+    return "/v1/workflows/" + encodeURIComponent(id);
+  };
   return {
     async create(agent, options = {}) {
       const receipt = await call("/v1/terminals", "POST", { agent, ...options });
@@ -2413,6 +2962,15 @@ function createBotClient(env = process.env) {
     queueWait(batchId, timeoutMs) {
       if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_QUEUE_WAIT_MS) fail("Invalid queue wait timeout");
       return waitForQueue(baseUrl, token, queuePath(batchId), timeoutMs);
+    },
+    listWorkflows: () => call("/v1/workflows"),
+    startWorkflow: (input) => call("/v1/workflows", "POST", input),
+    async resumeWorkflow(id, input) {
+      const body = workflowResumeInput(input?.action, input?.attemptId);
+      if (Reflect.ownKeys(input).some((key) => key !== "action" && key !== "attemptId")) {
+        fail("workflow-resume accepts only action and attemptId");
+      }
+      return call(workflowPath(id) + "/resume", "POST", body);
     }
   };
 }
@@ -2530,37 +3088,50 @@ function renderResult(value) {
 async function runBotCli(argv, env, stdin = process.stdin) {
   const parsed = parseBotCliArgs(argv);
   if ("help" in parsed) {
-    return HELP;
+    return parsed.topic === "project-memory" ? MEMORY_HELP : HELP;
   }
   const baseUrl = env.AIO_BOT_API_URL;
   const token = env.AIO_BOT_CAPABILITY;
   if (!baseUrl || !token) fail("This command must run inside an AIO Bot session");
-  if (parsed.args.stdin) {
-    if (stdin.isTTY) fail(`Pipe UTF-8 text to ${parsed.command} --stdin`);
+  if (parsed.args.stdin && stdin.isTTY) fail(`Pipe UTF-8 text to ${parsed.command} --stdin`);
+  if (parsed.args.stdin && parsed.command === "project-memory") {
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    let content = "";
+    let bytes = 0;
+    for await (const chunk of stdin) {
+      const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      bytes += buffer.byteLength;
+      if (bytes > MAX_BODY_BYTES) fail("Project memory exceeds the request limit");
+      content += decoder.decode(buffer, { stream: true });
+    }
+    parsed.args.content = content + decoder.decode();
+    delete parsed.args.stdin;
+  } else if (parsed.args.stdin) {
     stdin.setEncoding("utf8");
     let value = "";
     for await (const chunk of stdin) {
       const text = String(chunk);
       value += text;
       if (parsed.command !== "report" && value.length > 64 * 1024) fail("Task text exceeds 64 KiB");
-      if (parsed.command === "report" && Buffer.byteLength(value) > MAX_REPORT_BODY_BYTES) fail("Report summary exceeds the request limit");
+      if (parsed.command === "report" && Buffer.byteLength(value) > MAX_BODY_BYTES) fail("Report summary exceeds the request limit");
     }
     if (!value.trim()) fail(`No ${parsed.command === "report" ? "report summary" : "task text"} on stdin`);
     delete parsed.args.stdin;
-    if (parsed.command === "task-plan") {
+    if (parsed.command === "task-plan" || parsed.command === "task-team") {
       let plan;
+      const invalidPlan = `${parsed.command} stdin must contain a JSON object with a tasks array`;
       try {
         plan = JSON.parse(value);
       } catch {
-        fail("task-plan stdin must contain a JSON object with a tasks array");
+        fail(invalidPlan);
       }
       if (!plan || typeof plan !== "object" || !("tasks" in plan) || !Array.isArray(plan.tasks)) {
-        fail("task-plan stdin must contain a JSON object with a tasks array");
+        fail(invalidPlan);
       }
       parsed.args.tasks = plan.tasks;
-    } else if (parsed.command === "task-start" || parsed.command === "task-continue" || parsed.command === "project-send") parsed.args.prompt = value;
+    } else if (parsed.command === "task-start" || parsed.command === "task-continue" || parsed.command === "project-send" || parsed.command === "workflow-start") parsed.args.prompt = value;
     else {
-      if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_REPORT_BODY_BYTES) {
+      if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_BODY_BYTES) {
         fail("Report summary exceeds the request limit after JSON encoding");
       }
       parsed.args.summary = value;

@@ -48,6 +48,8 @@ const domainNames: Record<DesktopDomain, string> = {
   settings: 'settings',
   browser: 'browser',
   diagnostics: 'diagnostics',
+  workflows: 'workflows',
+  projectTools: 'project-tools',
 }
 
 const eventMethods = new Map<string, string>([

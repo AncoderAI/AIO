@@ -46,6 +46,7 @@ interface StoredImageReference {
 }
 
 interface StoredMessage extends Omit<CodingSession['messages'][number], 'images'> {
+  headlessJobId?: string
   /** Content-addressed attachments stored outside the bounded profile JSON. */
   imageRefs?: StoredImageReference[]
 }
@@ -83,7 +84,7 @@ interface PendingActivity {
 }
 
 export type CodingRunner = (turn: CodingTurn) => Promise<CodingReceipt>
-export interface TrustedCodingOptions { onFinalAnswer?: (text: string, nativeId: string, model?: string) => void; environment?: NodeJS.ProcessEnv; role?: 'bot'; run?: CodingRunner; codexReasoningEffort?: string }
+export interface TrustedCodingOptions { onFinalAnswer?: (text: string, nativeId: string, model?: string) => void; environment?: NodeJS.ProcessEnv; role?: 'bot'; headlessJobId?: string; run?: CodingRunner; codexReasoningEffort?: string }
 export type IsolatedCodingRunnerFactory = (provider: CodingProvider) => Promise<CodingHeadlessRunnerPool>
 
 function isProvider(value: unknown): value is CodingSessionProvider {
@@ -172,6 +173,7 @@ function storedSession(value: unknown): value is StoredSession {
     && Array.isArray(value.messages)
     && value.messages.every((message) => isRecord(message)
       && (message.role === 'user' || message.role === 'assistant')
+      && (message.headlessJobId === undefined || typeof message.headlessJobId === 'string')
       && typeof message.text === 'string' && Buffer.byteLength(message.text) <= MAX_MESSAGE_BYTES
       && (message.timestamp === undefined || typeof message.timestamp === 'number' && Number.isFinite(message.timestamp))
       && (message.durationMs === undefined || typeof message.durationMs === 'number' && Number.isFinite(message.durationMs) && message.durationMs >= 0)
@@ -522,7 +524,7 @@ export class CodingCliService {
     if (!Number.isSafeInteger(end) || end > segment.messages.length) throw new TypeError('Invalid history cursor')
     // Decode attachments newest first. Avoid retaining all earlier image bytes
     // in the live profile, even after reading hundreds of pages.
-    const messages: CodingSession['messages'] = []
+    const messages: HeadlessSession['messages'] = []
     let start = end
     let imageBytes = 0
     while (start > 0 && messages.length < (compactLimit ?? 200) && imageBytes < 30 * 1024 * 1024) {
@@ -613,7 +615,9 @@ export class CodingCliService {
       messages: [
         ...(previous?.messages ?? []),
         userMessage,
-        { role: 'assistant', text: '', activities: [] },
+        { role: 'assistant', text: '', activities: [],
+          ...(role === 'bot' && trusted?.headlessJobId ? { headlessJobId: trusted.headlessJobId } : {}),
+        },
       ],
     }
     this.sessions.set(id, session)
@@ -662,6 +666,7 @@ export class CodingCliService {
       // Keep the active assistant object intact so arriving text deltas
       // continue to append to it after inserting the supplementary input.
       const input: StoredMessage = { role: 'user', text: visiblePrompt(text), assistantOffset: Math.min(boundary, answer.text.length) }
+      if (answer.headlessJobId) input.headlessJobId = answer.headlessJobId
       if (boundary > answer.text.length) {
         active.deferredSteers ??= new Map()
         active.deferredSteers.set(input, boundary)

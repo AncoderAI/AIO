@@ -87,6 +87,12 @@ export interface CodingCliWorkerOptions {
 }
 
 export interface CodingCliAdapter {
+  readonly native: {
+    guide: string
+    queries: readonly string[]
+    describe(command: string): string[]
+    run?(turn: CodingTurn, command: string, decorate: (body: string) => string): Promise<CodingReceipt>
+  }
   readonly id: TerminalAgent
   readonly label: string
   readonly headless: CodingServiceHeadless | { transport: 'omp-rpc' | 'pi-rpc' }

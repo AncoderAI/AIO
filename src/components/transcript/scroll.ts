@@ -19,11 +19,13 @@ export function useTranscriptScroll(messages: TranscriptMessage[]) {
     const firstLoadedTranscript = previousCountRef.current === 0 && messages.length > 0
     const scroller = scrollRef.current
     let frame: number | undefined
-    if (firstLoadedTranscript) {
-      frame = requestAnimationFrame(() => scroller && typeof scroller.scrollTo === 'function' && scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'auto' }))
-      pinnedToBottomRef.current = true
-    } else if (streaming && pinnedToBottomRef.current) {
-      frame = requestAnimationFrame(() => scroller && typeof scroller.scrollTo === 'function' && scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'auto' }))
+    if (firstLoadedTranscript) pinnedToBottomRef.current = true
+    if ((firstLoadedTranscript || streaming) && pinnedToBottomRef.current) {
+      frame = requestAnimationFrame(() => {
+        if (pinnedToBottomRef.current && typeof scroller?.scrollTo === 'function') {
+          scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'auto' })
+        }
+      })
     }
     if (previousStreamingRef.current && !streaming) setAnnouncement(t('transcript.announce.responseComplete'))
     else if (!previousStreamingRef.current && streaming) setAnnouncement(t('transcript.announce.working'))

@@ -1,0 +1,35 @@
+.remote-panel {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  align-content: start;
+  overflow: auto;
+}
+.remote-panel :is(header, .remote-device, .remote-permission) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.remote-panel .remote-permission { justify-content: flex-start; }
+.remote-panel :is(p, h4) { margin: 0; }
+.remote-panel form, .remote-panel form label { display: grid; gap: 8px; min-width: 0; }
+.remote-panel :is(button, input, select, code) {
+  min-width: 0;
+  color: inherit;
+  font: inherit;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+.remote-panel code { font-family: monospace; user-select: all; }
+.remote-panel button { cursor: pointer; white-space: nowrap; justify-self: start; }
+.remote-panel button:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+.remote-panel button:disabled { opacity: 0.5; cursor: default; }
+.remote-panel [role="alert"] { color: #dc5656; }
+.remote-panel option { background: Canvas; color: CanvasText; }

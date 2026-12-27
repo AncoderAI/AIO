@@ -25,6 +25,158 @@ async function request(env: Record<string, string>, path: string, init: RequestI
 }
 
 describe('BotControlService', () => {
+  it('scopes workflow HTTP routes and dispatches stages through headless capacity', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-workflows-control-'))
+    let notifyReleased!: () => void
+    const released = new Promise<void>(resolve => { notifyReleased = resolve })
+    const release = vi.fn(() => notifyReleased())
+    const acquireCapacity = vi.fn(async () => ({ requestId: 'workflow', release, runYielded: async <T>(task: () => Promise<T>) => task() }))
+    const runCodex = vi.fn(async () => 'AIO status: completed\nPlan verified')
+    const service = new BotControlService(undefined, {
+      directory: join(directory, 'queues'),
+      workflowDatabase: join(directory, 'workflows.sqlite'),
+      workflowIdentity: async (cwd, projectId) => [cwd, projectId, 'stable'],
+      createWorkspace: async () => ({ cwd: directory, projectId: 'workflow-worktree' }),
+      acquireCapacity,
+      runCodex,
+    })
+    active.push(service)
+    try {
+      service.initializeWorkflows()
+      const bot = await service.prepare(directory, 'owner-project')
+      const withoutProject = await service.prepare(directory)
+      expect((await request(withoutProject.env, '/v1/workflows')).status).toBe(400)
+      const start = await request(bot.env, '/v1/workflows', {
+        method: 'POST', body: JSON.stringify({ agent: 'codex', prompt: 'Deliver stage recovery' }),
+      })
+      expect(start.status).toBe(201)
+      const started = await start.json() as { id: string }
+      // Start acknowledges admission. Wait for the runner before polling its persisted receipt.
+      await released
+      await vi.waitFor(async () => {
+        const listed = await (await request(bot.env, '/v1/workflows')).json() as { workflows: Array<Record<string, unknown>> }
+        expect(listed.workflows[0]).toMatchObject({ id: started.id, status: 'ready' })
+      })
+      expect(runCodex).toHaveBeenCalledWith(expect.objectContaining({
+        cwd: directory, projectId: 'workflow-worktree', environment: {},
+        prompt: expect.stringContaining('Execute only this workflow stage: plan'),
+      }))
+      expect(acquireCapacity).toHaveBeenCalledWith(expect.objectContaining({
+        projectId: 'workflow-worktree', ownerProjectId: 'owner-project', signal: expect.any(AbortSignal),
+      }))
+      expect(release).toHaveBeenCalledOnce()
+    } finally {
+      await service.stop()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps uncertain workflow resolution on the desktop and scopes HTTP workflow authority', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-workflows-authority-'))
+    const runCodex = vi.fn()
+      .mockResolvedValueOnce('AIO status: failed\nCompile failed')
+      .mockResolvedValue('AIO status: completed\nCompile repaired')
+    const service = new BotControlService(undefined, {
+      directory: join(directory, 'queues'),
+      workflowDatabase: join(directory, 'workflows.sqlite'),
+      workflowIdentity: async (cwd, projectId) => [cwd, projectId, 'stable'],
+      createWorkspace: async () => ({ cwd: directory, projectId: 'workflow-worktree' }),
+      runCodex,
+    })
+    active.push(service)
+    try {
+      const bot = await service.prepare(directory, 'owner-project')
+      const other = await service.prepare(directory, 'other-project')
+      const inbox = await service.prepare(directory, 'owner-project', undefined, undefined, undefined, { inputsOnly: true })
+      const projectBot = await service.prepare(directory, 'owner-project', undefined, undefined, undefined, { projectBot: true })
+      expect((await request(inbox.env, '/v1/workflows')).status).toBe(403)
+      expect((await request(projectBot.env, '/v1/workflows')).status).toBe(403)
+
+      const start = await request(bot.env, '/v1/workflows', {
+        method: 'POST', body: JSON.stringify({ agent: 'codex', prompt: 'Repair compilation' }),
+      })
+      expect(start.status).toBe(201)
+      const started = await start.json() as { id: string }
+      let failed!: { stages: Array<{ status: string; attemptId?: string }> }
+      await vi.waitFor(async () => {
+        const body = await (await request(bot.env, '/v1/workflows')).json() as { workflows: Array<typeof failed> }
+        failed = body.workflows[0]!
+        expect(failed.stages[0]).toMatchObject({ status: 'failed', attemptId: expect.any(String) })
+      })
+      const attemptId = failed.stages[0]!.attemptId!
+      expect((await request(bot.env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'confirm', attemptId, summary: 'looks done' }),
+      })).status).toBe(403)
+      expect((await request(bot.env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'retry', attemptId, verified: true }),
+      })).status).toBe(403)
+      expect((await request(other.env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'retry', attemptId }),
+      })).status).not.toBe(200)
+      expect((await request(bot.env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'retry', attemptId }),
+      })).status).toBe(200)
+      await vi.waitFor(() => expect(runCodex).toHaveBeenCalledTimes(2))
+
+      runCodex.mockRejectedValueOnce(new Error('Connection dropped after dispatch'))
+      const uncertainStart = await request(bot.env, '/v1/workflows', {
+        method: 'POST', body: JSON.stringify({ agent: 'codex', prompt: 'Do not blindly replay' }),
+      })
+      const uncertainId = ((await uncertainStart.json()) as { id: string }).id
+      let uncertainAttempt = ''
+      await vi.waitFor(async () => {
+        const body = await (await request(bot.env, '/v1/workflows')).json() as {
+          workflows: Array<{ id: string; stages: Array<{ status: string; attemptId?: string }> }>
+        }
+        const run = body.workflows.find((candidate) => candidate.id === uncertainId)
+        expect(run?.stages[0]).toMatchObject({ status: 'blocked', attemptId: expect.any(String) })
+        uncertainAttempt = run!.stages[0]!.attemptId!
+      })
+      expect((await request(bot.env, `/v1/workflows/${uncertainId}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'retry', attemptId: uncertainAttempt }),
+      })).status).not.toBe(200)
+      expect((await request(bot.env, `/v1/workflows/${uncertainId}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'confirm', attemptId: uncertainAttempt, summary: 'checked' }),
+      })).status).toBe(403)
+      expect(runCodex).toHaveBeenCalledTimes(3)
+
+      await service.close(bot.id)
+      expect((await request(bot.env, '/v1/workflows')).status).toBe(401)
+    } finally {
+      await service.stop()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('rechecks workflow authorization after capacity admission', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-workflows-revoke-'))
+    const runCodex = vi.fn(async () => 'AIO status: completed\nUnexpected dispatch')
+    const workflowAuthorize = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error('Workspace authorization revoked'))
+    const service = new BotControlService(undefined, {
+      directory: join(directory, 'queues'),
+      workflowDatabase: join(directory, 'workflows.sqlite'),
+      workflowIdentity: async (cwd, projectId) => [cwd, projectId, 'stable'],
+      workflowAuthorize,
+      createWorkspace: async () => ({ cwd: directory, projectId: 'workflow-worktree' }),
+      acquireCapacity: async () => ({ requestId: 'workflow', release: vi.fn(), runYielded: async <T>(task: () => Promise<T>) => task() }),
+      runCodex,
+    })
+    active.push(service)
+    try {
+      const bot = await service.prepare(directory, 'owner-project')
+      expect((await request(bot.env, '/v1/workflows', {
+        method: 'POST', body: JSON.stringify({ agent: 'codex', prompt: 'Do not dispatch after revocation' }),
+      })).status).toBe(201)
+      await vi.waitFor(() => expect(workflowAuthorize).toHaveBeenCalledTimes(2))
+      expect(runCodex).not.toHaveBeenCalled()
+    } finally {
+      await service.stop()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   it('allows only the Project Bot to send a prompt, with scope supplied by the host', async () => {
     const sendProjectBot = vi.fn(async () => ({ id: 'job:started' }))
     const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot })
@@ -170,6 +322,51 @@ describe('BotControlService', () => {
       await service.stop()
       try { await expect(readFile(discoveryFile)).rejects.toMatchObject({ code: 'ENOENT' }) }
       finally { await rm(dir, { recursive: true, force: true }) }
+    }
+  })
+
+  it('runs the workflow CLI lifecycle through a standard project pairing without remote confirmation authority', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'aio-paired-workflow-'))
+    const discoveryFile = join(dir, '.aio', 'control-v1.json')
+    const runCodex = vi.fn()
+      .mockResolvedValueOnce('AIO status: failed\nCompilation failed')
+      .mockResolvedValue('AIO status: completed\nCompilation repaired')
+    const service = new BotControlService(undefined, {
+      directory: join(dir, 'queues'), discoveryFile,
+      workflowDatabase: join(dir, 'workflows.sqlite'),
+      workflowIdentity: async (cwd, projectId) => [cwd, projectId, 'stable'],
+      createWorkspace: async () => ({ cwd: dir, projectId: 'paired-worktree' }),
+      runCodex,
+    })
+    active.push(service)
+    try {
+      const { code } = await service.issuePairingCode(dir, 'paired-project')
+      const { url } = JSON.parse(await readFile(discoveryFile, 'utf8')) as { url: string }
+      const pairing = await fetch(`${url}/v1/pair`, { method: 'POST', body: JSON.stringify({ code }) })
+      expect(pairing.status).toBe(200)
+      const { token } = await pairing.json() as { token: string }
+      const env = { AIO_BOT_API_URL: url, AIO_BOT_CAPABILITY: token }
+
+      const started = JSON.parse(await runBotCli(['workflow-start', 'codex', 'Repair', 'compilation', '--json'], env)) as { id: string }
+      let attemptId = ''
+      await vi.waitFor(async () => {
+        const result = JSON.parse(await runBotCli(['workflow-list', '--json'], env)) as {
+          workflows: Array<{ id: string; stages: Array<{ status: string; attemptId?: string }> }>
+        }
+        const run = result.workflows.find((candidate) => candidate.id === started.id)
+        expect(run?.stages[0]).toMatchObject({ status: 'failed', attemptId: expect.any(String) })
+        attemptId = run!.stages[0]!.attemptId!
+      })
+
+      const resumed = JSON.parse(await runBotCli(['workflow-resume', started.id, 'retry', attemptId, '--json'], env)) as { id: string }
+      expect(resumed.id).toBe(started.id)
+      await vi.waitFor(() => expect(runCodex).toHaveBeenCalledTimes(2))
+      expect((await request(env, `/v1/workflows/${started.id}/resume`, {
+        method: 'POST', body: JSON.stringify({ action: 'confirm', attemptId, summary: 'remote approval' }),
+      })).status).toBe(403)
+    } finally {
+      await service.stop()
+      await rm(dir, { recursive: true, force: true })
     }
   })
 

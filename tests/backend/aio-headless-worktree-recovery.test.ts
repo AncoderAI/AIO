@@ -42,6 +42,23 @@ const record = (cwd: string): AgentWorktreeRecord => ({
 })
 
 describe('HeadlessWorktreeRecovery', () => {
+  it('preserves an interrupted Bot checkpoint through two restarts until an explicit matching follow-up', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-bot-offline-'))
+    roots.push(root)
+    const path = join(root, 'turn.json')
+    const active = new HeadlessWorktreeRecovery(path)
+    const options = { pluginId: 'claude', role: 'bot', projectId: 'grant', cwd: root, prompt: 'before disconnect', botConversationId: 'same' } as const
+    await active.checkpoint(record(root), options)
+    await active.pauseInterruptedBot('grant')
+    for (const state of [active, new HeadlessWorktreeRecovery(path), new HeadlessWorktreeRecovery(path)]) {
+      expect(await state.list()).toMatchObject([{ prompt: options.prompt, lastError: expect.stringContaining('interrupted') }])
+      await expect(state.checkpoint(record(root), { ...options, botConversationId: 'other' })).rejects.toThrow('pending')
+    }
+    const reopened = new HeadlessWorktreeRecovery(path)
+    await reopened.checkpoint(record(root), { ...options, prompt: 'continue' })
+    expect(await reopened.list()).toMatchObject([{ prompt: 'continue' }])
+  })
+
   it('persists one resumable turn per managed worktree across service instances', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-recovery-'))
     roots.push(root)
@@ -177,6 +194,12 @@ class WorkbenchProcess {
       this.pending.set(id, { resolve: resolveRequest as (value: unknown) => void, reject, timer })
       this.child.stdin.write(`${JSON.stringify({ id, channel, args })}\n`)
     })
+  }
+
+  async crash(): Promise<void> {
+    const exited = once(this.child, 'exit')
+    expect(this.child.kill('SIGKILL')).toBe(true)
+    await exited
   }
 
   async close(): Promise<void> {
@@ -613,6 +636,117 @@ describe('headless worktree process recovery', () => {
       await service.close().catch(() => undefined)
     }
   }, 45_000)
+
+  it('rebuilds a released Bot checkout through the history bridge without a CLI token', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-history-bridge-'))
+    roots.push(root)
+    const source = join(root, 'source')
+    const profile = join(root, 'profile')
+    await Promise.all([mkdir(source), mkdir(profile)])
+    await git(source, 'init', '-q')
+    await writeFile(join(source, 'README.md'), 'source\n')
+    await git(source, 'add', '.')
+    await git(source, 'commit', '-qm', 'initial')
+    const service = new WorkbenchProcess(spawn(process.execPath, [await buildService(root), profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    try {
+      const owner = await service.request<{ id: string }>('projects:add-selected', source)
+      const tree = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', source, {
+        kind: 'headless', agent: 'codex', role: 'bot',
+      })
+      expect(await service.request('projects:discard-agent-worktree', source, tree.id)).toBe(true)
+      await expect(stat(tree.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(await service.request('projects:recover-session-agent-worktree', owner.id, tree.cwd)).toMatchObject({
+        id: tree.id, projectId: tree.projectId, cwd: tree.cwd, status: 'ready',
+      })
+      expect(await readFile(join(tree.cwd, 'README.md'), 'utf8')).toContain('source')
+      await writeFile(join(tree.cwd, 'in-progress.txt'), 'unfinished')
+      expect(await service.request('projects:recover-session-agent-worktree', owner.id, tree.cwd)).toMatchObject({
+        id: tree.id, projectId: tree.projectId, cwd: tree.cwd, branch: tree.branch,
+      })
+      expect(await readFile(join(tree.cwd, 'in-progress.txt'), 'utf8')).toBe('unfinished')
+      const lost = join(dirname(tree.cwd), 'codex-bot-abcdef12')
+      const fallback = await service.request<AgentWorktreeRecord>('projects:recover-session-agent-worktree', owner.id, lost)
+      expect(fallback.recoveryWarning).toContain(tree.baseCommit.slice(0, 12))
+      expect(fallback.cwd).toBe(lost)
+      expect((await git(lost, 'branch', '--show-current')).stdout.trim()).toBe(fallback.branch)
+    } finally {
+      await service.close().catch(() => undefined)
+    }
+  }, 60_000)
+
+  it('preserves interrupted turns on shutdown and only restarts an authorized ordinary checkout', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'aio-interrupted-turns-')))
+    roots.push(root)
+    const source = join(root, 'source')
+    const profile = join(root, 'profile')
+    const cwdLog = join(root, 'cwd.log')
+    const checkpoint = join(profile, 'headless-worktree-recovery-v1.json')
+    const pending = () => new HeadlessWorktreeRecovery(checkpoint).list()
+    await mkdir(source)
+    await git(source, 'init', '-q')
+    await git(source, 'commit', '--allow-empty', '-qm', 'initial')
+    const servicePath = await buildService(root)
+    const runtime = join(dirname(servicePath), 'grok-build-runtime')
+    await mkdir(runtime)
+    await writeFile(join(runtime, 'grok-build-worker.cjs'), fakeGrokWorker)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [servicePath, profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      env: { ...process.env, AIO_TEST_CWD_FILE: cwdLog, AIO_TEST_GROK_RELEASE_FILE: join(root, 'hold') },
+    }))
+    let service = start()
+    try {
+      await service.request('projects:add-selected', source)
+      const bot = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', source, {
+        kind: 'headless', agent: 'grok-build', role: 'bot',
+      })
+      const ordinary = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', source, {
+        kind: 'headless', agent: 'grok-build',
+      })
+      await service.request('headless:start', {
+        pluginId: 'grok-build', projectId: bot.projectId, cwd: bot.cwd, role: 'bot',
+        botConversationId: 'interrupted-bot', prompt: 'DO NOT REPLAY',
+      })
+      await vi.waitFor(async () => expect(await readFile(cwdLog, 'utf8')).toBe(`${bot.cwd}\n`), { timeout: 10_000 })
+      await service.close()
+      expect(await pending()).toMatchObject([{ worktreeId: bot.id, prompt: 'DO NOT REPLAY' }])
+
+      // A missing Bot checkout must not erase the conversation's interruption guard.
+      await git(source, 'worktree', 'remove', bot.cwd)
+      await new HeadlessWorktreeRecovery(checkpoint).checkpoint(ordinary, {
+        pluginId: 'grok-build', projectId: ordinary.projectId, cwd: ordinary.cwd, prompt: 'RESUME ON ORIGINAL BRANCH',
+      })
+      await git(ordinary.cwd, 'switch', '-c', 'unrelated')
+      service = start()
+      await vi.waitFor(async () => {
+        expect(await pending()).toMatchObject([
+          { worktreeId: bot.id, role: 'bot' },
+          { worktreeId: ordinary.id, lastError: expect.stringContaining('different branch') },
+        ])
+      }, { timeout: 15_000, interval: 100 })
+      expect(await readFile(cwdLog, 'utf8')).toBe(`${bot.cwd}\n`)
+      await expect(service.request('headless:start', {
+        pluginId: 'grok-build', projectId: bot.projectId, cwd: bot.cwd, role: 'bot',
+        botConversationId: 'different-bot', prompt: 'UNRELATED TURN',
+      })).rejects.toThrow('pending background turn')
+      // Simulate a hard service exit with a blocked ordinary task and an interrupted Bot.
+      await service.crash()
+      expect(await pending()).toHaveLength(2)
+
+      await git(ordinary.cwd, 'switch', ordinary.branch)
+      service = start()
+      await vi.waitFor(async () => {
+        expect(await readFile(cwdLog, 'utf8')).toBe(`${bot.cwd}\n${ordinary.cwd}\n`)
+      }, { timeout: 15_000, interval: 100 })
+    } finally {
+      await service.close()
+    }
+    expect(await pending()).toMatchObject([
+      { worktreeId: expect.any(String), prompt: 'DO NOT REPLAY' },
+      { worktreeId: expect.any(String), prompt: 'RESUME ON ORIGINAL BRANCH' },
+    ])
+  }, 90_000)
 
   it.each(['codex', 'grok-build'] as const)('recreates a discarded %s worktree in place when its tab resumes', async (agent) => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-worktree-process-'))

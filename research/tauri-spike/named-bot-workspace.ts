@@ -94,6 +94,13 @@ export async function resolveNamedBotWorkspaceIdentity(
     if (identity.kind !== 'git' || identity.git?.branch !== managed.branch) {
       throw new Error('The named Bot task managed worktree branch does not match its authorization record')
     }
+    const head = await gitValue(realPath, ['rev-parse', '--verify', 'HEAD^{commit}'], 'Managed Git HEAD inspection')
+    if (head !== managed.baseCommit) {
+      const ancestry = await runProcess('git', ['merge-base', '--is-ancestor', managed.baseCommit, head], {
+        cwd: realPath, timeoutMs: 5_000, maxBytes: 64 * 1024,
+      })
+      if (ancestry.code !== 0 || ancestry.timedOut) throw new Error('The managed branch no longer extends its authorized base')
+    }
     identity.managed = {
       id: managed.id,
       ownerProjectId: managed.ownerProjectId,

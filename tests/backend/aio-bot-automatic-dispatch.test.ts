@@ -1,9 +1,28 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BotControlService } from '../../research/tauri-spike/bot-control'
+import { dispatchFeatures } from '../../research/tauri-spike/named-bot-tasks'
+import { CODING_CLI_IDS, codingCliAdapter, nativeDispatchGuide } from '../../research/tauri-spike/cli-plugins/adapters'
 import type { NamedBotTaskSummary, StartNamedBotTaskInput } from '../../research/tauri-spike/named-bot-tasks'
 import type { BotDispatchAgent } from '../../src/types/api'
 
 const controls: BotControlService[] = []
+it.each(CODING_CLI_IDS)('uses the %s plugin for guidance and read-only query labels', (id) => {
+  const { native } = codingCliAdapter(id)
+  expect(nativeDispatchGuide).toContain(native.guide)
+  expect(native.guide).toContain(`/${id}`)
+  for (const query of native.queries) {
+    const labels = dispatchFeatures(`/${id} ${query}`)
+    expect(labels.length).toBeGreaterThan(0)
+    expect(labels).toEqual(native.describe(query))
+  }
+  expect(native.queries).not.toContain('compact')
+})
+it('shows only parsed Claude flags, keeping free text and schema fields private', () => {
+  expect(dispatchFeatures('/claude --effort high /goal verify')).toEqual(['Thinking · high', 'Goal'])
+  expect(dispatchFeatures('/claude --effort high explain --agent Explore')).toEqual(['Thinking · high'])
+  expect(dispatchFeatures('/claude --json-schema {"description":"use --agent demo"} -- check')).toEqual(['JSON Schema'])
+  expect(dispatchFeatures('/claude --unknown /goal invalid')).toEqual([])
+})
 afterEach(async () => { await Promise.all(controls.splice(0).map((control) => control.stop())) })
 
 const agents: BotDispatchAgent[] = [
@@ -76,10 +95,23 @@ describe('automatic Bot dispatch', () => {
         expect.objectContaining({ task: 'check', agent: 'pi', model: 'magpie/reliable' }),
       ],
     }))
-    expect(summarize.mock.invocationCallOrder[0]).toBeLessThan(start.mock.invocationCallOrder[0])
+    expect(summarize.mock.invocationCallOrder[0]).toBeGreaterThan(start.mock.invocationCallOrder[1])
     expect(await (await request('/v1/terminals', { agent: 'pi' })).json()).toMatchObject({
       error: expect.stringContaining('headless only'),
     })
+  })
+
+  it('reports requested features once after admission without sharing prompts', async () => {
+    const { request, summarize } = await fixture()
+    const reply = await request('/v1/task-plans', { tasks: [
+      { task: 'build', agent: 'omp', prompt: '/loop 3 5m private work' },
+      { task: 'check', agent: 'pi', prompt: '/goal 8 private acceptance criteria' },
+    ] })
+    expect(reply.status).toBe(202)
+    expect(summarize).toHaveBeenCalledTimes(1)
+    const summary = summarize.mock.calls[0][0]
+    expect(summary.assignments.map((row: { features: string[] }) => row.features)).toEqual([['Loop ×3 · 300s'], ['Goal ≤8']])
+    expect(JSON.stringify(summary)).not.toContain('private')
   })
 
   it('shows an assignment change using the saved Agent and model of the previous task', async () => {

@@ -205,6 +205,11 @@ describe('sidebar terminal restoration', () => {
     expect(row('trashed-codex-bot')?.querySelector('.session-row__trash-badge')?.textContent).toContain('In trash')
     expect(row('normal-codex')?.querySelector('.session-row__trash-badge')).toBeNull()
 
+    await act(async () => root.render(<Sidebar {...props} activeHeadlessSessionId="normal-codex" pendingHeadlessSession={sessions[0]} />))
+    expect(row('trashed-codex')?.getAttribute('aria-busy')).toBe('true')
+    expect(row('trashed-codex')?.getAttribute('aria-current')).toBe('true')
+    expect(row('normal-codex')?.hasAttribute('aria-current')).toBe(false)
+
     await act(async () => root.render(<Sidebar {...props} trashedWorktrees={[]} platform="win32" />))
     expect(container.querySelectorAll('.session-row__trash-badge')).toHaveLength(0)
   })
@@ -321,7 +326,8 @@ describe('sidebar terminal restoration', () => {
       expandedHistoryProjects={new Set([firstProject.id])} pendingHistoryProjects={new Set([firstProject.id])}
     />) })
     expect(container.textContent).toContain('OMP')
-    expect(container.textContent).toContain('Loading conversation titles')
+    expect(container.querySelector('.project-row [role="status"]')?.textContent).toContain('Loading conversation titles')
+    expect(container.querySelector('.session-list [role="status"]')).toBeNull()
     expect(container.querySelectorAll('.session-row-wrap')).toHaveLength(8)
     expect(container.textContent).toContain('Conversation 9')
     expect(container.textContent).not.toContain('Finished')

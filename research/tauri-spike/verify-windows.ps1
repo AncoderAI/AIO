@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$NodeSha256,
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$OmpModel,
     [string]$NodeExecutable = 'node.exe',
-    [string]$OmpExecutable = 'omp.exe'
+    [string]$OmpExecutable = 'omp.exe',
+    [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })][string]$Installer,
+    [switch]$WorkflowOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,11 +98,13 @@ function Invoke-LoggedNative {
 $initialPath = $env:Path
 $initialModel = $env:ANCODER_OMP_PROBE_MODEL
 $initialResourceCompiler = $env:RC
+$initialWindowsVerification = $env:AIO_WINDOWS_VERIFICATION
 $lock = $null
 try {
     $node = (Get-Command $NodeExecutable -CommandType Application | Select-Object -First 1).Path
     $omp = (Get-Command $OmpExecutable -CommandType Application | Select-Object -First 1).Path
     $npm = (Get-Command npm.cmd -CommandType Application | Select-Object -First 1).Path
+    $git = (Get-Command git.exe -CommandType Application | Select-Object -First 1).Path
     $sevenZip = (Get-Command 7z.exe -CommandType Application | Select-Object -First 1).Path
     $taskkill = Join-Path $env:SystemRoot 'System32/taskkill.exe'
     if (-not $env:RC -and -not (Get-Command rc.exe -CommandType Application -ErrorAction SilentlyContinue)) {
@@ -124,33 +128,50 @@ try {
         throw 'OmpModel must be a provider/model selector.'
     }
 
-    $report.stage = 'lock'
-    $lock = [IO.File]::Open((Join-Path (Split-Path -Parent $runRoot) 'build.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
-    $report.stage = 'stage-node'
-    Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'stage-node.mjs'), $node, $NodeSha256) (Join-Path $runRoot 'stage-node.log')
+    if ($WorkflowOnly) {
+        $report.qualification = 'workflow-restart-only'
+        $report.untested += @('coding-cli-tests', 'plugin-lifecycle', 'general-workbench', 'omp-rpc')
+    }
+    if ($Installer) {
+        $report.qualification = 'specified-release-installer-workflow-restart'
+        $report.verifiedInstaller = (Resolve-Path -LiteralPath $Installer).Path
+    } else {
+        $report.stage = 'lock'
+        $lock = [IO.File]::Open((Join-Path (Split-Path -Parent $runRoot) 'build.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+        $report.stage = 'stage-node'
+        Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'stage-node.mjs'), $node, $NodeSha256) (Join-Path $runRoot 'stage-node.log')
+        $report.stage = 'build-workbench'
+    }
+    if (-not $WorkflowOnly -and -not $Installer) {
+        Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'verify-coding.mjs')) (Join-Path $runRoot 'verify-coding.log')
+        $report.checks.codingCliTests = $true
+    }
+    if (-not $Installer) {
+        Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'prepare-workbench.mjs')) (Join-Path $runRoot 'build-workbench.log')
 
-    $report.stage = 'build-workbench'
-    Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'verify-coding.mjs')) (Join-Path $runRoot 'verify-coding.log')
-    $report.checks.codingCliTests = $true
-    Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'prepare-workbench.mjs')) (Join-Path $runRoot 'build-workbench.log')
-
-    $report.stage = 'build'
-    Push-Location -LiteralPath $PSScriptRoot
-    try {
-        Invoke-LoggedNative $npm @('exec', '--yes', '--package=@tauri-apps/cli@2.12.6', '--', 'tauri', 'build', '--debug', '--bundles', 'nsis', '--', '--locked') (Join-Path $runRoot 'build.log')
-    } finally {
-        Pop-Location
+        $report.stage = 'build'
+        Push-Location -LiteralPath $PSScriptRoot
+        try {
+            Invoke-LoggedNative $npm @('exec', '--yes', '--package=@tauri-apps/cli@2.12.6', '--', 'tauri', 'build', '--debug', '--bundles', 'nsis', '--', '--locked') (Join-Path $runRoot 'build.log')
+        } finally {
+            Pop-Location
+        }
     }
 
     $report.stage = 'extract'
-    $tauriConfig = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json
-    $bundleFilter = "$($tauriConfig.productName)_$($tauriConfig.version)_*-setup.exe"
-    $bundle = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src-tauri/target/debug/bundle/nsis') -Filter $bundleFilter -File)
-    if ($bundle.Count -ne 1) { throw "Expected one NSIS setup executable. Found $($bundle.Count)." }
-    $verifiedBundle = Join-Path $runRoot $bundle[0].Name
-    Copy-Item -LiteralPath $bundle[0].FullName -Destination $verifiedBundle
+    if ($Installer) {
+        $bundle = Get-Item -LiteralPath $Installer
+    } else {
+        $tauriConfig = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json
+        $bundleFilter = "$($tauriConfig.productName)_$($tauriConfig.version)_*-setup.exe"
+        $bundles = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src-tauri/target/debug/bundle/nsis') -Filter $bundleFilter -File)
+        if ($bundles.Count -ne 1) { throw "Expected one NSIS setup executable. Found $($bundles.Count)." }
+        $bundle = $bundles[0]
+    }
+    $verifiedBundle = Join-Path $runRoot $bundle.Name
+    Copy-Item -LiteralPath $bundle.FullName -Destination $verifiedBundle
     $report.bundle = [ordered]@{
-        bytes = $bundle[0].Length
+        bytes = $bundle.Length
         path = $verifiedBundle
         sha256 = (Get-FileHash -LiteralPath $verifiedBundle -Algorithm SHA256).Hash
     }
@@ -166,14 +187,16 @@ try {
     $report.bundledNodeSha256 = $NodeSha256.ToUpperInvariant()
     Invoke-LoggedNative $node @((Join-Path $PSScriptRoot 'stage-node.mjs'), '--verify-windows-pty', (Join-Path $appRoot 'probe-sidecar/node_modules/node-pty')) (Join-Path $runRoot 'verify-resources.log')
     Invoke-LoggedNative $bundledNode @((Join-Path $PSScriptRoot 'verify-omp-metadata-worker.mjs'), (Join-Path $appRoot 'probe-sidecar/omp-metadata-worker.cjs'), (Join-Path $runRoot 'omp-worker-fixture.jsonl')) (Join-Path $runRoot 'verify-omp-worker.log')
-    Invoke-LoggedNative $bundledNode @(
-        (Join-Path $PSScriptRoot 'verify-cli-plugins.mjs'),
-        $bundledNode,
-        (Join-Path $appRoot 'probe-sidecar/workbench-service.cjs'),
-        (Join-Path $appRoot 'probe-sidecar')
-    ) (Join-Path $runRoot 'verify-cli-plugins.log')
+    if (-not $WorkflowOnly) {
+        Invoke-LoggedNative $bundledNode @(
+            (Join-Path $PSScriptRoot 'verify-cli-plugins.mjs'),
+            $bundledNode,
+            (Join-Path $appRoot 'probe-sidecar/workbench-service.cjs'),
+            (Join-Path $appRoot 'probe-sidecar')
+        ) (Join-Path $runRoot 'verify-cli-plugins.log')
+        $report.checks.codingCliPlugins = $true
+    }
     $report.checks.ompMetadataWorker = $true
-    $report.checks.codingCliPlugins = $true
     $report.checks.bundle = $true
     $report.checks.terminalProcessHost = $true
 
@@ -182,6 +205,9 @@ try {
     if (Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue) {
         throw 'System Node remains discoverable on the isolated PATH.'
     }
+    if ($Installer -and $WorkflowOnly) {
+        $report.checks.releaseBundleResources = $true
+    } else {
     $desktop = @(Invoke-AppProbe -Name 'desktop' -ProbeArguments @('--smoke'))
     $nodeLine = @($desktop | Where-Object { $_ -like 'Bundled sidecar:*' })
     if ($nodeLine.Count -ne 1) { throw 'Expected one Node handshake receipt.' }
@@ -199,11 +225,51 @@ try {
     }
     $report.checks.pty = $true
     Assert-NoBundledNode
+    }
 
     $report.stage = 'workbench-ui'
+    # Keep system Node off PATH while allowing the managed worktree to invoke Git.
+    $env:Path = (Split-Path -Parent $git) + ';' + (Join-Path $env:SystemRoot 'System32')
+    if (Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue) {
+        throw 'System Node must remain hidden during workflow verification.'
+    }
     $uiProfile = Join-Path $runRoot ($unicodePrefix + ' UI profile')
     $explorerProject = Join-Path $runRoot ($unicodePrefix + ' Explorer Project')
     New-Item -ItemType Directory -Path $explorerProject -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $explorerProject 'README.md') -Value '# AIO workflow smoke fixture' -Encoding UTF8
+    Invoke-LoggedNative $git @('init', '--initial-branch=smoke', $explorerProject) (Join-Path $runRoot 'git-init.log')
+    Invoke-LoggedNative $git @('-C', $explorerProject, 'config', 'user.name', 'AIO Smoke') (Join-Path $runRoot 'git-config-name.log')
+    Invoke-LoggedNative $git @('-C', $explorerProject, 'config', 'user.email', 'aio-smoke@invalid.local') (Join-Path $runRoot 'git-config-email.log')
+    Invoke-LoggedNative $git @('-C', $explorerProject, 'add', 'README.md') (Join-Path $runRoot 'git-add.log')
+    Invoke-LoggedNative $git @('-C', $explorerProject, 'commit', '-m', 'Initialize workflow smoke fixture') (Join-Path $runRoot 'git-commit.log')
+    $report.checks.workflowGitFixture = $true
+    if ($WorkflowOnly) {
+        $report.stage = 'workflow-restart'
+        $env:AIO_WINDOWS_VERIFICATION = 'workflow08'
+        $arguments = @('--smoke-workflow', $uiProfile, '--open-folder', $explorerProject)
+        $first = @(Invoke-AppProbe -Name 'workflow-start' -ProbeArguments $arguments)
+        if ($first -cnotcontains 'AIO workflow checkpoint visible') { throw 'Workflow checkpoint missing.' }
+        Assert-NoBundledNode
+        $second = @(Invoke-AppProbe -Name 'workflow-resume' -ProbeArguments $arguments)
+        if ($second -cnotcontains 'AIO workflow checkpoint restored and all four stages completed exactly once') { throw 'Workflow resume failed.' }
+        Assert-NoBundledNode
+        $invocationPath = Join-Path $uiProfile 'workflow-smoke-invocations.jsonl'
+        $invocations = @(Get-Content -LiteralPath $invocationPath | ForEach-Object { $_ | ConvertFrom-Json })
+        $expectedStages = @('plan', 'develop', 'test', 'review')
+        if ($invocations.Count -ne 4 -or
+            (@($invocations | Select-Object -ExpandProperty stage) -join ',') -cne ($expectedStages -join ',') -or
+            @($invocations | Select-Object -ExpandProperty invocationId -Unique).Count -ne 4 -or
+            @($invocations | Where-Object { $_.pid -eq $_.parentPid -or $_.pid -le 0 }).Count -ne 0) {
+            throw 'Workflow child-process invocation evidence did not prove four unique stage executions.'
+        }
+        $report.checks.workflowChildProcessInvocations = $invocations
+        $report.checks.workflowCheckpointResumeAfterRestart = $true
+        $report.checks.workflowManagedWorktree = $true
+        $report.checks.workflowFourStagesExactlyOnce = $true
+        $report.status = 'passed'
+        $report.stage = 'complete'
+        return
+    }
     $ui = @(Invoke-AppProbe -Name 'workbench-ui' -ProbeArguments @('--smoke-ui', $uiProfile, '--open-folder', $explorerProject))
     if ($ui -cnotcontains 'AIO React workbench and desktop bridge verified') {
         throw 'The installed workbench renderer did not initialize with its desktop bridge.'
@@ -227,10 +293,14 @@ try {
     $report.stage = 'workbench-ui-restore'
     $restoredUi = @(Invoke-AppProbe -Name 'workbench-ui-restore' -ProbeArguments @('--smoke-ui', $uiProfile, '--open-folder', $explorerProject))
     if ($restoredUi -cnotcontains 'AIO React workbench and desktop bridge verified' -or
-        $restoredUi -cnotcontains 'AIO isolated terminal restore metadata verified') {
-        throw 'Restarting the workbench did not preserve isolated terminal restore ownership, path, and branch metadata.'
+        $restoredUi -cnotcontains 'AIO isolated terminal restore metadata verified' -or
+        $restoredUi -cnotcontains 'AIO workflow checkpoint restored and all four stages completed exactly once') {
+        throw 'Restarting the workbench did not preserve terminal restore metadata and the workflow checkpoint.'
     }
     $report.checks.isolatedTerminalRestoreAfterRestart = $true
+    $report.checks.workflowCheckpointResumeAfterRestart = $true
+    $report.checks.workflowManagedWorktree = $true
+    $report.checks.workflowFourStagesExactlyOnce = $true
     Assert-NoBundledNode
 
     $report.stage = 'folder-drop'
@@ -278,6 +348,7 @@ try {
     $env:Path = $initialPath
     $env:ANCODER_OMP_PROBE_MODEL = $initialModel
     $env:RC = $initialResourceCompiler
+    $env:AIO_WINDOWS_VERIFICATION = $initialWindowsVerification
     $report.finishedUtc = [DateTime]::UtcNow.ToString('o')
     $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath -Encoding UTF8
     Write-Host "Verification $($report.status). Evidence: $reportPath"

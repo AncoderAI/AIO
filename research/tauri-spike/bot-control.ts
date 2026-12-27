@@ -6,10 +6,12 @@ import { dirname, resolve } from 'node:path'
 import type { BotDispatchAgent, BotDispatchModel, BotDispatchSummary, BotDispatchTask, HeadlessProvider, TerminalAgent, TerminalExitEvent } from '../../src/types/api'
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
-import { NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
+import { dispatchFeatures, NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 import type { CapacityLease } from './adaptive-capacity'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
 import { defaultBotModel } from './bot-model'
+import { WorkflowEngine, type WorkflowProvision } from './workflow-engine'
+import type { WorkflowResumeInput, WorkflowRun, WorkflowStartInput } from '../../src/types/workflow'
 
 const MAX_BODY_BYTES = 128 * 1024
 const MAX_QUEUE_BODY_BYTES = 32 * 1024 * 1024
@@ -70,12 +72,17 @@ export interface BotQueueOptions {
   discoveryFile?: string
   directory: string
   createWorkspace(cwd: string): Promise<{ cwd: string; projectId: string }>
+  workflowDatabase?: string
+  workflowIdentity?(cwd: string, projectId: string): Promise<unknown>
+  workflowProvision?: WorkflowProvision
+  workflowAuthorize?(scope: { projectId: string; cwd: string }): Promise<unknown>
   runGrok?: HeadlessQueueRunner
   runClaude?: HeadlessQueueRunner
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
   namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
   sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
+  projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
   acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
   catalog?: {
@@ -86,6 +93,7 @@ export interface BotQueueOptions {
 
 type HeadlessQueueRunner = (task: {
   cwd: string; projectId?: string; prompt: string; model?: string; environment: Record<string, string>; signal: AbortSignal
+  beforeDispatch?: () => Promise<void>
 }) => Promise<string>
 
 interface QueueWorker {
@@ -356,6 +364,8 @@ export class BotControlService {
   private baseUrl?: string
   private startPromise?: Promise<void>
   private stopping = false
+  workflows?: WorkflowEngine
+  private workflowFailure?: Error
 
   constructor(_legacyTerminalOperations?: BotControlOperations, private readonly queueOptions?: BotQueueOptions) {}
 
@@ -496,6 +506,8 @@ export class BotControlService {
       this.published = undefined
     }
     await this.startPromise?.catch(() => undefined)
+    this.workflows?.close()
+    this.workflows = undefined
     if (!this.server) return
     const server = this.server
     this.server = undefined
@@ -745,6 +757,80 @@ export class BotControlService {
     return workspace
   }
 
+  private workflowEngine(): WorkflowEngine {
+    const options = this.queueOptions
+    if (!options?.workflowDatabase || this.stopping) throw new TypeError('Workflows require an open Git project')
+    if (this.workflowFailure) throw this.workflowFailure
+    if (this.workflows) return this.workflows
+    try {
+      this.workflows = new WorkflowEngine(options.workflowDatabase, async (task) => {
+        const runner = {
+          'grok-build': options.runGrok,
+          claude: options.runClaude,
+          omp: options.runOmp,
+          codex: options.runCodex,
+        }[task.agent]
+        if (!runner) throw new Error(`Headless workflow runner is unavailable for ${task.agent}`)
+        let lease: CapacityLease | undefined
+        try {
+          lease = await options.acquireCapacity?.({
+            projectId: task.projectId,
+            ownerProjectId: task.ownerProjectId,
+            signal: task.signal,
+          })
+          task.signal.throwIfAborted()
+          if (!options.workflowProvision) await task.beforeDispatch()
+          task.signal.throwIfAborted()
+          return await runner({
+            cwd: task.cwd,
+            projectId: task.projectId,
+            prompt: task.prompt,
+            environment: {},
+            signal: task.signal,
+            ...(options.workflowProvision ? { beforeDispatch: task.beforeDispatch } : {}),
+          })
+        } finally {
+          lease?.release()
+        }
+      }, (cwd) => this.createQueueWorkspace(cwd), options.workflowIdentity,
+      options.workflowProvision, true, options.workflowAuthorize)
+      return this.workflows
+    } catch (error) {
+      this.workflowFailure = new Error('工作流存储不可用，请检查数据库并重启。', { cause: error })
+      throw this.workflowFailure
+    }
+  }
+
+  workflowPage(scope: { projectId: string; cwd: string }, query: import('../../src/types/workflow').WorkflowPageQuery) {
+    return this.workflowEngine().page(scope, query)
+  }
+
+  workflowReport(scope: { projectId: string; cwd: string }, attemptId: string) {
+    return this.workflowEngine().report(scope, attemptId)
+  }
+
+  workflowResolveIssue(scope: { projectId: string; cwd: string }, id: string, action: 'retry' | 'acknowledge') {
+    return this.workflowEngine().resolveIssue(scope, id, action)
+  }
+
+  workflowList(scope: { projectId: string; cwd: string }): WorkflowRun[] {
+    return this.workflowEngine().list(scope)
+  }
+
+  initializeWorkflows(): void {
+    try { this.workflowEngine() } catch { /* The rest of the workbench remains available. */ }
+  }
+
+  workflowStart(scope: { projectId: string; cwd: string }, input: WorkflowStartInput): Promise<WorkflowRun> {
+    return this.workflowEngine().start(scope, input)
+  }
+
+  workflowResume(
+    scope: { projectId: string; cwd: string }, id: string, input: WorkflowResumeInput, allowUncertainResolution = true,
+  ): Promise<WorkflowRun> {
+    return this.workflowEngine().resume(scope, id, input, allowUncertainResolution)
+  }
+
   private queue(session: BotSession, id: string, manifest?: unknown): Promise<BotTaskQueue> {
     const options = this.queueOptions
     if (!options || !session.projectId || this.stopping) throw new TypeError('Task queues require an open Git project')
@@ -814,28 +900,32 @@ export class BotControlService {
         ...choice,
         model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent),
       }))
-      session.onDispatchSummary?.({
-        id,
-        assignments: resolved.map(({ task, agent, model, reason, replaces }) => {
-          const prior = replaces ? known.get(replaces) : undefined
-          return { task, agent, model, reason, ...(prior ? { previous: { task: prior.task, agent: prior.agent, model: prior.model } } : {}) }
-        }),
-      })
       const started: NamedBotTaskSummary[] = []
-      for (const { task, agent, model, prompt } of resolved) {
-        if (session.closed.signal.aborted) return { id, status: 'failed', tasks: started, error: 'Bot session closed during dispatch' }
-        const delegated = this.delegatedNamedTaskEnvironment(session, task)
-        try {
-          started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
-            task, agent, model, prompt, environment: {},
-            trustedEnvironment: delegated.environment, onSettled: delegated.release,
-            onCapacityLease: delegated.bindCapacity,
-            ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
-          }))
-        } catch (error) {
-          delegated.release()
-          return { id, status: 'failed', tasks: started, error: message(error) }
+      try {
+        for (const { task, agent, model, prompt } of resolved) {
+          if (session.closed.signal.aborted) return { id, status: 'failed', tasks: started, error: 'Bot session closed during dispatch' }
+          const delegated = this.delegatedNamedTaskEnvironment(session, task)
+          try {
+            started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
+              task, agent, model, prompt, environment: {},
+              trustedEnvironment: delegated.environment, onSettled: delegated.release,
+              onCapacityLease: delegated.bindCapacity,
+              ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
+            }))
+          } catch (error) {
+            delegated.release()
+            return { id, status: 'failed', tasks: started, error: message(error) }
+          }
         }
+      } finally {
+        if (started.length) session.onDispatchSummary?.({
+          id,
+          assignments: resolved.slice(0, started.length).map(({ task, agent, model, prompt, reason, replaces }) => {
+            const prior = replaces ? known.get(replaces) : undefined
+            const features = dispatchFeatures(prompt)
+            return { task, agent, model, reason, ...(features.length ? { features } : {}), ...(prior ? { previous: { task: prior.task, agent: prior.agent, model: prior.model } } : {}) }
+          }),
+        })
       }
       return { id, status: 'started', tasks: started }
     })
@@ -865,6 +955,16 @@ export class BotControlService {
       if (authorization.workerId && !(request.method === 'POST' && url.pathname === '/v1/events')) {
         return json(response, 403, { error: 'Worker token can only report events' })
       }
+      if (url.pathname === '/v1/project-memory') {
+        const projectMemory = this.queueOptions?.projectMemory
+        if (!authorization.projectBot || !session.projectId || !projectMemory || request.method !== 'POST') {
+          return json(response, 403, { error: 'Project memory requires a Project Bot token' })
+        }
+        if (url.search) throw new TypeError('Project memory accepts JSON body parameters only')
+        const data = await body(request)
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        return json(response, 200, await waitInScope(session, response, () => projectMemory(scope, data)))
+      }
       if (url.pathname === '/v1/project-send') {
         const send = this.queueOptions?.sendProjectBot
         if (!authorization.projectBot || !session.projectId || !send || request.method !== 'POST') {
@@ -893,12 +993,13 @@ export class BotControlService {
         const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
           || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
         if (!allowed) return json(response, 403, { error: authorization.projectBot
-          ? 'Project Bot token can only query its project, send tasks to existing project Bots and manage its own follow-up inputs'
+          ? 'Project Bot token can only query its project, manage project memory, send tasks to existing project Bots and manage its own follow-up inputs'
           : 'This token can only manage follow-up inputs' })
       }
       const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)
       const planRoute = url.pathname === '/v1/task-plans'
       const modelsRoute = /^\/v1\/agents\/([a-z-]+)\/models$/.exec(url.pathname)
+      const workflowRoute = /^\/v1\/workflows(?:\/([\da-f-]{36})\/resume)?$/i.exec(url.pathname)
       this.checkPairing(session.pairing)
       if (session.pairing && !authorization.delegatedNamedTasks) {
         if (request.method === 'DELETE' && url.pathname === '/v1/pair') {
@@ -907,8 +1008,8 @@ export class BotControlService {
           return json(response, 200, { revoked: true })
         }
         const allowed = request.method === 'GET'
-          ? url.pathname === '/v1/agents' || modelsRoute || (taskRoute && !taskRoute[2])
-          : request.method === 'POST' && taskRoute && (!taskRoute[1] || taskRoute[2] === 'input')
+          ? url.pathname === '/v1/agents' || modelsRoute || (taskRoute && !taskRoute[2]) || (workflowRoute && !workflowRoute[1])
+          : request.method === 'POST' && ((taskRoute && (!taskRoute[1] || taskRoute[2] === 'input')) || workflowRoute)
         if (!allowed) return json(response, 403, { error: 'Outside paired task scope' })
       }
       const catalog = this.queueOptions?.catalog
@@ -927,6 +1028,24 @@ export class BotControlService {
         const { tasks } = await body(request)
         if (!Array.isArray(tasks) || tasks.length > 16) throw new TypeError('Invalid dispatch plan')
         return json(response, 202, await this.dispatchTasks(session, tasks.map(dispatchTask)))
+      }
+      if (workflowRoute) {
+        if (!session.projectId) throw new TypeError('Workflows require an open Git project')
+        const scope = { projectId: session.projectId, cwd: session.cwd }
+        if (request.method === 'GET' && !workflowRoute[1]) {
+          return json(response, 200, { workflows: this.workflowList(scope) })
+        }
+        const input = await body(request)
+        if (request.method === 'POST' && !workflowRoute[1]) {
+          return json(response, 201, await this.workflowStart(scope, input as unknown as WorkflowStartInput))
+        }
+        if (request.method === 'POST' && workflowRoute[1]) {
+          if (input.action === 'confirm' || input.verified !== undefined || input.summary !== undefined) {
+            return json(response, 403, { error: 'Uncertain workflow results can only be resolved in the AIO desktop app' })
+          }
+          return json(response, 200, await this.workflowResume(scope, workflowRoute[1], input as unknown as WorkflowResumeInput, false))
+        }
+        return json(response, 405, { error: 'Method not allowed' })
       }
       if (url.pathname === '/v1/inputs' && request.method === 'GET') {
         const inputs = [...(session.inputs?.offered ?? [])].map(([id, text]) => ({ id, text }))
@@ -994,6 +1113,7 @@ export class BotControlService {
             onCapacityLease: delegated.bindCapacity,
             ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           })
+          session.onDispatchSummary?.({ id: randomUUID(), assignments: [{ task, agent, model: result.model, features: dispatchFeatures(prompt) }] })
           return json(response, 202, result)
         }
         if (request.method === 'POST' && taskRoute[1] && taskRoute[2] === 'input') {
@@ -1002,11 +1122,16 @@ export class BotControlService {
           const prompt = data.prompt
           if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')
           const delegated = this.delegatedNamedTaskEnvironment(session, taskRoute[1])
-          return json(response, 202, await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
+          const result = await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
             environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
             ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
-          }))
+          })
+          const features = dispatchFeatures(prompt)
+          if (features.length) session.onDispatchSummary?.({
+            id: randomUUID(), assignments: [{ task: result.task, agent: result.agent, model: result.model, continued: true, features }],
+          })
+          return json(response, 202, result)
         }
       }
       const queueRoute = /^\/v1\/queues\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(\/(?:resume|pause))?$/.exec(url.pathname)
