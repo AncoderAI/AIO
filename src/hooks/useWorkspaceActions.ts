@@ -1,4 +1,4 @@
-import { observePrediction, predictionCommand } from '@/lib/prediction'
+import { dismissPrediction, observePrediction, predictionCommand, predictionScope, predictionSession } from '@/lib/prediction'
 import { useRef, useState } from 'react'
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react'
 import { requestFailureMessage } from '@/app/workspace'
@@ -9,7 +9,7 @@ import { parseMcpAuthenticationCommand } from '@/lib/mcp-policy'
 import { parseSessionActionSnapshot } from '@/lib/session-actions'
 import type { DEFAULT_SETTINGS } from '@/lib/data'
 import { type createSingleFlightAdmission, findProjectForSession, findRuntimeForWorkspace, newSessionProject, projectContainsPath, rememberOpenedProject, setSidebarProjectsClosed, workspaceCwd } from '@/lib/workspace'
-import type { CapabilityMutationInput, ExtensionInstallInput, GitStatus, HarnessId, McpConnectionInput, McpStateInput, PrimeWorkApi, ProjectRecord, PromptDeliveryIntent, PromptImage, SessionRecord, TranscriptMessage, WorkspaceView } from '@/types/api'
+import type { CapabilityMutationInput, ExtensionInstallInput, GitStatus, HarnessId, McpConnectionInput, McpStateInput, PrimeWorkApi, ProjectRecord, PromptDeliveryIntent, RuntimeInfo, PromptImage, SessionRecord, TranscriptMessage, WorkspaceView } from '@/types/api'
 import type { useAppSettings } from '@/hooks/useAppSettings'
 import type { usePanelLayout } from '@/hooks/usePanelLayout'
 import type { usePluginSkills } from '@/hooks/usePluginSkills'
@@ -225,7 +225,10 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
     if (!bridge) return
     try {
       await bridge.sessions.archive(session.filePath, archived)
-      if (archived) clearSessionAttention(session)
+      if (archived) {
+        dismissPrediction(predictionSession(session.harness, session.projectPath, session.filePath))
+        clearSessionAttention(session)
+      }
       setSessions((items) => items.map((item) => item.id === session.id ? { ...item, archived, unread: archived ? false : item.unread } : item))
       if (archived && workspace.workspaceRef.current.session?.id === session.id) {
         resetBrowserView()
@@ -265,6 +268,9 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
       setToast(mcpCommand.server ? t('toast.mcpAuthWithServer', { agent, server: mcpCommand.server }) : t('toast.mcpAuthGeneral', { agent }))
       return
     }
+    const predictionFor = (runtime: RuntimeInfo) => predictionCommand(runtime.runtimeId,
+      predictionSession(runtime.harness, runtime.cwd, runtime.sessionFile, runtime.runtimeId),
+      predictionScope(provider.model, workspace.workspaceRef.current.project?.primaryFolder, provider.effort))
     const currentWorkspace = workspace.workspaceRef.current
     const currentRuntime = workspace.runtime
     const currentOwner = workspace.runtimeOwnerRef.current
@@ -287,7 +293,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
           setSessions((items) => items.map((session) => session.filePath === currentWorkspace.sessionFile ? { ...session, lastUserMessageAt: sentAtIso } : session))
         }
         try {
-          const response = await bridge.agent.command(currentRuntime.runtimeId, { ...predictionCommand(currentRuntime.runtimeId), type: 'steer', message: prompt, ...(images.length ? { images } : {}) })
+          const response = await bridge.agent.command(currentRuntime.runtimeId, { ...predictionFor(currentRuntime), type: 'steer', message: prompt, ...(images.length ? { images } : {}) })
           workspace.acceptSteer(pendingSteerId)
           const actions = parseSessionActionSnapshot(response.sessionActions)
           if (actions) workspace.acknowledgeSteer(pendingSteerId, actions)
@@ -394,7 +400,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
           // Follow-ups are daemon-owned. Steers get a renderer-only pending
           // row so pickup can move them into history without redelivery.
           if (intent === 'steer') queuedPromptId = workspace.queuePrompt(prompt, intent, userMessage.parts, sentAt)
-          const response = await bridge.agent.command(activeRuntime.runtimeId, { ...predictionCommand(activeRuntime.runtimeId), type: intent === 'steer' ? 'steer' : 'follow_up', message: prompt, ...(images.length ? { images } : {}) })
+          const response = await bridge.agent.command(activeRuntime.runtimeId, { ...predictionFor(activeRuntime), type: intent === 'steer' ? 'steer' : 'follow_up', message: prompt, ...(images.length ? { images } : {}) })
           if (intent === 'steer' && queuedPromptId) {
             workspace.acceptSteer(queuedPromptId)
             const actions = parseSessionActionSnapshot(response.sessionActions)
@@ -405,7 +411,7 @@ export function createWorkspaceActions(getDeps: () => WorkspaceActionsDeps) {
           appendUserMessage()
           workspace.setRuntime({ ...activeRuntime, isStreaming: true })
           workspace.setMessages((items) => [...items, { id: `assistant-${Date.now()}`, role: 'assistant', timestamp: Date.now(), streaming: true, parts: [] }])
-          await bridge.agent.command(activeRuntime.runtimeId, { ...predictionCommand(activeRuntime.runtimeId), type: 'prompt', message: prompt, ...(images.length ? { images } : {}) })
+          await bridge.agent.command(activeRuntime.runtimeId, { ...predictionFor(activeRuntime), type: 'prompt', message: prompt, ...(images.length ? { images } : {}) })
           if (startedRuntime && startedSessionNeedsTitle) {
             void titleStartedSession({
               bridge,

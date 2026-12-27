@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
-import { predictClaudeAfterAction, predictClaudeInput } from '../../research/tauri-spike/cli-plugins/claude/prediction'
+import { predictClaudeInput } from '../../research/tauri-spike/cli-plugins/claude/prediction'
 
 vi.mock('node:child_process', async (original) => ({
   ...await original<typeof import('node:child_process')>(), execFile: vi.fn(),
@@ -28,16 +28,13 @@ function reply(item: unknown, session = 'fork') {
   return stdin
 }
 
-it('strips every AIO variable and disables tools for both Claude prediction modes', async () => {
+it('strips every AIO variable and disables tools for Claude draft completion', async () => {
   vi.stubEnv('AIO_BOT_CLI', 'private')
   vi.stubEnv('aio_CUSTOM', 'private')
-  reply({ type: 'text', value: 'world' })
+  const stdin = reply({ type: 'text', value: 'world' })
   expect(await predictClaudeInput(context, 'hello', 5, signal)).toBe('world')
-  const next = { type: 'info', value: 'ready' }
-  const stdin = reply(next)
-  expect(await predictClaudeAfterAction(context, { type: 'git' }, 'Predict', signal)).toEqual(next)
-  expect(stdin.read().toString()).toContain('{"action":{"type":"git"}}')
-  expect(execFile).toHaveBeenCalledTimes(2)
+  expect(stdin.read().toString()).toContain('{"before":"hello","after":""}')
+  expect(execFile).toHaveBeenCalledOnce()
   for (const [, args, options] of vi.mocked(execFile).mock.calls) {
     expect(Object.keys((options as { env: object }).env).some((key) => /^aio_/i.test(key))).toBe(false)
     expect(args).toEqual(expect.arrayContaining(['--fork-session', '--bare', '--strict-mcp-config', '--no-session-persistence']))
@@ -46,9 +43,13 @@ it('strips every AIO variable and disables tools for both Claude prediction mode
 })
 
 it('rejects a live session and never spawns an already cancelled request', async () => {
-  reply({ type: 'git' }, context.nativeId)
-  const action = { type: 'directory', path: 'src' } as const
-  expect(await predictClaudeAfterAction(context, action, 'Predict', signal)).toBeUndefined()
-  expect(await predictClaudeAfterAction(context, action, 'Predict', AbortSignal.abort())).toBeUndefined()
+  reply({ type: 'text', value: 'world' }, context.nativeId)
+  expect(await predictClaudeInput(context, 'hello', 5, signal)).toBeUndefined()
+  expect(await predictClaudeInput(context, 'hello', 5, AbortSignal.abort())).toBeUndefined()
   expect(execFile).toHaveBeenCalledOnce()
+})
+
+it('rejects a non-text reply from an isolated fork', async () => {
+  reply({ type: 'info', value: 'ready' })
+  expect(await predictClaudeInput(context, 'hello', 5, signal)).toBeUndefined()
 })

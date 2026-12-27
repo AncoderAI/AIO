@@ -52,7 +52,7 @@ import { AdaptiveCapacityController, type CapacityRequest } from './adaptive-cap
 import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage, ompHistoryId, visibleHeadlessPrompt } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
-import { authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder } from './project-access'
+import { authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder, readTranscriptFile } from './project-access'
 import { reconcileTerminalRestores } from './terminal-restore'
 import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
 import { BotControlService } from './bot-control'
@@ -809,7 +809,7 @@ async function assertOrdinaryResume(context: ServiceContext, provider: HeadlessP
 const enumSettings: Partial<Record<keyof AppSettings, readonly unknown[]>> = {
   theme: ['system', 'light', 'dark'], locale: ['system', 'en', 'zh-CN'],
   interfaceFontScale: [105, 110, 115], defaultInspectorTab: ['summary', 'changes', 'files', 'browser'],
-  messageEnterAction: ['send', 'queue'], activeHarness: ['omp'],
+  messageEnterAction: ['queue', 'steer'], activeHarness: ['omp'],
   ompApprovalMode: ['inherit', 'always-ask', 'write', 'yolo'],
 }
 
@@ -1118,7 +1118,6 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       return turns
     }
     case 'headless:set-prediction-enabled': return context.headless.setPredictionEnabled(first)
-    case 'headless:predict-after-action': return context.headless.predictAfterAction(first, second)
     case 'headless:set-input-prediction-enabled': return context.headless.setInputPredictionEnabled(first)
     case 'headless:predict-input': return context.headless.predictInput(first, second, third)
     case 'headless:get': return context.headless.get(first)
@@ -1202,6 +1201,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     }
     case 'app:reveal-path': return resolveAuthorizedFolder(context.store, requireString(first, 'path', { min: 1, max: 4096 }))
     case 'app:open-document': return resolveAuthorizedDocument(context.store, first).catch(() => null)
+    case 'app:read-transcript-file': return readTranscriptFile(first)
     case 'app:list-desktop-ides': return context.desktopIdes.list()
     case 'app:open-desktop-ide': return context.desktopIdes.open(first, second)
     case 'app:list-coding-cli-history': return context.codingCliHistory.list()
@@ -2542,7 +2542,7 @@ After context compaction or a restart, use task-list --json to find your existin
   const panelReads = new Set(['subscriptions:list', 'projects:list-initial', 'projects:list-files', 'projects:list-directory', 'projects:open-folder', 'terminal:cancel-task-submission', 'coding-plugins:install-cli',
     'feishu:status', 'feishu:configure', 'feishu:pair', 'feishu:confirm', 'feishu:disable',
     'headless:start', 'headless:read-start', 'headless:cancel-start', 'headless:get', 'headless:cancel', 'headless:active',
-    'headless:predict-after-action', 'headless:set-prediction-enabled',
+    'headless:set-prediction-enabled',
     'headless:dispatch-status', 'headless:list-running-jobs', 'headless:predict-input', 'headless:set-input-prediction-enabled',
     'projects:list-worktrees', 'projects:list-agent-worktrees', 'projects:list-trashed-agent-worktrees', 'projects:preview-html', 'app:open-document', 'git:status', 'git:diff', 'git:history'])
   lines.on('line', (line) => {

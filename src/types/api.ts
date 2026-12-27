@@ -1342,7 +1342,6 @@ export interface PrimeWorkApi {
   }
   headless?: {
     setPredictionEnabled?(enabled: boolean): Promise<void>
-    predictAfterAction?(id: string, action: import('../lib/prediction-protocol').Prediction): Promise<import('../lib/prediction-protocol').Prediction | undefined>
     setInputPredictionEnabled?(enabled: boolean): Promise<void>
     predictInput?(id: string, draft: string, cursor: number): Promise<string | undefined>
     run(options: HeadlessStartOptions, onUpdate?: (job: HeadlessJob) => void, signal?: AbortSignal): Promise<HeadlessTask>
@@ -1363,7 +1362,7 @@ export interface PrimeWorkApi {
     listSessions?(projectId: string): Promise<HeadlessSessionSummary[]>
     readSession?(projectId: string, id: string, before?: string): Promise<HeadlessSession | null>
   }
-  app: { readPasteText?(): Promise<string>; getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; openDocument?(path: string): Promise<boolean>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
+  app: { readPasteText?(): Promise<string>; getMeta(): Promise<AppMeta>; listCodingCliProcesses(): Promise<CodingCliProcess[]>; refreshHarnesses(): Promise<{ meta: AppMeta; settings: AppSettings }>; openExternal(url: string): Promise<boolean>; openDocument?(path: string): Promise<boolean>; readTranscriptFile?(path: string): Promise<string>; revealPath(path: string): Promise<boolean>; popupMenu(menu: ApplicationMenuName, x: number, y: number): Promise<boolean>; setTitleBarTheme(theme: Exclude<ThemeMode, 'system'>): Promise<boolean>; onOpenSettings(callback: () => void): () => void; installOmp(): Promise<InstalledOmp>; onInstallOmpProgress(callback: (phase: OmpInstallPhase) => void): () => void; takeOpenFolder?(): Promise<ProjectRecord | null>; onOpenFolder?(callback: () => void): () => void; listDesktopIdes?(): Promise<DesktopIde[]>; openDesktopIde?(id: DesktopIdeId, projectRoot?: string): Promise<void> }
   updates: {
     getState(): Promise<AppUpdateState>
     check(): Promise<AppUpdateState>

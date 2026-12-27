@@ -19,3 +19,13 @@ export function codeFileKind(path: string): CodeFileKind | undefined {
   // Unfamiliar names and extensions are candidates. The reader verifies text.
   return 'source'
 }
+
+export function canPreviewExternalFile(path: string): boolean {
+  const local = path.replace(/\\/g, '/')
+  if (!/^(?:[a-z]:\/|\/(?!\/))/i.test(local) || !codeFileKind(local)) return false
+  if (/^\/(?:dev|proc|sys)(?:\/|$)/.test(local)) return false
+  const parts = local.slice(local.indexOf('/') + 1).split('/')
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: Reject controls, device names and alternate streams.
+  return parts.every((part) => part && !/[:\x00-\x1f\x7f]|[. ]$/.test(part)
+    && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]) *(?:\.|$)/i.test(part))
+}

@@ -58,12 +58,12 @@ describe('HeadlessBotWorkspace', () => {
   })
 
   const render = async (
-    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true, skills?: SkillRecord[],
+    projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true, skills?: SkillRecord[], readOnly = false, needsValidation = false,
   ) => {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
-          visible={visible}
+          visible={visible} readOnly={readOnly} needsValidation={needsValidation}
           skills={skills}
           initialSession={initialSession}
           botConversationId={role === 'bot' ? conversationId : undefined} botPicker={<span>Picker</span>} />
@@ -605,7 +605,7 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('[role="status"]')).toBeNull()
   })
 
-  it('adopts a running host turn and sends the queued input when it ends', async () => {
+  it.each(['writable', 'archive', 'failed validation'])('settles an adopted host turn and protects queued input (%s)', async (access) => {
     role = 'ordinary'
     const initialSession: HeadlessSession = {
       id: 'session-holder', projectId: 'project-a', cwd: '/repo', pluginId: 'claude',
@@ -631,9 +631,23 @@ describe('HeadlessBotWorkspace', () => {
     expect(run).not.toHaveBeenCalled()
     expect(container.textContent).toContain('after the blocker')
     expect(container.querySelector('[role="alert"]')).toBeNull()
+    if (access !== 'writable') await render('project-a', '/repo', 'conversation-1', initialSession, true, undefined,
+      access === 'archive', access === 'failed validation')
     await act(async () => emit?.({
-      ...holder, status: 'idle', text: 'finished', completedAt: Date.now(),
+      ...holder, status: 'idle', text: 'working finished', completedAt: Date.now(),
     }))
+    if (access === 'failed validation') {
+      expect(run).not.toHaveBeenCalled()
+      expect(container.querySelector('textarea')?.disabled).toBe(true)
+      expect(container.textContent).toContain('after the blocker')
+      await render('project-a', '/repo', 'conversation-1', initialSession)
+    }
+    if (access === 'archive') {
+      expect(container.textContent).toContain('finished')
+      expect(container.querySelector('textarea')).toBeNull()
+      expect(run).not.toHaveBeenCalled()
+      return
+    }
     expect(run).toHaveBeenCalledTimes(1)
     expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'after the blocker' })
   })

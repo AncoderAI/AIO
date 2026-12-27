@@ -1,5 +1,5 @@
 import { usePrediction } from '@/hooks/usePrediction'
-import type { Prediction } from '@/lib/prediction'
+import { predictionScope } from '@/lib/prediction'
 import { ArrowUp, AtSign, Brain, Check, ChevronDown, Clock3, Command, Edit3, FolderGit2, Gauge, ImageIcon, MessageCirclePlus, Paperclip, Plus, Square, SquareTerminal, Trash2, X, Zap } from 'lucide-react'
 import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
@@ -36,7 +36,8 @@ import { SelectedSkillChips, SlashSkillPicker, useSlashSkillPicker, withSelected
 import { IconButton, MenuSelect, type MenuSelectGroup } from './ui'
 
 interface ComposerProps {
-  onPredictionAction?(action: Prediction): Promise<boolean> | undefined
+  predictionSessionId?: string
+  predictionRuntimeId?: string
   runtimePicker?: ReactNode
   botPicker?: ReactNode
   terminalTarget?: string
@@ -127,7 +128,8 @@ const EMPTY_ANNOTATIONS: BrowserAnnotation[] = []
 const noop = () => undefined
 
 export const Composer = memo(function Composer({
-  onPredictionAction,
+  predictionSessionId = '',
+  predictionRuntimeId,
   runtimePicker,
   botPicker,
   terminalTarget,
@@ -435,7 +437,6 @@ export const Composer = memo(function Composer({
       }
     } finally {
       submittingRef.current = false
-      if (mountedRef.current) textareaRef.current?.focus()
     }
   }
 
@@ -583,14 +584,13 @@ export const Composer = memo(function Composer({
   }
 
   const prediction = usePrediction({
-    ref: textareaRef, scope: JSON.stringify([model, activeWorktreePath, effort]), ordinary: true,
-    blocked: Boolean(terminalMode || disabled || loading || menu || worktreeMenuOpen || annotationsOpen || terminalSelectionOpen || images.length || annotations.length || terminalSelection?.text),
-    value, update: setValue, action: onPredictionAction,
+    ref: textareaRef, scope: predictionScope(model, activeWorktreePath, effort), visible: !loading,
+    ordinary: predictionSessionId, runtimeId: predictionRuntimeId,
+    blocked: Boolean(terminalMode || disabled || menu || worktreeMenuOpen || annotationsOpen || terminalSelectionOpen || images.length || annotations.length || terminalSelection?.text),
+    value, update: setValue,
   })
   return (
     <div className="composer-wrap">
-      {prediction.info}
-      {prediction.card}
       {queuedMessages.length ? (
         <section className="composer-queue" aria-label={t('composer.queue.title')} aria-live="polite">
           <div className="composer-queue__header">
@@ -680,6 +680,7 @@ export const Composer = memo(function Composer({
               )
               if (intent) {
                 event.preventDefault()
+                if (document.activeElement === document.body) event.currentTarget.focus()
                 void submit(intent)
               }
               if (event.key === 'Escape') {
@@ -991,7 +992,7 @@ export const Composer = memo(function Composer({
                 className="send-button"
                 aria-label={t('composer.actions.sendAria')}
                 disabled={(terminalMode ? !value.trim() && !selectedSkills.length : !value.trim() && images.length === 0 && unsupportedFiles.length === 0 && annotations.length === 0 && !terminalSelection?.text) || processingImages || submitting || loading || disabled}
-                onClick={() => void submit()}
+                onClick={() => { textareaRef.current?.focus(); void submit() }}
               >
                 <ArrowUp size={17} />
               </button>
