@@ -9,6 +9,7 @@ import { prewarmSubscriptionUsage } from '@/lib/subscription-usage'
 import type { AgentWorktreeTrashEntry, HeadlessJob } from '@/types/api'
 import { DesktopIdeMenu } from '@/components/DesktopIdeMenu'
 import { TitleToolbar } from '@/components/TitleToolbar'
+import { useExternalFilePreview } from '@/components/ExternalFilePreview'
 import { IconButton, Modal } from '@/components/ui'
 import { ChangesCard } from '@/components/ChangesCard'
 import { Composer } from '@/components/Composer'
@@ -30,8 +31,7 @@ import { createAppKeydownHandler, isOverlayOpen } from '@/lib/app-shortcuts'
 import { detectRendererPlatform, shortcutLabel } from '@/lib/platform-shortcuts'
 import { readClearedAttention, sessionCompanionNotificationSignature } from '@/app/session-attention'
 import { errorMessage, isNotGitRepository, isWorktreeBaseUnavailable } from '@/lib/errors'
-import { absoluteProjectPath, type FilePreviewLink, type FilePreviewRequest } from '@/lib/file-preview-link'
-import { resolveProjectPath } from '@/lib/long-run-intent'
+import { transcriptFileTarget, type FilePreviewLink, type FilePreviewRequest } from '@/lib/file-preview-link'
 import { I18nProvider, translate, useI18n, useResolvedLocale, type MessageKey } from '@/lib/i18n'
 import { openExternalUrl, revealPath } from '@/lib/desktop-actions'
 import { createSingleFlightAdmission, findProjectForSession, gitStatusForWorkspace, headlessHistoryWorktree, MAX_OPEN_PROJECTS, setSidebarProjectsClosed, shouldRefreshGitOnSessionTransition, workspaceCwd } from '@/lib/workspace'
@@ -483,17 +483,18 @@ export default function App() {
   const [filesPaneMounted, setFilesPaneMounted] = useState(false)
   const [filePreviewOpen, setFilePreviewOpen] = useState(false)
   const [filePreviewRequest, setFilePreviewRequest] = useState<FilePreviewRequest>()
+  const { preview, showPreview } = useExternalFilePreview(bridge?.app.readTranscriptFile)
   const openTranscriptFile = useCallback((cwd: string, file: FilePreviewLink) => {
-    const path = file.absolute ? file.path : absoluteProjectPath(cwd, file.path)
-    if (/\.html?$/i.test(path)) {
+    const target = transcriptFileTarget(file, cwd, activeProject?.folders ?? [])
+    if (target?.kind === 'external') return showPreview(target.path)
+    if (target?.kind === 'html') {
       if (!bridge?.projects.previewHtml) return reportError(t('transcript.filePreviewUnavailable'))
-      void bridge.projects.previewHtml(path).catch((error) => reportError(t('inspector.files.previewHtmlError', { error: errorMessage(error) })))
+      void bridge.projects.previewHtml(target.path).catch((error) => reportError(t('inspector.files.previewHtmlError', { error: errorMessage(error) })))
       return
     }
     if (!activeProject || !bridge?.projects.openCodeFile) return reportError(t('transcript.filePreviewUnavailable'))
-    for (const root of [...activeProject.folders, cwd]) {
-      const relativePath = resolveProjectPath(path, root).path
-      if (!relativePath) continue
+    if (target?.kind === 'project') {
+      const { root, relativePath } = target
       setGitGraphOpen(false)
       setFilesPaneMounted(true)
       setFilesOpen(true)
@@ -501,7 +502,7 @@ export default function App() {
       return
     }
     reportError(t('transcript.filePreviewOutside'))
-  }, [activeProject, bridge, reportError, t])
+  }, [activeProject, bridge, reportError, showPreview, t])
   const [filesDockWidth, setFilesDockWidth] = useState(() => readStoredPaneSize('aio.files-dock-width.v1', FILES_DOCK_DEFAULT))
   const [filesTreeWidth, setFilesTreeWidth] = useState(() => readStoredPaneSize('aio.files-tree-width.v1', FILES_TREE_DEFAULT))
   const hideAutomaticSidebar = useCallback(() => {
@@ -1987,6 +1988,7 @@ export default function App() {
     </div>
     </div>
     {worktreeTrashOpen ? <WorktreeTrash onBusyChange={setTrashBusy} onTrashChange={refreshTrashedWorktrees} projectNames={worktreeProjectNames} onClose={() => setRailPage(null)} onRestore={restoreWorktreeTab} /> : null}
+    {preview}
     {subscriptionsOpen ? <Modal fullPage title={t('subscriptions.title')} onClose={() => setRailPage(null)}><SubscriptionPanel /></Modal> : null}
     {paletteOpen ? <Suspense fallback={null}><CommandPalette open onClose={() => setPaletteOpen(false)} onNavigate={navigate} onNewSession={startNewSession} onToggleSidebar={toggleSidebar} onToggleTerminal={toggleTerminal} onOpenBrowser={openBrowser} onVaultDemo={() => { void sendPrompt(ANCODER_VAULT_DEMO_PROMPT).catch(() => undefined) }} platform={platform} /></Suspense> : null}
     {extension.extensionUi ? <Suspense fallback={<LoadingPanel label="request" />}><ExtensionUiModal request={extension.extensionUi.request} onRespond={(response) => void extension.respondToExtensionUi(response)} platform={platform} /></Suspense> : null}

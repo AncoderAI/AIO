@@ -52,7 +52,7 @@ import { AdaptiveCapacityController, type CapacityRequest } from './adaptive-cap
 import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage, ompHistoryId, visibleHeadlessPrompt } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
-import { authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder } from './project-access'
+import { authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder, readTranscriptFile } from './project-access'
 import { reconcileTerminalRestores } from './terminal-restore'
 import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
 import { BotControlService } from './bot-control'
@@ -1201,6 +1201,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     }
     case 'app:reveal-path': return resolveAuthorizedFolder(context.store, requireString(first, 'path', { min: 1, max: 4096 }))
     case 'app:open-document': return resolveAuthorizedDocument(context.store, first).catch(() => null)
+    case 'app:read-transcript-file': return readTranscriptFile(first)
     case 'app:list-desktop-ides': return context.desktopIdes.list()
     case 'app:open-desktop-ide': return context.desktopIdes.open(first, second)
     case 'app:list-coding-cli-history': return context.codingCliHistory.list()
