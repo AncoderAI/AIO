@@ -676,7 +676,8 @@ export class NamedBotTaskService {
       delete task.error
     } catch (error) {
       task.status = 'failed'
-      task.interrupted = admission.aborted
+      // Revoked admission fails queued work, but keep a completed round available for explicit recovery.
+      task.interrupted = controller.signal.aborted || (admission.aborted && task.phase === 'round-completed')
       task.error = (error instanceof Error ? error.message : String(error)).slice(0, 500)
     } finally {
       capacityLease?.release()

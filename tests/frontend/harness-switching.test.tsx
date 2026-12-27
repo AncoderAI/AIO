@@ -284,7 +284,7 @@ describe('sidebar brand', () => {
   it('shows the active harness as a static, non-interactive label', async () => {
     await renderSidebar()
 
-    expect(container.textContent).toContain('Capabilities')
+    expect(container.querySelector('.sidebar__footer button[title="Plugins"]')?.textContent).toBe('Plugins')
     expect(container.querySelector('.brand-switcher__trigger')).toBeNull()
     const brand = container.querySelector('.sidebar__brand')
     expect(brand).not.toBeNull()

@@ -59,7 +59,7 @@ describe('security boundaries', () => {
     await expect(service.authorizeCwd(folder)).rejects.toThrow(/not inside/)
   })
 
-  it('awaits TERM/KILL escalation for an RPC child that refuses graceful shutdown', async () => {
+  it('awaits process-tree termination for an RPC child that refuses graceful shutdown', async () => {
     const dir = temp('prime-work-agent-stop-')
     const executable = join(dir, 'fake-agent.cjs')
     const pidFile = join(dir, 'pid')
@@ -72,7 +72,8 @@ const readline=require('node:readline');const fs=require('node:fs');fs.writeFile
     const pid = Number(readFileSync(pidFile, 'utf8'))
     const started = Date.now()
     expect(await manager.stop(runtime.runtimeId)).toBe(true)
-    expect(Date.now() - started).toBeGreaterThanOrEqual(2_500)
+    // Windows force-kills the tree after the stdin grace period. POSIX also waits for SIGTERM.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(process.platform === 'win32' ? 750 : 2_500)
     expect(() => process.kill(pid, 0)).toThrow()
     delete process.env.PRIME_WORK_TEST_PID_FILE
   }, 10_000)

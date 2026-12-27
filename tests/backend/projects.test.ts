@@ -1,7 +1,7 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, parse, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { isBroadProjectRoot, ProjectService } from '../../electron/main/projects'
@@ -13,6 +13,20 @@ const electronMocks = vi.hoisted(() => ({
 }))
 vi.mock('electron', () => electronMocks)
 
+// chmod cannot deny directory reads on Windows or when running as root.
+let deniedDirectory: string | undefined
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...fs,
+    readdir: async (...args: Parameters<typeof fs.readdir>) => {
+      if (args[0] === deniedDirectory) throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      return fs.readdir(...args)
+    },
+  }
+})
+
+const stores: JsonStateStore[] = []
 const dirs: string[] = []
 function identity(path: string): { dev: string; ino: string; birthtimeNs?: string } {
   const info = lstatSync(path, { bigint: true })
@@ -23,16 +37,19 @@ function identity(path: string): { dev: string; ino: string; birthtimeNs?: strin
   }
 }
 const identities = (...paths: string[]) => Object.fromEntries(paths.map((path) => [realpathSync(path), identity(path)]))
-afterEach(() => {
+afterEach(async () => {
   electronMocks.dialog.showOpenDialog.mockReset()
   electronMocks.dialog.showSaveDialog.mockReset()
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  // Even read-only tests start an asynchronous state file initialization.
+  for (const store of stores.splice(0)) await store.beginShutdown()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 function setup(): { root: string; service: ProjectService; store: JsonStateStore } {
   const dir = mkdtempSync(join(tmpdir(), 'prime-work-files-')); dirs.push(dir)
   const root = join(dir, 'project'); mkdirSync(root)
   const store = new JsonStateStore(join(dir, 'state.json'))
+  stores.push(store)
   const service = new ProjectService(store, () => null)
   return { root, service, store }
 }
@@ -70,7 +87,7 @@ describe('ProjectService list enrichment', () => {
     const inferred = `${root}-inferred`
     const dismissed = `${root}-dismissed`
     const missing = `${root}-missing`
-    symlinkSync(root, projectAlias)
+    symlinkSync(root, projectAlias, 'junction')
     mkdirSync(additionalFolder)
     mkdirSync(inferred)
     mkdirSync(dismissed)
@@ -273,7 +290,7 @@ describe('broad project root authorization', () => {
   })
 
   it.each([
-    ['filesystem root', realpathSync(resolve('/'))],
+    ['filesystem root', parse(realpathSync(tmpdir())).root],
     ['home directory', realpathSync(homedir())],
   ])('rejects a direct grant for the %s before persisting it', async (_label, path) => {
     const { service, store } = setup()
@@ -284,7 +301,7 @@ describe('broad project root authorization', () => {
   })
 
   it.each([
-    ['filesystem root', realpathSync(resolve('/'))],
+    ['filesystem root', parse(realpathSync(tmpdir())).root],
     ['home directory', realpathSync(homedir())],
   ])('keeps a persisted %s visible but quarantined from authorization', async (_label, path) => {
     const { root, service, store } = setup()
@@ -295,12 +312,12 @@ describe('broad project root authorization', () => {
     }) })
 
     expect((await service.list()).map((project) => project.id)).toEqual(['broad-project'])
-    await expect(service.authorizeCwd(path === resolve('/') ? root : path)).rejects.toThrow(/unsafe broad.*remove it and add a narrower project folder/i)
+    await expect(service.authorizeCwd(path === parse(root).root ? root : path)).rejects.toThrow(/unsafe broad.*remove it and add a narrower project folder/i)
   })
 
   it('does not reauthorize a quarantined broad grant while rebuilding after removal', async () => {
     const { root, service, store } = setup()
-    const filesystemRoot = realpathSync(resolve('/'))
+    const filesystemRoot = parse(realpathSync(tmpdir())).root
     const now = new Date().toISOString()
     await store.update((state) => { state.projects.push(
       {
@@ -330,7 +347,7 @@ describe('ProjectService file listing', () => {
     writeFileSync(join(root, 'node_modules', 'dependency.js'), 'generated')
     writeFileSync(join(root, 'vendor', 'autoload.php'), 'generated vendor file')
     writeFileSync(join(root, 'release', 'Prime Work.dmg'), 'generated')
-    symlinkSync('/etc/hosts', join(root, 'hosts-link'))
+    symlinkSync(join(root, 'src'), join(root, 'src-link'), 'junction')
     await store.update((state) => { state.projects.push({ id: 'project', harness: 'omp', name: 'Project', path: root, folders: [root], primaryFolder: root, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(root) }) })
 
     await service.list()
@@ -351,7 +368,7 @@ describe('ProjectService file listing', () => {
     writeFileSync(join(root, 'readable', 'kept.txt'), 'kept')
     mkdirSync(join(root, 'unreadable'))
     writeFileSync(join(root, 'unreadable', 'hidden.txt'), 'hidden')
-    chmodSync(join(root, 'unreadable'), 0o000)
+    deniedDirectory = realpathSync(join(root, 'unreadable'))
     await store.update((state) => { state.projects.push({ id: 'project', harness: 'omp', name: 'Project', path: root, folders: [root], primaryFolder: root, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(root) }) })
     await service.list()
     try {
@@ -360,7 +377,7 @@ describe('ProjectService file listing', () => {
       expect(listing.entries.some((entry) => entry.path === 'unreadable/hidden.txt')).toBe(false)
       expect(listing.skipped).toBe(1)
     } finally {
-      chmodSync(join(root, 'unreadable'), 0o700)
+      deniedDirectory = undefined
     }
   })
 
@@ -375,7 +392,7 @@ describe('ProjectService file listing', () => {
     writeFileSync(join(root, 'README.md'), 'read me')
     writeFileSync(join(root, 'src', 'index.ts'), 'export {}')
     writeFileSync(join(root, '.git', 'config'), 'private metadata')
-    symlinkSync('/etc/hosts', join(root, 'hosts-link'))
+    symlinkSync(join(root, 'src'), join(root, 'src-link'), 'junction')
     await store.update((state) => { state.projects.push({ id: 'project', harness: 'omp', name: 'Project', path: root, folders: [root], primaryFolder: root, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(root) }) })
     await service.list()
 
@@ -399,13 +416,13 @@ describe('ProjectService file listing', () => {
     const { root, service, store } = setup()
     mkdirSync(join(root, 'unreadable'))
     writeFileSync(join(root, 'unreadable', 'hidden.txt'), 'hidden')
-    chmodSync(join(root, 'unreadable'), 0o000)
+    deniedDirectory = realpathSync(join(root, 'unreadable'))
     await store.update((state) => { state.projects.push({ id: 'project', harness: 'omp', name: 'Project', path: root, folders: [root], primaryFolder: root, pinned: false, createdAt: new Date().toISOString(), lastOpenedAt: new Date().toISOString(), folderIdentities: identities(root) }) })
     await service.list()
     try {
       expect(await service.listDirectory(root, join(root, 'unreadable'))).toEqual({ entries: [], skipped: 1, truncated: false })
     } finally {
-      chmodSync(join(root, 'unreadable'), 0o700)
+      deniedDirectory = undefined
     }
   })
 
@@ -496,7 +513,7 @@ describe('ProjectService file listing', () => {
         if (!swapped) {
           swapped = true
           renameSync(root, original)
-          symlinkSync(replacement, root, 'dir')
+          symlinkSync(replacement, root, 'junction')
         }
         return realpath(path)
       },
@@ -549,7 +566,7 @@ describe('ProjectService file listing', () => {
     expect(await service.authorizeCwd(root)).toBe(realpathSync(root))
 
     renameSync(root, original)
-    symlinkSync(unrelated, root, 'dir')
+    symlinkSync(unrelated, root, 'junction')
     await expect(service.authorizeCwd(root)).rejects.toThrow(/identity changed/)
     await expect(service.listFiles(root)).rejects.toThrow(/identity changed/)
 

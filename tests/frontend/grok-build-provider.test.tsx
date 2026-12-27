@@ -111,7 +111,7 @@ describe('Grok Build in AIO', () => {
       expect(run).toHaveBeenCalledWith(expect.objectContaining({
         pluginId: 'grok-build', projectId: 'grok-project-2', cwd: 'C:\\repo.worktrees\\grok-build-2',
         worktreeId: 'grok-tree-2', model: 'model-a',
-      }), expect.any(Function))
+      }), expect.any(Function), expect.any(AbortSignal))
       await click('[role="tab"][aria-label^="Grok Build Bot"]')
       expect(container.querySelector(picker)?.textContent).toContain('AIO default model')
       await click(picker)

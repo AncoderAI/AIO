@@ -124,7 +124,7 @@ The upstream **API key** authenticates AIO to your provider. The **gateway token
 
 ### Develop
 
-Use Node.js 24.15.0 or later, npm 12.0.2 or later, and the Rust toolchain for your target. From the repository root, run:
+Use Node.js 24.15.0 or newer and npm 12.0.2 or newer, plus the Rust toolchain for your target. If npm needs updating, run `npm run toolchain:bootstrap` to install the verified npm archive under the invoked npm's configured global prefix with install-time lifecycle scripts disabled. From the repository root, run
 
 ```sh
 npm ci

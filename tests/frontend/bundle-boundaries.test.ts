@@ -18,7 +18,8 @@ describe('renderer bundle boundaries', () => {
   })
 
   it('reserves the terminal drawer height while its lazy bundle loads', () => {
-    expect(appSource).toContain('fallback={terminalOpen ? <TerminalLoadingPanel /> : null}')
+    expect(appSource).toContain("const terminalVisible = terminalOpen && view === 'session' && !gitGraphVisible && (!dualWorkspaceEnabled || !terminalPaneCollapsed)")
+    expect(appSource).toContain('fallback={terminalVisible ? <TerminalLoadingPanel /> : null}')
     expect(appSource).not.toContain('<LoadingPanel label="terminal" />')
     expect(terminalStyles).toContain('.terminal-drawer--loading')
   })

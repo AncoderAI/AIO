@@ -232,10 +232,10 @@ export class AgentRpcManager {
     if (options.fast !== undefined && typeof options.fast !== 'boolean') throw new TypeError('fast must be a boolean')
     this.requireOpen()
     const runtimeEnvironmentRevision = this.runtimeEnvironmentRevision
-    const runtimeEnvironment = {
-      ...this.runtimeEnvironmentProvider({ cwd, sessionPath, interactive }),
-      ...extras?.environment,
-    }
+    const providedEnvironment = this.runtimeEnvironmentProvider({ cwd, sessionPath, interactive })
+    const runtimeEnvironment = extras?.environment
+      ? { ...providedEnvironment, ...extras.environment }
+      : providedEnvironment
     let runtime: RpcRuntime | undefined
     let environmentEnded = false
     const notifyRuntimeEnd = (info?: RuntimeInfo): void => {

@@ -15,6 +15,7 @@ const git = (cwd: string, ...args: string[]) => {
 const repository = (prefix = 'prime-work-git-') => {
   const cwd = mkdtempSync(join(tmpdir(), prefix)); dirs.push(cwd)
   git(cwd, 'init', '-q'); git(cwd, 'config', 'user.name', 'Prime Work Test'); git(cwd, 'config', 'user.email', 'test@example.com')
+  git(cwd, 'config', 'core.autocrlf', 'false')
   writeFileSync(join(cwd, 'file.txt'), 'base\n'); git(cwd, 'add', 'file.txt'); git(cwd, 'commit', '-qm', 'base')
   return cwd
 }
@@ -42,7 +43,7 @@ describe('GitService', () => {
     const committed = await service.commit(cwd, 'test commit')
     expect(committed.ok).toBe(true)
     expect(committed.output).toContain('test commit')
-  }, 15_000)
+  }, process.platform === 'win32' ? 60_000 : 15_000)
 
   it('uses repository-relative status paths for every action from a nested cwd', async () => {
     const cwd = repository('prime-work-git-nested-')

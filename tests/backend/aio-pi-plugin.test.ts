@@ -185,7 +185,7 @@ describe('PI RPC adapter', () => {
     await expect(runPi({
       cwd, executable, prompt: 'wait', signal: controller.signal, onDelta: () => controller.abort(),
     })).rejects.toThrow('PI run cancelled')
-  }, 2500)
+  }, process.platform === 'win32' ? 15_000 : 2500)
 
   it('keeps the PI session across turns and reopens it from the saved AIO profile', async () => {
     const sessions: CodingSession[] = []

@@ -218,7 +218,7 @@ describe('NightTaskService on the current branch', () => {
       }
     }))
 
-    await service.create({ cwd, prompt: 'fix README', mode: 'goal', autoPush: true, verifyCommand: `${process.execPath} check.js` })
+    await service.create({ cwd, prompt: 'fix README', mode: 'goal', autoPush: true, verifyCommand: `"${process.execPath}" check.js` })
     const task = await waitFor(service, settled)
 
     expect(task.status).toBe('completed')

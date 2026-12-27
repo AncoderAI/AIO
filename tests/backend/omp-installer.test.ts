@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -109,6 +110,11 @@ describe('managed install paths', () => {
   })
 })
 
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...fs, chmod: vi.fn(fs.chmod) }
+})
+
 describe('installOmp', () => {
   it('downloads, verifies, and installs the binary as executable', async () => {
     const binaryContent = Buffer.from('#!/bin/sh\necho fake omp\n')
@@ -121,7 +127,8 @@ describe('installOmp', () => {
     expect(phases).toEqual(['checking', 'downloading', 'verifying', 'installing'])
     expect(result).toEqual({ path: join(userData, 'bin', 'omp'), version: 'v17.3.5' })
     expect(readFileSync(result.path)).toEqual(binaryContent)
-    expect(statSync(result.path).mode & 0o777).toBe(0o755)
+    expect(chmod).toHaveBeenCalledWith(expect.stringContaining(`${result.path}.download-`), 0o755)
+    if (process.platform !== 'win32') expect(statSync(result.path).mode & 0o777).toBe(0o755)
   })
 
   it('refuses to install when the downloaded bytes do not match the published checksum', async () => {

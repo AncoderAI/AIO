@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join, posix } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { probeHarnessExecutable } from '../../electron/main/harness-discovery'
@@ -22,6 +22,26 @@ vi.mock('node:child_process', async (importOriginal) => {
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 const temp = () => { const dir = mkdtempSync(join(tmpdir(), 'prime-work-process-')); dirs.push(dir); return dir }
+const windows = process.platform === 'win32'
+
+// Windows does not interpret shebangs. Use a JS launcher that resolves the
+// fixture runtime exclusively through the PATH supplied by runProcess.
+function writeShim(path: string, runtimeDirectory: string, runtime: 'node' | 'bun', body: string) {
+  if (windows) {
+    copyFileSync(process.execPath, join(runtimeDirectory, `${runtime}.exe`))
+    writeFileSync(`${path}.cjs`, `
+const { join } = require('node:path')
+const binary = process.env.PATH.split(';').map(dir => join(dir, '${runtime}.exe')).find(require('node:fs').existsSync)
+require('node:child_process').execFileSync(binary, ['-e', ${JSON.stringify(body)}, '--', ...process.argv.slice(2)], { stdio: 'inherit' })
+`)
+    return `${path}.cjs`
+  }
+  symlinkSync(process.execPath, join(runtimeDirectory, runtime))
+  writeFileSync(path, `#!/usr/bin/env ${runtime}\n${body}\n`)
+  chmodSync(path, 0o755)
+  return path
+}
+
 describe('runProcess resource bounds', () => {
   it('runs a pnpm env-node CLI whose nvm interpreter is elsewhere under a Finder-style minimal PATH', async () => {
     const home = temp()
@@ -29,23 +49,19 @@ describe('runProcess resource bounds', () => {
     const runtimeDirectory = join(home, '.nvm', 'versions', 'node', 'v25.2.1', 'bin')
     mkdirSync(shimDirectory, { recursive: true })
     mkdirSync(runtimeDirectory, { recursive: true })
-    const executable = join(shimDirectory, 'pi')
-    symlinkSync(process.execPath, join(runtimeDirectory, 'node'))
-    writeFileSync(executable, '#!/usr/bin/env node\nprocess.stdout.write("0.84.1\\n")\n')
-    chmodSync(executable, 0o755)
+    const executable = writeShim(join(shimDirectory, 'pi'), runtimeDirectory, 'node', 'process.stdout.write("0.84.1\\n")')
+    const env = windows ? { USERPROFILE: home, NVM_SYMLINK: runtimeDirectory, PATH: '' } : { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }
 
-    const result = await runProcess(executable, ['--version'], {
-      env: { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
-    })
+    const result = await runProcess(executable, ['--version'], { env })
 
     expect(result.code).toBe(0)
     expect(result.stdout).toBe('0.84.1\n')
-    expect(executableChildEnvironment(executable, { HOME: home, PATH: '/usr/bin' }).PATH?.split(':').slice(0, 2)).toEqual([
+    expect(executableChildEnvironment(executable, env).PATH?.split(delimiter).slice(0, 2)).toEqual([
       shimDirectory,
       runtimeDirectory,
     ])
 
-    const primeExecutable = join(runtimeDirectory, 'prime-agent')
+    const primeExecutable = join(runtimeDirectory, windows ? 'prime-agent.cjs' : 'prime-agent')
     writeFileSync(primeExecutable, '#!/usr/bin/env node\nprocess.stderr.write("0.7.2\\n")\n')
     chmodSync(primeExecutable, 0o755)
     await expect(probeHarnessExecutable(primeExecutable)).resolves.toEqual({ runnable: true, version: '0.7.2' })
@@ -55,13 +71,10 @@ describe('runProcess resource bounds', () => {
     const home = temp()
     const bunDirectory = join(home, '.bun', 'bin')
     mkdirSync(bunDirectory, { recursive: true })
-    const executable = join(bunDirectory, 'omp')
-    symlinkSync(process.execPath, join(bunDirectory, 'bun'))
-    writeFileSync(executable, '#!/usr/bin/env bun\nprocess.stdout.write("17.3.4\\n")\n')
-    chmodSync(executable, 0o755)
+    const executable = writeShim(join(bunDirectory, 'omp'), bunDirectory, 'bun', 'process.stdout.write("17.3.4\\n")')
 
     const result = await runProcess(executable, ['--version'], {
-      env: { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+      env: windows ? { USERPROFILE: home, PATH: '' } : { HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
     })
 
     expect(result.code).toBe(0)
@@ -69,20 +82,22 @@ describe('runProcess resource bounds', () => {
   })
 
   it('uses a combined output budget and explicitly reports truncation with independent kill escalation', async () => {
-    const started = Date.now()
+    // Measure escalation from the first write, excluding Windows process startup.
+    const marker = join(temp(), 'started')
     const result = await runProcess(process.execPath, ['-e', `
 process.on('SIGTERM', () => {})
+require('node:fs').writeFileSync(process.argv.at(-1), String(Date.now()))
 process.stdout.write('o'.repeat(800))
 process.stderr.write('e'.repeat(800))
 setInterval(() => {}, 1000)
-`], { timeoutMs: 10_000, maxBytes: 1_024 })
+`, marker], { timeoutMs: windows ? 30_000 : 10_000, maxBytes: 1_024 })
 
     expect(result.outputExceeded).toBe(true)
     expect(result.timedOut).toBe(false)
     expect(result.stdoutBytes).toBe(800)
     expect(result.stderrBytes).toBe(800)
     expect(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr)).toBeLessThanOrEqual(1_024)
-    expect(Date.now() - started).toBeLessThan(3_000)
+    expect(Date.now() - Number(readFileSync(marker, 'utf8'))).toBeLessThan(3_000)
   })
 
   it('globally bounds normal one-shot process concurrency', async () => {
@@ -102,20 +117,24 @@ const update = (delta) => {
     state.active += delta
     state.max = Math.max(state.max, state.active)
     fs.writeFileSync(statePath, JSON.stringify(state))
+    if (state.max >= 2 && !fs.existsSync(statePath + '.overlap')) fs.writeFileSync(statePath + '.overlap', '')
   } finally { fs.rmdirSync(lockPath) }
 }
 update(1)
+// Keep the first worker alive until another has actually entered. Process
+// creation can take longer than the simulated work on Windows.
+while (!fs.existsSync(statePath + '.overlap')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
 setTimeout(() => update(-1), 250)
 `)
 
     const count = PROCESS_CONCURRENCY_LIMIT + 6
-    const results = await Promise.all(Array.from({ length: count }, () => runProcess(process.execPath, [workerPath, statePath], { timeoutMs: 5_000 })))
-    expect(results.every((result) => result.code === 0)).toBe(true)
+    const results = await Promise.all(Array.from({ length: count }, () => runProcess(process.execPath, [workerPath, statePath], { timeoutMs: windows ? 30_000 : 5_000 })))
+    expect(results.filter((result) => result.code !== 0)).toEqual([])
     const state = JSON.parse(readFileSync(statePath, 'utf8')) as { active: number; max: number }
     expect(state.active).toBe(0)
     expect(state.max).toBeGreaterThan(1)
     expect(state.max).toBeLessThanOrEqual(PROCESS_CONCURRENCY_LIMIT)
-  }, 15_000)
+  }, windows ? 90_000 : 15_000)
 
   it('closes queued admission and still terminates every active child during shutdown', async () => {
     const dir = temp()
@@ -125,7 +144,7 @@ process.on('SIGTERM', () => {})
 fs.writeFileSync(process.argv.at(-1), String(process.pid))
 setInterval(() => {}, 1000)
 `, join(dir, `active-${index}`)], { timeoutMs: 30_000 }))
-    await waitUntil(() => readdirSync(dir).filter((name) => name.startsWith('active-')).length === PROCESS_CONCURRENCY_LIMIT)
+    await waitUntil(() => readdirSync(dir).filter((name) => name.startsWith('active-')).length === PROCESS_CONCURRENCY_LIMIT, windows ? 25_000 : 5_000)
 
     const deniedMarker = join(dir, 'queued-ran')
     const queued = runProcess(process.execPath, ['-e', `require('node:fs').writeFileSync(process.argv.at(-1), 'unexpected')`, deniedMarker])
@@ -134,9 +153,13 @@ setInterval(() => {}, 1000)
     await cleanup
     const completed = await Promise.all(active)
 
-    expect(completed.every((result) => result.signal === 'SIGKILL' || result.signal === 'SIGTERM')).toBe(true)
+    for (const result of completed) {
+      expect(result.timedOut).toBe(false)
+      if (windows && result.signal === null) expect(result.code).toBe(1)
+      else expect(['SIGKILL', 'SIGTERM']).toContain(result.signal)
+    }
     expect(readdirSync(dir)).not.toContain('queued-ran')
-  }, 15_000)
+  }, windows ? 90_000 : 15_000)
 })
 
 describe('processOutcome classification', () => {
@@ -237,7 +260,8 @@ describe('killProcessTree', () => {
     })
 
     expect(result).toBe(true)
-    expect(child.signalCode).toBe('SIGKILL')
+    if (windows && child.signalCode === null) expect(child.exitCode).toBe(1)
+    else expect(child.signalCode).toBe('SIGKILL')
   }, 10_000)
 })
 
@@ -340,14 +364,14 @@ describe('OMP discovery candidates', () => {
 
   it('boundedly discovers nvm installs without evaluating shell startup files', async () => {
     const home = temp()
-    const versions = join(home, '.nvm', 'versions', 'node')
+    const versions = posix.join(home, '.nvm', 'versions', 'node')
     for (const version of ['v20.1.0', 'v22.12.0', 'v23.0.0']) {
       mkdirSync(join(versions, version), { recursive: true })
     }
     await expect(nvmHarnessExecutableCandidates(HARNESSES.omp, {}, 'linux', home)).resolves.toEqual([
-      join(versions, 'v23.0.0', 'bin', 'omp'),
-      join(versions, 'v22.12.0', 'bin', 'omp'),
-      join(versions, 'v20.1.0', 'bin', 'omp'),
+      posix.join(versions, 'v23.0.0', 'bin', 'omp'),
+      posix.join(versions, 'v22.12.0', 'bin', 'omp'),
+      posix.join(versions, 'v20.1.0', 'bin', 'omp'),
     ])
   })
 })

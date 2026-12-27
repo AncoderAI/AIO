@@ -822,6 +822,9 @@ export const Composer = memo(function Composer({
             ))}
           </div>
         ) : null}
+        {!terminalMode && canScheduleNightTasks && !images.length && !unsupportedFiles.length && isLongRunStartRequest(value) && !parseNightTaskCommand(value) ? (
+          <small className="field-help" role="status">{t('composer.longRun.sendHint')}</small>
+        ) : null}
         {attachmentError ? (
           <p className="composer-attachment-error" role="alert">
             {attachmentError}

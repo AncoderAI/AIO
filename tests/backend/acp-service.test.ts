@@ -44,12 +44,12 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
 
 const roots: string[] = []
 const services: AcpService[] = []
-function create(cwd = mkdtempSync(join(tmpdir(), 'aio-acp-')), permissionMs = 5000) {
+function create(cwd = mkdtempSync(join(tmpdir(), 'aio-acp-')), permissionMs = 5000, handshakeMs = 3000) {
   roots.push(cwd)
   const service = new AcpService(cwd, {
     permissionMs,
     cancelMs: 200,
-    handshakeMs: 3000,
+    handshakeMs,
   })
   services.push(service)
   const call = (action: string, data = {}) => service.request(action, { cwd, ...data })
@@ -72,7 +72,7 @@ function create(cwd = mkdtempSync(join(tmpdir(), 'aio-acp-')), permissionMs = 50
           found = (await list()).find((item) => item.id === id)
           return status === 'permission' && found?.permissions.length ? 'permission' : found?.status
         },
-        { timeout: 6000, interval: 25 },
+        { timeout: handshakeMs + 3000, interval: 25 },
       )
       .toBe(status)
     return found as AcpSession
@@ -116,7 +116,9 @@ it('isolates agents, ignores duplicate replies and restores only saved workspace
 })
 
 it('binds one-time grants to the session and denies unknown or expired requests', async () => {
-  const a = create()
+  // Multiple real Node processes start here. Keep permission expiry independent of startup.
+  const startup = process.platform === 'win32' ? 12_000 : 3000
+  const a = create(undefined, 5000, startup)
   const sessionId = await a.start('one')
   const other = await a.start('two')
   await a.wait(sessionId, 'ready')
@@ -130,7 +132,7 @@ it('binds one-time grants to the session and denies unknown or expired requests'
   await expect(a.call('permission', { sessionId, requestId, allow: true })).rejects.toThrow()
   await a.call('prompt', { sessionId, text: 'unknown' })
   expect((await a.wait(sessionId, 'ready')).output).toContain('cancelled')
-  const b = create(undefined, 50)
+  const b = create(undefined, 50, startup)
   const id = await b.start('timeout')
   await b.wait(id, 'ready')
   await b.call('prompt', { sessionId: id, text: 'ask' })

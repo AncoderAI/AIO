@@ -2,11 +2,15 @@ import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PluginService, beginPluginDiscoveryShutdown } from '../../electron/main/plugins'
 import { removeMcpDefinition, updateMcpSettings, updateMcpState } from '../../electron/main/plugins/mcp'
 import { ProjectService } from '../../electron/main/projects'
 import { JsonStateStore } from '../../electron/main/store'
+
+function linkDirectory(target: string, path: string) {
+  symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir')
+}
 
 const dirs: string[] = []
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
@@ -175,7 +179,7 @@ describe('PluginService discovery', () => {
     const agentDir = join(root, 'agent')
     const project = join(root, 'project')
     const alias = join(root, 'project-alias')
-    mkdirSync(agentDir); mkdirSync(project); symlinkSync(project, alias)
+    mkdirSync(agentDir); mkdirSync(project); linkDirectory(project, alias)
     let discoveries = 0
     const service = new PluginService(null, async (path) => realpathSync(path), {
       agentDir,
@@ -448,11 +452,15 @@ describe('PluginService discovery', () => {
     expect(readFileSync('electron/main/plugins/catalog.ts', 'utf8')).not.toContain('collectAncestorSkills')
   })
 
-  it('keeps user-configured discovery contained to the agent directory and home', async () => {
+  it('keeps user-configured discovery contained to the agent directory and home', async ({ onTestFinished }) => {
+    onTestFinished(() => { vi.unstubAllEnvs() })
     const root = temp()
     const agentDir = join(root, 'agent')
     const inside = join(agentDir, 'inside-prompt.md')
     const outside = join(root, 'outside-prompt.md')
+    const home = join(root, 'home')
+    mkdirSync(home)
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', home)
     mkdirSync(agentDir)
     writeFileSync(inside, '# Inside\ncontained user discovery')
     writeFileSync(outside, '# Outside\nshould not be disclosed')
@@ -471,21 +479,26 @@ describe('PluginService discovery', () => {
     const project = join(root, 'project')
     const projectAgentDir = join(project, '.omp')
     const notes = join(project, 'notes')
-    const outside = join(root, 'outside.md')
+    const external = join(root, 'external')
+    mkdirSync(external)
+    const outside = join(external, 'outside.md')
     mkdirSync(agentDir); mkdirSync(projectAgentDir, { recursive: true }); mkdirSync(notes)
     const inside = join(notes, 'inside.md')
     writeFileSync(inside, '# Inside\ncontained discovery')
     writeFileSync(outside, '# Outside\nshould not be disclosed')
-    symlinkSync(outside, join(notes, 'linked-outside.md'))
+    const alias = join(notes, 'external')
+    const linked = process.platform === 'win32' ? join(alias, 'outside.md') : join(notes, 'linked-outside.md')
+    if (process.platform === 'win32') linkDirectory(external, alias)
+    else symlinkSync(outside, linked)
     writeFileSync(join(projectAgentDir, 'settings.json'), JSON.stringify({
-      prompts: [inside, outside, join(notes, 'linked-outside.md')],
+      prompts: [inside, outside, linked],
     }))
     const service = new PluginService(null, async (path) => realpathSync(path), { agentDir })
 
     const { skills: records } = await service.list(project)
 
     expect(records).toContainEqual(expect.objectContaining({ kind: 'prompt', location: 'project', path: realpathSync(inside) }))
-    expect(records.some((record) => record.path === outside || record.path === join(notes, 'linked-outside.md'))).toBe(false)
+    expect(records.some((record) => record.path === outside || record.path === linked)).toBe(false)
   })
 })
 
@@ -499,7 +512,7 @@ describe('PluginService MCP connections', () => {
       { name: 'remote', scope: 'user', type: 'sse', url: 'https://mcp.example/sse' } as never,
       undefined,
       { harness: 'omp', agentName: 'OMP' },
-    )).rejects.toThrow(/managed outside AncoderWork/)
+    )).rejects.toThrow(/managed outside AIO/)
     expect(existsSync(settingsPath)).toBe(false)
   })
 
@@ -531,7 +544,7 @@ describe('PluginService MCP connections', () => {
       { type: 'stdio', command: 'mcp-local', url: 42 },
     ] as const) {
       await expect(service.connectMcp({ name: 'remote', scope: 'user', ...input } as never))
-        .rejects.toThrow('Network MCP servers are managed outside AncoderWork')
+        .rejects.toThrow('Network MCP servers are managed outside AIO')
       expect(existsSync(settingsPath)).toBe(false)
     }
   })
@@ -591,17 +604,17 @@ describe('PluginService MCP connections', () => {
       enabled: true,
       availability: {
         available: false,
-        detail: expect.stringContaining('managed outside AncoderWork'),
+        detail: expect.stringContaining('managed outside AIO'),
       },
     })
 
     const original = readFileSync(settingsPath, 'utf8')
     await expect(service.setMcpEnabled({ name: 'remote', scope: 'user', enabled: false }))
-      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside AncoderWork') })
+      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside AIO') })
     await expect(service.mutateCapability({ kind: 'mcp', action: 'enable', name: 'remote', scope: 'user' }))
-      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside AncoderWork') })
+      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside AIO') })
     await expect(service.mutateCapability({ kind: 'mcp', action: 'disable', name: 'remote', scope: 'user' }))
-      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside AncoderWork') })
+      .resolves.toMatchObject({ ok: false, reason: 'blocked', output: expect.stringContaining('managed outside AIO') })
     expect(readFileSync(settingsPath, 'utf8')).toBe(original)
   })
 
@@ -706,7 +719,7 @@ describe('PluginService MCP connections', () => {
     const project = join(root, 'project')
     const outside = join(root, 'outside')
     mkdirSync(project); mkdirSync(outside)
-    symlinkSync(outside, join(project, '.omp'))
+    linkDirectory(outside, join(project, '.omp'))
     const service = new PluginService(null, async (path) => resolve(path), { agentDir, harness: 'omp' })
 
     await expect(service.connectMcp({
@@ -738,7 +751,7 @@ describe('PluginService MCP connections', () => {
         expect(temporaryName).toBeTypeOf('string')
         const stagedSettings = readFileSync(join(projectAgentDir, temporaryName!), 'utf8')
         renameSync(projectAgentDir, displacedAgentDir)
-        symlinkSync(outside, projectAgentDir, 'dir')
+        linkDirectory(outside, projectAgentDir)
         // Recreate the observed random staging name so the vulnerable lexical
         // rename would overwrite settings in the substituted directory.
         writeFileSync(join(outside, temporaryName!), stagedSettings)
@@ -775,7 +788,7 @@ describe('PluginService MCP connections', () => {
       // post-read checks are required to catch the change before early return.
       if (verifyCalls === 4) {
         renameSync(projectAgentDir, displacedAgentDir)
-        symlinkSync(outside, projectAgentDir, 'dir')
+        linkDirectory(outside, projectAgentDir)
         substituted = true
       }
     }
@@ -796,7 +809,7 @@ describe('PluginService MCP connections', () => {
     writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({ mcpServers: { existing: { type: 'stdio', command: 'safe' } } }))
     const service = new PluginService(null, async (path) => resolve(path), { agentDir, harness: 'omp' })
 
-    await expect(service.connectMcp({ name: 'secret', scope: 'user', type: 'http', url: 'https://token@example.test/mcp' })).rejects.toThrow(/managed outside AncoderWork/)
+    await expect(service.connectMcp({ name: 'secret', scope: 'user', type: 'http', url: 'https://token@example.test/mcp' })).rejects.toThrow(/managed outside AIO/)
     const duplicate = await service.connectMcp({ name: 'existing', scope: 'user', type: 'stdio', command: 'other' })
     expect(duplicate.ok).toBe(false)
     expect(JSON.parse(readFileSync(join(agentDir, 'mcp.json'), 'utf8')).mcpServers.existing.command).toBe('safe')
@@ -971,7 +984,7 @@ describe('PluginService OMP parity', () => {
     expect(catalog.skills.some((item) => item.name === 'transitive-only')).toBe(false)
     expect(catalog.skills).toContainEqual(expect.objectContaining({
       name: 'docs', kind: 'mcp', location: 'user',
-      availability: { available: false, detail: expect.stringContaining('managed outside AncoderWork') },
+      availability: { available: false, detail: expect.stringContaining('managed outside AIO') },
     }))
     expect(catalog.skills).toContainEqual(expect.objectContaining({ name: 'files', kind: 'mcp', location: 'project' }))
   })
@@ -985,9 +998,9 @@ describe('PluginService OMP parity', () => {
     const service = new PluginService(null, async (path) => realpathSync(path), { agentDir, harness: 'omp' })
 
     await expect(service.connectMcp({ name: 'docs:remote', scope: 'user', type: 'http', url: 'https://docs.example/mcp', auth: 'oauth' }))
-      .rejects.toThrow(/managed outside AncoderWork/)
+      .rejects.toThrow(/managed outside AIO/)
     await expect(service.connectMcp({ name: 'stream', scope: 'user', type: 'sse', url: 'https://docs.example/sse' } as never))
-      .rejects.toThrow(/managed outside AncoderWork/)
+      .rejects.toThrow(/managed outside AIO/)
     const user = await service.connectMcp({ name: 'local', scope: 'user', type: 'stdio', command: 'mcp-local' })
     const projectResult = await service.connectMcp({ name: 'files', scope: 'project', projectPath: project, type: 'stdio', command: 'npx', args: ['-y', 'server'] })
     await expect(service.connectMcp({ name: 'invalid name', scope: 'user', type: 'stdio', command: 'npx' })).rejects.toThrow(/unsupported characters/)

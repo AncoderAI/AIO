@@ -738,50 +738,49 @@ describe('AgentWorktreeManager', () => {
     expect(await reloaded.requestDispose('missing')).toBe(false)
   }, 30_000)
 
-  it.skipIf(process.platform !== 'win32')('retries partially removed clean worktrees for every headless Agent and role', async () => {
-    const agents = ['omp', 'claude', 'codex', 'grok-build', 'pi'] as const
-    const roles = [undefined, 'bot'] as const
+  const agents = ['omp', 'claude', 'codex', 'grok-build', 'pi'] as const
+  const roles = [undefined, 'bot'] as const
+  it.skipIf(process.platform !== 'win32').each(agents.flatMap(agent => roles.map(role => ({ agent, role }))))(
+    'retries partially removed clean worktrees for $agent with role $role',
+    async ({ agent, role }) => {
+      const { root, cwd } = await repository()
+      const profile = `${agent}-${role ?? 'ordinary'}`
+      const manager = managerFor(root, profile)
+      const record = await manager.create(cwd, { kind: 'headless', agent, role })
+      const holder = spawn(process.execPath, ['-e', "process.stdout.write('ready'); setInterval(() => {}, 1000)"], {
+        cwd: record.cwd,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      })
+      try {
+        if (!holder.stdout) throw new Error('Expected child process output')
+        await once(holder.stdout, 'data')
+        expect(await manager.discardClean(cwd, record.id)).toBe(false)
+        const pending = await manager.findByProjectId(record.projectId)
+        expect(pending?.disposeRequestedAt).toBeTruthy()
+        expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout).not.toContain(record.branch)
+        await expect(stat(record.cwd)).resolves.toBeDefined()
 
-    for (const agent of agents) {
-      for (const role of roles) {
-        const { root, cwd } = await repository()
-        const profile = `${agent}-${role ?? 'ordinary'}`
-        const manager = managerFor(root, profile)
-        const record = await manager.create(cwd, { kind: 'headless', agent, role })
-        const holder = spawn(process.execPath, ['-e', "process.stdout.write('ready'); setInterval(() => {}, 1000)"], {
-          cwd: record.cwd,
-          stdio: ['ignore', 'pipe', 'ignore'],
-          windowsHide: true,
-        })
-        try {
-          if (!holder.stdout) throw new Error('Expected child process output')
-          await once(holder.stdout, 'data')
-          expect(await manager.discardClean(cwd, record.id)).toBe(false)
-          const pending = await manager.findByProjectId(record.projectId)
-          expect(pending?.disposeRequestedAt).toBeTruthy()
-          expect((await git(cwd, 'worktree', 'list', '--porcelain')).stdout).not.toContain(record.branch)
-          await expect(stat(record.cwd)).resolves.toBeDefined()
+        const stopped = once(holder, 'exit')
+        holder.kill()
+        await stopped
 
+        const reloaded = managerFor(root, profile)
+        if (!pending?.disposeRequestedAt) throw new Error('Expected a pending cleanup request')
+        expect(await reloaded.discardClean(cwd, record.id, pending.disposeRequestedAt)).toBe(true)
+        await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
+        expect((await git(cwd, 'rev-parse', record.branch)).stdout.trim()).toBe(record.baseCommit)
+        expect(await reloaded.findByProjectId(record.projectId)).toMatchObject({ released: true })
+      } finally {
+        if (holder.exitCode === null && holder.signalCode === null) {
           const stopped = once(holder, 'exit')
           holder.kill()
           await stopped
-
-          const reloaded = managerFor(root, profile)
-          if (!pending?.disposeRequestedAt) throw new Error('Expected a pending cleanup request')
-          expect(await reloaded.discardClean(cwd, record.id, pending.disposeRequestedAt)).toBe(true)
-          await expect(stat(record.cwd)).rejects.toHaveProperty('code', 'ENOENT')
-          expect((await git(cwd, 'rev-parse', record.branch)).stdout.trim()).toBe(record.baseCommit)
-          expect(await reloaded.findByProjectId(record.projectId)).toMatchObject({ released: true })
-        } finally {
-          if (holder.exitCode === null && holder.signalCode === null) {
-            const stopped = once(holder, 'exit')
-            holder.kill()
-            await stopped
-          }
         }
       }
-    }
-  }, 60_000)
+    },
+    30_000,
+  )
 
   it.skipIf(process.platform !== 'win32')('preserves an unlinked worktree directory that gains files before disposal retries', async () => {
     const { root, cwd } = await repository()

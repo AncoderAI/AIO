@@ -85,8 +85,8 @@ class WorkbenchProcess {
   }
 }
 
-async function waitForJob(service: WorkbenchProcess, id: string): Promise<{ id?: string; projectId?: string; cwd?: string; status: string; text: string; error?: string; resume?: string; botConversationId?: string }> {
-  const deadline = Date.now() + 30_000
+async function waitForJob(service: WorkbenchProcess, id: string, timeoutMs = 30_000): Promise<{ id?: string; projectId?: string; cwd?: string; status: string; text: string; error?: string; resume?: string; botConversationId?: string }> {
+  const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const job = await service.request<{ id?: string; projectId?: string; cwd?: string; status: string; text: string; error?: string; resume?: string; botConversationId?: string }>('headless:get', id)
     if (job.status !== 'running') return job
@@ -320,7 +320,8 @@ describe('named Bot tasks through a restarted workbench process', () => {
       const admitted = overlap.filter((result) => result.status === 'fulfilled')
       expect(admitted).toHaveLength(1)
       expect(overlap.find((result) => result.status === 'rejected')).toMatchObject({ reason: expect.objectContaining({ message: expect.stringMatching(/already running/) }) })
-      const result = await waitForJob(service, admitted[0].value.id)
+      // This turn runs a series of CLI processes, including a delivery to another Bot.
+      const result = await waitForJob(service, admitted[0].value.id, process.platform === 'win32' ? 90_000 : 30_000)
       expect(result).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
       const index = JSON.parse(await readFile(join(profile, 'bot-conversations-v1.json'), 'utf8'))
       expect(index.projectBots).toEqual([bot.botConversationId])
@@ -372,7 +373,7 @@ describe('named Bot tasks through a restarted workbench process', () => {
       await service.close().catch(() => undefined)
       await rm(root, { recursive: true, force: true, maxRetries: 3 })
     }
-  }, 90_000)
+  }, process.platform === 'win32' ? 180_000 : 90_000)
 
   it('validates and forwards a provider handoff through headless:start', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-bot-process-handoff-'))

@@ -95,10 +95,16 @@ describe('requireGitPath', () => {
 describe('requireExistingPath', () => {
   it('resolves symlinks to their real path', async () => {
     const dir = temp('prime-work-validation-')
-    const target = join(dir, 'target.txt')
+    const folder = join(dir, 'real')
+    mkdirSync(folder)
+    const target = join(folder, 'target.txt')
     writeFileSync(target, 'data')
-    const link = join(dir, 'link.txt')
-    symlinkSync(target, link)
+    // Windows junctions resolve through realpath without requiring symlink privileges.
+    const windows = process.platform === 'win32'
+    const alias = join(dir, windows ? 'alias' : 'link.txt')
+    if (windows) symlinkSync(folder, alias, 'junction')
+    else symlinkSync(target, alias)
+    const link = windows ? join(alias, 'target.txt') : alias
     const resolved = await requireExistingPath(link)
     expect(resolved).toBe(await requireExistingPath(target))
     expect(resolved.endsWith('target.txt')).toBe(true)
@@ -149,7 +155,7 @@ describe('isPathWithin', () => {
     const dir = temp('prime-work-validation-')
     const outside = temp('prime-work-validation-outside-')
     const link = join(dir, 'escape')
-    symlinkSync(outside, link)
+    symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir')
     expect(isPathWithin(dir, link)).toBe(true)
   })
 })

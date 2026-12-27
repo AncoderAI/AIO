@@ -421,14 +421,14 @@ describe('app keyboard shortcuts lifecycle', () => {
       await vi.waitFor(async () => {
         await act(async () => undefined)
         expect(tabs()).toHaveLength(1)
-      })
+      }, { timeout: 5000 })
       const first = tabs()[0]
       expect(first.textContent).toContain('OMP')
       expect(first.getAttribute('aria-selected')).toBe('true')
 
       await act(async () => container.querySelector<HTMLButtonElement>('.sidebar__new-session')!.click())
 
-      await vi.waitFor(() => expect(tabs()).toHaveLength(2))
+      await vi.waitFor(() => expect(tabs()).toHaveLength(2), { timeout: 5000 })
       expect(tabs()[0]).toBe(first)
       expect(tabs()[1].textContent).toContain('OMP')
       expect(tabs()[1].getAttribute('aria-selected')).toBe('true')
@@ -468,7 +468,7 @@ describe('app keyboard shortcuts lifecycle', () => {
     try {
       await act(async () => { root.render(<App />) })
       await click(toggle)
-      await vi.waitFor(() => expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).not.toBeNull())
+      await vi.waitFor(() => expect(container.querySelector('.terminal-drawer:not([hidden]) .terminal-surface')).not.toBeNull(), { timeout: 5000 })
       const surface = container.querySelector('.terminal-surface')
       await click('#workbench-files-button')
       expect(container.querySelector('#inspector-panel-files:not([hidden])')).not.toBeNull()

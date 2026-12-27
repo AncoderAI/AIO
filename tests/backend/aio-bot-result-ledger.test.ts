@@ -91,6 +91,27 @@ it.each(['start', 'continue'] as const)('cancels queued %s without interrupting 
   })
 })
 
+it('preserves a completed round when admission is revoked before the next one', async () => {
+  const { cwd, file, runners, run, resolveWorkspace } = await fixture()
+  const controller = new AbortController()
+  const service = new NamedBotTaskService(file, runners, resolveWorkspace)
+  run.mockImplementationOnce(async () => {
+    controller.abort(new Error('Authorization revoked'))
+    return { resume: 'native', text: 'one' }
+  })
+  await service.start('owner', cwd, 'project', {
+    task: 'review', agent: 'pi', prompt: '/loop 2 work', environment: {}, admissionSignal: controller.signal,
+  })
+  await service.waitForProject('project')
+  expect(run).toHaveBeenCalledOnce()
+  expect(await service.listResults('owner')).toMatchObject([{ status: 'interrupted', canContinue: true }])
+  const reopened = new NamedBotTaskService(file, runners, resolveWorkspace)
+  await reopened.continue('owner', 'review', '/resume-rounds')
+  await reopened.waitForProject('project')
+  expect(run).toHaveBeenCalledTimes(2)
+  expect(run.mock.calls[1][0]).toMatchObject({ resume: 'native', prompt: 'Round 2 of 2. Perform this iteration once.\n\nwork' })
+})
+
 it('checks admission again after workspace verification and releases capacity', async () => {
   const { cwd, file, runners, run, workspace } = await fixture()
   const controller = new AbortController()

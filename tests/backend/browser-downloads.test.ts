@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
-import { describe, expect, it, vi } from 'vitest'
+import { join, sep } from 'node:path'
 import type { DownloadItem, Event, WebContents } from 'electron'
+import { describe, expect, it, vi } from 'vitest'
 import { automaticDownloadPath, BrowserDownloadGuard } from '../../electron/main/browser-downloads'
 
 class FakeDownload extends EventEmitter {
@@ -40,8 +41,8 @@ describe('BrowserDownloadGuard', () => {
 
     expect(requested.preventDefault).not.toHaveBeenCalled()
     expect(item.saveOptions).toBeUndefined()
-    expect(item.savePath).toMatch(/^\/safe-downloads\/download-[0-9a-f-]+\.bin$/)
-    expect(automaticDownloadPath('/safe-downloads', '../../escape.txt', 'unique')).toBe('/safe-downloads/escape-unique.txt')
+    expect(item.savePath?.split(sep).join('/')).toMatch(/^\/safe-downloads\/download-[0-9a-f-]+\.bin$/)
+    expect(automaticDownloadPath('/safe-downloads', '../../escape.txt', 'unique')).toBe(join('/safe-downloads', 'escape-unique.txt'))
   })
 
   it('caps concurrent downloads and cancels every item owned by a destroyed guest', () => {
