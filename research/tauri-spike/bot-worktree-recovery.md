@@ -52,3 +52,6 @@ npm.cmd test -- tests/backend/aio-agent-worktrees.test.ts tests/backend/aio-head
 在 Windows 上使用 Node 24.15.0 分批运行上述六个套件，共 285 项通过。其中工作树管理器 52 项、命名任务工作区身份 6 项、工作台服务与前端四个套件 227 项。项目类型检查与检查脚本通过，检查脚本仍输出警告和提示。
 
 异常退出用隔离的工作台服务进程强制终止验证。文件移动和注册中断用持久化中间状态复现。断网通过模拟网络错误、发送响应丢失和重连验证。没有对用户运行中的 AIO 强制退出或关闭实际网卡。恢复能力受本地 Git 对象和有效项目授权限制。
+
+
+本次回收站续聊修复合并 2ae1a465 后，Windows 上运行 aio-agent-worktrees、aio-headless-worktree-recovery 和 headless-workspace-worktrees 三个套件。首次并行运行 132 项中 131 项通过，Windows 目录解锁清理用例在 15 秒等待窗口内未完成。保持断言和等待窗口不变，单独重跑服务恢复套件 16 项全部通过。类型检查和代码检查通过，仍有警告与提示。Tauri 安装版和便携版已核对 SHA-256。
