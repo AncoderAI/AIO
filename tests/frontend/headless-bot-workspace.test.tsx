@@ -2075,6 +2075,54 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.querySelector('footer button')?.getAttribute('aria-label')).toBe('Send')
   })
 
+  it.each([
+    [false, 'completed', 0],
+    [true, 'completed', 1],
+    [true, 'idle', 1],
+    [true, 'cancelled', 1],
+    [true, 'failed', 0],
+  ] as const)('shows the restored Bot queue hint only while a follow-up is waiting (queued=%s, status=%s)', async (queued, status, sends) => {
+    const hint = '上一次任务仍在运行，队列将在它结束后继续发送。'
+    const job: HeadlessJob = {
+      id: 'restored-job', pluginId: 'codex', projectId: 'project-a', cwd: '/repo', role: 'bot',
+      botConversationId: 'conversation-1', status: 'running', text: 'restored output',
+    }
+    const active = vi.fn(async (): Promise<HeadlessActiveTurn[]> => [{ projectId: 'project-a', state: 'running', job }])
+    let emit!: (job: HeadlessJob) => void
+    const headless = window.prime?.headless
+    if (!headless) throw new Error('Missing headless test bridge')
+    Object.assign(headless, {
+      active,
+      onEvent: (listener: typeof emit) => { emit = listener; return () => {} },
+    })
+    await act(async () => root.render(
+      <I18nProvider preference="zh-CN">
+        <HeadlessBotWorkspace projectId="project-a" cwd="/repo" choice="codex" role={job.role} botConversationId="conversation-1" />
+      </I18nProvider>,
+    ))
+    expect(container.textContent).toContain('restored output')
+    if (queued) {
+      await typeAndSend('follow-up')
+      const current = container.querySelector('.headless-bot-message:last-of-type')
+      expect(current?.querySelector('[role="status"]:last-child')?.textContent).toBe(hint)
+      expect(container.querySelector('.headless-bot-workspace__composer')?.textContent).not.toContain(hint)
+    } else {
+      expect(container.textContent).not.toContain(hint)
+    }
+    expect(run).not.toHaveBeenCalled()
+
+    active.mockResolvedValue([])
+    await act(async () => emit({
+      ...job, status, text: 'restored output finished', resume: 'resume-1',
+      error: status === 'failed' ? 'network disconnected' : undefined,
+    }))
+    expect(container.textContent).toContain('finished')
+    expect(container.textContent).not.toContain(hint)
+    expect(run).toHaveBeenCalledTimes(sends)
+    if (sends) expect(run.mock.calls[0][0]).toMatchObject({ prompt: 'follow-up', resume: 'resume-1' })
+    if (status === 'failed') expect(container.querySelector('.headless-bot-workspace__queue-paused')).not.toBeNull()
+  })
+
   it('waits for a turn left running after reopening, then sends the queued follow-up', async () => {
     vi.useFakeTimers()
     await render()

@@ -16,7 +16,7 @@ beforeEach(() => { window.localStorage.clear() })
 it.each([
   ['en', 'release/current', 'Worktree created from release/current'],
   ['zh-CN', undefined, '已从 abcdef01 创建工作树'],
-] as const)('shows the actual new Bot worktree source only after creation (%s)', async (locale, targetBranch, message) => {
+] as const)('shows the new Bot worktree source once in the conversation only after creation (%s)', async (locale, targetBranch, message) => {
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   const ref = createRef<HeadlessWorkspaceTabsHandle>()
@@ -34,7 +34,12 @@ it.each([
       id: 'tree', projectId: 'grant', cwd: '/tree', branch: 'aio/session/codex-bot-12345678',
       baseCommit: 'abcdef01'.repeat(5), targetBranch,
     }))
-    expect(container.textContent).toContain(message)
+    const statuses = container.querySelectorAll('.headless-bot-workspace__messages.scroll-area [role="status"]')
+    expect([...statuses].filter((status) => status.textContent === message)).toHaveLength(1)
+    const composer = container.querySelector('.headless-bot-workspace__composer')
+    expect(composer).not.toBeNull()
+    expect(composer?.textContent).not.toContain(message)
+    expect(container.textContent?.split(message)).toHaveLength(2)
     expect(container.textContent).not.toContain('linked-topic')
     await act(async () => root.render(<I18nProvider preference={locale}><HeadlessWorkspaceTabs key="restored"
       projectId="source" cwd="/linked" branch="linked-topic" legacy={() => null}

@@ -2164,6 +2164,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
     }}>
       <div className="headless-bot-workspace__message-content" ref={messageContentRef}>
+      {createdFrom && (!readOnly || onRecoverWorktree) ? <p className="headless-bot-workspace__hint" role="status">
+        {t('headlessBot.worktreeCreated', { source: createdFrom })}
+      </p> : null}
       {hasEarlierOutput ? <button type="button" disabled={scope?.loadingOlder} onClick={revealEarlierOutput}>
         {scope?.loadingOlder
           ? locale === 'zh-CN' ? '正在加载…' : 'Loading…'
@@ -2276,6 +2279,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
             <button type="submit" className="button button--compact" disabled={!canSend || (!isEditing.text.trim() && !editableImages?.length)}>{t('headlessBot.sendEdited')}</button>
           </footer>
         </form> : null}
+        {index === displayedMessages.length - 1 && scope?.restoredJobId && running && nextMessage
+          && !scope.queuePaused && !scope.waitingForWorktree && !readOnly ? <p className="headless-bot-workspace__hint" role="status">
+            {locale === 'zh-CN'
+              ? '上一次任务仍在运行，队列将在它结束后继续发送。'
+              : 'The previous turn is still running. Queued input will continue when it finishes.'}
+          </p> : null}
       </article>
       })}
       </div>
@@ -2325,9 +2334,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {t('headlessBot.readOnlyWorktreeHistory')}
       {scope?.error && <p className="headless-bot-workspace__error" role="alert">{scope.error}</p>}
     </div> : <form className="headless-bot-workspace__composer" onSubmit={submit}>
-      {createdFrom ? <p className="headless-bot-workspace__hint" role="status">
-        {t('headlessBot.worktreeCreated', { source: createdFrom })}
-      </p> : null}
       {scope?.recoveryWarning && <p className="headless-bot-workspace__hint" role="status">{scope.recoveryWarning}</p>}
       {onRecoverWorktree && <p className="headless-bot-workspace__hint" role="status">
         {t(recovering ? 'headlessBot.recoveringWorktree' : 'headlessBot.recoverOnSend')}
@@ -2368,11 +2374,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         {locale === 'zh-CN' ? 'Codex 额度不足，当前没有可自动接手的 CLI。' : 'Codex quota is low. No CLI is ready for automatic handoff.'}
       </p> : null}
       {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree')}</p> : null}
-      {scope?.restoredJobId ? <p className="headless-bot-workspace__hint" role="status">
-        {locale === 'zh-CN'
-          ? '上一次任务仍在运行，队列将在它结束后继续发送。'
-          : 'The previous turn is still running. Queued input will continue when it finishes.'}
-      </p> : null}
       {actionError?.key === key && actionError ? <p className="headless-bot-workspace__error" role="alert">{actionError.message}</p> : null}
       {scope?.error && scope.error !== CLAUDE_TURN_TIMEOUT_MESSAGE ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}
       {preparationError ? <p className="headless-bot-workspace__error" role="alert">{preparationError}</p> : null}
