@@ -73,7 +73,10 @@ it('browses paths, searches, paginates and displays the sync directory', async (
   })
   memory.mockResolvedValueOnce({ directory: 'D:/记忆/Beta' })
   await click('同步')
-  expect(memory).toHaveBeenLastCalledWith('beta', { action: 'sync' })
+  expect(memory.mock.calls.slice(-2)).toEqual([
+    ['beta', { action: 'sync' }],
+    ['beta', { action: 'search', query: '约定', offset: 0 }],
+  ])
   expect(document.body.textContent).toContain('D:/记忆/Beta')
 })
 
@@ -370,4 +373,109 @@ it('shows English usage guidance and recovers from a failed settings read', asyn
   expect(document.body.textContent).toContain('UTF-8 bytes give a conservative upper bound')
   expect(document.body.textContent).toContain('Automatic recall and extraction')
   expect(document.body.textContent).toContain('Turns 3 · Total 852 tokens · Last turn 120 tokens')
+})
+
+it('shows a project page with a persistent switch and preserves notes and budgets when disabled', async () => {
+  const config = { enabled: true, strategy: 'recent', managerBudget: 420, botBudget: 120 }
+  memory.mockImplementation(async (_id, data) => {
+    if (data.action === 'settings') return config
+    if (data.action === 'configure') return { ...config, enabled: data.enabled }
+    return { items: [{ path, excerpt: '项目内容', updatedAt: 123 }], hasMore: false }
+  })
+  const host = document.body.appendChild(document.createElement('div'))
+  const page = createRoot(host)
+  try {
+    await act(async () => page.render(
+      <I18nProvider preference="zh-CN"><ProjectMemoryDialog project={project} /></I18nProvider>,
+    ))
+    expect(host.querySelector('h1')?.textContent).toContain('Beta')
+    expect(host.textContent).toContain('项目内容')
+    const toggle = host.querySelector<HTMLButtonElement>('[role=switch]')!
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
+    await act(async () => toggle.click())
+    expect(memory).toHaveBeenLastCalledWith('beta', { ...config, action: 'configure', enabled: false })
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    expect(host.textContent).toContain('项目内容')
+    memory.mockRejectedValueOnce(new Error('offline'))
+    await act(async () => toggle.click())
+    expect(host.querySelector('[role=alert]')?.textContent).toContain('offline')
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    await act(async () => toggle.click())
+    expect(toggle.getAttribute('aria-checked')).toBe('true')
+  } finally {
+    await act(async () => page.unmount())
+    host.remove()
+  }
+})
+
+it('discovers deleted pages without a path and loads a single revision on expansion', async () => {
+  memory.mockImplementation(async (_id, data) => {
+    if (data.action === 'settings') return { enabled: false }
+    if (data.action === 'deleted') return { items: [{ path, updatedAt: 1 }], hasMore: false }
+    if (data.action === 'versions') return { items: [{ version: 1, updatedAt: 1, content: '' }], currentVersion: 2, hasMore: false }
+    if (data.action === 'revision') return { content: '完整历史正文' }
+    return { items: [], hasMore: false }
+  })
+  const host = document.body.appendChild(document.createElement('div'))
+  const page = createRoot(host)
+  try {
+    await act(async () => page.render(<I18nProvider preference="zh-CN"><ProjectMemoryDialog project={project} /></I18nProvider>))
+    const deleted = [...host.querySelectorAll('button')].find(button => button.textContent === '已删除')!
+    await act(async () => deleted.click())
+    await act(async () => host.querySelector<HTMLButtonElement>('.project-memory__page')!.click())
+    expect(memory).toHaveBeenLastCalledWith('beta', { action: 'versions', path, offset: 0 })
+    const details = host.querySelector('details')!
+    await act(async () => {
+      details.open = true
+      details.dispatchEvent(new Event('toggle'))
+    })
+    expect(host.textContent).toContain('完整历史正文')
+    expect(memory).toHaveBeenLastCalledWith('beta', { action: 'revision', path, version: 1 })
+  } finally {
+    await act(async () => page.unmount())
+    host.remove()
+  }
+})
+
+it('shows the warm first page during refresh and never reuses it for another project', async () => {
+  const { prewarmMemory } = await import('../../src/components/ProjectMemoryDialog')
+  function deferredPage() {
+    type Result = { items: unknown[]; hasMore: boolean }
+    let resolve!: (value: Result) => void
+    const promise = new Promise<Result>(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const initial = deferredPage()
+  const refresh = deferredPage()
+  const next = deferredPage()
+  let calls = 0
+  memory.mockImplementation((id, data) => {
+    if (data.action === 'settings') return Promise.resolve({ enabled: true })
+    if (id === 'other') return next.promise
+    return ++calls === 1 ? initial.promise : refresh.promise
+  })
+  prewarmMemory('fast')
+  prewarmMemory('fast')
+  expect(calls).toBe(1)
+  const host = document.body.appendChild(document.createElement('div'))
+  const page = createRoot(host)
+  const render = (id: string) => <I18nProvider preference="zh-CN"><ProjectMemoryDialog key={id} project={{ ...project, id }} /></I18nProvider>
+  try {
+    await act(async () => page.render(render('fast')))
+    expect(calls).toBe(1)
+    await act(async () => initial.resolve({ items: [{ path, excerpt: '快照', updatedAt: 1 }], hasMore: false }))
+    await act(async () => page.render(null))
+    await act(async () => page.render(render('fast')))
+    expect(calls).toBe(2)
+    expect(host.textContent).toContain('快照')
+    expect(host.querySelector<HTMLButtonElement>('.project-memory__page')?.matches(':disabled')).toBe(false)
+    await act(async () => page.render(render('other')))
+    expect(host.textContent).not.toContain('快照')
+    await act(async () => refresh.resolve({ items: [{ path, excerpt: '旧项目', updatedAt: 2 }], hasMore: false }))
+    expect(host.textContent).not.toContain('旧项目')
+    await act(async () => next.resolve({ items: [], hasMore: false }))
+  } finally {
+    await act(async () => page.unmount())
+    host.remove()
+  }
 })

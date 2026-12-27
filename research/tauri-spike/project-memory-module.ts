@@ -8,7 +8,7 @@ import { workerData } from 'node:worker_threads'
 import { serveMemoryWorker } from './project-memory-worker'
 
 export const apiVersion = 1
-export const version = '1.0.1'
+export const version = '1.1.0'
 export { memorySettings }
 if (workerData?.aioProjectMemory === true) serveMemoryWorker()
 
@@ -17,6 +17,9 @@ type History = () => Promise<Parameters<typeof extractProjectMemory>[2]>
 export async function manageProjectMemory(db: string, projectId: string, request: unknown) {
   if (!request || typeof request !== 'object' || Array.isArray(request)) throw new TypeError('Invalid memory request')
   const data = request as Record<string, unknown>
+  if (['list', 'search', 'read', 'versions', 'revision', 'deleted'].includes(String(data.action))) {
+    return syncMemoryFiles(db, projectId, data)
+  }
   if (data.action === 'sync') {
     if (Object.keys(data).length !== 1) throw new TypeError('Unexpected sync options')
     return syncMemoryFiles(db, projectId)

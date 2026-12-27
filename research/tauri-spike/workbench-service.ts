@@ -2727,7 +2727,10 @@ After context compaction or a restart, use task-list --json to find your existin
         backgroundReplies.add(pending)
         void pending.then(() => backgroundReplies.delete(pending), () => backgroundReplies.delete(pending))
       }
-      if (panelReads.has(request.channel)) startBackgroundRequest()
+      const memoryRead = request.channel === 'projects:memory' &&
+        ['list', 'read', 'search', 'deleted', 'versions', 'revision', 'settings'].includes(
+          String((request.args[1] as { action?: unknown } | null)?.action))
+      if (panelReads.has(request.channel) || memoryRead) startBackgroundRequest()
       else queue = queue.then(() => {
         if (context.shuttingDown) {
           emit({ id: request.id, error: 'Workbench closed before this request started' })

@@ -11,6 +11,9 @@ const fields = {
   put: ['path', 'content', 'expectedVersion'],
   delete: ['path', 'expectedVersion'],
   history: ['path', 'offset'],
+  versions: ['path', 'offset'],
+  revision: ['path', 'version'],
+  deleted: ['offset'],
   restore: ['path', 'version', 'expectedVersion'],
 }
 
@@ -139,26 +142,45 @@ export function projectMemory(dbPath: string, projectId: string, data: Record<st
   }
   const offset = Object.hasOwn(data, 'offset') ? data.offset : 0
   if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new TypeError('Invalid offset')
-  const path = action === 'search' || (action === 'list' && !Object.hasOwn(data, 'path')) ? '' : memoryPath(data.path)
+  const path = action === 'search' || action === 'deleted' || (action === 'list' && !Object.hasOwn(data, 'path')) ? '' : memoryPath(data.path)
   const query = action === 'search' ? requiredText(data.query, 'query', 512) : ''
   const content = action === 'put' ? requiredText(data.content, 'content', contentLimit) : ''
-  const version = action === 'restore' ? data.version : 1
+  const version = action === 'restore' || action === 'revision' ? data.version : 1
   const expectedVersion = data.expectedVersion
   if (expectedVersion !== undefined && (typeof expectedVersion !== 'number' ||
     !Number.isSafeInteger(expectedVersion) || expectedVersion < 0)) throw new TypeError('Invalid expectedVersion')
   if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) throw new TypeError('Invalid version')
 
   return withMemory(dbPath, db => {
-    if (action === 'history') {
+    if (action === 'deleted') {
+      const rows = db.prepare(`
+        SELECT path, updated_at AS updatedAt FROM project_memory_history h
+        WHERE project_id = ? AND content IS NULL AND version = (
+          SELECT max(version) FROM project_memory_history WHERE project_id = h.project_id AND path = h.path
+        ) ORDER BY updated_at DESC, path LIMIT ? OFFSET ?
+      `).all(projectId, pageSize + 1, offset)
+      return { items: rows.slice(0, pageSize), hasMore: rows.length > pageSize }
+    }
+    if (action === 'revision') {
+      db.exec('BEGIN')
+      const row = db.prepare('SELECT content FROM project_memory_history WHERE project_id = ? AND path = ? AND version = ?')
+        .get(projectId, path, version) ?? (version === 1 ? currentMemory(db, projectId, path) : undefined)
+      db.exec('COMMIT')
+      if (!row) throw new Error('Project memory version not found')
+      return row
+    }
+    if (action === 'history' || action === 'versions') {
       // Read history and the legacy fallback from the same snapshot.
       db.exec('BEGIN')
       const rows = db.prepare(`
-        SELECT version, updated_at AS updatedAt, content FROM project_memory_history
+        SELECT version, updated_at AS updatedAt,
+          ${action === 'versions' ? "CASE WHEN content IS NOT NULL THEN '' END" : 'content'} AS content
+        FROM project_memory_history
         WHERE project_id = ? AND path = ? ORDER BY version DESC LIMIT ? OFFSET ?
       `).all(projectId, path, pageSize + 1, offset)
       if (!rows.length && !offset) {
         const legacy = currentMemory(db, projectId, path)
-        if (legacy) rows.push({ version: 1, updatedAt: legacy.updatedAt, content: legacy.content })
+        if (legacy) rows.push({ version: 1, updatedAt: legacy.updatedAt, content: action === 'versions' ? '' : legacy.content })
       }
       const latest = db.prepare('SELECT max(version) AS v FROM project_memory_history WHERE project_id = ? AND path = ?')
         .get(projectId, path)

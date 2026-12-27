@@ -1,7 +1,8 @@
 import { predictionSession } from '@/lib/prediction'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, FocusEvent as ReactFocusEvent, ReactNode } from 'react'
-import { ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2, Wallet } from 'lucide-react'
+import { prewarmMemory, ProjectMemoryDialog } from '@/components/ProjectMemoryDialog'
+import { BookOpen, ChartColumn, GitBranch, Network, PanelLeft, Settings, Trash2, Wallet } from 'lucide-react'
 import { readSidebarHistoryState, Sidebar, writeSidebarHistoryState } from '@/components/Sidebar'
 import { WorktreeTrash } from '@/components/WorktreeTrash'
 import { SubscriptionPanel } from '@/components/SubscriptionPanel'
@@ -118,9 +119,10 @@ const HARNESS_PROVIDER_DOCS: Record<HarnessId, string> = {
   omp: 'https://github.com/can1357/oh-my-pi/blob/main/docs/providers.md',
 }
 type Translate = (key: MessageKey, values?: Record<string, string | number>) => string
-const UTILITY_VIEWS = new Set<WorkspaceView>(['gateway', 'usage', 'settings'])
+const UTILITY_VIEWS = new Set<WorkspaceView>(['gateway', 'usage', 'settings', 'memory'])
 const LOADING_VIEW_LABEL_KEYS: Partial<Record<WorkspaceView, MessageKey>> = {
   projects: 'nav.projects',
+  memory: 'nav.memory',
   activity: 'nav.activity',
   plugins: 'nav.capabilities',
   skills: 'nav.skills',
@@ -1633,6 +1635,10 @@ export default function App() {
   const page = view === 'projects' ? <ProjectsPage projects={bridge ? projectLibrary : projects} onAdd={() => void addProject()} onOpen={selectProject} onRemove={async (project) => {
     if (await removeProject(project)) setProjectLibrary((items) => items.filter((item) => item.id !== project.id))
   }} />
+    : view === 'memory' ? activeProject
+      ? <ProjectMemoryDialog key={activeProject.id} project={activeProject} />
+      : <div className="memory-page"><h1>{t('nav.memory')}</h1><p>{t('memory.choose')}</p>
+          <button className="button" type="button" onClick={() => setView('projects')}>{t('nav.projects')}</button></div>
     : view === 'activity' ? <ActivityPage />
     : view === 'plugins' && !ompReady ? <div className="page scroll-area"><div className="page-container">{cliSettings}</div></div>
     : view === 'plugins' ? <PluginsPage cliSettings={cliSettings} harness={activeHarness} skills={pluginSkills.skills} warnings={pluginSkills.warnings} loading={pluginSkills.loading} activeProjectPath={activeProject?.primaryFolder} askUserEnabled={settingsState.settings.askUserEnabled} onSetAskUserEnabled={(enabled) => settingsState.updateSettings({ askUserEnabled: enabled })} browserEnabled={settingsState.settings.browserEnabled} onSetBrowserEnabled={(enabled) => settingsState.updateSettings({ browserEnabled: enabled })} onOpenExternal={openExternal} onRefresh={pluginSkills.refresh} onInstall={installSkill} onInstallExtension={installExtension} onConnectMcp={connectMcp} onSetMcpEnabled={setMcpEnabled} onMutateCapability={mutateCapability} />
@@ -1908,6 +1914,9 @@ export default function App() {
       /> : null}
       <IconButton id="workbench-subscriptions-button" label={t('subscriptions.title')} aria-haspopup="dialog" aria-expanded={subscriptionsOpen} className={subscriptionsOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(subscriptionsOpen ? null : 'subscriptions') }}><Wallet size={17} /></IconButton>
       {dualWorkspaceEnabled && bridge?.projects.listTrashedAgentWorktrees ? <IconButton id="workbench-worktree-trash-button" label={t('worktreeTrash.title')} aria-haspopup="dialog" aria-expanded={worktreeTrashOpen} className={worktreeTrashOpen ? 'is-active' : undefined} onClick={() => { cancelHistoryOpen(); setRailPage(worktreeTrashOpen ? null : 'trash') }}><Trash2 size={17} /></IconButton> : null}
+      <IconButton id="workbench-memory-button" label={t('nav.memory')} className={activeRailView === 'memory' ? 'is-active' : ''} aria-current={activeRailView === 'memory' ? 'page' : undefined}
+        onPointerEnter={() => prewarmMemory(activeProjectId)} onFocus={() => prewarmMemory(activeProjectId)}
+        onClick={() => setView('memory')}><BookOpen size={17} /></IconButton>
       <IconButton id="workbench-usage-button" label={t('usage.title')} className={activeRailView === 'usage' ? 'is-active' : ''} aria-current={activeRailView === 'usage' ? 'page' : undefined} onClick={() => setView('usage')}><ChartColumn size={17} /></IconButton>
       <IconButton id="workbench-gateway-button" label={t('gateway.title')} className={activeRailView === 'gateway' ? 'is-active' : ''} aria-current={activeRailView === 'gateway' ? 'page' : undefined} onClick={() => setView('gateway')}><Network size={17} /></IconButton>
       <IconButton id="workbench-settings-button" label={t('nav.settings')} title={`${t('nav.settings')} (${shortcutLabel(platform, ['Primary', ','])})`} className={activeRailView === 'settings' ? 'is-active' : ''} aria-current={activeRailView === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}><Settings size={17} /></IconButton>

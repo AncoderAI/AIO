@@ -202,3 +202,21 @@ it('skips oversized lines without cutting manual text or splitting emoji', () =>
   expect(run({ action: 'read', path })).toMatchObject({ content: `${content}\n📚` })
   expect(run({ action: 'history', path })).toMatchObject({ items: [{ version: 2 }, { version: 1 }] })
 })
+
+it('pages deleted paths and only loads a full historical body on demand', () => {
+  const content = '记'.repeat(65536)
+  for (let i = 0; i < 12; i++) {
+    run({ action: 'put', path: 'auto/' + i, content })
+    run({ action: 'delete', path: 'auto/' + i })
+  }
+  const deleted = run({ action: 'deleted' })
+  expect(deleted).toMatchObject({ hasMore: true })
+  expect(JSON.stringify(deleted).length).toBeLessThan(1500)
+  expect(run({ action: 'deleted', offset: 10 })).toMatchObject({ items: [{}, {}], hasMore: false })
+  expect(run({ action: 'deleted' }, 'other')).toMatchObject({ items: [] })
+  const path = 'auto/2'
+  const versions = run({ action: 'versions', path })
+  expect(versions).toMatchObject({ items: [{ content: null }, { content: '' }] })
+  expect(run({ action: 'revision', path, version: 1 })).toMatchObject({ content })
+  expect(() => run({ action: 'revision', path, version: 1 }, 'other')).toThrow(/not found/)
+})
