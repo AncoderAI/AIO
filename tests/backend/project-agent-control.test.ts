@@ -1,0 +1,190 @@
+import { randomUUID } from 'node:crypto'
+import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { projectBotConversationId } from '../../research/tauri-spike/bot-conversation'
+import { BotControlService } from '../../research/tauri-spike/bot-control'
+import {
+  NamedBotTaskService,
+  type NamedBotTaskRun,
+  type NamedBotTaskRunner,
+  type NamedBotWorkspaceResolver,
+} from '../../research/tauri-spike/named-bot-tasks'
+
+const controls: BotControlService[] = []
+const taskServices: NamedBotTaskService[] = []
+const roots: string[] = []
+
+afterEach(async () => {
+  await Promise.all(controls.splice(0).map((control) => control.stop()))
+  await Promise.all(taskServices.splice(0).map((tasks) => tasks.close()))
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
+})
+
+async function request(environment: Record<string, string>, path: string, init: RequestInit = {}) {
+  return fetch(environment.AIO_BOT_API_URL + path, {
+    ...init,
+    headers: {
+      authorization: `Bearer ${environment.AIO_BOT_CAPABILITY}`,
+      'content-type': 'application/json',
+      ...init.headers,
+    },
+  })
+}
+
+async function fixture() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'aio-project-agent-control-')))
+  roots.push(root)
+  const workspaces = await Promise.all(['alpha', 'beta'].map(async (projectId) => {
+    const cwd = join(root, projectId)
+    await mkdir(cwd)
+    const { dev, ino, birthtimeMs } = await lstat(cwd, { bigint: true })
+    return {
+      projectId,
+      cwd,
+      identity: {
+        version: 1 as const,
+        kind: 'directory' as const,
+        realPath: cwd,
+        device: String(dev),
+        inode: String(ino),
+        birthtimeMs: Number(birthtimeMs),
+      },
+    }
+  }))
+  const identities = new Map(workspaces.map(({ projectId, cwd, identity }) => [`${projectId}\0${cwd}`, identity]))
+  const resolveWorkspace: NamedBotWorkspaceResolver = async (cwd, projectId) => {
+    const identity = identities.get(`${projectId}\0${cwd}`)
+    if (!identity) throw new Error('Fixture rejected a workspace outside its project')
+    return identity
+  }
+  const native = new Map<string, { projectId?: string; secret: string; turns: string[] }>()
+  const runs: NamedBotTaskRun[] = []
+  let projectCapability = ''
+  const runner: NamedBotTaskRunner = async (turn) => {
+    runs.push(turn)
+    expect(turn.environment.AIO_BOT_CAPABILITY).toBeTruthy()
+    expect(turn.environment.AIO_BOT_CAPABILITY).not.toBe(projectCapability)
+    const deniedProjectRoute = await request(turn.environment, '/v1/project-agents')
+    if (deniedProjectRoute.status !== 403) {
+      throw new Error(`Delegated task reached a project route: ${deniedProjectRoute.status} ${await deniedProjectRoute.text()}`)
+    }
+    const resume = turn.resume ?? `codex-native-${randomUUID()}`
+    if (!turn.resume) {
+      const secret = turn.prompt.match(/secret ([\da-f-]+)/)?.[1]
+      if (!secret) throw new Error('Fixture did not receive its private marker')
+      native.set(resume, { projectId: turn.projectId, secret, turns: [turn.prompt] })
+      turn.onResume(resume)
+      return { resume, text: 'First turn completed' }
+    }
+    const session = native.get(resume)
+    if (!session || session.projectId !== turn.projectId) throw new Error('Native session crossed a project boundary')
+    session.turns.push(turn.prompt)
+    return { resume, text: `Recalled ${session.secret}` }
+  }
+  const tasks = new NamedBotTaskService(join(root, 'named-tasks.json'), {
+    omp: runner,
+    claude: runner,
+    codex: runner,
+    pi: runner,
+    'grok-build': runner,
+  }, resolveWorkspace)
+  taskServices.push(tasks)
+  const listModels = vi.fn(async (_agent: string, _cwd: string, _projectId?: string) => [
+    { id: 'gpt-project', label: 'Project fixture' },
+  ])
+  const control = new BotControlService(undefined, {
+    directory: '',
+    createWorkspace: vi.fn(),
+    namedTasks: tasks,
+    catalog: {
+      listAgents: async () => [{ id: 'codex' as const, label: 'Codex', ready: true, defaultModel: 'gpt-project' }],
+      listModels,
+    },
+  })
+  controls.push(control)
+  const alpha = await control.prepare(workspaces[0].cwd, 'alpha', projectBotConversationId('alpha'),
+    undefined, undefined, { projectBot: true })
+  projectCapability = alpha.env.AIO_BOT_CAPABILITY
+  const beta = await control.prepare(workspaces[1].cwd, 'beta', projectBotConversationId('beta'),
+    undefined, undefined, { projectBot: true })
+  const ordinary = await control.prepare(workspaces[0].cwd, 'alpha', 'ordinary-alpha')
+  return { alpha, beta, ordinary, listModels, native, runs, workspaces }
+}
+
+describe('Project Bot Agent control', () => {
+  it('starts a project-scoped task and continues its original native session', async () => {
+    const { alpha, listModels, native, runs, workspaces } = await fixture()
+    expect(await (await request(alpha.env, '/v1/project-agents')).json()).toEqual({
+      agents: [{ id: 'codex', label: 'Codex', ready: true, defaultModel: 'gpt-project' }],
+    })
+    expect(await (await request(alpha.env, '/v1/project-agents/codex/models')).json()).toEqual({
+      models: [{ id: 'gpt-project', label: 'Project fixture' }],
+    })
+    expect(listModels).toHaveBeenCalledExactlyOnceWith('codex', workspaces[0].cwd, 'alpha')
+
+    const secret = randomUUID()
+    const started = await request(alpha.env, '/v1/project-task-plans', {
+      method: 'POST',
+      body: JSON.stringify({ tasks: [{ task: 'inspect', agent: 'codex', prompt: `Remember secret ${secret}` }] }),
+    })
+    expect(started.status).toBe(202)
+    expect(await started.json()).toMatchObject({
+      status: 'started',
+      tasks: [{ task: 'inspect', projectId: 'alpha', generation: 1, model: 'gpt-project' }],
+    })
+    const first = await request(alpha.env, '/v1/project-tasks/inspect?generation=1&waitMs=10000')
+    expect(first.status).toBe(200)
+    expect(await first.json()).toMatchObject({ task: 'inspect', status: 'idle', generation: 1, lastResult: 'First turn completed' })
+
+    const continued = await request(alpha.env, '/v1/project-tasks/inspect/input', {
+      method: 'POST',
+      body: JSON.stringify({ prompt: 'Recall the private marker', requestId: 'pb02-follow-up' }),
+    })
+    expect(continued.status).toBe(202)
+    expect(await continued.json()).toMatchObject({ task: 'inspect', generation: 2, projectId: 'alpha' })
+    const second = await request(alpha.env, '/v1/project-tasks/inspect?generation=2&waitMs=10000')
+    expect(second.status).toBe(200)
+    expect(await second.json()).toMatchObject({ status: 'idle', generation: 2, lastResult: `Recalled ${secret}` })
+
+    expect(runs).toHaveLength(2)
+    expect(runs[0]).toMatchObject({ projectId: 'alpha', cwd: workspaces[0].cwd, resume: undefined })
+    expect(runs[1]).toMatchObject({ projectId: 'alpha', resume: expect.stringMatching(/^codex-native-/) })
+    expect(runs[1].resume).toBe(runs[0].resume ?? [...native.keys()][0])
+    expect(native.get(runs[1].resume!)).toMatchObject({ projectId: 'alpha', secret, turns: [
+      `Remember secret ${secret}`, 'Recall the private marker',
+    ] })
+  })
+
+  it('keeps project routes separate from ordinary task routes and other projects', async () => {
+    const { alpha, beta, ordinary, runs, workspaces } = await fixture()
+    expect((await request(alpha.env, '/v1/tasks')).status).toBe(403)
+    expect((await request(alpha.env, '/v1/queues/forged')).status).toBe(403)
+    expect((await request(ordinary.env, '/v1/project-agents')).status).toBe(403)
+    expect((await request(ordinary.env, '/v1/project-task-plans', {
+      method: 'POST', body: JSON.stringify({ tasks: [] }),
+    })).status).toBe(403)
+    expect((await request(alpha.env, '/v1/project-agents/codex/models?cwd=forged')).status).toBe(400)
+    expect((await request(alpha.env, '/v1/project-task-plans', {
+      method: 'POST',
+      body: JSON.stringify({ tasks: [{
+        task: 'forged', agent: 'codex', prompt: 'Must not start',
+        cwd: workspaces[1].cwd, projectId: 'beta', resume: 'foreign-native-session',
+      }] }),
+    })).status).toBe(400)
+    expect(runs).toHaveLength(0)
+
+    const started = await request(alpha.env, '/v1/project-task-plans', {
+      method: 'POST',
+      body: JSON.stringify({ tasks: [{ task: 'private', agent: 'codex', prompt: `Remember secret ${randomUUID()}` }] }),
+    })
+    expect(started.status).toBe(202)
+    expect((await request(beta.env, '/v1/project-tasks/private')).status).toBe(404)
+    expect(await (await request(beta.env, '/v1/project-tasks')).json()).toEqual({ tasks: [] })
+    expect(await (await request(ordinary.env, '/v1/tasks')).json()).toEqual({ tasks: [] })
+    await request(alpha.env, '/v1/project-tasks/private?generation=1&waitMs=10000')
+    expect(runs).toHaveLength(1)
+  })
+})

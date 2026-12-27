@@ -12,7 +12,7 @@ import type { HeadlessService } from './headless-service'
 import type { NamedBotTaskService } from './named-bot-tasks'
 import { authorizedCwd, authorizeProjectBot } from './project-access'
 import type { ProjectActivity } from './project-activity'
-import type { ProjectBotCommand, projectBotQuery } from './project-bot-commands'
+import type { ProjectBotCommand, projectBotQuery } from './project-bot/commands'
 import type { ProjectBotTerminalView } from './project-bot-terminal-view'
 
 interface ProjectGrant {

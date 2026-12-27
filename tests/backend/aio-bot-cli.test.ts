@@ -104,6 +104,47 @@ describe('AIO Bot CLI', () => {
     expect(() => parseBotCliArgs(['agent-models', 'shell'])).toThrow(/supported agent/)
   })
 
+  it('routes the six Project Bot Agent commands only through project-scoped APIs', async () => {
+    const agents = { agents: [{ id: 'codex', ready: true }] }
+    const models = { models: [{ id: 'gpt-5.6-sol' }] }
+    const task = { task: 'inspect', agent: 'codex', prompt: 'Inspect the project' }
+    const plan = { id: 'project-plan-1', status: 'started', tasks: [{ task: 'inspect', generation: 1, status: 'running' }] }
+    const tasks = { tasks: [{ task: 'inspect', agent: 'codex' }] }
+    const running = { task: 'inspect', generation: 1, status: 'running' }
+    const firstResult = { task: 'inspect', generation: 1, status: 'idle', lastResult: 'inspected' }
+    const continued = { task: 'inspect', generation: 2, status: 'running' }
+    const secondResult = { task: 'inspect', generation: 2, status: 'idle', lastResult: 'verified' }
+    await withJsonSequence([
+      agents, models, plan, tasks, running, firstResult, continued, secondResult,
+    ], async (baseUrl, calls) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'project-fixture' }
+      await expect(runBotCli(['project-agent-list', '--json'], env)).resolves.toBe(JSON.stringify(agents))
+      await expect(runBotCli(['project-agent-models', 'codex', '--json'], env)).resolves.toBe(JSON.stringify(models))
+      await expect(runBotCli(['project-task-plan', '--stdin', '--json'], env,
+        Readable.from([JSON.stringify({ tasks: [task] })]))).resolves.toBe(JSON.stringify(plan))
+      await expect(runBotCli(['project-task-list', '--json'], env)).resolves.toBe(JSON.stringify(tasks))
+      await expect(runBotCli(['project-task-wait', 'inspect', '--json'], env)).resolves.toBe(JSON.stringify(firstResult))
+      await expect(runBotCli(['project-task-continue', 'inspect', 'Verify', '--request-id', 'turn-2', '--json'], env))
+        .resolves.toBe(JSON.stringify(secondResult))
+
+      expect(calls).toEqual([
+        { url: '/v1/project-agents', method: 'GET' },
+        { url: '/v1/project-agents/codex/models', method: 'GET' },
+        { url: '/v1/project-task-plans', method: 'POST', body: { tasks: [task] } },
+        { url: '/v1/project-tasks', method: 'GET' },
+        { url: '/v1/project-tasks/inspect', method: 'GET' },
+        { url: '/v1/project-tasks/inspect?generation=1&waitMs=0', method: 'GET' },
+        { url: '/v1/project-tasks/inspect/input', method: 'POST', body: { prompt: 'Verify', requestId: 'turn-2' } },
+        { url: '/v1/project-tasks/inspect?generation=2&waitMs=0', method: 'GET' },
+      ])
+      expect(calls.every(({ url }) => !/^\/v1\/(agents|task-plans|tasks)(?:\/|$)/.test(url))).toBe(true)
+    })
+    await expect(runBotCli(['project-task-plan', '--stdin'], {
+      AIO_BOT_API_URL: 'http://127.0.0.1:1', AIO_BOT_CAPABILITY: 'project-fixture',
+    }, Readable.from([JSON.stringify({ tasks: [task], projectId: 'foreign' })])))
+      .rejects.toThrow(/only accepts a tasks array/)
+  })
+
   it('submits a named dispatch plan once and returns the started task', async () => {
     const task = { task: 'inspect', agent: 'pi', prompt: 'Inspect the project' }
     const started = { id: 'plan-1', status: 'started', tasks: [{ task: 'inspect', agent: 'pi', generation: 1, status: 'running' }] }

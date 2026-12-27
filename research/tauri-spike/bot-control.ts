@@ -8,7 +8,8 @@ import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
 import { dispatchFeatures, isContinuationId, NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 import type { CapacityLease } from './adaptive-capacity'
-import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
+import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot/commands'
+import { projectAgentPath, projectTaskOwner, validateProjectTaskBody } from './project-bot/agent-access'
 import { defaultBotModel } from './bot-model'
 import { WorkflowEngine, type WorkflowProvision } from './workflow-engine'
 import type { WorkflowResumeInput, WorkflowRun, WorkflowStartInput } from '../../src/types/workflow'
@@ -399,7 +400,7 @@ export class BotControlService {
     const id = randomUUID()
     const inputsOnly = options?.inputsOnly === true
     const session: BotSession = {
-      id, ownerId: ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
+      id, ownerId: options?.projectBot && projectId ? projectTaskOwner(projectId, cwd, ownerId ?? id) : ownerId ?? id, token: randomBytes(32).toString('hex'), cwd, projectId,
       workers: new Set(), events: [], waiters: new Set(), closed: new AbortController(), eventReaderActive: false,
       ...(inputHandled ? { inputs: { offered: new Map(), decided: new Map(), waiters: new Set(), onHandled: inputHandled } } : {}),
       onDispatchSummary,
@@ -989,16 +990,21 @@ export class BotControlService {
         return json(response, 200, await waitInScope(session, response,
           () => readProject(scope, projectCommand, projectBotQuery(projectCommand, url.searchParams))))
       }
-      if (authorization.inputsOnly || authorization.projectBot) {
+      const agentPath = projectAgentPath(url, request.method)
+      if (agentPath && (!authorization.projectBot || !session.projectId)) {
+        return json(response, 403, { error: 'Project tasks require a Project Bot token' })
+      }
+      if (authorization.inputsOnly || (authorization.projectBot && !agentPath)) {
         const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
           || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
         if (!allowed) return json(response, 403, { error: authorization.projectBot
-          ? 'Project Bot token can only query its project, manage project memory, send tasks to existing project Bots and manage its own follow-up inputs'
+          ? 'Project Bot token can only query its project, dispatch project Agent tasks, manage project memory, send tasks to existing project Bots and manage its own follow-up inputs'
           : 'This token can only manage follow-up inputs' })
       }
-      const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(url.pathname)
-      const planRoute = url.pathname === '/v1/task-plans'
-      const modelsRoute = /^\/v1\/agents\/([a-z-]+)\/models$/.exec(url.pathname)
+      const taskPath = agentPath ?? url.pathname
+      const taskRoute = /^\/v1\/tasks(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/(input))?)?$/.exec(taskPath)
+      const planRoute = taskPath === '/v1/task-plans'
+      const modelsRoute = /^\/v1\/agents\/([a-z-]+)\/models$/.exec(taskPath)
       const workflowRoute = /^\/v1\/workflows(?:\/([\da-f-]{36})\/resume)?$/i.exec(url.pathname)
       this.checkPairing(session.pairing)
       if (session.pairing && !authorization.delegatedNamedTasks) {
@@ -1016,7 +1022,7 @@ export class BotControlService {
       if (authorization.delegatedNamedTasks && !taskRoute && !planRoute && !modelsRoute && url.pathname !== '/v1/agents') {
         return json(response, 403, { error: 'Delegated token can only manage named child tasks' })
       }
-      if (catalog && request.method === 'GET' && url.pathname === '/v1/agents') {
+      if (catalog && request.method === 'GET' && taskPath === '/v1/agents') {
         return json(response, 200, { agents: await catalog.listAgents() })
       }
       if (catalog && request.method === 'GET' && modelsRoute) {
@@ -1025,7 +1031,9 @@ export class BotControlService {
         return json(response, 200, { models: await catalog.listModels(agent, session.cwd, session.projectId) })
       }
       if (catalog && planRoute && request.method === 'POST') {
-        const { tasks } = await body(request)
+        const plan = await body(request)
+        if (agentPath) validateProjectTaskBody(plan, 'plan')
+        const { tasks } = plan
         if (!Array.isArray(tasks) || tasks.length > 16) throw new TypeError('Invalid dispatch plan')
         return json(response, 202, await this.dispatchTasks(session, tasks.map(dispatchTask)))
       }
@@ -1119,6 +1127,7 @@ export class BotControlService {
         }
         if (request.method === 'POST' && taskRoute[1] && taskRoute[2] === 'input') {
           const data = await body(request)
+          if (agentPath) validateProjectTaskBody(data, 'input')
           session.closed.signal.throwIfAborted()
           const prompt = data.prompt
           if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')

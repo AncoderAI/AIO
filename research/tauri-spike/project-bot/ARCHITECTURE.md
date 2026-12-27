@@ -1,12 +1,12 @@
 ﻿# 项目 Bot 模块架构
 
-当前基线为 PB01。修改前同时阅读[功能说明](FEATURES.md)，核对本次涉及的源码入口。此处记录实际结构与决策，任务排期见[实施计划](../../../docs/plans/project-bot-plan.md)。
+当前基线为 PB02。修改前同时阅读[功能说明](FEATURES.md)，核对本次涉及的源码入口。此处记录实际结构与决策，任务排期见[实施计划](../../../docs/plans/project-bot-plan.md)。
 
 ## 当前调用链
 
 1. 渲染端 src/lib/project-bot.ts 的 isProjectBot 同时检查角色和项目会话标识。此判断用于显示，授权由宿主完成。
 2. 上级目录 workbench-service.ts 装配项目上下文，使用 PROJECT_BOT_SYSTEM_PROMPT 提供按需查询和派发说明。普通 Bot 的 BOT_SYSTEM_PROMPT 才直接包含 AIO_BOT_SKILL_TEXT。prepare-workbench.mjs 从 assets/aio-skills/aio-bot/SKILL.md 读取该文本。只改普通 Bot 的 Skill 不能保证项目 Bot 收到新指令。
-3. bot-cli.ts 解析命令，bot-control.ts 依据令牌和会话绑定限制可用操作。project-bot-commands.ts 校验查询参数。project-bot-service.ts 解析项目范围，projectBotTarget 复核目标身份、原生恢复点、工作目录和工作树归属。project-bot-terminal-view.ts 处理终端视图。
+3. bot-cli.ts 解析命令，bot-control.ts 依据令牌和会话绑定限制可用操作。本目录 commands.ts 校验查询参数，上级 project-bot-commands.ts 兼容旧导入。project-bot-service.ts 解析项目范围，projectBotTarget 复核目标身份、原生恢复点、工作目录和工作树归属。project-bot-terminal-view.ts 处理终端视图。
 4. 发送成功返回 job 标识，项目 Bot 据此读取运行状态与输出。工作树和执行器仍由现有服务持有。未确认投递时先查原记录，不重复启动。
 
 ## 后续改动如何落位
@@ -19,7 +19,7 @@
 | 验证身份、创建或停止运行、限制资源、持久化回执 | 现有宿主服务与本目录内必要的项目逻辑 | 绕过提示直接调用仍能拒绝越权、重复和过期请求 |
 | 总览、审批定位、交互反馈 | React 和既有 Tauri 桥接 | 切换项目无串用，回到原会话可继续 |
 
-新增宿主代码前说明现有工具缺少哪项能力。PB02 的缺口是项目令牌无法直接使用普通命名任务入口。保留隔离，复用执行器，避免复制队列。迁移遵循[模块边界](README.md)。
+新增宿主代码前说明现有工具缺少哪项能力。普通命名任务入口仍拒绝项目令牌。迁移遵循[模块边界](README.md)。
 
 ## 迭代记录
 
@@ -36,3 +36,11 @@ Skill 直接调用宿主已授权的命令，主对话与可选 GUI 共用相同
 在本目录 skills 下按职责提供简短 Skill。按用户目标选择相关指令，复用宿主现有的能力发现和调用路径，避免全量注入与新增分发框架。PB13 只使用被选 Agent 的原生自动化。PB11、PB19、PB21 由 Skill 协调，权限与硬限制仍由可信执行端落实。缺少接口时明确能力缺口，不模拟成功。
 
 本次新增 12 份 Skill 源文件，已校验格式。尚未接入项目提示或验证打包加载，现有权限保持不变。
+
+## PB02 受限 Agent 调用
+
+prepare-workbench.mjs 将 skills/project-agent/SKILL.md 编入项目提示。bot-cli.ts 使用项目路径，bot-control.ts 验证令牌，agent-access.ts 仅映射目录、模型、计划、列表、读取与等待、续问对应的方法和路径，并检查查询参数和请求字段。工作目录、项目和恢复点均由宿主提供。
+
+项目任务所有者使用独立前缀和项目、工作目录、协调会话的组合摘要。控制服务和工作台结果读取共用 projectTaskOwner。复用现有派发准入、NamedBotTaskService 存储、工作区校验和原生恢复点。子任务只获独立委派令牌。普通 Bot、队列、项目会话和终端视图的权限保持不变。
+
+验证覆盖旧导出引用一致、esbuild 依赖图无回环、真实 HTTP 与命名任务服务、重启后 CLI 续问、随包服务就绪与项目读取。使用模拟 Codex 进程验证原线程，未调用外部模型。

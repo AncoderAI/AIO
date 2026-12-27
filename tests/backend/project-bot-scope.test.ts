@@ -1,3 +1,5 @@
+import * as currentCommands from '../../research/tauri-spike/project-bot/commands'
+import * as legacyCommands from '../../research/tauri-spike/project-bot-commands'
 import { lstat, mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -181,4 +183,12 @@ describe('Project Bot scope', () => {
     await query('project-sessions')
     expect(await ownsTranscript(deps.listSessions.mock.calls[1][0], tree.cwd, 'codex', 'mine')).toBe(false)
   })
+})
+
+it('keeps the Project Bot command compatibility entry on the same implementation', () => {
+  expect(Object.keys(legacyCommands).sort()).toEqual(Object.keys(currentCommands).sort())
+  expect(legacyCommands.projectBotQuery).toBe(currentCommands.projectBotQuery)
+  expect(legacyCommands.isProjectBotCommand).toBe(currentCommands.isProjectBotCommand)
+  expect(legacyCommands.isProjectSessionId).toBe(currentCommands.isProjectSessionId)
+  expect(legacyCommands.PROJECT_BOT_COMMANDS).toBe(currentCommands.PROJECT_BOT_COMMANDS)
 })

@@ -119,7 +119,10 @@ async function buildSidecars(directory: string): Promise<{ service: string }> {
     platform: 'node',
     target: 'node24',
     format: 'cjs',
-    define: { AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.') },
+    define: {
+      AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.'),
+      AIO_PROJECT_AGENT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-agent/SKILL.md'), 'utf8')),
+    },
     logLevel: 'silent',
   })
   return { service: join(output, 'workbench-service.cjs') }
@@ -209,7 +212,8 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       text = await runCli(['task-continue', 'interrupted-child', 'recall-secret', '--json'])
     } else if (prompt.includes('QUERY PROJECT BOT') && resumed) {
       const memory = JSON.parse(await runCli(['project-memory', 'read', '--path', 'decisions/build', '--json']))
-      text = JSON.stringify({ memory, recalled: prompt.includes('长期约定-123') })
+      const followUp = await runCli(['project-task-continue', 'inspect', 'recall-secret', '--json'])
+      text = JSON.stringify({ followUp: JSON.parse(followUp), memory, recalled: prompt.includes('长期约定-123') })
     } else if (prompt.includes('QUERY PROJECT BOT')) {
       const commands = [
         ['project-status'],
@@ -230,7 +234,11 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       const page = ['--path', 'decisions/build', '--json']
       if (!resumed) await runCli(['project-memory', 'put', ...page, '--stdin'], '长期约定-123')
       const memory = JSON.parse(await runCli(['project-memory', 'read', ...page]))
-      text = JSON.stringify({ reports, restricted, denied, sent: JSON.parse(sent), memory, recalled: prompt.includes('长期约定-123') })
+      await runCli(['project-task-plan', '--stdin', '--json'], JSON.stringify({
+        tasks: [{ task: 'inspect', agent: 'codex', prompt: 'remember-secret' }],
+      }))
+      const child = JSON.parse(await runCli(['project-task-wait', 'inspect', '--json']))
+      text = JSON.stringify({ child, hasSkill: prompt.includes('project-task-plan'), reports, restricted, denied, sent: JSON.parse(sent), memory, recalled: prompt.includes('长期约定-123') })
     } else if (prompt.includes('PROJECT DELIVERY')) {
       text = resumed ? 'ORIGINAL BOT RECEIVED' : 'WRONG SESSION'
     } else if (prompt.includes('CHECK SHARED MEMORY')) {
@@ -329,6 +337,8 @@ describe('named Bot tasks through a restarted workbench process', () => {
         memory: { content: '长期约定-123' },
         recalled: false,
         restricted: true,
+        hasSkill: true,
+        child: { generation: 1, lastResult: 'CHILD_CREATED:child-thread' },
         reports: [
           { projectId: owner.id },
           { nextOffset: 1, rows: [expect.objectContaining({ kind: 'job' })] },
@@ -353,7 +363,10 @@ describe('named Bot tasks through a restarted workbench process', () => {
       const resumed = await service.request<{ id: string }>('headless:start', { ...bot, resume: result.resume })
       const afterRestart = await waitForJob(service, resumed.id)
       expect(afterRestart).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
-      expect(JSON.parse(afterRestart.text)).toMatchObject({ memory: { content: '长期约定-123' }, recalled: true })
+      expect(JSON.parse(afterRestart.text)).toMatchObject({
+        followUp: { generation: 2, lastResult: 'CHILD_RESUMED:child-thread' },
+        memory: { content: '长期约定-123' }, recalled: true,
+      })
       const memory = (action: string, fields = {}) => service.request('projects:memory', owner.id, {
         action, path: 'decisions/build', ...fields,
       })
