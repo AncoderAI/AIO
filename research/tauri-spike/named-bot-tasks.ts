@@ -32,6 +32,16 @@ export interface NamedBotTaskSummary {
   updatedAt: string
   lastResult?: string
   error?: string
+  closed?: true
+  lastAction?: NamedBotTaskAction
+}
+
+export interface NamedBotTaskAction {
+  action: 'stop' | 'close' | 'restore' | 'reorder'
+  actor: string
+  at: string
+  result: 'applied' | 'already-settled' | 'already-closed' | 'pending'
+  reason?: string
 }
 
 interface StoredNamedBotTask extends NamedBotTaskSummary {
@@ -227,6 +237,15 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
   if (!Array.isArray(previous) || !previous.every(isStoredOutcome)
     || new Set(previous.map((entry) => entry.generation)).size !== previous.length
     || previous.some((entry) => typeof value.generation !== 'number' || entry.generation >= value.generation)) return undefined
+  const action = value.lastAction
+  if ((value.closed !== undefined && value.closed !== true)
+    || (action !== undefined && (!isRecord(action)
+    || (action.action !== 'stop' && action.action !== 'close' && action.action !== 'restore' && action.action !== 'reorder')
+    || typeof action.actor !== 'string' || !action.actor
+    || typeof action.at !== 'string' || !Number.isFinite(Date.parse(action.at))
+    || (action.result !== 'applied' && action.result !== 'already-settled'
+      && action.result !== 'already-closed' && action.result !== 'pending')
+    || (action.reason !== undefined && typeof action.reason !== 'string')))) return undefined
   return {
     ownerId: value.ownerId, task: value.task, agent: value.agent, cwd: value.cwd,
     projectId: value.projectId, model: value.model, resume: value.resume,
@@ -244,6 +263,8 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
     phase: value.phase === 'admitted' || value.phase === 'dispatched' || value.phase === 'round-completed' ? value.phase : undefined,
     interrupted: value.status === 'running' || value.interrupted === true || value.error === 'AIO stopped while this task was running',
     continuationBlocked: value.continuationBlocked === true,
+    closed: value.closed === true ? true : undefined,
+    lastAction: action as NamedBotTaskAction | undefined,
   }
 }
 
@@ -451,6 +472,75 @@ export class NamedBotTaskService {
     })
     signal?.throwIfAborted()
     if (task.generation !== generation) throw new NamedBotTaskConflict('Named Bot task changed while waiting for this turn')
+    return summary(task)
+  }
+
+  async stop(ownerId: string, taskName: string, generation: number, waitMs = 5_000, reason?: string): Promise<NamedBotTaskSummary> {
+    await this.load()
+    this.validateLifecycleInput(generation, waitMs, reason)
+    const task = this.lifecycleTask(ownerId, taskName, generation)
+    const wasRunning = task.status === 'running' || this.active.has(this.key(ownerId, taskName))
+    this.active.get(this.key(ownerId, taskName))?.abort()
+    if (wasRunning && task.status === 'running') await this.wait(ownerId, taskName, generation, waitMs)
+    task.lastAction = this.action(ownerId, 'stop', reason, task.status === 'running' ? 'pending'
+      : wasRunning ? 'applied' : 'already-settled')
+    task.updatedAt = new Date().toISOString()
+    await this.persist()
+    return summary(task)
+  }
+
+  async closeTask(ownerId: string, taskName: string, generation: number, waitMs = 5_000, reason?: string): Promise<NamedBotTaskSummary> {
+    await this.load()
+    this.validateLifecycleInput(generation, waitMs, reason)
+    const task = this.lifecycleTask(ownerId, taskName, generation)
+    const wasClosed = task.closed === true
+    this.active.get(this.key(ownerId, taskName))?.abort()
+    if (task.status === 'running') await this.wait(ownerId, taskName, generation, waitMs)
+    const pending = task.status === 'running'
+    if (!pending) task.closed = true
+    task.lastAction = this.action(ownerId, 'close', reason, pending ? 'pending' : wasClosed ? 'already-closed' : 'applied')
+    task.updatedAt = new Date().toISOString()
+    await this.persist()
+    return summary(task)
+  }
+
+  async restoreTask(ownerId: string, taskName: string, generation: number, reason?: string): Promise<NamedBotTaskSummary> {
+    await this.load()
+    this.validateLifecycleInput(generation, 0, reason)
+    const task = this.lifecycleTask(ownerId, taskName, generation)
+    if (task.status === 'running') throw new NamedBotTaskConflict('A running named Bot task cannot be restored')
+    delete task.closed
+    task.lastAction = this.action(ownerId, 'restore', reason, 'applied')
+    task.updatedAt = new Date().toISOString()
+    await this.persist()
+    return summary(task)
+  }
+
+  async reorder(ownerId: string, taskName: string, generation: number, position: number, reason?: string): Promise<NamedBotTaskSummary> {
+    await this.load()
+    this.validateLifecycleInput(generation, 0, reason)
+    const task = this.lifecycleTask(ownerId, taskName, generation)
+    const owned = this.state.tasks.filter((candidate) => candidate.ownerId === ownerId)
+    if (!Number.isSafeInteger(position) || position < 1 || position > owned.length) {
+      throw new TypeError('Named Bot task position is invalid')
+    }
+    const desired = owned.filter((candidate) => candidate !== task)
+    desired.splice(position - 1, 0, task)
+    const original = [...this.state.tasks]
+    const saved = { lastAction: task.lastAction, updatedAt: task.updatedAt }
+    let ownedIndex = 0
+    this.state.tasks = this.state.tasks.map((candidate) => candidate.ownerId === ownerId
+      ? desired[ownedIndex++] ?? candidate
+      : candidate)
+    task.lastAction = this.action(ownerId, 'reorder', reason, 'applied')
+    task.updatedAt = new Date().toISOString()
+    try { await this.persist() }
+    catch (error) {
+      this.state.tasks = original
+      task.lastAction = saved.lastAction
+      task.updatedAt = saved.updatedAt
+      throw error
+    }
     return summary(task)
   }
 
@@ -738,12 +828,35 @@ export class NamedBotTaskService {
   }
 
   private assertAvailable(task: StoredNamedBotTask, ownerId: string, taskName: string): void {
+    if (task.closed) throw new NamedBotTaskConflict('This named Bot task is closed')
     if (task.status === 'running' || this.active.has(this.key(ownerId, taskName))) {
       throw new NamedBotTaskConflict('A turn is already running for this named Bot task')
     }
   }
 
   private key(ownerId: string, task: string): string { return `${ownerId}\0${task}` }
+
+  private lifecycleTask(ownerId: string, taskName: string, generation: number): StoredNamedBotTask {
+    const task = this.find(ownerId, taskName)
+    if (!task) throw new Error('Named Bot task was not found')
+    if (task.generation !== generation) throw new NamedBotTaskConflict('Named Bot task generation is stale')
+    return task
+  }
+
+  private validateLifecycleInput(generation: number, waitMs: number, reason?: string): void {
+    if (!Number.isSafeInteger(generation) || generation < 1) throw new TypeError('Named Bot task generation is invalid')
+    if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) throw new TypeError('Named Bot task wait is invalid')
+    if (reason !== undefined && (!reason.trim() || reason.length > 512)) throw new TypeError('Named Bot task action reason is invalid')
+  }
+
+  private action(
+    actor: string,
+    action: NamedBotTaskAction['action'],
+    reason: string | undefined,
+    result: NamedBotTaskAction['result'],
+  ): NamedBotTaskAction {
+    return { action, actor, at: new Date().toISOString(), result, ...(reason ? { reason } : {}) }
+  }
 
   private validateOwner(ownerId: string, cwd: string): void {
     if (!ownerId) throw new TypeError('Bot conversation id must not be empty')

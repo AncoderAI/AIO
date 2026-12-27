@@ -1,6 +1,6 @@
 ﻿# 项目 Bot 模块架构
 
-当前基线为 PB02。修改前同时阅读[功能说明](FEATURES.md)，核对本次涉及的源码入口。此处记录实际结构与决策，任务排期见[实施计划](../../../docs/plans/project-bot-plan.md)。
+当前基线为 PB03。修改前同时阅读[功能说明](FEATURES.md)，核对本次涉及的源码入口。此处记录实际结构与决策，任务排期见[实施计划](../../../docs/plans/project-bot-plan.md)。
 
 ## 当前调用链
 
@@ -44,3 +44,11 @@ prepare-workbench.mjs 将 skills/project-agent/SKILL.md 编入项目提示。bot
 项目任务所有者使用独立前缀和项目、工作目录、协调会话的组合摘要。控制服务和工作台结果读取共用 projectTaskOwner。复用现有派发准入、NamedBotTaskService 存储、工作区校验和原生恢复点。子任务只获独立委派令牌。普通 Bot、队列、项目会话和终端视图的权限保持不变。
 
 验证覆盖旧导出引用一致、esbuild 依赖图无回环、真实 HTTP 与命名任务服务、重启后 CLI 续问、随包服务就绪与项目读取。使用模拟 Codex 进程验证原线程，未调用外部模型。
+
+## PB03 执行者管理
+
+原有工具只支持派发和续问，无法按代次停止或保留关闭状态。沿用 project-agent Skill 说明分工和消歧，bot-control.ts 验证项目令牌并传入项目、目录及协调者。management.ts 限制请求字段，创建前核对插件和模型。普通 Bot 与委派令牌不获得管理权。
+
+lifecycle.ts 通过工作台装配的 headless:start 创建普通 Bot，沿用宿主准入与原生会话索引。project-bot-lifecycle-v1.json 保存项目内管理信息，运行状态来自宿主。停止只针对匹配的活动 job，等待确认期间显示处理中。命名 Agent 复用 NamedBotTaskService 的任务记录、代次和取消信号。调序调整各自列表中的后续选择顺序，不抢占已运行的工作。关闭保留会话、结果和工作树。普通队列权限、终端视图和记忆接口不变。
+
+PB03 验证通过 12 个文件的 162 项测试，包括真实控制路由、模拟 Codex 工作台进程、重启恢复及关闭后的发送拦截。typecheck、check 与差异检查通过。Windows 试用包验证了 32 个前端资源、随包 CLI 与工作台一致性、Node 握手、PTY 清单、服务启动和项目读取。未做完整 WebView2 界面联调。

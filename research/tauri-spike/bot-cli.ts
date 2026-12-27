@@ -20,7 +20,7 @@ const BATCH_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const TASK_NAME = BATCH_ID
 
 interface ParsedCommand {
-  command: BotCommand | ProjectBotCommand | 'project-send' | 'project-memory'
+  command: BotCommand | ProjectBotCommand | 'project-send' | 'project-memory' | 'project-bot-manage' | 'project-task-manage'
   args: Record<string, unknown>
   json: boolean
 }
@@ -38,6 +38,7 @@ Usage:
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
   aio-bot project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
   aio-bot project-send --id <session-id> <prompt>|--stdin [--json]
+  aio-bot project-bot-manage|project-task-manage --stdin [--json]
   aio-bot project-memory --help
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
   aio-bot project-agent-list [--json]
@@ -107,6 +108,10 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     return values[0] === 'project-memory' ? { help: true, topic: 'project-memory' } : { help: true }
   }
   const command = values.shift()
+  if (command === 'project-bot-manage' || command === 'project-task-manage') {
+    if (values.length !== 1 || values[0] !== '--stdin') fail(`${command} requires --stdin`)
+    return { command, json, args: { stdin: true } }
+  }
   if (command === 'project-memory') {
     const action = values.shift()
     if (!action || !['list', 'search', 'read', 'put', 'delete', 'history', 'restore', 'sync'].includes(action)) {
@@ -357,7 +362,8 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
   if (parsed.command === 'project-memory' && parsed.args.action === 'history') {
     return requestMemoryHistory(baseUrl, token, parsed.args)
   }
-  if (parsed.command === 'project-send' || parsed.command === 'project-memory') {
+  if (parsed.command === 'project-send' || parsed.command === 'project-memory'
+    || parsed.command === 'project-bot-manage' || parsed.command === 'project-task-manage') {
     return request(baseUrl, token, `/v1/${parsed.command}`, 'POST', parsed.args, 0)
   }
   if (isProjectBotCommand(parsed.command)) {
@@ -712,7 +718,11 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
     }
     if (!value.trim()) fail(`No ${parsed.command === 'report' ? 'report summary' : 'task text'} on stdin`)
     delete parsed.args.stdin
-    if (parsed.command === 'task-plan' || parsed.command === 'task-team' || parsed.command === 'project-task-plan') {
+    if (parsed.command === 'project-bot-manage' || parsed.command === 'project-task-manage') {
+      const input = JSON.parse(value)
+      if (!input || typeof input !== 'object' || Array.isArray(input)) fail('Expected a management JSON object')
+      parsed.args = input
+    } else if (parsed.command === 'task-plan' || parsed.command === 'task-team' || parsed.command === 'project-task-plan') {
       let plan: unknown
       const invalidPlan = `${parsed.command} stdin must contain a JSON object with a tasks array`
       try { plan = JSON.parse(value) } catch { fail(invalidPlan) }

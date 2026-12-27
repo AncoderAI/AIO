@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { runBotCli } from '../../research/tauri-spike/bot-cli'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { projectBotConversationId } from '../../research/tauri-spike/bot-conversation'
@@ -95,7 +97,9 @@ async function fixture() {
   const listModels = vi.fn(async (_agent: string, _cwd: string, _projectId?: string) => [
     { id: 'gpt-project', label: 'Project fixture' },
   ])
+  const manageProjectBot = vi.fn(async () => ({ id: 'coding:frontend' }))
   const control = new BotControlService(undefined, {
+    manageProjectBot,
     directory: '',
     createWorkspace: vi.fn(),
     namedTasks: tasks,
@@ -111,10 +115,51 @@ async function fixture() {
   const beta = await control.prepare(workspaces[1].cwd, 'beta', projectBotConversationId('beta'),
     undefined, undefined, { projectBot: true })
   const ordinary = await control.prepare(workspaces[0].cwd, 'alpha', 'ordinary-alpha')
-  return { alpha, beta, ordinary, listModels, native, runs, workspaces }
+  return { alpha, beta, ordinary, listModels, native, runs, workspaces, manageProjectBot }
 }
 
 describe('Project Bot Agent control', () => {
+  it('binds Bot management to the coordinator and rejects overrides or unavailable choices before creation', async () => {
+    const { alpha, ordinary, manageProjectBot, workspaces, runs } = await fixture()
+    const create = { action: 'create', name: '前端', agent: 'codex', model: 'gpt-project', prompt: '核对登录与导出', reason: '需要长期跟进' }
+    const manage = (data: unknown, env = alpha.env) => runBotCli(['project-bot-manage', '--stdin', '--json'],
+      env, Readable.from([JSON.stringify(data)]))
+    await expect(manage(create, ordinary.env)).rejects.toThrow()
+    for (const override of [{ cwd: workspaces[1].cwd }, { agent: 'pi' }, { model: 'unavailable' }, { name: '' }]) {
+      await expect(manage({ ...create, ...override })).rejects.toThrow()
+    }
+    await expect(manage({ action: 'stop', id: 'coding:frontend', reason: 'stale' })).rejects.toThrow()
+    expect(manageProjectBot).not.toHaveBeenCalled()
+    await expect(manage(create)).resolves.toContain('coding:frontend')
+    expect(manageProjectBot).toHaveBeenCalledWith({
+      cwd: workspaces[0].cwd, projectId: 'alpha', ownerId: expect.stringMatching(/^project:/),
+    }, create, expect.any(AbortSignal))
+    expect(runs).toHaveLength(0)
+  })
+
+  it('manages only the current project task generation through the CLI without starting another turn', async () => {
+    const { alpha, beta, ordinary, runs } = await fixture()
+    const cli = (command: string, data: unknown, env = alpha.env) =>
+      runBotCli([command, '--stdin', '--json'], env, Readable.from([JSON.stringify(data)]))
+    const close = { action: 'close', task: 'audit', generation: 1, reason: '核对完毕' }
+    await cli('project-task-plan', { tasks: [{
+      task: 'audit', agent: 'codex', model: 'gpt-project', prompt: `Audit login and export secret ${randomUUID()}`,
+    }] })
+    await runBotCli(['project-task-wait', 'audit', '--json'], alpha.env)
+    for (const other of [beta, ordinary]) await expect(cli('project-task-manage', close, other.env)).rejects.toThrow()
+    for (const override of [{ generation: 2 }, { generation: '1' }, { ownerId: 'other' }, { position: 1 }]) {
+      await expect(cli('project-task-manage', { ...close, ...override })).rejects.toThrow()
+    }
+    await cli('project-task-manage', { ...close, action: 'reorder', position: 1 })
+    await cli('project-task-manage', close)
+    await cli('project-task-manage', close)
+    expect(JSON.parse(await runBotCli(['project-task-list', '--json'], alpha.env))).toMatchObject({
+      tasks: [{ task: 'audit', closed: true, generation: 1, model: 'gpt-project' }],
+    })
+    await cli('project-task-manage', { ...close, action: 'restore' })
+    expect(runs).toHaveLength(1)
+  })
+
   it('starts a project-scoped task and continues its original native session', async () => {
     const { alpha, listModels, native, runs, workspaces } = await fixture()
     expect(await (await request(alpha.env, '/v1/project-agents')).json()).toEqual({

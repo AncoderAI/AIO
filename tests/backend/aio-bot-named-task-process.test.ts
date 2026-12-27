@@ -158,6 +158,7 @@ const runCli = (args, input) => new Promise((resolve, reject) => {
 readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const message = JSON.parse(line)
   if (message.method === 'initialize') return send({ id: message.id, result: {} })
+  if (message.method === 'model/list') return send({ id: message.id, result: { data: [{ model: 'm-project', isDefault: true }] } })
   if (message.method === 'thread/start') {
     threadId = process.env.AIO_BOT_PARENT_TASK ? 'child-thread' : 'main-' + (process.env.AIO_BOT_CONVERSATION_ID || 'unscoped').slice(0, 12)
     if (process.env.AIO_BOT_PARENT_TASK && process.env.AIO_TEST_BLOCK_MODE === 'before-native') {
@@ -210,6 +211,19 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       text = await runCli(['task-list', '--json'])
     } else if (prompt.includes('RECOVER KILLED TASK') || prompt.includes('TRY UNKNOWN TASK')) {
       text = await runCli(['task-continue', 'interrupted-child', 'recall-secret', '--json'])
+    } else if (prompt.includes('MANAGE PROJECT BOT')) {
+      const manage = (input) => runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify(input)).then(JSON.parse)
+      const created = await manage({ action: 'create', name: 'Migration', agent: 'codex', model: 'm-project',
+        reason: 'Keep migration context', prompt: 'Check migration' })
+      text = JSON.stringify({ created, loaded: ['project-task-manage', 'project-bot-manage', 'zero dispatch'].every(s => prompt.includes(s)) })
+    } else if (prompt.includes('REOPEN PROJECT BOT')) {
+      const manage = (input) => runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify(input)).then(JSON.parse)
+      const target = (await manage({ action: 'list' })).bots.find(row => row.name === 'Migration')
+      const closed = await manage({ action: 'close', id: target.id, generation: target.generation, reason: 'Accepted' })
+      const sendAgain = () => runCli(['project-send', '--id', target.id, 'PROJECT DELIVERY', '--json'])
+      const blocked = await sendAgain().then(() => false, () => true)
+      const restored = await manage({ action: 'restore', id: target.id, generation: closed.generation, reason: 'New evidence' })
+      text = JSON.stringify({ blocked, restored, sent: JSON.parse(await sendAgain()) })
     } else if (prompt.includes('QUERY PROJECT BOT') && resumed) {
       const memory = JSON.parse(await runCli(['project-memory', 'read', '--path', 'decisions/build', '--json']))
       const followUp = await runCli(['project-task-continue', 'inspect', 'recall-secret', '--json'])
@@ -366,6 +380,23 @@ describe('named Bot tasks through a restarted workbench process', () => {
       expect(JSON.parse(afterRestart.text)).toMatchObject({
         followUp: { generation: 2, lastResult: 'CHILD_RESUMED:child-thread' },
         memory: { content: '长期约定-123' }, recalled: true,
+      })
+      const manage = async (prompt: string) => {
+        const job = await service.request<{ id: string }>('headless:start', { ...bot, resume: result.resume, prompt })
+        const answer = await waitForJob(service, job.id, 90_000)
+        expect(answer.status, answer.error).toBe('idle')
+        return JSON.parse(answer.text)
+      }
+      const { created, loaded } = await manage('MANAGE PROJECT BOT')
+      expect(loaded).toBe(true)
+      expect(created).toMatchObject({ agent: 'codex', name: 'Migration', model: 'm-project' })
+      const original = await waitForJob(service, created.lastJobId)
+      await service.close()
+      service = start()
+      const reopened = await manage('REOPEN PROJECT BOT')
+      expect(reopened).toMatchObject({ blocked: true, restored: { id: created.id } })
+      expect(await waitForJob(service, reopened.sent.id.slice(4))).toMatchObject({
+        resume: original.resume, botConversationId: original.botConversationId, text: 'ORIGINAL BOT RECEIVED',
       })
       const memory = (action: string, fields = {}) => service.request('projects:memory', owner.id, {
         action, path: 'decisions/build', ...fields,

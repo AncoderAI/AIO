@@ -10,6 +10,7 @@ import { dispatchFeatures, isContinuationId, NamedBotTaskConflict, type NamedBot
 import type { CapacityLease } from './adaptive-capacity'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot/commands'
 import { projectAgentPath, projectTaskOwner, validateProjectTaskBody } from './project-bot/agent-access'
+import { manageProjectExecutor, type ProjectBotManagement, type ProjectTaskManagement } from './project-bot/management'
 import { defaultBotModel } from './bot-model'
 import { WorkflowEngine, type WorkflowProvision } from './workflow-engine'
 import type { WorkflowResumeInput, WorkflowRun, WorkflowStartInput } from '../../src/types/workflow'
@@ -81,7 +82,8 @@ export interface BotQueueOptions {
   runClaude?: HeadlessQueueRunner
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
-  namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
+  namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'> & Partial<ProjectTaskManagement>
+  manageProjectBot?(scope: { projectId: string; cwd: string; ownerId: string }, input: ProjectBotManagement, signal: AbortSignal): Promise<unknown>
   sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
@@ -966,6 +968,17 @@ export class BotControlService {
         const scope = { projectId: session.projectId, cwd: session.cwd }
         return json(response, 200, await waitInScope(session, response, () => projectMemory(scope, data)))
       }
+      if (url.pathname === '/v1/project-bot-manage' || url.pathname === '/v1/project-task-manage') {
+        if (!authorization.projectBot || !session.projectId || request.method !== 'POST') {
+          return json(response, 403, { error: 'Executor management requires a Project Bot token' })
+        }
+        if (url.search) throw new TypeError('Expected JSON body only')
+        const data = await body(request)
+        const scope = { projectId: session.projectId, cwd: session.cwd, ownerId: session.ownerId }
+        const bot = url.pathname === '/v1/project-bot-manage'
+        return json(response, 200, await waitInScope(session, response, (signal) =>
+          manageProjectExecutor(this.queueOptions, scope, bot, data, signal), bot && data.action === 'create'))
+      }
       if (url.pathname === '/v1/project-send') {
         const send = this.queueOptions?.sendProjectBot
         if (!authorization.projectBot || !session.projectId || !send || request.method !== 'POST') {
@@ -998,7 +1011,7 @@ export class BotControlService {
         const allowed = (request.method === 'GET' && url.pathname === '/v1/inputs')
           || (request.method === 'POST' && (url.pathname === '/v1/inputs/handled' || url.pathname === '/v1/inputs/next-turn'))
         if (!allowed) return json(response, 403, { error: authorization.projectBot
-          ? 'Project Bot token can only query its project, dispatch project Agent tasks, manage project memory, send tasks to existing project Bots and manage its own follow-up inputs'
+          ? 'Project Bot token can only query its project, manage project Bots and Agent tasks, project memory and its own follow-up inputs'
           : 'This token can only manage follow-up inputs' })
       }
       const taskPath = agentPath ?? url.pathname
