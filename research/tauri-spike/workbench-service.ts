@@ -56,7 +56,7 @@ import { AdaptiveCapacityController, type CapacityRequest } from './adaptive-cap
 import { AIO_FOLLOW_UP_INTRO, ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscriptPage, ompHistoryId, visibleHeadlessPrompt } from './headless-history'
 import { createOmpMetadataCache } from './omp-metadata-cache'
 import { createOmpMetadataPool } from './omp-metadata-pool'
-import { authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder, readTranscriptFile } from './project-access'
+import { agentWorktreeOwner, authorizedCwd, readTranscriptFile, resolveAuthorizedDocument, resolveAuthorizedFolder } from './project-access'
 import { reconcileTerminalRestores } from './terminal-restore'
 import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
 import { BotControlService } from './bot-control'
@@ -557,20 +557,6 @@ async function waitForWorktreeIdle(
     setTimeout(resolve, 100)
     await promise
   }
-}
-
-async function agentWorktreeOwner(context: Pick<ServiceContext, 'store'>, value: string): Promise<{ cwd: string; ownerProjectId: string }> {
-  const cwd = await authorizedCwd(context, value)
-  const candidates: { id: string; root: string }[] = []
-  for (const project of context.store.getProjects().filter((item) => item.harness === 'omp')) {
-    for (const folder of project.folders) {
-      const root = await realpath(resolve(folder)).catch(() => '')
-      if (root && (root === cwd || isPathWithin(root, cwd))) candidates.push({ id: project.id, root })
-    }
-  }
-  const owner = candidates.sort((left, right) => right.root.length - left.root.length)[0]
-  if (!owner) throw new TypeError('The active project is not authorized')
-  return { cwd, ownerProjectId: owner.id }
 }
 
 /**
