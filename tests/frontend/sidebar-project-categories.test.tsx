@@ -57,6 +57,22 @@ async function renderSidebar() {
 }
 
 describe('sidebar project categories', () => {
+  it('opens memory for the project whose menu was clicked', async () => {
+    const memory = vi.fn().mockResolvedValue({ items: [], hasMore: false })
+    vi.stubGlobal('prime', { projects: { memory } })
+    try {
+      await renderSidebar()
+      const row = [...container.querySelectorAll('.project-row')].find(item => item.textContent?.includes('Beta'))
+      if (!row) throw new Error('Missing Beta project')
+      await act(async () => { row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })) })
+      await click(button('Project memory'))
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Beta')
+      expect(memory).toHaveBeenCalledWith('beta', { action: 'list', offset: 0 })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('issues and revokes CLI access only after explicit actions for the selected project', async () => {
     const issuePairingCode = vi.fn().mockResolvedValue({ code: 'one-time', expiresAt: new Date(Date.now() + 60_000).toISOString() })
     const revokePairings = vi.fn().mockResolvedValue(true)

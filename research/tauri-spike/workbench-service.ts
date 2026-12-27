@@ -58,7 +58,7 @@ import { TrackedAgentRpcManager } from './coding/tracked-agent-rpc'
 import { BotControlService } from './bot-control'
 import { botConversationOwnerId, parseBotConversationId, PROJECT_BOT_PREFIX, projectBotConversationId } from './bot-conversation'
 import { BotConversationIndex, restoreIndexedBotSession } from './bot-conversation-index'
-import { checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, validateProjectBotScope } from './project-bot-service'
+import { checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope } from './project-bot-service'
 import { ProjectBotTerminalView } from './project-bot-terminal-view'
 import { ProjectActivity } from './project-activity'
 import { NamedBotTaskService, type NamedBotTaskRunner } from './named-bot-tasks'
@@ -1257,6 +1257,17 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
     case 'projects:search-project-code': return context.projectSearch.searchCode(first, second, third)
     case 'projects:search-project-files': return context.projectSearch.searchFiles(first, second, third)
     case 'projects:cancel-project-search': return context.projectSearch.cancel(first)
+    case 'projects:memory': {
+      const id = requireId(first, 'project id')
+      const project = context.store.getProjects().find((entry) => entry.id === id && entry.harness === 'omp')
+      if (!project) throw new TypeError('Project was not found')
+      await validateProjectBotScope(context, id, project.primaryFolder, projectBotConversationId(id))
+      if (second && typeof second === 'object' && 'action' in second &&
+        (second.action === 'settings' || second.action === 'configure')) {
+        return memoryModule().memorySettings(projectMemoryPath(context), id, second as Record<string, unknown>)
+      }
+      return memoryModule().manageProjectMemory(projectMemoryPath(context), id, second)
+    }
     case 'projects:add-selected': return addSelectedProject(context, first)
     case 'projects:revoke-pairings': {
       if (!context.botControl) throw new Error('CLI pairing is unavailable')
@@ -1689,6 +1700,46 @@ function publishCompletedHeadlessWorktree(context: ServiceContext, record: Agent
     })
 }
 
+function projectMemoryPath(context: ServiceContext) {
+  return resolve(context.appDataPath, 'project-memory.sqlite3')
+}
+
+type MemoryModule = typeof import('./project-memory-module')
+
+function memoryModule(): MemoryModule {
+  // Production resolves this entry to the independently replaceable sidecar.
+  const engine = require('./project-memory-module') as MemoryModule
+  if (engine.apiVersion !== 1 || typeof engine.prepareMemory !== 'function' ||
+    typeof engine.manageProjectMemory !== 'function' || typeof engine.memorySettings !== 'function') {
+    throw new Error('Incompatible project memory module. Expected API 1.')
+  }
+  return engine
+}
+
+async function prepareProjectMemory(context: ServiceContext, projectId: string, manager: boolean,
+  query: string, session: string, resume?: string) {
+  const db = projectMemoryPath(context)
+  try {
+    const owner = manager ? projectId : await resolveMemoryOwner(projectId, id => context.agentWorktrees.findByProjectId(id))
+    if (!owner) throw new Error('Project memory owner unavailable')
+    return await memoryModule().prepareMemory(db, owner, query, session, resume, manager ? async () => {
+      const scope = await projectHistoryScope(context, owner)
+      return {
+        list: () => listProjectHeadlessSessions(context, scope),
+        read: async (id, before) => {
+          const page = await readProjectHeadlessSession(context, scope, id, before)
+          if (!page) throw new Error('Session unavailable')
+          return { messages: page.messages.map(({ role, text }) => ({ role, text })), before: page.olderCursor }
+        },
+      }
+    } : undefined, error => diagnostic(`[project-memory] refresh failed: ${errorMessage(error)}`))
+  } catch (error) {
+    diagnostic(`[project-memory] refresh failed: ${errorMessage(error)}`)
+    // An unresolved worktree must never fall back to a different project's policy.
+    return { text: '', commit: () => {} }
+  }
+}
+
 async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean, liveCli: boolean): Promise<ServiceContext> {
   if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Workbench paths must be absolute')
   await mkdir(appDataPath, { recursive: true })
@@ -1973,8 +2024,10 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     resolveBotConversationId: (pluginId, conversationId, cwd, projectId) => botConversations.findConversation(pluginId, conversationId, cwd, projectId),
     bindBotConversation: (pluginId, resume, projectId, cwd, conversationId) => botConversations.bind(pluginId, resume, projectId, cwd, conversationId),
     offerBotInput: (id, inputId, text) => context.botControl?.offerInput(id, inputId, text) ?? false,
-    prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary, withYieldedCapacity) => {
+    prepareBot: async (cwd, projectId, conversationId, inputHandled, dispatchSummary, withYieldedCapacity, turn) => {
       const projectBot = conversationId === projectBotConversationId(projectId)
+      const memory = await prepareProjectMemory(context, projectId, projectBot, turn?.prompt ?? '',
+        JSON.stringify([projectId, conversationId, turn?.pluginId]), turn?.resume)
       const bot = await context.botControl?.prepare(
         cwd, projectId, botConversationOwnerId(projectId, cwd, conversationId), inputHandled, dispatchSummary, { withYieldedCapacity, projectBot },
       )
@@ -1982,7 +2035,8 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       return {
         id: bot.id,
         environment: { ...bot.env, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
-        systemPrompt: projectBot ? PROJECT_BOT_SYSTEM_PROMPT : BOT_SYSTEM_PROMPT,
+        systemPrompt: (projectBot ? PROJECT_BOT_SYSTEM_PROMPT : BOT_SYSTEM_PROMPT) + memory.text,
+        commitMemory: memory.commit,
       }
     },
     prepareFollowUp: async (cwd, projectId, conversationId, inputHandled) => {
@@ -2307,6 +2361,10 @@ After context compaction or a restart, use task-list --json to find your existin
       signal.throwIfAborted()
       const job = await dispatch(context, { id, channel: 'headless:start', args: [options] }, signal) as HeadlessJob
       return { id: 'job:' + job.id, status: job.status }
+    },
+    projectMemory: async (scope, data) => {
+      await validateProjectBotScope(context, scope.projectId, scope.cwd, projectBotConversationId(scope.projectId))
+      return memoryModule().manageProjectMemory(projectMemoryPath(context), scope.projectId, data)
     },
     readProject: async (scope, command, query) => {
       if (command === 'project-changes') {
