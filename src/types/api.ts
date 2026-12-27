@@ -1317,6 +1317,10 @@ export interface SubscriptionUsage {
 }
 
 export interface PrimeWorkApi {
+  workflows?: import('./workflow').WorkflowsApi
+  projectTools?: {
+    request(projectId: string, cwd: string, tool: 'acp' | 'remote', action: string, payload: unknown): Promise<unknown>
+  }
   subscriptions?: { list(): Promise<SubscriptionUsage[]> }
   feishu?: {
     status(): Promise<FeishuState>

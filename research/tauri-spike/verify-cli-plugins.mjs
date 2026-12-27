@@ -14,7 +14,9 @@ const botOnly = process.argv.includes('--bot-only')
 const recoveryOnly = process.argv.includes('--bot-recovery-only')
 const isolationOnly = process.argv.includes('--isolation-only')
 const worktreesOnly = process.argv.includes('--session-worktrees')
+const workflowOnly = process.argv.includes('--workflow-only')
 const modeArguments = new Set(['--projects-only', '--bot-only', '--bot-recovery-only', '--isolation-only', '--session-worktrees'])
+modeArguments.add('--workflow-only')
 const [nodeArgument, serviceArgument, resourceArgument] = process.argv.slice(2).filter((argument) => !modeArguments.has(argument))
 const node = nodeArgument ?? (process.platform === 'win32' ? join(defaultSidecar, 'node.exe') : process.execPath)
 const service = serviceArgument ?? join(defaultSidecar, 'workbench-service.cjs')
@@ -139,7 +141,7 @@ async function waitForFile(path, message, timeoutMs = 12_000) {
 
 async function installsAllOfficialPluginsInSmokeMode(client) {
   const plugins = await client.request('coding-plugins:list')
-  assert.deepEqual(plugins.map(({ id }) => id), ['omp', 'claude', 'codex'])
+  assert.deepEqual(plugins.map(({ id }) => id), ['omp', 'claude', 'codex', 'pi'])
   for (const plugin of plugins) {
     assert.equal(plugin.installed, true, `${plugin.id} should be installed in the legacy smoke profile`)
     assert.equal(plugin.enabled, true, `${plugin.id} should be enabled in the legacy smoke profile`)
@@ -169,7 +171,7 @@ async function persistsPluginLifecycleAcrossRestart() {
 
 async function supportsProjectsWithNoCodingPlugins() {
   const client = new WireService()
-  for (const id of ['omp', 'claude', 'codex']) await client.request('coding-plugins:set', id, 'uninstall')
+  for (const id of ['omp', 'claude', 'codex', 'pi']) await client.request('coding-plugins:set', id, 'uninstall')
   const plugins = await client.request('coding-plugins:list')
   assert(plugins.every((plugin) => !plugin.ready), 'No plugin should remain ready')
   const projects = await client.request('projects:list-initial', 'omp', true, 10)
@@ -865,9 +867,47 @@ async function verifiesAgentWorktreesOverThePackagedBridge() {
   await restored.close()
 }
 
+async function verifyPackagedWorkflow() {
+  const cwd = join(profile, 'workflow-repo')
+  await mkdir(cwd)
+  for (const args of [['init', '-b', 'main'], ['-c', 'user.name=AIO Smoke', '-c', 'user.email=aio@example.test',
+    'commit', '--allow-empty', '-m', 'workflow fixture']]) {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true })
+    assert.equal(result.status, 0, result.stderr)
+  }
+  let client = new WireService()
+  const project = await client.request('projects:add-selected', cwd)
+  const scope = [project.id, project.primaryFolder]
+  const started = await client.request('workflows:start', ...scope, { agent: 'codex', prompt: 'Verify packaged recovery' })
+  assert.notEqual(started.workspace, project.primaryFolder)
+  const read = async () => (await client.request('workflows:list', ...scope)).find((run) => run.id === started.id)
+  for (let index = 0; index < 4; index++) {
+    const deadline = Date.now() + 30000
+    let current = await read()
+    while (current.status === 'running' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      current = await read()
+    }
+    assert.equal(current.status, index === 3 ? 'completed' : 'ready', current.reason)
+    await client.close()
+    client = new WireService()
+    const restored = await read()
+    assert.deepEqual(restored, current)
+    assert.equal(restored.workspace, started.workspace)
+    assert.deepEqual(restored.stages.map((stage) => stage.attempts.length), [0, 1, 2, 3].map((n) => Number(n <= index)))
+    const cursor = { action: 'continue', attemptId: restored.stages[index].attemptId }
+    if (index < 3) await client.request('workflows:resume', ...scope, started.id, cursor)
+    await assert.rejects(client.request('workflows:resume', ...scope, started.id, cursor), /resumable|changed/)
+  }
+  await client.close()
+  process.stdout.write('Packaged sidecar verified four durable stages, restarts and stale cursor rejection\n')
+}
+
 try {
-  if (!botOnly && !recoveryOnly && !isolationOnly && !worktreesOnly) await keepsImportedProjectsBeyondTheRecentLimit()
-  if (worktreesOnly) {
+  if (!workflowOnly && !botOnly && !recoveryOnly && !isolationOnly && !worktreesOnly) await keepsImportedProjectsBeyondTheRecentLimit()
+  if (workflowOnly) {
+    await verifyPackagedWorkflow()
+  } else if (worktreesOnly) {
     await verifiesAgentWorktreesOverThePackagedBridge()
     process.stdout.write('AIO packaged workbench created eight isolated worktrees and restored their list\n')
   } else if (isolationOnly) {

@@ -176,6 +176,62 @@ describe('AIO Bot CLI', () => {
     })
   })
 
+  it('parses workflow commands and sends the attempt cursor on resume', async () => {
+    const runId = '11111111-1111-4111-8111-111111111111'
+    const attemptId = '22222222-2222-4222-8222-222222222222'
+    expect(parseBotCliArgs(['workflow-list', '--json'])).toEqual({ command: 'workflow-list', args: {}, json: true })
+    expect(parseBotCliArgs(['workflow-start', 'codex', 'Implement', 'and', 'test'])).toEqual({
+      command: 'workflow-start', args: { agent: 'codex', prompt: 'Implement and test' }, json: false,
+    })
+    expect(() => parseBotCliArgs(['workflow-resume', runId, 'confirm', attemptId])).toThrow(/desktop app/)
+    expect(() => parseBotCliArgs(['workflow-resume', runId, 'retry', attemptId, 'Verified'])).toThrow(/only a run id/)
+    expect(() => parseBotCliArgs(['workflow-resume', runId, 'continue', 'invalid'])).toThrow(/attempt id/)
+
+    const parsed = parseBotCliArgs(['workflow-resume', runId, 'retry', attemptId, '--json'])
+    if ('help' in parsed) throw new Error('Unexpected help')
+    await withJsonSequence([{ id: runId, status: 'running' }], async (baseUrl, calls) => {
+      await requestBotControl(baseUrl, 'secret', parsed)
+      expect(calls).toEqual([{
+        url: `/v1/workflows/${runId}/resume`, method: 'POST',
+        body: { action: 'retry', attemptId },
+      }])
+    })
+  })
+
+  it('limits script workflow resumes to continue or retry with an attempt id', async () => {
+    const runId = '11111111-1111-4111-8111-111111111111'
+    const attemptId = '22222222-2222-4222-8222-222222222222'
+    await withJsonSequence([{}, {}], async (baseUrl, calls) => {
+      const bot = createBotClient({ AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' })
+      // @ts-expect-error JavaScript callers can still request desktop-only confirmation.
+      await expect(bot.resumeWorkflow(runId, { action: 'confirm', attemptId })).rejects.toThrow(/desktop app/)
+      for (const extra of [{ summary: '' }, { verified: false }, { confirm: true }]) {
+        await expect(bot.resumeWorkflow(runId, { action: 'retry', attemptId, ...extra }))
+          .rejects.toThrow(/only action and attemptId/)
+      }
+      await expect(bot.resumeWorkflow(runId, { action: 'continue', attemptId: 'bad' })).rejects.toThrow(/attempt id/)
+      expect(calls).toEqual([])
+
+      await bot.resumeWorkflow(runId, { action: 'continue', attemptId })
+      await bot.resumeWorkflow(runId, { action: 'retry', attemptId })
+      expect(calls).toEqual(['continue', 'retry'].map((action) => ({
+        url: `/v1/workflows/${runId}/resume`, method: 'POST', body: { action, attemptId },
+      })))
+    })
+  })
+
+  it('accepts exact multiline workflow input from stdin', async () => {
+    const prompt = '第一行\n第二行 $(never-run)'
+    const fetchMock = vi.fn(async (_url: URL, init: RequestInit) => Response.json({ id: 'run', body: init.body }))
+    vi.stubGlobal('fetch', fetchMock)
+    await runBotCli(
+      ['workflow-start', 'omp', '--stdin', '--json'],
+      { AIO_BOT_API_URL: 'http://127.0.0.1:12345', AIO_BOT_CAPABILITY: 'fixture' },
+      Readable.from([prompt]),
+    )
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1].body))).toEqual({ agent: 'omp', prompt })
+  })
+
   it('waits for the terminal queue event in one request', async () => {
     const parsed = parseBotCliArgs(['queue-wait', 'batch-1', '--timeout-ms', '60000', '--json'])
     if ('help' in parsed) throw new Error('Unexpected help')

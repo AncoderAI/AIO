@@ -30,6 +30,18 @@ interface StoredAgentWorktreeRecord extends AgentWorktreeRecord {
   disposeCommit?: string
 }
 
+export interface AgentWorktreeCreateIntent {
+  version: 1
+  id: string
+  ownerProjectId: string
+  repositoryPath: string
+  cwd: string
+  branch: string
+  baseCommit: string
+  agent: AgentWorktreeCreateOptions['agent']
+  role?: 'bot'
+}
+
 async function rollbackCreatedWorktree(
   repositoryPath: string,
   cwd: string,
@@ -51,7 +63,8 @@ async function rollbackCreatedWorktree(
   const removed = await runWorktreeGit(repositoryPath, ['worktree', 'remove', '--', cwd], options)
   if (removed.code !== 0 || removed.timedOut || removed.outputExceeded) return false
   if (removeBranch) {
-    await runWorktreeGit(repositoryPath, ['update-ref', '-d', `refs/heads/${branch}`, expectedHead], options)
+    const removedBranch = await runWorktreeGit(repositoryPath, ['update-ref', '-d', `refs/heads/${branch}`, expectedHead], options)
+    if (removedBranch.code !== 0 || removedBranch.timedOut || removedBranch.outputExceeded) return false
   }
   return true
 }
@@ -261,7 +274,11 @@ export class AgentWorktreeManager {
     await this.writes
   }
 
-  async create(cwdValue: string, input: AgentWorktreeCreateOptions): Promise<AgentWorktreeRecord> {
+  async create(
+    cwdValue: string,
+    input: AgentWorktreeCreateOptions,
+    beforeCreate?: (intent: AgentWorktreeCreateIntent) => void,
+  ): Promise<AgentWorktreeRecord> {
     await this.load()
     if (!isAgentWorktreeInput(input)) throw new TypeError('Invalid agent worktree options')
     const owner = await this.options.authorizeOwner(cwdValue)
@@ -275,6 +292,30 @@ export class AgentWorktreeManager {
     const descriptor = `${input.agent}${input.role === 'bot' ? '-bot' : ''}-${id.slice(0, 8)}`
     const branch = `aio/session/${descriptor}`
     const target = join(await projectWorktreeDirectory(current.path), descriptor)
+    if (beforeCreate) {
+      const exists = await lstat(target).then(() => true, (error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+        return false
+      })
+      const ref = await runWorktreeGit(current.path, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], {
+        timeoutMs: 30_000, maxBytes: 64 * 1024,
+      })
+      if (exists || ref.code !== 1 || ref.timedOut || ref.outputExceeded
+        || worktrees.some((tree) => relative(tree.path, target) === '' || tree.branch === branch)) {
+        throw new Error('Workflow worktree target or branch is not available')
+      }
+    }
+    beforeCreate?.({
+      version: 1,
+      id,
+      ownerProjectId: owner.ownerProjectId,
+      repositoryPath: current.path,
+      cwd: target,
+      branch,
+      baseCommit: current.head,
+      agent: input.agent,
+      role: input.role,
+    })
     await createGitWorktree(current.path, target, branch, current.head)
     let project: ProjectRecord
     try {
@@ -304,6 +345,53 @@ export class AgentWorktreeManager {
     this.state.worktrees.push(created)
     await this.persist()
     return { ...created }
+  }
+
+  /**
+   * Compensates a recorded create intent only while its exact AIO-owned
+   * worktree is still unchanged. Existing, moved, or modified worktrees are
+   * preserved so crash recovery cannot erase user work.
+   */
+  async rollbackCreate(cwdValue: string, intent: AgentWorktreeCreateIntent): Promise<boolean> {
+    await this.load()
+    const owner = await this.options.authorizeOwner(cwdValue)
+    if (intent.version !== 1 || intent.ownerProjectId !== owner.ownerProjectId
+      || resolve(intent.repositoryPath) !== resolve(owner.cwd)
+      || !validAgent(intent.agent) || (intent.role !== undefined && intent.role !== 'bot')
+      || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(intent.id)) return false
+    const descriptor = `${intent.agent}${intent.role === 'bot' ? '-bot' : ''}-${intent.id.slice(0, 8)}`
+    const expectedRoot = await projectWorktreeDirectory(owner.cwd)
+    if (resolve(intent.cwd) !== resolve(join(expectedRoot, descriptor))
+      || intent.branch !== `aio/session/${descriptor}`
+      || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(intent.baseCommit)) return false
+    const stored = this.state.worktrees.find((item) => item.id === intent.id)
+    if (stored && (stored.ownerProjectId !== intent.ownerProjectId || resolve(stored.cwd) !== resolve(intent.cwd)
+      || stored.branch !== intent.branch || stored.baseCommit !== intent.baseCommit || stored.agent !== intent.agent
+      || stored.role !== intent.role || stored.trash || stored.released)) return false
+    const linked = (await listGitWorktrees(owner.cwd)).find((tree) => relative(tree.path, intent.cwd) === '')
+    if (!linked) {
+      const worktrees = await listGitWorktrees(owner.cwd)
+      if (worktrees.some((tree) => tree.branch === intent.branch)) return false
+      const branch = await runWorktreeGit(owner.cwd, ['rev-parse', '--verify', '--quiet', `refs/heads/${intent.branch}^{commit}`], {
+        timeoutMs: 30_000, maxBytes: 64 * 1024,
+      })
+      const missingPath = await lstat(intent.cwd).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT')
+      if (!missingPath || (branch.code === 0 && branch.stdout.trim() !== intent.baseCommit)
+        || (branch.code !== 0 && branch.code !== 1 && branch.code !== 128)) return false
+      if (branch.code === 0) {
+        const removed = await runWorktreeGit(owner.cwd, ['update-ref', '-d', `refs/heads/${intent.branch}`, intent.baseCommit], {
+          timeoutMs: 30_000, maxBytes: 64 * 1024,
+        })
+        if (removed.code !== 0 || removed.timedOut || removed.outputExceeded) return false
+      }
+    } else if (!await rollbackCreatedWorktree(owner.cwd, intent.cwd, intent.branch, intent.baseCommit, true)) {
+      return false
+    }
+    if (stored) {
+      this.state.worktrees = this.state.worktrees.filter((item) => item !== stored)
+      await this.persist()
+    }
+    return true
   }
 
   /** Releases the directory of a session whose turn left no changes; the branch keeps the session identity. */

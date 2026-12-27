@@ -23,6 +23,8 @@ import { GatewayModelSelector } from '@/components/GatewayModelSelector'
 import { LongRunSummary } from '@/components/LongRunSummary'
 import { LongRunPanel } from '@/components/LongRunPanel'
 import { NightTaskList } from '@/components/NightTaskList'
+import { WorkflowPanel } from '@/components/WorkflowPanel'
+import { ProjectTools } from '@/components/ProjectTools'
 import type { TerminalDrawerHandle, TerminalLaunch, TerminalLaunchRequest, TerminalTaskTarget } from '@/components/TerminalDrawer'
 import { ResizeHandle } from '@/components/ResizeHandle'
 import { NoHarnessPrompt } from '@/components/NoHarnessPrompt'
@@ -57,6 +59,7 @@ import { useToast } from '@/hooks/useToast'
 import { useWorkspaceActions } from '@/hooks/useWorkspaceActions'
 import { useWorkspaceRuntime } from '@/hooks/useWorkspaceRuntime'
 import { HARNESS_IDS, type AgentWorktreeRecord, type CodingCliPluginAction, type CodingCliPluginStatus, type GatewayAgentId, type HeadlessProvider, type TerminalAgent, type TerminalCreatedEvent, type GitStatus, type GitWorktree, type HeadlessSessionSummary, type HarnessId, type LongRunSessionSnapshot, type NightTaskCreateOptions, type NightTaskSnapshot, type PrimeProviderDescriptor, type ProjectRecord, type QueuedPrompt, type SessionRecord, type SkillRunSnapshot, type SkillRunStartOptions, type TerminalRestoreEntry, type TerminalSelectionContext, type WorkspaceView } from '@/types/api'
+import type { WorkflowPage, WorkflowRun, WorkflowsApi } from '@/types/workflow'
 
 const Transcript = lazy(() => import('@/components/Transcript').then((module) => ({ default: module.Transcript })))
 const Inspector = lazy(() => import('@/components/Inspector').then((module) => ({ default: module.Inspector })))
@@ -393,6 +396,7 @@ export default function App() {
     })
   }, [])
   const activeCwd = workspaceCwd(activeProject, activeSession)
+  const workflowProjectKey = activeProjectId && activeCwd ? `${activeProjectId}\0${activeCwd}` : ''
   const codingSelectorAvailable = typeof window !== 'undefined'
     && Boolean((window as typeof window & { __TAURI__?: unknown }).__TAURI__)
   const mentionableSessions = useMemo(() => sessions.filter((session) => !session.archived
@@ -1870,6 +1874,17 @@ export default function App() {
     <div className="workbench" aria-busy={!workspaceReady} inert={!autoHidePanels && layout.compactLayout && sidebarVisible ? true : undefined}>
       <TitleToolbar notice={view === 'session' && dualWorkspaceEnabled ? changesCard : undefined} project={view === 'session' ? activeProject : undefined} view={view} productName={registry ? 'AIO' : HARNESS_PRODUCT_NAMES[activeHarness]} sidebarOpen={sidebarVisible} inspectorOpen={inspectorVisible} showInspector={!gitGraphVisible} onToggleInspector={toggleInspector} onRevealInspector={revealInspectorOnHover} onLeaveInspector={hideInspectorOnExit} terminalOpen={terminalVisible} onToggleTerminal={toggleTerminal} onCreateTerminal={codingSelectorAvailable ? createTerminal : undefined} onClosePage={closePage} platform={platform} />
       <div className="night-task-global-entry">
+        {bridge?.projectTools && activeProjectId && activeCwd && view === 'session' ? (
+          <ProjectTools key={workflowProjectKey} api={bridge.projectTools} projectId={activeProjectId} cwd={activeCwd} />
+        ) : null}
+        {bridge?.workflows && activeProjectId && activeCwd ? <ProjectWorkflows
+          key={workflowProjectKey}
+          workflows={bridge.workflows}
+          projectId={activeProjectId}
+          cwd={activeCwd}
+          reportError={reportError}
+          onRevealWorkspace={revealInFileManager}
+        /> : null}
         <NightTaskList
           tasks={nightTasks}
           onPause={pauseNightTask}
@@ -2008,4 +2023,123 @@ export default function App() {
     {toast ? <div className="toast" role="status">{toast}<button type="button" aria-label={t('common.dismiss')} onClick={() => setToast(null)}>×</button></div> : null}
     {bridge ? <AgentBrowserLayer tabs={agentBrowser.tabs} visibleTabId={agentTabVisible ? activeAgentTabId : null} rect={agentTabVisible ? agentSlotRect : null} pointerEvent={agentBrowser.pointerEvent} onAttach={agentBrowser.attach} onPointerEnter={() => setInspectorRevealed(true)} onPointerLeave={() => hideInspectorOnExit()} /> : null}
   </div></I18nProvider>
+}
+
+function ProjectWorkflows({ workflows, projectId, cwd, reportError, onRevealWorkspace }: {
+  workflows: WorkflowsApi
+  projectId: string
+  cwd: string
+  reportError(error: unknown): void
+  onRevealWorkspace(path: string): void
+}) {
+  const [page, setPage] = useState<WorkflowPage>({ runs: [], revision: '', issues: [] })
+  const revision = useRef<string | undefined>(undefined)
+  const sequence = useRef(0)
+  const active = useRef(false)
+  const loadingHistory = useRef(false)
+
+  // The parent keys this component by project and cwd, including when switching back.
+  useLayoutEffect(() => {
+    active.current = true
+    return () => {
+      active.current = false
+      sequence.current += 1
+    }
+  }, [])
+
+  const refreshPage = useCallback(async (cursor?: string) => {
+    const request = ++sequence.current
+    const current = () => active.current && request === sequence.current
+    try {
+      if (!workflows.page) {
+        const runs = await workflows.list(projectId, cwd)
+        if (current()) setPage({ runs, revision: '', issues: [] })
+        return
+      }
+      const query = cursor ? { cursor } : revision.current === undefined ? {} : { revision: revision.current }
+      let result = await workflows.page(projectId, cwd, query)
+      if (!current() || result.unchanged) return
+      if (cursor && result.revision === revision.current) {
+        const { runs, nextCursor } = result
+        setPage((previous) => {
+          const seen = new Set(previous.runs.map((run) => run.id))
+          return { ...previous, nextCursor, runs: [...previous.runs, ...runs.filter((run) => !seen.has(run.id))] }
+        })
+        return
+      }
+      if (cursor) {
+        // A cursor from another revision cannot safely be appended.
+        result = await workflows.page(projectId, cwd, {})
+        if (!current() || result.unchanged) return
+      }
+      revision.current = result.revision
+      setPage(result)
+    } catch (error) {
+      if (current()) throw error
+    }
+  }, [cwd, projectId, workflows])
+
+  useEffect(() => {
+    let cancelled = false
+    let errorReported = false
+    let timer: number | undefined
+    const scheduleRefresh = () => {
+      if (!cancelled) timer = window.setTimeout(refresh, 2_000)
+    }
+    const refresh = () => {
+      if (loadingHistory.current) return scheduleRefresh()
+      void refreshPage()
+        .then(() => { errorReported = false })
+        .catch((error) => {
+          if (cancelled || errorReported) return
+          errorReported = true
+          reportError(error)
+        })
+        .finally(scheduleRefresh)
+    }
+    refresh()
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [refreshPage, reportError])
+
+  async function perform<T>(action: () => Promise<T>): Promise<T> {
+    try {
+      return await action()
+    } catch (error) {
+      if (active.current) reportError(error)
+      throw error
+    }
+  }
+
+  async function updateRun(action: () => Promise<WorkflowRun>) {
+    const run = await perform(action)
+    if (!active.current) return
+    sequence.current += 1
+    setPage((previous) => ({ ...previous, runs: [run, ...previous.runs.filter((item) => item.id !== run.id)] }))
+  }
+
+  return (
+    <WorkflowPanel
+      runs={page.runs}
+      issues={page.issues}
+      onStart={(input) => updateRun(() => workflows.start(projectId, cwd, input))}
+      onResume={(id, input) => updateRun(() => workflows.resume(projectId, cwd, id, input))}
+      onRevealWorkspace={onRevealWorkspace}
+      onLoadMore={page.nextCursor ? async () => {
+        loadingHistory.current = true
+        try {
+          await perform(() => refreshPage(page.nextCursor))
+        } finally {
+          loadingHistory.current = false
+        }
+      } : undefined}
+      onResolveIssue={workflows.resolveIssue ? (id, action) => perform(async () => {
+        await workflows.resolveIssue?.(projectId, cwd, id, action)
+        if (active.current) await refreshPage()
+      }) : undefined}
+      onReport={workflows.report ? (attemptId) => perform(() => workflows.report!(projectId, cwd, attemptId)) : undefined}
+    />
+  )
 }

@@ -7,7 +7,7 @@ import type { NamedBotTaskAgent } from './named-bot-tasks'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery } from './project-bot-commands'
 import type { ProjectBotCommand } from './project-bot-commands'
 
-type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | 'input-list' | 'input-handled' | 'input-next-turn' | 'agent-list' | 'agent-models' | 'task-plan' | 'task-list' | 'task-wait' | 'task-start' | 'task-continue' | 'queue-start' | 'queue-status' | 'queue-wait' | 'queue-resume' | 'queue-pause'
+type BotCommand = 'list' | 'create' | 'send' | 'close' | 'events' | 'report' | 'input-list' | 'input-handled' | 'input-next-turn' | 'agent-list' | 'agent-models' | 'task-plan' | 'task-list' | 'task-wait' | 'task-start' | 'task-continue' | 'queue-start' | 'queue-status' | 'queue-wait' | 'queue-resume' | 'queue-pause' | 'workflow-list' | 'workflow-start' | 'workflow-resume'
 
 const MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024
 const MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1000
@@ -48,6 +48,9 @@ Usage:
   aio-bot queue-wait <batch-id> --timeout-ms <milliseconds> [--json]
   aio-bot queue-resume <batch-id> [--json]
   aio-bot queue-pause <batch-id> [--json]
+  aio-bot workflow-list [--json]
+  aio-bot workflow-start <omp|claude|codex|grok-build> <prompt>|--stdin [--json]
+  aio-bot workflow-resume <run-id> <continue|retry> <attempt-id> [--json]
 
 Commands operate within the current AIO Bot session.`
 
@@ -60,6 +63,16 @@ function hasControlCharacter(value: string): boolean {
     const code = character.charCodeAt(0)
     return code < 32 || code === 127
   })
+}
+
+function workflowResumeInput(action: unknown, attemptId: unknown) {
+  if (action !== 'continue' && action !== 'retry') {
+    fail('workflow-resume only supports continue or retry; resolve uncertain results in the AIO desktop app')
+  }
+  if (typeof attemptId !== 'string' || !/^[\da-f-]{36}$/i.test(attemptId)) {
+    fail('workflow-resume requires a valid attempt id')
+  }
+  return { action, attemptId }
 }
 
 export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } {
@@ -112,6 +125,27 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true } 
     }
     if (values.length) fail(`${command} accepts one batch id`)
     return { command, args: { batchId }, json }
+  }
+  if (command === 'workflow-list') {
+    if (values.length) fail('workflow-list accepts no arguments')
+    return { command, args: {}, json }
+  }
+  if (command === 'workflow-start') {
+    const agent = values.shift()
+    if (agent !== 'omp' && agent !== 'claude' && agent !== 'codex' && agent !== 'grok-build') {
+      fail('workflow-start requires omp, claude, codex, or grok-build')
+    }
+    if (values.length === 1 && values[0] === '--stdin') return { command, args: { agent, stdin: true }, json }
+    const prompt = values.join(' ')
+    if (!prompt || prompt.startsWith('--')) fail('workflow-start requires a prompt or --stdin')
+    return { command, args: { agent, prompt }, json }
+  }
+  if (command === 'workflow-resume') {
+    const [id, action, attemptId, ...extra] = values
+    if (!id || !/^[\da-f-]{36}$/i.test(id)) fail('workflow-resume requires a valid workflow id')
+    const input = workflowResumeInput(action, attemptId)
+    if (extra.length) fail('workflow-resume accepts only a run id, action, and attempt id')
+    return { command, args: { id, ...input }, json }
   }
   if (command === 'list') {
     if (values.length) fail('list does not accept positional arguments')
@@ -248,6 +282,14 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     body = { id: parsed.args.id }
   }
   if (parsed.command === 'task-list') path = '/v1/tasks'
+  if (parsed.command === 'workflow-list') path = '/v1/workflows'
+  if (parsed.command === 'workflow-start') {
+    path = '/v1/workflows'; method = 'POST'; body = { agent: parsed.args.agent, prompt: parsed.args.prompt }
+  }
+  if (parsed.command === 'workflow-resume') {
+    path = `/v1/workflows/${encodeURIComponent(String(parsed.args.id))}/resume`; method = 'POST'
+    body = { action: parsed.args.action, attemptId: parsed.args.attemptId }
+  }
   if (parsed.command === 'task-wait') {
     return waitForCurrentTask(baseUrl, token, String(parsed.args.task), namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs)
   }
@@ -321,6 +363,10 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
     if (!TASK_NAME.test(name)) fail('Named tasks require a valid task name')
     return '/v1/tasks/' + encodeURIComponent(name)
   }
+  const workflowPath = (id: string) => {
+    if (!/^[\da-f-]{36}$/i.test(id)) fail('Workflows require a valid run id')
+    return '/v1/workflows/' + encodeURIComponent(id)
+  }
   return {
     async create(agent: BotQueueAgent, options: { model?: string; initialPrompt?: string; fallbackTask?: string } = {}) {
       const receipt = await call('/v1/terminals', 'POST', { agent, ...options })
@@ -370,6 +416,15 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
     queueWait(batchId: string, timeoutMs: number) {
       if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_QUEUE_WAIT_MS) fail('Invalid queue wait timeout')
       return waitForQueue(baseUrl, token, queuePath(batchId), timeoutMs)
+    },
+    listWorkflows: () => call('/v1/workflows'),
+    startWorkflow: (input: { agent: BotQueueAgent; prompt: string }) => call('/v1/workflows', 'POST', input),
+    async resumeWorkflow(id: string, input: { action: 'continue' | 'retry'; attemptId: string }) {
+      const body = workflowResumeInput(input?.action, input?.attemptId)
+      if (Reflect.ownKeys(input).some((key) => key !== 'action' && key !== 'attemptId')) {
+        fail('workflow-resume accepts only action and attemptId')
+      }
+      return call(workflowPath(id) + '/resume', 'POST', body)
     },
   }
 }
@@ -515,7 +570,8 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
         fail('task-plan stdin must contain a JSON object with a tasks array')
       }
       parsed.args.tasks = plan.tasks
-    } else if (parsed.command === 'task-start' || parsed.command === 'task-continue' || parsed.command === 'project-send') parsed.args.prompt = value
+    } else if (parsed.command === 'task-start' || parsed.command === 'task-continue' || parsed.command === 'project-send'
+      || parsed.command === 'workflow-start') parsed.args.prompt = value
     else {
       if (Buffer.byteLength(JSON.stringify({ status: parsed.args.status, summary: value })) > MAX_REPORT_BODY_BYTES) {
         fail('Report summary exceeds the request limit after JSON encoding')

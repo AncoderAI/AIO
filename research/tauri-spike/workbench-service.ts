@@ -1,3 +1,5 @@
+import { AcpService } from './acp-service'
+import { RemoteService, type RemoteScope } from './remote-service'
 import { predictionPrompt, validPredictionId } from '../../src/lib/prediction-protocol'
 import { execFile } from 'node:child_process'
 import { listUnassignedIntegrations, releaseUnassignedIntegration } from './unassigned-integrations'
@@ -73,6 +75,7 @@ import { OmpHeadlessExecution } from './cli-plugins/omp/headless'
 import { OmpTerminalModelSwitch } from './omp-terminal-model-switch'
 import { defaultBotModel } from './bot-model'
 import { runOmpQueueTask } from './cli-plugins/omp/queue-runner'
+import { workflowProvision } from './workflow-provision'
 import { AgentWorktreeManager, isAgentWorktreeInput } from './agent-worktrees'
 import { SessionWorktreeAutomation } from './session-worktree-automation'
 import { recoverVerificationScratch } from './verification-scratch'
@@ -103,6 +106,8 @@ function previewUsage(profile: string) {
 
 interface WireRequest { id: string | number; channel: string; args: unknown[] }
 interface ServiceContext {
+  acp?: AcpService
+  remote?: { projectId: string; service: RemoteService }
   plugins: PluginService
   store: JsonStateStore
   discovery: HarnessDiscoveryService
@@ -943,9 +948,106 @@ async function dispatchModels(context: ServiceContext, agent: HeadlessProvider, 
   return gatewayDispatchModels(await context.gateway.config(), agent, status.credentials)
 }
 
+async function sendExistingBot(context: ServiceContext, scope: RemoteScope, id: string, prompt: string, signal: AbortSignal) {
+  const options = await projectBotTarget({
+    store: context.store, agentWorktrees: context.agentWorktrees, headless: context.headless,
+    readSession: (history, target, before, limit) => readProjectHeadlessSession(context, history, target, before, limit),
+  }, context.botConversations, scope, id, prompt)
+  signal.throwIfAborted()
+  const job = await dispatch(context, { id, channel: 'headless:start', args: [options] }, signal) as HeadlessJob
+  return { id: 'job:' + job.id, status: job.status }
+}
+
+function remoteForProject(context: ServiceContext, projectId: string) {
+  return new RemoteService({
+    async authorize(cwd) {
+      await authorizedCwd(context, cwd, projectId)
+      await projectHistoryScope(context, projectId)
+      return projectId
+    },
+    async listBots() {
+      const sessions = await listProjectHeadlessSessions(context, await projectHistoryScope(context, projectId))
+      return sessions.filter(row => row.role === 'bot' && row.resume && row.botConversationId
+        && row.botConversationId !== projectBotConversationId(projectId))
+        .map(({ id, title }) => ({ id, title }))
+    },
+    async readMessages(_, id) {
+      const session = await readProjectHeadlessSession(context, await projectHistoryScope(context, projectId), id)
+      if (session?.role !== 'bot' || session.id !== id) throw new Error('Bot unavailable')
+      return session.messages.map(({ role, text }) => ({ role, text }))
+    },
+    sendMessage: (scope, id, prompt, signal) => sendExistingBot(context, scope, id, prompt, signal),
+  })
+}
+
 async function dispatch(context: ServiceContext, request: WireRequest, startSignal?: AbortSignal): Promise<unknown> {
   const [first, second, third, fourth] = request.args
   switch (request.channel) {
+    case 'project-tools:request': {
+      const projectId = requireId(first, 'project id')
+      const cwd = await authorizedCwd(context, requireString(second, 'workspace', { min: 1, max: 4096 }), projectId)
+      const action = requireString(fourth, 'action', { min: 1, max: 64 })
+      if (context.shuttingDown) throw new Error('Workbench is shutting down')
+      const payload = request.args[4]
+      const data = { ...(isRecord(payload) ? payload : {}), cwd }
+      if (third === 'acp') {
+        context.acp ??= new AcpService(context.appDataPath)
+        return context.acp.request(action, data)
+      }
+      if (third !== 'remote') throw new TypeError('Unknown project tool')
+      if (context.remote && context.remote.projectId !== projectId) {
+        if (action === 'start') throw new Error('请先停止其他项目的共享')
+        if (action !== 'status') throw new Error('当前项目未共享')
+        return remoteForProject(context, projectId).request(action, data)
+      }
+      const service = context.remote?.service ?? remoteForProject(context, projectId)
+      const result = await service.request(action, data)
+      if (action === 'start') context.remote = { projectId, service }
+      if (action === 'stop') context.remote = undefined
+      return result
+    }
+    case 'workflows:page':
+    case 'workflows:report':
+    case 'workflows:resolve-issue': {
+      const control = context.botControl
+      if (!control) throw new Error('Workflow service is unavailable')
+      const projectId = requireId(first, 'project id')
+      const cwd = await authorizedCwd(context, requireString(second, 'workflow workspace', { min: 1, max: 4096 }), projectId)
+      const scope = { projectId, cwd }
+      if (request.channel === 'workflows:page') {
+        if (!isRecord(third)) throw new TypeError('Invalid workflow page query')
+        const query: import('../../src/types/workflow').WorkflowPageQuery = {}
+        if (third.cursor !== undefined) query.cursor = requireString(third.cursor, 'cursor', { min: 1, max: 1024 })
+        if (third.revision !== undefined) query.revision = requireString(third.revision, 'revision', { min: 1, max: 16384 })
+        return control.workflowPage(scope, query)
+      }
+      const id = requireId(third, 'workflow record')
+      if (request.channel === 'workflows:report') return control.workflowReport(scope, id)
+      if (fourth !== 'retry' && fourth !== 'acknowledge') throw new TypeError('Invalid recovery action')
+      return control.workflowResolveIssue(scope, id, fourth)
+    }
+    case 'workflows:list': {
+      const control = context.botControl
+      if (!control) throw new Error('Workflow service is unavailable')
+      const projectId = requireId(first, 'project id')
+      const cwd = await authorizedCwd(context, requireString(second, 'workflow workspace', { min: 1, max: 4096 }), projectId)
+      return control.workflowList({ projectId, cwd })
+    }
+    case 'workflows:start': {
+      const control = context.botControl
+      if (!control) throw new Error('Workflow service is unavailable')
+      const projectId = requireId(first, 'project id')
+      const cwd = await authorizedCwd(context, requireString(second, 'workflow workspace', { min: 1, max: 4096 }), projectId)
+      return control.workflowStart({ projectId, cwd }, third as import('../../src/types/workflow').WorkflowStartInput)
+    }
+    case 'workflows:resume': {
+      const control = context.botControl
+      if (!control) throw new Error('Workflow service is unavailable')
+      const projectId = requireId(first, 'project id')
+      const cwd = await authorizedCwd(context, requireString(second, 'workflow workspace', { min: 1, max: 4096 }), projectId)
+      const id = requireId(third, 'workflow id')
+      return control.workflowResume({ projectId, cwd }, id, fourth as import('../../src/types/workflow').WorkflowResumeInput)
+    }
     case 'feishu:status': return context.feishu.status()
     case 'feishu:configure': return context.feishu.configure(first, second)
     case 'feishu:pair': return context.feishu.pair(requireId(first, 'headless job id'))
@@ -1755,6 +1857,13 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
     signal: AbortSignal
     onDelta(text: string): void
   }) => {
+    for (const system of [FOLLOW_UP_SYSTEM_PROMPT, BOT_SYSTEM_PROMPT, PROJECT_BOT_SYSTEM_PROMPT]) {
+      const prefix = system + '\n\nUser task:\n'
+      if (prompt.startsWith(prefix)) {
+        prompt = prompt.slice(prefix.length)
+        break
+      }
+    }
     if (prompt === 'AIO smoke login error') throw new Error('Claude Code: Not logged in')
     if (prompt === 'AIO smoke wait for cancel') {
       await new Promise<never>((_resolve, reject) => {
@@ -1840,6 +1949,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
   })
   const ompHeadless = new OmpHeadlessExecution({
     smoke: smoke && !liveCli,
+    smokePromptPrefix: FOLLOW_UP_SYSTEM_PROMPT + '\n\nUser task:\n',
     agents,
     requireSessionPath: (path) => sessions.requireSessionPath(path),
     summaryReader: ompSessionServiceOptions().summaryReader,
@@ -2298,16 +2408,19 @@ After context compaction or a restart, use task-list --json to find your existin
   context.botControl = new BotControlService(undefined, {
     discoveryFile: join(homedir(), '.aio', 'control-v1.json'),
     directory: resolve(appDataPath, 'bot-task-queues-v1'),
+    workflowDatabase: resolve(appDataPath, 'workflows-v1.sqlite'),
+    workflowProvision: workflowProvision(context.agentWorktrees),
+    workflowAuthorize: ({ cwd, projectId }) => authorizedCwd(context, cwd, projectId),
+    workflowIdentity: (cwd, projectId) => resolveNamedBotWorkspaceIdentity(cwd, projectId, {
+      authorize: (path, grant) => authorizedCwd(context, path, grant),
+      findManaged: async (grant) => {
+        const record = await context.agentWorktrees.findByProjectId(grant)
+        if (record?.trash) throw new Error('Restore the worktree from the recycle bin before starting a workflow')
+        return record
+      },
+    }),
     namedTasks,
-    sendProjectBot: async (scope, id, prompt, signal) => {
-      const options = await projectBotTarget({
-        store: context.store, agentWorktrees: context.agentWorktrees, headless: context.headless,
-        readSession: (history, target, before, limit) => readProjectHeadlessSession(context, history, target, before, limit),
-      }, context.botConversations, scope, id, prompt)
-      signal.throwIfAborted()
-      const job = await dispatch(context, { id, channel: 'headless:start', args: [options] }, signal) as HeadlessJob
-      return { id: 'job:' + job.id, status: job.status }
-    },
+    sendProjectBot: (scope, id, prompt, signal) => sendExistingBot(context, scope, id, prompt, signal),
     readProject: async (scope, command, query) => {
       if (command === 'project-changes') {
         await validateProjectBotScope(context, scope.projectId, scope.cwd, projectBotConversationId(scope.projectId))
@@ -2329,13 +2442,40 @@ After context compaction or a restart, use task-list --json to find your existin
       listAgents: () => dispatchAgents(context),
       listModels: (agent, cwd, projectId) => dispatchModels(context, agent, cwd, projectId),
     },
-    createWorkspace: (cwd) => context.agentWorktrees.create(cwd, { kind: 'terminal', agent: 'omp' }),
-    runCodex: async ({ cwd, projectId, prompt, model, environment, signal }) => {
+    createWorkspace: async (cwd) => {
+      if (context.smoke && !context.liveCli) {
+        const project = context.store.getProjects().find((entry) => entry.primaryFolder === cwd)
+        if (!project) throw new Error('Missing isolated smoke project')
+        return { cwd, projectId: project.id }
+      }
+      return context.agentWorktrees.create(cwd, { kind: 'terminal', agent: 'omp' })
+    },
+    runCodex: async ({ cwd, projectId, prompt, model, environment, signal, beforeDispatch }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
+      if (context.smoke && !context.liveCli) {
+        await beforeDispatch?.()
+        signal.throwIfAborted()
+        const stage = /^Execute only this workflow stage: ([a-z]+)\./.exec(prompt)?.[1]
+        if (!stage) throw new Error('Workflow smoke stage is missing from the execution prompt')
+        const invocationLog = resolve(appDataPath, 'workflow-smoke-invocations.jsonl')
+        const childScript = [
+          "const { appendFileSync } = require('node:fs')",
+          "const { randomUUID } = require('node:crypto')",
+          "const [log, stage] = process.argv.slice(1)",
+          "appendFileSync(log, JSON.stringify({ invocationId: randomUUID(), stage, pid: process.pid, parentPid: process.ppid, at: Date.now() }) + '\\n')",
+          "process.stdout.write('AIO smoke workflow child completed: ' + stage)",
+        ].join(';')
+        const run = promisify(execFile)
+        const result = await run(process.execPath, ['-e', childScript, invocationLog, stage], {
+          cwd: workspace, windowsHide: true, signal,
+        })
+        return 'AIO status: completed\n' + result.stdout.trim()
+      }
       const executable = await context.codingPlugins.requireReady('codex')
       const { createCodexRunner } = await import('./cli-plugins/codex/coding')
       const runner = createCodexRunner(codexRunnerOptions())
       try {
+        await beforeDispatch?.()
         const result = await runner.run({
           executable, cwd: workspace, prompt, model, signal, onDelta: () => undefined,
           environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
@@ -2345,19 +2485,21 @@ After context compaction or a restart, use task-list --json to find your existin
         await runner.close()
       }
     },
-    runOmp: async ({ cwd, projectId, prompt, model, environment, signal }) => {
+    runOmp: async ({ cwd, projectId, prompt, model, environment, signal, beforeDispatch }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
+      await beforeDispatch?.()
       return runOmpQueueTask(context.ompHeadless, {
         cwd: workspace, prompt, model, signal,
         environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
       })
     },
-    runClaude: async ({ cwd, projectId, prompt, environment, signal }) => {
+    runClaude: async ({ cwd, projectId, prompt, environment, signal, beforeDispatch }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
       const executable = await context.codingPlugins.requireReady('claude')
       const { createClaudeRunner } = await import('./cli-plugins/claude/coding')
       const runner = createClaudeRunner(claudeRunnerOptions())
       try {
+        await beforeDispatch?.()
         const result = await runner.run({
           executable, cwd: workspace, prompt, signal, onDelta: () => undefined,
           environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
@@ -2367,9 +2509,10 @@ After context compaction or a restart, use task-list --json to find your existin
         await runner.close()
       }
     },
-    runGrok: async ({ cwd, projectId, prompt, model, environment, signal }) => {
+    runGrok: async ({ cwd, projectId, prompt, model, environment, signal, beforeDispatch }) => {
       const workspace = await authorizedCwd(context, cwd, projectId)
       await context.grokBuild.requireReady()
+      await beforeDispatch?.()
       const result = await context.grokBuild.provider.run({
         executable: process.execPath, cwd: workspace, prompt, model, signal, onDelta: () => undefined,
         environment: { ...environment, AIO_BOT_CLI: resolve(__dirname, 'aio-bot-cli.cjs'), AIO_BOT_NODE: process.execPath },
@@ -2377,6 +2520,7 @@ After context compaction or a restart, use task-list --json to find your existin
       return result.finalText
     },
   })
+  context.botControl.initializeWorkflows()
   activeBotControl = context.botControl
   const recoverHeadless = async () => {
     const pendingTurns = await context.headlessRecovery.list()
@@ -2548,6 +2692,8 @@ After context compaction or a restart, use task-list --json to find your existin
     return completed
   }
   context.shuttingDown = true
+  context.acp?.close()
+  if (context.remote) await waitForShutdown('remote sharing', context.remote.service.close(), 750)
   context.feishu.disable()
   usageWorker.close()
   const admittedWrites = Promise.all([queue, context.stopWorktreeRetry()])
@@ -2559,6 +2705,8 @@ After context compaction or a restart, use task-list --json to find your existin
   // Finish an in-flight mutation before closing its store. Leave the final
   // two seconds for checkpoints, and never report a timed-out write as saved.
   const writesFinished = await waitForShutdown('request queue and worktree disposal', admittedWrites)
+  // A listener may have finished binding while shutdown drained the request queue.
+  if (context.remote) await waitForShutdown('remote listener cleanup', context.remote.service.close(), 750)
   await waitForShutdown('worktree settlement', Promise.allSettled([...context.settlingWorktreeProjects.values()]), 500)
   const deliveryBudget = Math.max(0, Math.min(750, operationalDeadline - Date.now()))
   if (!await context.worktreeAutomation.drain(deliveryBudget)) {

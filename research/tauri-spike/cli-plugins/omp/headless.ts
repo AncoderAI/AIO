@@ -13,6 +13,7 @@ interface OmpSessionMetadata { projectPath: string }
 
 export interface OmpHeadlessOptions {
   smoke: boolean
+  smokePromptPrefix?: string
   agents: Pick<AgentRpcManager, 'startUnattended' | 'runPromptWithOutcome' | 'command' | 'stop' | 'has' | 'list'>
   requireSessionPath(path: string): Promise<string>
   summaryReader?: (path: string, stat: Stats) => Promise<OmpSessionMetadata>
@@ -113,6 +114,8 @@ export class OmpHeadlessExecution {
   }
 
   private startSmoke(cwd: string, prompt: string, resume?: string): OmpStartReceipt {
+    const prefix = this.options.smokePromptPrefix
+    if (prefix && prompt.startsWith(prefix)) prompt = prompt.slice(prefix.length)
     const runtimeId = randomUUID()
     if (resume && (dirname(resolve(resume)) !== cwd || !/^\.aio-smoke-omp-[0-9a-f-]{36}\.jsonl$/.test(basename(resume)))) {
       throw new Error('OMP session belongs to a different project')
