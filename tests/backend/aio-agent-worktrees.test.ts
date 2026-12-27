@@ -79,6 +79,12 @@ describe('AgentWorktreeManager', () => {
     expect((await git(bot.cwd, 'rev-parse', 'HEAD')).stdout.trim()).toBe(mainHead)
     const ordinary = await manager.create(linked, { kind: 'headless', agent: 'codex' })
     expect(ordinary).toMatchObject({ baseCommit: linkedHead, targetBranch: 'linked-topic' })
+    if (detached) {
+      await git(linked, 'worktree', 'remove', bot.cwd)
+      const restored = await managerFor(root, 'fresh').recover({ ...bot, repositoryPath: linked })
+      expect(restored.targetBranch).toBeUndefined()
+      expect(restored.baseCommit).toBe(mainHead)
+    }
   }, 30_000)
 
   it('finishes registration after a crash following checkout of an advanced session tip', async () => {

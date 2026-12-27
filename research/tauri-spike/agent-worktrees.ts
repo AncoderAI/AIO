@@ -115,7 +115,9 @@ async function recoveryPoint(input: AgentWorktreeRecoveryInput) {
   if (!bot && !base) throw new Error('The recorded session worktree base commit is unavailable')
   let targetBranch = input.targetBranch
   let target = targetBranch && await tip(`refs/heads/${targetBranch}`)
-  if (!target) {
+  // A recorded Bot base without a branch came from a detached checkout.
+  const detachedBase = bot && input.baseCommit && !input.targetBranch
+  if (!target && !detachedBase) {
     if (!bot) throw new Error('The recorded session worktree target branch is unavailable')
     targetBranch = await git('symbolic-ref', '--quiet', '--short', 'HEAD')
     target = await tip('HEAD')

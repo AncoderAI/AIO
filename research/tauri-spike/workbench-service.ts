@@ -1465,7 +1465,7 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         })
       }
       const fresh = await context.agentWorktrees.create(owner.primaryFolder, input)
-      return { ...fresh, recoveryWarning: `原工作树目录已被占用，已从 ${fresh.targetBranch} (${fresh.baseCommit.slice(0, 12)}) 新建工作树并继续。` }
+      return { ...fresh, recoveryWarning: `原工作树目录已被占用，已从 ${fresh.targetBranch ?? 'HEAD'} (${fresh.baseCommit.slice(0, 12)}) 新建工作树并继续。` }
     }
     case 'projects:create-agent-worktree': {
       const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })

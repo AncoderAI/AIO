@@ -724,6 +724,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
     unavailableWorktrees.current.delete(record.id)
     updateTab(scope, tab.id, {
       projectId: record.projectId, cwd: record.cwd, branch: record.branch, worktreeId: record.id,
+      createdFrom: undefined, sourceBranch: record.targetBranch ?? record.baseCommit?.slice(0, 8),
       readOnly: false, archiveOnly: false, resume: undefined,
     })
     return { mergeHistory: record.mergeHistory, recoveryWarning: record.recoveryWarning }
@@ -1432,7 +1433,7 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           sourceCwd={tab.sourceCwd}
           worktreeId={tab.worktreeId}
           sourceBranch={tab.sourceBranch}
-          createdFrom={tab.createdFrom}
+          createdFrom={tab.readOnly ? undefined : tab.createdFrom}
           choice={tab.provider}
           model={tab.provider === 'grok-build' ? tab.grokBuildModel
             : tab.provider === 'codex' ? tab.codexModel : getModelRoute?.(tab.provider)}
