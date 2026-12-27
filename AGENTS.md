@@ -5,6 +5,10 @@
 - AIO has migrated to Tauri. Use Tauri for desktop development, debugging, UI verification, builds, and packaging.
 - Leave Electron-specific code, tests, and packaging untouched unless the user explicitly requests Electron work. Some modules under `electron/main/` are imported by the Tauri workbench service. Treat those modules as shared code and verify changes through Tauri.
 
+## Project Bot
+
+Before each Project Bot change, read both `research/tauri-spike/project-bot/ARCHITECTURE.md` and `research/tauri-spike/project-bot/FEATURES.md`. Prefer a Skill using existing tools for reusable workflows. Keep enforcement in the host. Update both documents in the same iteration and commit, including validation and any unchanged boundaries.
+
 ## Project Structure
 
 - `src/` contains the React and TypeScript workbench. Put UI in `src/components/`, React state and effects in `src/hooks/`, and shared logic and API types in `src/lib/` and `src/types/`.
