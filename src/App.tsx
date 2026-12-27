@@ -2054,20 +2054,20 @@ export default function App() {
                   legacyTitle={activeSession ? HARNESS_SHORT_NAMES[activeSession.harness] : undefined}
                   legacyUpdatedAt={activeSession?.updatedAt}
                   legacyMessages={workspace.messages}
-                  legacy={(visible, controls, codexModel, codexReasoningEffort) => <>
+                  legacyAgent={!workspace.activeSessionId}
+                  legacy={(visible, controls, codexModel, codexReasoningEffort, agent) => <>
                     {workspace.activeSessionId ? ordinaryConversation(controls) : null}
                     <HeadlessBotWorkspace
                       skills={pluginSkills.skills} onEnableSkill={enableWorkspaceSkill}
                       projectId={activeProject?.id}
                       cwd={activeCwd}
-                      choice={defaultWorkspaceCli ?? 'none'}
-                      model={defaultWorkspaceCli === 'codex' ? codexModel : configuredGatewayRoute(defaultWorkspaceCli)}
+                      {...agent}
+                      model={agent.choice === 'codex' ? codexModel : configuredGatewayRoute(agent.choice)}
                       codexReasoningEffort={codexReasoningEffort}
                       resolveModelRoute={resolveGatewayRoute}
                       showEmpty={false}
                       onMessageAccepted={settingsState.settings.headlessWorkspaceCards ? () => headlessTabsRef.current?.showConversation() : undefined}
                       botPicker={controls}
-                      available={!registry || ompReady}
                       visible={visible && !workspace.activeSessionId}
                       messageEnterAction={settingsState.settings.messageEnterAction}
                       onOpenFileLink={bridge ? openTranscriptFile : undefined}

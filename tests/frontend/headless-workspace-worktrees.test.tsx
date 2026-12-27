@@ -112,9 +112,11 @@ it.each([
     expect(container.querySelector('textarea')).toBe(input)
     expect(run).toHaveBeenCalledTimes(2)
     expect(run.mock.calls[1][0]).toMatchObject({
-      projectId: 'grant', cwd: '/tree', worktreeId: 'tree', prompt: expect.stringContaining(prompt),
+      projectId: 'grant', cwd: '/tree', worktreeId: 'tree', prompt,
       botConversationId: run.mock.calls[0][0].botConversationId,
     })
+    expect(run.mock.calls[1][0].botHandoffFrom).toBeUndefined()
+    expect(run.mock.calls[1][0].resume).toBeUndefined()
     const statuses = container.querySelectorAll('.headless-bot-workspace__messages.scroll-area [role="status"]')
     expect([...statuses].filter((status) => status.textContent === message)).toHaveLength(1)
     const composer = container.querySelector('.headless-bot-workspace__composer')
@@ -1166,6 +1168,9 @@ it.each([
       botConversationId: 'conversation',
     })
     expect(page.textContent).toContain('Resumed from main (abc123)')
+    expect(run.mock.calls[0][0]).not.toHaveProperty('botHandoffFrom')
+    expect(run.mock.calls[0][0].prompt).toMatch(/^\[AIO Bot recovery\]/)
+    expect(run.mock.calls[0][0].prompt).not.toContain('[AIO Bot handoff]')
     expect(run.mock.calls[0][0].prompt).toContain('ab12345 merged feature')
     expect(run.mock.calls[0][0].resume).toBeUndefined()
     expect(run.mock.calls[0][0].prompt).toContain('Saved reply')

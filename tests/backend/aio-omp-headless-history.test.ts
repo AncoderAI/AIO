@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { describe, expect, it } from 'vitest'
 import type { HeadlessSession, HeadlessSessionSummary, TranscriptMessage } from '../../src/types/api'
+import { buildAgentHandoffPrompt, buildBotHandoffPrompt, buildBotRecoveryPrompt } from '../../src/lib/bot-handoff'
 import { ompHeadlessConversationId, ompHeadlessSummary, ompHeadlessTranscript, ompHeadlessTranscriptPage } from '../../research/tauri-spike/headless-history'
 
 function ompBucket(cwd: string, legacy = false): string {
@@ -247,6 +248,31 @@ describe('OMP headless history', () => {
     })
     expect(summary.id).toMatch(/^omp:[0-9a-f]{64}$/)
     expect(ompHeadlessSummary('project-one', { ...session, title: 'Renamed' }).id).toBe(summary.id)
+  })
+
+  it('hides Bot handoff and recovery history from OMP titles and latest input', () => {
+    const history = [{ role: 'user', text: 'Private task' }]
+    const prefix = 'You are the AIO Bot for this workspace.\n\nUser task:\n'
+    const title = prefix + buildBotHandoffPrompt(history, 'pi', 'Check results')
+    const lastUserInput = prefix + buildBotRecoveryPrompt(history, 'Continue')
+    expect(ompHeadlessSummary('project', {
+      id: 'native', harness: 'omp', filePath: '/sessions/target.jsonl', projectPath: '/tree',
+      title, lastUserInput, createdAt: '', updatedAt: '', status: 'idle', depth: 0,
+    })).toMatchObject({ role: 'bot', title: 'Check results', lastUserInput: 'Continue' })
+  })
+
+  it('shows the request for an ordinary OMP handoff and retains the context without Bot identity', () => {
+    const wrapped = buildAgentHandoffPrompt([{ role: 'user', text: 'Original task' }], 'codex', 'Check results')
+    const prompt = 'You are running as an AIO headless coding agent.\n\nUser task:\n' + wrapped
+    const summary = ompHeadlessSummary('project', {
+      id: 'native', harness: 'omp', filePath: '/sessions/target.jsonl', projectPath: '/tree',
+      title: prompt, lastUserInput: prompt, createdAt: '', updatedAt: '', status: 'idle', depth: 0,
+    })
+    expect(summary).toMatchObject({ title: 'Check results', lastUserInput: 'Check results', cwd: '/tree', resume: '/sessions/target.jsonl' })
+    expect(summary.role).toBeUndefined()
+    const transcript: TranscriptMessage[] = [{ id: '1', role: 'user', parts: [{ type: 'text', text: prompt }] }]
+    expect(ompHeadlessConversationId(transcript)).toBeUndefined()
+    expect(ompHeadlessTranscript(transcript)).toEqual([{ role: 'user', text: wrapped }])
   })
 
   it('recovers visible user and assistant text without exposing tool arguments or Bot bootstrap instructions', () => {

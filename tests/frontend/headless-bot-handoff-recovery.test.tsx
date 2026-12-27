@@ -41,11 +41,11 @@ const session: HeadlessSession = {
   ],
 }
 
-async function switchProvider(available = false) {
+async function switchProvider(available = false, source = session) {
   function Tab() {
     const [choice, setChoice] = useState<HeadlessProvider>('codex')
     return <HeadlessBotWorkspace {...botTab} choice={choice}
-      initialSession={session} available={available || choice === 'codex'}
+      initialSession={source} available={available || choice === 'codex'}
       onBotHandoff={setChoice} handoffProviders={['omp']} />
   }
   await act(async () => root.render(<I18nProvider preference="en"><Tab /></I18nProvider>))
@@ -84,6 +84,17 @@ it('keeps a pending instruction and minimal context only for its exact handoff s
   expect(run.mock.calls[0][0].resume).toBeUndefined()
 })
 
+it('preserves the original goal across two handoffs with a restart before the last admission', async () => {
+  await switchProvider(false, { ...session, messages: [
+    { role: 'user', text: '[AIO Bot handoff] 来源：pi\n> 原始目标：Repair login\n> 助手：private intermediate output\n--- 当前请求 ---\nCheck cookies' },
+    { role: 'assistant', text: 'Found stale cookie' },
+  ] })
+  expect(JSON.stringify(localStorage)).not.toContain('private intermediate output')
+  await restart()
+  expect(run.mock.calls[0][0].prompt).toMatch(/Repair login[\s\S]*Check cookies[\s\S]*Found stale cookie/)
+  expect(container.textContent).not.toContain('[AIO Bot handoff]')
+})
+
 it('does not replay an instruction interrupted during admission', async () => {
   await switchProvider(true)
   expect(run).toHaveBeenCalledTimes(1)
@@ -114,4 +125,16 @@ it('requires reattachment even for an image-only pending entry', async () => {
   expect(run).not.toHaveBeenCalled()
   expect(container.textContent).toContain('Reattach files')
   expect(container.textContent).toContain('proof.png')
+})
+
+it.each(['quota-low', 'quota-exhausted', 'manual'])('ignores a legacy %s handoff on restart', async (reason) => {
+  await switchProvider()
+  const key = Object.keys(localStorage).find((key) => key.endsWith(':omp'))!
+  const saved = JSON.parse(localStorage.getItem(key)!)
+  saved.handoff.reason = reason
+  localStorage.setItem(key, JSON.stringify(saved))
+  await restart()
+  expect(run).not.toHaveBeenCalled()
+  expect(container.textContent).not.toContain('Handed off')
+  expect(container.textContent).not.toContain('Repair login')
 })

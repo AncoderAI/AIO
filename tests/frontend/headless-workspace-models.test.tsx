@@ -3,6 +3,8 @@
 import { act, createRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HeadlessBotWorkspace } from '../../src/components/HeadlessBotWorkspace'
+import { buildAgentHandoffPrompt } from '../../src/lib/bot-handoff'
 import { HeadlessWorkspaceTabs, type HeadlessWorkspaceTabsHandle } from '../../src/components/HeadlessWorkspaceTabs'
 import { I18nProvider } from '../../src/lib/i18n'
 import { projectBotConversationId } from '../../src/lib/project-bot'
@@ -34,7 +36,6 @@ describe('HeadlessWorkspaceTabs model controls', () => {
   const renderCodexBot = async (
     limits: SubscriptionUsage['limits'],
     disabled: HeadlessProvider[] = [],
-    otherAccounts: SubscriptionUsage[] = [],
     projectBot = false,
   ) => {
     const cwd = 'C:\\repo'
@@ -51,7 +52,6 @@ describe('HeadlessWorkspaceTabs model controls', () => {
       list: vi.fn(async () => [
         { provider: 'Cursor', limits: [{ label: 'Unrelated', remainingPercent: 0, resetsAt: Date.now() + 60_000 }] },
         { provider: 'Codex', limits },
-        ...otherAccounts,
       ]),
     }
     const listCodexModels = async () => [
@@ -90,7 +90,7 @@ describe('HeadlessWorkspaceTabs model controls', () => {
       }, cwd))
     }
     await showProject('project')
-    expect(subscriptions.list).toHaveBeenCalledOnce()
+    expect(subscriptions.list).not.toHaveBeenCalled()
     return Object.assign(run, { showProject })
   }
 
@@ -104,44 +104,51 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     await act(async () => input.form!.requestSubmit())
   }
 
-  const targetCheckbox = (target: string) =>
-    activePage().querySelector<HTMLInputElement>(`.headless-auto-handoff input[value="${target}"]`)!
-  const toggleTarget = (target: string) => act(() => targetCheckbox(target).click())
+  const handoffButton = () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-bot-handoff"] button')!
+  const openTargets = async () => {
+    await act(async () => handoffButton().click())
+    return [...activePage().querySelectorAll<HTMLButtonElement>('[data-testid="headless-bot-handoff"] [role="menuitemradio"]')]
+  }
+  const selectTarget = async (name: string) => {
+    const options = await openTargets()
+    await act(async () => options.find((option) => option.textContent === name)!.click())
+  }
   const lowQuota = () => [{ label: 'Active', remainingPercent: 1, resetsAt: Date.now() + 60_000 }]
 
-  it('keeps low-quota sends on Codex by default', async () => {
+  it('ignores legacy automatic permissions and quota even with history and slash text', async () => {
+    localStorage.setItem('aio.bot.auto-handoff.v1', JSON.stringify({ project: ['claude', 'omp'] }))
     const run = await renderCodexBot(lowQuota())
-    expect(activePage().textContent).toContain('conversation history and current attachments')
-    expect(targetCheckbox('claude').checked).toBe(false)
-    await sendBotInput('Private context')
+    expect(activePage().textContent).not.toContain('Auto handoff')
+    expect(activePage().querySelector('.headless-auto-handoff')).toBeNull()
+    await sendBotInput('Discuss /handoff omp')
     expect(run).toHaveBeenCalledOnce()
-    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', resume: 'original-resume' })
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', resume: 'original-resume', prompt: 'Discuss /handoff omp' })
+    expect(run.mock.calls[0][0]).not.toHaveProperty('botHandoffFrom')
   })
 
-  it('isolates automatic handoff permissions by project even at the same path', async () => {
+  it('only offers other ready Agents and leaves the Bot unchanged when dismissed', async () => {
+    const run = await renderCodexBot(lowQuota(), ['claude', 'pi'])
+    expect((await openTargets()).map((button) => button.textContent)).toEqual(['OMP', 'Grok Build'])
+    await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+    expect(handoffButton().getAttribute('aria-expanded')).toBe('false')
+    expect(run).not.toHaveBeenCalled()
+    await sendBotInput('Keep this Bot')
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', resume: 'original-resume', prompt: 'Keep this Bot' })
+    expect(run.mock.calls[0][0]).not.toHaveProperty('botHandoffFrom')
+  })
+
+  it('opens a separate Bot without transferring history or interpreting text', async () => {
     const run = await renderCodexBot(lowQuota())
-    toggleTarget('claude')
-    expect(targetCheckbox('claude').checked).toBe(true)
-    await run.showProject('other')
-    expect(targetCheckbox('claude').checked).toBe(false)
-    await sendBotInput('Keep this project on Codex')
-    expect(run.mock.calls[0][0].pluginId).toBe('codex')
-    await run.showProject('project')
-    expect(targetCheckbox('claude').checked).toBe(true)
+    await act(async () => ref.current!.openTab('omp', 'bot'))
+    expect(activePage().textContent).not.toContain('Earlier context')
+    await sendBotInput('交接给 Claude 吗？')
+    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'omp', prompt: '交接给 Claude 吗？' })
+    expect(run.mock.calls[0][0].botConversationId).not.toBe('original-conversation')
+    expect(run.mock.calls[0][0]).not.toHaveProperty('botHandoffFrom')
   })
 
-  it('honors revocation and skips ready targets without permission', async () => {
+  it('hands off in place only on selection and uses the displayed target model on send', async () => {
     const run = await renderCodexBot(lowQuota())
-    toggleTarget('claude')
-    toggleTarget('pi')
-    toggleTarget('claude')
-    await sendBotInput('Only PI is allowed')
-    await vi.waitFor(() => expect(run.mock.lastCall?.[0].pluginId).toBe('pi'))
-  })
-
-  it('hands off a low-quota Codex tab in place and sends with the displayed target model', async () => {
-    const run = await renderCodexBot([{ label: 'Active', remainingPercent: 5, resetsAt: Date.now() + 60_000 }])
-    toggleTarget('claude')
     const input = botInput()
     await act(async () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-codex-model-picker"] button')!.click())
     const model = [...activePage().querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
@@ -149,6 +156,8 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     act(() => model.click())
     expect(activePage().textContent).toContain('Codex Old')
 
+    await selectTarget('Claude Code')
+    expect(run).not.toHaveBeenCalled()
     await sendBotInput('Continue from here')
     await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
     expect(botInput()).toBe(input)
@@ -158,7 +167,7 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     expect(activePage().textContent).toContain('Earlier context')
     const request = run.mock.calls[0][0]
     expect(request).toMatchObject({
-      pluginId: 'claude', model: 'claude-route', botConversationId: 'original-conversation',
+      pluginId: 'claude', model: 'claude-route', botConversationId: 'original-conversation', botHandoffFrom: 'codex',
       prompt: expect.stringContaining('Continue from here'),
     })
     expect(request.resume).toBeUndefined()
@@ -169,58 +178,145 @@ describe('HeadlessWorkspaceTabs model controls', () => {
     expect(snapshot).not.toContain('codex-old')
   })
 
-  it('keeps Codex for expired, unknown and above-threshold quota windows', async () => {
-    const run = await renderCodexBot([
-      { label: 'Expired', remainingPercent: 1, resetsAt: Date.now() - 1 },
-      { label: 'Unknown reset', remainingPercent: 0 },
-      { label: 'Unknown percentage', resetsAt: Date.now() + 60_000 },
-      { label: 'Above threshold', remainingPercent: 5.1, resetsAt: Date.now() + 60_000 },
-    ])
-    toggleTarget('claude')
-    await sendBotInput('Use Codex')
-    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
-    expect(run.mock.calls[0][0]).toMatchObject({
-      pluginId: 'codex', resume: 'original-resume', botConversationId: 'original-conversation',
+  const showDefault = async (projectId: string) => {
+    const cliPlugins = (['omp', 'codex'] as const).map((id): CodingCliPluginStatus => ({
+      id, name: id, version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true,
+    }))
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      projectId={projectId} cwd="/other" defaultProvider="omp" cliPlugins={cliPlugins} legacyAgent
+      legacy={(visible, controls, _model, _effort, agent) => <HeadlessBotWorkspace {...agent}
+        visible={visible} botPicker={controls} projectId={projectId} cwd="/other" />}
+    /></I18nProvider>))
+  }
+
+  it('restores a default composer selection before the first send even when its project loads late', async () => {
+    const run = await renderCodexBot([])
+    await showDefault('other')
+    await sendBotInput('Default workspace task')
+    await act(async () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-agent-handoff"] button')!.click())
+    await act(async () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-agent-handoff"] [role="menuitemradio"]')!.click())
+    act(() => root.unmount())
+    root = createRoot(container)
+    await showDefault('unrelated')
+    expect(activePage().textContent).not.toContain('Default workspace task')
+    await showDefault('other')
+    expect(run).toHaveBeenCalledOnce()
+    run.mockResolvedValueOnce({
+      id: 'bound', cancel: async () => true,
+      result: Promise.resolve({ id: 'bound', pluginId: 'codex' as const, status: 'completed', text: 'Done', resume: 'bound-token' }),
     })
+    await sendBotInput('Continue')
+    expect(run.mock.calls[1][0]).toMatchObject({ pluginId: 'codex', prompt: expect.stringContaining('Default workspace task') })
+    expect(run.mock.calls[1][0].resume).toBeUndefined()
+    act(() => root.unmount())
+    root = createRoot(container)
+    await showDefault('other')
+    await sendBotInput('After restart')
+    expect(run.mock.calls[2][0]).toMatchObject({ pluginId: 'codex', resume: 'bound-token', prompt: 'After restart' })
   })
 
-  it('does not infer low quota from another Codex account when the active account is unknown', async () => {
-    const resetsAt = Date.now() + 60_000
-    const run = await renderCodexBot([{ label: 'Weekly', remainingPercent: 80, resetsAt }], [], [
-      { provider: 'Codex', accountIndex: 2, limits: [{ label: 'Weekly', remainingPercent: 0, resetsAt }] },
-    ])
-    toggleTarget('claude')
-    await sendBotInput('Continue here')
-    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex', resume: 'original-resume' })
-  })
-
-  it.each([
-    { unavailable: ['claude'] as HeadlessProvider[], target: 'omp' },
-    { unavailable: ['claude', 'omp'] as HeadlessProvider[], target: 'pi' },
-  ])('automatically selects $target when higher priority providers are unavailable', async ({ unavailable, target }) => {
-    const run = await renderCodexBot([{ label: 'Active', remainingPercent: 1, resetsAt: Date.now() + 60_000 }], unavailable)
-    for (const provider of ['claude', 'omp', 'pi']) toggleTarget(provider)
-    await sendBotInput('Continue with an available provider')
-    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
-    expect(activeModel('bot').textContent).toBe(`${target}-route`)
-    expect(run.mock.calls[0][0]).toMatchObject({
-      pluginId: target, model: `magpie/${target}-route`, botConversationId: 'original-conversation', botHandoffFrom: 'codex',
+  it.each(['ordinary', 'bot'])('restarts a bound %s history tab on the target and hands off again', async (role) => {
+    const run = await renderCodexBot([])
+    const cwd = 'C:\\repo'
+    const bot = role === 'bot'
+    if (!bot) await act(async () => { ref.current!.restoreSession({
+      id: 'ordinary-source', projectId: 'project', cwd, pluginId: 'codex', updatedAt: '', title: 'Source',
+      resume: 'source-token', messages: [{ role: 'user', text: 'Earlier context' }],
+    }, cwd) })
+    run.mockResolvedValueOnce({
+      id: 'first', cancel: async () => true,
+      result: Promise.resolve({ id: 'first', pluginId: 'omp' as const, status: 'completed', text: 'done', resume: 'target-token' }),
     })
-    expect(run.mock.calls[0][0].resume).toBeUndefined()
+    await sendBotInput('/handoff omp')
+    expect(run.mock.calls[0][0].pluginId).toBe('omp')
+    const target = {
+      id: 'target', projectId: 'project', cwd, pluginId: 'omp', resume: 'target-token',
+      ...(bot ? { role: 'bot', botConversationId: 'original-conversation' } : {}),
+      updatedAt: '', title: 'Target', messages: [
+        { role: 'user', text: run.mock.calls[0][0].prompt },
+        { role: 'assistant', text: 'Intermediate progress' },
+      ],
+    }
+    act(() => root.unmount())
+    root = createRoot(container)
+    const readSession = vi.fn(async () => target)
+    Object.assign(window.prime!.headless!, { listSessions: async () => [
+      { ...target, id: 'foreign-project', projectId: 'other' },
+      { ...target, id: 'foreign-tree', cwd: '/elsewhere' },
+      { ...target, id: 'foreign-role', role: bot ? undefined : 'bot' },
+      ...(bot ? [{ ...target, id: 'foreign-bot', botConversationId: 'unrelated' }] : []),
+      target,
+    ], readSession })
+    const cliPlugins = (['omp', 'claude'] as const).map((id): CodingCliPluginStatus => ({
+      id, name: id, version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true,
+    }))
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      projectId="project" cwd={cwd} defaultProvider="omp" cliPlugins={cliPlugins} legacy={() => null}
+    /></I18nProvider>))
+    expect(readSession).toHaveBeenCalledWith('project', 'target')
+    expect(activePage().textContent).toContain('Intermediate progress')
+    expect(activePage().textContent).not.toContain('Earlier context')
+    await sendBotInput('/handoff claude')
+    expect(run.mock.calls[1][0]).toMatchObject({
+      pluginId: 'claude', prompt: expect.stringMatching(/Earlier context[\s\S]*Intermediate progress[\s\S]*\/handoff claude$/),
+    })
+    expect(run.mock.calls[1][0].resume).toBeUndefined()
+    expect(run.mock.calls[1][0].botHandoffFrom).toBe(bot ? 'omp' : undefined)
   })
 
-  it('does not automatically hand off to Grok Build when it is the only ready target', async () => {
-    const run = await renderCodexBot([{ label: 'Active', remainingPercent: 1, resetsAt: Date.now() + 60_000 }], ['claude', 'omp', 'pi'])
-    for (const provider of ['claude', 'omp', 'pi']) toggleTarget(provider)
-    await sendBotInput('Stay on Codex')
-    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
-    expect(run.mock.calls[0][0]).toMatchObject({ pluginId: 'codex' })
+  it('hands off the default ordinary composer without opening a Bot or a worktree', async () => {
+    const run = await renderCodexBot(lowQuota())
+    const cliPlugins = (['omp', 'codex'] as const).map((id): CodingCliPluginStatus => ({
+      id, name: id, version: '1', installed: true, enabled: true, compatible: true, available: true, ready: true,
+    }))
+    await act(async () => root.render(<I18nProvider preference="en"><HeadlessWorkspaceTabs
+      ref={ref} projectId="other" cwd="/other" defaultProvider="omp" cliPlugins={cliPlugins} legacyAgent
+      legacy={(visible, controls, _model, _effort, agent) => <HeadlessBotWorkspace {...agent}
+        visible={visible} botPicker={controls} projectId="other" cwd="/other" />}
+    /></I18nProvider>))
+    await sendBotInput('Inspect files')
+    await sendBotInput('/handoff codex')
+    const moved = run.mock.calls[1][0]
+    expect(moved).toMatchObject({ pluginId: 'codex', cwd: '/other', prompt: expect.stringContaining('Inspect files') })
+    expect(moved).not.toHaveProperty('role')
+    expect(moved).not.toHaveProperty('botConversationId')
+    expect(moved).not.toHaveProperty('worktreeId')
+  })
+
+  it.each(['button', 'instruction'])('hands off an ordinary history tab by %s in its original worktree', async (mode) => {
+    const run = await renderCodexBot(lowQuota())
+    const session = {
+      id: 'ordinary-source', projectId: 'grant', cwd: '/tree', pluginId: 'codex' as const,
+      updatedAt: '', title: 'Goal', resume: 'source-token', messages: [{ role: 'user' as const, text: buildAgentHandoffPrompt([{ role: 'user', text: 'Original task' }], 'pi', 'Current request') }],
+    }
+    await act(async () => { ref.current!.restoreSession(session, 'C:\\repo', 'project', 'tree') })
+    const input = botInput()
+    expect(activePage().textContent).toContain('Current request')
+    expect(activePage().textContent).not.toContain('[AIO Agent handoff]')
+    if (mode === 'button') {
+      await act(async () => activePage().querySelector<HTMLButtonElement>('[data-testid="headless-agent-handoff"] button')!.click())
+      const options = [...activePage().querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+      expect(options.map((item) => item.textContent)).not.toContain('Codex')
+      await act(async () => options.find((item) => item.textContent === 'Claude Code')!.click())
+      expect(run).not.toHaveBeenCalled()
+    }
+    await sendBotInput(mode === 'button' ? 'Continue' : '交接给 Claude')
+    expect(botInput()).toBe(input)
+    const moved = run.mock.calls[0][0]
+    expect(moved).toMatchObject({ pluginId: 'claude', cwd: '/tree', projectId: 'grant', worktreeId: 'tree',
+      prompt: expect.stringContaining('Original task') })
+    for (const field of ['role', 'botHandoffFrom', 'botConversationId', 'worktreeMode', 'resume']) expect(moved).not.toHaveProperty(field)
+    expect(activePage().querySelector('[data-role="ordinary"]')).toBeTruthy()
+    expect(activePage().textContent).not.toContain('[AIO Agent handoff]')
+    await sendBotInput('Follow up')
+    expect(run.mock.calls[1][0]).toMatchObject({ pluginId: 'claude', prompt: 'Follow up' })
   })
 
   it('accepts a manual Grok Build handoff and shows the target model picker', async () => {
     const run = await renderCodexBot([], ['claude', 'omp', 'pi'])
     const input = botInput()
-    await sendBotInput('/handoff grok')
+    await selectTarget('Grok Build')
+    expect(run).not.toHaveBeenCalled()
     await vi.waitFor(() => expect(activePage().querySelector('[data-testid="headless-grok-build-model-picker"]')).not.toBeNull())
     expect(botInput()).toBe(input)
     const picker = activePage().querySelector<HTMLElement>('[data-testid="headless-grok-build-model-picker"]')!
@@ -238,9 +334,10 @@ describe('HeadlessWorkspaceTabs model controls', () => {
   })
 
   it('keeps a project Bot on the handoff target when its source history is reopened', async () => {
-    const run = await renderCodexBot([], [], [], true)
+    const run = await renderCodexBot([], [], true)
     const input = botInput()
-    await sendBotInput('/handoff claude')
+    await selectTarget('Claude Code')
+    await sendBotInput('Continue with Claude')
     await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
     expect(run.mock.calls[0][0]).toMatchObject({
       pluginId: 'claude', botConversationId: projectBotConversationId('project'), botHandoffFrom: 'codex',

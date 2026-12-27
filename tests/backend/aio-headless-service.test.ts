@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { CodingSession } from '../../src/types/coding'
 import type { BotDispatchSummary, HeadlessJob, HeadlessProvider, RuntimeInfo } from '../../src/types/api'
 import { codingCliAdapter } from '../../research/tauri-spike/cli-plugins/adapters'
+import { buildAgentHandoffPrompt } from '../../src/lib/bot-handoff'
 import { HeadlessService } from '../../research/tauri-spike/headless-service'
 import { AdaptiveCapacityController } from '../../research/tauri-spike/adaptive-capacity'
 
@@ -11,6 +12,27 @@ const runningSession = (id = 'coding-session'): CodingSession => ({
 })
 
 describe('headless coding CLI service', () => {
+  it('starts an ordinary handoff in the same directory without granting Bot capabilities', async () => {
+    const startCoding = vi.fn(async () => ({ ...runningSession('target-session'), cwd: '/worktree' }))
+    const prepareBot = vi.fn()
+    const bindBotConversation = vi.fn()
+    const service = new HeadlessService({
+      authorize: async (_, cwd) => cwd, requireReady: async () => '/bin/claude',
+      startCoding, prepareBot, bindBotConversation, cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+    })
+    const prompt = buildAgentHandoffPrompt([{ role: 'user', text: 'Original task' }], 'codex', 'Continue')
+    const job = await service.start({ pluginId: 'claude', projectId: 'isolated', cwd: '/worktree', prompt }, 'owner')
+    expect(job).toMatchObject({ cwd: '/worktree', projectId: 'isolated', resume: 'target-session' })
+    expect(job.role).toBeUndefined()
+    expect(job.botConversationId).toBeUndefined()
+    expect(prepareBot).not.toHaveBeenCalled()
+    expect(bindBotConversation).not.toHaveBeenCalled()
+    expect(startCoding).toHaveBeenCalledWith(
+      'claude', '/worktree', prompt, undefined, undefined, undefined, expect.any(Function),
+      undefined, '/bin/claude', undefined, undefined,
+    )
+  })
+
   it('reserves equivalent OMP paths during startup and releases them on failure', async () => {
     const startOmp = vi.fn(async () => { throw new Error('launch failed') })
     const service = new HeadlessService({

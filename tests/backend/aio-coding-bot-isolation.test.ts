@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { CodingDelta, CodingSession } from '../../src/types/coding'
 import type { CodingHeadlessRunnerPool } from '../../research/tauri-spike/cli-plugins/adapter'
 import { CodingCliService } from '../../research/tauri-spike/coding/service'
+import { buildAgentHandoffPrompt, buildBotHandoffPrompt } from '../../src/lib/bot-handoff'
 
 describe('coding Bot session isolation', () => {
   it('hides Bot sessions and deltas from ordinary history while using an isolated runner', async () => {
@@ -57,6 +58,50 @@ describe('coding Bot session isolation', () => {
     } finally {
       await service.stopAll()
       await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it.each([{ history: [] }, { history: [{ role: 'user', text: 'Earlier goal'.repeat(100) }] }])('shows the current request in saved Codex Bot summaries while retaining handoff context (%#)', async ({ history }) => {
+    const cwd = await mkdtemp(join(tmpdir(), 'aio-codex-title-'))
+    const file = join(cwd, 'coding.json')
+    const request = 'Fix login\nCheck cookies'
+    const wrapped = buildBotHandoffPrompt(history, 'codex', request)
+    const service = new CodingCliService(file, async (path) => path, () => {}, async () => process.execPath, { claude: vi.fn(), codex: vi.fn() })
+    try {
+      await writeFile(file, JSON.stringify([{
+        id: 'saved', provider: 'codex', cwd, status: 'idle', revision: 1, role: 'bot',
+        messages: [{ role: 'user', text: `You are the AIO Bot for this workspace.\n\nUser task:\n${wrapped}` }],
+      }]))
+      const expected = { title: 'Fix login Check cookies', lastUserInput: request }
+      const owns = async () => true
+      expect(await service.listHeadlessHistory('project', owns)).toMatchObject([expected])
+      const detail = await service.readHeadlessHistory('project', 'saved', owns)
+      expect(detail).toMatchObject({ ...expected, messages: [{ role: 'user', text: wrapped }] })
+    } finally {
+      await service.stopAll()
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('hides ordinary handoff history from titles without creating a Bot session', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'aio-ordinary-title-'))
+    const file = join(cwd, 'coding.json')
+    const wrapped = buildAgentHandoffPrompt([{ role: 'user', text: 'Original goal'.repeat(200) }], 'omp', 'Check cookies')
+    const service = new CodingCliService(file, async path => path, () => {}, async () => process.execPath, { claude: vi.fn(), codex: vi.fn() })
+    try {
+      await writeFile(file, JSON.stringify([{ id: 'saved', provider: 'codex', cwd, status: 'idle', revision: 1, nativeId: 'native-session',
+        messages: [{ role: 'user', text: wrapped }] }]))
+      const owns = async () => true
+      const [summary] = await service.listHeadlessHistory('project', owns)
+      expect(summary).toMatchObject({ title: 'Check cookies', lastUserInput: 'Check cookies', resume: 'saved' })
+      expect(summary.role).toBeUndefined()
+      expect(summary.botConversationId).toBeUndefined()
+      expect(await service.readHeadlessHistory('project', 'saved', owns)).toMatchObject({
+        title: 'Check cookies', messages: [{ role: 'user', text: wrapped }],
+      })
+    } finally {
+      await service.stopAll()
+      await rm(cwd, { recursive: true, force: true })
     }
   })
 
