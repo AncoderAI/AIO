@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -13,7 +13,14 @@ export type NamedBotTaskAgent = HeadlessProvider
 export type NamedBotTaskStatus = 'running' | 'idle' | 'failed'
 export class NamedBotTaskConflict extends Error {}
 
+interface ContinuationReceipt { requestId: string; promptHash: string; generation: number }
+
+export function isContinuationId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value)
+}
+
 export interface NamedBotTaskSummary {
+  replayed?: boolean
   task: string
   agent: NamedBotTaskAgent
   cwd: string
@@ -39,6 +46,7 @@ interface StoredNamedBotTask extends NamedBotTaskSummary {
   interrupted?: boolean
   continuationBlocked?: boolean
   previous: StoredOutcome[]
+  receipts?: ContinuationReceipt[]
 }
 
 type StoredOutcome = Pick<BotRecoveryResult, 'generation' | 'status' | 'updatedAt' | 'result' | 'error'>
@@ -96,6 +104,7 @@ export interface StartNamedBotTaskInput {
 }
 
 export interface ContinueNamedBotTaskOptions {
+  requestId?: string
   admissionSignal?: AbortSignal
   environment?: Record<string, string>
   trustedEnvironment?: Record<string, string>
@@ -207,6 +216,13 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
     || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) return undefined
   const workspace = parseWorkspace(value.workspace)
   if (value.workspace !== undefined && !workspace) return undefined
+  const receipts = value.receipts
+  if (receipts !== undefined && (!Array.isArray(receipts)
+    || receipts.some((item) => !isRecord(item) || !isContinuationId(item.requestId)
+      || typeof item.promptHash !== 'string' || !/^[a-f0-9]{64}$/.test(item.promptHash)
+      || typeof item.generation !== 'number' || !Number.isSafeInteger(item.generation)
+      || item.generation < 2 || typeof value.generation !== 'number' || item.generation > value.generation)
+    || new Set(receipts.map((item) => item.requestId)).size !== receipts.length)) return undefined
   const previous = version === 1 ? [] : value.previous
   if (!Array.isArray(previous) || !previous.every(isStoredOutcome)
     || new Set(previous.map((entry) => entry.generation)).size !== previous.length
@@ -220,7 +236,7 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
     lastResult: typeof value.lastResult === 'string' ? value.lastResult : undefined,
     error: value.status === 'running' ? 'AIO stopped while this task was running' : typeof value.error === 'string' ? value.error : undefined,
     workspace,
-    previous,
+    previous, receipts,
     prompt: typeof value.prompt === 'string' ? value.prompt : undefined,
     round: typeof value.round === 'number' && Number.isInteger(value.round) && value.round >= 1 && value.round <= MAX_ROUNDS ? value.round : undefined,
     startedAt: typeof value.startedAt === 'string' && Number.isFinite(Date.parse(value.startedAt)) ? value.startedAt : undefined,
@@ -266,7 +282,7 @@ function parseWorkspace(value: unknown): NamedBotWorkspaceIdentity | undefined {
 }
 
 function summary(task: StoredNamedBotTask): NamedBotTaskSummary {
-  const { ownerId: _ownerId, resume: _resume, workspace: _workspace, previous: _previous, prompt: _prompt, round: _round,
+  const { ownerId: _ownerId, resume: _resume, workspace: _workspace, previous: _previous, receipts: _receipts, prompt: _prompt, round: _round,
     interrupted: _interrupted, continuationBlocked: _blocked, startedAt: _startedAt, recoveryId: _recoveryId, phase: _phase, ...visible } = task
   return { ...visible }
 }
@@ -489,6 +505,23 @@ export class NamedBotTaskService {
     const rounds = roundCommand(prompt)
     const task = this.find(ownerId, taskName)
     if (!task) throw new Error('Named Bot task was not found')
+    const { requestId } = options
+    if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid task request ID')
+    // Fingerprint the original input before /resume-rounds expands the saved prompt.
+    const promptHash = requestId && createHash('sha256').update(prompt, 'utf16le').digest('hex')
+    const replay = async (receipt: ContinuationReceipt) => {
+      if (receipt.promptHash !== promptHash) throw new NamedBotTaskConflict('Request ID already used with a different prompt')
+      await this.writes
+      if (receipt.generation !== task.generation || !task.receipts?.includes(receipt)) {
+        throw new NamedBotTaskConflict('Request ID belongs to an earlier task generation')
+      }
+      const result = { ...summary(task), replayed: true }
+      await options.onSettled?.()
+      return result
+    }
+    const findReceipt = () => requestId ? task.receipts?.find((entry) => entry.requestId === requestId) : undefined
+    const existing = findReceipt()
+    if (existing) return replay(existing)
     this.assertAvailable(task, ownerId, taskName)
     if (!task.resume) throw new Error('This named Bot task has no saved continuation point')
     nativeCommand(task.agent, prompt)
@@ -511,6 +544,8 @@ export class NamedBotTaskService {
       if (task.workspace) await assertNamedBotWorkspace(task.workspace, currentWorkspace)
       task.workspace = currentWorkspace
     }
+    const concurrent = findReceipt()
+    if (concurrent) return replay(concurrent)
     this.assertAvailable(task, ownerId, taskName)
     if (task.generation !== generationAtAdmission || task.interrupted !== interruptedAtAdmission) {
       throw new NamedBotTaskConflict('The named task changed during continuation checks')
@@ -524,6 +559,7 @@ export class NamedBotTaskService {
     task.previous.push(outcome(task))
     task.status = 'running'
     task.generation += 1
+    if (requestId && promptHash) (task.receipts ??= []).push({ requestId, promptHash, generation: task.generation })
     task.updatedAt = new Date().toISOString()
     if (!resuming) {
       task.startedAt = task.updatedAt
@@ -542,6 +578,7 @@ export class NamedBotTaskService {
       task.generation = previousGeneration
       task.lastResult = previousResult
       task.previous.pop()
+      if (requestId) task.receipts?.pop()
       Object.assign(task, saved)
       throw error
     }

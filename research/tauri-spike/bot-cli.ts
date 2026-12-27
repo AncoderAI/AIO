@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import { isContinuationId } from './named-bot-tasks'
 import { open } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { Readable } from 'node:stream'
@@ -44,7 +46,7 @@ Usage:
   aio-bot task-list [--json]
   aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
   aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
-  aio-bot task-continue <task> <prompt>|--stdin [--timeout-ms <milliseconds>] [--json]
+  aio-bot task-continue <task> <prompt>|--stdin [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
   aio-bot queue-start <batch-id> <manifest.json> [--json]
   aio-bot queue-status <batch-id> [--task-id <task-id>] [--json]
   aio-bot queue-wait <batch-id> --timeout-ms <milliseconds> [--json]
@@ -269,6 +271,13 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     return { command, args: { task, agent, ...(stdin ? { stdin: true } : { prompt }), ...(model ? { model } : {}), timeoutMs }, json }
   }
   if (command === 'task-continue') {
+    const index = values.indexOf('--request-id')
+    const requestId = values[index + 1]
+    if (index >= 0) {
+      if (!isContinuationId(requestId) || values.lastIndexOf('--request-id') !== index) fail('Invalid --request-id')
+      values.splice(index, 2)
+    }
+    const id = index >= 0 ? { requestId } : {}
     const timeoutIndex = values.indexOf('--timeout-ms')
     let timeoutMs = 0
     if (timeoutIndex >= 0) {
@@ -279,10 +288,10 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     }
     const task = values.shift()
     if (!task || !TASK_NAME.test(task)) fail('task-continue requires a valid task name')
-    if (values.length === 1 && values[0] === '--stdin') return { command, args: { task, stdin: true, timeoutMs }, json }
+    if (values.length === 1 && values[0] === '--stdin') return { command, args: { task, stdin: true, timeoutMs, ...id }, json }
     const prompt = values.join(' ')
     if (!prompt) fail('task-continue requires a prompt or --stdin')
-    return { command, args: { task, prompt, timeoutMs }, json }
+    return { command, args: { task, prompt, timeoutMs, ...id }, json }
   }
   if (command === 'create' || command === 'send' || command === 'close') {
     fail('Bot delegation is headless only. Use task-start or task-continue')
@@ -406,7 +415,10 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     const { timeoutMs: _timeoutMs, ...input } = parsed.args
     body = input
   }
-  if (parsed.command === 'task-continue') { path = `/v1/tasks/${encodeURIComponent(String(parsed.args.task))}/input`; method = 'POST'; body = { prompt: parsed.args.prompt } }
+  if (parsed.command === 'task-continue') {
+    return continueTask(baseUrl, token, String(parsed.args.task), parsed.args.prompt, parsed.args.requestId,
+      namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs)
+  }
   if (typeof parsed.args.batchId === 'string') {
     path = `/v1/queues/${encodeURIComponent(parsed.args.batchId)}`
     if (parsed.command === 'queue-start') { method = 'POST'; body = await readQueueManifest(String(parsed.args.manifestPath)) }
@@ -415,9 +427,9 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     if (parsed.command === 'queue-status' && typeof parsed.args.taskId === 'string') path += `?taskId=${encodeURIComponent(parsed.args.taskId)}`
     if (parsed.command === 'queue-wait') return waitForQueue(baseUrl, token, path, Number(parsed.args.timeoutMs))
   }
-  if (parsed.command === 'task-start' || parsed.command === 'task-continue') {
+  if (parsed.command === 'task-start') {
     const namedTaskTimeoutMs = namedTaskWaitTimeout(parsed.args.timeoutMs)
-    const admitted = await request(baseUrl, token, path, method, body, parsed.command === 'task-start' ? Math.max(timeoutMs, 30_000) : timeoutMs)
+    const admitted = await request(baseUrl, token, path, method, body, Math.max(timeoutMs, 30_000))
     const task = String(parsed.args.task)
     return waitForNamedTask(baseUrl, token, task, admitted, namedTaskTimeoutMs)
   }
@@ -488,13 +500,12 @@ export function createBotClient(env: NodeJS.ProcessEnv = process.env) {
       const admitted = await call('/v1/tasks', 'POST', input, 30_000)
       return waitForNamedTask(baseUrl, token, options.task, admitted, timeoutMs)
     },
-    async continueTask(taskOrOptions: string | { task: string; prompt: string; timeoutMs?: number }, prompt?: string) {
+    async continueTask(taskOrOptions: string | { task: string; prompt: string; timeoutMs?: number; requestId?: string }, prompt?: string) {
       const task = typeof taskOrOptions === 'string' ? taskOrOptions : taskOrOptions.task
       const turnPrompt = typeof taskOrOptions === 'string' ? prompt : taskOrOptions.prompt
       const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === 'string' ? 0 : taskOrOptions.timeoutMs ?? 0)
-      if (typeof turnPrompt !== 'string' || !turnPrompt.trim()) fail('Named task continuation requires a prompt')
-      const admitted = await call(taskPath(task) + '/input', 'POST', { prompt: turnPrompt })
-      return waitForNamedTask(baseUrl, token, task, admitted, timeoutMs)
+      return continueTask(baseUrl, token, task, turnPrompt,
+        typeof taskOrOptions === 'string' ? undefined : taskOrOptions.requestId, timeoutMs, 10_000)
     },
     listTasks: () => call('/v1/tasks'),
     waitTask(task: string, timeoutMs = 0) {
@@ -589,6 +600,22 @@ async function waitForCurrentTask(baseUrl: string, token: string, task: string, 
   if (summary.task !== task) fail('AIO Bot control returned a different named task')
   if (summary.status === 'idle' || summary.status === 'failed') return summary
   return waitForNamedTask(baseUrl, token, task, summary, timeoutMs)
+}
+
+async function continueTask(baseUrl: string, token: string, task: string, prompt: unknown,
+  requestId: unknown = randomUUID(), waitMs: number, timeoutMs: number) {
+  if (!TASK_NAME.test(task)) fail('Named tasks require a valid task name')
+  if (typeof prompt !== 'string' || !prompt.trim()) fail('Named task continuation requires a prompt')
+  if (!isContinuationId(requestId)) fail('Invalid --request-id')
+  const path = '/v1/tasks/' + task + '/input'
+  const send = () => request(baseUrl, token, path, 'POST', { prompt, requestId }, timeoutMs)
+  const admitted = await send().catch((error) => {
+    if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
+    return send()
+  })
+  if (admitted.task === task && admitted.replayed === true && Number.isSafeInteger(admitted.generation)
+    && Number(admitted.generation) > 0 && (admitted.status === 'idle' || admitted.status === 'failed')) return admitted
+  return waitForNamedTask(baseUrl, token, task, admitted, waitMs)
 }
 
 async function waitForNamedTask(baseUrl: string, token: string, task: string, admitted: Record<string, unknown>, timeoutMs = 0): Promise<Record<string, unknown>> {

@@ -65,7 +65,7 @@ describe('AIO Bot CLI', () => {
         '/v1/tasks/settings-fix?generation=2&waitMs=0', '/v1/tasks',
       ])
       expect(calls[0]?.body).toEqual({ task: 'settings-fix', agent: 'codex', model: 'gpt-5.6-codex', prompt: 'Fix saving.' })
-      expect(calls[2]?.body).toEqual({ prompt: 'Add regression coverage.' })
+      expect(calls[2]?.body).toEqual({ prompt: 'Add regression coverage.', requestId: expect.any(String) })
       await expect(bot.continueTask({ task: 'settings-fix', prompt: '' })).rejects.toThrow(/requires a prompt/)
       await expect(bot.continueTask('../foreign', 'test')).rejects.toThrow(/valid task name/)
     })
@@ -162,6 +162,29 @@ describe('AIO Bot CLI', () => {
       expect(calls[2]).toMatchObject({ url: '/v1/tasks/settings-fix/input', body: { prompt: 'Add tests' } })
       expect(calls[3]?.url).toBe('/v1/tasks/settings-fix?generation=2&waitMs=0')
     })
+  })
+
+  it('reuses a continuation ID on transport failure and never retries a conflict', async () => {
+    const calls: unknown[] = []
+    await withEventServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => { body += chunk })
+      req.on('end', () => {
+        calls.push(JSON.parse(body))
+        if (calls.length === 1) return req.socket.destroy()
+        if (calls.length === 2) return res.end(JSON.stringify({ task: 'demo', generation: 2, status: 'idle', replayed: true }))
+        res.writeHead(409).end(JSON.stringify({ error: 'conflict' }))
+      })
+    }, async (baseUrl) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'test' }
+      await runBotCli(['task-continue', 'demo', 'check', '--json'], env)
+      expect(calls[0]).toEqual({ prompt: 'check', requestId: expect.stringMatching(/^[a-f0-9-]{36}$/) })
+      expect(calls[1]).toEqual(calls[0])
+      await expect(runBotCli(['task-continue', 'demo', '--request-id', 'fixed', 'check'], env)).rejects.toThrow('conflict')
+      expect(calls[2]).toEqual({ prompt: 'check', requestId: 'fixed' })
+      expect(calls).toHaveLength(3)
+    })
+    expect(() => parseBotCliArgs(['task-continue', 'demo', 'check', '--request-id', 'bad id'])).toThrow(/request-id/)
   })
 
   it('parses queue commands and rejects invalid batch ids and wait bounds', () => {

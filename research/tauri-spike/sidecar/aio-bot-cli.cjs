@@ -24,6 +24,15 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
+// electron/main/validation.ts
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+var init_validation = __esm({
+  "electron/main/validation.ts"() {
+  }
+});
+
 // research/tauri-spike/cli-plugins/claude/command.ts
 function schemaPrefix(input) {
   let depth = 0;
@@ -203,15 +212,6 @@ var init_process_utils = __esm({
       pendingLimitError: () => new Error(`Process queue limit of ${PROCESS_QUEUE_LIMIT} exceeded`),
       closedError: () => new Error("Process admission is closed during shutdown")
     });
-  }
-});
-
-// electron/main/validation.ts
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-var init_validation = __esm({
-  "electron/main/validation.ts"() {
   }
 });
 
@@ -1914,8 +1914,10 @@ __export(bot_cli_exports, {
   runBotCli: () => runBotCli
 });
 module.exports = __toCommonJS(bot_cli_exports);
-var import_promises4 = require("node:fs/promises");
-var import_node_http = require("node:http");
+var import_node_crypto3 = require("node:crypto");
+
+// research/tauri-spike/named-bot-tasks.ts
+init_validation();
 
 // research/tauri-spike/cli-plugins/claude/adapter.ts
 init_command();
@@ -2426,6 +2428,20 @@ function codingCliAdapter(value) {
 }
 var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
+// research/tauri-spike/named-bot-workspace.ts
+init_process_utils();
+
+// research/tauri-spike/named-bot-tasks.ts
+function isContinuationId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+}
+var MAX_RESULT_BYTES = 1024 * 1024;
+var MAX_WAIT_MS = 24 * 60 * 6e4;
+
+// research/tauri-spike/bot-cli.ts
+var import_promises4 = require("node:fs/promises");
+var import_node_http = require("node:http");
+
 // research/tauri-spike/project-bot-commands.ts
 var PROJECT_BOT_COMMANDS = [
   "project-changes",
@@ -2495,7 +2511,7 @@ Usage:
   aio-bot task-list [--json]
   aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
   aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
-  aio-bot task-continue <task> <prompt>|--stdin [--timeout-ms <milliseconds>] [--json]
+  aio-bot task-continue <task> <prompt>|--stdin [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
   aio-bot queue-start <batch-id> <manifest.json> [--json]
   aio-bot queue-status <batch-id> [--task-id <task-id>] [--json]
   aio-bot queue-wait <batch-id> --timeout-ms <milliseconds> [--json]
@@ -2710,6 +2726,13 @@ function parseBotCliArgs(argv) {
     return { command, args: { task, agent, ...stdin ? { stdin: true } : { prompt }, ...model ? { model } : {}, timeoutMs }, json };
   }
   if (command === "task-continue") {
+    const index = values.indexOf("--request-id");
+    const requestId = values[index + 1];
+    if (index >= 0) {
+      if (!isContinuationId(requestId) || values.lastIndexOf("--request-id") !== index) fail("Invalid --request-id");
+      values.splice(index, 2);
+    }
+    const id = index >= 0 ? { requestId } : {};
     const timeoutIndex = values.indexOf("--timeout-ms");
     let timeoutMs = 0;
     if (timeoutIndex >= 0) {
@@ -2720,10 +2743,10 @@ function parseBotCliArgs(argv) {
     }
     const task = values.shift();
     if (!task || !TASK_NAME.test(task)) fail("task-continue requires a valid task name");
-    if (values.length === 1 && values[0] === "--stdin") return { command, args: { task, stdin: true, timeoutMs }, json };
+    if (values.length === 1 && values[0] === "--stdin") return { command, args: { task, stdin: true, timeoutMs, ...id }, json };
     const prompt = values.join(" ");
     if (!prompt) fail("task-continue requires a prompt or --stdin");
-    return { command, args: { task, prompt, timeoutMs }, json };
+    return { command, args: { task, prompt, timeoutMs, ...id }, json };
   }
   if (command === "create" || command === "send" || command === "close") {
     fail("Bot delegation is headless only. Use task-start or task-continue");
@@ -2863,9 +2886,15 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
     body = input;
   }
   if (parsed.command === "task-continue") {
-    path = `/v1/tasks/${encodeURIComponent(String(parsed.args.task))}/input`;
-    method = "POST";
-    body = { prompt: parsed.args.prompt };
+    return continueTask(
+      baseUrl,
+      token,
+      String(parsed.args.task),
+      parsed.args.prompt,
+      parsed.args.requestId,
+      namedTaskWaitTimeout(parsed.args.timeoutMs),
+      timeoutMs
+    );
   }
   if (typeof parsed.args.batchId === "string") {
     path = `/v1/queues/${encodeURIComponent(parsed.args.batchId)}`;
@@ -2886,9 +2915,9 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
     if (parsed.command === "queue-status" && typeof parsed.args.taskId === "string") path += `?taskId=${encodeURIComponent(parsed.args.taskId)}`;
     if (parsed.command === "queue-wait") return waitForQueue(baseUrl, token, path, Number(parsed.args.timeoutMs));
   }
-  if (parsed.command === "task-start" || parsed.command === "task-continue") {
+  if (parsed.command === "task-start") {
     const namedTaskTimeoutMs = namedTaskWaitTimeout(parsed.args.timeoutMs);
-    const admitted = await request(baseUrl, token, path, method, body, parsed.command === "task-start" ? Math.max(timeoutMs, 3e4) : timeoutMs);
+    const admitted = await request(baseUrl, token, path, method, body, Math.max(timeoutMs, 3e4));
     const task = String(parsed.args.task);
     return waitForNamedTask(baseUrl, token, task, admitted, namedTaskTimeoutMs);
   }
@@ -2943,9 +2972,15 @@ function createBotClient(env = process.env) {
       const task = typeof taskOrOptions === "string" ? taskOrOptions : taskOrOptions.task;
       const turnPrompt = typeof taskOrOptions === "string" ? prompt : taskOrOptions.prompt;
       const timeoutMs = namedTaskWaitTimeout(typeof taskOrOptions === "string" ? 0 : taskOrOptions.timeoutMs ?? 0);
-      if (typeof turnPrompt !== "string" || !turnPrompt.trim()) fail("Named task continuation requires a prompt");
-      const admitted = await call(taskPath(task) + "/input", "POST", { prompt: turnPrompt });
-      return waitForNamedTask(baseUrl, token, task, admitted, timeoutMs);
+      return continueTask(
+        baseUrl,
+        token,
+        task,
+        turnPrompt,
+        typeof taskOrOptions === "string" ? void 0 : taskOrOptions.requestId,
+        timeoutMs,
+        1e4
+      );
     },
     listTasks: () => call("/v1/tasks"),
     waitTask(task, timeoutMs = 0) {
@@ -3037,6 +3072,19 @@ async function waitForCurrentTask(baseUrl, token, task, timeoutMs, requestTimeou
   if (summary.task !== task) fail("AIO Bot control returned a different named task");
   if (summary.status === "idle" || summary.status === "failed") return summary;
   return waitForNamedTask(baseUrl, token, task, summary, timeoutMs);
+}
+async function continueTask(baseUrl, token, task, prompt, requestId = (0, import_node_crypto3.randomUUID)(), waitMs, timeoutMs) {
+  if (!TASK_NAME.test(task)) fail("Named tasks require a valid task name");
+  if (typeof prompt !== "string" || !prompt.trim()) fail("Named task continuation requires a prompt");
+  if (!isContinuationId(requestId)) fail("Invalid --request-id");
+  const path = "/v1/tasks/" + task + "/input";
+  const send = () => request(baseUrl, token, path, "POST", { prompt, requestId }, timeoutMs);
+  const admitted = await send().catch((error) => {
+    if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
+    return send();
+  });
+  if (admitted.task === task && admitted.replayed === true && Number.isSafeInteger(admitted.generation) && Number(admitted.generation) > 0 && (admitted.status === "idle" || admitted.status === "failed")) return admitted;
+  return waitForNamedTask(baseUrl, token, task, admitted, waitMs);
 }
 async function waitForNamedTask(baseUrl, token, task, admitted, timeoutMs = 0) {
   const generation = admitted.generation;

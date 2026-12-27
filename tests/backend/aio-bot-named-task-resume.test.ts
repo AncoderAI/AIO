@@ -502,6 +502,38 @@ describe('named Bot task continuation', () => {
     expect(createCount).toBe(5)
   })
 
+  it('deduplicates continuation receipts across a restart and rejects stale generations', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-bot-replay-'))
+    directories.push(directory)
+    const statePath = join(directory, 'tasks.json')
+    const run = vi.fn(async (turn: NamedBotTaskRun) => ({ resume: 'session', text: turn.prompt }))
+    const runners = { omp: run, claude: run, codex: run, pi: run, 'grok-build': run }
+    const tasks = namedTasks(statePath, runners)
+    const first = control(tasks)
+    const bot = await first.prepare(directory, 'project', 'owner')
+    const post = (env: Record<string, string>, requestId: string, prompt = 'check') =>
+      request(env, '/v1/tasks/demo/input', { method: 'POST', body: JSON.stringify({ prompt, requestId }) })
+    await tasks.start('owner', directory, 'project', { task: 'demo', agent: 'codex', prompt: 'init', environment: {} })
+    await tasks.wait('owner', 'demo', 1, 2000)
+    expect((await post(bot.env, 'bad id')).status).toBe(400)
+    expect((await post(bot.env, 'turn-2')).status).toBe(202)
+    await tasks.wait('owner', 'demo', 2, 2000)
+    await first.stop()
+    const restored = namedTasks(statePath, runners)
+    const { env } = await control(restored).prepare(directory, 'project', 'owner')
+    expect(await (await post(env, 'turn-2')).json()).toMatchObject({
+      generation: 2, status: 'idle', lastResult: 'check', replayed: true,
+    })
+    expect((await post(env, 'turn-2', 'check ')).status).toBe(409)
+    expect((await post(env, 'turn-3')).status).toBe(202)
+    await restored.wait('owner', 'demo', 3, 2000)
+    expect((await post(env, 'turn-2')).status).toBe(409)
+    expect(run).toHaveBeenCalledTimes(3)
+    await restored.start('other', directory, 'project', { task: 'demo', agent: 'codex', prompt: 'init', environment: {} })
+    await restored.wait('other', 'demo', 1, 2000)
+    expect(await restored.continue('other', 'demo', 'different', { requestId: 'turn-2' })).toMatchObject({ generation: 2 })
+  })
+
   it('rejects concurrent turns and keeps a continuation point after a provider failure', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-bot-named-conflict-'))
     directories.push(directory)
@@ -525,7 +557,11 @@ describe('named Bot task continuation', () => {
     })
     await vi.waitFor(async () => expect(await tasks.get('owner', 'shared')).toMatchObject({ status: 'idle' }))
 
-    await tasks.continue('owner', 'shared', 'wait', {})
+    await tasks.continue('owner', 'shared', 'wait', { requestId: 'wait-id' })
+    const releaseDuplicate = vi.fn()
+    await expect(tasks.continue('owner', 'shared', 'wait', { requestId: 'wait-id', onSettled: releaseDuplicate }))
+      .resolves.toMatchObject({ generation: 2, status: 'running', replayed: true })
+    expect(releaseDuplicate).toHaveBeenCalledOnce()
     await vi.waitFor(() => expect(continueTurn).toBe(true))
     await expect(tasks.continue('owner', 'shared', 'overlap', {})).rejects.toThrow('already running')
     release?.()
@@ -545,6 +581,24 @@ describe('named Bot task continuation', () => {
     await vi.waitFor(async () => expect(await tasks.get('owner', 'shared')).toMatchObject({
       status: 'failed', error: 'The Agent returned a different continuation point for this named Bot task',
     }))
+  })
+
+  it('does not reserve a continuation ID when its admission cannot be saved', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-bot-receipt-'))
+    directories.push(directory)
+    const statePath = join(directory, 'state.json')
+    const run = vi.fn(async () => ({ resume: 'native', text: 'done' }))
+    const tasks = namedTasks(statePath, { omp: run, claude: run, codex: run, pi: run, 'grok-build': run })
+    await tasks.start('owner', directory, 'project', { task: 'demo', agent: 'codex', prompt: 'first', environment: {} })
+    await tasks.waitForProject('project')
+    const persist = vi.spyOn(tasks as unknown as { persist(): Promise<void> }, 'persist')
+    persist.mockRejectedValueOnce(new Error('disk full'))
+    const retry = () => tasks.continue('owner', 'demo', 'check', { requestId: 'retry' })
+    await expect(retry()).rejects.toThrow('disk full')
+    expect(run).toHaveBeenCalledTimes(1)
+    await expect(retry()).resolves.toMatchObject({ generation: 2, status: 'running' })
+    await tasks.waitForProject('project')
+    expect(run).toHaveBeenCalledTimes(2)
   })
 
   it('rolls back failed admission and retries persistence after a temporary write failure', async () => {

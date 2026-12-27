@@ -20,7 +20,7 @@ Desktop and Bot commands (optional --json):
   model list <agent>
   task list
   task start <task> <agent> <prompt>|--stdin [--model <id>] [--timeout-ms <ms>]
-  task continue <task> <prompt>|--stdin [--timeout-ms <ms>]
+  task continue <task> <prompt>|--stdin [--request-id <id>] [--timeout-ms <ms>]
   task wait <task> [--timeout-ms <ms>]
   task start|continue|wait --json-stdin
 
@@ -42,7 +42,7 @@ Legacy commands (Bot required except agent-* and task-list/start/continue/wait):
   task-list [--json]
   task-wait <task> [--timeout-ms <milliseconds>] [--json]
   task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
-  task-continue <task> <prompt>|--stdin [--timeout-ms <milliseconds>] [--json]
+  task-continue <task> <prompt>|--stdin [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
   queue-start <batch-id> <manifest.json> [--json]
   queue-status <batch-id> [--task-id <task-id>] [--json]
   queue-wait <batch-id> --timeout-ms <milliseconds> [--json]
@@ -134,6 +134,7 @@ async function main() {
         'timeout-ms': string,
       }),
       ...(start && { model: string }),
+      ...(command === 'task-continue' && { 'request-id': { ...string, multiple: true } }),
     },
   })
   const client = createAioClient({
@@ -169,6 +170,10 @@ async function main() {
       throw invalid
     input = { task: positionals[0], agent: positionals[1] }
     if (!wait) input.prompt = values.stdin ? await stdin() : positionals.slice(required).join(' ')
+  }
+  if (values['request-id']) {
+    if (values['request-id'].length !== 1 || input.requestId !== undefined) throw invalid
+    input.requestId = values['request-id'][0]
   }
   if (values.model !== undefined) input.model = values.model
   if (values['timeout-ms'] !== undefined) {

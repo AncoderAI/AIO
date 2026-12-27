@@ -6,7 +6,7 @@ import { dirname, resolve } from 'node:path'
 import type { BotDispatchAgent, BotDispatchModel, BotDispatchSummary, BotDispatchTask, HeadlessProvider, TerminalAgent, TerminalExitEvent } from '../../src/types/api'
 import { codingCliAdapter, isTerminalAgent } from './cli-plugins/adapters'
 import { BotTaskQueue, type BotQueueDispatch } from './bot-task-queue'
-import { dispatchFeatures, NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
+import { dispatchFeatures, isContinuationId, NamedBotTaskConflict, type NamedBotTaskService, type NamedBotTaskSummary } from './named-bot-tasks'
 import type { CapacityLease } from './adaptive-capacity'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot-commands'
 import { defaultBotModel } from './bot-model'
@@ -1070,6 +1070,7 @@ export class BotControlService {
           return json(response, 200, { tasks: await namedTasks.list(session.ownerId) })
         }
         if (request.method === 'GET' && taskRoute[1] && !taskRoute[2]) {
+          response.setHeader('AIO-Continuation-Idempotency', '1')
           const generationText = url.searchParams.get('generation')
           const waitText = url.searchParams.get('waitMs')
           let task: NamedBotTaskSummary | undefined
@@ -1121,14 +1122,17 @@ export class BotControlService {
           session.closed.signal.throwIfAborted()
           const prompt = data.prompt
           if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024 || prompt.includes('\0')) throw new TypeError('Invalid task prompt')
+          const requestId = data.requestId
+          if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid task request ID')
           const delegated = this.delegatedNamedTaskEnvironment(session, taskRoute[1])
           const result = await namedTasks.continue(session.ownerId, taskRoute[1], prompt, {
+            requestId,
             environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
             ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
           })
           const features = dispatchFeatures(prompt)
-          if (features.length) session.onDispatchSummary?.({
+          if (!result.replayed && features.length) session.onDispatchSummary?.({
             id: randomUUID(), assignments: [{ task: result.task, agent: result.agent, model: result.model, continued: true, features }],
           })
           return json(response, 202, result)

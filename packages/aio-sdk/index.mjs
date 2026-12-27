@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 
 import { call, control, inBot } from './control.mjs'
@@ -14,6 +15,22 @@ function taskPath(task) {
   return `/v1/tasks/${task}`
 }
 
+async function continueTurn(auth, path, body) {
+  const send = () => call(auth, path + '/input', 'POST', body, 30000)
+  try {
+    return await send()
+  } catch (error) {
+    if (!['ECONNRESET', 'EPIPE', 'ETIMEDOUT'].includes(error.code)) throw error
+    // Older desktops silently ignore requestId. Never replay writes against them.
+    let supported = false
+    await call(auth, path, 'GET', undefined, 10000, (headers) => {
+      supported = headers['aio-continuation-idempotency'] === '1'
+    })
+    if (!supported) throw error
+    return send()
+  }
+}
+
 async function turn(session, task, timeoutMs = 0, body, start = false) {
   const path = taskPath(task)
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 86400000) {
@@ -21,13 +38,17 @@ async function turn(session, task, timeoutMs = 0, body, start = false) {
   }
   if (body && (typeof body.prompt !== 'string' || !body.prompt.trim()))
     throw new Error('Missing prompt')
+  if (body && !start && (typeof body.requestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(body.requestId)))
+    throw new Error('Invalid request ID')
   const auth = await session()
   const receipt = body
-    ? await call(auth, start ? '/v1/tasks' : `${path}/input`, 'POST', body, 30000)
+    ? start ? await call(auth, '/v1/tasks', 'POST', body, 30000) : await continueTurn(auth, path, body)
     : await call(auth, path)
   const { generation, status } = receipt
   if (receipt.task !== task) throw new Error('AIO returned a different task')
   if (!body && (status === 'idle' || status === 'failed')) return receipt
+  if (body && !start && receipt.replayed === true && Number.isSafeInteger(generation)
+    && generation > 0 && (status === 'idle' || status === 'failed')) return receipt
   if (!Number.isSafeInteger(generation) || generation < 1 || status !== 'running') {
     throw new Error('Invalid task receipt')
   }
@@ -105,7 +126,8 @@ export function createAioClient(options) {
         throw new Error('Invalid model')
       return turn(session, task, timeoutMs, { task, agent, prompt, model }, true)
     },
-    continueTask: ({ task, prompt, timeoutMs }) => turn(session, task, timeoutMs, { prompt }),
+    continueTask: ({ task, prompt, timeoutMs, requestId = randomUUID() }) =>
+      turn(session, task, timeoutMs, { prompt, requestId }),
     waitTask: (task, timeoutMs) => turn(session, task, timeoutMs),
     planTasks: (tasks) => run('task-plan', ['--stdin'], JSON.stringify({ tasks })),
     runTeam: (tasks) => run('task-team', ['--stdin'], JSON.stringify({ tasks })),

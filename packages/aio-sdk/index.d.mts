@@ -44,6 +44,7 @@ export interface StartTaskInput {
 }
 
 export interface ContinueTaskInput {
+  requestId?: string
   task: string
   prompt: string
   timeoutMs?: number

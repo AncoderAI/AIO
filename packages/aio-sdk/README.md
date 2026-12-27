@@ -102,6 +102,8 @@ npx aio task-continue readme-review "列出最重要的一项" --json
 
 ## SDK 与旧命令
 
+续接任务可指定 `--request-id review-2`。同一任务重试时保留原 ID 和完全相同的输入，新一轮换新 ID。默认每次调用生成一个 ID。传输失败时，SDK 仅在确认桌面端支持去重后自动重试一次。旧代请求或同 ID 不同输入返回 409。
+
 旧命令 `task-start` 和 `task-continue` 会用空格连接多个提示词参数。如需保留原始空白或换行，请用 `--stdin`。
 
 | SDK | CLI | 用途 |
@@ -110,7 +112,7 @@ npx aio task-continue readme-review "列出最重要的一项" --json
 | `listModels(agent)` | `agent-models <agent>` | 查询模型 ID |
 | `listTasks()` | `task-list` | 列出会话任务 |
 | `startTask(input)` | `task-start <task> <agent> --stdin` | 从标准输入读取提示词并启动 |
-| `continueTask({ task, prompt, timeoutMs })` | `task-continue <task> --stdin` | 复用任务上下文 |
+| `continueTask({ task, prompt, timeoutMs, requestId })` | `task-continue <task> --stdin` | 复用任务上下文 |
 | `waitTask(task, timeoutMs)` | `task-wait <task>` | 等待已有任务 |
 | `planTasks(tasks)`（仅 Bot） | `task-plan --stdin` | SDK 接收数组，CLI 接收 `{"tasks":[...]}`，每项包含 task、agent、prompt、reason，可指定 model |
 | `runTeam(tasks)`（仅 Bot） | `task-team --stdin` | 输入同 `task-plan`，并行启动成员并等待，按回执顺序返回 `tasks` |

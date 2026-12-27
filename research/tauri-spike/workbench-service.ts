@@ -2417,7 +2417,7 @@ ${nativeDispatchGuide}
 You may delegate bounded implementation or verification work through your temporary AIO Bot capability. Start an OMP, Claude Code, Codex, Grok Build, or PI child task by piping its full UTF-8 prompt to:
 & $env:AIO_BOT_NODE $env:AIO_BOT_CLI task-start <task-name> <omp|claude|codex|grok-build|pi> --stdin --json
 In Bash, invoke "$AIO_BOT_NODE" "$AIO_BOT_CLI" with the same arguments.
-After context compaction or a restart, use task-list --json to find your existing children. Continue the intended child with task-continue <task-name> --stdin --json. Check its returned status before using its result. Your credential is scoped to your children and expires when this turn ends.`
+After context compaction or a restart, use task-list --json to find your existing children. Continue the intended child with task-continue <task-name> --stdin --request-id <unique-id> --json. Reuse that ID and exact input only to retry the same turn after a lost reply. Check its returned status before using its result. Your credential is scoped to your children and expires when this turn ends.`
   const namedTaskRunner = (agent: 'claude' | 'codex' | 'grok-build' | 'pi'): NamedBotTaskRunner => async (turn) => {
     const workspace = await authorizedCwd(context, turn.cwd, turn.projectId)
     const environment = { ...turn.environment }
