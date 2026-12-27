@@ -1,5 +1,6 @@
+import type { BigIntStats } from 'node:fs'
 import { lstat, realpath, stat } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 
 import type { PersistedProject } from '../../electron/main/store'
 import { isPathWithin, requireString } from '../../electron/main/validation'
@@ -24,24 +25,68 @@ export async function authorizeProjectBot(
   }
 }
 
-export async function authorizedCwd(context: { store: ProjectStore }, value: string, projectId?: string): Promise<string> {
-  const wanted = await realpath(resolve(value))
-  const candidates = context.store.getProjects()
+function projectFolders(store: ProjectStore, projectId?: string) {
+  return store.getProjects()
     .filter((project) => project.harness === 'omp' && (projectId === undefined || project.id === projectId))
     .flatMap((project) => project.folders.map((folder) => ({ project, configured: resolve(folder) })))
+}
+
+function verifyFolderIdentity(project: PersistedProject, configured: string, root: string, info: BigIntStats) {
+  const identity = project.folderIdentities?.[configured] ?? project.folderIdentities?.[root]
+  if (!identity || identity.dev !== info.dev.toString() || identity.ino !== info.ino.toString()
+    || (identity.birthtimeNs !== undefined && identity.birthtimeNs !== info.birthtimeNs.toString())) {
+    throw new TypeError('Project folder identity changed after it was granted')
+  }
+}
+
+// An explicitly traversed grant must still be valid before a parent can authorize
+// the target. Canonical requests can use an independent grant without traversing the alias.
+async function resolveProjectRequest(store: ProjectStore, value: string, projectId?: string) {
+  const requested = resolve(value)
+  const cwd = await realpath(requested)
+  if (requested === cwd) return { cwd, candidates: projectFolders(store, projectId) }
+  const folders = projectFolders(store)
+  for (const { project, configured } of folders) {
+    if (!isPathWithin(configured, requested) || isPathWithin(configured, cwd)) continue
+    const root = await realpath(configured)
+    verifyFolderIdentity(project, configured, root, await lstat(root, { bigint: true }))
+  }
+  const candidates = projectId === undefined ? folders : folders.filter(({ project }) => project.id === projectId)
+  return { cwd, candidates }
+}
+
+/** Walk canonical ancestors deepest first. Only resolve possible aliases, in store order for ties. */
+export async function agentWorktreeOwner(context: { store: ProjectStore }, value: string) {
+  const { cwd, candidates } = await resolveProjectRequest(context.store, value)
+  for (let root = cwd; ; root = dirname(root)) {
+    const info = await lstat(root, { bigint: true })
+    const dev = info.dev.toString()
+    const ino = info.ino.toString()
+    for (const { project, configured } of candidates) {
+      if (configured !== root) {
+        const identity = project.folderIdentities?.[configured] ?? project.folderIdentities?.[root]
+        const possibleAlias = identity?.dev === dev && identity.ino === ino
+        if (!possibleAlias && relative(configured, root) !== '') continue
+        // Identity alone cannot authorize a missing or retargeted junction.
+        if (await realpath(configured).catch(() => '') !== root) continue
+      }
+      verifyFolderIdentity(project, configured, root, info)
+      return { cwd, ownerProjectId: project.id }
+    }
+    if (dirname(root) === root) break
+  }
+  throw new TypeError('Working directory is outside the authorized projects')
+}
+
+export async function authorizedCwd(context: { store: ProjectStore }, value: string, projectId?: string): Promise<string> {
+  const { cwd: wanted, candidates } = await resolveProjectRequest(context.store, value, projectId)
   const direct = candidates.filter(({ configured }) => configured === wanted || isPathWithin(configured, wanted))
   const aliases = candidates.filter((candidate) => !direct.includes(candidate))
   for (const { project, configured } of [...direct, ...aliases]) {
     const root = await realpath(configured).catch(() => '')
     if (!root || (!isPathWithin(root, wanted) && root !== wanted)) continue
     const info = await lstat(root, { bigint: true })
-    const identity = project.folderIdentities?.[configured] ?? project.folderIdentities?.[root]
-    if (!identity || identity.dev !== info.dev.toString() || identity.ino !== info.ino.toString()) {
-      throw new TypeError('Project folder identity changed after it was granted')
-    }
-    if (identity.birthtimeNs !== undefined && identity.birthtimeNs !== info.birthtimeNs.toString()) {
-      throw new TypeError('Project folder identity changed after it was granted')
-    }
+    verifyFolderIdentity(project, configured, root, info)
     return wanted
   }
   throw new TypeError('Working directory is outside the authorized projects')

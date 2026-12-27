@@ -222,6 +222,8 @@ interface HistoryReadingPosition {
 }
 
 const HISTORY_POSITION_PREFIX = 'aio:headless-history-position:v1:'
+const HISTORY_RENDER_PAGE = 40
+const MAX_AUTO_RESTORE_PAGES = 3
 const historyMessageKeyCache = new WeakMap<HeadlessBotMessage, string>()
 
 function historyMessageKey(message: HeadlessBotMessage): string {
@@ -1189,8 +1191,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       setActionError({ key, message: pendingSaveErrorMessage })
       return
     }
-    followMessages.current = true
-    setShowLatestMessages(false)
+    returnToLatest()
     patch(key, (current) => ({
       ...current,
       ...(resume && !current.resume ? { resume } : {}),
@@ -1288,23 +1289,30 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     })
   }
 
-  const loadOlderHistory = useStableCallback(async () => {
-    if (!key || !historyProjectId || !initialSession || !scope?.olderCursor || scope.loadingOlder) return false
+  const loadOlderHistory = useStableCallback(async (automatic = false) => {
+    if (!key || !historyProjectId || !initialSession || !scope?.olderCursor || scope.loadingOlder) return
     const readSession = window.prime?.headless?.readSession
-    if (!readSession) return false
+    if (!readSession) return
     // Scroll and button events can arrive before React commits loadingOlder.
-    if (pendingHistoryPages.current.has(key)) return true
+    if (pendingHistoryPages.current.has(key)) return
+    if (automatic) {
+      if (autoRestorePages.current >= MAX_AUTO_RESTORE_PAGES) return
+      autoRestorePages.current++
+    }
     const request = Symbol()
     pendingHistoryPages.current.set(key, request)
     const messages = messagesRef.current
-    if (!restoringHistoryPosition.current && messages) {
+    if (!automatic && messages) {
       preserveOlderScroll.current = { height: messages.scrollHeight, top: messages.scrollTop }
     }
     patch(key, (current) => ({ ...current, loadingOlder: true }))
     try {
       const page = await readSession(historyProjectId, initialSession.id, scope.olderCursor)
-      if (pendingHistoryPages.current.get(key) !== request) return true
-      if (page?.messages.length) followMessages.current = false
+      if (pendingHistoryPages.current.get(key) !== request) return
+      if (messages === messagesRef.current) {
+        if (!page?.messages.length) preserveOlderScroll.current = undefined
+        else if (preserveOlderScroll.current || restoringHistoryPosition.current) followMessages.current = false
+      }
       patch(key, (current) => {
         if (current.history !== scope.history || current.olderCursor !== scope.olderCursor) return current
         if (!page) return { ...current, olderCursor: undefined, loadingOlder: false }
@@ -1315,13 +1323,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           history: history && { ...history, loadedCount: history.loadedCount + page.messages.length },
         }
       })
-      failedHistoryPositionLoad.current = undefined
-      return true
     } catch (error) {
-      if (pendingHistoryPages.current.get(key) !== request) return true
-      preserveOlderScroll.current = undefined
+      if (pendingHistoryPages.current.get(key) !== request) return
+      if (messages === messagesRef.current) {
+        preserveOlderScroll.current = undefined
+        if (automatic) autoRestorePages.current = MAX_AUTO_RESTORE_PAGES
+      }
       patch(key, (current) => ({ ...current, loadingOlder: false, error: errorMessage(error) }))
-      return false
     } finally {
       if (pendingHistoryPages.current.get(key) === request) pendingHistoryPages.current.delete(key)
     }
@@ -1333,8 +1341,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (!key || !canSubmit) return
     // Sending always returns to the live edge so the new input is visible even
     // when the user was browsing older history.
-    followMessages.current = true
-    setShowLatestMessages(false)
+    returnToLatest()
     const draftText = scope?.draft.trim() ?? ''
     const target = role === 'bot' ? parseBotHandoff(draftText) : undefined
     if (target) {
@@ -1898,6 +1905,22 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
 
   const historyMessages = useMemo(() => interleaveSteeredInputs(scope?.messages ?? []), [scope?.messages])
   const historyLength = historyMessages.length
+  // Freeze the first mounted index while visible so streaming and new turns
+  // never evict the row being read. A tab switch starts at the recent tail.
+  const session = scope?.history?.session
+  const [renderedHistory, setRenderedHistory] = useState<{
+    key?: string; session?: HeadlessSession; start: number
+  }>()
+  const historyStart = renderedHistory && renderedHistory.key === key && renderedHistory.session === session
+    ? Math.min(renderedHistory.start, Math.max(0, historyLength - 1))
+    : Math.max(0, historyLength - HISTORY_RENDER_PAGE)
+  useLayoutEffect(() => {
+    if (!visible && !initialSession) return
+    if (!visible || !historyLength) setRenderedHistory(undefined)
+    else if (!renderedHistory || renderedHistory.key !== key || renderedHistory.session !== session || renderedHistory.start !== historyStart) {
+      setRenderedHistory({ key, session, start: historyStart })
+    }
+  }, [visible, initialSession, historyLength, renderedHistory, key, session, historyStart])
   // Keep every queued follow-up in the transcript as a pending user message.
   // A separate queue banner duplicates the same text and hides it from the
   // conversation the user is reading.
@@ -1928,9 +1951,19 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   const messageElements = useRef<Array<HTMLElement | null>>([])
   const followMessages = useRef(true)
   const preserveOlderScroll = useRef<{ height: number; top: number } | undefined>(undefined)
+  const hasEarlierOutput = historyStart > 0 || Boolean(initialSession && scope?.olderCursor)
+  const revealEarlierOutput = () => {
+    if (!historyStart) return void loadOlderHistory()
+    const messages = messagesRef.current
+    if (!messages || preserveOlderScroll.current) return
+    followMessages.current = false
+    preserveOlderScroll.current = { height: messages.scrollHeight, top: messages.scrollTop }
+    setRenderedHistory({ key, session, start: Math.max(0, historyStart - HISTORY_RENDER_PAGE) })
+  }
   const restoringHistoryPosition = useRef(false)
   const restoredHistoryPosition = useRef<string | undefined>(undefined)
-  const failedHistoryPositionLoad = useRef<string | undefined>(undefined)
+  const autoRestorePages = useRef(0)
+  const localReadingTop = useRef(0)
   const [showLatestMessages, setShowLatestMessages] = useState(false)
   const pendingHistoryWrite = useRef<{ key: string; position?: HistoryReadingPosition } | undefined>(undefined)
   const historyWriteFrame = useRef<number | undefined>(undefined)
@@ -1972,20 +2005,33 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
   }, [flushHistoryPosition])
   useLayoutEffect(() => { messageElements.current.length = displayedMessages.length }, [displayedMessages.length])
+  const returnToLatest = () => {
+    flushHistoryPosition()
+    if (historyPositionKey) saveHistoryReadingPosition(window.localStorage, historyPositionKey)
+    restoredHistoryPosition.current = historyPositionKey
+    restoringHistoryPosition.current = false
+    preserveOlderScroll.current = undefined
+    followMessages.current = true
+    setShowLatestMessages(false)
+  }
   useLayoutEffect(() => {
     followMessages.current = true
-    restoringHistoryPosition.current = false
-    failedHistoryPositionLoad.current = undefined
+    localReadingTop.current = 0
   }, [key])
+  useLayoutEffect(() => {
+    autoRestorePages.current = 0
+    if (visible && !historyPositionKey && !followMessages.current && messagesRef.current) {
+      messagesRef.current.scrollTop = localReadingTop.current
+    }
+  }, [key, historyPositionKey, visible])
   // Hidden workspaces render without their transcript node. Reapply any saved
   // anchor when the tab becomes visible and the scroll container is recreated.
   useLayoutEffect(() => {
     flushHistoryPosition()
     preserveOlderScroll.current = undefined
-    failedHistoryPositionLoad.current = undefined
     restoringHistoryPosition.current = false
     if (visible) restoredHistoryPosition.current = undefined
-  }, [flushHistoryPosition, historyPositionKey, scope?.history?.session, visible])
+  }, [flushHistoryPosition, key, historyPositionKey, scope?.history?.session, visible])
   const followLatestMessage = useStableCallback(() => {
     const messages = messagesRef.current
     if (visible && messages && followMessages.current && !restoringHistoryPosition.current) {
@@ -2002,7 +2048,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     if (!messages || !preserved) return
     preserveOlderScroll.current = undefined
     messages.scrollTop = preserved.top + messages.scrollHeight - preserved.height
-  }, [displayedMessages.length])
+    localReadingTop.current = messages.scrollTop
+  }, [displayedMessages.length, historyStart])
   useLayoutEffect(() => {
     if (!visible || !historyPositionKey || restoredHistoryPosition.current === historyPositionKey) return
     const position = loadHistoryReadingPosition(window.localStorage, historyPositionKey)
@@ -2010,7 +2057,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       restoredHistoryPosition.current = historyPositionKey
       return
     }
-    if (failedHistoryPositionLoad.current === historyPositionKey) return
     restoringHistoryPosition.current = true
     followMessages.current = false
     // A restored tab can receive its transcript after this component mounts.
@@ -2019,21 +2065,21 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     const matchingIndexes = historyAnchors.indexes.get(position.anchor) ?? []
     const index = matchingIndexes[position.occurrenceFromEnd] ?? -1
     if (index < 0 && scope?.olderCursor) {
-      if (scope.loadingOlder || failedHistoryPositionLoad.current === historyPositionKey) return
-      void loadOlderHistory().then((loaded) => {
-        if (!loaded) {
-          failedHistoryPositionLoad.current = historyPositionKey
-          restoringHistoryPosition.current = false
-          followMessages.current = true
-          followLatestMessage()
-        }
-      })
+      if (scope.loadingOlder) return
+      // Keep the anchor protected while waiting for an explicit earlier-page click.
+      setShowLatestMessages(true)
+      void loadOlderHistory(true)
+      return
+    }
+    if (index >= 0 && index < historyStart) {
+      setRenderedHistory({ key, session, start: Math.max(0, index - HISTORY_RENDER_PAGE) })
       return
     }
     restoredHistoryPosition.current = historyPositionKey
     restoringHistoryPosition.current = false
     if (index < 0) {
       saveHistoryReadingPosition(window.localStorage, historyPositionKey)
+      setShowLatestMessages(false)
       followMessages.current = true
       followLatestMessage()
       return
@@ -2043,7 +2089,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     followMessages.current = false
     messagesRef.current.scrollTop = article.offsetTop + position.offset
     setShowLatestMessages(true)
-  }, [displayedMessages, followLatestMessage, historyAnchors, historyPositionKey, loadOlderHistory, scope?.loadingOlder, scope?.olderCursor, visible])
+  }, [displayedMessages, followLatestMessage, historyAnchors, historyPositionKey, historyStart, key, session, loadOlderHistory, scope?.loadingOlder, scope?.olderCursor, visible])
   useLayoutEffect(() => {
     const messages = messagesRef.current
     const content = messageContentRef.current
@@ -2073,14 +2119,15 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     <div className="headless-bot-workspace__messages scroll-area" ref={messagesRef} aria-live="polite" onScroll={(event) => {
       const messages = event.currentTarget
       const atLatest = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 48
+      if (!historyPositionKey) localReadingTop.current = messages.scrollTop
       if (restoringHistoryPosition.current) followMessages.current = false
       else {
         followMessages.current = atLatest
         setShowLatestMessages(!atLatest)
       }
-      if (messages.scrollTop < 48 && scope?.olderCursor && !scope.loadingOlder && !restoringHistoryPosition.current) void loadOlderHistory()
+      if (messages.scrollTop < 48 && hasEarlierOutput && !scope?.loadingOlder && !restoringHistoryPosition.current) revealEarlierOutput()
       if (historyPositionKey && !atLatest && !restoringHistoryPosition.current) {
-        let low = 0
+        let low = historyStart
         let high = messageElements.current.length - 1
         let anchorIndex = high
         while (low <= high) {
@@ -2102,8 +2149,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
     }}>
       <div className="headless-bot-workspace__message-content" ref={messageContentRef}>
-      {initialSession && scope?.olderCursor ? <button type="button" disabled={scope.loadingOlder} onClick={() => void loadOlderHistory()}>
-        {scope.loadingOlder
+      {hasEarlierOutput ? <button type="button" disabled={scope?.loadingOlder} onClick={revealEarlierOutput}>
+        {scope?.loadingOlder
           ? locale === 'zh-CN' ? '正在加载…' : 'Loading…'
           : locale === 'zh-CN' ? '加载更早内容' : 'Load earlier output'}
       </button> : null}
@@ -2113,7 +2160,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
             ? <p className="headless-bot-workspace__empty">{t('headlessBot.empty', { bot: providerName })}</p> : null} />
         : !readOnly && showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot')
           ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
-      {displayedMessages.map((message, index) => {
+      {displayedMessages.slice(historyStart).map((message, offset) => {
+        const index = historyStart + offset
         const candidateDate = message.timestamp === undefined ? undefined : new Date(message.timestamp)
         const date = candidateDate && Number.isFinite(candidateDate.getTime()) ? candidateDate : undefined
         const time = date?.getTime()
@@ -2189,8 +2237,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
           event.preventDefault()
           const text = isEditing.text.trim() || (editableImages?.length ? t('composer.images.describe') : '')
           if (!text || !canSend) return
-          followMessages.current = true
-          setShowLatestMessages(false)
+          returnToLatest()
           const target = role === 'bot' ? parseBotHandoff(text) : undefined
           if (target) {
             if (requestManualHandoff(target, text, editableImages)) setEditing(undefined)
@@ -2216,9 +2263,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {prediction.info}
       </div>
       {showLatestMessages ? <button type="button" className="headless-bot-workspace__latest" onClick={() => {
-        followMessages.current = true
-        setShowLatestMessages(false)
-        if (historyPositionKey) saveHistoryReadingPosition(window.localStorage, historyPositionKey)
+        returnToLatest()
         const messages = messagesRef.current
         if (messages) messages.scrollTop = messages.scrollHeight
       }}>{locale === 'zh-CN' ? '最新消息' : 'Latest messages'}</button> : null}

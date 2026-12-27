@@ -824,6 +824,108 @@ describe('HeadlessBotWorkspace', () => {
     expect(container.textContent).toContain('live follow-up')
   })
 
+  it('mounts only recent Bot messages on switch and reveals cached pages before reading older output', async () => {
+    const session: HeadlessSession = {
+      id: 'long-bot', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z', olderCursor: 'before', resume: 'resume-long-bot',
+      messages: Array.from({ length: 100 }, (_, index) => ({
+        role: index % 2 ? 'assistant' : 'user', text: `turn ${index}`,
+      })),
+    }
+    const readSession = vi.fn(async () => ({
+      ...session, olderCursor: undefined, messages: [{ role: 'user', text: 'remote page' }],
+    }))
+    Object.assign(window.prime!.headless!, { readSession })
+    const show = (visible: boolean) => render('project-a', '/repo', 'conversation-1', session, visible)
+    await show(true)
+    const rows = () => container.querySelectorAll('.headless-bot-message')
+    expect(rows()).toHaveLength(40)
+    expect(rows()[39].textContent).toContain('turn 99')
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    Object.defineProperties(transcript, {
+      scrollHeight: { get: () => rows().length * 40 },
+      clientHeight: { value: 400 },
+    })
+    transcript.scrollTop = 10
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    expect(rows()).toHaveLength(80)
+    expect(transcript.scrollTop).toBe(1610)
+    const earlier = async () => act(async () => transcript.querySelector('button')!.click())
+    await earlier()
+    expect(rows()[0].textContent).toContain('turn 0')
+    expect(readSession).not.toHaveBeenCalled()
+    await earlier()
+    expect(readSession).toHaveBeenCalledWith('project-a', 'long-bot', 'before')
+    expect(rows()[0].textContent).toContain('remote page')
+    transcript.scrollTop = 4000
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    await show(false)
+    await show(true)
+    expect(rows()).toHaveLength(40)
+    await typeAndSend('live follow-up')
+    await act(async () => pending.get('job-claude-0')!.update!({
+      id: 'job-claude-0', pluginId: 'claude', role: 'bot', status: 'running', text: 'streaming reply',
+    }))
+    expect(rows()[0].textContent).toContain('turn 60')
+    expect(container.textContent).toContain('streaming reply')
+  })
+
+  it('keeps expanded local turns and reading scroll across hide/show while streaming without a session', async () => {
+    await render()
+    for (let index = 0; index < 21; index++) {
+      await typeAndSend(`local prompt ${index}`)
+      const id = `job-claude-${index}`
+      await act(async () => pending.get(id)!.result.resolve({
+        id, pluginId: 'claude', role: 'bot', status: 'completed', text: `reply ${index}`, resume: 'local',
+      }))
+    }
+    await typeAndSend('live prompt')
+    const transcript = () => container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    const rows = () => container.querySelectorAll('.headless-bot-message')
+    expect(rows().length).toBeGreaterThan(40)
+    const count = rows().length
+    Object.defineProperties(transcript(), { scrollHeight: { value: 2000 }, clientHeight: { value: 400 } })
+    transcript().scrollTop = 125
+    await act(async () => transcript().dispatchEvent(new Event('scroll')))
+    await render('project-a', '/repo', 'conversation-1', undefined, false)
+    await render()
+    expect(rows()).toHaveLength(count)
+    expect(rows()[0].textContent).toContain('local prompt 0')
+    expect(transcript().scrollTop).toBe(125)
+    await act(async () => pending.get('job-claude-21')!.update!({
+      id: 'job-claude-21', pluginId: 'claude', role: 'bot', status: 'running', text: 'still streaming',
+    }))
+    expect(container.textContent).toContain('still streaming')
+    expect(transcript().scrollTop).toBe(125)
+    expect(Object.keys(window.localStorage).some((key) => key.startsWith('aio:headless-history-position:'))).toBe(false)
+  })
+
+  it('restores a reading position outside the recent Bot messages after switching back', async () => {
+    const session: HeadlessSession = {
+      id: 'reading-bot', projectId: 'project-a', cwd: '/repo', pluginId: 'claude', title: 'History',
+      updatedAt: '2026-12-08T00:00:00.000Z',
+      messages: Array.from({ length: 70 }, (_, index) => ({ role: 'user', text: `prompt ${index}` })),
+    }
+    const show = (visible: boolean) => render('project-a', '/repo', 'conversation-1', session, visible)
+    await show(true)
+    const transcript = () => container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    await act(async () => transcript().querySelector('button')!.click())
+    Object.defineProperties(transcript(), {
+      scrollHeight: { value: 2800 },
+      clientHeight: { value: 400 },
+    })
+    vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) {
+      return Number(this.dataset.messageIndex ?? 0) * 40
+    })
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(40)
+    transcript().scrollTop = 125
+    await act(async () => transcript().dispatchEvent(new Event('scroll')))
+    await show(false)
+    await show(true)
+    expect(container.querySelector('[data-message-index="3"]')?.textContent).toContain('prompt 3')
+    expect(transcript().scrollTop).toBe(125)
+  })
+
   it('renders a persisted image after restoring historical messages', async () => {
     role = 'ordinary'
     const image = {
@@ -1122,6 +1224,64 @@ describe('HeadlessBotWorkspace', () => {
   }
   const renderHistory = (session: HeadlessSession) => render('project-a', '/repo', 'conversation-1', session)
   const earlierButton = () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__message-content > button')!
+
+  it('bounds automatic anchor reads and continues one page per click without losing the anchor', async () => {
+    role = 'ordinary'
+    await renderHistory({ ...pagedSession, olderCursor: undefined })
+    const transcript = container.querySelector<HTMLDivElement>('.headless-bot-workspace__messages')!
+    Object.defineProperty(transcript, 'scrollHeight', { get: () => transcript.querySelectorAll('article').length * 1000 })
+    transcript.scrollTop = 75
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    window.dispatchEvent(new Event('pagehide'))
+    const key = 'aio:headless-history-position:v1:project-a:history'
+    const anchor = window.localStorage.getItem(key)
+    expect(anchor).toBeTruthy()
+    let page = 0
+    const readSession = vi.fn(async () => {
+      page++
+      return page >= 5 ? { ...pagedSession, olderCursor: undefined } : {
+        ...pagedSession, olderCursor: String(page), messages: [{ role: 'user', text: `page ${page}` }],
+      }
+    })
+    Object.assign(window.prime!.headless!, { readSession })
+    await renderHistory(refreshedSession)
+    expect(readSession).toHaveBeenCalledTimes(3)
+    transcript.scrollTop = 10
+    await act(async () => transcript.dispatchEvent(new Event('scroll')))
+    window.dispatchEvent(new Event('pagehide'))
+    expect(window.localStorage.getItem(key)).toBe(anchor)
+    expect(readSession).toHaveBeenCalledTimes(3)
+    await act(async () => earlierButton().click())
+    expect(readSession).toHaveBeenCalledTimes(4)
+    expect(transcript.scrollTop).toBe(1010)
+    await act(async () => earlierButton().click())
+    expect(readSession).toHaveBeenCalledTimes(5)
+    expect(transcript.scrollTop).toBe(75)
+    expect(window.localStorage.getItem(key)).toBe(anchor)
+  })
+
+  it('renews the automatic page limit on show and stops restoring when the reader chooses latest', async () => {
+    role = 'ordinary'
+    const key = 'aio:headless-history-position:v1:project-a:history'
+    window.localStorage.setItem(key, JSON.stringify({ anchor: 'deep', offset: 25, occurrenceFromEnd: 0 }))
+    let page = 0
+    const readSession = vi.fn(async () => ({
+      ...pagedSession, olderCursor: ++page < 10 ? String(page) : undefined,
+    }))
+    Object.assign(window.prime!.headless!, { readSession })
+    await renderHistory(pagedSession)
+    expect(readSession).toHaveBeenCalledTimes(3)
+    await renderHistory(refreshedSession)
+    expect(readSession).toHaveBeenCalledTimes(3)
+    await render('project-a', '/repo', 'conversation-1', refreshedSession, false)
+    await renderHistory(refreshedSession)
+    expect(readSession).toHaveBeenCalledTimes(6)
+    await act(async () => container.querySelector<HTMLButtonElement>('.headless-bot-workspace__latest')!.click())
+    expect(window.localStorage.getItem(key)).toBeNull()
+    await render('project-a', '/repo', 'conversation-1', refreshedSession, false)
+    await renderHistory(refreshedSession)
+    expect(readSession).toHaveBeenCalledTimes(6)
+  })
 
   it('refreshes paged history and reloads the page containing the reading anchor', async () => {
     role = 'ordinary'
