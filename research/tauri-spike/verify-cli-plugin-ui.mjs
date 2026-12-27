@@ -254,7 +254,7 @@ async function installBridge(page, fixture) {
             projectId: turn.projectId, cwd: turn.cwd, predictionId: turn.predictionId,
             prediction: turn.prompt === 'Act' ? { type: 'git' }
               : turn.prompt === 'Folder' ? { type: 'directory', path: 'src' }
-                : turn.prompt === 'Note' ? { type: 'info', value: 'Test note' } : { type: 'text', value: 'Continue draft' },
+                : turn.prompt === 'Note' ? { type: 'info', value: 'Test note' } : { type: 'text', value: 'Continue draft.\nRun tests.' },
           })
           state.jobs[id] = job
           return job
@@ -1729,10 +1729,11 @@ async function verifyPredictions(browser, catalog) {
     }
     await input.fill('Draft')
     await input.press('Enter')
-    await page.locator('.prediction-ghost:visible').waitFor()
-    assert.equal(await input.inputValue(), '')
-    await input.press('Tab')
-    assert.equal(await input.inputValue(), 'Continue draft')
+    const expected = 'Continue draft.\nRun tests.'
+    await page.waitForFunction(([node, text]) => node.value === text, [await input.elementHandle(), expected])
+    await page.keyboard.insertText('My own prompt')
+    await input.press('Escape')
+    assert.equal(await input.inputValue(), 'My own prompt')
     assert.equal(await page.evaluate(() => window.__AIO_PLUGIN_TEST__.jobSequence), 4)
     // Finish with focus elsewhere. Restoring focus must not ask the Agent again.
     await input.fill('Fixture streaming focus')
@@ -1752,16 +1753,15 @@ async function verifyPredictions(browser, catalog) {
       ['headless:start', 'headless:predict-input', 'headless:predict-after-action'].includes(channel)).length)
     const beforeFocus = await calls()
     await input.focus()
-    const restored = page.locator('.prediction-ghost:visible')
-    await restored.waitFor({ timeout: 4000 })
+    assert.equal(await input.inputValue(), expected)
     await page.evaluate(() => window.dispatchEvent(new Event('blur')))
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-    await restored.waitFor({ timeout: 4000 })
+    assert.equal(await input.inputValue(), expected)
     assert.equal(await calls(), beforeFocus)
     await input.press('Escape')
     await other.focus()
     await input.focus()
-    assert.equal(await restored.count(), 0)
+    assert.equal(await input.inputValue(), '')
     assert.equal(await calls(), beforeFocus)
     console.log('Background completion and focus recovery passed without duplicate requests')
     await page.evaluate(() => localStorage.setItem('aio.prediction.input', 'false'))
@@ -1774,7 +1774,7 @@ async function verifyPredictions(browser, catalog) {
     await page.reload()
     await verifyPermissions(false, false)
     console.log('Prediction defaults and saved opt-outs passed')
-    console.log('Text-only prediction passed: Tab fills a draft and legacy actions are ignored')
+    console.log('Text-only prediction passed: editable prefill and legacy actions are ignored')
   } finally {
     await page.close()
   }

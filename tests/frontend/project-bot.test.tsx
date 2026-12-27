@@ -225,7 +225,7 @@ describe('Project Bot', () => {
     expect(button('项目 Bot', projectGroup('Owner'))).toBeDefined()
     await send('项目消息')
     await act(async () => tabs.current!.openTab('omp', 'bot'))
-    expect(createWorktree).toHaveBeenCalledExactlyOnceWith('/owner/other', { kind: 'headless', agent: 'omp', role: 'bot' })
+    expect(createWorktree).not.toHaveBeenCalled()
     expect(run).toHaveBeenCalledTimes(1)
   })
 })

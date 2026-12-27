@@ -116,3 +116,11 @@ it('kills the isolated server on cancellation', async () => {
   expect(await pending).toBeUndefined()
   expect(kill).toHaveBeenCalled()
 })
+
+it('preserves long multiline drafts and plain text replies', async () => {
+  const draft = '先检查这些测试。'.repeat(300)
+  const value = '再看 https://example.org/docs。\n检查 App.tsx。'.repeat(60)
+  const { requests } = server({}, JSON.stringify({ type: 'text', value }))
+  expect(await predictCodexInput(context, draft, draft.length, new AbortController().signal)).toBe(value)
+  expect(JSON.stringify(requests.at(-1))).toContain(draft)
+})

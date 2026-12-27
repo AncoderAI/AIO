@@ -13,7 +13,7 @@ const marker = `[AIO prediction ${id}]`
 const frame = `${marker} {"type":"git"}`
 const block = (text: string) => ({ type: 'text' as const, text })
 
-it.each(['PIN: 4321', 'otp=123456', 'TOTP 123456', 'ＰＩＮ码 1234', '123456', '动态码 7788',
+it.each(['请确认\n123456\n再继续', 'https://example.org/?api_key=abc', 'PIN: 4321', 'otp=123456', 'TOTP 123456', 'ＰＩＮ码 1234', '123456', '动态码 7788',
   'https://alice:p%40ss@example.org', 'ssh://user@host', 'postgres://db/app', 'mongodb+srv://cluster/db',
   'DATABASE_URL=local', 'Server=db;User Id=test;Pwd=short', 'jdbc:mysql://db', 'redis://localhost',
 ])('blocks sensitive input %s', (value) => {
@@ -29,8 +29,8 @@ it('allows normal code and prose without interpreting embedded words as credenti
 })
 
 it.each(['“好了。”再检查。', '完成。（继续）', 'Done. "Next."', '(Done.) Next.', 'Done!Next', '完成？「继续」',
-  '第一句。“第二句。”', 'Done. (Next.)', '完成。🚀'])('rejects multiple sentences %s', (value) => {
-  expect(validatePrediction({ type: 'text', value })).toBeUndefined()
+  '第一句。“第二句。”', 'Done. (Next.)', '完成。🚀'])('allows natural follow-ups %s', (value) => {
+  expect(validatePrediction({ type: 'text', value })).toEqual({ type: 'text', value })
 })
 
 it('keeps examples without a request and after the request changes', () => {

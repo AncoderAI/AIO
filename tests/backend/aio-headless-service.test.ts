@@ -281,6 +281,31 @@ describe('headless coding CLI service', () => {
     capacityController.close()
   })
 
+  it.each([
+    ['managed', '请把当前工作树改成基于 release/next 分支重新创建', 'AIO_REPLACE_WORKTREE release/next', true],
+    ['managed', '为什么使用 release 分支？', '这里是原因。', false],
+    ['managed', '不要切换到 release', '我会保留当前工作树。', false],
+    ['managed', '解释下面的示例', '例如 AIO_REPLACE_WORKTREE release', false],
+    ['optional', '修改项目文件', 'AIO_REQUEST_WORKTREE', true],
+    ['optional', '分析项目', '不需要修改文件。', false],
+  ] as const)('forwards only a standalone Bot workspace decision for %s: %s', async (worktreeMode, prompt, answer, accepted) => {
+    const service = new HeadlessService({
+      authorize: async (_project, cwd) => cwd,
+      requireReady: async () => '/bin/claude',
+      startCoding: async (_plugin, _cwd, input, _images, _model, _resume, _admit, _env, _exe, _effort, _role, final) => {
+        expect(input).toContain(worktreeMode === 'managed' ? 'AIO_REPLACE_WORKTREE' : 'AIO_REQUEST_WORKTREE')
+        expect(input).toContain(prompt)
+        final?.(answer, 'native')
+        return runningSession()
+      },
+      cancelCoding: vi.fn(), startOmp: vi.fn(), cancelOmp: vi.fn(), publish: vi.fn(),
+      prepareBot: async () => ({ id: 'bot', environment: {}, systemPrompt: 'Bot' }),
+    })
+    const job = await service.start({ pluginId: 'claude', projectId: 'project-1', cwd: '/project', role: 'bot', worktreeMode, prompt })
+    service.onCodingSession({ ...runningSession(), status: 'idle', revision: 2 })
+    expect(service.get(job.id)?.worktreeRequest).toBe(accepted ? answer : undefined)
+  })
+
   it('publishes a live dispatch summary and retains it through Bot completion', async () => {
     const publish = vi.fn()
     let summarize: ((summary: BotDispatchSummary) => void) | undefined

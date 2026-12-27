@@ -23,6 +23,7 @@ import {
   type PendingInputCandidate,
 } from '@/lib/headless-pending-input'
 import type { FilePreviewLink } from '@/lib/file-preview-link'
+import type { AgentWorktreeRecord } from '@/types/api'
 import { pasteIntoTextarea, preserveSelectionForRightClickPaste } from '@/lib/right-click-paste'
 import { useI18n } from '@/lib/i18n'
 import { projectBotConversationId } from '@/lib/project-bot'
@@ -457,6 +458,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId?: string
   readOnly?: boolean
   onRecoverWorktree?(): Promise<false | { mergeHistory?: string; recoveryWarning?: string }>
+  onRequestWorktree?(baseBranch?: string): Promise<AgentWorktreeRecord>
+  onReplaceWorktree?(baseBranch: string): Promise<AgentWorktreeRecord>
   preparing?: boolean
   preparationError?: string
   projectId?: string
@@ -499,6 +502,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   tabId,
   readOnly = false,
   onRecoverWorktree,
+  onRequestWorktree,
+  onReplaceWorktree,
   preparing = false,
   preparationError,
   projectId,
@@ -819,14 +824,14 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   }, [predictionScope])
   const prediction = usePrediction({
     ref: draftRef, scope: predictionScope,
-    visible, blocked: skillPicker.open || !canCompose || !available || Boolean(editing || scope?.images?.length),
+    visible, blocked: skillPicker.open || !canCompose || !available || Boolean(editing || scope?.images?.length || scope?.selectedSkills?.length),
     inputJob: !busy && scope?.job?.inputPredictionAvailable && issuedPrediction.current?.scope === predictionScope
       && issuedPrediction.current.id === scope.job.predictionId && issuedPrediction.current.verifiedJob === scope.job.id
       ? scope.job.id : undefined,
     value: scope?.draft ?? '',
-    update: (draft) => {
+    update: (draft, expected) => {
       onDraftContentChange?.(Boolean(draft.trim()))
-      if (key) patch(key, (current) => ({ ...current, draft }))
+      if (key) patch(key, (current) => current.draft === expected ? { ...current, draft } : current)
     },
   })
 
@@ -1079,7 +1084,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   useEffect(() => pendingInputStorageKey ? registerActivePendingInput(pendingInputStorageKey) : undefined, [pendingInputStorageKey])
 
   const pendingSaveErrorMessage = locale === 'zh-CN'
-    ? '?????????????'
+    ? '输入未保存，请重试或复制原稿。'
     : 'Input was not saved. Retry or copy it.'
 
   useEffect(() => {
@@ -1342,11 +1347,38 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       return
     }
     setActionError(undefined)
-    const target = !onRecoverWorktree && role === 'bot' ? parseBotHandoff(current.draft.trim()) : undefined
+    const draftText = current.draft.trim()
+    const changeBase = /^\/worktree\s+(\S+)$/u.exec(draftText)
+    if (changeBase && (onRequestWorktree || onReplaceWorktree)) {
+      if (busy || current.queued?.length || current.waitingForWorktree || current.restoredJobId || images?.length) {
+        setActionError({ key, message: locale === 'zh-CN' ? '请在任务和队列结束后单独发送切换命令。' : 'Send the switch command alone when the queue is idle.' })
+        return
+      }
+      recoveryPending.current = true
+      setRecovering(true)
+      setActionError(undefined)
+      try {
+        await (onReplaceWorktree ?? onRequestWorktree)?.(changeBase[1])
+        recoveredHistory.current = {}
+        patch(key, current => ({ ...current, draft: '', resume: undefined, botConversationId: undefined, job: undefined }))
+      } catch (error) {
+        setActionError({ key, message: errorMessage(error) })
+      } finally {
+        recoveryPending.current = false
+        setRecovering(false)
+      }
+      return
+    }
+    const target = !onRecoverWorktree && role === 'bot' ? parseBotHandoff(draftText) : undefined
     if (target) {
       requestManualHandoff(target, text, images, (previous) => ({
         ...previous, draft: '', selectedSkills: undefined, images: undefined,
       }))
+      return
+    }
+    const frame = { prompt: text, images: images?.map(({ type, mimeType, data }) => ({ type, mimeType, data })) }
+    if (text.length > 1024 * 1024 || new TextEncoder().encode(JSON.stringify(frame)).byteLength >= 2 * 1024 * 1024) {
+      setActionError({ key, message: locale === 'zh-CN' ? '输入过长，未发送。请缩短文字或减少图片，原稿已保留。' : 'Input too large. Shorten the text or remove images. Your draft has been retained.' })
       return
     }
     const input = {
@@ -1371,8 +1403,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     }
     if (!savePendingNow(next)) return
     returnToLatest()
-    patch(key, () => next)
-    if (!projectBot) onMessageAccepted?.(text)
     if (onRecoverWorktree) {
       recoveryPending.current = true
       setRecovering(true)
@@ -1380,14 +1410,20 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         const recovered = await onRecoverWorktree()
         if (!recovered || !mounted.current) return
         recoveredHistory.current = recovered
-        patch(key, (previous) => ({ ...previous, queuePaused: Boolean(previous.handoffBlocked) }))
+        next.queuePaused = Boolean(current.handoffBlocked)
       } catch (error) {
-        if (mounted.current) setActionError({ key, message: t('headlessBot.recoverFailed', { error: errorMessage(error) }) })
+        if (mounted.current) {
+          savePendingNow(current)
+          setActionError({ key, message: t('headlessBot.recoverFailed', { error: errorMessage(error) }) })
+        }
+        return
       } finally {
         recoveryPending.current = false
         if (mounted.current) setRecovering(false)
       }
     }
+    patch(key, () => next)
+    if (!projectBot) onMessageAccepted?.(text)
   }
 
   // Authorization can change during attachment processing, model routing or a worktree wait.
@@ -1487,8 +1523,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         ...(role === 'bot' ? { role: 'bot' } : {}),
         ...(conversationId ? { botConversationId: conversationId } : {}),
         ...(!projectBot && worktreeId ? { worktreeId } : {}),
+        ...(onRequestWorktree ? { worktreeMode: 'optional' as const } : onReplaceWorktree ? { worktreeMode: 'managed' as const } : {}),
       }
-      if (images.length && new TextEncoder().encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, channel: 'headless:start', args: [options] })).byteLength >= 2 * 1024 * 1024) {
+      if (options.prompt.length > 1024 * 1024 || new TextEncoder().encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, channel: 'headless:start', args: [options, true] })).byteLength > 2 * 1024 * 1024) {
         throw new Error(t('composer.attachment.tooLarge'))
       }
       const onUpdate = (job: HeadlessJob) => {
@@ -1608,6 +1645,39 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       if (final.recoveryWarning) patch(key, current => ({ ...current, recoveryWarning: final.recoveryWarning }))
       hiddenQueries.get(projectId)?.settled.add(final.id)
       const succeeded = final.status === 'completed' || final.status === 'idle'
+      const command = succeeded && !pendingCancels.current.has(key) && role === 'bot' && !projectBot
+        ? /^AIO_(REQUEST|REPLACE)_WORKTREE(?: (\S+))?$/u.exec(final.worktreeRequest ?? final.text.trim()) : null
+      if (command && (command[1] === 'REQUEST' ? onRequestWorktree : onReplaceWorktree)) {
+        const branch = command[2]
+        const replace = command[1] === 'REPLACE'
+        acceptsUpdates = false
+        issuedPrediction.current = undefined
+        try {
+          if ((replace && !branch) || (branch && !prompt.includes(branch))) {
+            throw new Error(locale === 'zh-CN' ? '请明确指定工作树来源分支。' : 'Specify the worktree base branch explicitly.')
+          }
+          const target = replace ? await onReplaceWorktree?.(branch) : await onRequestWorktree?.(branch)
+          if (!target || !mounted.current) return
+          recoveredHistory.current = {}
+          setHostReconciledKey(undefined)
+          patch(key, current => ({
+            ...current, job: undefined, processing: false, resume: undefined, botConversationId: undefined,
+            messages: replace ? [...current.messages.slice(0, -1), {
+              role: 'assistant', text: locale === 'zh-CN'
+                ? `已从 ${target.createdFrom ?? branch} 重新创建工作树，原工作树已移入回收站。`
+                : `Recreated the worktree from ${target.createdFrom ?? branch}. The previous worktree is in the recycle bin.`,
+            }] : current.messages.slice(0, -2),
+            queued: replace ? current.queued : [{ ...message, persistenceId: crypto.randomUUID(), embeddedJobId: undefined }, ...(current.queued ?? [])],
+          }))
+        } catch (error) {
+          patch(key, current => ({
+            ...current, job: undefined, processing: false, error: errorMessage(error), queuePaused: true,
+            messages: current.messages.slice(0, -1),
+            draft: current.draft || prompt, images: current.images?.length ? current.images : message.images,
+          }))
+        }
+        return
+      }
       const retry = final.status === 'failed' ? quotaRetry(final.error ?? '') : undefined
       const retryMessage = retry ? {
         ...message, persistenceId: crypto.randomUUID(), embeddedJobId: final.id, quotaRetried: true,
@@ -2165,6 +2235,9 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       }
     }}>
       <div className="headless-bot-workspace__message-content" ref={messageContentRef}>
+      {createdFrom && (!readOnly || onRecoverWorktree) ? <p className="headless-bot-workspace__hint" role="status">
+        {t('headlessBot.worktreeCreated', { source: createdFrom })}
+      </p> : null}
       {hasEarlierOutput ? <button type="button" disabled={scope?.loadingOlder} onClick={revealEarlierOutput}>
         {scope?.loadingOlder
           ? locale === 'zh-CN' ? '正在加载…' : 'Loading…'
@@ -2277,6 +2350,12 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
             <button type="submit" className="button button--compact" disabled={!canSend || (!isEditing.text.trim() && !editableImages?.length)}>{t('headlessBot.sendEdited')}</button>
           </footer>
         </form> : null}
+        {index === displayedMessages.length - 1 && scope?.restoredJobId && running && nextMessage
+          && !scope.queuePaused && !scope.waitingForWorktree && !readOnly ? <p className="headless-bot-workspace__hint" role="status">
+            {locale === 'zh-CN'
+              ? '上一次任务仍在运行，队列将在它结束后继续发送。'
+              : 'The previous turn is still running. Queued input will continue when it finishes.'}
+          </p> : null}
       </article>
       })}
       </div>
@@ -2326,9 +2405,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {t('headlessBot.readOnlyWorktreeHistory')}
       {scope?.error && <p className="headless-bot-workspace__error" role="alert">{scope.error}</p>}
     </div> : <form className="headless-bot-workspace__composer" onSubmit={submit}>
-      {createdFrom ? <p className="headless-bot-workspace__hint" role="status">
-        {t('headlessBot.worktreeCreated', { source: createdFrom })}
-      </p> : null}
       {scope?.recoveryWarning && <p className="headless-bot-workspace__hint" role="status">{scope.recoveryWarning}</p>}
       {onRecoverWorktree && <p className="headless-bot-workspace__hint" role="status">
         {t(recovering ? 'headlessBot.recoveringWorktree' : 'headlessBot.recoverOnSend')}
@@ -2369,11 +2445,6 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         {locale === 'zh-CN' ? 'Codex 额度不足，当前没有可自动接手的 CLI。' : 'Codex quota is low. No CLI is ready for automatic handoff.'}
       </p> : null}
       {scope?.waitingForWorktree ? <p className="headless-bot-workspace__hint" role="status">{t(scope.waitingForWorktreeReason === 'starting' ? 'headlessBot.waitingForWorktreeStarting' : 'headlessBot.waitingForWorktree')}</p> : null}
-      {scope?.restoredJobId ? <p className="headless-bot-workspace__hint" role="status">
-        {locale === 'zh-CN'
-          ? '上一次任务仍在运行，队列将在它结束后继续发送。'
-          : 'The previous turn is still running. Queued input will continue when it finishes.'}
-      </p> : null}
       {actionError?.key === key && actionError ? <p className="headless-bot-workspace__error" role="alert">{actionError.message}</p> : null}
       {scope?.error && scope.error !== CLAUDE_TURN_TIMEOUT_MESSAGE ? <p className="headless-bot-workspace__error" role="alert">{scope.error}</p> : null}
       {preparationError ? <p className="headless-bot-workspace__error" role="alert">{preparationError}</p> : null}

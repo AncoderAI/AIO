@@ -15,7 +15,7 @@ import type {
 import { attachGitWorktree, createGitWorktree, listGitWorktrees, runWorktreeGit } from '../../electron/main/git'
 import { WORKTREE_NO_COMMITS_MESSAGE } from '../../src/lib/errors'
 import { errorMessage, isRecord } from '../../electron/main/validation'
-import { runProcess } from '../../electron/main/process-utils'
+import { runProcess, userGitPushEnvironment } from '../../electron/main/process-utils'
 import { projectWorktreeDirectory } from './project-worktree-directory'
 import { hasGitOperation, hasProtectedIndexEntries } from './worktree-removal-safety'
 
@@ -100,6 +100,59 @@ export interface AgentWorktreeRecoveryInput {
 
 const commitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
 
+async function botBase(cwd: string, main: { head: string; branch?: string }, requested?: string) {
+  const git = async (...args: string[]) => {
+    const network = args[0] === 'ls-remote' || args[0] === 'fetch'
+    const options = { timeoutMs: network ? 120_000 : 30_000, maxBytes: 1024 * 1024 }
+    const result = network
+      ? await runProcess('git', ['-c', `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`, ...args],
+        { ...options, cwd, env: userGitPushEnvironment() })
+      : await runWorktreeGit(cwd, args, options)
+    if (result.code !== 0 || result.timedOut || result.outputExceeded) {
+      throw new Error(`Cannot resolve Bot base: git ${args[0]} failed${result.timedOut ? ' (timeout)' : ''}`)
+    }
+    return result.stdout.split(/\r?\n/).filter(Boolean)
+  }
+  if (requested !== undefined) {
+    if (!requested || requested.startsWith('-') || requested === 'HEAD') throw new Error('Invalid Bot base branch')
+    await git('check-ref-format', `refs/heads/${requested}`)
+  }
+  const remotes = await git('remote')
+  if (!remotes.length && !requested) return { head: main.head, branch: main.branch, createdFrom: main.branch ?? 'HEAD' }
+  const remote = remotes.includes('origin') ? 'origin' : remotes[0]
+  if (remotes.length > 1 && remote !== 'origin') throw new Error('Cannot select a Bot base from multiple remotes without origin')
+  let branch = requested
+  let head: string | undefined
+  if (remote) {
+    const ref = requested ? `refs/heads/${requested}` : 'HEAD'
+    const lines = await git('ls-remote', requested ? '--heads' : '--symref', '--', remote, ref)
+    for (const line of lines) {
+      const [value, name] = line.split('\t')
+      if (name !== ref) continue
+      if (!requested && value.startsWith('ref: refs/heads/')) branch = value.slice('ref: refs/heads/'.length)
+      else if (commitId.test(value)) head = value
+      else throw new Error('Invalid remote Bot base')
+    }
+    if (!requested && !head) throw new Error(`Cannot resolve ${remote}/HEAD for Bot worktree`)
+    // Fetch the advertised object directly. Concurrent fetches cannot change our start point.
+    if (head) await git('fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', '--refmap=', '--', remote, head)
+  }
+  if (!branch) {
+    if (!head) throw new Error('Missing Bot base commit')
+    return { head, branch: undefined, createdFrom: `${remote}/HEAD` }
+  }
+  const ref = `refs/heads/${branch}`
+  const refs = await git('for-each-ref', '--format=%(refname)%09%(objectname)%09%(symref)', ref)
+  const local = refs.map(line => line.split('\t')).find(([name, , symbolic]) => name === ref && !symbolic)?.[1]
+  if (!head) {
+    if (!local) throw new Error(`Bot base branch not found: ${branch}`)
+    return { head: local, branch, createdFrom: branch }
+  }
+  const common = local && await runWorktreeGit(cwd, ['merge-base', local, head], { timeoutMs: 30_000, maxBytes: 1024 })
+  const related = common && common.code === 0 && !common.timedOut && !common.outputExceeded
+  return { head, branch: related ? branch : undefined, createdFrom: `${remote}/${branch}` }
+}
+
 async function recoveryPoint(input: AgentWorktreeRecoveryInput) {
   const bot = input.role === 'bot'
   const git = async (...args: string[]) => {
@@ -171,6 +224,7 @@ const validAgent = (value: unknown): value is AgentWorktreeCreateOptions['agent'
 
 export function isAgentWorktreeInput(input: unknown): input is AgentWorktreeCreateOptions {
   return isRecord(input) && (input.kind === 'terminal' || input.kind === 'headless') && validAgent(input.agent)
+    && (input.baseBranch === undefined || typeof input.baseBranch === 'string')
     && (input.role === undefined || input.role === 'bot')
     && (input.kind === 'headless' || (input.agent !== 'pi' && input.agent !== 'grok-build'))
 }
@@ -218,6 +272,7 @@ function parseRecord(value: unknown): StoredAgentWorktreeRecord | undefined {
     cwd: resolve(value.cwd),
     branch: value.branch,
     baseCommit: value.baseCommit,
+    createdFrom: typeof value.createdFrom === 'string' ? value.createdFrom : undefined,
     targetBranch: value.targetBranch,
     kind: value.kind,
     agent: value.agent,
@@ -362,7 +417,9 @@ export class AgentWorktreeManager {
     const current = worktrees.filter((item) => contains(item.path, owner.cwd)).sort((left, right) => right.path.length - left.path.length)[0]
     if (!current) throw new Error('The current project is not a linked Git worktree')
     // Git lists the main checkout first. Keep the authorized project's storage and grant.
-    const source = input.kind === 'headless' && input.role === 'bot' ? worktrees[0] : current
+    const source = input.kind === 'headless' && input.role === 'bot'
+      ? await botBase(current.path, worktrees[0], input.baseBranch)
+      : { head: current.head, branch: current.branch, createdFrom: undefined }
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(source.head) || /^0+$/.test(source.head)) {
       throw new Error(WORKTREE_NO_COMMITS_MESSAGE)
     }
@@ -411,6 +468,7 @@ export class AgentWorktreeManager {
       branch,
       baseCommit: source.head,
       targetBranch: source.branch,
+      createdFrom: source.createdFrom,
       kind: input.kind,
       agent: input.agent,
       role: input.role,
@@ -618,26 +676,38 @@ export class AgentWorktreeManager {
   }
 
   /** Restore only a retained bot checkout belonging to the authorized source project. */
-  async restoreBotWorktree(ownerProjectId: string, cwd: string, ownerCwd: string): Promise<AgentWorktreeRecord | undefined> {
+  async restoreBotWorktree(
+    ownerProjectId: string, cwd: string, ownerCwd: string, options: { includeTrash?: boolean } = {},
+  ): Promise<AgentWorktreeRecord | undefined> {
     await this.load()
     if (!isAbsolute(cwd)) return undefined
     const owner = await this.options.authorizeOwner(ownerCwd)
     if (owner.ownerProjectId !== ownerProjectId) throw new Error('The source project does not own this worktree')
     const matches = this.state.worktrees.filter(item => relative(item.cwd, cwd) === '')
     const [stored] = matches
+    if (stored?.trash && options.includeTrash && (stored.ownerProjectId !== ownerProjectId
+      || stored.kind !== 'headless' || stored.role !== 'bot' || stored.status === 'failed')) {
+      throw new Error('The saved worktree is no longer available for recovery')
+    }
     if (!stored || stored.ownerProjectId !== ownerProjectId || stored.kind !== 'headless' || stored.role !== 'bot'
-      || stored.trash) return undefined
+      || (stored.trash && !options.includeTrash)) return undefined
     if (matches.length !== 1) throw new Error('Ambiguous worktree path')
+    const name = basename(stored.cwd)
+    if (!new RegExp(`^${stored.agent}-bot-[0-9a-f]{8}$`).test(name) || stored.branch !== `aio/session/${name}`) {
+      throw new Error('Invalid managed bot worktree path or branch')
+    }
+    if (stored.trash) {
+      // restoreTrash owns the cleanup lock and validates the checkout before clearing trash.
+      await this.restoreTrash(owner.cwd, stored.id)
+      if (stored.trash || stored.released || stored.status !== 'ready') throw new Error('The session worktree is unavailable')
+      return { ...stored, automation: cloneAutomation(stored.automation) }
+    }
     if (this.discarding.has(stored.projectId)) throw new Error('Worktree cleanup is in progress')
     this.discarding.add(stored.projectId)
     try {
       const trees = await listGitWorktrees(owner.cwd)
       const source = trees.filter(tree => contains(tree.path, owner.cwd)).sort((a, b) => b.path.length - a.path.length)[0]
-      const name = basename(stored.cwd)
-      if (!source || !new RegExp(`^${stored.agent}-bot-[0-9a-f]{8}$`).test(name)
-        || stored.branch !== `aio/session/${name}`) {
-        throw new Error('Invalid managed bot worktree path or branch')
-      }
+      if (!source) throw new Error('Invalid managed bot worktree path or branch')
       const linked = trees.find(tree => relative(tree.path, stored.cwd) === '')
       if (linked && await lstat(join(stored.cwd, '.git')).then(() => true, () => false)) {
         return await this.restore(stored, source.path)

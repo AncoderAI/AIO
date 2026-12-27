@@ -474,12 +474,14 @@ export interface AgentWorktreeAutomationStatus {
 }
 
 export interface AgentWorktreeCreateOptions {
+  baseBranch?: string
   kind: AgentWorktreeKind
   agent: HeadlessProvider
   role?: 'bot'
 }
 
 export interface AgentWorktreeRecord {
+  createdFrom?: string
   recoveryWarning?: string
   id: string
   ownerProjectId: string
@@ -1013,6 +1015,7 @@ export interface BotDispatchSummary {
 }
 
 export interface HeadlessStartOptions {
+  worktreeMode?: 'optional' | 'managed'
   predictionId?: string
   pluginId: HeadlessProvider
   projectId: string
@@ -1065,6 +1068,7 @@ export interface FeishuState {
 }
 
 export interface HeadlessJob {
+  worktreeRequest?: string
   recoveryWarning?: string
   prediction?: import('../lib/prediction-protocol').Prediction
   predictionId?: string

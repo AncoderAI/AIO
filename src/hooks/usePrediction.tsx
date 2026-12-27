@@ -16,13 +16,13 @@ interface Options {
   visible?: boolean
   inputJob?: string
   value: string
-  update(value: string): void
+  update(value: string, expected: string): void
 }
 type Candidate = { text: string; draft: string; cursor: number }
 
-function eligible(input: HTMLTextAreaElement | null): input is HTMLTextAreaElement {
+function eligible(input: HTMLTextAreaElement | null, allowSelection = false): input is HTMLTextAreaElement {
   return Boolean(input && !document.hidden && document.hasFocus() && !input.disabled && document.activeElement === input
-    && input.selectionStart === input.selectionEnd && !input.closest('[hidden],[inert],[aria-hidden=true]')
+    && (allowSelection || input.selectionStart === input.selectionEnd) && !input.closest('[hidden],[inert],[aria-hidden=true]')
     && !document.querySelector('[aria-modal=true],dialog[open]'))
 }
 
@@ -38,6 +38,22 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
   const version = useRef(0)
   const timer = useRef<number | undefined>(undefined)
   const composing = useRef(false)
+  // Async turn callbacks must use the latest committed draft, including hidden Bot tabs.
+  const editor = useRef({ value, update, scope, ordinary, runtimeId })
+  const filled = useRef<string | undefined>(undefined)
+  const clearFilled = useCallback(() => {
+    const text = filled.current
+    filled.current = undefined
+    if (text && !composing.current && (!ref.current || ref.current.value === text)) {
+      editor.current.update('', text)
+    }
+  }, [ref])
+  useLayoutEffect(() => {
+    const previous = editor.current
+    if (previous.scope !== scope || previous.ordinary !== ordinary || previous.runtimeId !== runtimeId) clearFilled()
+    editor.current = { value, update, scope, ordinary, runtimeId }
+    if (!composing.current && value !== filled.current) filled.current = undefined
+  }, [value, update, scope, ordinary, runtimeId, clearFilled])
   const pending = useRef<{ draft: string; cursor: number; job: string } | undefined>(undefined)
   const caret = useRef<number | undefined>(undefined)
   const windowBlurred = useRef(false)
@@ -55,19 +71,23 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
     if (ordinary !== undefined) dismissPrediction(ordinary)
   }, [ordinary, reset])
   const begin = useCallback((id?: string) => {
+    clearFilled()
     if (liveScope.current !== scope || !enabled || !readPredictionEnabled()) return
     cancel()
     id ??= crypto.randomUUID()
     turn.current = id
     return id
-  }, [scope, enabled, cancel])
+  }, [scope, enabled, cancel, clearFilled])
   const finish = useCallback((id?: string, prediction?: Prediction) => {
     if (!id || turn.current !== id) return
     turn.current = undefined
     const item = validatePrediction(prediction)
     if (item?.type !== 'text' || !readPredictionEnabled()) return
-    if (ref.current?.value || composing.current) return cancel()
-    show({ text: item.value, draft: '', cursor: 0 })
+    if (ref.current?.value || editor.current.value || composing.current) return cancel()
+    cancel()
+    const text = item.value.replace(/\r\n?/g, '\n')
+    filled.current = text
+    editor.current.update(text, '')
   }, [ref, cancel])
   useLayoutEffect(() => {
     reset()
@@ -79,9 +99,11 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
         return dismissPrediction(subscribedSession)
       }
       turn.current = next.id
+      if (!next.ended) clearFilled()
       if (next.ended) finish(next.id, next.answer)
     })
     const settingsChanged = () => {
+      if (!readPredictionEnabled()) clearFilled()
       if (!readPredictionEnabled() || (pending.current && !readInputPredictionEnabled())) cancel()
     }
     const stopSettings = subscribePredictionSettings(settingsChanged)
@@ -94,7 +116,7 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
       version.current++
       window.clearTimeout(timer.current)
     }
-  }, [scope, ordinary, runtimeId, enabled, cancel, reset, finish, subscribedSession])
+  }, [scope, ordinary, runtimeId, enabled, cancel, reset, finish, subscribedSession, clearFilled])
 
   useLayoutEffect(() => {
     if (!visible || !enabled) {
@@ -132,15 +154,24 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
   }, [visible, ref])
 
   useLayoutEffect(() => {
+    // Typing replaces the suggestion. Selecting the range does not move focus.
+    if (!composing.current && filled.current && filled.current === value && ref.current?.value === value) {
+      ref.current.setSelectionRange(0, value.length)
+    }
+  }, [ref, value])
+
+  useLayoutEffect(() => {
     if (caret.current !== undefined) {
       ref.current?.setSelectionRange(caret.current, caret.current)
       caret.current = undefined
     }
     if (pending.current && (!inputEnabled || pending.current.draft !== value || pending.current.job !== inputJob)) cancel()
-    if (candidate && (candidate.draft !== value || (candidate.draft && !inputEnabled))) cancel()
+    if (candidate && (candidate.draft !== value || !inputEnabled)) cancel()
   }, [ref, value, candidate, inputEnabled, inputJob, cancel])
 
   function schedule(input: HTMLTextAreaElement) {
+    if (composing.current || (filled.current && input.value === filled.current)) return
+    filled.current = undefined
     cancel()
     const draft = input.value
     if (!enabled || !visible || windowBlurred.current || !eligible(input) || !inputEnabled || !inputJob || !draft.trim() || composing.current || !safeDraft(draft)) return
@@ -165,13 +196,20 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
     if (event.defaultPrevented
       || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return false
     if (event.key !== 'Tab' && event.key !== 'Escape') return false
+    if (event.key === 'Escape' && filled.current && filled.current === value && visible && !blocked
+      && !windowBlurred.current && eligible(input, true) && input === event.currentTarget && input.value === value) {
+      event.preventDefault()
+      event.stopPropagation()
+      clearFilled()
+      return true
+    }
     if (!visible || windowBlurred.current || !eligible(input) || input !== event.currentTarget) return false
     if (!active) {
       if (event.key === 'Escape') cancel()
       return false
     }
     if (input.value !== active.draft || input.selectionStart !== active.cursor
-      || !readPredictionEnabled() || (active.draft && !readInputPredictionEnabled())) {
+      || !readPredictionEnabled() || !readInputPredictionEnabled()) {
       cancel()
       return false
     }
@@ -181,7 +219,7 @@ export function usePrediction({ ref, scope, blocked, ordinary, runtimeId, visibl
     if (event.key === 'Escape') return true
     input.setRangeText(active.text, active.cursor, active.cursor, 'end')
     caret.current = input.selectionStart
-    update(input.value)
+    update(input.value, active.draft)
     schedule(input)
     return true
   }
