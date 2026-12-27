@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { BotControlService } from '../../research/tauri-spike/bot-control'
 import { projectBotConversationId } from '../../research/tauri-spike/bot-conversation'
 import { BotConversationIndex } from '../../research/tauri-spike/bot-conversation-index'
 import { type ProjectBotCommand, projectBotQuery } from '../../research/tauri-spike/project-bot-commands'
@@ -59,6 +60,49 @@ async function fixture() {
 }
 
 describe('Project Bot scope', () => {
+  it('starts only an indexed same-project Bot through the project-send route', async () => {
+    const { deps, cwd, root } = await fixture()
+    const index = new BotConversationIndex(join(root, 'index.json'))
+    const sessions = new Map<string, Awaited<ReturnType<Dependencies['readSession']>>>()
+    for (const [resume, projectId, botConversationId] of [
+      ['self', 'owner', id], ['other', 'foreign', 'other'], ['original', 'owner', 'original'],
+    ] as const) {
+      await index.bind('codex', resume, projectId, cwd, botConversationId)
+      sessions.set(`coding:${resume}`, {
+        id: `coding:${resume}`, projectId, cwd, pluginId: 'codex', role: 'bot', botConversationId,
+        resume, title: '', updatedAt: '', messages: [],
+      })
+    }
+    const start = vi.fn(async (_target: Awaited<ReturnType<typeof projectBotTarget>>) => ({ id: 'job:started' }))
+    const service = new BotControlService(undefined, {
+      directory: '', createWorkspace: vi.fn(),
+      sendProjectBot: async (scope, sessionId, prompt) => start(await projectBotTarget({
+        ...deps, readSession: async (_, key) => sessions.get(key),
+      }, index, scope, sessionId, prompt)),
+    })
+    try {
+      const project = await service.prepare(cwd, 'owner', id, undefined, undefined, { projectBot: true })
+      const ordinary = await service.prepare(cwd, 'owner', 'ordinary')
+      const send = (env: Record<string, string>, target: string) => fetch(env.AIO_BOT_API_URL + '/v1/project-send', {
+        method: 'POST', headers: { authorization: `Bearer ${env.AIO_BOT_CAPABILITY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ id: target, prompt: 'continue' }),
+      })
+      expect((await send(ordinary.env, 'coding:original')).status).toBe(403)
+      for (const target of ['coding:self', 'coding:other']) {
+        const response = await send(project.env, target)
+        expect(response.status).toBe(400)
+        expect(await response.json()).toMatchObject({ error: expect.stringMatching(/another existing Bot/) })
+      }
+      expect(start).not.toHaveBeenCalled()
+      expect((await send(project.env, 'coding:original')).status).toBe(202)
+      expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        projectId: 'owner', cwd, resume: 'original', botConversationId: 'original', prompt: 'continue',
+      }))
+    } finally {
+      await service.stop()
+    }
+  })
+
   it('requires an indexed ordinary Bot in the owner grant and rejects self, spoofed and foreign sessions', async () => {
     const { deps, cwd, root } = await fixture()
     const index = new BotConversationIndex(join(root, 'index.json'))

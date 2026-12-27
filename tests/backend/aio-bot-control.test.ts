@@ -546,11 +546,20 @@ describe('BotControlService', () => {
     })
     active.push(service)
 
+    const project = await service.prepare('D:\\workspace', 'project', undefined, undefined, undefined, { projectBot: true })
+    const startRequest = {
+      method: 'POST', body: JSON.stringify({ task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test' }),
+    }
+    const continueRequest = { method: 'POST', body: JSON.stringify({ prompt: 'Add regression coverage' }) }
+    expect((await request(project.env, '/v1/tasks', startRequest)).status).toBe(403)
+    expect((await request(project.env, '/v1/tasks/settings-fix/input', continueRequest)).status).toBe(403)
+    expect(start).not.toHaveBeenCalled()
+    expect(continueTask).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+
     const first = await service.prepare('D:\\workspace', 'project', 'conversation-1')
     expect(first.env.AIO_BOT_CONVERSATION_ID).toBe('conversation-1')
-    expect((await request(first.env, '/v1/tasks', {
-      method: 'POST', body: JSON.stringify({ task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test' }),
-    })).status).toBe(202)
+    expect((await request(first.env, '/v1/tasks', startRequest)).status).toBe(202)
     expect(start.mock.calls[0][3]).not.toHaveProperty('admissionSignal')
     expect(start).toHaveBeenCalledWith('conversation-1', 'D:\\workspace', 'project', expect.objectContaining({
       task: 'settings-fix', agent: 'codex', prompt: 'Fix settings', model: 'gpt-test', environment: {},
@@ -584,9 +593,7 @@ describe('BotControlService', () => {
     expect((await request(nestedInput.trustedEnvironment!, '/v1/tasks')).status).toBe(401)
 
     const nextTurn = await service.prepare('D:\\workspace', 'project', 'conversation-1')
-    expect((await request(nextTurn.env, '/v1/tasks/settings-fix/input', {
-      method: 'POST', body: JSON.stringify({ prompt: 'Add regression coverage' }),
-    })).status).toBe(202)
+    expect((await request(nextTurn.env, '/v1/tasks/settings-fix/input', continueRequest)).status).toBe(202)
     expect(continueTask).toHaveBeenCalledWith('conversation-1', 'settings-fix', 'Add regression coverage', expect.objectContaining({
       environment: {}, trustedEnvironment: expect.objectContaining({ AIO_BOT_PARENT_TASK: 'settings-fix' }),
       onSettled: expect.any(Function),
