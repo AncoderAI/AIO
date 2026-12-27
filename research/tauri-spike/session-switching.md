@@ -24,5 +24,12 @@
 ```powershell
 npm.cmd run typecheck
 npm.cmd run check
-npm.cmd test -- tests/backend/project-access.test.ts tests/backend/aio-coding-bot-isolation.test.ts tests/backend/aio-omp-headless-history.test.ts tests/backend/aio-headless-worktree-recovery.test.ts tests/frontend/app-headless-navigation.test.tsx tests/frontend/sidebar-terminal-restore.test.tsx tests/frontend/headless-bot-workspace.test.tsx
+npm.cmd test -- tests/backend/project-access.test.ts tests/backend/aio-coding-bot-isolation.test.ts tests/backend/aio-omp-headless-history.test.ts tests/backend/aio-headless-worktree-recovery.test.ts tests/frontend/app-headless-navigation.test.tsx tests/frontend/sidebar-terminal-restore.test.tsx tests/frontend/headless-bot-workspace.test.tsx tests/backend/aio-agent-worktrees.test.ts tests/backend/worktree-merge-history.test.ts tests/frontend/headless-workspace-worktrees.test.tsx tests/frontend/sidebar-expansion.test.tsx --maxWorkers=1 --testTimeout=120000 --hookTimeout=120000
 ```
+
+## 2026-12-27 合并回归
+
+- 合入主分支至 7d2f9fdb，保留缓存预览和已清理 Bot 工作树的按需恢复。恢复资格取自重新校验后的状态，不能通过过期列表重新启用写入。
+- 在 Windows 上验证 87883ae0。初跑遇到 Git 长路径、临时目录清理和超时等问题。恢复常规临时目录，直接使用同一 Git 发行版的 mingw64/bin/git.exe，串行运行上述 11 个文件，276 项通过、2 项跳过，耗时 325.82 秒。未修改断言或用例内的 60 秒限制。
+- TypeScript 类型检查、改动文件的 Biome lint、格式检查和 Git 空白检查通过。全仓 lint 仍报告两个原有错误，位于 aio-claude-compaction-comparison-live.test.ts 第 360 行和 omp-compaction-equivalence-live.test.ts 第 258 行。
+- AIO 2.0.21 的 Windows 安装版和便携版通过归档检查与 SHA-256 核对。解包后核对了 32 项前端资源、工作台服务、Node 24.15.0 握手及 node-pty 组件。未实测真实桌面点击到首帧的耗时。
