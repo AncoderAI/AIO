@@ -148,11 +148,12 @@ describe('headless pending input storage', () => {
   it('bounds a queue and lets a candidate be dismissed without recovering it', () => {
     const storage = new MemoryStorage()
     const key = buildPendingInputStorageKey('ordinary', 'project-a', 'workspace:/repo', 'claude')
-    savePendingInputs(storage, key, 'claude',
-      Array.from({ length: 60 }, (_, index) => ({ id: `entry-${index}`, text: `entry ${index}`, status: 'pending' as const })))
+    const batch = Array.from({ length: 50 }, (_, index) => ({ id: `entry-${index}`, text: `entry ${index}`, status: 'pending' as const }))
+    expect(savePendingInputs(storage, key, 'claude', batch)).toBe(true)
+    expect(savePendingInputs(storage, key, 'claude', [...batch, { id: 'extra', text: 'extra', status: 'pending' }])).toBe(false)
     const entries = loadPendingInputs(storage, key, 'claude')
     expect(entries).toHaveLength(50)
-    expect(entries[0]?.id).toBe('entry-10')
+    expect(entries[0]?.id).toBe('entry-0')
     expect(findPendingInputCandidates(storage, 'ordinary', 'project-a', 'claude')).toHaveLength(1)
 
     removePendingInputQueue(storage, key)

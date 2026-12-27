@@ -9,6 +9,7 @@ export interface PendingInput {
   submittedAt?: number
   status: PendingInputStatus
   attachmentNames?: string[]
+  images?: Array<{ id: string; name: string; size: number; type: 'image'; data: string; mimeType: string }>
   handoffInstruction?: boolean
 }
 
@@ -175,6 +176,16 @@ export function loadPendingInputState(storage: Storage, key: string, provider: s
         status: candidate.status,
         ...(handoff && candidate.handoffInstruction === true ? { handoffInstruction: true } : {}),
         submittedAt: typeof candidate.submittedAt === 'number' && Number.isFinite(candidate.submittedAt) ? candidate.submittedAt : undefined,
+        ...(Array.isArray(candidate.images) && candidate.images.length > 0 && candidate.images.length <= 8
+          && candidate.images.length === candidate.attachmentNames?.length
+          && candidate.images.every((image, index) => image?.type === 'image'
+            && typeof image.id === 'string' && typeof image.name === 'string' && image.name === candidate.attachmentNames?.[index]
+            && Number.isSafeInteger(image.size) && image.size > 0 && image.size <= 1_350_000
+            && typeof image.mimeType === 'string' && /^image\/(png|jpeg|gif|webp)$/i.test(image.mimeType)
+            && typeof image.data === 'string' && image.data.length === Math.ceil(image.size / 3) * 4
+            && /^[A-Za-z0-9+/]+={0,2}$/.test(image.data))
+          && candidate.images.reduce((total, image) => total + image.size, 0) <= 1_350_000
+          ? { images: candidate.images } : {}),
         attachmentNames: Array.isArray(candidate.attachmentNames)
           ? candidate.attachmentNames.filter((name): name is string => typeof name === 'string' && Boolean(name))
           : undefined,
@@ -218,6 +229,7 @@ export function savePendingInputs(
   source?: PendingInputSource,
 ): boolean {
   try {
+    if (entries.length > MAX_STORED_PENDING_INPUTS) return false
     if (!entries.length && !source?.handoff) {
       storage.removeItem(key)
       return true
@@ -225,7 +237,7 @@ export function savePendingInputs(
     storage.setItem(key, JSON.stringify({
       version: 1,
       provider,
-      entries: source?.handoff ? entries.slice(0, MAX_STORED_PENDING_INPUTS) : entries.slice(-MAX_STORED_PENDING_INPUTS),
+      entries,
       handoff: source?.handoff,
       sourceCwd: source?.cwd,
       sourceBranch: source?.branch,

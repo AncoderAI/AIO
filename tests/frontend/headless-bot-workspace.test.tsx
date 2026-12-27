@@ -1878,6 +1878,91 @@ describe('HeadlessBotWorkspace', () => {
     expect(event.defaultPrevented).toBe(true)
   }
 
+  it('saves a busy image follow-up before same-batch unmount and restores it once', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    await render()
+    await typeAndSend('first')
+    await pasteImage()
+    const input = await typeDraft('inspect this')
+    act(() => {
+      input.form!.requestSubmit()
+      expect(loadPendingInputs(window.localStorage, key, 'claude')).toEqual([
+        expect.objectContaining({
+          text: 'inspect this', status: 'pending',
+          images: [expect.objectContaining({ name: 'capture.png', size: 4, data: 'iVBORw==', mimeType: 'image/png' })],
+        }),
+      ])
+      root.unmount()
+    })
+    root = createRoot(container)
+    await render()
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+    expect(run.mock.calls[1][0]).toMatchObject({
+      prompt: 'inspect this', images: [{ type: 'image', data: 'iVBORw==', mimeType: 'image/png' }],
+    })
+  })
+
+  it.each([false, true])('retains text and images on storage quota failure (busy=%s)', async (busy) => {
+    await render()
+    if (busy) await typeAndSend('first')
+    await pasteImage()
+    const input = await typeDraft('keep this')
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('full', 'QuotaExceededError')
+    })
+    await act(async () => input.form!.requestSubmit())
+    expect(input.value).toBe('keep this')
+    expect(container.querySelector('.headless-image-strip')).not.toBeNull()
+    expect(container.textContent).toContain('not saved')
+    expect(run).toHaveBeenCalledTimes(busy ? 1 : 0)
+    expect(steer).not.toHaveBeenCalled()
+    write.mockRestore()
+    await act(async () => input.form!.requestSubmit())
+    expect(input.value).toBe('')
+  })
+
+  it('keeps all 50 saved inputs and the rejected draft when the queue is full', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    const entries = Array.from({ length: 50 }, (_, i) => ({ id: String(i), text: String(i), status: 'pending' as const }))
+    expect(savePendingInputs(window.localStorage, key, 'claude', entries, { paused: true })).toBe(true)
+    await render()
+    const input = await typeDraft('one too many')
+    await act(async () => input.form!.requestSubmit())
+    expect(input.value).toBe('one too many')
+    expect(loadPendingInputs(window.localStorage, key, 'claude').map(({ id }) => id)).toEqual(entries.map(({ id }) => id))
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('blocks a legacy image input when only its attachment name survived', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    savePendingInputs(window.localStorage, key, 'claude', [
+      { id: 'legacy', text: 'inspect', status: 'pending', attachmentNames: ['missing.png'] },
+    ])
+    await render()
+    expect(container.textContent).toContain('Reattach files')
+    expect(container.textContent).not.toContain('Retry text only')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('appends rapid submissions before React commits and preserves the snapshot after effects', async () => {
+    const key = buildPendingInputStorageKey('bot', 'project-a', 'conversation-1', 'claude')
+    await render()
+    await typeAndSend('first')
+    const input = await typeDraft('second')
+    const read = () => loadPendingInputs(window.localStorage, key, 'claude')
+    let ids: string[] = []
+    await act(async () => {
+      input.form!.requestSubmit()
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(input, 'third')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.form!.requestSubmit()
+      expect(read().map(({ text }) => text)).toEqual(['second', 'third'])
+      ids = read().map(({ id }) => id)
+      expect(new Set(ids).size).toBe(2)
+    })
+    expect(read().map(({ id }) => id)).toEqual(ids)
+  })
+
   it('shows turn timing, copies a reply, and sends an edited prompt while preserving the composer draft', async () => {
     const writeText = vi.fn(async () => undefined)
     const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
