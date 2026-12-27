@@ -614,6 +614,35 @@ describe('headless worktree process recovery', () => {
     }
   }, 45_000)
 
+  it('rebuilds a released Bot checkout through the history bridge without a CLI token', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-history-bridge-'))
+    roots.push(root)
+    const source = join(root, 'source')
+    const profile = join(root, 'profile')
+    await Promise.all([mkdir(source), mkdir(profile)])
+    await git(source, 'init', '-q')
+    await writeFile(join(source, 'README.md'), 'source\n')
+    await git(source, 'add', '.')
+    await git(source, 'commit', '-qm', 'initial')
+    const service = new WorkbenchProcess(spawn(process.execPath, [await buildService(root), profile, root], {
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    try {
+      const owner = await service.request<{ id: string }>('projects:add-selected', source)
+      const tree = await service.request<AgentWorktreeRecord>('projects:create-agent-worktree', source, {
+        kind: 'headless', agent: 'codex', role: 'bot',
+      })
+      expect(await service.request('projects:discard-agent-worktree', source, tree.id)).toBe(true)
+      await expect(stat(tree.cwd)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(await service.request('projects:recover-session-agent-worktree', owner.id, tree.cwd)).toMatchObject({
+        id: tree.id, projectId: tree.projectId, cwd: tree.cwd, status: 'ready',
+      })
+      expect(await readFile(join(tree.cwd, 'README.md'), 'utf8')).toContain('source')
+    } finally {
+      await service.close().catch(() => undefined)
+    }
+  }, 60_000)
+
   it.each(['codex', 'grok-build'] as const)('recreates a discarded %s worktree in place when its tab resumes', async (agent) => {
     const root = await mkdtemp(join(tmpdir(), 'aio-headless-worktree-process-'))
     roots.push(root)

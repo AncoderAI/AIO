@@ -68,7 +68,7 @@ export function headlessHistoryWorktree(
   worktrees: readonly AgentWorktreeRecord[],
   trash: readonly AgentWorktreeTrashEntry[],
   platform: NodeJS.Platform,
-): { worktree?: AgentWorktreeRecord; readOnly: boolean } {
+): { worktree?: AgentWorktreeRecord; readOnly: boolean; recoverable?: boolean } {
   const pathKey = (path: string) => {
     const normalized = path.replaceAll('\\', '/').replace(/\/+$/, '')
     return platform === 'win32' ? normalized.toLowerCase() : normalized
@@ -76,10 +76,11 @@ export function headlessHistoryWorktree(
   const target = pathKey(cwd)
   if (trash.some((entry) => entry.ownerProjectId === project.id && pathKey(entry.cwd) === target)) return { readOnly: true }
   const worktree = worktrees.find((entry) => pathKey(entry.cwd) === target)
-  if (worktree) return worktree.status === 'missing' || worktree.released ? { readOnly: true } : { worktree, readOnly: false }
+  if (worktree) return worktree.status === 'missing' || worktree.released ? { readOnly: true, recoverable: worktree.ownerProjectId === project.id && worktree.role === 'bot' } : { worktree, readOnly: false }
   const projectFolder = [project.primaryFolder, project.path, ...project.folders].some((folder) => pathKey(folder) === target)
   // Removed worktrees have no ledger entry. History keeps their original managed directory name.
-  return { readOnly: !projectFolder && /(?:\.worktrees|\/session-worktrees\/[^/]+)\/(?:omp|claude|codex|grok-build|pi)(?:-bot)?-[0-9a-f]{8}$/.test(target) }
+  const removed = !projectFolder && /(?:\.worktrees|\/session-worktrees\/[^/]+)\/(?:omp|claude|codex|grok-build|pi)(?:-bot)?-[0-9a-f]{8}$/.test(target)
+  return removed ? { readOnly: true, recoverable: true } : { readOnly: false }
 }
 
 export function findProjectForSession(projects: ProjectRecord[], session?: SessionRecord): ProjectRecord | undefined {

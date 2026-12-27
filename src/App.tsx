@@ -1486,12 +1486,12 @@ export default function App() {
       if (!restored) throw new Error(t('app.toast.referencedSessionUnavailable'))
       const trash = knownTrash ?? (restored.cwd !== project.primaryFolder ? await bridge.projects.listTrashedAgentWorktrees?.() ?? [] : [])
       if (!isCurrent()) return
-      const { worktree, readOnly } = headlessHistoryWorktree(project, restored.cwd, worktrees, trash, platform)
+      const { worktree, readOnly, recoverable } = headlessHistoryWorktree(project, restored.cwd, worktrees, trash, platform)
       const unverified = restored.cwd !== project.primaryFolder
         && (!bridge.projects.listAgentWorktrees || !bridge.projects.listTrashedAgentWorktrees)
       if (loaded && headlessTabsRef.current?.loadedSession(summary, sourceCwd) !== loaded) return
       const isolatedSession = worktree && restored.projectId !== worktree.projectId ? { ...restored, projectId: worktree.projectId } : restored
-      if (!headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly || unverified)) return
+      if (!headlessTabsRef.current?.restoreSession(isolatedSession, sourceCwd, project.id, worktree?.id, readOnly || unverified, !unverified && recoverable)) return
       reveal()
     } catch (error) {
       if (isCurrent()) reportError(error)

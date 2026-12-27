@@ -1,4 +1,5 @@
 import { nativeDispatchGuide } from './cli-plugins/adapters'
+import { worktreeMergeHistory } from './worktree-merge-history'
 import { predictionPrompt, validPredictionId } from '../../src/lib/prediction-protocol'
 import { execFile } from 'node:child_process'
 import { listUnassignedIntegrations, releaseUnassignedIntegration } from './unassigned-integrations'
@@ -1327,6 +1328,29 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         if (isNotARepositoryFailure(error)) return []
         throw error
       }
+    }
+    case 'projects:recover-session-agent-worktree': {
+      const ownerId = requireId(first, 'owner project id')
+      const cwd = requireString(second, 'cwd', { min: 1, max: 4096 })
+      const owner = context.store.getProjects().find(project => project.id === ownerId)
+      if (!owner) throw new Error('The owner project is unavailable')
+      const previous = (await context.agentWorktrees.all()).find(item => item.ownerProjectId === ownerId && relative(item.cwd, cwd) === '')
+      const restored = await context.agentWorktrees.restoreBotWorktree(ownerId, cwd, owner.primaryFolder)
+      if (restored) {
+        const mergeHistory = await worktreeMergeHistory(owner.primaryFolder, previous ?? restored)
+        return { ...restored, mergeHistory }
+      }
+      // Once the ledger is gone, create an isolated checkout instead of trusting the old path.
+      const agent = /^(omp|claude|codex|grok-build|pi)-bot-[0-9a-f]{8}$/.exec(basename(cwd))?.[1]
+      const roots = projectWorktreeHistoryDirectories(owner, resolve(context.appDataPath, 'session-worktrees'))
+      if (!agent || !roots.some(root => relative(root, dirname(cwd)) === '')
+        || (await context.agentWorktrees.all()).some(item => relative(item.cwd, cwd) === '')
+        || (await context.agentWorktrees.listTrash()).some(item => relative(item.cwd, cwd) === '')) {
+        throw new Error('The saved worktree is no longer available for recovery')
+      }
+      const input = { kind: 'headless', role: 'bot', agent }
+      if (!isAgentWorktreeInput(input)) throw new TypeError('Invalid bot worktree')
+      return context.agentWorktrees.create(owner.primaryFolder, input)
     }
     case 'projects:create-agent-worktree': {
       const cwd = requireString(first, 'cwd', { min: 1, max: 4096 })
