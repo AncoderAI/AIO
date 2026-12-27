@@ -28,3 +28,22 @@
 如需额外授权，先完成能独立执行的检查，明确缺少的权限及影响。能在主对话处理时不要求跳转。只有原执行器强制要求时才打开对应审批入口。
 
 - 本次补充常规路径与审批例外，尚待功能实现和实机验收。
+
+## 项目 Skill 清单（待接入）
+
+| 计划 | 主对话能力 | Skill |
+| --- | --- | --- |
+| PB10 | 项目级模型与 Agent 策略 | [project-policy](skills/project-policy/SKILL.md) |
+| PB11 | 统一权限审批中心 | [project-approvals](skills/project-approvals/SKILL.md) |
+| PB12 | Git、Worktree、Diff、PR 与 CI 管理 | [project-git](skills/project-git/SKILL.md) |
+| PB13 | Agent 原生定时任务与自动化 | [project-automation](skills/project-automation/SKILL.md) |
+| PB14 | 项目用量统计与成本分析 | [project-usage](skills/project-usage/SKILL.md) |
+| PB15 | 多仓库项目管理 | [project-repos](skills/project-repos/SKILL.md) |
+| PB16 | 基于价格、额度和延迟的智能调度 | [project-routing](skills/project-routing/SKILL.md) |
+| PB17 | Agent 故障恢复与上下文交接 | [project-handoff](skills/project-handoff/SKILL.md) |
+| PB18 | 多 Agent 并行审查与结果汇总 | [project-review](skills/project-review/SKILL.md) |
+| PB19 | 跨项目 Bot 通信与授权 | [project-messaging](skills/project-messaging/SKILL.md) |
+| PB20 | 本地与远程执行资源统一管理 | [project-resources](skills/project-resources/SKILL.md) |
+| PB21 | 并发上限与预算控制 | [project-limits](skills/project-limits/SKILL.md) |
+
+本次已建立以上指令文件。功能是否可用取决于项目 Bot 实际加载情况及所选执行端提供的工具。定时任务以原生回执为准，不能创建时直接说明原因。各项仍需按实施计划联调验收。
