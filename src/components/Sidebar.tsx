@@ -1,5 +1,6 @@
 import {
   Archive,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -34,6 +35,7 @@ import { isProjectBot } from '@/lib/project-bot'
 import { sessionAttentionSignature } from '@/app/session-attention'
 import { AppMark, DevCorner, IconButton, Modal, OmpMark, useFocusTrap } from './ui'
 import { ProjectCategoryRow } from './ProjectCategoryTree'
+import { ProjectMemoryDialog } from './ProjectMemoryDialog'
 import {
   buildProjectCategoryTree,
   categoryDescendantIds,
@@ -362,7 +364,7 @@ function PairingDialog({ project, onClose }: { project: ProjectRecord; onClose()
 function SidebarView({ projects, sessions, catalogLoading, activeProjectId, activeSessionId, activeView, activeHarness = 'omp', clearedAttention = {}, cliPlugins, terminalSessions, headlessSessions, trashedWorktrees, runningHeadlessJobs = [], pendingHeadlessSession, activeHeadlessSessionId, activeProjectBotOwnerId, onOpenProjectBot, pendingTerminalRestores = NO_PENDING_TERMINAL_RESTORES, expandedHistoryProjects, pendingHistoryProjects, onToggleSessionHistory, updateState = { phase: 'unsupported' }, onUpdateAction, onSelectProject, onOpenProjectFolder, onWarmProjectHistory, onCloseProjects, onSelectSession, onManageCliPlugin, onRestoreTerminal, onOpenHeadlessSession, onNavigate, onNewSession, onAddProject, onRemoveProject, onClose, onOpenPalette, onRenameSession, onArchiveSession, overlay = false, platform = 'darwin' }: SidebarProps) {
   const warmTimer = useRef<number | undefined>(undefined)
   useEffect(() => () => window.clearTimeout(warmTimer.current), [])
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [visibleSessionLimits, setVisibleSessionLimits] = useState<Record<string, number>>(() => readSidebarHistoryState().visibleSessionLimits)
@@ -384,6 +386,8 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
   const [categoryName, setCategoryName] = useState('')
   const [deleteCategoryId, setDeleteCategoryId] = useState<string | null>(null)
   const [moveProjectTarget, setMoveProjectTarget] = useState<ProjectRecord | null>(null)
+  const [memoryTarget, setMemoryTarget] = useState<ProjectRecord | null>(null)
+  const memoryLabel = locale.startsWith('zh') ? '项目记忆' : 'Project memory'
   const sessionsByProject = useMemo(() => indexSidebarSessions(projects, sessions).sessionsByProject, [projects, sessions])
   const cliPluginsById = useMemo(() => new Map(cliPlugins?.map((plugin) => [plugin.id, plugin])), [cliPlugins])
   const trashedSessionPaths = useMemo(() => new Set(trashedWorktrees?.map((entry) =>
@@ -584,8 +588,9 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                   if (controlledHistory) onToggleSessionHistory?.(project.id)
                   else setCollapsed((value) => ({ ...value, [project.id]: !isCollapsed }))
                 }}>
-                  {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                  {historyPending ? <LoaderCircle aria-hidden="true" className="spin" size={13} /> : isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 </button>
+                {historyPending ? <span className="sr-only" role="status">{t('sidebar.sessionHistory.loading')}</span> : null}
                 <button className="project-row__main" type="button" aria-pressed={onCloseProjects ? selected : undefined} onClick={(event) => {
                   setProjectMenu(null)
                   if (onCloseProjects && event.ctrlKey) {
@@ -611,6 +616,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                     setProjectMenu(null)
                     setPairTarget(project)
                   }}>{t('sidebar.pair.title')}</button> : null}
+                  <button type="button" role="menuitem" className="project-row__memory" onClick={() => { setProjectMenu(null); setMemoryTarget(project) }}><BookOpen size={12} /> {memoryLabel}</button>
                   <button type="button" role="menuitem" className="project-row__move-category" onClick={() => { setProjectMenu(null); setMoveProjectTarget(project) }}><FolderTree size={12} /> {t('sidebar.category.moveProject')}</button>
                   {onCloseProjects ? <button type="button" role="menuitem" className="project-row__hide" onClick={() => {
                     setProjectMenu(null)
@@ -661,7 +667,6 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
                       </div>
                     </div>
                   })}
-                  {historyPending ? <div className="session-history-loading" role="status"><LoaderCircle className="spin" size={12}/>{t('sidebar.sessionHistory.loading')}</div> : null}
                   {displayedHeadless.map((session) => {
                     const pending = pendingHeadlessSession?.projectId === project.id && pendingHeadlessSession.id === session.id
                     const selected = activeView === 'session' && (pendingHeadlessSession ? pending : !activeProjectBotOwnerId && session.id === activeHeadlessSessionId)
@@ -776,6 +781,7 @@ function SidebarView({ projects, sessions, catalogLoading, activeProjectId, acti
         </div>
       </Modal> : null}
       {deleteCategoryId ? <Modal title={t('sidebar.category.deleteTitle')} onClose={() => setDeleteCategoryId(null)} footer={<><button type="button" className="button" onClick={() => setDeleteCategoryId(null)}>{t('common.cancel')}</button><button type="button" className="button button--danger" onClick={() => { setCategoryState((current) => deleteProjectCategory(current, deleteCategoryId)); setDeleteCategoryId(null) }}>{t('common.delete')}</button></>}><p>{t('sidebar.category.deleteBody')}</p></Modal> : null}
+      {memoryTarget ? <ProjectMemoryDialog key={memoryTarget.id} project={memoryTarget} onClose={() => setMemoryTarget(null)} /> : null}
       {pairTarget ? <PairingDialog project={pairTarget} onClose={() => setPairTarget(null)} /> : null}
       {removeTarget ? <Modal title={t('sidebar.project.remove')} onClose={() => setRemoveTarget(null)} footer={<><button type="button" className="button" onClick={() => setRemoveTarget(null)}>{t('common.cancel')}</button><button type="button" className="button button--danger" onClick={() => { const target = removeTarget; setRemoveTarget(null); onRemoveProject(target) }}>{t('common.remove')}</button></>}><p>{t('sidebar.removeProject.body', { name: removeTarget.name, product: HARNESS_PRODUCT_NAMES[activeHarness] })}</p></Modal> : null}
       {confirmUpdate ? <Modal title={updateConfirm.title} onClose={() => setConfirmUpdate(false)} footer={<><button type="button" className="button" onClick={() => setConfirmUpdate(false)}>{t('common.no')}</button><button type="button" className="button button--primary" onClick={() => { setConfirmUpdate(false); void onUpdateAction?.() }}>{t('common.yes')}</button></>}><p>{updateConfirm.body}</p></Modal> : null}

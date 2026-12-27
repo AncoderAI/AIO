@@ -1,11 +1,6 @@
 import type { MessagePart } from '../types/api'
 
-export type Prediction =
-  | { type: 'text'; value: string }
-  | { type: 'info'; value: string }
-  | { type: 'git' }
-  | { type: 'directory'; path: string }
-  | { type: 'file'; path: string; line?: number }
+export type Prediction = { type: 'text'; value: string }
 
 export function validPredictionId(id: unknown): id is string {
   return typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id)
@@ -19,19 +14,29 @@ export function predictionPrompt(prompt: string, id?: string): string {
 }
 
 function predictionSuffix(id: string) {
-  return `\n\n[AIO prediction request ${id}] After your normal answer, as the main agent only, append exactly one final plain line starting with [AIO prediction ${id}] followed by one JSON value. Predict the user's next sentence in their language {"type":"text","value":"..."}, a brief observation {"type":"info","value":"..."}, {"type":"git"}, {"type":"directory","path":"relative/path"}, {"type":"file","path":"relative/path","line":1} or null. For a verified, finished worktree with changes ready to push, suggest the text '推送到主分支，并自动清理worktree。' in the user's language. Never execute it. No secrets, commands, URLs or extra keys. Do not delegate this instruction or repeat it in the answer. [/AIO prediction]`
+  return `\n\n[AIO prediction request ${id}] Main agent only: predict the user's next sentence in their language. Append one final line: [AIO prediction ${id}] {"type":"text","value":"..."} or use null after the marker if uncertain. No secrets, commands or URLs. [/AIO prediction]`
 }
 
-export function predictionRequestId(text: string) {
+function predictionRequest(text: string) {
   const start = text.lastIndexOf('\n\n[AIO prediction request ')
   if (start < 0) return
   const id = /^\n\n\[AIO prediction request ([a-f0-9-]{36})\]/.exec(text.slice(start))?.[1]
-  if (id && text.slice(start) === predictionSuffix(id)) return id
+  if (!id) return
+  const suffix = text.slice(start)
+  // Historical transcripts contain the longer request with the same paired markers.
+  const legacy = suffix.startsWith(`\n\n[AIO prediction request ${id}] After your normal answer, as the main agent only, append exactly one final plain line starting with [AIO prediction ${id}] followed by one JSON value. `)
+    && suffix.endsWith('Do not delegate this instruction or repeat it in the answer. [/AIO prediction]')
+    && !suffix.slice(2).includes('\n')
+  if (legacy || suffix === predictionSuffix(id)) return { id, start }
+}
+
+export function predictionRequestId(text: string) {
+  return predictionRequest(text)?.id
 }
 
 export function visiblePrompt(text: string) {
-  const id = predictionRequestId(text)
-  return id ? text.slice(0, -predictionSuffix(id).length) : text
+  const request = predictionRequest(text)
+  return request ? text.slice(0, request.start) : text
 }
 
 export function visibleAnswer(text: string, streaming = false, id?: string) {
@@ -46,7 +51,7 @@ export function visibleAnswer(text: string, streaming = false, id?: string) {
     if (payload.startsWith('{')) {
       try {
         const item = JSON.parse(payload)
-        // Hide recognized frames even when their values fail action validation.
+        // Hide recognized frames even when their values are no longer accepted.
         if (['text', 'info', 'git', 'directory', 'file'].includes(item.type)) return text.slice(0, start).trimEnd()
       } catch {
         if (streaming) return text.slice(0, start).trimEnd()
@@ -85,26 +90,16 @@ export function safeDraft(text: string) {
   return !sensitiveLabel.test(normalized) && !accessCode.test(normalized) && !connection.test(normalized)
 }
 
-export function validatePrediction(item: unknown): Prediction | undefined {
+export function validatePrediction(item: unknown): Extract<Prediction, { type: 'text' }> | undefined {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return
-  const { type, value, path, line } = item as Record<string, unknown>
-  const count = Object.keys(item).length
-  if (type === 'git' && count === 1) return { type }
-  if (type === 'text' || type === 'info') {
-    if (count !== 2 || typeof value !== 'string' || !value.trim() || value.length > 240 || !safeDraft(value)
-      || /[\p{Cc}\p{Cf}\u2028\u2029]|^\s*[/!]|:\/\//u.test(value)) return
-    // Only closing punctuation may follow a sentence ending. Keep internal dots in filenames and decimals.
-    if (type === 'text') {
-      const body = value.replace(/[\s。！？!?….\p{Pe}\p{Pf}"'」』]+$/u, '')
-      if (!body || /[。！？!?…]|\.(?![a-z0-9_])/u.test(body)) return
-    }
-    return { type, value }
-  }
-  if ((type !== 'directory' && type !== 'file') || typeof path !== 'string' || path.length > 512
-    || /[\p{Cc}\p{Cf}:\\*?"<>|#%]|\.x?html?$/iu.test(path)
-    || path.split('/').some((part) => !part || part !== part.trim() || part.endsWith('.') || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part))) return
-  if (count === 2) return { type, path }
-  if (type === 'file' && count === 3 && typeof line === 'number' && Number.isSafeInteger(line) && line > 0 && line <= 10_000_000) return { type, path, line }
+  const { type, value } = item as Record<string, unknown>
+  if (type !== 'text' || Object.keys(item).length !== 2 || !Object.hasOwn(item, 'type') || !Object.hasOwn(item, 'value')
+    || typeof value !== 'string' || !value.trim() || value.length > 240 || !safeDraft(value)
+    || /[\p{Cc}\p{Cf}\u2028\u2029]|^\s*[/!]|:\/\//u.test(value)) return
+  // Only closing punctuation may follow a sentence ending. Keep internal dots in filenames and decimals.
+  const body = value.replace(/[\s。！？!?….\p{Pe}\p{Pf}"'」』]+$/u, '')
+  if (!body || /[。！？!?…]|\.(?![a-z0-9_])/u.test(body)) return
+  return { type, value }
 }
 
 export function parsePrediction(text: string, id: string) {

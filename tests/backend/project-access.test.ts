@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { FolderIdentity, PersistedProject } from '../../electron/main/store'
 import { AgentWorktreeManager } from '../../research/tauri-spike/agent-worktrees'
-import { agentWorktreeOwner, authorizedCwd, resolveAuthorizedDocument, resolveAuthorizedFolder } from '../../research/tauri-spike/project-access'
+import { agentWorktreeOwner, authorizedCwd, readTranscriptFile, resolveAuthorizedDocument, resolveAuthorizedFolder } from '../../research/tauri-spike/project-access'
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs/promises')>()
@@ -188,6 +188,54 @@ describe('project document access', () => {
     const project = projectFor(root, await folderIdentity(root))
     return { root, outside, project, store: storeFor(project) }
   }
+
+  it('reads only the clicked external text file without authorizing its folder', async () => {
+    const { outside, store } = await makeWorkspace()
+    const file = join(outside, 'history.md')
+    await writeFile(file, '# History')
+    await expect(readTranscriptFile(file)).resolves.toBe('# History')
+    await expect(resolveAuthorizedDocument(store, file)).rejects.toThrow('outside the authorized projects')
+    await expect(authorizedCwd({ store }, outside)).rejects.toThrow('outside the authorized projects')
+    const folder = join(outside, 'folder.md')
+    await mkdir(folder)
+    await expect(readTranscriptFile(folder)).rejects.toThrow('regular file')
+    const alias = join(outside, 'alias')
+    await symlink(folder, alias, 'junction')
+    await writeFile(join(folder, 'other.md'), 'redirected')
+    await expect(readTranscriptFile(join(alias, 'other.md'))).rejects.toThrow('Redirected files')
+    for (const name of ['source.ts', 'script.html', 'run.ps1', 'config.json']) {
+      const path = join(outside, name)
+      const text = '<script>alert(1)</script>'
+      await writeFile(path, text)
+      await expect(readTranscriptFile(path)).resolves.toBe(text)
+    }
+    for (const name of ['run.exe', 'photo.png']) {
+      const path = join(outside, name)
+      await writeFile(path, 'text')
+      await expect(readTranscriptFile(path)).rejects.toThrow('Invalid local file')
+    }
+    await writeFile(file, Buffer.from([0, 1, 2]))
+    await expect(readTranscriptFile(file)).rejects.toThrow(/binary/i)
+    await writeFile(file, 'x'.repeat(512 * 1024 + 1))
+    await expect(readTranscriptFile(file)).rejects.toThrow('512 KiB')
+    for (const path of ['relative.md', '//server/share/file.md', 'C:/a/../b.md', 'C:/a:stream.md', 'C:/NUL.md']) {
+      await expect(readTranscriptFile(path)).rejects.toThrow('Invalid local file')
+    }
+  })
+
+  it('rejects a Markdown alias pointing to an executable', async ({ skip }) => {
+    const { outside } = await makeWorkspace()
+    const target = join(outside, 'run.exe')
+    const link = join(outside, 'history.md')
+    await writeFile(target, '')
+    try {
+      await symlink(target, link, 'file')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EPERM') return skip()
+      throw error
+    }
+    await expect(readTranscriptFile(link)).rejects.toThrow('Redirected files')
+  })
 
   it('resolves supported extensions case-insensitively and preserves the literal filename', async () => {
     const { root, store } = await makeWorkspace()

@@ -8,7 +8,7 @@ const DEFAULT_RESULTS_HEIGHT = 220
 const MIN_PANE_HEIGHT = 72
 const SPLIT_OVERHEAD = 26 * 2 + 7
 
-export function FileSearchSplit({ searching, results, children, revealTree }: { searching: boolean; results: ReactNode; children: ReactNode; revealTree?: boolean }) {
+export function FileSearchSplit({ searching, results, children }: { searching: boolean; results: ReactNode; children: ReactNode }) {
   const { t } = useI18n()
   const split = useRef<HTMLDivElement>(null)
   const id = useId()
@@ -16,7 +16,6 @@ export function FileSearchSplit({ searching, results, children, revealTree }: { 
   const [availableHeight, setAvailableHeight] = useState(DEFAULT_RESULTS_HEIGHT + MIN_PANE_HEIGHT + SPLIT_OVERHEAD)
   const [resultsCollapsed, setResultsCollapsed] = useState(false)
   const [treeCollapsed, setTreeCollapsed] = useState(false)
-  if (revealTree && treeCollapsed) setTreeCollapsed(false)
   const maxHeight = Math.max(MIN_PANE_HEIGHT, availableHeight - MIN_PANE_HEIGHT - SPLIT_OVERHEAD)
   const boundedHeight = Math.max(MIN_PANE_HEIGHT, Math.min(height, maxHeight))
 

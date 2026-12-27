@@ -62,7 +62,10 @@ export function paginateHeadlessMessages(
     const end = Math.min(charEnd ?? source.text.length, source.text.length)
     // Activities describe the completed message and belong on its newest
     // fragment only. Repeating them on older text fragments duplicates tools.
-    const candidate = compactLimit !== undefined ? { role: source.role, text: source.text.slice(0, end), timestamp: source.timestamp }
+    const candidate = compactLimit !== undefined ? {
+      role: source.role, text: source.text.slice(0, end), timestamp: source.timestamp,
+      ...(source.headlessJobId ? { headlessJobId: source.headlessJobId } : {}),
+    }
       : charEnd === undefined || end === source.text.length
       ? { ...source, text: source.text.slice(0, end) }
       : { ...source, text: source.text.slice(0, end), activities: undefined }

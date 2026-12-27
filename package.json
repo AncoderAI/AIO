@@ -17,6 +17,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "build:memory": "node research/tauri-spike/build-memory.mjs",
     "dev": "electron-vite dev",
     "build": "npm run typecheck && npm run build:bundle",
     "build:bundle": "electron-vite build",

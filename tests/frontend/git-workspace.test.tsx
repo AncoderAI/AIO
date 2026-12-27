@@ -48,6 +48,17 @@ describe('GitWorkspace', () => {
     vi.restoreAllMocks()
   })
 
+  it('distinguishes a partial change list from a complete list of the same length', async () => {
+    const files = [{ path: 'copy.txt', status: 'C', staged: true, additions: 0, deletions: 0 }]
+    Object.defineProperty(window, 'prime', { configurable: true, value: { git: {} } })
+    for (const truncated of [true, false]) {
+      await act(async () => {
+        root.render(<I18nProvider preference="en"><GitWorkspace projectRoot="/repo" status={{ isRepo: true, files, truncated }} onRefreshStatus={vi.fn()} /></I18nProvider>)
+      })
+      expect(container.querySelector('.git-workspace__change-heading span')?.textContent).toBe(truncated ? 'Showing first 1' : '1')
+    }
+  })
+
   it('shows local commits before remote refs and status finish loading', async () => {
     const local = { commits, branches: [], truncated: false }
     let finishRemote!: (value: GitHistory) => void

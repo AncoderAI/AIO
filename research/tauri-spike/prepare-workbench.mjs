@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { build as viteBuild } from 'vite'
 import { stageGrokBuildRuntime } from './stage-grok-build-runtime.mjs'
+import { buildMemory } from './build-memory.mjs'
 
 const require = createRequire(import.meta.url)
 const esbuild = require(require.resolve('esbuild', {
@@ -31,6 +32,7 @@ if (process.platform === 'win32') {
 await viteBuild({ configFile: local('workbench-vite.config.ts') })
 await copyFile(local('ui/preview-fixture.html'), local('workbench-dist/preview-fixture.html'))
 await stageGrokBuildRuntime()
+await buildMemory(local('sidecar/'))
 await esbuild.build({
   entryPoints: {
     'workbench-service': local('workbench-service.ts'),
@@ -54,6 +56,12 @@ await esbuild.build({
     AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
   },
   plugins: [{
+    name: 'project-memory-module',
+    setup(builder) {
+      builder.onResolve({ filter: /^\.\/project-memory-module$/ }, () =>
+        ({ path: './project-memory.cjs', external: true }))
+    },
+  }, {
     name: 'omp-model-metadata',
     setup(builder) {
       // Both consumers only need model metadata, not the provider runtimes.

@@ -95,7 +95,7 @@ async function git(cwd: string, args: readonly string[], operation: string): Pro
   if (result.timedOut) throw new Error(`${operation} timed out`)
   if (result.outputExceeded) throw new Error(`${operation} produced too much output`)
   if (result.code !== 0) throw new Error(`${operation} failed: ${(result.stderr || result.stdout).trim()}`)
-  return result.stdout.trim()
+  return args.includes('-z') ? result.stdout : result.stdout.trim()
 }
 
 async function gitResult(cwd: string, args: readonly string[]) {
