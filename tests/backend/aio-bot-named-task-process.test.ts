@@ -122,6 +122,7 @@ async function buildSidecars(directory: string): Promise<{ service: string }> {
     define: {
       AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.'),
       AIO_PROJECT_AGENT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-agent/SKILL.md'), 'utf8')),
+      AIO_PROJECT_OVERVIEW_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-overview/SKILL.md'), 'utf8')),
     },
     logLevel: 'silent',
   })
@@ -211,6 +212,26 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       text = await runCli(['task-list', '--json'])
     } else if (prompt.includes('RECOVER KILLED TASK') || prompt.includes('TRY UNKNOWN TASK')) {
       text = await runCli(['task-continue', 'interrupted-child', 'recall-secret', '--json'])
+    } else if (prompt.includes('CONTROL PROJECT OVERVIEW')) {
+      const post = (command, input) => runCli([command, '--stdin', '--json'], JSON.stringify(input)).then(JSON.parse)
+      const control = input => post('project-control', input)
+      const rejected = promise => promise.then(() => false, error => String(error))
+      const paused = await control({ action: 'pause', reason: 'user pause' })
+      const blocked = await rejected(post('project-task-plan', { tasks: [{ task: 'blocked', agent: 'codex', prompt: 'blocked' }] }))
+      await control({ action: 'resume', reason: 'reconciled' })
+      const target = { kind: 'task', task: 'inspect', generation: 2, reason: 'user takeover' }
+      const stale = await rejected(control({ ...target, action: 'takeover', generation: 1 }))
+      await control({ ...target, action: 'takeover' })
+      const stop = await rejected(post('project-task-manage', { action: 'stop', task: 'inspect', generation: 2, reason: 'old' }))
+      await control({ ...target, action: 'release' })
+      const report = () => runCli(['project-overview', '--json']).then(JSON.parse)
+      const { id, generation } = (await report()).rows.find(row => row.task === 'inspect')
+      await post('project-accept', { id, generation })
+      text = JSON.stringify({ paused, blocked, stale, stop, counts: (await report()).counts })
+    } else if (prompt.includes('READ PROJECT OVERVIEW')) {
+      const report = JSON.parse(await runCli(['project-overview', '--json']))
+      text = JSON.stringify({ ...report, loaded: prompt.includes('project-overview --json')
+        && !prompt.includes('只问进度时只读') && report.instructions.includes('只问进度时只读') })
     } else if (prompt.includes('MANAGE PROJECT BOT')) {
       const manage = (input) => runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify(input)).then(JSON.parse)
       const created = await manage({ action: 'create', name: 'Migration', agent: 'codex', model: 'm-project',
@@ -399,10 +420,22 @@ describe('named Bot tasks through a restarted workbench process', () => {
         expect(answer.status, answer.error).toBe('idle')
         return JSON.parse(answer.text)
       }
+      const beforeOverview = await receipts(0)
+      expect(await manage('READ PROJECT OVERVIEW')).toMatchObject({
+        loaded: true, counts: { total: 2, review: 1, idle: 1, resolved: 0 },
+      })
+      expect((await receipts(0)).rows).toEqual(beforeOverview.rows)
+      expect(await manage('CONTROL PROJECT OVERVIEW')).toMatchObject({
+        paused: { paused: true }, blocked: expect.stringMatching(/paused/), stale: expect.stringMatching(/stale/),
+        stop: expect.stringMatching(/controlled/), counts: { total: 2, resolved: 1 },
+      })
       const { created, loaded } = await manage('MANAGE PROJECT BOT')
       expect(loaded).toBe(true)
       expect(created).toMatchObject({ agent: 'codex', name: 'Migration', model: 'm-project' })
       const original = await waitForJob(service, created.lastJobId)
+      expect((await manage('READ PROJECT OVERVIEW')).rows).toContainEqual(expect.objectContaining({
+        sessionId: created.id, decisionReason: 'Keep migration context',
+      }))
       await service.close()
       service = start()
       const reopened = await manage('REOPEN PROJECT BOT')

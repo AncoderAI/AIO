@@ -57,12 +57,15 @@ describe('HeadlessBotWorkspace', () => {
     window.localStorage.clear()
   })
 
+  const openOriginal = vi.fn(() => false)
   const render = async (
     projectId = 'project-a', cwd = '/repo', conversationId = 'conversation-1', initialSession?: HeadlessSession, visible = true, skills?: SkillRecord[], readOnly = false, needsValidation = false,
   ) => {
     await act(async () => root.render(
       <I18nProvider preference="en">
         <HeadlessBotWorkspace projectId={projectId} cwd={cwd} choice={choice} role={role}
+          ownerProjectId={projectId}
+          onOpenOriginalSession={openOriginal}
           visible={visible} readOnly={readOnly} needsValidation={needsValidation}
           skills={skills}
           initialSession={initialSession}
@@ -515,20 +518,20 @@ describe('HeadlessBotWorkspace', () => {
     const second = { ...row, id: 'child-2', generation: 2, status: 'interrupted', result: undefined } satisfies BotRecoveryResult
     const delayed = deferred<BotRecoveryResult[]>()
     const listBotResults = vi.fn(async (_project: string, _cwd: string, conversation: string): Promise<BotRecoveryResult[]> =>
-      conversation === 'conversation-1' ? [row, second] : [])
+      conversation === 'project-bot-project-a' ? [row, second] : [])
     let notify: (() => void) | undefined
     const unsubscribe = vi.fn()
     Object.assign(window.prime!.headless!, { listBotResults, onBotResultsChanged: (listener: () => void) => { notify = listener; return unsubscribe } })
-    await render()
-    expect(listBotResults).toHaveBeenCalledWith('project-a', '/repo', 'conversation-1')
-    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+    await render('project-a', '/repo', 'project-bot-project-a')
+    expect(listBotResults).toHaveBeenCalledWith('project-a', '/repo', 'project-bot-project-a')
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(1)
     expect(container.textContent).toContain('Stored findings')
-    expect(container.textContent).toContain('Interrupted')
+    expect(container.textContent).toContain('Needs attention')
     await act(async () => notify?.())
-    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(1)
     listBotResults.mockImplementationOnce(() => delayed.promise)
     act(() => notify?.())
-    await render('other-project', '/other', 'other-conversation')
+    await render('other-project', '/other', 'project-bot-other-project')
     await act(async () => delayed.resolve([row]))
     expect(container.querySelector('.headless-bot-result')).toBeNull()
     expect(unsubscribe).toHaveBeenCalled()
@@ -541,11 +544,45 @@ describe('HeadlessBotWorkspace', () => {
     const failed = { id: 'shared-id', task: 'API review', source: 'agent', cwd: '/repo/api', generation: 1,
       agent: 'codex', status: 'failed', error: 'Contract mismatch', canContinue: true, updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult
     Object.assign(window.prime!.headless!, { listBotResults: async () => [completed, completed, failed, failed] })
-    await render()
+    await render('project-a', '/repo', 'project-bot-project-a')
     expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
-    expect(container.textContent).toContain('1 completed · 1 failed or interrupted')
-    expect(container.textContent).toContain('frontend check · Bot · Claude Code')
-    expect(container.textContent).toContain('API review · Agent · Codex')
+    expect(container.textContent).toContain('0 resolved · 1 awaiting review · 1 need attention')
+    expect(container.textContent).toContain('frontend check · Bot · Completed, awaiting review')
+    expect(container.textContent).toContain('API review · Agent · Needs attention')
+  })
+
+  it('opens the original Bot session without submitting an approval or changing the draft', async () => {
+    const row = { id: 'job:first', task: 'Review', source: 'bot', sessionId: 'coding:first', generation: 1,
+      agent: 'codex', status: 'idle', canContinue: true, cwd: '/repo', updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [row] })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await typeDraft('Keep this draft')
+    openOriginal.mockReturnValueOnce(true)
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-approval"]')!.click())
+    expect(openOriginal).toHaveBeenCalledWith('coding:first', '/repo')
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toBe('Keep this draft')
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('prefills host-routed continue, approval, pause, and takeover actions from the overview', async () => {
+    const failed = { id: 'failed', task: 'repair API', source: 'agent', sessionId: 'coding:repair', generation: 1,
+      agent: 'codex', status: 'failed', error: 'Approval required', canContinue: true, approvalId: 'approval-1',
+      updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult
+    const running = { id: 'running', task: 'inspect UI', source: 'bot', sessionId: 'coding:ui', generation: 1,
+      agent: 'claude', status: 'running', canContinue: false, updatedAt: '2026-12-08T00:00:01Z' } satisfies BotRecoveryResult
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [failed, running] })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    expect(container.querySelector('[data-testid="project-bot-overview"]')).not.toBeNull()
+    await typeDraft('Keep my draft')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-continue"]')!.click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toMatch(/^Keep my draft\n\n.*coding:repair/s)
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-approval"]')!.click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toContain('approval-1')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="project-bot-overview-pause"]')!.click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toContain('Pause new dispatches across this project')
+    await act(async () => container.querySelectorAll<HTMLButtonElement>('[data-testid="project-bot-overview-takeover"]')[1].click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toContain('coding:ui')
+    expect(run).not.toHaveBeenCalled()
   })
 
   it('does not treat idle Bot work as successful and replaces cursor-reset snapshots', async () => {
@@ -561,15 +598,26 @@ describe('HeadlessBotWorkspace', () => {
       listBotResults,
       onBotResultsChanged: (listener: () => void) => { notify = listener; return () => undefined },
     })
-    await render()
-    expect(container.textContent).toContain('0 completed · 0 failed or interrupted')
+    await render('project-a', '/repo', 'project-bot-project-a')
+    expect(container.textContent).toContain('0 resolved · 0 awaiting review · 0 need attention')
     expect(container.textContent).toContain('Idle, awaiting review')
     expect(container.textContent).toContain('Running')
     await act(async () => notify?.())
-    expect(container.textContent).toContain('0 completed · 1 failed or interrupted')
-    expect(container.textContent).toContain('Failed')
+    expect(container.textContent).toContain('0 resolved · 0 awaiting review · 1 need attention')
+    expect(container.textContent).toContain('Needs attention')
     expect(container.textContent).not.toContain('Running')
     expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+  })
+
+  it('keeps the ordinary Bot child-result presentation unchanged', async () => {
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [{
+      id: 'ordinary', task: 'ordinary child', generation: 1, agent: 'codex', status: 'completed',
+      result: 'ordinary output', canContinue: true, updatedAt: '2026-12-08T00:00:00Z',
+    } satisfies BotRecoveryResult] })
+    await render('project-a', '/repo', 'ordinary-conversation')
+    expect(container.querySelector('[data-testid="project-bot-overview"]')).toBeNull()
+    expect(container.textContent).toContain('ordinary child · Agent · Codex · Turn 1 · Completed')
+    expect(container.querySelector('[data-testid="project-bot-overview-continue"]')).toBeNull()
   })
 
   it('keeps the newest input below child results and follows late layout changes until the reader scrolls up', async () => {

@@ -1518,6 +1518,23 @@ export const HeadlessWorkspaceTabs = forwardRef<HeadlessWorkspaceTabsHandle, {
           visible={preview !== tab && scope === panelScope && panelId === tab.id}
           onRunningChange={(running, route) => setRunning(scope, tab.id, running, route)}
           onOpenFileLink={onOpenFileLink}
+          onOpenOriginalSession={isProjectBot(tab, tab.ownerProjectId) ? async (sessionId, resultCwd) => {
+            for (const [targetScope, value] of Object.entries(scopesRef.current)) {
+              const target = value.tabs.find((candidate) => historyId(candidate) === sessionId
+                || candidate.initialSession?.id === sessionId)
+              if (!target || target.closed || target.readOnly || target.role !== 'bot' || target.ownerProjectId !== tab.ownerProjectId
+                || (resultCwd && resultCwd !== target.cwd) || isProjectBot(target, tab.ownerProjectId)) continue
+              select(target.id, targetScope)
+              void hydrateTab(targetScope, target)
+              return true
+            }
+            const session = await window.prime?.headless?.readSession?.(tab.ownerProjectId, sessionId)
+            if (!session || session.id !== sessionId || session.role !== 'bot' || !session.resume
+              || session.projectId !== tab.ownerProjectId || session.cwd !== tab.sourceCwd
+              || (resultCwd && resultCwd !== session.cwd) || isProjectBot(session, tab.ownerProjectId)
+              || !scopesRef.current[scope]?.tabs.some(candidate => candidate.id === tab.id && !candidate.closed)) return false
+            return restoreSession(session, tab.sourceCwd, tab.ownerProjectId)
+          } : undefined}
         />}
       </div>)}
     </div>

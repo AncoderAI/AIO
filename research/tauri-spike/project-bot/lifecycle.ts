@@ -31,7 +31,7 @@ interface ProjectBotLifecycleState { version: 1; bots: ProjectBotRecord[] }
 export interface ProjectBotLifecycleScope { projectId: string; cwd: string; ownerId: string }
 
 export interface ProjectBotLifecycleDependencies {
-  start(options: HeadlessStartOptions, signal: AbortSignal, name: string): Promise<HeadlessJob>
+  start(options: HeadlessStartOptions, signal: AbortSignal, name: string, reason: string): Promise<HeadlessJob>
   waitForSession(job: HeadlessJob, signal: AbortSignal): Promise<HeadlessJob & { resume: string }>
   cancel(jobId: string): Promise<boolean>
   active(projectId: string): HeadlessJob[]
@@ -113,7 +113,7 @@ export class ProjectBotLifecycle {
     const started = await this.dependencies.start({
       pluginId: input.agent, projectId: scope.projectId, cwd: path, prompt: input.prompt,
       model: input.model, role: 'bot', botConversationId: conversationId,
-    }, signal, input.name)
+    }, signal, input.name, input.reason)
     const job = await this.dependencies.waitForSession(started, signal).catch(async (error) => {
       await this.dependencies.cancel(started.id).catch(() => false)
       throw error

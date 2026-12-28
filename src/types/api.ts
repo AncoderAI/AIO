@@ -1058,6 +1058,14 @@ export interface BotRecoveryResult {
   dispatchId?: string
   replaces?: string
   unconfirmed?: true
+  /** Native session that owns this work item and its approvals. */
+  sessionId?: string
+  /** Host-provided explanation for choosing this executor or route. */
+  decisionReason?: string
+  /** Explicit coordinator acceptance. Completion alone still requires review. */
+  accepted?: true
+  /** Native approval request when the executor exposes one. */
+  approvalId?: string
 }
 
 export interface FeishuState {

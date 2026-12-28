@@ -1,4 +1,4 @@
-import { mergeBotResult } from '../lib/project-bot'
+import { mergeBotResult, projectBotOverview, type ProjectBotOverviewItem } from '../lib/project-bot'
 import { interruptedBotTurn } from '../lib/bot-interruption'
 import { usePrediction } from '@/hooks/usePrediction'
 import { interleaveSteeredInputs } from '../lib/steered-inputs'
@@ -376,7 +376,66 @@ export interface HeadlessBotWorkspaceHandle {
 
 const PROVIDER_NAMES = { pi: 'PI', omp: 'OMP', claude: 'Claude Code', codex: 'Codex', 'grok-build': 'Grok Build' } as const
 
-function BotResultCard({ row, chinese }: { row: BotRecoveryResult; chinese: boolean }) {
+type OverviewAction = 'continue' | 'approval' | 'pause' | 'takeover'
+
+function BotResultCard({ item, chinese, onAction, onOpenOriginalSession }: {
+  item: ProjectBotOverviewItem
+  chinese: boolean
+  onAction(action: OverviewAction, item: ProjectBotOverviewItem): void
+  onOpenOriginalSession?(sessionId: string, cwd?: string): boolean | Promise<boolean>
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const row = item.latest
+  const textRow = [...item.rows].reverse().find(({ result, error }) => result || error)
+  const text = textRow?.result || textRow?.error || ''
+  const preview = text.length > 140 ? `${text.slice(0, 140)}…` : text
+  const status = item.status === 'resolved' ? (chinese ? '已解决' : 'Resolved')
+    : item.status === 'review' ? (chinese ? '已完成待验收' : 'Completed, awaiting review')
+      : item.status === 'running' ? (chinese ? '执行中' : 'Running')
+        : item.status === 'idle' ? (chinese ? '空闲待验收' : 'Idle, awaiting review')
+          : (chinese ? '需要处理' : 'Needs attention')
+  const source = item.sources.map((value) => value === 'bot' ? 'Bot' : 'Agent').join(' + ')
+  const activate = async (action: OverviewAction) => {
+    try {
+      if ((action === 'continue' || action === 'approval') && row.sessionId && onOpenOriginalSession
+        && await onOpenOriginalSession(row.sessionId, row.cwd)) return
+    } catch {
+      // Keep the user in the coordinator and fall back to a host-routed request.
+    }
+    onAction(action, item)
+  }
+  return <article className="headless-bot-result" data-testid="project-bot-overview-item">
+    <details onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <summary>
+        {item.task} · {source} · {status}
+        {!expanded && preview ? <small>{preview}</small> : null}
+      </summary>
+      {expanded ? <>
+        <small>{PROVIDER_NAMES[row.agent]}{row.model ? ` · ${row.model}` : ''}</small>
+        {row.decisionReason ? <small>{chinese ? '决策依据' : 'Decision basis'}: {row.decisionReason}</small> : null}
+        {row.sessionId || row.cwd ? <small>{chinese ? '原会话' : 'Original session'}: {[row.sessionId, row.cwd].filter(Boolean).join(' · ')}</small> : null}
+        <small><time dateTime={row.updatedAt}>{new Date(row.updatedAt).toLocaleString(chinese ? 'zh-CN' : 'en')}</time></small>
+        {row.error ? <p>{row.error}</p> : null}
+        {row.result ? <p>{row.result}</p> : null}
+        {item.status !== 'resolved' && item.status !== 'running' ? <small>{item.canContinue
+          ? (chinese ? '可沿用原会话继续' : 'Can continue in the original session')
+          : (chinese ? '无法沿用原会话继续' : 'Cannot continue in the original session')}</small> : null}
+      </> : null}
+    </details>
+    <div className="headless-bot-result__actions">
+      {item.canContinue ? <button type="button" className="button button--compact" data-testid="project-bot-overview-continue"
+        onClick={() => void activate('continue')}>{chinese ? '继续任务' : 'Continue'}</button> : null}
+      <button type="button" className="button button--compact" data-testid="project-bot-overview-approval"
+        onClick={() => void activate('approval')}>{item.approvalId ? (chinese ? '处理审批' : 'Review approval') : (chinese ? '原会话 / 审批' : 'Session / approval')}</button>
+      {item.status === 'running' ? <button type="button" className="button button--compact" data-testid="project-bot-overview-pause"
+        onClick={() => onAction('pause', item)}>{chinese ? '暂停派发' : 'Pause dispatch'}</button> : null}
+      {item.status !== 'resolved' ? <button type="button" className="button button--compact" data-testid="project-bot-overview-takeover"
+        onClick={() => onAction('takeover', item)}>{chinese ? '接管' : 'Take over'}</button> : null}
+    </div>
+  </article>
+}
+
+function LegacyBotResultCard({ row, chinese }: { row: BotRecoveryResult; chinese: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const text = row.result || row.error || ''
   const preview = text.length > 140 ? `${text.slice(0, 140)}…` : text
@@ -410,8 +469,11 @@ function projectBotResultRows(rows: readonly BotRecoveryResult[]): BotRecoveryRe
     || left.task.localeCompare(right.task) || left.generation - right.generation)
 }
 
-function BotTaskResults({ projectId, cwd, conversationId, empty }: {
+function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overview, onOpenOriginalSession }: {
   projectId: string; cwd: string; conversationId: string; empty: ReactNode
+  onAction(action: OverviewAction, item: ProjectBotOverviewItem): void
+  overview: boolean
+  onOpenOriginalSession?(sessionId: string, cwd?: string): boolean | Promise<boolean>
 }) {
   const { locale } = useI18n()
   const chinese = locale === 'zh-CN'
@@ -447,13 +509,32 @@ function BotTaskResults({ projectId, cwd, conversationId, empty }: {
     {failure ? <div role="alert" className="headless-bot-workspace__error">
       {failure} <button type="button" onClick={() => retry.current?.()}>{chinese ? '重新读取' : 'Retry'}</button>
     </div> : null}
-    {rows.length ? <section className="headless-bot-results" aria-label={chinese ? '子任务结果' : 'Child task results'}>
+    {rows.length ? overview
+      ? <ProjectBotOverviewView rows={rows} chinese={chinese} onAction={onAction} onOpenOriginalSession={onOpenOriginalSession} />
+      : <section className="headless-bot-results" aria-label={chinese ? '子任务结果' : 'Child task results'}>
       <small className="headless-bot-results__summary">{chinese
         ? `${rows.filter(({ status }) => status === 'completed').length} 项完成 · ${rows.filter(({ status }) => status === 'failed' || status === 'interrupted').length} 项失败或中断 · ${rows.filter(({ status }) => status === 'running' || status === 'idle').length} 项执行中或待验收`
         : `${rows.filter(({ status }) => status === 'completed').length} completed · ${rows.filter(({ status }) => status === 'failed' || status === 'interrupted').length} failed or interrupted · ${rows.filter(({ status }) => status === 'running' || status === 'idle').length} active or awaiting review`}</small>
-      {rows.map((row) => <BotResultCard key={`${row.source ?? 'agent'}:${row.id}:${row.generation}`} row={row} chinese={chinese} />)}
-    </section> : !failure ? empty : null}
+      {rows.map((row) => <LegacyBotResultCard key={`${row.source ?? 'agent'}:${row.id}:${row.generation}`} row={row} chinese={chinese} />)}
+    </section>
+      : !failure ? empty : null}
   </>
+}
+
+function ProjectBotOverviewView({ rows, chinese, onAction, onOpenOriginalSession }: {
+  rows: readonly BotRecoveryResult[]
+  chinese: boolean
+  onAction(action: OverviewAction, item: ProjectBotOverviewItem): void
+  onOpenOriginalSession?(sessionId: string, cwd?: string): boolean | Promise<boolean>
+}) {
+  const overview = projectBotOverview(rows)
+  return <section className="headless-bot-results" data-testid="project-bot-overview" aria-label={chinese ? '项目工作总览' : 'Project work overview'}>
+    <small className="headless-bot-results__summary">{chinese
+      ? `${overview.counts.resolved} 项已解决 · ${overview.counts.review} 项待验收 · ${overview.counts.attention} 项需处理 · ${overview.counts.running} 项执行中 · ${overview.counts.idle} 项空闲`
+      : `${overview.counts.resolved} resolved · ${overview.counts.review} awaiting review · ${overview.counts.attention} need attention · ${overview.counts.running} running · ${overview.counts.idle} idle`}</small>
+    {overview.items.map((item) => <BotResultCard key={item.key} item={item} chinese={chinese} onAction={onAction}
+      onOpenOriginalSession={onOpenOriginalSession} />)}
+  </section>
 }
 
 // A live turn can acquire its first history row after its prediction has arrived.
@@ -516,6 +597,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   onDraftContentChange?(hasContent: boolean): void
   onMessageAccepted?(text: string): void
   onOpenFileLink?(cwd: string, file: FilePreviewLink): void
+  onOpenOriginalSession?(sessionId: string, cwd?: string): boolean | Promise<boolean>
 }>(function HeadlessBotWorkspace({
   tabId,
   readOnly = false,
@@ -556,6 +638,7 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
   onDraftContentChange,
   onMessageAccepted,
   onOpenFileLink,
+  onOpenOriginalSession,
 }, forwardedRef) {
   const { locale, t } = useI18n()
   const openFileLink = useMemo(() => cwd && onOpenFileLink
@@ -2140,6 +2223,22 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
     observer.observe(content)
     return () => observer.disconnect()
   }, [visible, followLatestMessage])
+  const requestOverviewAction = useStableCallback((action: OverviewAction, item: ProjectBotOverviewItem) => {
+    if (!key) return
+    const reference = item.latest.sessionId || item.latest.id
+    const prompt = locale === 'zh-CN'
+      ? action === 'continue' ? `继续工作项“${item.task}”，沿用原会话 ${reference}。`
+        : action === 'approval' ? `定位工作项“${item.task}”的原会话 ${reference}${item.approvalId ? ` 和审批 ${item.approvalId}` : '及待处理审批'}，不要代替我批准。`
+          : action === 'pause' ? '暂停本项目所有新派发，保留正在运行的工作。'
+            : `接管工作项“${item.task}”，以原会话 ${reference} 为依据，并阻止旧执行者继续控制。`
+      : action === 'continue' ? `Continue work item "${item.task}" in its original session ${reference}.`
+        : action === 'approval' ? `Locate the original session ${reference}${item.approvalId ? ` and approval ${item.approvalId}` : ' and any pending approval'} for "${item.task}". Do not approve it for me.`
+          : action === 'pause' ? `Pause new dispatches across this project. Keep current work running.`
+            : `Take over "${item.task}" using original session ${reference}, and prevent the old executor from retaining control.`
+    patch(key, (current) => ({ ...current, draft: current.draft.trim() ? `${current.draft}\n\n${prompt}` : prompt }))
+    onDraftContentChange?.(true)
+    document.querySelector<HTMLTextAreaElement>('.headless-bot-workspace:not([hidden]) [data-testid="headless-bot-input"]')?.focus()
+  })
   if (!visible && !preview) return <section className="headless-bot-workspace" data-testid="headless-bot-workspace" data-choice={choice} data-role={role} hidden />
   const selectCopy = role === 'bot' ? t('headlessBot.select') : ordinaryCopy.select
   const formatTime = (time: number) => new Date(time).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
@@ -2201,7 +2300,8 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
       {!preview && !readOnly && role === 'bot' && projectId && cwd && conversationId && choice !== 'none'
         ? <BotTaskResults key={JSON.stringify([projectId, cwd, handoffEnabled ? 'bot' : choice, conversationId])} projectId={projectId} cwd={cwd}
           conversationId={conversationId} empty={showEmpty && !displayedMessages.length
-            ? <p className="headless-bot-workspace__empty">{t('headlessBot.empty', { bot: providerName })}</p> : null} />
+            ? <p className="headless-bot-workspace__empty">{t('headlessBot.empty', { bot: providerName })}</p> : null}
+          onAction={requestOverviewAction} overview={projectBot} onOpenOriginalSession={onOpenOriginalSession} />
         : !readOnly && showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot')
           ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}
       {displayedMessages.slice(historyStart).map((message, offset) => {

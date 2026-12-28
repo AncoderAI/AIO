@@ -1,5 +1,5 @@
 export const PROJECT_BOT_COMMANDS = [
-  'project-changes',
+  'project-changes', 'project-overview',
   'project-status', 'project-board', 'project-sessions', 'project-worktrees', 'project-terminals', 'project-read',
 ] as const
 

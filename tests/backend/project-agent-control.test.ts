@@ -1,3 +1,4 @@
+import { ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -99,6 +100,7 @@ async function fixture() {
   ])
   const manageProjectBot = vi.fn(async () => ({ id: 'coding:frontend' }))
   const control = new BotControlService(undefined, {
+      projectControl: new ProjectBotControl(join(root, 'pb-control.json')),
     manageProjectBot,
     directory: '',
     createWorkspace: vi.fn(),

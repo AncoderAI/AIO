@@ -1,3 +1,4 @@
+import { ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -177,9 +178,22 @@ describe('BotControlService', () => {
     }
   })
 
+  it('refuses project dispatch when the host has no control service', async () => {
+    const sendProjectBot = vi.fn()
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot })
+    active.push(service)
+    const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const reply = await request(project.env, '/v1/project-send', {
+      method: 'POST', body: JSON.stringify({ id: 'coding:original', prompt: 'continue' }),
+    })
+    expect(reply.status).toBe(403)
+    expect(sendProjectBot).not.toHaveBeenCalled()
+  })
+
   it('allows only the Project Bot to send a prompt, with scope supplied by the host', async () => {
     const sendProjectBot = vi.fn(async () => ({ id: 'job:started' }))
-    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot })
+    const service = new BotControlService(undefined, { directory: '', createWorkspace: vi.fn(), sendProjectBot,
+      projectControl: new ProjectBotControl(join(tmpdir(), 'aio-control-' + crypto.randomUUID())) })
     active.push(service)
     const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
     const ordinary = await service.prepare('/owner', 'owner')
@@ -209,7 +223,12 @@ describe('BotControlService', () => {
     const project = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
     const ordinary = await service.prepare('/owner', 'owner')
     const inbox = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { inputsOnly: true })
-    for (const token of [ordinary, inbox]) expect((await request(token.env, '/v1/project-status')).status).toBe(403)
+    for (const token of [ordinary, inbox]) {
+      for (const path of ['project-status', 'project-overview']) expect((await request(token.env, '/v1/' + path)).status).toBe(403)
+      for (const path of ['project-control', 'project-accept']) {
+        expect((await request(token.env, '/v1/' + path, { method: 'POST', body: '{}' })).status).toBe(403)
+      }
+    }
     expect((await request(project.env, '/v1/tasks')).status).toBe(403)
     expect((await request(project.env, '/v1/project-status?projectId=other')).status).toBe(400)
     expect(readProject).not.toHaveBeenCalled()

@@ -10,6 +10,16 @@
 .headless-bot-result summary { cursor: pointer; font-size: 13px; }
 .headless-bot-result p { white-space: pre-wrap; }
 .headless-bot-result small { display: block; color: var(--text-secondary); }
+.headless-bot-result__actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.headless-bot-result__actions > button { max-width: 100%; white-space: normal; }
+.headless-workspace-tabs__page > .headless-bot-workspace:has(.headless-bot-result__actions) {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 640px) {
+  .headless-bot-workspace__messages:has(.headless-bot-result__actions) { padding-inline: 10px; }
+  .headless-bot-result:has(.headless-bot-result__actions) { padding-inline: 9px; }
+  .headless-bot-result__actions > button { flex: 1 1 calc(50% - 6px); }
+}
 .headless-bot-message > strong { display: block; margin-bottom: 6px; color: var(--text-tertiary); font-size: 9.5px; letter-spacing: .04em; text-transform: uppercase; }
 .headless-bot-dispatch { margin: 0 0 8px; padding: 7px 10px; border-radius: 7px; background: var(--surface-hover); font-size: 12px; overflow-wrap: anywhere; }
 .headless-bot-dispatch ul { margin: 4px 0 0; padding-inline-start: 16px; }

@@ -1,3 +1,4 @@
+import { ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
 import * as currentCommands from '../../research/tauri-spike/project-bot/commands'
 import * as legacyCommands from '../../research/tauri-spike/project-bot-commands'
 import { lstat, mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises'
@@ -96,6 +97,7 @@ describe('Project Bot scope', () => {
     }
     const start = vi.fn(async (_target: Awaited<ReturnType<typeof projectBotTarget>>) => ({ id: 'job:started' }))
     const service = new BotControlService(undefined, {
+      projectControl: new ProjectBotControl(join(root, 'pb-control.json')),
       directory: '', createWorkspace: vi.fn(),
       sendProjectBot: async (scope, sessionId, prompt) => start(await projectBotTarget({
         ...deps, readSession: async (_, key) => sessions.get(key),

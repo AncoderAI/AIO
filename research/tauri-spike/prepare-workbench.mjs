@@ -52,6 +52,7 @@ await esbuild.build({
   format: 'cjs',
   define: {
     AIO_USAGE_WORKER_ENTRY: JSON.stringify('usage-worker.cjs'),
+    AIO_PROJECT_OVERVIEW_SKILL: JSON.stringify((await readFile(local('project-bot/skills/project-overview/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
     AIO_OMP_MODEL_SWITCH_EXTENSION: JSON.stringify(await readFile(local('cli-plugins/omp/model-switch-extension.mjs'), 'utf8')),
     AIO_PROJECT_AGENT_SKILL: JSON.stringify((await readFile(local('project-bot/skills/project-agent/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
     AIO_BOT_SKILL_TEXT: JSON.stringify((await readFile(local('../../assets/aio-skills/aio-bot/SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')),
