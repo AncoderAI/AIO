@@ -1,0 +1,4 @@
+﻿interface:
+  display_name: "AIO 项目 Bot 联调与发布"
+  short_description: "验证项目 Bot 核心流程，构建并核验 Windows Tauri 交付物"
+  default_prompt: "使用 $project-release 检查 AIO 项目 Bot 的阶段发布条件。"

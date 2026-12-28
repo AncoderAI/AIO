@@ -15,7 +15,7 @@
 
 ## 尚待交付
 
-- PB06 至 PB08 逐步加入接管和隔离。当前项目令牌对普通命名任务入口仍返回拒绝。
+- PB06、PB07 规划对话总览、接管和执行隔离。PB08 使用仓库开发技能 [project-release](../../../.codex/skills/project-release/SKILL.md) 验证并交付 Windows 版本。当前项目令牌对普通命名任务入口仍返回拒绝。
 - PB09 至 PB22 涵盖项目设置、审批、Git、产品定时任务、用量、多仓库、智能选择、交接、审查、跨项目授权、远程资源、预算与依赖图。PB23 做完整验收。
 
 ## 迭代记录
@@ -34,6 +34,9 @@
 
 | 计划 | 主对话能力 | Skill |
 | --- | --- | --- |
+| PB06 | 汇报进度、定位待办与协调接管 | [project-overview](skills/project-overview/SKILL.md) |
+| PB07 | 选择项目规则、记忆与依赖证据 | [project-context](skills/project-context/SKILL.md) |
+| PB09 | 初始化或重扫仓库，保留人工编辑 | [project-init](skills/project-init/SKILL.md) |
 | PB10 | 项目级模型与 Agent 策略 | [project-policy](skills/project-policy/SKILL.md) |
 | PB11 | 统一权限审批中心 | [project-approvals](skills/project-approvals/SKILL.md) |
 | PB12 | Git、Worktree、Diff、PR 与 CI 管理 | [project-git](skills/project-git/SKILL.md) |
@@ -78,3 +81,5 @@ project-bot-manage 支持创建和列出普通 Bot。它与 project-task-manage 
 读取失败时保留已显示的结果，可重试。再次读取会从上次成功的游标补齐，游标失效时重新读取当前项目。切换项目不会混用旧结果。重启后仍可查看有权限的近期 Bot 终态摘要和已保存的 Agent 结果。Bot 摘要最多保留最近 256 条，运行中断前未落盘的 Bot 结果需要另行核查。不会自动重发任务或批准操作。
 
 PB05 验证覆盖晚绑定、跨项目并发、终态恢复、损坏文件、乱序重复、断线重读、游标重置和混合成败。15 个文件共 303 项测试通过，类型检查及规范检查通过。进程测试使用模拟执行器，未验证在线模型的自然语言汇总或完整 WebView2 交互。
+
+本轮四份 Skill 通过格式校验，文档链接与 23 项进度核对通过。只读模拟覆盖重复失败和接管不可用、记忆关闭及前置失败、重扫取消、缺少 WebView2 证据时阻止正式交付。尚未验证产品按需加载或执行 PB08 发布。
