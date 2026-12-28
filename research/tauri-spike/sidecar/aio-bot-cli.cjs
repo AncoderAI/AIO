@@ -2,8 +2,13 @@ var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
-var __esm = (fn, res) => function __init() {
-  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+var __esm = (fn, res, err) => function __init() {
+  if (err) throw err[0];
+  try {
+    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  } catch (e) {
+    throw err = [e], e;
+  }
 };
 var __export = (target, all) => {
   for (var name in all)
@@ -587,6 +592,7 @@ var init_coding = __esm({
       constructor(emit) {
         this.emit = emit;
       }
+      emit;
       segments = [];
       seen = /* @__PURE__ */ new Set();
       streaming = "";
@@ -658,6 +664,11 @@ var init_coding = __esm({
           this.fail(new Error("Claude Code exited (" + String(code ?? signal ?? "unknown") + "): " + (boundedError(this.stderrTail.toString("utf8")) || "no diagnostic output")));
         });
       }
+      executable;
+      cwd;
+      model;
+      child;
+      settingsFile;
       decoder = new import_node_string_decoder.StringDecoder("utf8");
       pendingText = "";
       stderrTail = Buffer.alloc(0);
@@ -1335,6 +1346,7 @@ var init_coding2 = __esm({
         this.code = code;
         this.name = "CodexAdapterError";
       }
+      code;
     };
     CodexRequestRejected = class extends CodexAdapterError {
     };
@@ -1361,6 +1373,7 @@ var init_coding2 = __esm({
           }
         });
       }
+      child;
       nextId = 1;
       pending = /* @__PURE__ */ new Map();
       decoder = new import_node_string_decoder2.StringDecoder("utf8");
