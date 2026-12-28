@@ -133,7 +133,7 @@ npm test
 npm run check
 ```
 
-Use the Tauri build instructions to stage the bundled Node runtime and build the desktop app. The Windows packaging guide covers the installer, portable executable, and checksum verification. The GitHub release workflow defines the published platform matrix. [Tauri build and verification](research/tauri-spike/README.md#本机编译) · [Windows packaging](research/tauri-spike/windows-packaging.md) · [Release workflow](.github/workflows/release-aio-tauri.yml)
+Use the Tauri build instructions to stage the bundled Node runtime and build the desktop app. The Windows packaging guide covers the installer, portable executable, and checksum verification. The GitHub release workflow defines the published platform matrix. [Tauri source](research/tauri-spike/) · [Windows packaging script](research/tauri-spike/package-windows.ps1) · [Release workflow](.github/workflows/release-aio-tauri.yml)
 
 ## 简体中文
 
@@ -242,7 +242,7 @@ AIO 设计理念是 **All in One, 0 Friction**，在任何端（PC端、移动�
 
 ### 开发与反馈
 
-使用 Node.js 24.15.0 或更新版本、npm 12.0.2 或更新版本和目标平台的 Rust 工具链。执行 `npm ci` 安装依赖。使用 `npm run typecheck`、`npm test` 和 `npm run check` 验证改动。桌面启动和打包请按 Tauri 指南准备原生资源。 [Tauri 构建与验证](research/tauri-spike/README.md#本机编译) · [Windows 打包](research/tauri-spike/windows-packaging.md)
+使用 Node.js 24.15.0 或更新版本、npm 12.0.2 或更新版本和目标平台的 Rust 工具链。执行 `npm ci` 安装依赖。使用 `npm run typecheck`、`npm test` 和 `npm run check` 验证改动。桌面启动和打包请按 Tauri 指南准备原生资源。 [Tauri 源码](research/tauri-spike/) · [Windows 打包脚本](research/tauri-spike/package-windows.ps1)
 
 安全问题请按项目安全政策报告。 [安全政策](.github/SECURITY.md)
 
