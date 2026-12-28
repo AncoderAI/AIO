@@ -240,6 +240,28 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       const read = await denied(runCli(['project-memory', 'read', ...page]))
       const write = await denied(runCli(['project-memory', 'put', ...page, '--expected-version', '4', '--stdin'], 'blocked'))
       text = JSON.stringify({ read, write, settings: context.memory, recalled: prompt.includes('长期约定-123') })
+    } else if (prompt.includes('Review login across UI and API')) {
+      const frontend = JSON.parse(await runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify({
+        action: 'create', name: 'Frontend', agent: 'codex', model: 'm-project',
+        reason: 'Keep login reproduction context', prompt: 'Check login form',
+      })))
+      const plan = JSON.stringify({ tasks: [{ task: 'api', agent: 'codex', prompt: 'Check unavailable endpoint' }] })
+      const submit = () => runCli(['project-task-plan', '--request-id', 'login-api', '--stdin', '--json'], plan)
+      await submit()
+      const replay = JSON.parse(await submit())
+      const api = JSON.parse(await runCli(['project-task-wait', 'api', '--json']))
+      text = JSON.stringify({ frontend, replayed: replay.replayed, api, partial: prompt.includes('partial failure') })
+    } else if (prompt.includes('Check unavailable endpoint')) {
+      throw new Error('Login endpoint unavailable')
+    } else if (prompt.includes('Check login form')) {
+      text = 'Login form submits'
+    } else if (prompt.includes('Reassign failed login check')) {
+      await runCli(['project-task-plan', '--stdin', '--json'], JSON.stringify({
+        tasks: [{ task: 'recheck', replaces: 'api', agent: 'codex', prompt: 'Retest login API', reason: 'Endpoint restored' }],
+      }))
+      text = await runCli(['project-task-wait', 'recheck', '--json'])
+    } else if (prompt.includes('Repeat login check after restart')) {
+      text = await runCli(['project-task-continue', 'recheck', 'recall-secret', '--json'])
     } else if (prompt.includes('MANAGE PROJECT BOT')) {
       const manage = (input) => runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify(input)).then(JSON.parse)
       const created = await manage({ action: 'create', name: 'Migration', agent: 'codex', model: 'm-project',
@@ -330,6 +352,56 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 `
 
 describe('named Bot tasks through a restarted workbench process', () => {
+  it('retains both login outcomes and resumes the replacement after restart without replaying the failed check', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'aio-login-review-'))
+    const profile = join(root, 'profile')
+    await mkdir(profile)
+    const { service: entry } = await buildSidecars(root)
+    await configureCodex(profile)
+    const start = () => new WorkbenchProcess(spawn(process.execPath, [entry, profile, root, '--live-cli-ui'], {
+      env: workbenchEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    }))
+    let service = start()
+    try {
+      const [project] = await service.request<Array<{ id: string; primaryFolder: string }>>('projects:list-initial', 'codex', true, 1)
+      const cwd = project.primaryFolder
+      await writeFile(join(cwd, 'app-server'), fakeCodex)
+      const botConversationId = `project-bot-${project.id}`
+      let resume: string | undefined
+      const ask = async (prompt: string) => {
+        const job = await service.request<{ id: string }>('headless:start', {
+          projectId: project.id, cwd, pluginId: 'codex', role: 'bot', botConversationId, prompt, resume,
+        })
+        const answer = await waitForJob(service, job.id, 60_000)
+        expect(answer.status, answer.error).toBe('idle')
+        resume = answer.resume
+        return JSON.parse(answer.text)
+      }
+      const receipts = async () => (await service.request<{ rows: unknown[] }>(
+        'headless:list-bot-results', project.id, cwd, botConversationId, 0, 0,
+      )).rows
+      const first = await ask('Review login across UI and API')
+      expect(first).toMatchObject({ partial: true, replayed: true, api: { status: 'failed', generation: 1 } })
+      await waitForJob(service, first.frontend.lastJobId)
+      const mixed = await receipts()
+      expect(mixed).toHaveLength(2)
+      expect(mixed).toEqual(expect.arrayContaining([
+        expect.objectContaining({ source: 'bot', status: 'idle', result: 'Login form submits' }),
+        expect.objectContaining({ source: 'agent', task: 'api', status: 'failed' }),
+      ]))
+      expect(await ask('Reassign failed login check')).toMatchObject({ task: 'recheck', replaces: 'api', generation: 1 })
+      await service.close()
+      service = start()
+      expect(await receipts()).toEqual(expect.arrayContaining(mixed))
+      expect(await ask('Repeat login check after restart')).toMatchObject({
+        task: 'recheck', generation: 2, lastResult: 'CHILD_RESUMED:child-thread',
+      })
+    } finally {
+      await service.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true, maxRetries: 3 })
+    }
+  }, 120_000)
+
   it('keeps one scoped Project Bot identity and resumes only another in-project Bot through its CLI across restart', async () => {
     const root = await mkdtemp(join(tmpdir(), 'aio-project-bot-process-'))
     const profile = join(root, 'profile')
