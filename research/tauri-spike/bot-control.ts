@@ -82,7 +82,8 @@ export interface BotQueueOptions {
   runClaude?: HeadlessQueueRunner
   runOmp?: HeadlessQueueRunner
   runCodex?: HeadlessQueueRunner
-  namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'> & Partial<ProjectTaskManagement>
+  namedTasks?: Pick<NamedBotTaskService, 'list' | 'get' | 'wait' | 'start' | 'continue' | 'close'>
+    & Partial<Pick<NamedBotTaskService, 'findDispatch'>> & Partial<ProjectTaskManagement>
   manageProjectBot?(scope: { projectId: string; cwd: string; ownerId: string }, input: ProjectBotManagement, signal: AbortSignal): Promise<unknown>
   sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
@@ -200,6 +201,12 @@ function dispatchTask(value: unknown): BotDispatchTask {
     throw new TypeError('Invalid previous dispatch task')
   }
   return { task, agent, prompt, model, reason: reason?.trim(), replaces }
+}
+
+function dispatchFingerprint(tasks: BotDispatchTask[]) {
+  const canonical = tasks.map(({ task, agent, model, prompt, reason, replaces }) =>
+    [task, agent, model?.trim() ?? null, prompt, reason ?? null, replaces ?? null])
+  return createHash('sha256').update(JSON.stringify(canonical), 'utf16le').digest('hex')
 }
 
 export class BotControlService {
@@ -868,20 +875,36 @@ export class BotControlService {
     return loading
   }
 
-  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[]) {
+  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[], requestId?: string) {
     const catalog = this.queueOptions?.catalog
     const namedTasks = this.queueOptions?.namedTasks
     if (!catalog || !namedTasks) throw new TypeError('Bot dispatch catalog is unavailable')
     if (!tasks.length || tasks.length > 16 || new Set(tasks.map(({ task }) => task)).size !== tasks.length) {
       throw new TypeError('A dispatch plan requires one to sixteen uniquely named tasks')
     }
+    if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
+    const id = requestId ?? randomUUID()
+    const fingerprint = dispatchFingerprint(tasks)
     const previous = this.dispatchAdmissions.get(session.ownerId) ?? Promise.resolve()
     const admission = previous.then(async () => {
       session.closed.signal.throwIfAborted()
+      const prior = requestId && namedTasks.findDispatch
+        ? await namedTasks.findDispatch(session.ownerId, requestId)
+        : undefined
+      if (prior && prior.hash !== fingerprint) {
+        throw new NamedBotTaskConflict('Dispatch request ID already used for a different task plan')
+      }
+      const priorRows = prior?.tasks ?? []
+      const priorNames = new Set(priorRows.map(({ task }) => task))
+      const pending = tasks.filter(({ task }) => !priorNames.has(task))
+      const started: NamedBotTaskSummary[] = []
+      const accepted = () => tasks.flatMap(({ task }) =>
+        priorRows.find((row) => row.task === task) ?? started.find((row) => row.task === task) ?? [])
+      if (!pending.length) return { id, status: 'started', tasks: accepted(), replayed: true }
       const [agents, existing] = await Promise.all([catalog.listAgents(), namedTasks.list(session.ownerId)])
       const known = new Map(existing.map((row) => [row.task, row]))
       const ready = new Map(agents.filter(({ ready }) => ready).map((agent) => [agent.id, agent]))
-      for (const { task, agent, replaces } of tasks) {
+      for (const { task, agent, replaces } of pending) {
         if (known.has(task)) throw new NamedBotTaskConflict(`Task ${task} already exists in this conversation`)
         if (!ready.has(agent)) throw new TypeError(`Agent ${agent} is unavailable`)
         if (replaces && !known.has(replaces)) throw new TypeError(`Previous task ${replaces} was not found in this conversation`)
@@ -889,35 +912,37 @@ export class BotControlService {
           throw new NamedBotTaskConflict(`Previous task ${replaces} is still running`)
         }
       }
-      const agentIds = [...new Set(tasks.filter(({ model }) => model).map(({ agent }) => agent))]
+      const agentIds = [...new Set(pending.filter(({ model }) => model).map(({ agent }) => agent))]
       const catalogs = new Map(await Promise.all(agentIds.map(async (agent) =>
         [agent, await catalog.listModels(agent, session.cwd, session.projectId)] as const)))
-      for (const { agent, model } of tasks) {
+      for (const { agent, model } of pending) {
         if (model && !catalogs.get(agent)?.some(({ id }) => id === model)) {
           throw new TypeError(`Model ${model} is unavailable for ${agent}`)
         }
       }
       session.closed.signal.throwIfAborted()
-      const id = randomUUID()
-      const resolved = tasks.map((choice) => ({
+      const resolved = pending.map((choice) => ({
         ...choice,
         model: choice.model?.trim() ?? ready.get(choice.agent)?.defaultModel ?? defaultBotModel(choice.agent),
       }))
-      const started: NamedBotTaskSummary[] = []
+      const replayed = prior ? { replayed: true } : {}
       try {
-        for (const { task, agent, model, prompt } of resolved) {
-          if (session.closed.signal.aborted) return { id, status: 'failed', tasks: started, error: 'Bot session closed during dispatch' }
+        for (const { task, agent, model, prompt, replaces } of resolved) {
+          if (session.closed.signal.aborted) {
+            return { id, status: 'failed', tasks: accepted(), ...replayed, error: 'Bot session closed during dispatch' }
+          }
           const delegated = this.delegatedNamedTaskEnvironment(session, task)
           try {
             started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
-              task, agent, model, prompt, environment: {},
+              task, agent, model, prompt, replaces, environment: {},
+              dispatchId: id, dispatchHash: fingerprint,
               trustedEnvironment: delegated.environment, onSettled: delegated.release,
               onCapacityLease: delegated.bindCapacity,
               ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
             }))
           } catch (error) {
             delegated.release()
-            return { id, status: 'failed', tasks: started, error: message(error) }
+            return { id, status: 'failed', tasks: accepted(), ...replayed, error: message(error) }
           }
         }
       } finally {
@@ -930,7 +955,7 @@ export class BotControlService {
           }),
         })
       }
-      return { id, status: 'started', tasks: started }
+      return { id, status: 'started', tasks: accepted(), ...replayed }
     })
     const barrier = admission.then(() => undefined, () => undefined)
     this.dispatchAdmissions.set(session.ownerId, barrier)
@@ -1046,9 +1071,11 @@ export class BotControlService {
       if (catalog && planRoute && request.method === 'POST') {
         const plan = await body(request)
         if (agentPath) validateProjectTaskBody(plan, 'plan')
-        const { tasks } = plan
+        const { tasks, requestId } = plan
         if (!Array.isArray(tasks) || tasks.length > 16) throw new TypeError('Invalid dispatch plan')
-        return json(response, 202, await this.dispatchTasks(session, tasks.map(dispatchTask)))
+        if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
+        return json(response, 202, await this.dispatchTasks(session, tasks.map(dispatchTask),
+          typeof requestId === 'string' ? requestId : undefined))
       }
       if (workflowRoute) {
         if (!session.projectId) throw new TypeError('Workflows require an open Git project')
@@ -1119,18 +1146,30 @@ export class BotControlService {
             : { error: 'Named Bot task was not found' })
         }
         if (request.method === 'POST' && !taskRoute[1]) {
-          const input = dispatchTask(await body(request))
+          const data = await body(request)
+          const requestId = data.requestId
+          if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
+          const input = dispatchTask(data)
           session.closed.signal.throwIfAborted()
           if (catalog) {
-            const result = await this.dispatchTasks(session, [input])
+            const result = await this.dispatchTasks(session, [input], typeof requestId === 'string' ? requestId : undefined)
             return result.tasks.length
               ? json(response, 202, result.tasks[0])
-              : json(response, 400, { error: result.error ?? 'Task could not be started' })
+              : json(response, 400, { error: 'error' in result ? result.error : 'Task could not be started' })
           }
-          const { task, agent, prompt, model = defaultBotModel(agent) } = input
+          const { task, agent, prompt, model = defaultBotModel(agent), replaces } = input
+          const fingerprint = dispatchFingerprint([input])
+          if (requestId && namedTasks.findDispatch) {
+            const prior = await namedTasks.findDispatch(session.ownerId, requestId)
+            if (prior) {
+              if (prior.hash !== fingerprint) throw new NamedBotTaskConflict('Dispatch request ID already used for a different task plan')
+              return json(response, 202, prior.tasks[0])
+            }
+          }
           const delegated = this.delegatedNamedTaskEnvironment(session, task)
           const result = await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
-            task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), environment: {},
+            task, agent, prompt, ...(typeof model === 'string' ? { model } : {}), replaces, environment: {},
+            ...(requestId ? { dispatchId: requestId, dispatchHash: fingerprint } : {}),
             trustedEnvironment: delegated.environment, onSettled: delegated.release,
             onCapacityLease: delegated.bindCapacity,
             ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),

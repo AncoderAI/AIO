@@ -1,6 +1,6 @@
 ﻿# 项目 Bot 模块架构
 
-当前基线为 PB03。修改前同时阅读[功能说明](FEATURES.md)，核对本次涉及的源码入口。此处记录实际结构与决策，任务排期见[实施计划](../../../docs/plans/project-bot-plan.md)。
+当前基线为 PB04。修改前同时阅读[功能说明](FEATURES.md)，核对本次涉及的源码入口。此处记录实际结构与决策，任务排期见[实施计划](../../../docs/plans/project-bot-plan.md)。
 
 ## 当前调用链
 
@@ -52,3 +52,13 @@ prepare-workbench.mjs 将 skills/project-agent/SKILL.md 编入项目提示。bot
 lifecycle.ts 通过工作台装配的 headless:start 创建普通 Bot，沿用宿主准入与原生会话索引。project-bot-lifecycle-v1.json 保存项目内管理信息，运行状态来自宿主。停止只针对匹配的活动 job，等待确认期间显示处理中。命名 Agent 复用 NamedBotTaskService 的任务记录、代次和取消信号。调序调整各自列表中的后续选择顺序，不抢占已运行的工作。关闭保留会话、结果和工作树。普通队列权限、终端视图和记忆接口不变。
 
 PB03 验证通过 12 个文件的 162 项测试，包括真实控制路由、模拟 Codex 工作台进程、重启恢复及关闭后的发送拦截。typecheck、check 与差异检查通过。Windows 试用包验证了 32 个前端资源、随包 CLI 与工作台一致性、Node 握手、PTY 清单、服务启动和项目读取。未做完整 WebView2 界面联调。
+
+## PB04 回执关联与幂等
+
+原有任务记录已保存代次、会话和结果，但重复投递同一计划缺少可核对的请求标识，宿主中断后的任务也无法区分是否确认。NamedBotTaskService 只补充持久化字段 dispatchId、dispatchHash、replaces 与 unconfirmed；任务摘要、运行结果和项目任务行共享原有记录，不新增状态库。控制路由对计划层或单任务请求校验 requestId，按规范化任务字段计算摘要。相同标识与相同计划只准入一次，重复请求返回已有回执并标记 replayed；相同标识对应不同计划时返回冲突。既有任务名冲突检查保留。
+
+派发意图先持久化再启动执行器。并发到达的相同请求只启动一份；部分启动失败时保留已启动回执，重试只启动尚未接纳的任务。持久化失败会撤销本次登记，快照在串行写入队列内生成，后续写入不会让已撤销登记重新落盘。重启时遗留的运行记录转为失败并标记 unconfirmed；只有对账确认后才清除该标记，查询仍显示未确认项，后续重试不会自动重发已接纳任务。
+
+bot-cli.ts 的计划命令默认生成 requestId，传输失败时用同一标识重试一次；显式 --request-id 可用于跨进程重试。单任务 task-start 也接受 requestId，task-team 不再等待回执中已终态的任务。project-bot-service.ts 的任务行补充 unconfirmed、dispatchId、replaces、代次、模型和错误摘要。普通命名任务权限、工作树归属、项目隔离和授权边界不变。
+
+PB04 验证通过 21 个文件的 223 项测试，覆盖并发重复、同标识异计划冲突、持久化失败、回执丢失重试、中断重启与恢复对账、部分失败重试及未确认项可见。typecheck、check 与差异检查通过；产物与随包验证在 Windows 交付步骤完成。未连接真实云端执行器。

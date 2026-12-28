@@ -130,7 +130,7 @@ describe('AIO Bot CLI', () => {
       expect(calls).toEqual([
         { url: '/v1/project-agents', method: 'GET' },
         { url: '/v1/project-agents/codex/models', method: 'GET' },
-        { url: '/v1/project-task-plans', method: 'POST', body: { tasks: [task] } },
+        { url: '/v1/project-task-plans', method: 'POST', body: { tasks: [task], requestId: expect.any(String) } },
         { url: '/v1/project-tasks', method: 'GET' },
         { url: '/v1/project-tasks/inspect', method: 'GET' },
         { url: '/v1/project-tasks/inspect?generation=1&waitMs=0', method: 'GET' },
@@ -153,7 +153,7 @@ describe('AIO Bot CLI', () => {
       expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--json'], env, Readable.from([JSON.stringify({ tasks: [task] })]))))
         .toEqual(started)
       expect(calls).toEqual([
-        { url: '/v1/task-plans', method: 'POST', body: { tasks: [task] } },
+        { url: '/v1/task-plans', method: 'POST', body: { tasks: [task], requestId: expect.any(String) } },
       ])
     })
   })
@@ -167,7 +167,7 @@ describe('AIO Bot CLI', () => {
       const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' }
       expect(JSON.parse(await runBotCli(['task-plan', '--stdin', '--json'], env, Readable.from([JSON.stringify({ tasks })]))))
         .toEqual(failed)
-      expect(calls).toEqual([{ url: '/v1/task-plans', method: 'POST', body: { tasks } }])
+      expect(calls).toEqual([{ url: '/v1/task-plans', method: 'POST', body: { tasks, requestId: expect.any(String) } }])
     })
   })
 
@@ -202,6 +202,51 @@ describe('AIO Bot CLI', () => {
       expect(calls[1]?.url).toBe('/v1/tasks/settings-fix?generation=1&waitMs=0')
       expect(calls[2]).toMatchObject({ url: '/v1/tasks/settings-fix/input', body: { prompt: 'Add tests' } })
       expect(calls[3]?.url).toBe('/v1/tasks/settings-fix?generation=2&waitMs=0')
+    })
+  })
+
+  it('reuses a dispatch request ID on plan transport failure and honors an explicit ID', async () => {
+    const calls: unknown[] = []
+    const tasks = [{ task: 'inspect', agent: 'pi', prompt: 'Inspect' }]
+    await withEventServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => { body += chunk })
+      req.on('end', () => {
+        calls.push(JSON.parse(body))
+        if (calls.length === 1) return req.socket.destroy()
+        res.end(JSON.stringify({
+          id: 'fixed-plan', status: 'started',
+          tasks: [{ task: 'inspect', agent: 'pi', generation: 1, status: 'running' }],
+        }))
+      })
+    }, async (baseUrl) => {
+      const env = { AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'test' }
+      await runBotCli(['task-plan', '--stdin', '--request-id', 'fixed-plan', '--json'], env,
+        Readable.from([JSON.stringify({ tasks })]))
+      expect(calls).toEqual([
+        { tasks, requestId: 'fixed-plan' }, { tasks, requestId: 'fixed-plan' },
+      ])
+      await expect(runBotCli(['task-plan', '--stdin', '--request-id', 'bad id', '--json'], env,
+        Readable.from([JSON.stringify({ tasks })]))).rejects.toThrow(/request-id/)
+      expect(calls).toHaveLength(2)
+    })
+    expect(() => parseBotCliArgs(['task-plan', '--stdin', '--request-id'])).toThrow(/request-id/)
+  })
+
+  it('accepts and validates a dispatch request ID when starting a single named task', async () => {
+    await withJsonSequence([
+      { task: 'fixed', status: 'running', generation: 1 },
+      { task: 'fixed', status: 'idle', generation: 1, lastResult: 'done' },
+    ], async (baseUrl, calls) => {
+      const bot = createBotClient({ AIO_BOT_API_URL: baseUrl, AIO_BOT_CAPABILITY: 'fixture' })
+      await expect(bot.startTask({ task: 'fixed', agent: 'codex', prompt: 'work', requestId: 'bad id' }))
+        .rejects.toThrow(/request-id/)
+      await expect(bot.startTask({ task: 'fixed', agent: 'codex', prompt: 'work', requestId: 'start-1' }))
+        .resolves.toMatchObject({ task: 'fixed', status: 'idle', lastResult: 'done' })
+      expect(calls).toEqual([
+        { url: '/v1/tasks', method: 'POST', body: { task: 'fixed', agent: 'codex', prompt: 'work', requestId: 'start-1' } },
+        { url: '/v1/tasks/fixed?generation=1&waitMs=0', method: 'GET' },
+      ])
     })
   })
 

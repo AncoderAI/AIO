@@ -252,9 +252,14 @@ export async function readProjectBot(
   const runs = jobs.reverse().map(({ id, cwd, pluginId, role, status }) => ({
     id: `job:${id}`, kind: 'job', cwd: cwd.slice(0, 512), agent: pluginId, role, status,
   }))
-  const taskRows = tasks.map(({ ownerId, task, cwd, agent, status, updatedAt }) => ({
+  const taskRows = tasks.map(({ ownerId, task, cwd, agent, status, updatedAt, model, generation, error, unconfirmed, dispatchId, replaces }) => ({
     id: `task:${createHash('sha256').update(ownerId).update('\0').update(task).digest('hex')}`,
-    kind: 'task', task, cwd: cwd.slice(0, 512), agent, status, updatedAt,
+    kind: 'task', task, cwd: cwd.slice(0, 512), agent, status, updatedAt, generation,
+    ...(model ? { model } : {}),
+    ...(error ? { error: error.slice(0, 400) } : {}),
+    ...(unconfirmed ? { unconfirmed: true } : {}),
+    ...(dispatchId ? { dispatchId } : {}),
+    ...(replaces ? { replaces } : {}),
   })).reverse()
   if (command === 'project-status') {
     const sessions = await context.listSessions(scope)

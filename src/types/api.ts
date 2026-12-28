@@ -1053,6 +1053,9 @@ export interface BotRecoveryResult {
   error?: string
   canContinue: boolean
   updatedAt: string
+  dispatchId?: string
+  replaces?: string
+  unconfirmed?: true
 }
 
 export interface FeishuState {

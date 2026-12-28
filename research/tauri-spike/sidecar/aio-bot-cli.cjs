@@ -2,13 +2,8 @@ var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
-var __esm = (fn, res, err) => function __init() {
-  if (err) throw err[0];
-  try {
-    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
-  } catch (e) {
-    throw err = [e], e;
-  }
+var __esm = (fn, res) => function __init() {
+  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
 };
 var __export = (target, all) => {
   for (var name in all)
@@ -24,16 +19,16 @@ var __copyProps = (to, from, except, desc) => {
 };
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
-// ../../electron/main/validation.ts
+// electron/main/validation.ts
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 var init_validation = __esm({
-  "../../electron/main/validation.ts"() {
+  "electron/main/validation.ts"() {
   }
 });
 
-// cli-plugins/claude/command.ts
+// research/tauri-spike/cli-plugins/claude/command.ts
 function schemaPrefix(input) {
   let depth = 0;
   if (input.startsWith("{")) {
@@ -98,22 +93,22 @@ function claudeFeatures(operation) {
   return features;
 }
 var init_command = __esm({
-  "cli-plugins/claude/command.ts"() {
+  "research/tauri-spike/cli-plugins/claude/command.ts"() {
   }
 });
 
-// cli-plugins/diagnostic-tail.ts
+// research/tauri-spike/cli-plugins/diagnostic-tail.ts
 function appendDiagnosticTail(previous, chunk, limit) {
   const tail = chunk.subarray(Math.max(0, chunk.length - limit));
   const remaining = limit - tail.length;
   return Buffer.concat([previous.subarray(Math.max(0, previous.length - remaining)), tail]);
 }
 var init_diagnostic_tail = __esm({
-  "cli-plugins/diagnostic-tail.ts"() {
+  "research/tauri-spike/cli-plugins/diagnostic-tail.ts"() {
   }
 });
 
-// ../../electron/main/lib/async.ts
+// electron/main/lib/async.ts
 function createAdmissionQueue(options) {
   if (!Number.isInteger(options.maxConcurrent) || options.maxConcurrent < 1) throw new RangeError("maxConcurrent must be a positive integer");
   if (!Number.isInteger(options.maxPending) || options.maxPending < 0) throw new RangeError("maxPending must be a non-negative integer");
@@ -178,11 +173,11 @@ function createAdmissionQueue(options) {
   };
 }
 var init_async = __esm({
-  "../../electron/main/lib/async.ts"() {
+  "electron/main/lib/async.ts"() {
   }
 });
 
-// ../../electron/main/process-utils.ts
+// electron/main/process-utils.ts
 function safeChildEnvironment(extra = {}, options = {}) {
   const env = { ...process.env, ...extra };
   for (const key of [
@@ -201,7 +196,7 @@ function safeChildEnvironment(extra = {}, options = {}) {
 }
 var PROCESS_CONCURRENCY_LIMIT, PROCESS_QUEUE_LIMIT, PROCESS_INPUT_LIMIT, processAdmission;
 var init_process_utils = __esm({
-  "../../electron/main/process-utils.ts"() {
+  "electron/main/process-utils.ts"() {
     init_async();
     PROCESS_CONCURRENCY_LIMIT = 8;
     PROCESS_QUEUE_LIMIT = 64;
@@ -215,7 +210,7 @@ var init_process_utils = __esm({
   }
 });
 
-// ../../src/lib/coding-activities.ts
+// src/lib/coding-activities.ts
 function fileToolDetails(name, args) {
   if (!args || typeof args !== "object") return {};
   const input = args;
@@ -228,13 +223,13 @@ function fileToolDetails(name, args) {
 }
 var MAX_CODING_ACTIVITIES, MAX_CODING_ACTIVITY_CHARS;
 var init_coding_activities = __esm({
-  "../../src/lib/coding-activities.ts"() {
+  "src/lib/coding-activities.ts"() {
     MAX_CODING_ACTIVITIES = 200;
     MAX_CODING_ACTIVITY_CHARS = 32 * 1024;
   }
 });
 
-// ../../src/lib/terminal-context.ts
+// src/lib/terminal-context.ts
 function splitTerminalContextBlock(text) {
   const currentBegin = text.indexOf(TERMINAL_CONTEXT_BEGIN);
   const legacyBegin = text.indexOf(LEGACY_TERMINAL_CONTEXT_BEGIN);
@@ -252,7 +247,7 @@ function splitTerminalContextBlock(text) {
 }
 var TERMINAL_CONTEXT_BEGIN, TERMINAL_CONTEXT_END, LEGACY_TERMINAL_CONTEXT_BEGIN, LEGACY_TERMINAL_CONTEXT_END, TERMINAL_CONTEXT_MAX_CHARS, TERMINAL_SELECTION_MAX_CHARS;
 var init_terminal_context = __esm({
-  "../../src/lib/terminal-context.ts"() {
+  "src/lib/terminal-context.ts"() {
     TERMINAL_CONTEXT_BEGIN = "===== BEGIN TERMINAL SELECTION CONTEXT =====";
     TERMINAL_CONTEXT_END = "===== END TERMINAL SELECTION CONTEXT =====";
     LEGACY_TERMINAL_CONTEXT_BEGIN = "===== BEGIN ACTIVE TERMINAL CONTEXT =====";
@@ -262,7 +257,7 @@ var init_terminal_context = __esm({
   }
 });
 
-// ../../src/lib/coding-task-summary.ts
+// src/lib/coding-task-summary.ts
 function summarizeCodingTask(value) {
   const characters = [];
   let pendingSpace = false;
@@ -292,13 +287,13 @@ function summarizeCodingTask(value) {
 }
 var CODING_TASK_SUMMARY_MAX_CHARS;
 var init_coding_task_summary = __esm({
-  "../../src/lib/coding-task-summary.ts"() {
+  "src/lib/coding-task-summary.ts"() {
     init_terminal_context();
     CODING_TASK_SUMMARY_MAX_CHARS = 140;
   }
 });
 
-// cli-plugins/claude/coding.ts
+// research/tauri-spike/cli-plugins/claude/coding.ts
 var coding_exports = {};
 __export(coding_exports, {
   createClaudeRunner: () => createClaudeRunner,
@@ -568,7 +563,7 @@ async function runClaudeCommand(turn, command, decorate) {
 }
 var import_node_child_process, import_node_crypto, import_promises, import_node_os2, import_node_path2, import_node_string_decoder, MAX_PROMPT_BYTES, MAX_STDOUT_BYTES, MAX_STDERR_BYTES, MAX_LINE_BYTES, MAX_CONNECTIONS, IDLE_TTL_MS, NATIVE_ID_PATTERN, ClaudeText, ClaudeConnection;
 var init_coding = __esm({
-  "cli-plugins/claude/coding.ts"() {
+  "research/tauri-spike/cli-plugins/claude/coding.ts"() {
     init_command();
     import_node_child_process = require("node:child_process");
     import_node_crypto = require("node:crypto");
@@ -592,7 +587,6 @@ var init_coding = __esm({
       constructor(emit) {
         this.emit = emit;
       }
-      emit;
       segments = [];
       seen = /* @__PURE__ */ new Set();
       streaming = "";
@@ -664,11 +658,6 @@ var init_coding = __esm({
           this.fail(new Error("Claude Code exited (" + String(code ?? signal ?? "unknown") + "): " + (boundedError(this.stderrTail.toString("utf8")) || "no diagnostic output")));
         });
       }
-      executable;
-      cwd;
-      model;
-      child;
-      settingsFile;
       decoder = new import_node_string_decoder.StringDecoder("utf8");
       pendingText = "";
       stderrTail = Buffer.alloc(0);
@@ -961,7 +950,7 @@ var init_coding = __esm({
   }
 });
 
-// system-proxy.ts
+// research/tauri-spike/system-proxy.ts
 function isSet(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -1017,14 +1006,14 @@ function systemProxyEnvironment(options = {}) {
 }
 var import_node_child_process2, REGISTRY_KEY, PROXY_ENV_KEYS;
 var init_system_proxy = __esm({
-  "system-proxy.ts"() {
+  "research/tauri-spike/system-proxy.ts"() {
     import_node_child_process2 = require("node:child_process");
     REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
     PROXY_ENV_KEYS = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
   }
 });
 
-// cli-plugins/codex/coding.ts
+// research/tauri-spike/cli-plugins/codex/coding.ts
 var coding_exports2 = {};
 __export(coding_exports2, {
   CodexAdapterError: () => CodexAdapterError,
@@ -1331,7 +1320,7 @@ async function killWindowsTree(pid) {
 }
 var import_node_child_process3, import_promises2, import_node_path4, import_node_string_decoder2, CodexAdapterError, CodexRequestRejected, MAX_PROMPT_BYTES2, MAX_FRAME_BYTES, MAX_STDERR_BYTES2, STARTUP_TIMEOUT_MS, REQUEST_TIMEOUT_MS, HOT_RUNTIME_IDLE_MS, MAX_HOT_RUNTIMES, CodexRpcClient;
 var init_coding2 = __esm({
-  "cli-plugins/codex/coding.ts"() {
+  "research/tauri-spike/cli-plugins/codex/coding.ts"() {
     import_node_child_process3 = require("node:child_process");
     import_promises2 = require("node:fs/promises");
     import_node_path4 = require("node:path");
@@ -1346,7 +1335,6 @@ var init_coding2 = __esm({
         this.code = code;
         this.name = "CodexAdapterError";
       }
-      code;
     };
     CodexRequestRejected = class extends CodexAdapterError {
     };
@@ -1373,7 +1361,6 @@ var init_coding2 = __esm({
           }
         });
       }
-      child;
       nextId = 1;
       pending = /* @__PURE__ */ new Map();
       decoder = new import_node_string_decoder2.StringDecoder("utf8");
@@ -1904,7 +1891,7 @@ var init_coding2 = __esm({
   }
 });
 
-// bot-cli.ts
+// research/tauri-spike/bot-cli.ts
 var bot_cli_exports = {};
 __export(bot_cli_exports, {
   createBotClient: () => createBotClient,
@@ -1916,15 +1903,15 @@ __export(bot_cli_exports, {
 module.exports = __toCommonJS(bot_cli_exports);
 var import_node_crypto3 = require("node:crypto");
 
-// named-bot-tasks.ts
+// research/tauri-spike/named-bot-tasks.ts
 init_validation();
 
-// cli-plugins/claude/adapter.ts
+// research/tauri-spike/cli-plugins/claude/adapter.ts
 init_command();
 var import_node_crypto2 = require("node:crypto");
 var import_node_path3 = require("node:path");
 
-// cli-plugins/adapter.ts
+// research/tauri-spike/cli-plugins/adapter.ts
 var import_node_os = require("node:os");
 var import_node_path = require("node:path");
 function bracketedSubmission(text, bracketedPasteMode) {
@@ -1957,7 +1944,7 @@ function codingCliExecutableCandidates(name, env, platform) {
   return executableSearchDirectories(env, platform).map((directory) => paths.join(directory, name));
 }
 
-// cli-plugins/resource-limits.ts
+// research/tauri-spike/cli-plugins/resource-limits.ts
 var DEFAULT_LIMITS = {
   claudeMaxTurnOutputMiB: 256,
   claudeMaxConnections: 4,
@@ -1969,7 +1956,7 @@ function codingCliResourceLimits() {
   return readLimits?.() ?? DEFAULT_LIMITS;
 }
 
-// cli-plugins/claude/adapter.ts
+// research/tauri-spike/cli-plugins/claude/adapter.ts
 var systemPromptArgs = (prompt) => ["--append-system-prompt", prompt];
 var claudeAdapter = {
   native: {
@@ -2044,7 +2031,7 @@ var claudeAdapter = {
   }
 };
 
-// cli-plugins/codex/adapter.ts
+// research/tauri-spike/cli-plugins/codex/adapter.ts
 var import_node_path5 = require("node:path");
 var withInteractiveConfig = (args) => ["--sandbox", "danger-full-access", "--ask-for-approval", "never", "-c", "disable_paste_burst=true", ...args];
 var systemPromptArgs2 = (prompt) => ["-c", `developer_instructions=${JSON.stringify(prompt)}`];
@@ -2114,7 +2101,7 @@ var codexAdapter = {
   ]
 };
 
-// cli-plugins/omp/adapter.ts
+// research/tauri-spike/cli-plugins/omp/adapter.ts
 var systemPromptArgs3 = (prompt) => [`--append-system-prompt=${prompt}`];
 var ompAdapter = {
   native: {
@@ -2156,7 +2143,7 @@ var ompAdapter = {
   }
 };
 
-// cli-plugins/pi/adapter.ts
+// research/tauri-spike/cli-plugins/pi/adapter.ts
 var import_node_child_process4 = require("node:child_process");
 var import_promises3 = require("node:fs/promises");
 var import_node_os3 = require("node:os");
@@ -2411,7 +2398,7 @@ async function runPi(turn, command, decorate) {
   });
 }
 
-// cli-plugins/adapters.ts
+// research/tauri-spike/cli-plugins/adapters.ts
 var ADAPTERS = /* @__PURE__ */ new Map([
   ["omp", ompAdapter],
   ["claude", claudeAdapter],
@@ -2428,21 +2415,21 @@ function codingCliAdapter(value) {
 }
 var nativeDispatchGuide = CODING_CLI_IDS.map((id) => codingCliAdapter(id).native.guide).join("\n");
 
-// named-bot-workspace.ts
+// research/tauri-spike/named-bot-workspace.ts
 init_process_utils();
 
-// named-bot-tasks.ts
+// research/tauri-spike/named-bot-tasks.ts
 function isContinuationId(value) {
   return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
 }
 var MAX_RESULT_BYTES = 1024 * 1024;
 var MAX_WAIT_MS = 24 * 60 * 6e4;
 
-// bot-cli.ts
+// research/tauri-spike/bot-cli.ts
 var import_promises4 = require("node:fs/promises");
 var import_node_http = require("node:http");
 
-// project-bot/commands.ts
+// research/tauri-spike/project-bot/commands.ts
 var PROJECT_BOT_COMMANDS = [
   "project-changes",
   "project-status",
@@ -2482,7 +2469,7 @@ function projectBotQuery(command, params) {
   return { id, before, ...since === null ? {} : { since: Number(since) }, offset: Number(offset ?? 0), limit: Number(limit ?? (command === "project-read" ? 8 : 12)) };
 }
 
-// bot-cli.ts
+// research/tauri-spike/bot-cli.ts
 var MAX_QUEUE_MANIFEST_BYTES = 8 * 1024 * 1024;
 var MAX_QUEUE_WAIT_MS = 24 * 60 * 60 * 1e3;
 var MAX_BODY_BYTES = 128 * 1024;
@@ -2507,14 +2494,14 @@ Usage:
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
   aio-bot project-agent-list [--json]
   aio-bot project-agent-models <omp|claude|codex|grok-build|pi> [--json]
-  aio-bot project-task-plan --stdin [--json]
+  aio-bot project-task-plan --stdin [--request-id <id>] [--json]
   aio-bot project-task-list [--json]
   aio-bot project-task-wait <task> [--timeout-ms <milliseconds>] [--json]
   aio-bot project-task-continue <task> <prompt>|--stdin [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
-  aio-bot task-plan --stdin [--json]
-  aio-bot task-team --stdin [--json]
+  aio-bot task-plan --stdin [--request-id <id>] [--json]
+  aio-bot task-team --stdin [--request-id <id>] [--json]
   aio-bot task-list [--json]
   aio-bot task-wait <task> [--timeout-ms <milliseconds>] [--json]
   aio-bot task-start <task> <omp|claude|codex|grok-build|pi> <prompt>|--stdin [--model <model-id>] [--timeout-ms <milliseconds>] [--json]
@@ -2697,8 +2684,14 @@ function parseBotCliArgs(argv) {
     return { command, args: { agent }, json };
   }
   if (command === "task-plan" || command === "task-team" || command === "project-task-plan") {
+    const index = values.indexOf("--request-id");
+    const requestId = values[index + 1];
+    if (index >= 0) {
+      if (!isContinuationId(requestId) || values.lastIndexOf("--request-id") !== index) fail("Invalid --request-id");
+      values.splice(index, 2);
+    }
     if (values.length !== 1 || values[0] !== "--stdin") fail(`${command} requires a JSON plan on --stdin`);
-    return { command, args: { stdin: true }, json };
+    return { command, args: { stdin: true, ...index >= 0 ? { requestId } : {} }, json };
   }
   if (command === "input-list") {
     if (values.length) fail("input-list accepts no arguments");
@@ -2875,7 +2868,19 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
   }
   if (parsed.command === "task-plan" || parsed.command === "task-team" || parsed.command === "project-task-plan") {
     const plansPath = parsed.command === "project-task-plan" ? "/v1/project-task-plans" : "/v1/task-plans";
-    const result = await request(baseUrl, token, plansPath, "POST", { tasks: parsed.args.tasks }, Math.max(timeoutMs, 3e4));
+    const requestId = typeof parsed.args.requestId === "string" ? parsed.args.requestId : (0, import_node_crypto3.randomUUID)();
+    const send = () => request(
+      baseUrl,
+      token,
+      plansPath,
+      "POST",
+      { tasks: parsed.args.tasks, requestId },
+      Math.max(timeoutMs, 3e4)
+    );
+    const result = await send().catch((error) => {
+      if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
+      return send();
+    });
     if (typeof result.id !== "string" || !TASK_NAME.test(result.id) || result.status !== "started" && result.status !== "failed") {
       fail("AIO Bot control returned an invalid dispatch result");
     }
@@ -2885,7 +2890,7 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
     for (const receipt of result.tasks) {
       if (typeof receipt?.task !== "string" || !TASK_NAME.test(receipt.task)) fail("Invalid team task name");
       try {
-        tasks.push(await waitForNamedTask(baseUrl, token, receipt.task, receipt));
+        tasks.push(receipt.status === "idle" || receipt.status === "failed" ? receipt : await waitForNamedTask(baseUrl, token, receipt.task, receipt));
       } catch (error) {
         tasks.push({ ...receipt, status: "failed", error: error instanceof Error ? error.message : String(error) });
       }
@@ -2982,8 +2987,14 @@ function createBotClient(env = process.env) {
     async startTask(options) {
       taskPath(options.task);
       const { timeoutMs = 0, ...input } = options;
+      if (input.requestId !== void 0 && !isContinuationId(input.requestId)) fail("Invalid --request-id");
       namedTaskWaitTimeout(timeoutMs);
-      const admitted = await call("/v1/tasks", "POST", input, 3e4);
+      const send = () => call("/v1/tasks", "POST", input, 3e4);
+      const admitted = await send().catch((error) => {
+        if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
+        return send();
+      });
+      if (admitted.task === options.task && admitted.replayed === true && Number.isSafeInteger(admitted.generation) && Number(admitted.generation) > 0 && (admitted.status === "idle" || admitted.status === "failed")) return admitted;
       return waitForNamedTask(baseUrl, token, options.task, admitted, timeoutMs);
     },
     async continueTask(taskOrOptions, prompt) {

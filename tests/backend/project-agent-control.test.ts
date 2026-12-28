@@ -115,7 +115,10 @@ async function fixture() {
   const beta = await control.prepare(workspaces[1].cwd, 'beta', projectBotConversationId('beta'),
     undefined, undefined, { projectBot: true })
   const ordinary = await control.prepare(workspaces[0].cwd, 'alpha', 'ordinary-alpha')
-  return { alpha, beta, ordinary, listModels, native, runs, workspaces, manageProjectBot }
+  return {
+    alpha, beta, ordinary, listModels, native, runs, workspaces, manageProjectBot, tasks,
+    statePath: join(root, 'named-tasks.json'), root,
+  }
 }
 
 describe('Project Bot Agent control', () => {
@@ -135,6 +138,115 @@ describe('Project Bot Agent control', () => {
       cwd: workspaces[0].cwd, projectId: 'alpha', ownerId: expect.stringMatching(/^project:/),
     }, create, expect.any(AbortSignal))
     expect(runs).toHaveLength(0)
+  })
+
+  it('deduplicates concurrent and repeated project task plans and rejects request ID reuse', async () => {
+    const { alpha, runs, tasks } = await fixture()
+    const requestId = 'project-plan-pb04'
+    const tasksInPlan = [
+      { task: 'inspect', agent: 'codex', prompt: `secret ${randomUUID()}` },
+      { task: 'verify', agent: 'codex', prompt: `secret ${randomUUID()}` },
+    ]
+    const send = (body: unknown) => request(alpha.env, '/v1/project-task-plans', {
+      method: 'POST', body: JSON.stringify(body),
+    })
+    const [first, second] = await Promise.all([
+      send({ tasks: tasksInPlan, requestId }),
+      send({ tasks: tasksInPlan, requestId }),
+    ])
+    expect([first.status, second.status]).toEqual([202, 202])
+    const bodies = await Promise.all([first.json(), second.json()]) as Record<string, unknown>[]
+    for (const body of bodies) {
+      expect(body).toMatchObject({
+        id: requestId, status: 'started',
+        tasks: [
+          { task: 'inspect', dispatchId: requestId },
+          { task: 'verify', dispatchId: requestId },
+        ],
+      })
+    }
+    expect(bodies.filter(({ replayed }) => replayed === true)).toHaveLength(1)
+    await tasks.waitForProject('alpha')
+    expect(runs).toHaveLength(2)
+
+    const repeated = await send({ tasks: tasksInPlan, requestId })
+    expect(repeated.status).toBe(202)
+    expect(await repeated.json()).toMatchObject({
+      id: requestId, status: 'started', replayed: true,
+      tasks: [
+        { task: 'inspect', dispatchId: requestId, status: 'idle' },
+        { task: 'verify', dispatchId: requestId, status: 'idle' },
+      ],
+    })
+    expect(runs).toHaveLength(2)
+
+    const changed = await send({ tasks: [{ task: 'inspect', agent: 'codex', prompt: 'different work' }], requestId })
+    expect(changed.status).toBe(409)
+    expect(await changed.json()).toMatchObject({ error: expect.stringMatching(/request ID/i) })
+    expect(runs).toHaveLength(2)
+  })
+
+  it('retries only unstarted rows after a partial project plan failure', async () => {
+    const { alpha, runs, tasks } = await fixture()
+    const requestId = 'project-partial-pb04'
+    const plan = { requestId, tasks: [
+      { task: 'inspect', agent: 'codex', prompt: `secret ${randomUUID()}` },
+      { task: 'verify', agent: 'codex', prompt: `secret ${randomUUID()}` },
+    ] }
+    const start = tasks.start.bind(tasks)
+    let attempts = 0
+    const spy = vi.spyOn(tasks, 'start').mockImplementation(async (...args) => {
+      attempts += 1
+      if (attempts === 2) throw new Error('Persistence failed mid-plan')
+      return start(...args)
+    })
+    const send = () => request(alpha.env, '/v1/project-task-plans', {
+      method: 'POST', body: JSON.stringify(plan),
+    })
+    const failed = await send()
+    expect(failed.status).toBe(202)
+    expect(await failed.json()).toMatchObject({
+      id: requestId, status: 'failed', tasks: [{ task: 'inspect', dispatchId: requestId }],
+      error: 'Persistence failed mid-plan',
+    })
+    expect(await tasks.projectTasks(async () => true)).toHaveLength(1)
+    const retried = await send()
+    expect(retried.status).toBe(202)
+    expect(await retried.json()).toMatchObject({
+      id: requestId, status: 'started', replayed: true,
+      tasks: [
+        { task: 'inspect', dispatchId: requestId },
+        { task: 'verify', dispatchId: requestId },
+      ],
+    })
+    await tasks.waitForProject('alpha')
+    expect(runs.map(({ prompt }) => prompt)).toEqual(plan.tasks.map(({ prompt }) => prompt))
+    expect(spy).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not start or record a project task plan when persistence fails', async () => {
+    const { alpha, runs, tasks } = await fixture()
+    const requestId = 'project-persist-pb04'
+    const plan = { requestId, tasks: [{ task: 'inspect', agent: 'codex', prompt: `secret ${randomUUID()}` }] }
+    const persist = vi.spyOn(tasks as unknown as { persist(): Promise<void> }, 'persist')
+    persist.mockRejectedValueOnce(new Error('disk full'))
+    const send = () => request(alpha.env, '/v1/project-task-plans', {
+      method: 'POST', body: JSON.stringify(plan),
+    })
+    const failed = await send()
+    expect(failed.status).toBe(202)
+    expect(await failed.json()).toMatchObject({
+      id: requestId, status: 'failed', tasks: [], error: 'disk full',
+    })
+    expect(runs).toHaveLength(0)
+    expect(await tasks.projectTasks(async () => true)).toEqual([])
+    const retried = await send()
+    expect(retried.status).toBe(202)
+    expect(await retried.json()).toMatchObject({
+      id: requestId, status: 'started', tasks: [{ task: 'inspect', dispatchId: requestId }],
+    })
+    await tasks.waitForProject('alpha')
+    expect(runs).toHaveLength(1)
   })
 
   it('manages only the current project task generation through the CLI without starting another turn', async () => {

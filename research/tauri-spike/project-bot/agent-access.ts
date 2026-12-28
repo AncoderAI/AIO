@@ -1,4 +1,5 @@
 import { botConversationOwnerId } from '../bot-conversation'
+import { isContinuationId } from '../named-bot-tasks'
 
 export function projectTaskOwner(projectId: string, cwd: string, coordinator: string) {
   return 'project:' + botConversationOwnerId(projectId, cwd, coordinator)
@@ -29,7 +30,10 @@ function requireFields(input: unknown, fields: string[]) {
 
 export function validateProjectTaskBody(input: Record<string, unknown>, operation: 'plan' | 'input') {
   if (operation === 'input') return requireFields(input, ['prompt', 'requestId'])
-  requireFields(input, ['tasks'])
+  requireFields(input, ['tasks', 'requestId'])
+  if (input.requestId !== undefined && !isContinuationId(input.requestId)) {
+    throw new TypeError('Invalid dispatch request ID')
+  }
   if (Array.isArray(input.tasks)) {
     for (const task of input.tasks) requireFields(task, ['task', 'agent', 'model', 'prompt', 'reason', 'replaces'])
   }

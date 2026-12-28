@@ -166,6 +166,34 @@ describe('Project Bot scope', () => {
     else expect(result).toMatchObject({ rows: [{ status: 'released' }, { status: 'failed', dirty: true, changeCount: 3 }] })
   })
 
+  it('shows unconfirmed task recovery, dispatch correlation and errors on the board and detail views', async () => {
+    const { deps, cwd, project } = await fixture()
+    const task = {
+      ownerId: 'owner', task: 'recovering', agent: 'codex' as const, cwd, projectId: project.id,
+      status: 'failed' as const, generation: 1, createdAt: '2026-12-27T00:00:00Z', updatedAt: '2026-12-27T00:00:00Z',
+      model: 'gpt-project', dispatchId: 'dispatch-1', replaces: 'initial', unconfirmed: true as const,
+      error: 'AIO stopped while this task was running',
+    }
+    const depsWithTasks = {
+      ...deps, namedTasks: { projectTasks: async () => [task] },
+    } satisfies Dependencies
+    const scope = { cwd, projectId: project.id }
+    const board = await readProjectBot(depsWithTasks, scope, 'project-board',
+      projectBotQuery('project-board', new URLSearchParams())) as { rows: Record<string, unknown>[] }
+    const row = board.rows.find(({ task: name }) => name === 'recovering')
+    expect(row).toMatchObject({
+      id: expect.stringMatching(/^task:/), kind: 'task', task: 'recovering', status: 'failed', generation: 1,
+      model: 'gpt-project', dispatchId: 'dispatch-1', replaces: 'initial', unconfirmed: true,
+      error: 'AIO stopped while this task was running',
+    })
+    const detail = await readProjectBot(depsWithTasks, scope, 'project-read',
+      projectBotQuery('project-read', new URLSearchParams({ id: String(row?.id) })))
+    expect(detail).toMatchObject({
+      kind: 'task', task: 'recovering', dispatchId: 'dispatch-1', replaces: 'initial', unconfirmed: true,
+      error: 'AIO stopped while this task was running',
+    })
+  })
+
   it('limits discarded history to the exact owner job, provider, token and missing directory', async () => {
     const { tree, jobs, deps, query } = await fixture()
     const job = { ...tree, pluginId: 'codex' as const, resume: 'mine', status: 'completed' as const }

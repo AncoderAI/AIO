@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -581,6 +581,107 @@ describe('named Bot task continuation', () => {
     await vi.waitFor(async () => expect(await tasks.get('owner', 'shared')).toMatchObject({
       status: 'failed', error: 'The Agent returned a different continuation point for this named Bot task',
     }))
+  })
+
+  it('keeps an interrupted dispatch visible and unconfirmed across restart without resending it', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'aio-bot-dispatch-restart-'))
+    directories.push(directory)
+    const statePath = join(directory, 'state.json')
+    const { dev, ino, birthtimeMs } = await lstat(directory, { bigint: true })
+    const identity = {
+      version: 1 as const, kind: 'directory' as const, realPath: directory,
+      device: String(dev), inode: String(ino), birthtimeMs: Number(birthtimeMs),
+    }
+    const resolveWorkspace: NamedBotWorkspaceResolver = async () => identity
+    const firstRun = vi.fn(async (turn: NamedBotTaskRun) => {
+      if (turn.prompt === 'initial') {
+        turn.onResume('native-previous')
+        return { resume: 'native-previous', text: 'ready' }
+      }
+      turn.onResume('native-dispatch-crash')
+      return new Promise<{ resume: string; text: string }>((_resolve, reject) => {
+        turn.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    })
+    const first = namedTasks(statePath, {
+      omp: firstRun, claude: firstRun, codex: firstRun, pi: firstRun, 'grok-build': firstRun,
+    }, resolveWorkspace)
+    const catalog = {
+      listAgents: async () => [{ id: 'codex' as const, label: 'Codex', ready: true, defaultModel: 'gpt-project' }],
+      listModels: async () => [{ id: 'gpt-project', label: 'Project fixture' }],
+    }
+    const firstControl = new BotControlService(undefined, {
+      directory: '', createWorkspace: vi.fn(), namedTasks: first, catalog,
+    })
+    controls.push(firstControl)
+    const firstBot = await firstControl.prepare(directory, 'project', 'owner')
+    expect((await request(firstBot.env, '/v1/tasks', {
+      method: 'POST', body: JSON.stringify({ task: 'previous', agent: 'codex', prompt: 'initial' }),
+    })).status).toBe(202)
+    await first.wait('owner', 'previous', 1, 5000)
+    const planBody = {
+      requestId: 'dispatch-restart',
+      tasks: [{ task: 'recovering', agent: 'codex', prompt: 'work', replaces: 'previous' }],
+    }
+    const started = await request(firstBot.env, '/v1/task-plans', {
+      method: 'POST', body: JSON.stringify(planBody),
+    })
+    expect(started.status).toBe(202)
+    expect(await started.json()).toMatchObject({
+      id: 'dispatch-restart', status: 'started',
+      tasks: [{ task: 'recovering', status: 'running', dispatchId: 'dispatch-restart', replaces: 'previous' }],
+    })
+    await vi.waitFor(async () => {
+      expect(await readFile(statePath, 'utf8')).toContain('"resume": "native-dispatch-crash"')
+    })
+    const snapshot = await readFile(statePath, 'utf8')
+    await firstControl.stop()
+    controls.splice(controls.indexOf(firstControl), 1)
+    await first.close()
+    await writeFile(statePath, snapshot)
+
+    const secondRun = vi.fn(async (turn: NamedBotTaskRun) => ({ resume: turn.resume ?? 'native', text: 'resent' }))
+    const reconcile = vi.fn(async () => ({}))
+    const restored = new NamedBotTaskService(statePath, {
+      omp: secondRun, claude: secondRun, codex: secondRun, pi: secondRun, 'grok-build': secondRun,
+    }, resolveWorkspace, { reconcile })
+    taskServices.push(restored)
+    const prior = await restored.findDispatch('owner', 'dispatch-restart')
+    expect(prior?.hash).toMatch(/^[a-f0-9]{64}$/)
+    expect(prior?.tasks).toMatchObject([{
+      task: 'recovering', status: 'failed', generation: 1, dispatchId: 'dispatch-restart',
+      replaces: 'previous', unconfirmed: true, error: 'AIO stopped while this task was running',
+    }])
+    expect(await restored.list('owner')).toEqual(expect.arrayContaining([expect.objectContaining({
+      task: 'recovering', status: 'failed', unconfirmed: true, dispatchId: 'dispatch-restart',
+    })]))
+    expect(await restored.listResults('owner')).toEqual(expect.arrayContaining([expect.objectContaining({
+      task: 'recovering', generation: 1, unconfirmed: true,
+      dispatchId: 'dispatch-restart', replaces: 'previous',
+    })]))
+
+    const restartedControl = new BotControlService(undefined, {
+      directory: '', createWorkspace: vi.fn(), namedTasks: restored, catalog,
+    })
+    controls.push(restartedControl)
+    const restoredBot = await restartedControl.prepare(directory, 'project', 'owner')
+    const replay = await request(restoredBot.env, '/v1/task-plans', {
+      method: 'POST', body: JSON.stringify(planBody),
+    })
+    expect(replay.status).toBe(202)
+    expect(await replay.json()).toMatchObject({
+      id: 'dispatch-restart', status: 'started', replayed: true,
+      tasks: [{
+        task: 'recovering', status: 'failed', dispatchId: 'dispatch-restart', replaces: 'previous', unconfirmed: true,
+      }],
+    })
+    expect(secondRun).not.toHaveBeenCalled()
+    await restored.recoverInterrupted()
+    expect(reconcile).toHaveBeenCalledOnce()
+    expect(secondRun).not.toHaveBeenCalled()
+    expect(await restored.get('owner', 'recovering')).toMatchObject({
+      status: 'failed', unconfirmed: true, dispatchId: 'dispatch-restart', replaces: 'previous',
+    })
   })
 
   it('does not reserve a continuation ID when its admission cannot be saved', async () => {

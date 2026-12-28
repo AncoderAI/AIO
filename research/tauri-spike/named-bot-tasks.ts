@@ -34,6 +34,12 @@ export interface NamedBotTaskSummary {
   error?: string
   closed?: true
   lastAction?: NamedBotTaskAction
+  /** Dispatch request that admitted this task. */
+  dispatchId?: string
+  /** Task name this task replaces in the same conversation. */
+  replaces?: string
+  /** The previous execution may have started before restart and is not reconciled yet. */
+  unconfirmed?: true
 }
 
 export interface NamedBotTaskAction {
@@ -46,6 +52,7 @@ export interface NamedBotTaskAction {
 
 interface StoredNamedBotTask extends NamedBotTaskSummary {
   ownerId: string
+  dispatchHash?: string
   resume?: string
   workspace?: NamedBotWorkspaceIdentity
   prompt?: string
@@ -107,6 +114,9 @@ export interface StartNamedBotTaskInput {
   agent: NamedBotTaskAgent
   prompt: string
   model?: string
+  dispatchId?: string
+  dispatchHash?: string
+  replaces?: string
   environment: Record<string, string>
   trustedEnvironment?: Record<string, string>
   onSettled?(): void | Promise<void>
@@ -221,6 +231,10 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
     || (value.projectId !== undefined && typeof value.projectId !== 'string')
     || (value.model !== undefined && typeof value.model !== 'string')
     || (value.resume !== undefined && typeof value.resume !== 'string')
+    || (value.dispatchId !== undefined && !isContinuationId(value.dispatchId))
+    || (value.dispatchHash !== undefined && (typeof value.dispatchHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.dispatchHash)))
+    || (value.replaces !== undefined && (typeof value.replaces !== 'string' || !TASK_PATTERN.test(value.replaces)))
+    || (value.unconfirmed !== undefined && value.unconfirmed !== true)
     || (value.status !== 'running' && value.status !== 'idle' && value.status !== 'failed')
     || typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))
     || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) return undefined
@@ -249,6 +263,8 @@ function parseTask(value: unknown, version: number): StoredNamedBotTask | undefi
   return {
     ownerId: value.ownerId, task: value.task, agent: value.agent, cwd: value.cwd,
     projectId: value.projectId, model: value.model, resume: value.resume,
+    dispatchId: value.dispatchId, dispatchHash: value.dispatchHash, replaces: value.replaces,
+    unconfirmed: value.status === 'running' || value.unconfirmed === true ? true : undefined,
     status: value.status === 'running' ? 'failed' : value.status,
     generation: typeof value.generation === 'number' && Number.isSafeInteger(value.generation) && value.generation >= 0 ? value.generation : 0,
     createdAt: value.createdAt, updatedAt: value.updatedAt,
@@ -303,8 +319,9 @@ function parseWorkspace(value: unknown): NamedBotWorkspaceIdentity | undefined {
 }
 
 function summary(task: StoredNamedBotTask): NamedBotTaskSummary {
-  const { ownerId: _ownerId, resume: _resume, workspace: _workspace, previous: _previous, receipts: _receipts, prompt: _prompt, round: _round,
-    interrupted: _interrupted, continuationBlocked: _blocked, startedAt: _startedAt, recoveryId: _recoveryId, phase: _phase, ...visible } = task
+  const { ownerId: _ownerId, dispatchHash: _dispatchHash, resume: _resume, workspace: _workspace, previous: _previous, receipts: _receipts,
+    prompt: _prompt, round: _round, interrupted: _interrupted, continuationBlocked: _blocked, startedAt: _startedAt, recoveryId: _recoveryId,
+    phase: _phase, ...visible } = task
   return { ...visible }
 }
 
@@ -338,13 +355,29 @@ export class NamedBotTaskService {
     await this.load()
     const results = this.state.tasks.filter((task) => task.ownerId === ownerId).flatMap((task) => {
       const entries = task.status === 'running' ? task.previous : [...task.previous, outcome(task)]
-      return entries.map((entry) => ({
-        id: JSON.stringify([ownerId, task.task, entry.generation]), task: task.task, agent: task.agent, model: task.model,
-        ...entry, canContinue: entry.generation === task.generation && Boolean(task.resume) && !task.continuationBlocked,
-      }))
+      return entries.map((entry) => {
+        const current = entry.generation === task.generation
+        return {
+          id: JSON.stringify([ownerId, task.task, entry.generation]), task: task.task, agent: task.agent, model: task.model,
+          ...entry,
+          ...(current && task.dispatchId ? { dispatchId: task.dispatchId } : {}),
+          ...(current && task.replaces ? { replaces: task.replaces } : {}),
+          ...(current && task.unconfirmed ? { unconfirmed: true as const } : {}),
+          canContinue: current && Boolean(task.resume) && !task.continuationBlocked,
+        }
+      })
     })
     await this.writes.catch(() => this.persist())
     return results.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id))
+  }
+
+  async findDispatch(ownerId: string, requestId: string): Promise<{ hash?: string; tasks: NamedBotTaskSummary[] } | undefined> {
+    await this.load()
+    if (!isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
+    const tasks = this.state.tasks.filter((task) => task.ownerId === ownerId && task.dispatchId === requestId)
+    if (!tasks.length) return
+    await this.writes
+    return { hash: tasks[0]?.dispatchHash, tasks: tasks.map(summary) }
   }
 
   recoverInterrupted(): Promise<void> {
@@ -376,6 +409,7 @@ export class NamedBotTaskService {
           }
           task.status = 'running'
           delete task.interrupted
+          delete task.unconfirmed
           delete task.error
           this.launch(task, task.prompt, {
             trustedEnvironment: capability.environment, onSettled: capability.release, onCapacityLease: capability.bindCapacity,
@@ -411,6 +445,7 @@ export class NamedBotTaskService {
         delete task.round
         delete task.error
         delete task.interrupted
+        delete task.unconfirmed
       } else {
         const error = receipt.error?.slice(0, 500) ?? (task.continuationBlocked && workspaceVerified
           ? 'AIO stopped while this task was running' : task.error)
@@ -563,11 +598,24 @@ export class NamedBotTaskService {
       throw new TypeError('Native query loops require task-continue on an existing session')
     }
     if (this.find(ownerId, input.task)) throw new NamedBotTaskConflict('A named Bot task with this name already exists')
+    if (input.dispatchId !== undefined && !isContinuationId(input.dispatchId)) throw new TypeError('Invalid dispatch request ID')
+    if (input.dispatchHash !== undefined && (typeof input.dispatchHash !== 'string' || !/^[a-f0-9]{64}$/.test(input.dispatchHash))) {
+      throw new TypeError('Invalid dispatch fingerprint')
+    }
+    if (input.replaces !== undefined) {
+      if (!TASK_PATTERN.test(input.replaces)) throw new TypeError('Invalid previous task name')
+      const prior = this.find(ownerId, input.replaces)
+      if (!prior) throw new TypeError(`Previous task ${input.replaces} was not found in this conversation`)
+      if (prior.status === 'running') throw new NamedBotTaskConflict(`Previous task ${input.replaces} is still running`)
+    }
     const workspace = await this.resolveWorkspace?.(cwd, projectId)
     if (this.find(ownerId, input.task)) throw new NamedBotTaskConflict('A named Bot task with this name already exists')
     const now = new Date().toISOString()
     const task: StoredNamedBotTask = {
       ownerId, task: input.task, agent: input.agent, cwd, projectId, model: input.model,
+      ...(input.dispatchId ? { dispatchId: input.dispatchId } : {}),
+      ...(input.dispatchHash ? { dispatchHash: input.dispatchHash } : {}),
+      ...(input.replaces ? { replaces: input.replaces } : {}),
       status: 'running', generation: 1, createdAt: now, updatedAt: now, workspace, previous: [], startedAt: now,
       prompt: input.prompt, recoveryId: randomUUID(), phase: 'dispatched',
     }
@@ -644,7 +692,9 @@ export class NamedBotTaskService {
     const previousError = task.error
     const previousGeneration = task.generation
     const previousResult = task.lastResult
-    const saved = { startedAt: task.startedAt, prompt: task.prompt, round: task.round, interrupted: task.interrupted, updatedAt: task.updatedAt, recoveryId: task.recoveryId, phase: task.phase, continuationBlocked: task.continuationBlocked }
+    const saved = { startedAt: task.startedAt, prompt: task.prompt, round: task.round, interrupted: task.interrupted,
+      unconfirmed: task.unconfirmed, updatedAt: task.updatedAt, recoveryId: task.recoveryId, phase: task.phase,
+      continuationBlocked: task.continuationBlocked }
     if (!resuming) delete task.round
     task.previous.push(outcome(task))
     task.status = 'running'
@@ -658,6 +708,7 @@ export class NamedBotTaskService {
     }
     task.prompt = prompt
     delete task.interrupted
+    delete task.unconfirmed
     delete task.continuationBlocked
     delete task.error
     delete task.lastResult
@@ -809,6 +860,7 @@ export class NamedBotTaskService {
     } finally {
       capacityLease?.release()
       this.active.delete(key)
+      delete task.unconfirmed
       if (!task.interrupted) {
         delete task.prompt
         delete task.round
@@ -879,8 +931,10 @@ export class NamedBotTaskService {
   }
 
   private async persist(): Promise<void> {
-    const text = `${JSON.stringify(this.state, null, 2)}\n`
     this.writes = this.writes.catch(() => undefined).then(async () => {
+      // Capture the snapshot when this queued write runs so a rolled-back
+      // admission cannot be resurrected by an older queued snapshot.
+      const text = `${JSON.stringify(this.state, null, 2)}\n`
       await mkdir(dirname(this.statePath), { recursive: true })
       const temporary = `${this.statePath}.${randomUUID()}.tmp`
       await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })

@@ -7,7 +7,8 @@ const tasks = ['inspect', 'review'].map((task) => ({ task, agent: 'pi', prompt: 
 const receipts = tasks.map(({ task, agent }, index) => ({ task, agent, generation: index + 2, status: 'running' }))
 const done = { ...receipts[0], status: 'idle', result: 'inspected' }
 
-async function team(results: Record<string, unknown>[], error?: string) {
+async function team(results: Record<string, unknown>[], error?: string,
+  admitted = receipts.slice(0, results.length)) {
   const calls: string[] = []
   let waiting = false
   const server = createServer(async (request, response) => {
@@ -18,7 +19,7 @@ async function team(results: Record<string, unknown>[], error?: string) {
       for await (const chunk of request) body += chunk
       calls.push(body)
       response.end(JSON.stringify({
-        id: 'plan-1', status: error ? 'failed' : 'started', error, tasks: receipts.slice(0, results.length),
+        id: 'plan-1', status: error ? 'failed' : 'started', error, tasks: admitted,
       }))
       return
     }
@@ -36,9 +37,11 @@ async function team(results: Record<string, unknown>[], error?: string) {
     const env = { AIO_BOT_API_URL: `http://127.0.0.1:${address.port}`, AIO_BOT_CAPABILITY: 'fixture' }
     const body = JSON.stringify({ tasks })
     const output = await runBotCli(['task-team', '--stdin', '--json'], env, Readable.from([body]))
-    expect(calls.slice(0, 2)).toEqual(['POST /v1/task-plans', body])
-    expect(calls.slice(2).sort()).toEqual(receipts.slice(0, results.length).map(({ task, generation }) =>
-      `GET /v1/tasks/${task}?generation=${generation}&waitMs=0`))
+    expect(calls[0]).toBe('POST /v1/task-plans')
+    expect(JSON.parse(calls[1]!)).toEqual({ tasks, requestId: expect.any(String) })
+    expect(calls.slice(2).sort()).toEqual(admitted
+      .filter(({ status }) => status !== 'idle' && status !== 'failed')
+      .map(({ task, generation }) => `GET /v1/tasks/${task}?generation=${generation}&waitMs=0`))
     return JSON.parse(output)
   } finally {
     server.close()
@@ -55,6 +58,11 @@ describe('task-team', () => {
     expect(await team([done], 'review unavailable')).toMatchObject({
       status: 'failed', error: 'review unavailable', tasks: [done],
     })
+  })
+
+  it('returns terminal replay receipts without waiting again', async () => {
+    const terminal = [done, { ...receipts[1], status: 'idle', result: 'reviewed' }]
+    expect(await team(terminal, undefined, terminal)).toMatchObject({ id: 'plan-1', status: 'completed', tasks: terminal })
   })
 
   it('preserves completed results and surfaces pending input', async () => {
