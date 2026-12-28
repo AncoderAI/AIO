@@ -3,7 +3,9 @@ name: project-release
 description: 在 AIO 仓库执行项目 Bot 阶段联调、Windows Tauri 验证和本地交付。仅供 AIO 开发使用，普通项目发布或查询进度时不触发。
 ---
 
-从仓库根目录读取 AGENTS.md、docs/plans/project-bot-plan.md、research/tauri-spike 下的 README.md、windows-packaging.md 和 project-bot 两份模块文档。核实当前授权分支、源码提交及未提交差异、版本、工具链、既有交付物和可回退版本。只检查时不发布。缺少前置能力时列出阻塞，继续可独立完成的检查。
+从仓库根目录读取 AGENTS.md、docs/plans/project-bot-plan.md、docs/tauri-spike 下的 README.md、windows-packaging.md 和 docs/project-bot 两份模块文档。缺少本地文档时查找本机 AIO 的 docs 归档。核实当前授权分支、源码提交及未提交差异、版本、工具链、既有交付物和可回退版本。只检查时不发布。缺少前置能力时列出阻塞，继续可独立完成的检查。
+
+从仓库根目录运行 `node .codex/skills/project-release/scripts/progress.mjs`，读取 JSON 的 completed、total 和 next。next 为空仍需验证远端已包含交付提交。对试用和正式交付目录分别运行 `node .codex/skills/project-release/scripts/verify-delivery.mjs "<清单路径>"`，校验 AIO x64 安装版与便携版的版本、标签和 SHA-256。脚本失败时停止对应步骤并报告错误。校验通过仅说明文件与清单一致，仍需下述解包与运行验证。
 
 按打包手册准备已校验的 Node 和 PTY。源码就绪后用 package-windows.ps1 -Trial 生成试用包，核对并直接交付至 D:\Github\Ancoder\AIO\release，立即通知用户。避免覆盖既有文件，必要时使用 -DeliveryTag。记录对应源码，后续修复影响产物时重建。
 
