@@ -1,5 +1,8 @@
 node_modules
 /docs/
+/research/tauri-spike/mobile-inspections/**/*.md
+/research/tauri-spike/orca-inspections/**/*.md
+/research/tauri-spike/project-bot/*.md
 /out/
 /dist/
 /release/

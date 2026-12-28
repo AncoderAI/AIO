@@ -20,7 +20,7 @@
 
 ## 优先使用 Skill
 
-现有工具可完成的流程优先用 Skill 实现。分工、续问、故障交接和多方审查汇总由模型结合反馈处理。先验证项目 Bot 实际加载了所需内容，避免把同一规则重复写进提示和代码。仅在缺少工具、执行保障或界面能力时补充对应实现。具体边界见[模块架构](../../research/tauri-spike/project-bot/ARCHITECTURE.md)。
+现有工具可完成的流程优先用 Skill 实现。分工、续问、故障交接和多方审查汇总由模型结合反馈处理。先验证项目 Bot 实际加载了所需内容，避免把同一规则重复写进提示和代码。仅在缺少工具、执行保障或界面能力时补充对应实现。具体边界见[模块架构](../project-bot/ARCHITECTURE.md)。
 
 ## 用户只需说明目标
 
@@ -83,7 +83,7 @@ PB08 是核心版本，PB23 是最终验收。以下设计与实施计划按编�
 
 PB09 由宿主提供首次打开事件、授权目录和取消信号，[project-init](../../research/tauri-spike/project-bot/skills/project-init/SKILL.md) 也接受用户主动重扫。过滤敏感文件，取消后不提交，按版本合并人工编辑。初始化只读扫描经授权的目录，展示来源，在已授权范围内自动保存可撤销的知识草稿，不覆盖用户规则。PB10、PB15 的 Skill 通过现有项目工具管理模型偏好、推理强度与仓库清单。单次指定优先于项目默认值。仓库使用稳定标识关联任务，工作树、分支、差异、PR、CI 和审查进度按仓库展示。
 
-PB10 至 PB21 由[项目 Skill](../../research/tauri-spike/project-bot/FEATURES.md)组织操作，主对话按需调用，不为每项新增配置页、后台进程或规则引擎。审批绑定原始请求及运行代次，由原执行器检查权限。PB13 仅复用所选 Agent 的原生定时与自动化能力。触发、时区、重启恢复与历史由原生平台负责，不支持时如实说明，不做本地替代。用量事件按来源去重，区分实际账单和估算值，支持从项目总数追溯到执行者。
+PB10 至 PB21 由[项目 Skill](../project-bot/FEATURES.md)组织操作，主对话按需调用，不为每项新增配置页、后台进程或规则引擎。审批绑定原始请求及运行代次，由原执行器检查权限。PB13 仅复用所选 Agent 的原生定时与自动化能力。触发、时区、重启恢复与历史由原生平台负责，不支持时如实说明，不做本地替代。用量事件按来源去重，区分实际账单和估算值，支持从项目总数追溯到执行者。
 
 ### 多执行者与资源策略（PB16 至 PB22）
 
@@ -101,4 +101,4 @@ PB10 至 PB21 由[项目 Skill](../../research/tauri-spike/project-bot/FEATURES.
 
 ## 代码归属与兼容性
 
-从 PB02 起，项目 Bot 核心实现统一置于 [research/tauri-spike/project-bot/](../../research/tauri-spike/project-bot/README.md)。workbench-service.ts:66–67 和 bot-control.ts:11 是现有接入点。先保留导入路径和桥接契约，按功能迁移，不把 React 渲染、宿主权限和共享执行器混进同一运行时。PB23 复查依赖方向、旧会话恢复、普通 Bot 和打包后的服务启动。
+从 PB02 起，项目 Bot 核心实现统一置于 [research/tauri-spike/project-bot/](../project-bot/README.md)。workbench-service.ts:66–67 和 bot-control.ts:11 是现有接入点。先保留导入路径和桥接契约，按功能迁移，不把 React 渲染、宿主权限和共享执行器混进同一运行时。PB23 复查依赖方向、旧会话恢复、普通 Bot 和打包后的服务启动。

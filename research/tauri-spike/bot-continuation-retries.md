@@ -2,7 +2,7 @@
 
 ## 需求
 
-每 20 分钟检查 [Orca 开放问题](https://github.com/stablyai/orca/issues)，优先核对 Bot 调度、会话和任务恢复。用 AIO 源码及测试验证可疑故障，比较三种方案后修复已确认的问题。按时间顺序将[每轮结果](./orca-inspections/)和对应修复提交到主分支，保留未复现及测试受阻的结论。
+每 20 分钟检查 [Orca 开放问题](https://github.com/stablyai/orca/issues)，优先核对 Bot 调度、会话和任务恢复。用 AIO 源码及测试验证可疑故障，比较三种方案后修复已确认的问题。每轮结果仅保存在本地 `docs/orca-inspections/`，只将对应修复提交到主分支，保留未复现及测试受阻的结论。
 
 ## 功能与使用要点
 

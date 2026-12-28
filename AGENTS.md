@@ -7,7 +7,7 @@
 
 ## Project Bot
 
-Before each Project Bot change, read both `research/tauri-spike/project-bot/ARCHITECTURE.md` and `research/tauri-spike/project-bot/FEATURES.md`. Prefer a Skill using existing tools for reusable workflows. Keep enforcement in the host. Update both documents in the same iteration and commit, including validation and any unchanged boundaries.
+Before each Project Bot change, read both `docs/project-bot/ARCHITECTURE.md` and `docs/project-bot/FEATURES.md`. Prefer a Skill using existing tools for reusable workflows. Keep enforcement in the host. Update both local documents in the same iteration with validation and unchanged boundaries. Keep them out of Git. If missing, use the local AIO docs/project-bot archive or reconstruct from source. Keep runtime skills under research/tauri-spike/project-bot/skills/.
 
 ## Project Structure
 
