@@ -35,9 +35,10 @@ Usage:
   aio-bot input-handled <input-id> [--json]
   aio-bot input-next-turn <input-id> [--json]
   aio-bot project-status [--json]
+  aio-bot project-context [--json]
   aio-bot project-changes [--since <cursor>] [--limit <n>] [--json]
   aio-bot project-overview|project-board|project-sessions|project-worktrees|project-terminals [--offset <n>] [--limit <n>] [--json]
-  aio-bot project-send --id <session-id> <prompt>|--stdin [--json]
+  aio-bot project-send --id <session-id> <prompt>|--stdin [--depends-on <json>] [--json]
   aio-bot project-bot-manage|project-task-manage|project-control|project-accept --stdin [--json]
   aio-bot project-memory --help
   aio-bot project-read --id <id> [--before <cursor>] [--limit <n>] [--json]
@@ -46,7 +47,7 @@ Usage:
   aio-bot project-task-plan --stdin [--request-id <id>] [--json]
   aio-bot project-task-list [--json]
   aio-bot project-task-wait <task> [--timeout-ms <milliseconds>] [--json]
-  aio-bot project-task-continue <task> <prompt>|--stdin [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
+  aio-bot project-task-continue <task> <prompt>|--stdin [--depends-on <json>] [--request-id <id>] [--timeout-ms <milliseconds>] [--json]
   aio-bot agent-list [--json]
   aio-bot agent-models <omp|claude|codex|grok-build|pi> [--json]
   aio-bot task-plan --stdin [--request-id <id>] [--json]
@@ -108,6 +109,15 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
     return values[0] === 'project-memory' ? { help: true, topic: 'project-memory' } : { help: true }
   }
   const command = values.shift()
+  const dependencies: Record<string, unknown> = {}
+  if (command === 'project-send' || command === 'project-task-continue') {
+    const index = values.indexOf('--depends-on')
+    if (index >= 0) {
+      if (values.lastIndexOf('--depends-on') !== index) fail('Duplicate --depends-on')
+      dependencies.dependsOn = JSON.parse(values[index + 1])
+      values.splice(index, 2)
+    }
+  }
   if (command === 'project-bot-manage' || command === 'project-task-manage' || command === 'project-control' || command === 'project-accept') {
     if (values.length !== 1 || values[0] !== '--stdin') fail(`${command} requires --stdin`)
     return { command, json, args: { stdin: true } }
@@ -157,7 +167,7 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
       || !prompt.trim() || (prompt.startsWith('--') && prompt !== '--stdin')) {
       fail('project-send requires --id <session-id> and a prompt or --stdin')
     }
-    return { command, args: prompt === '--stdin' ? { id, stdin: true } : { id, prompt }, json }
+    return { command, args: { ...dependencies, id, ...(prompt === '--stdin' ? { stdin: true } : { prompt }) }, json }
   }
   if (isProjectBotCommand(command)) {
     const params = new URLSearchParams()
@@ -295,7 +305,7 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
       if (!isContinuationId(requestId) || values.lastIndexOf('--request-id') !== index) fail('Invalid --request-id')
       values.splice(index, 2)
     }
-    const id = index >= 0 ? { requestId } : {}
+    const id = { ...dependencies, ...(index >= 0 ? { requestId } : {}) }
     const timeoutIndex = values.indexOf('--timeout-ms')
     let timeoutMs = 0
     if (timeoutIndex >= 0) {
@@ -414,7 +424,7 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     const plansPath = parsed.command === 'project-task-plan' ? '/v1/project-task-plans' : '/v1/task-plans'
     const requestId = typeof parsed.args.requestId === 'string' ? parsed.args.requestId : randomUUID()
     const send = () => request(baseUrl, token, plansPath, 'POST',
-      { tasks: parsed.args.tasks, requestId }, Math.max(timeoutMs, 30_000))
+      { tasks: parsed.args.tasks, requestId, dependsOn: parsed.args.dependsOn }, Math.max(timeoutMs, 30_000))
     const result = await send().catch((error) => {
       if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
       return send()
@@ -450,7 +460,7 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
   if (parsed.command === 'task-continue' || parsed.command === 'project-task-continue') {
     const taskPath = parsed.command === 'project-task-continue' ? '/v1/project-tasks' : '/v1/tasks'
     return continueTask(baseUrl, token, taskPath, String(parsed.args.task), parsed.args.prompt, parsed.args.requestId,
-      namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs)
+      namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs, parsed.args.dependsOn)
   }
   if (typeof parsed.args.batchId === 'string') {
     path = `/v1/queues/${encodeURIComponent(parsed.args.batchId)}`
@@ -643,12 +653,12 @@ async function waitForCurrentTask(baseUrl: string, token: string, tasksPath: str
 }
 
 async function continueTask(baseUrl: string, token: string, tasksPath: string, task: string, prompt: unknown,
-  requestId: unknown = randomUUID(), waitMs: number, timeoutMs: number) {
+  requestId: unknown = randomUUID(), waitMs: number, timeoutMs: number, dependsOn?: unknown) {
   if (!TASK_NAME.test(task)) fail('Named tasks require a valid task name')
   if (typeof prompt !== 'string' || !prompt.trim()) fail('Named task continuation requires a prompt')
   if (!isContinuationId(requestId)) fail('Invalid --request-id')
   const path = `${tasksPath}/${encodeURIComponent(task)}/input`
-  const send = () => request(baseUrl, token, path, 'POST', { prompt, requestId }, timeoutMs)
+  const send = () => request(baseUrl, token, path, 'POST', { prompt, requestId, dependsOn }, timeoutMs)
   const admitted = await send().catch((error) => {
     if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
     return send()
@@ -750,9 +760,10 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
       if (!plan || typeof plan !== 'object' || !('tasks' in plan) || !Array.isArray(plan.tasks)) {
         fail(invalidPlan)
       }
-      if (parsed.command === 'project-task-plan' && Reflect.ownKeys(plan).some((key) => key !== 'tasks')) {
-        fail('project-task-plan stdin only accepts a tasks array')
+      if (parsed.command === 'project-task-plan' && Reflect.ownKeys(plan).some((key) => key !== 'tasks' && key !== 'dependsOn')) {
+        fail('project-task-plan stdin only accepts a tasks array and optional dependsOn')
       }
+      if (parsed.command === 'project-task-plan' && 'dependsOn' in plan) parsed.args.dependsOn = plan.dependsOn
       parsed.args.tasks = plan.tasks
     } else if (parsed.command === 'task-start' || parsed.command === 'task-continue' || parsed.command === 'project-task-continue' || parsed.command === 'project-send'
       || parsed.command === 'workflow-start') parsed.args.prompt = value

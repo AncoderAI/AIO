@@ -308,6 +308,10 @@ try {
     $dropProject = Join-Path $runRoot ($unicodePrefix + ' Dropped Project')
     $dropFile = Join-Path $runRoot 'drop-fixture.txt'
     New-Item -ItemType Directory -Path $dropProject -Force | Out-Null
+    # Keep managed headless worktrees inside the fixture, even when the verifier runs in a Git checkout.
+    Invoke-LoggedNative $git @('init', '--initial-branch=smoke', $dropProject) (Join-Path $runRoot 'drop-init.log')
+    Invoke-LoggedNative $git @('-C', $dropProject, '-c', 'user.name=AIO Smoke', '-c', 'user.email=aio-smoke@invalid.local',
+        'commit', '--allow-empty', '-m', 'Initialize drop fixture') (Join-Path $runRoot 'drop-commit.log')
     Set-Content -LiteralPath $dropFile -Value 'A regular file must not become a project.'
     $drop = @(Invoke-AppProbe -Name 'folder-drop' -ProbeArguments @('--smoke-ui', $dropProfile, '--drop-folder', $dropFile, $dropProject))
     if ($drop -cnotcontains 'AIO React workbench and desktop bridge verified') {

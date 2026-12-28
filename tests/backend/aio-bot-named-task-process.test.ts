@@ -123,6 +123,7 @@ async function buildSidecars(directory: string): Promise<{ service: string }> {
       AIO_BOT_SKILL_TEXT: JSON.stringify('Use named tasks for resumable child work.'),
       AIO_PROJECT_AGENT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-agent/SKILL.md'), 'utf8')),
       AIO_PROJECT_OVERVIEW_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-overview/SKILL.md'), 'utf8')),
+      AIO_PROJECT_CONTEXT_SKILL: JSON.stringify(await readFile(resolve('research/tauri-spike/project-bot/skills/project-context/SKILL.md'), 'utf8')),
     },
     logLevel: 'silent',
   })
@@ -232,6 +233,13 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       const report = JSON.parse(await runCli(['project-overview', '--json']))
       text = JSON.stringify({ ...report, loaded: prompt.includes('project-overview --json')
         && !prompt.includes('只问进度时只读') && report.instructions.includes('只问进度时只读') })
+    } else if (prompt.includes('CHECK DISABLED CONTEXT')) {
+      const context = JSON.parse(await runCli(['project-context', '--json']))
+      const page = ['--path', 'decisions/build', '--json']
+      const denied = request => request.then(() => false, error => /disabled/.test(String(error)))
+      const read = await denied(runCli(['project-memory', 'read', ...page]))
+      const write = await denied(runCli(['project-memory', 'put', ...page, '--expected-version', '4', '--stdin'], 'blocked'))
+      text = JSON.stringify({ read, write, settings: context.memory, recalled: prompt.includes('长期约定-123') })
     } else if (prompt.includes('MANAGE PROJECT BOT')) {
       const manage = (input) => runCli(['project-bot-manage', '--stdin', '--json'], JSON.stringify(input)).then(JSON.parse)
       const created = await manage({ action: 'create', name: 'Migration', agent: 'codex', model: 'm-project',
@@ -267,13 +275,15 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       const denied = await runCli(['project-send', '--id', foreignId, 'must fail']).then(() => false, () => true)
       const sent = await runCli(['project-send', '--id', ordinary.id, 'PROJECT DELIVERY', '--json'])
       const page = ['--path', 'decisions/build', '--json']
-      if (!resumed) await runCli(['project-memory', 'put', ...page, '--stdin'], '长期约定-123')
+      const context = JSON.parse(await runCli(['project-context', '--json']))
+      const before = JSON.parse(await runCli(['project-memory', 'read', ...page]))
+      if (!resumed) await runCli(['project-memory', 'put', ...page, '--expected-version', String(before.version), '--stdin'], '长期约定-123')
       const memory = JSON.parse(await runCli(['project-memory', 'read', ...page]))
       await runCli(['project-task-plan', '--stdin', '--json'], JSON.stringify({
         tasks: [{ task: 'inspect', agent: 'codex', prompt: 'remember-secret' }],
       }))
       const child = JSON.parse(await runCli(['project-task-wait', 'inspect', '--json']))
-      text = JSON.stringify({ child, hasSkill: prompt.includes('project-task-plan') && prompt.includes('partial failure'), reports, restricted, denied, sent: JSON.parse(sent), memory, recalled: prompt.includes('长期约定-123') })
+      text = JSON.stringify({ child, before, context, hasSkill: prompt.includes('project-task-plan') && prompt.includes('partial failure'), reports, restricted, denied, sent: JSON.parse(sent), memory, recalled: prompt.includes('长期约定-123') })
     } else if (prompt.includes('PROJECT DELIVERY')) {
       text = resumed ? 'ORIGINAL BOT RECEIVED' : 'WRONG SESSION'
     } else if (prompt.includes('CHECK SHARED MEMORY')) {
@@ -356,6 +366,9 @@ describe('named Bot tasks through a restarted workbench process', () => {
       await expect(service.request('headless:start', { ...bot, projectId: unrelated.id, cwd: unrelated.primaryFolder })).rejects.toThrow(/identity/)
       await expect(service.request('headless:start', { ...bot, resume: ordinaryResult.resume })).rejects.toThrow(/does not belong/)
 
+      await service.request('projects:memory', owner.id, {
+        action: 'put', path: 'decisions/build', content: '界面编辑', expectedVersion: 0,
+      })
       const overlap = await Promise.allSettled([
         service.request<{ id: string }>('headless:start', bot),
         service.request<{ id: string }>('headless:start', bot),
@@ -365,11 +378,13 @@ describe('named Bot tasks through a restarted workbench process', () => {
       expect(overlap.find((result) => result.status === 'rejected')).toMatchObject({ reason: expect.objectContaining({ message: expect.stringMatching(/already running/) }) })
       // This turn runs a series of CLI processes, including a delivery to another Bot.
       const result = await waitForJob(service, admitted[0].value.id, process.platform === 'win32' ? 90_000 : 30_000)
-      expect(result).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
+      expect(result, result.error).toMatchObject({ status: 'idle', botConversationId: bot.botConversationId })
       const index = JSON.parse(await readFile(join(profile, 'bot-conversations-v1.json'), 'utf8'))
       expect(index.projectBots).toEqual([bot.botConversationId])
       expect(JSON.parse(result.text)).toMatchObject({
-        memory: { content: '长期约定-123' },
+        before: { content: '界面编辑', version: 1 },
+        context: { instructions: expect.stringContaining('--depends-on'), memory: { enabled: true, strategy: 'relevant' } },
+        memory: { content: '长期约定-123', version: 2 },
         recalled: false,
         restricted: true,
         hasSkill: true,
@@ -448,9 +463,10 @@ describe('named Bot tasks through a restarted workbench process', () => {
       })
       await expect(memory('put', { path: 'CON', content: 'invalid' })).rejects.toThrow(/Unsafe/)
       await expect(memory('put', { content: 'stale', expectedVersion: 0 })).rejects.toThrow(/conflict/)
-      await memory('delete', { expectedVersion: 1 })
-      expect(await memory('history')).toMatchObject({ items: [{ content: null }, { content: '长期约定-123' }] })
-      await memory('restore', { version: 1, expectedVersion: 2 })
+      expect(await memory('read')).toMatchObject({ content: '长期约定-123', version: 2 })
+      await memory('delete', { expectedVersion: 2 })
+      expect(await memory('history')).toMatchObject({ items: [{ content: null }, { content: '长期约定-123' }, { content: '界面编辑' }] })
+      await memory('restore', { version: 2, expectedVersion: 3 })
       expect(await memory('read')).toMatchObject({ content: '长期约定-123' })
       await expect(service.request('projects:memory', unrelated.id, { action: 'read', path: 'decisions/build' }))
         .rejects.toThrow(/not found/)
@@ -458,6 +474,10 @@ describe('named Bot tasks through a restarted workbench process', () => {
         ...ordinary, resume: ordinaryResult.resume, prompt: 'CHECK SHARED MEMORY build',
       })
       expect(JSON.parse((await waitForJob(service, shared.id)).text)).toEqual({ denied: true, recalled: true })
+      const settings = { enabled: false, managerBudget: 300, botBudget: 0, strategy: 'recent' }
+      await service.request('projects:memory', owner.id, { action: 'configure', ...settings })
+      expect(await manage('CHECK DISABLED CONTEXT build')).toEqual({ read: true, write: true, settings, recalled: false })
+      expect(await memory('read')).toMatchObject({ content: '长期约定-123', version: 4 })
     } finally {
       await service.close().catch(() => undefined)
       await rm(root, { recursive: true, force: true, maxRetries: 3 })

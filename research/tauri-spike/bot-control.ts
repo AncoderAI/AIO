@@ -11,6 +11,7 @@ import type { CapacityLease } from './adaptive-capacity'
 import { isProjectBotCommand, isProjectSessionId, projectBotQuery, type ProjectBotCommand } from './project-bot/commands'
 import { projectAgentPath, projectTaskOwner, validateProjectTaskBody } from './project-bot/agent-access'
 import { manageProjectExecutor, type ProjectBotManagement, type ProjectTaskManagement } from './project-bot/management'
+import { checkProjectCredentials, checkProjectDependencies } from './project-bot/context'
 import { assertTakeoverGeneration, projectControlInput, type ProjectBotControl, type ProjectControlTarget } from './project-bot/control'
 import { defaultBotModel } from './bot-model'
 import { WorkflowEngine, type WorkflowProvision } from './workflow-engine'
@@ -88,6 +89,7 @@ export interface BotQueueOptions {
   manageProjectBot?(scope: { projectId: string; cwd: string; ownerId: string }, input: ProjectBotManagement, signal: AbortSignal): Promise<unknown>
   projectControl?: Pick<ProjectBotControl, 'run' | 'manage' | 'assertDispatch' | 'assertManagement'>
   sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
+  projectReceipts?(scope: { projectId: string; cwd: string }): Promise<import('../../src/types/api').BotRecoveryResult[]>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   acceptProject?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
@@ -968,12 +970,19 @@ export class BotControlService {
     return admission
   }
 
-  private projectDispatch<T>(session: BotSession, target: ProjectControlTarget | undefined, start: () => Promise<T>) {
+  private checkDispatchContext(scope: { projectId: string; cwd: string }, data: Record<string, unknown>) {
+    checkProjectCredentials(data, this.tokens.keys())
+    const read = this.queueOptions?.projectReceipts
+    return checkProjectDependencies(data.dependsOn, read && (() => read(scope)))
+  }
+
+  private projectDispatch<T>(session: BotSession, target: ProjectControlTarget | undefined, start: () => Promise<T>, data: Record<string, unknown>) {
     const control = this.queueOptions?.projectControl
     if (!session.projectId || !control) throw new TypeError('Project control unavailable')
     const scope = { projectId: session.projectId, cwd: session.cwd, ownerId: session.ownerId }
     return control.run(scope, async () => {
       await control.assertDispatch(scope, target)
+      await this.checkDispatchContext(scope, data)
       session.closed.signal.throwIfAborted()
       return start()
     })
@@ -1015,6 +1024,7 @@ export class BotControlService {
         if (url.search) throw new TypeError('Project memory accepts JSON body parameters only')
         const data = await body(request)
         const scope = { projectId: session.projectId, cwd: session.cwd }
+        checkProjectCredentials(data, this.tokens.keys())
         return json(response, 200, await waitInScope(session, response, () => projectMemory(scope, data)))
       }
       if (url.pathname === '/v1/project-control') {
@@ -1043,8 +1053,10 @@ export class BotControlService {
         if (!control) return json(response, 403, { error: 'Project control unavailable' })
         return json(response, 200, await waitInScope(session, response, (signal) => control.run(scope, async () => {
           signal.throwIfAborted()
-          if (bot && data.action === 'create') await control.assertDispatch(scope)
-          else if (data.action !== 'list') {
+          if (bot && data.action === 'create') {
+            await control.assertDispatch(scope)
+            await this.checkDispatchContext(scope, data)
+          } else if (data.action !== 'list') {
             const target = bot ? { kind: 'bot' as const, id: data.id as string }
               : { kind: 'task' as const, task: data.task as string }
             await control.assertManagement(scope, target, data.generation as string | number)
@@ -1059,14 +1071,14 @@ export class BotControlService {
         }
         const data = await body(request)
         const { id, prompt } = data
-        if (url.search || Object.keys(data).length !== 2 || !isProjectSessionId(id)
+        if (url.search || Object.keys(data).some(key => !['id', 'prompt', 'dependsOn'].includes(key)) || !isProjectSessionId(id)
           || typeof prompt !== 'string' || !prompt.trim() || prompt.length > 64 * 1024) {
           throw new TypeError('Expected a Bot session id and a non-empty prompt')
         }
         const scope = { projectId: session.projectId, cwd: session.cwd }
         if (!this.queueOptions?.projectControl) return json(response, 403, { error: 'Project control unavailable' })
         return json(response, 202, await waitInScope(session, response, (signal) =>
-          this.projectDispatch(session, { kind: 'bot', id }, () => send(scope, id, prompt, signal)), true))
+          this.projectDispatch(session, { kind: 'bot', id }, () => send(scope, id, prompt, signal), data), true))
       }
       const projectCommand = url.pathname.slice('/v1/'.length)
       if (url.pathname.startsWith('/v1/project-') && isProjectBotCommand(projectCommand)) {
@@ -1126,7 +1138,7 @@ export class BotControlService {
         if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
         const start = () => this.dispatchTasks(session, tasks.map(dispatchTask),
           typeof requestId === 'string' ? requestId : undefined)
-        return json(response, 202, await (agentPath ? this.projectDispatch(session, undefined, start) : start()))
+        return json(response, 202, await (agentPath ? this.projectDispatch(session, undefined, start, plan) : start()))
       }
       if (workflowRoute) {
         if (!session.projectId) throw new TypeError('Workflows require an open Git project')
@@ -1246,7 +1258,7 @@ export class BotControlService {
               ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),
             })
           }
-          const result = await (agentPath ? this.projectDispatch(session, { kind: 'task', task }, start) : start())
+          const result = await (agentPath ? this.projectDispatch(session, { kind: 'task', task }, start, data) : start())
           const features = dispatchFeatures(prompt)
           if (!result.replayed && features.length) session.onDispatchSummary?.({
             id: randomUUID(), assignments: [{ task: result.task, agent: result.agent, model: result.model, continued: true, features }],

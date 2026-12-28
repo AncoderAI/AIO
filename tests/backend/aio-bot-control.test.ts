@@ -1,4 +1,6 @@
 import { ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
+import { projectContext } from '../../research/tauri-spike/project-bot/context'
+import type { BotRecoveryResult } from '../../src/types/api'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -26,6 +28,47 @@ async function request(env: Record<string, string>, path: string, init: RequestI
 }
 
 describe('BotControlService', () => {
+  it('fails closed without the bundled context Skill', () => {
+    expect(() => projectContext({
+      enabled: true, strategy: 'recent', managerBudget: 100, botBudget: 0, turns: 0, totalTokens: 0, lastTokens: 0,
+    })).toThrow(/unavailable/)
+  })
+
+  it('checks latest accepted dependencies and control credentials before dispatch', async () => {
+    const sendProjectBot = vi.fn(async () => ({ id: 'job:started' }))
+    const receipt: BotRecoveryResult = {
+      id: 'job:build', generation: 1, status: 'completed', task: 'build', agent: 'codex',
+      updatedAt: new Date().toISOString(), canContinue: false, accepted: true,
+    }
+    const rows: BotRecoveryResult[] = []
+    const projectReceipts = vi.fn(async () => rows)
+    const service = new BotControlService(undefined, {
+      directory: '', createWorkspace: vi.fn(), sendProjectBot, projectReceipts,
+      projectControl: new ProjectBotControl(join(tmpdir(), 'aio-control-' + crypto.randomUUID())),
+    })
+    active.push(service)
+    const { env } = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { projectBot: true })
+    const send = (prompt = 'test') => runBotCli([
+      'project-send', '--id', 'coding:original', '--depends-on', JSON.stringify([{ id: receipt.id, generation: 1 }]),
+      '--stdin', '--json',
+    ], env, Readable.from([prompt]))
+    await expect(send()).rejects.toThrow(/dependency/)
+    for (const change of [
+      { status: 'failed' as const }, { accepted: undefined }, { unconfirmed: true as const }, { generation: 2 },
+    ]) {
+      rows.splice(0, rows.length, { ...receipt, ...change })
+      await expect(send()).rejects.toThrow(/dependency/)
+    }
+    rows.unshift(receipt)
+    await expect(send()).rejects.toThrow(/dependency/)
+    rows.pop()
+    await expect(send('leak ' + env.AIO_BOT_CAPABILITY)).rejects.toThrow(/credential/)
+    expect(sendProjectBot).not.toHaveBeenCalled()
+    await send()
+    expect(projectReceipts).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'owner', cwd: '/owner' }))
+    expect(sendProjectBot).toHaveBeenCalledTimes(1)
+  })
+
   it('scopes workflow HTTP routes and dispatches stages through headless capacity', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'aio-workflows-control-'))
     let notifyReleased!: () => void
@@ -224,7 +267,7 @@ describe('BotControlService', () => {
     const ordinary = await service.prepare('/owner', 'owner')
     const inbox = await service.prepare('/owner', 'owner', undefined, undefined, undefined, { inputsOnly: true })
     for (const token of [ordinary, inbox]) {
-      for (const path of ['project-status', 'project-overview']) expect((await request(token.env, '/v1/' + path)).status).toBe(403)
+      for (const path of ['project-status', 'project-overview', 'project-context']) expect((await request(token.env, '/v1/' + path)).status).toBe(403)
       for (const path of ['project-control', 'project-accept']) {
         expect((await request(token.env, '/v1/' + path, { method: 'POST', body: '{}' })).status).toBe(403)
       }

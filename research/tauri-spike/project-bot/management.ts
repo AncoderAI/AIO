@@ -42,7 +42,7 @@ export async function manageProjectExecutor(
   }
   const reason = required(data.reason, 512)
   if (bot && manage && action === 'create') {
-    fields(data, ['action', 'name', 'agent', 'model', 'prompt', 'reason'])
+    fields(data, ['action', 'name', 'agent', 'model', 'prompt', 'reason', 'dependsOn'])
     const name = required(data.name, 128).trim()
     const prompt = required(data.prompt, 64 * 1024)
     const model = required(data.model, 256)

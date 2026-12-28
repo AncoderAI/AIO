@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { applyCodingActivityUpdate } from '../../../src/lib/coding-activities'
 import type { CodingActivity } from '../../../src/types/coding'
@@ -106,7 +106,13 @@ const fakeServer = [
 
 const fixtureDirectories: string[] = []
 
+beforeEach(() => {
+  // Only tests that explicitly supply a Bot capability should observe one.
+  vi.stubEnv('AIO_BOT_CAPABILITY', undefined)
+})
+
 afterEach(async () => {
+  vi.unstubAllEnvs()
   for (const cwd of fixtureDirectories.splice(0)) {
     await rm(join(cwd, 'app-server'), { force: true })
     await rm(join(cwd, 'events.log'), { force: true })
@@ -282,25 +288,28 @@ describe('Codex app-server adapter', () => {
     const { cwd, executable } = await fixture()
     const launches: unknown[] = []
     const runner = createCodexRunner({ idleMs: 60_000, onLaunch: (launch) => { launches.push(launch) } })
-    const first = await runner.run({
-      executable, cwd, prompt: 'normal', model: 'route-a', codexReasoningEffort: 'low',
-      signal: new AbortController().signal, onDelta: () => undefined,
-    })
-    const deltas: string[] = []
-    const second = await runner.run({
-      executable, cwd, prompt: 'completed-only', nativeId: first.nativeId, model: 'route-b', codexReasoningEffort: 'high',
-      signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta),
-    })
-    expect(second).toEqual({ nativeId: first.nativeId, text: 'only final', finalText: 'only final' })
-    expect(deltas).toEqual(['only final'])
-    expect((await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')).toEqual([
-      'initialize', 'thread/start', 'model:route-a', 'turn/start', 'turn/start',
-    ])
-    expect(launches).toEqual([{ agent: 'codex', cwd }])
-    expect((await readFile(join(cwd, 'turn-models.log'), 'utf8')).trim().split('\n')).toEqual([
-      `${first.nativeId}:route-a:low`, `${first.nativeId}:route-b:high`,
-    ])
-    await runner.close()
+    try {
+      const first = await runner.run({
+        executable, cwd, prompt: 'normal', model: 'route-a', codexReasoningEffort: 'low',
+        signal: new AbortController().signal, onDelta: () => undefined,
+      })
+      const deltas: string[] = []
+      const second = await runner.run({
+        executable, cwd, prompt: 'completed-only', nativeId: first.nativeId, model: 'route-b', codexReasoningEffort: 'high',
+        signal: new AbortController().signal, onDelta: (delta) => deltas.push(delta),
+      })
+      expect(second).toEqual({ nativeId: first.nativeId, actualModel: 'route-b', text: 'only final', finalText: 'only final' })
+      expect(deltas).toEqual(['only final'])
+      expect((await readFile(join(cwd, 'events.log'), 'utf8')).trim().split('\n')).toEqual([
+        'initialize', 'thread/start', 'model:route-a', 'turn/start', 'turn/start',
+      ])
+      expect(launches).toEqual([{ agent: 'codex', cwd }])
+      expect((await readFile(join(cwd, 'turn-models.log'), 'utf8')).trim().split('\n')).toEqual([
+        `${first.nativeId}:route-a:low`, `${first.nativeId}:route-b:high`,
+      ])
+    } finally {
+      await runner.close()
+    }
   })
 
   it('lists visible Codex models over all catalog pages without opening a thread', async () => {

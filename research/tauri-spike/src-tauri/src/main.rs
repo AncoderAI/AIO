@@ -646,6 +646,13 @@ fn main() {
                                     const project = projects[0];
                                     if (WORKFLOW_PROBE && !project) throw new Error('Missing workflow smoke project');
                                     if (!liveProvider && !verifyDrop && project) {
+                                        const tools = await workflowWaitFor(() => {
+                                            const button = document.getElementById('workbench-project-tools-button');
+                                            return button && !button.disabled ? button : null;
+                                        }, 'Project tools were not available for workflow smoke');
+                                        if (tools.getAttribute('aria-expanded') !== 'true') tools.click();
+                                        await workflowWaitFor(() => document.querySelector('#workbench-project-tools [data-testid="workflow-panel"]'),
+                                            'Workflow panel did not open in project tools');
                                         const existing = (await window.prime.workflows.list(project.id, project.path))
                                             .find((run) => run.prompt === workflowGoal);
                                         if (!existing) {
@@ -717,6 +724,11 @@ fn main() {
                                                 throw new Error('Workflow did not finish four durable stages exactly once: ' + JSON.stringify(advanced));
                                             }
                                             detail = [detail, 'AIO workflow checkpoint restored and all four stages completed exactly once'].filter(Boolean).join('\n');
+                                        }
+                                        if (!WORKFLOW_PROBE && tools.getAttribute('aria-expanded') === 'true') {
+                                            tools.click();
+                                            await workflowWaitFor(() => !document.getElementById('workbench-project-tools'),
+                                                'Project tools did not close after workflow smoke');
                                         }
                                     }
                                     if (WORKFLOW_PROBE) break;
@@ -836,7 +848,9 @@ fn main() {
                                                 const input = await waitForDual(() => page.querySelector('[data-testid="headless-bot-input"]:not(:disabled)'), 'Headless workspace did not become ready: ' + pluginId);
                                                 Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, prompt);
                                                 input.dispatchEvent(new Event('input', { bubbles: true }));
-                                                input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+                                                const send = await waitForDual(() => input.form?.querySelector('button[type="submit"]:enabled'),
+                                                    'Headless tab did not accept its draft for ' + prompt);
+                                                send.click();
                                                 await waitForDual(() => page.querySelector('.headless-bot-message.is-assistant')?.textContent.includes(prompt), 'Headless tab did not render its own result for ' + prompt);
                                             };
                                             await createHeadlessTab('claude', 'ordinary', 'AIO right Claude tab one');

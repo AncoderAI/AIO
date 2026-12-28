@@ -88,6 +88,7 @@ interface RecoveryOptions {
   restoreEnvironment?(task: { ownerId: string; task: string; cwd: string; projectId?: string }): {
     environment: Record<string, string>; release(): void; bindCapacity?(lease: CapacityLease): void
   } | Promise<{ environment: Record<string, string>; release(): void; bindCapacity?(lease: CapacityLease): void }>
+  acquireProjectDirectory?(cwd: string, signal: AbortSignal): Promise<() => void>
 }
 
 export interface NamedBotTaskRun {
@@ -783,6 +784,7 @@ export class NamedBotTaskService {
     const controller = new AbortController()
     const admission = admissionSignal ? AbortSignal.any([controller.signal, admissionSignal]) : controller.signal
     let capacityLease: CapacityLease | undefined
+    let releaseProjectDirectory: (() => void) | undefined
     this.active.set(key, controller)
     const checkpoint = (resume: string): void => {
       if (!resume || task.resume === resume) return
@@ -792,6 +794,10 @@ export class NamedBotTaskService {
       void this.persist().catch(() => undefined)
     }
     try {
+      if (task.ownerId.startsWith('project:') && this.recovery.acquireProjectDirectory) {
+        releaseProjectDirectory = await this.recovery.acquireProjectDirectory(task.cwd, admission)
+        admission.throwIfAborted()
+      }
       const isolatedEnvironment = Object.fromEntries(Object.entries(environment).filter(([name]) => !name.startsWith('AIO_BOT_')))
       if (trustedEnvironment) Object.assign(isolatedEnvironment, trustedEnvironment)
       const command = roundCommand(prompt)
@@ -863,6 +869,7 @@ export class NamedBotTaskService {
       task.interrupted = controller.signal.aborted || (admission.aborted && task.phase === 'round-completed')
       task.error = (error instanceof Error ? error.message : String(error)).slice(0, 500)
     } finally {
+      releaseProjectDirectory?.()
       capacityLease?.release()
       this.active.delete(key)
       delete task.unconfirmed

@@ -1,5 +1,5 @@
 export const PROJECT_BOT_COMMANDS = [
-  'project-changes', 'project-overview',
+  'project-changes', 'project-overview', 'project-context',
   'project-status', 'project-board', 'project-sessions', 'project-worktrees', 'project-terminals', 'project-read',
 ] as const
 
@@ -18,7 +18,7 @@ export function projectBotQuery(command: ProjectBotCommand, params: URLSearchPar
   const before = params.get('before') ?? undefined
   const offset = params.get('offset') ?? undefined
   const limit = params.get('limit') ?? undefined
-  const allowed = command === 'project-status' ? []
+  const allowed = command === 'project-status' || command === 'project-context' ? []
     : command === 'project-changes' ? ['since', 'limit']
     : command === 'project-read' ? ['id', 'before', 'limit'] : ['offset', 'limit']
   if ([...params.keys()].some((key) => !allowed.includes(key) || params.getAll(key).length !== 1)) {

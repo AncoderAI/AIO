@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 
 import type { ProjectBotManagement } from './management'
 import { writeProjectState } from './lifecycle'
+import { ProjectDirectoryBusy } from './isolation'
 
 export type ProjectControlScope = { projectId: string; cwd: string; ownerId: string }
 export type ProjectControlTarget = { kind: 'bot'; id: string } | { kind: 'task'; task: string }
@@ -68,14 +69,19 @@ export class ProjectBotControl {
   // Serialize host admission with control changes, never the executor's lifetime.
   async run<T>(scope: ProjectControlScope, operation: () => Promise<T>): Promise<T> {
     const id = key(scope)
-    const previous = this.admissions.get(id) ?? Promise.resolve()
-    const result = previous.then(operation)
-    const tail = result.then(() => undefined, () => undefined)
-    this.admissions.set(id, tail)
-    try {
-      return await result
-    } finally {
-      if (this.admissions.get(id) === tail) this.admissions.delete(id)
+    for (;;) {
+      const previous = this.admissions.get(id) ?? Promise.resolve()
+      const result = previous.then(operation)
+      const tail = result.then(() => undefined, () => undefined)
+      this.admissions.set(id, tail)
+      try {
+        return await result
+      } catch (error) {
+        if (!(error instanceof ProjectDirectoryBusy)) throw error
+        await error.wait()
+      } finally {
+        if (this.admissions.get(id) === tail) this.admissions.delete(id)
+      }
     }
   }
 
