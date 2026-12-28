@@ -83,7 +83,7 @@ export interface NamedTaskRecoveryProbe {
 }
 
 interface RecoveryOptions {
-  onResultsChanged?(): void
+  onResultsChanged?(task: Pick<StoredNamedBotTask, 'ownerId' | 'projectId' | 'task' | 'generation' | 'status' | 'updatedAt'>): void
   reconcile?(input: NamedTaskRecoveryProbe): Promise<{ result?: string; error?: string }>
   restoreEnvironment?(task: { ownerId: string; task: string; cwd: string; projectId?: string }): {
     environment: Record<string, string>; release(): void; bindCapacity?(lease: CapacityLease): void
@@ -351,19 +351,22 @@ export class NamedBotTaskService {
     private readonly capacity?: NamedBotTaskCapacity,
   ) {}
 
-  async listResults(ownerId: string): Promise<BotRecoveryResult[]> {
+  async listResults(ownerId: string, includeRunning = false): Promise<BotRecoveryResult[]> {
     await this.load()
     const results = this.state.tasks.filter((task) => task.ownerId === ownerId).flatMap((task) => {
-      const entries = task.status === 'running' ? task.previous : [...task.previous, outcome(task)]
+      const entries = task.status !== 'running' ? [...task.previous, outcome(task)]
+        : includeRunning ? [...task.previous, { generation: task.generation, status: 'running' as const, updatedAt: task.updatedAt }]
+          : task.previous
       return entries.map((entry) => {
         const current = entry.generation === task.generation
         return {
           id: JSON.stringify([ownerId, task.task, entry.generation]), task: task.task, agent: task.agent, model: task.model,
           ...entry,
+          ...(includeRunning ? { source: 'agent' as const, cwd: task.cwd } : {}),
           ...(current && task.dispatchId ? { dispatchId: task.dispatchId } : {}),
           ...(current && task.replaces ? { replaces: task.replaces } : {}),
           ...(current && task.unconfirmed ? { unconfirmed: true as const } : {}),
-          canContinue: current && Boolean(task.resume) && !task.continuationBlocked,
+          canContinue: current && task.status !== 'running' && Boolean(task.resume) && !task.continuationBlocked,
         }
       })
     })
@@ -454,7 +457,7 @@ export class NamedBotTaskService {
       }
       task.continuationBlocked = !workspaceVerified
       task.updatedAt = new Date().toISOString()
-      try { await this.persist() } finally { this.recovery.onResultsChanged?.() }
+      try { await this.persist() } finally { this.recovery.onResultsChanged?.(task) }
     }
   }
 
@@ -626,6 +629,7 @@ export class NamedBotTaskService {
       throw error
     }
     this.launch(task, input.prompt, input)
+    if (task.ownerId.startsWith('project:')) this.recovery.onResultsChanged?.(task)
     return summary(task)
   }
 
@@ -724,6 +728,7 @@ export class NamedBotTaskService {
       throw error
     }
     this.launch(task, prompt, options)
+    if (task.ownerId.startsWith('project:')) this.recovery.onResultsChanged?.(task)
     return summary(task)
   }
 
@@ -869,7 +874,7 @@ export class NamedBotTaskService {
       try { await this.persist() }
       finally {
         for (const wake of [...(this.waiters.get(key) ?? [])]) wake()
-        try { this.recovery.onResultsChanged?.() } finally { await onSettled?.() }
+        try { this.recovery.onResultsChanged?.(task) } finally { await onSettled?.() }
       }
     }
     return summary(task)

@@ -46,7 +46,7 @@ describe('ProjectBotLifecycle', () => {
     expect(start).toHaveBeenCalledWith(expect.objectContaining({
       pluginId: 'codex', model: 'gpt-exact', role: 'bot', projectId: 'project', cwd: root,
       prompt: 'Fix the login form', botConversationId: expect.any(String),
-    }), expect.any(AbortSignal))
+    }), expect.any(AbortSignal), create.name)
 
     const reopened = new ProjectBotLifecycle(join(root, 'state.json'), {
       start, waitForSession: async (job) => job as HeadlessJob & { resume: string },

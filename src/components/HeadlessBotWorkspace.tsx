@@ -1,3 +1,4 @@
+import { mergeBotResult } from '../lib/project-bot'
 import { interruptedBotTurn } from '../lib/bot-interruption'
 import { usePrediction } from '@/hooks/usePrediction'
 import { interleaveSteeredInputs } from '../lib/steered-inputs'
@@ -380,21 +381,33 @@ function BotResultCard({ row, chinese }: { row: BotRecoveryResult; chinese: bool
   const text = row.result || row.error || ''
   const preview = text.length > 140 ? `${text.slice(0, 140)}…` : text
   const status = row.status === 'completed' ? (chinese ? '已完成' : 'Completed')
-    : row.status === 'interrupted' ? (chinese ? '中断待核对' : 'Interrupted') : (chinese ? '失败' : 'Failed')
+    : row.status === 'running' ? (chinese ? '执行中' : 'Running')
+      : row.status === 'idle' ? (chinese ? '空闲待验收' : 'Idle, awaiting review')
+        : row.status === 'interrupted' ? (chinese ? '中断待核对' : 'Interrupted') : (chinese ? '失败' : 'Failed')
+  const source = row.source === 'bot' ? 'Bot' : 'Agent'
   return <details className="headless-bot-result" onToggle={(event) => setExpanded(event.currentTarget.open)}>
     <summary>
-      {row.task} · {PROVIDER_NAMES[row.agent]} · {chinese ? `第 ${row.generation} 轮` : `Turn ${row.generation}`} · {status}
+      {row.task} · {source} · {PROVIDER_NAMES[row.agent]} · {chinese ? `第 ${row.generation} 轮` : `Turn ${row.generation}`} · {status}
       {!expanded && preview ? <small>{preview}</small> : null}
     </summary>
     {expanded ? <>
       {row.model ? <small>{row.model}</small> : null}
+      {row.cwd ? <small>{row.cwd}</small> : null}
+      <small><time dateTime={row.updatedAt}>{new Date(row.updatedAt).toLocaleString(chinese ? 'zh-CN' : 'en')}</time></small>
       {row.error ? <p>{row.error}</p> : null}
       {row.result ? <p>{row.result}</p> : null}
-      {row.status !== 'completed' ? <small>{row.canContinue
+      {row.status !== 'completed' && row.status !== 'running' ? <small>{row.canContinue
         ? (chinese ? '可沿用原会话继续' : 'Can continue in the original session')
         : (chinese ? '无法沿用原会话继续' : 'Cannot continue in the original session')}</small> : null}
     </> : null}
   </details>
+}
+
+function projectBotResultRows(rows: readonly BotRecoveryResult[]): BotRecoveryResult[] {
+  const unique = new Map<string, BotRecoveryResult>()
+  for (const row of rows) mergeBotResult(unique, row)
+  return [...unique.values()].sort((left, right) => left.updatedAt.localeCompare(right.updatedAt)
+    || left.task.localeCompare(right.task) || left.generation - right.generation)
 }
 
 function BotTaskResults({ projectId, cwd, conversationId, empty }: {
@@ -418,7 +431,7 @@ function BotTaskResults({ projectId, cwd, conversationId, empty }: {
         refreshAgain = false
         try {
           const results = await api.listBotResults!(projectId, cwd, conversationId)
-          if (active) { setRows(results); setFailure('') }
+          if (active) { setRows(projectBotResultRows(results)); setFailure('') }
         } catch (error) {
           if (active) setFailure(errorMessage(error))
         }
@@ -435,7 +448,10 @@ function BotTaskResults({ projectId, cwd, conversationId, empty }: {
       {failure} <button type="button" onClick={() => retry.current?.()}>{chinese ? '重新读取' : 'Retry'}</button>
     </div> : null}
     {rows.length ? <section className="headless-bot-results" aria-label={chinese ? '子任务结果' : 'Child task results'}>
-      {rows.map((row) => <BotResultCard key={row.id} row={row} chinese={chinese} />)}
+      <small className="headless-bot-results__summary">{chinese
+        ? `${rows.filter(({ status }) => status === 'completed').length} 项完成 · ${rows.filter(({ status }) => status === 'failed' || status === 'interrupted').length} 项失败或中断 · ${rows.filter(({ status }) => status === 'running' || status === 'idle').length} 项执行中或待验收`
+        : `${rows.filter(({ status }) => status === 'completed').length} completed · ${rows.filter(({ status }) => status === 'failed' || status === 'interrupted').length} failed or interrupted · ${rows.filter(({ status }) => status === 'running' || status === 'idle').length} active or awaiting review`}</small>
+      {rows.map((row) => <BotResultCard key={`${row.source ?? 'agent'}:${row.id}:${row.generation}`} row={row} chinese={chinese} />)}
     </section> : !failure ? empty : null}
   </>
 }

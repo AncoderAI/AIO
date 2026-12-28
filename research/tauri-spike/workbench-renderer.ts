@@ -1,4 +1,5 @@
 import { runHeadlessTask } from '../../src/lib/headless-task'
+import { mergeBotResult, projectBotConversationId } from '../../src/lib/project-bot'
 import { TerminalReplayBuffer } from '../../src/lib/terminal-replay'
 import type { BotRecoveryResult, HeadlessJob, HeadlessStartOptions, PrimeWorkApi, TerminalCreatedEvent, TerminalDataEvent, TerminalExitEvent } from '../../src/types/api'
 
@@ -182,20 +183,50 @@ function subscribe(eventName: string, callback: (payload: unknown) => void, noti
 
 function domainApi(domain: DesktopDomain): object {
   const wireDomain = domainNames[domain]
+  let cached: { key: string; cursor: number; rows: Map<string, BotRecoveryResult> } | undefined
+  let revision = 0
   return new Proxy(Object.create(null) as object, {
     get(_target, property) {
       if (typeof property !== 'string') return undefined
       if (domain === 'headless' && property === 'listBotResults') {
         return async (projectId: string, cwd: string, conversationId: string) => {
-          const results = new Map<string, BotRecoveryResult>()
+          const key = JSON.stringify([projectId, cwd, conversationId])
+          const version = ++revision
+          if (cached?.key !== key) cached = undefined
+          const since = cached?.cursor ?? 0
+          const results = new Map(cached?.rows)
           let offset = 0
+          let restarts = 0
+          let cursor: number | undefined
           while (true) {
-            const page = await request<{ rows: BotRecoveryResult[]; next?: number }>(
-              'headless:list-bot-results', [projectId, cwd, conversationId, offset],
+            const args = [projectId, cwd, conversationId, offset]
+            if (conversationId === projectBotConversationId(projectId)) args.push(since)
+            const page = await request<{ rows: BotRecoveryResult[]; next?: number; cursor?: number; reset?: boolean; activeIds?: string[] }>(
+              'headless:list-bot-results', args,
             )
-            for (const row of page.rows) results.set(row.id, row)
-            if (page.next === undefined) return [...results.values()]
+            if (!offset) {
+              cursor = page.cursor
+              if (page.reset || cursor === undefined) results.clear()
+              else if (page.activeIds) {
+                const retained = new Set(page.activeIds)
+                for (const [id, row] of results) if (!retained.has(row.id)) results.delete(id)
+              }
+            } else if (cursor !== page.cursor) {
+              // A result moved between pages. Restart from the last committed snapshot.
+              if (version !== revision) throw new Error('Bot result request superseded')
+              if (++restarts > 3) throw new Error('Bot results changed during pagination. Retry to refresh.')
+              offset = 0
+              results.clear()
+              for (const [id, row] of cached?.key === key ? cached.rows : []) results.set(id, row)
+              continue
+            }
+            for (const row of page.rows) mergeBotResult(results, row)
+            if (page.next === undefined) {
+              if (version === revision && cursor !== undefined) cached = { key, cursor, rows: results }
+              return [...results.values()]
+            }
             if (page.next <= offset) throw new Error('Invalid bot result offset')
+            if (version !== revision && cursor !== undefined) throw new Error('Bot result request superseded')
             offset = page.next
           }
         }

@@ -252,7 +252,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         tasks: [{ task: 'inspect', agent: 'codex', prompt: 'remember-secret' }],
       }))
       const child = JSON.parse(await runCli(['project-task-wait', 'inspect', '--json']))
-      text = JSON.stringify({ child, hasSkill: prompt.includes('project-task-plan'), reports, restricted, denied, sent: JSON.parse(sent), memory, recalled: prompt.includes('长期约定-123') })
+      text = JSON.stringify({ child, hasSkill: prompt.includes('project-task-plan') && prompt.includes('partial failure'), reports, restricted, denied, sent: JSON.parse(sent), memory, recalled: prompt.includes('长期约定-123') })
     } else if (prompt.includes('PROJECT DELIVERY')) {
       text = resumed ? 'ORIGINAL BOT RECEIVED' : 'WRONG SESSION'
     } else if (prompt.includes('CHECK SHARED MEMORY')) {
@@ -369,8 +369,20 @@ describe('named Bot tasks through a restarted workbench process', () => {
       expect(await waitForJob(service, sent.id.slice(4))).toMatchObject({
         resume: ordinaryResult.resume, botConversationId: ordinaryResult.botConversationId, text: 'ORIGINAL BOT RECEIVED',
       })
+      const receipts = (since?: number) => service.request<{ rows: unknown[]; cursor: number; reset: boolean }>(
+        'headless:list-bot-results', owner.id, owner.primaryFolder, bot.botConversationId, 0, since ?? 0,
+      )
+      const snapshot = await receipts()
+      expect(snapshot.rows).toHaveLength(2)
+      expect(snapshot.rows).toEqual(expect.arrayContaining([
+        expect.objectContaining({ source: 'bot', id: sent.id, status: 'idle', result: 'ORIGINAL BOT RECEIVED' }),
+        expect.objectContaining({ source: 'agent', task: 'inspect', status: 'completed' }),
+      ]))
+      expect(await receipts(snapshot.cursor)).toMatchObject({ rows: [], reset: false })
+      expect(await receipts(Number.MAX_SAFE_INTEGER)).toMatchObject({ rows: snapshot.rows, reset: true })
       await service.close()
       service = start()
+      expect(await receipts(snapshot.cursor)).toMatchObject({ rows: snapshot.rows, reset: true })
       await expect(service.request('headless:start', { ...ordinary, role: undefined, resume: result.resume })).rejects.toThrow(/requires its authorized identity/)
       await expect(service.request('headless:start', { ...ordinary, resume: result.resume })).rejects.toThrow(/requires its authorized identity/)
       await expect(service.request('coding:send', { provider: 'codex', cwd: owner.primaryFolder, sessionId: result.resume, prompt: 'spoof' })).rejects.toThrow(/requires its authorized identity/)

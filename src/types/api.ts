@@ -1046,9 +1046,11 @@ export interface BotRecoveryResult {
   id: string
   task: string
   agent: HeadlessProvider
+  source?: 'bot' | 'agent'
+  cwd?: string
   model?: string
   generation: number
-  status: 'completed' | 'interrupted' | 'failed'
+  status: 'running' | 'idle' | 'completed' | 'interrupted' | 'failed'
   result?: string
   error?: string
   canContinue: boolean

@@ -535,6 +535,43 @@ describe('HeadlessBotWorkspace', () => {
     expect(run).not.toHaveBeenCalled()
   })
 
+  it('merges Bot and Agent results once and keeps partial failure visible', async () => {
+    const completed = { id: 'shared-id', task: 'frontend check', source: 'bot', cwd: '/repo/frontend', generation: 1,
+      agent: 'claude', status: 'completed', result: 'UI is ready', canContinue: true, updatedAt: '2026-12-08T00:00:01Z' } satisfies BotRecoveryResult
+    const failed = { id: 'shared-id', task: 'API review', source: 'agent', cwd: '/repo/api', generation: 1,
+      agent: 'codex', status: 'failed', error: 'Contract mismatch', canContinue: true, updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult
+    Object.assign(window.prime!.headless!, { listBotResults: async () => [completed, completed, failed, failed] })
+    await render()
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+    expect(container.textContent).toContain('1 completed · 1 failed or interrupted')
+    expect(container.textContent).toContain('frontend check · Bot · Claude Code')
+    expect(container.textContent).toContain('API review · Agent · Codex')
+  })
+
+  it('does not treat idle Bot work as successful and replaces cursor-reset snapshots', async () => {
+    const idle = { id: 'bot-task', task: 'waiting for review', source: 'bot', generation: 1, agent: 'claude',
+      status: 'idle', canContinue: true, updatedAt: '2026-12-08T00:00:01Z' } satisfies BotRecoveryResult
+    const running = { id: 'agent-task', task: 'checking API', source: 'agent', generation: 1, agent: 'codex',
+      status: 'running', canContinue: true, updatedAt: '2026-12-08T00:00:02Z' } satisfies BotRecoveryResult
+    const reset = { ...running, status: 'failed', error: 'Disconnected', updatedAt: '2026-12-08T00:00:03Z' } satisfies BotRecoveryResult
+    const snapshots = [[idle, running], [idle, reset]]
+    const listBotResults = vi.fn(async () => snapshots.shift() ?? [idle, reset])
+    let notify: (() => void) | undefined
+    Object.assign(window.prime!.headless!, {
+      listBotResults,
+      onBotResultsChanged: (listener: () => void) => { notify = listener; return () => undefined },
+    })
+    await render()
+    expect(container.textContent).toContain('0 completed · 0 failed or interrupted')
+    expect(container.textContent).toContain('Idle, awaiting review')
+    expect(container.textContent).toContain('Running')
+    await act(async () => notify?.())
+    expect(container.textContent).toContain('0 completed · 1 failed or interrupted')
+    expect(container.textContent).toContain('Failed')
+    expect(container.textContent).not.toContain('Running')
+    expect(container.querySelectorAll('.headless-bot-result')).toHaveLength(2)
+  })
+
   it('keeps the newest input below child results and follows late layout changes until the reader scrolls up', async () => {
     const results = deferred<BotRecoveryResult[]>()
     Object.assign(window.prime!.headless!, { listBotResults: () => results.promise })

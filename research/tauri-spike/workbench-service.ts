@@ -64,7 +64,8 @@ import { BotControlService } from './bot-control'
 import { botConversationOwnerId, parseBotConversationId, PROJECT_BOT_PREFIX, projectBotConversationId } from './bot-conversation'
 import { BotConversationIndex, restoreIndexedBotSession } from './bot-conversation-index'
 import { checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope } from './project-bot-service'
-import { projectTaskOwner } from './project-bot/agent-access'
+import { ProjectResults } from './project-bot/results'
+import { projectBotScope } from './project-bot/service'
 import { ProjectBotLifecycle } from './project-bot/lifecycle'
 import { ProjectBotTerminalView } from './project-bot-terminal-view'
 import { ProjectActivity } from './project-activity'
@@ -222,6 +223,8 @@ function finishTerminalSubmission(id: string, controller: AbortController): void
   if (terminalSubmissionControllers.get(id) === controller) terminalSubmissionControllers.delete(id)
 }
 const projectActivity = new ProjectActivity()
+const projectResults = new ProjectResults(projectActivity, () => emit({ event: 'headless:bot-results-changed', payload: null }),
+  error => diagnostic('[workbench-service] Project Bot receipts: ' + errorMessage(error)))
 const terminalProjects = new Map<string, string>()
 const terminalOwner: TerminalOwner = {
   id: 1,
@@ -961,6 +964,7 @@ async function sendExistingBot(context: ServiceContext, scope: RemoteScope, id: 
   }, context.botConversations, scope, id, prompt), lifecycle?.delivery(scope, id) ?? {}])
   signal.throwIfAborted()
   const job = await dispatch(context, { id, channel: 'headless:start', args: [{ ...options, ...delivery }] }, signal) as HeadlessJob
+  if (lifecycle) projectResults.bind(scope.projectId, scope.cwd, id, context.headless.get(job.id))
   return { id: 'job:' + job.id, status: job.status }
 }
 
@@ -1266,8 +1270,11 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
       const resultProjectId = worktree?.projectId ?? projectId
       if (!context.namedTasks) throw new Error('Bot task service is unavailable')
       const owner = botConversationOwnerId(resultProjectId, cwd, conversationId)
-      const rows = (await context.namedTasks.listResults(conversationId === projectBotConversationId(resultProjectId)
-        ? projectTaskOwner(resultProjectId, cwd, owner) : owner)).slice(offset)
+      const isProject = conversationId === projectBotConversationId(resultProjectId)
+      const delta = isProject ? await projectResults.read(resultProjectId, cwd,
+        requireInteger(request.args[4] ?? 0, 'result cursor', 0, Number.MAX_SAFE_INTEGER), context.namedTasks,
+        (await projectBotScope(context, resultProjectId, cwd, 'project-read')).ownsCwd) : undefined
+      const rows = (delta?.rows ?? await context.namedTasks.listResults(owner)).slice(offset)
       const page = [] as typeof rows
       let bytes = 0
       for (const row of rows) {
@@ -1277,7 +1284,8 @@ async function dispatch(context: ServiceContext, request: WireRequest, startSign
         bytes += rowBytes
       }
       const next = offset + page.length
-      return { rows: page, ...(next < offset + rows.length ? { next } : {}) }
+      return { rows: page, ...(next < offset + rows.length ? { next } : {}),
+        ...(delta ? { cursor: delta.cursor, reset: delta.reset, activeIds: delta.activeIds } : {}) }
     }
     case 'coding:status': {
       const plugins = await context.codingPlugins.list()
@@ -1891,6 +1899,7 @@ async function prepareProjectMemory(context: ServiceContext, projectId: string, 
 async function createContext(appDataPath: string, resourceRoot: string, smoke: boolean, liveCli: boolean): Promise<ServiceContext> {
   if (!isAbsolute(appDataPath) || !isAbsolute(resourceRoot)) throw new TypeError('Workbench paths must be absolute')
   await mkdir(appDataPath, { recursive: true })
+  await projectResults.restore(resolve(appDataPath, 'project-bot-results-v1.json'))
   const ompBotConfigOverlayPath = resolve(appDataPath, 'omp-bot-config.yml')
   await writeFile(ompBotConfigOverlayPath, 'tools:\n  approval:\n    wait: deny\n', { mode: 0o600 })
   const resourceInfo = await lstat(resourceRoot)
@@ -2223,6 +2232,7 @@ async function createContext(appDataPath: string, resourceRoot: string, smoke: b
       if (owner && job.botConversationId !== projectBotConversationId(owner)) {
         projectActivity.record(owner, job.role === 'bot' ? 'bot' : 'session', job.id, job.status)
       }
+      projectResults.changed(job)
       emit({ event: 'headless:event', payload: job })
       if (job.status === 'running' && job.projectId && job.resume) {
         void headlessRecovery.updateResume(job.projectId, job.resume)
@@ -2503,7 +2513,7 @@ After context compaction or a restart, use task-list --json to find your existin
       return record
     },
   }), {
-    onResultsChanged: () => emit({ event: 'headless:bot-results-changed', payload: null }),
+    onResultsChanged: task => projectResults.taskChanged(task),
     reconcile: async (input) => {
       // A resume checkpoint alone cannot establish the outcome of the interrupted turn.
       if (!supportsNamedBotNativeHistory(input.agent)) return {}
@@ -2524,7 +2534,11 @@ After context compaction or a restart, use task-list --json to find your existin
   }, { acquire: acquireCapacity })
   context.namedTasks = namedTasks
   const projectBotLifecycle = new ProjectBotLifecycle(resolve(appDataPath, 'project-bot-lifecycle-v1.json'), {
-    start: (options, signal) => dispatch(context, { id: randomUUID(), channel: 'headless:start', args: [options] }, signal) as Promise<HeadlessJob>,
+    start: async (options, signal, name) => {
+      const job = await dispatch(context, { id: randomUUID(), channel: 'headless:start', args: [options] }, signal) as HeadlessJob
+      projectResults.bind(options.projectId!, options.cwd, name, context.headless.get(job.id))
+      return job
+    },
     waitForSession: async (started, signal) => {
       signal.throwIfAborted()
       let job = context.headless.get(started.id)
@@ -2580,6 +2594,7 @@ After context compaction or a restart, use task-list --json to find your existin
         agentWorktrees: context.agentWorktrees,
         terminalRestores: context.terminalRestores,
         terminals: projectBotTerminals,
+        projectResults,
         headless: context.headless,
         namedTasks,
         listSessions: (history) => listProjectHeadlessSessions(context, history),
@@ -2917,6 +2932,7 @@ After context compaction or a restart, use task-list --json to find your existin
   const results = await Promise.all([
     waitForShutdown('headless checkpoint', finishHeadless(), 1_200, shutdownDeadline),
     waitForShutdown('coding checkpoint', finishCoding(), 1_200, shutdownDeadline),
+    waitForShutdown('Project Bot receipts', projectResults.flush(), 1_200, shutdownDeadline),
     waitForShutdown('Bot conversation checkpoint', context.botConversations.flush(), 1_200, shutdownDeadline),
     waitForShutdown('launch ledger close', context.launchLedger.close(), 1_200, shutdownDeadline),
     waitForShutdown('OMP metadata checkpoint', context.flushOmpMetadata(), 1_200, shutdownDeadline),

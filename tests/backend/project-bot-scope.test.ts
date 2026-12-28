@@ -13,6 +13,8 @@ import {
   checkProjectBotResume, type HistoryScope, ownsTranscript, projectBotTarget, readProjectBot, resolveMemoryOwner, validateProjectBotScope,
 } from '../../research/tauri-spike/project-bot-service'
 import { ProjectBotTerminalView } from '../../research/tauri-spike/project-bot-terminal-view'
+import { ProjectActivity } from '../../research/tauri-spike/project-activity'
+import { ProjectResults } from '../../research/tauri-spike/project-bot/results'
 import type { AgentWorktreeRecord } from '../../src/types/api'
 
 const roots: string[] = []
@@ -62,6 +64,23 @@ async function fixture() {
 }
 
 describe('Project Bot scope', () => {
+  it('keeps a failed Bot readable after eviction without duplicating live jobs or bypassing grants', async () => {
+    const { deps, cwd, jobs, project } = await fixture()
+    const projectResults = new ProjectResults(new ProjectActivity(), vi.fn())
+    const job = { id: 'lost', projectId: project.id, cwd, pluginId: 'codex', role: 'bot', status: 'failed',
+      text: 'evidence', error: 'check failed' } as const
+    projectResults.bind(project.id, cwd, 'check', job)
+    const read = (command: ProjectBotCommand, params = '') => readProjectBot({ ...deps, projectResults },
+      { projectId: project.id, cwd }, command, projectBotQuery(command, new URLSearchParams(params)))
+    jobs.push(job)
+    expect(await read('project-board')).toMatchObject({ total: 1 })
+    jobs.pop()
+    expect(await read('project-board')).toMatchObject({ total: 1, rows: [{ id: 'job:lost', status: 'failed' }] })
+    expect(await read('project-read', 'id=job:lost')).toMatchObject({ text: 'evidence', error: 'check failed' })
+    projectResults.bind(project.id, cwd, 'other', { ...job, id: 'foreign', projectId: 'another' })
+    expect(await read('project-read', 'id=job:foreign')).toEqual({ available: false })
+  })
+
   it('starts only an indexed same-project Bot through the project-send route', async () => {
     const { deps, cwd, root } = await fixture()
     const index = new BotConversationIndex(join(root, 'index.json'))

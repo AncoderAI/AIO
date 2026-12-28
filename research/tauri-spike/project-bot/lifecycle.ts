@@ -31,7 +31,7 @@ interface ProjectBotLifecycleState { version: 1; bots: ProjectBotRecord[] }
 export interface ProjectBotLifecycleScope { projectId: string; cwd: string; ownerId: string }
 
 export interface ProjectBotLifecycleDependencies {
-  start(options: HeadlessStartOptions, signal: AbortSignal): Promise<HeadlessJob>
+  start(options: HeadlessStartOptions, signal: AbortSignal, name: string): Promise<HeadlessJob>
   waitForSession(job: HeadlessJob, signal: AbortSignal): Promise<HeadlessJob & { resume: string }>
   cancel(jobId: string): Promise<boolean>
   active(projectId: string): HeadlessJob[]
@@ -45,7 +45,7 @@ export interface ProjectBotLifecycleSummary extends Omit<ProjectBotRecord, 'owne
   generation: string
 }
 
-function validProvider(value: unknown): value is HeadlessProvider {
+export function validProvider(value: unknown): value is HeadlessProvider {
   return value === 'omp' || value === 'claude' || value === 'codex' || value === 'grok-build' || value === 'pi'
 }
 
@@ -113,7 +113,7 @@ export class ProjectBotLifecycle {
     const started = await this.dependencies.start({
       pluginId: input.agent, projectId: scope.projectId, cwd: path, prompt: input.prompt,
       model: input.model, role: 'bot', botConversationId: conversationId,
-    }, signal)
+    }, signal, input.name)
     const job = await this.dependencies.waitForSession(started, signal).catch(async (error) => {
       await this.dependencies.cancel(started.id).catch(() => false)
       throw error
@@ -287,17 +287,21 @@ export class ProjectBotLifecycle {
   private async update(change: (state: ProjectBotLifecycleState) => ProjectBotLifecycleState) {
     this.writes = this.writes.catch(() => undefined).then(async () => {
       const next = change(this.state)
-      await mkdir(dirname(this.statePath), { recursive: true })
-      const temporary = `${this.statePath}.${randomUUID()}.tmp`
-      try {
-        await writeFile(temporary, `${JSON.stringify(next)}\n`, { encoding: 'utf8', mode: 0o600 })
-        await rename(temporary, this.statePath)
-      } catch (error) {
-        await rm(temporary, { force: true }).catch(() => undefined)
-        throw error
-      }
+      await writeProjectState(this.statePath, next)
       this.state = next
     })
     await this.writes
+  }
+}
+
+export async function writeProjectState(path: string, next: unknown) {
+  await mkdir(dirname(path), { recursive: true })
+  const temporary = `${path}.${randomUUID()}.tmp`
+  try {
+    await writeFile(temporary, `${JSON.stringify(next)}\n`, { encoding: 'utf8', mode: 0o600 })
+    await rename(temporary, path)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
   }
 }
