@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -15,6 +15,19 @@ async function fixture() {
 }
 
 describe('Project Bot host control', () => {
+  it('fails closed on conflicting persisted scopes and retries after repair', async () => {
+    const { control, path, scope } = await fixture()
+    await control.manage(scope, { action: 'pause', reason: 'user' })
+    const original = await readFile(path, 'utf8')
+    const state = JSON.parse(original)
+    state.scopes.unshift({ ...state.scopes[0], paused: false, cwd: scope.cwd + '/.' })
+    await writeFile(path, JSON.stringify(state))
+    const restored = new ProjectBotControl(path)
+    await expect(restored.assertDispatch(scope)).rejects.toThrow('Invalid Project Bot control state')
+    await writeFile(path, original)
+    await expect(restored.assertDispatch(scope)).rejects.toThrow('paused')
+  })
+
   it('orders takeover and old stop admission without blocking another project', async () => {
     const { control, scope } = await fixture()
     const target = { kind: 'task' as const, task: 'audit' }

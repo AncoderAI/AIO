@@ -174,7 +174,11 @@ export class ProjectBotControl {
         || !Array.isArray((parsed as ControlState).scopes) || !(parsed as ControlState).scopes.every(validRecord)) {
         throw new Error('Invalid Project Bot control state')
       }
-      this.state = { version: 1, scopes: (parsed as ControlState).scopes.map((entry) => ({ ...entry, cwd: resolve(entry.cwd) })) }
+      const scopes = (parsed as ControlState).scopes
+      if (new Set(scopes.map(key)).size !== scopes.length) {
+        throw new Error('Invalid Project Bot control state')
+      }
+      this.state = { version: 1, scopes: scopes.map((entry) => ({ ...entry, cwd: resolve(entry.cwd) })) }
     }, (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error }).catch((error) => {
       this.loaded = undefined
       throw error
