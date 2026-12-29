@@ -1,0 +1,93 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { BotRecoveryResult } from '../../src/types/api'
+import { checkLimits, checkParents, dependencies } from '../../research/tauri-spike/project-bot/admission'
+import { ProjectBotControl } from '../../research/tauri-spike/project-bot/control'
+import { writeProjectState } from '../../research/tauri-spike/project-bot/lifecycle'
+import { instructions, metadataPath } from '../../research/tauri-spike/project-bot/tools'
+
+let cwd: string
+const signal = new AbortController().signal
+const receipt = (status: BotRecoveryResult['status'], generation = 1): BotRecoveryResult => ({
+  id: 'build-' + generation, task: 'build', agent: 'codex', source: 'agent', status, generation,
+  updatedAt: new Date().toISOString(), canContinue: false,
+})
+beforeEach(async () => {
+  cwd = await mkdtemp(join(tmpdir(), 'aio-admission-'))
+  const root = 'research/tauri-spike/project-bot/skills/project-limits/'
+  vi.stubGlobal('AIO_PROJECT_TOOLS', {
+    limits: await readFile(root + 'SKILL.md', 'utf8'),
+    limitsScript: await readFile(root + 'scripts/limits.mjs', 'utf8'),
+  })
+})
+afterEach(async () => {
+  vi.unstubAllGlobals()
+  await rm(cwd, { recursive: true, force: true })
+})
+
+it('serializes contenders, counts uncertain restart receipts and releases confirmed slots', async () => {
+  expect(instructions('limits')).toContain('limits.json')
+  const scope = { cwd, projectId: 'p', ownerId: 'coordinator' }
+  const path = join(cwd, 'control.json')
+  const control = new ProjectBotControl(path)
+  await writeProjectState(metadataPath(cwd, 'p', 'limits'), { ...scope, maxConcurrent: 1, budget: null })
+  const rows: BotRecoveryResult[] = []
+  const start = () => control.run(scope, async () => {
+    await checkLimits(cwd, 'p', cwd, rows, 1, signal)
+    rows.push(receipt('running'))
+  })
+  const results = await Promise.allSettled([start(), start()])
+  expect(results.map(result => result.status)).toEqual(['fulfilled', 'rejected'])
+  expect(rows).toHaveLength(1)
+  const restart = new ProjectBotControl(path)
+  rows[0] = { ...receipt('interrupted'), unconfirmed: true }
+  await expect(restart.run(scope, () => checkLimits(cwd, 'p', cwd, rows, 1, signal))).rejects.toThrow('concurrency_full')
+  rows[0] = receipt('completed')
+  await expect(restart.run(scope, () => checkLimits(cwd, 'p', cwd, rows, 1, signal))).resolves.toMatchObject({ maxConcurrent: 1 })
+  await expect(checkLimits(cwd, 'p', cwd, rows, 2, signal)).rejects.toThrow('request_exceeds_limit')
+  await expect(checkLimits(cwd, 'p', cwd, rows, 1, signal, false)).rejects.toThrow('unsupported')
+})
+
+it('blocks unknown upper bounds, exhausted budgets and missing scripts without leaking policy', async () => {
+  for (const budget of [0, 100]) {
+    await writeProjectState(metadataPath(cwd, 'p', 'limits'), { cwd, projectId: 'p', maxConcurrent: null, budget })
+    await expect(checkLimits(cwd, 'p', cwd, [], 1, signal)).rejects.toThrow('unsupported')
+    await expect(checkLimits(cwd, 'other', cwd, [], 1, signal)).resolves.toEqual({ maxConcurrent: null, budget: null })
+  }
+  vi.stubGlobal('AIO_PROJECT_TOOLS', {})
+  await expect(checkLimits(cwd, 'p', cwd, [], 1, signal)).rejects.toThrow('Missing bundled')
+})
+
+it('persists known receipt edges and rejects a stale generation without rewriting the graph', async () => {
+  const rows = [{ ...receipt('completed'), accepted: true as const }]
+  const plan = { tasks: ['test', 'lint'], refs: [{ id: 'build-1', generation: 1 }] }
+  const snapshot = await dependencies(cwd, 'p', cwd, rows, undefined, async () => {}, plan)
+  expect(snapshot.filter(node => node.dependsOn.includes('build')).map(node => node.task)).toEqual(plan.tasks)
+  const retry = [...rows, receipt('failed', 2)]
+  await expect(dependencies(cwd, 'p', cwd, retry, undefined, async () => {}, plan)).rejects.toThrow('latest')
+  const refreshed = await dependencies(cwd, 'p', cwd, retry)
+  expect(() => checkParents(refreshed, ['test'])).toThrow('acceptance')
+})
+
+it('rejects cycles and unauthorized writes before persistence, then resumes only after latest acceptance', async () => {
+  const set = (task: string, parents: string[], rows: BotRecoveryResult[] = []) =>
+    dependencies(cwd, 'p', cwd, rows, { action: 'set', task, parents }, async () => {})
+  const graph = await set('test', ['build'])
+  await expect(set('build', ['test'])).rejects.toThrow('cycle')
+  await expect(dependencies(cwd, 'p', cwd, [], { action: 'set', task: 'test', parents: [] },
+    async () => { throw new Error('revoked') })).rejects.toThrow('revoked')
+  expect(await dependencies(cwd, 'p', cwd, [])).toEqual(graph)
+  expect(await dependencies(cwd, 'other', cwd, [])).toEqual([])
+  const failed = [receipt('failed')]
+  await expect(set('build', [], failed)).rejects.toThrow('unstarted')
+  expect(() => checkParents(graph, ['test'])).toThrow('acceptance')
+  const retry = receipt('completed', 2)
+  for (const rows of [failed, [...failed, retry]]) {
+    const snapshot = await dependencies(cwd, 'p', cwd, rows)
+    expect(() => checkParents(snapshot, ['test'])).toThrow('acceptance')
+  }
+  const accepted = await dependencies(cwd, 'p', cwd, [...failed, { ...retry, accepted: true }])
+  expect(() => checkParents(accepted, ['test'])).not.toThrow()
+})

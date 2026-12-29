@@ -129,6 +129,7 @@ export interface StartNamedBotTaskInput {
 }
 
 export interface ContinueNamedBotTaskOptions {
+  beforeStart?(): Promise<void>
   requestId?: string
   admissionSignal?: AbortSignal
   environment?: Record<string, string>
@@ -679,6 +680,7 @@ export class NamedBotTaskService {
     const findReceipt = () => requestId ? task.receipts?.find((entry) => entry.requestId === requestId) : undefined
     const existing = findReceipt()
     if (existing) return replay(existing)
+    await options.beforeStart?.()
     this.assertAvailable(task, ownerId, taskName)
     if (!task.resume) throw new Error('This named Bot task has no saved continuation point')
     nativeCommand(task.agent, prompt)

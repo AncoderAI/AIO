@@ -10,7 +10,7 @@ declare const AIO_PROJECT_TOOLS: Record<string, string>
 
 export function instructions(name: unknown) {
   if (typeof name !== 'string' || !['init', 'policy', 'approvals', 'git', 'usage', 'automation', 'repos', 'routing',
-    'handoff', 'review', 'messaging', 'resources'].includes(name)
+    'handoff', 'review', 'messaging', 'resources', 'limits', 'dependencies'].includes(name)
     || typeof AIO_PROJECT_TOOLS === 'undefined' || !AIO_PROJECT_TOOLS[name]?.trim()) {
     throw new Error('Project Skill unavailable')
   }
@@ -18,7 +18,7 @@ export function instructions(name: unknown) {
 }
 
 export function runSkill(name: 'draft' | 'policy' | 'pending' | 'status' | 'track' | 'automation' | 'plan' | 'repository' | 'routing'
-  | 'handoff' | 'review' | 'messaging' | 'resources',
+  | 'handoff' | 'review' | 'messaging' | 'resources' | 'limits',
   input: unknown, cwd: string, signal: AbortSignal): Promise<Record<string, any>> {
   const script = AIO_PROJECT_TOOLS[name + 'Script']
   if (!script) throw new Error('Missing bundled project script')

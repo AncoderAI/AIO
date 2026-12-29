@@ -1,4 +1,5 @@
 import { mergeBotResult, projectBotOverview, type ProjectBotOverviewItem } from '../lib/project-bot'
+import { ProjectDependencyGraph, type ProjectDependencyTask } from './ProjectDependencyGraph'
 import { interruptedBotTurn } from '../lib/bot-interruption'
 import { usePrediction } from '@/hooks/usePrediction'
 import { interleaveSteeredInputs } from '../lib/steered-inputs'
@@ -496,7 +497,8 @@ function projectBotResultRows(rows: readonly BotRecoveryResult[]): BotRecoveryRe
     || left.task.localeCompare(right.task) || left.generation - right.generation)
 }
 
-function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overview, onOpenOriginalSession }: {
+function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overview, onOpenOriginalSession, onEdit }: {
+  onEdit(task: string): void
   projectId: string; cwd: string; conversationId: string; empty: ReactNode
   onAction(action: OverviewAction, item: ProjectBotOverviewItem): void
   overview: boolean
@@ -505,6 +507,8 @@ function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overv
   const { locale } = useI18n()
   const chinese = locale === 'zh-CN'
   const [rows, setRows] = useState<BotRecoveryResult[]>([])
+  const [graph, setGraph] = useState<ProjectDependencyTask[]>([])
+  const graphRoot = useRef<HTMLDivElement>(null)
   const [failure, setFailure] = useState('')
   const retry = useRef<() => void>(undefined)
   useEffect(() => {
@@ -521,6 +525,10 @@ function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overv
         try {
           const results = await api.listBotResults!(projectId, cwd, conversationId)
           if (active) { setRows(projectBotResultRows(results)); setFailure('') }
+          if (overview && api.projectDependencies) {
+            const nodes = await api.projectDependencies(projectId, cwd, conversationId)
+            if (active) setGraph(nodes)
+          }
         } catch (error) {
           if (active) setFailure(errorMessage(error))
         }
@@ -531,11 +539,19 @@ function BotTaskResults({ projectId, cwd, conversationId, empty, onAction, overv
     const unsubscribe = api.onBotResultsChanged?.(retry.current)
     void refresh()
     return () => { active = false; retry.current = undefined; unsubscribe?.() }
-  }, [projectId, cwd, conversationId])
+  }, [projectId, cwd, conversationId, overview])
   return <>
     {failure ? <div role="alert" className="headless-bot-workspace__error">
       {failure} <button type="button" onClick={() => retry.current?.()}>{chinese ? '重新读取' : 'Retry'}</button>
     </div> : null}
+    {overview && graph.length > 0 && <div ref={graphRoot}>
+      <ProjectDependencyGraph tasks={graph} locale={locale} onEditDependencies={onEdit} onLocate={id => {
+        const target = Array.from(graphRoot.current?.querySelectorAll<HTMLElement>('[data-task-id]') ?? [])
+          .find(node => node.dataset.taskId === id)
+        target?.scrollIntoView?.({ block: 'nearest' })
+        target?.querySelector<HTMLButtonElement>(':scope > button')?.focus()
+      }} />
+    </div>}
     {rows.length ? overview
       ? <ProjectBotOverviewView rows={rows} chinese={chinese} onAction={onAction} onOpenOriginalSession={onOpenOriginalSession} />
       : <section className="headless-bot-results" aria-label={chinese ? '子任务结果' : 'Child task results'}>
@@ -2328,6 +2344,13 @@ export const HeadlessBotWorkspace = forwardRef<HeadlessBotWorkspaceHandle, {
         ? <BotTaskResults key={JSON.stringify([projectId, cwd, handoffEnabled ? 'bot' : choice, conversationId])} projectId={projectId} cwd={cwd}
           conversationId={conversationId} empty={showEmpty && !displayedMessages.length
             ? <p className="headless-bot-workspace__empty">{t('headlessBot.empty', { bot: providerName })}</p> : null}
+          onEdit={task => {
+            if (!key) return
+            const text = locale === 'zh-CN' ? `将未启动任务 ${task} 的前置任务修改为：` : `Change prerequisites for pending task ${task} to: `
+            patch(key, current => ({ ...current, draft: current.draft.trim() ? current.draft + '\n\n' + text : text }))
+            onDraftContentChange?.(true)
+            document.querySelector<HTMLTextAreaElement>('.headless-bot-workspace:not([hidden]) [data-testid="headless-bot-input"]')?.focus()
+          }}
           onAction={requestOverviewAction} overview={projectBot} onOpenOriginalSession={onOpenOriginalSession} />
         : !readOnly && showEmpty && !displayedMessages.length && (choice !== 'omp' || role === 'bot')
           ? <p className="headless-bot-workspace__empty">{choice === 'none' ? selectCopy : role === 'bot' ? t('headlessBot.empty', { bot: providerName }) : ordinaryCopy.empty}</p> : null}

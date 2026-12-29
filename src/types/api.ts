@@ -1042,6 +1042,13 @@ export interface HeadlessToolProgress {
   pattern?: string
 }
 
+export interface ProjectDependencyTask {
+  id: string
+  task: string
+  dependsOn: readonly string[]
+  status: 'pending' | 'running' | 'review' | 'accepted' | 'failed' | 'cancelled'
+}
+
 export interface BotRecoveryResult {
   id: string
   task: string
@@ -1384,6 +1391,7 @@ export interface PrimeWorkApi {
     offerBotInput?(id: string, inputId: string, text: string): Promise<boolean>
     onEvent(callback: (job: HeadlessJob) => void): () => void
     listBotResults?(projectId: string, cwd: string, conversationId: string): Promise<BotRecoveryResult[]>
+    projectDependencies?(projectId: string, cwd: string, conversationId: string): Promise<ProjectDependencyTask[]>
     decideProjectApproval?(projectId: string, id: string, decision: 'approve' | 'reject'): Promise<unknown>
     projectBotDefaults?(projectId: string): Promise<{ agent?: HeadlessProvider; model?: string; reasoningEffort?: string }>
     onBotResultsChanged?(listener: () => void): () => void

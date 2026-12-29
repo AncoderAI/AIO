@@ -89,6 +89,7 @@ export interface BotQueueOptions {
     & Partial<Pick<NamedBotTaskService, 'findDispatch'>> & Partial<ProjectTaskManagement>
   manageProjectBot?(scope: { projectId: string; cwd: string; ownerId: string }, input: ProjectBotManagement, signal: AbortSignal): Promise<unknown>
   projectControl?: Pick<ProjectBotControl, 'run' | 'manage' | 'assertDispatch' | 'assertManagement'>
+  projectAdmission?(scope: { projectId: string; cwd: string }, tasks: string[], signal: AbortSignal, refs?: unknown): Promise<void>
   sendProjectBot?(scope: { projectId: string; cwd: string }, id: string, prompt: string, signal: AbortSignal): Promise<unknown>
   projectReceipts?(scope: { projectId: string; cwd: string }): Promise<import('../../src/types/api').BotRecoveryResult[]>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
@@ -885,7 +886,7 @@ export class BotControlService {
     return loading
   }
 
-  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[], requestId?: string, project = false, repository?: unknown) {
+  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[], requestId?: string, project = false, repository?: unknown, refs?: unknown) {
     const catalog = this.queueOptions?.catalog
     const namedTasks = this.queueOptions?.namedTasks
     if (!catalog || !namedTasks) throw new TypeError('Bot dispatch catalog is unavailable')
@@ -912,6 +913,10 @@ export class BotControlService {
       const accepted = () => tasks.flatMap(({ task }) =>
         priorRows.find((row) => row.task === task) ?? started.find((row) => row.task === task) ?? [])
       if (!pending.length) return { id, status: 'started', tasks: accepted(), replayed: true }
+      if (project && session.projectId) {
+        await this.queueOptions?.projectAdmission?.({ projectId: session.projectId, cwd: session.cwd },
+          pending.map(task => task.task), session.closed.signal, refs)
+      }
       const [agents, existing] = await Promise.all([catalog.listAgents(), namedTasks.list(session.ownerId)])
       const known = new Map(existing.map((row) => [row.task, row]))
       if (project) assertReplacements(existing, pending)
@@ -1013,6 +1018,7 @@ export class BotControlService {
         await this.queueOptions.projectRepository(scope, data.repository, session.closed.signal, target.task)
       }
       session.closed.signal.throwIfAborted()
+      if (target?.kind === 'bot') await this.queueOptions?.projectAdmission?.(scope, [], session.closed.signal)
       return start()
     })
   }
@@ -1096,6 +1102,7 @@ export class BotControlService {
           if (bot && data.action === 'create') {
             await control.assertDispatch(scope)
             await this.checkDispatchContext(scope, data)
+            await this.queueOptions?.projectAdmission?.(scope, [], signal)
           } else if (data.action !== 'list') {
             const target = bot ? { kind: 'bot' as const, id: data.id as string }
               : { kind: 'task' as const, task: data.task as string }
@@ -1177,7 +1184,7 @@ export class BotControlService {
         if (!Array.isArray(tasks) || tasks.length > 16) throw new TypeError('Invalid dispatch plan')
         if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
         const start = () => this.dispatchTasks(session, tasks.map(dispatchTask),
-          typeof requestId === 'string' ? requestId : undefined, Boolean(agentPath), agentPath ? plan.repository : undefined)
+          typeof requestId === 'string' ? requestId : undefined, Boolean(agentPath), agentPath ? plan.repository : undefined, plan.dependsOn)
         return json(response, 202, await (agentPath ? this.projectDispatch(session, undefined, start, plan) : start()))
       }
       if (workflowRoute) {
@@ -1293,6 +1300,9 @@ export class BotControlService {
             const delegated = this.delegatedNamedTaskEnvironment(session, task)
             return namedTasks.continue(session.ownerId, task, prompt, {
               requestId,
+              beforeStart: agentPath && session.projectId && this.queueOptions?.projectAdmission
+                ? () => this.queueOptions!.projectAdmission!({ projectId: session.projectId!, cwd: session.cwd }, [task], session.closed.signal)
+                : undefined,
               environment: {}, trustedEnvironment: delegated.environment, onSettled: delegated.release,
               onCapacityLease: delegated.bindCapacity,
               ...(session.pairing ? { admissionSignal: session.pairing.signal } : {}),

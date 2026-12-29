@@ -588,6 +588,27 @@ describe('HeadlessBotWorkspace', () => {
     expect(run).not.toHaveBeenCalled()
   })
 
+  it('PB23 routes one goal from the main project conversation without an executor dialog', async () => {
+    await render('project-a', '/repo', 'project-bot-project-a')
+    const goal = 'Check the authorized API and UI changes and summarize both results'
+    await typeAndSend(goal)
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0][0]).toMatchObject({ prompt: goal, botConversationId: 'project-bot-project-a' })
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('opens pending dependencies in the project draft without dispatching', async () => {
+    Object.assign(window.prime!.headless!, {
+      listBotResults: async () => [],
+      projectDependencies: async () => [{ task: 'verify', id: 'verify', dependsOn: [], status: 'pending' }],
+    })
+    await render('project-a', '/repo', 'project-bot-project-a')
+    await typeDraft('Keep this draft')
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-task-id="verify"] button[aria-label]')!.click())
+    expect(container.querySelector<HTMLTextAreaElement>('[data-testid="headless-bot-input"]')!.value).toMatch(/^Keep this draft\n\n.*verify/s)
+    expect(run).not.toHaveBeenCalled()
+  })
+
   it('prefills host-routed continue, approval, pause, and takeover actions from the overview', async () => {
     const failed = { id: 'failed', task: 'repair API', source: 'agent', sessionId: 'coding:repair', generation: 1,
       agent: 'codex', status: 'failed', error: 'Approval required', canContinue: true, approvalId: 'approval-1',

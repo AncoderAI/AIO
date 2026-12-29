@@ -194,6 +194,10 @@ function domainApi(domain: DesktopDomain): object {
       if (domain === 'headless' && property === 'projectBotDefaults') {
         return (...args: unknown[]) => request('headless:project-bot-defaults', args)
       }
+      if (domain === 'headless' && property === 'projectDependencies') {
+        return (project: string, cwd: string, conversation: string) =>
+          request('headless:list-bot-results', [project, cwd, conversation, 0, 0, 'dependencies'])
+      }
       if (domain === 'headless' && property === 'listBotResults') {
         return async (projectId: string, cwd: string, conversationId: string) => {
           const key = JSON.stringify([projectId, cwd, conversationId])

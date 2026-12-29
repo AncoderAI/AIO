@@ -126,6 +126,27 @@ async function fixture() {
 }
 
 describe('Project Bot Agent control', () => {
+  it('PB23 executes an authorized coordinator plan once and rejects ordinary and cross-project authority', async () => {
+    const { alpha, beta, ordinary, tasks, runs, native } = await fixture()
+    const plan = { requestId: 'goal-pb23-001', tasks: ['api', 'ui'].map(task => ({
+      task, agent: 'codex', prompt: 'Check ' + task + ' secret ' + randomUUID(),
+    })) }
+    const dispatch = (env: Record<string, string>, body: unknown) => request(env, '/v1/project-task-plans', {
+      method: 'POST', body: JSON.stringify(body),
+    })
+    expect((await dispatch(ordinary.env, plan)).status).toBe(403)
+    expect((await dispatch(beta.env, { ...plan, projectId: 'alpha' })).ok).toBe(false)
+    expect(runs).toHaveLength(0)
+    const result = await dispatch(alpha.env, plan)
+    expect(result.status).toBe(202)
+    expect(await result.json()).toMatchObject({ status: 'started', tasks: [{ task: 'api' }, { task: 'ui' }] })
+    await tasks.waitForProject('alpha')
+    expect(await (await dispatch(alpha.env, plan)).json()).toMatchObject({ replayed: true })
+    expect(runs).toHaveLength(2)
+    expect(native.size).toBe(2)
+    expect([...native.values()].every(session => session.projectId === 'alpha')).toBe(true)
+  })
+
   it('routes project tools and executor preferences only through the authorized project capability', async () => {
     const { alpha, ordinary, tasks, runs } = await fixture()
     const help = (env: Record<string, string>) => runBotCli(['project-tool', '--stdin', '--json'], env,
