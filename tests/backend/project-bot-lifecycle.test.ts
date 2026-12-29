@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rename, rm, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -39,6 +39,26 @@ const create = { action: 'create' as const, name: 'Frontend', agent: 'codex' as 
   model: 'gpt-exact', reason: 'Requested frontend owner', prompt: 'Fix the login form' }
 
 describe('ProjectBotLifecycle', () => {
+  it('keeps the committed generation usable after a failed close write', async () => {
+    const { root, scope, active, service } = await fixture()
+    await service.manage(scope, create, signal())
+    active.length = 0
+    const list = () => service.manage(scope, { action: 'list' }, signal())
+    const before = await list() as { bots: Array<{ id: string; generation: string }> }
+    const { id, generation } = before.bots[0]
+    const close = () => service.manage(scope, { action: 'close', id, generation, reason: 'Done' }, signal())
+    const path = join(root, 'state.json')
+    await rename(path, path + '.bak')
+    await mkdir(path)
+    await expect(close()).rejects.toThrow()
+    await rmdir(path)
+    await rename(path + '.bak', path)
+    await expect(list()).resolves.toEqual(before)
+    await expect(service.delivery(scope, id)).resolves.toEqual({ model: create.model })
+    await expect(close()).resolves.toMatchObject({ status: 'closed' })
+    await expect(service.delivery(scope, id)).rejects.toThrow('closed')
+  })
+
   it('creates a durable ordinary Bot with the exact requested agent and model', async () => {
     const { root, scope, start, service } = await fixture()
     const result = await service.manage(scope, create, signal()) as { id: string; generation: string; status: string }

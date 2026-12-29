@@ -140,13 +140,14 @@ export class ProjectBotLifecycle {
     if (!active || active.id !== generation) throw new Error('Project Bot run generation is no longer active')
     const cancelled = await this.dependencies.cancel(active.id)
     if (!cancelled) throw new Error('Project Bot run could not be stopped')
-    target.lastJobId = active.id
-    target.state = 'stopping'
-    target.generation = randomUUID()
-    target.updatedAt = new Date().toISOString()
-    target.lastAction = { action: 'stop', reason, actor: scope.ownerId, at: target.updatedAt, result: 'pending' }
-    await this.update((state) => ({ ...state }))
-    return { ...this.summary(target, scope), status: 'stopping' as const, stoppedGeneration: active.id }
+    const next = { ...target }
+    next.lastJobId = active.id
+    next.state = 'stopping'
+    next.generation = randomUUID()
+    next.updatedAt = new Date().toISOString()
+    next.lastAction = { action: 'stop', reason, actor: scope.ownerId, at: next.updatedAt, result: 'pending' }
+    await this.replace(new Map([[target, next]]))
+    return { ...this.summary(next, scope), status: 'stopping' as const, stoppedGeneration: active.id }
   }
 
   private async close(scope: ProjectBotLifecycleScope, target: ProjectBotRecord, generation: string, reason: string) {
@@ -154,25 +155,27 @@ export class ProjectBotLifecycle {
     const active = this.activeJob(scope, target)
     if (generation !== (active?.id ?? target.generation)) throw new Error('Project Bot generation is stale')
     if (active && !await this.dependencies.cancel(active.id)) throw new Error('Project Bot run could not be stopped before closing')
-    target.state = active ? 'closing' : 'closed'
-    target.lastJobId = active?.id ?? target.lastJobId
-    target.generation = randomUUID()
-    target.updatedAt = new Date().toISOString()
-    target.lastAction = { action: 'close', reason, actor: scope.ownerId, at: target.updatedAt,
+    const next = { ...target }
+    next.state = active ? 'closing' : 'closed'
+    next.lastJobId = active?.id ?? next.lastJobId
+    next.generation = randomUUID()
+    next.updatedAt = new Date().toISOString()
+    next.lastAction = { action: 'close', reason, actor: scope.ownerId, at: next.updatedAt,
       result: active ? 'pending' : 'confirmed' }
-    await this.update((state) => ({ ...state }))
-    return this.summary(target, scope)
+    await this.replace(new Map([[target, next]]))
+    return this.summary(next, scope)
   }
 
   private async restore(scope: ProjectBotLifecycleScope, target: ProjectBotRecord, generation: string, reason: string) {
     if (target.state !== 'closed') throw new Error('Project Bot is not closed')
     this.requireGeneration(target, generation)
-    target.state = 'open'
-    target.generation = randomUUID()
-    target.updatedAt = new Date().toISOString()
-    target.lastAction = { action: 'restore', reason, actor: scope.ownerId, at: target.updatedAt, result: 'confirmed' }
-    await this.update((state) => ({ ...state }))
-    return this.summary(target, scope)
+    const next = { ...target }
+    next.state = 'open'
+    next.generation = randomUUID()
+    next.updatedAt = new Date().toISOString()
+    next.lastAction = { action: 'restore', reason, actor: scope.ownerId, at: next.updatedAt, result: 'confirmed' }
+    await this.replace(new Map([[target, next]]))
+    return this.summary(next, scope)
   }
 
   private async reorder(scope: ProjectBotLifecycleScope, target: ProjectBotRecord, generation: string, position: number | undefined, reason: string) {
@@ -182,12 +185,13 @@ export class ProjectBotLifecycle {
     const without = scoped.filter((item) => item !== target)
     without.splice(Math.min(position - 1, without.length), 0, target)
     const now = new Date().toISOString()
-    without.forEach((item, index) => { item.position = index + 1 })
-    target.generation = randomUUID()
-    target.updatedAt = now
-    target.lastAction = { action: 'reorder', reason, actor: scope.ownerId, at: now, result: 'confirmed' }
-    await this.update((state) => ({ ...state }))
-    return this.summary(target, scope)
+    const changes = new Map(without.map((item, index) => [item, { ...item, position: index + 1 }]))
+    const next = changes.get(target) as ProjectBotRecord
+    next.generation = randomUUID()
+    next.updatedAt = now
+    next.lastAction = { action: 'reorder', reason, actor: scope.ownerId, at: now, result: 'confirmed' }
+    await this.replace(changes)
+    return this.summary(next, scope)
   }
 
   private requireGeneration(target: ProjectBotRecord, generation: string) {
@@ -251,13 +255,16 @@ export class ProjectBotLifecycle {
       && (item.state === 'stopping' || item.state === 'closing') && !this.activeJob(scope, item))
     if (!pending.length) return
     const now = new Date().toISOString()
-    for (const item of pending) {
+    const changes = new Map<ProjectBotRecord, ProjectBotRecord>()
+    for (const original of pending) {
+      const item = { ...original }
+      changes.set(original, item)
       item.state = item.state === 'closing' ? 'closed' : 'open'
       item.generation = randomUUID()
       item.updatedAt = now
       if (item.lastAction) item.lastAction = { ...item.lastAction, at: now, result: 'confirmed' }
     }
-    await this.update((state) => ({ ...state }))
+    await this.replace(changes)
   }
 
   async delivery(scope: Pick<ProjectBotLifecycleScope, 'projectId' | 'cwd'>, id: string) {
@@ -284,13 +291,18 @@ export class ProjectBotLifecycle {
     await this.loaded
   }
 
+  private replace(changes: Map<ProjectBotRecord, ProjectBotRecord>) {
+    return this.update((state) => ({ ...state, bots: state.bots.map((item) => changes.get(item) ?? item) }))
+  }
+
   private async update(change: (state: ProjectBotLifecycleState) => ProjectBotLifecycleState) {
-    this.writes = this.writes.catch(() => undefined).then(async () => {
+    const write = this.writes.then(async () => {
       const next = change(this.state)
       await writeProjectState(this.statePath, next)
       this.state = next
     })
-    await this.writes
+    this.writes = write.catch(() => undefined)
+    await write
   }
 }
 
