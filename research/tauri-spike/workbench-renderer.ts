@@ -203,40 +203,46 @@ function domainApi(domain: DesktopDomain): object {
           const key = JSON.stringify([projectId, cwd, conversationId])
           const version = ++revision
           if (cached?.key !== key) cached = undefined
-          const since = cached?.cursor ?? 0
+          let since = cached?.cursor ?? 0
           const results = new Map(cached?.rows)
           let offset = 0
           let restarts = 0
           let cursor: number | undefined
+          let activeIds: string[] | undefined
           while (true) {
             const args = [projectId, cwd, conversationId, offset]
             if (conversationId === projectBotConversationId(projectId)) args.push(since)
             const page = await request<{ rows: BotRecoveryResult[]; next?: number; cursor?: number; reset?: boolean; activeIds?: string[] }>(
               'headless:list-bot-results', args,
             )
+            if (version !== revision && page.cursor !== undefined) throw new Error('Bot result request superseded')
             if (!offset) {
               cursor = page.cursor
+              activeIds = page.activeIds
               if (page.reset || cursor === undefined) results.clear()
               else if (page.activeIds) {
                 const retained = new Set(page.activeIds)
                 for (const [id, row] of results) if (!retained.has(row.id)) results.delete(id)
               }
-            } else if (cursor !== page.cursor) {
-              // A result moved between pages. Restart from the last committed snapshot.
-              if (version !== revision) throw new Error('Bot result request superseded')
+            }
+            // Grants and global history eviction can change membership without advancing this project's cursor.
+            const moved = cursor !== page.cursor || activeIds?.length !== page.activeIds?.length
+              || activeIds?.some((id, index) => id !== page.activeIds?.[index])
+            if (!moved) for (const row of page.rows) mergeBotResult(results, row)
+            const received = activeIds && page.next === undefined
+              ? new Set([...results.values()].map(row => row.id)) : undefined
+            if (moved || (received && activeIds?.some(id => !received.has(id)))) {
               if (++restarts > 3) throw new Error('Bot results changed during pagination. Retry to refresh.')
               offset = 0
+              since = 0
               results.clear()
-              for (const [id, row] of cached?.key === key ? cached.rows : []) results.set(id, row)
               continue
             }
-            for (const row of page.rows) mergeBotResult(results, row)
             if (page.next === undefined) {
               if (version === revision && cursor !== undefined) cached = { key, cursor, rows: results }
               return [...results.values()]
             }
             if (page.next <= offset) throw new Error('Invalid bot result offset')
-            if (version !== revision && cursor !== undefined) throw new Error('Bot result request superseded')
             offset = page.next
           }
         }

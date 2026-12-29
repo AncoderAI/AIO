@@ -2,7 +2,33 @@ import { expect, it, vi } from 'vitest'
 
 vi.mock('../../src/main', () => ({}))
 
+it('rereads a restored grant and rejects a mixed snapshot when another project evicts history', async () => {
+  vi.resetModules()
+  const failed = { id: 'job:failed', source: 'bot', status: 'failed' }
+  const done = { id: 'agent', source: 'agent', status: 'completed' }
+  const both = [failed.id, done.id]
+  const invoke = vi.fn()
+    .mockResolvedValueOnce({ rows: [done], activeIds: [done.id], cursor: 7, reset: true })
+    .mockResolvedValueOnce({ rows: [], activeIds: both, cursor: 7 })
+    .mockResolvedValueOnce({ rows: [failed, done], activeIds: both, cursor: 7, reset: true })
+    .mockResolvedValueOnce({ rows: [failed], activeIds: both, cursor: 8, reset: true, next: 1 })
+    .mockResolvedValueOnce({ rows: [], activeIds: [done.id], cursor: 8, reset: true })
+    .mockResolvedValueOnce({ rows: [done], activeIds: [done.id], cursor: 8, reset: true })
+  vi.stubGlobal('window', { __TAURI__: { core: { invoke } } })
+  try {
+    await import('../../research/tauri-spike/workbench-renderer')
+    const read = () => window.prime.headless!.listBotResults!('p', '/repo', 'project-bot-p')
+    expect(await read()).toEqual([done])
+    expect(await read()).toEqual([failed, done])
+    expect(await read()).toEqual([done])
+    expect(invoke.mock.calls.map(([, request]) => request.args[4])).toEqual([0, 7, 0, 7, 7, 0])
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 it('replays scoped receipts after disconnect and replaces stale pages on cursor reset', async () => {
+  vi.resetModules()
   const bot = { id: 'job:one', status: 'idle' }
   const agent = { id: 'two', status: 'failed' }
   const invoke = vi.fn()
