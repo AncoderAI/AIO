@@ -190,6 +190,10 @@ export class ProjectResults {
     return { id: row.id, generation: row.generation, accepted: true }
   }
 
+  async usageSessions(projectId: string, cwd: string, named: Pick<NamedBotTaskService, 'usageSessions'>) {
+    return named.usageSessions(projectTaskOwner(projectId, cwd, coordinator(projectId, cwd)))
+  }
+
   async receipts(projectId: string, cwd: string, owns: Owns) {
     if (this.restoreFailed) throw new Error('Project Bot receipt history could not be restored')
     const owner = coordinator(projectId, cwd)

@@ -29,8 +29,8 @@ function requireFields(input: unknown, fields: string[]) {
 }
 
 export function validateProjectTaskBody(input: Record<string, unknown>, operation: 'plan' | 'input') {
-  if (operation === 'input') return requireFields(input, ['prompt', 'requestId', 'dependsOn'])
-  requireFields(input, ['tasks', 'requestId', 'dependsOn'])
+  if (operation === 'input') return requireFields(input, ['prompt', 'requestId', 'dependsOn', 'repository'])
+  requireFields(input, ['tasks', 'requestId', 'dependsOn', 'repository'])
   if (input.requestId !== undefined && !isContinuationId(input.requestId)) {
     throw new TypeError('Invalid dispatch request ID')
   }

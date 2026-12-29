@@ -324,3 +324,37 @@ it('resumes inside UTF-8 and orders a large profile history across read batches'
   expect(result.requests).toMatchObject({ total: 8501, items: [{ timestamp: now, app: 'omp' }, { timestamp: now - 1 }] })
   expect((await query({ page: 43, pageSize: 200 })).requests.items.at(-1)?.timestamp).toBe(now - 8500)
 })
+
+it('reconciles project usage before pagination and excludes unrelated and ambiguous matches', async () => {
+  const profile = join(home, 'project-scope')
+  const query = createUsageQuery({}, home, () => now, profile)
+  const dir = join(home, '.codex', 'sessions')
+  const session = (id: string) => ({ type: 'session_meta', payload: { id, model: 'demo' } })
+  const request = (requestId: string, count: number) => ({ ...event(tokens(count, 3, 2, 1), tokens(count === 27 ? 16 : count, 3, 2, 1)), requestId })
+  await file(dir, 'a.jsonl', lines(session('parent'), request('one', 11), request('one', 11), request('retry', 27)))
+  await file(dir, 'b.jsonl', lines(session('child'), request('two', 14)))
+  await recordUsage(profile, { ...proxy, cacheWriteTokens: 1, id: 'one', costUsd: 0 })
+  const scope = [
+    { agent: 'codex', session: 'parent', task: 'build', generation: 2 },
+    { agent: 'codex', session: 'child', task: 'test', generation: 1 },
+  ]
+  const baseline = await query()
+  expect(baseline.overview).toMatchObject({ requests: 3, cacheWriteTokens: 3, cacheReadTokens: 9,
+    inputTokens: 29, outputTokens: 6, totalTokens: 47, unpricedRequests: 2, costUsd: 0 })
+  await file(dir, 'foreign.jsonl', lines(session('foreign'), request('other', 101)))
+  const first = await query({ refresh: true, pageSize: 1 }, scope)
+  const second = await query({ pageSize: 1, page: 2 }, scope)
+  expect(first.overview).toEqual(baseline.overview)
+  expect(first.models).toEqual(baseline.models)
+  expect(first.trend).toEqual(baseline.trend)
+  expect(first.requests.total).toBe(3)
+  expect(first.requests.items).toEqual(baseline.requests.items.slice(0, 1))
+  expect(second.requests.items).toEqual(baseline.requests.items.slice(1, 2))
+  expect(first).toMatchObject({ project: { agents: { codex: baseline.overview },
+    tasks: { build: { requests: 2 }, test: { requests: 1 } } } })
+  expect((await query({}, [])).options).toEqual({ apps: [], providers: [], models: [] })
+  expect((await query({}, [...scope, scope[0]])).overview.requests).toBe(1)
+  expect((await query()).overview.requests).toBe(4)
+  await recordUsage(profile, { ...proxy, id: 'unrelated', inputTokens: 10, cacheWriteTokens: 1 })
+  expect((await query({ refresh: true }, scope)).overview.requests).toBe(2)
+})

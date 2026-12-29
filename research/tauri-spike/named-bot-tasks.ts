@@ -357,6 +357,14 @@ export class NamedBotTaskService {
     private readonly capacity?: NamedBotTaskCapacity,
   ) {}
 
+  async usageSessions(ownerId: string) {
+    await this.load()
+    await this.writes
+    return this.state.tasks.flatMap(task => task.ownerId === ownerId && task.resume
+      ? [{ task: task.task, agent: task.agent, session: task.resume, generation: task.generation }]
+      : [])
+  }
+
   async listResults(ownerId: string, includeRunning = false): Promise<BotRecoveryResult[]> {
     await this.load()
     const results = this.state.tasks.filter((task) => task.ownerId === ownerId).flatMap((task) => {

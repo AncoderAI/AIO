@@ -1,3 +1,7 @@
+import { recommend } from '../../research/tauri-spike/project-bot/routing'
+import { defaultBotModel } from '../../research/tauri-spike/bot-model'
+import { automation } from '../../research/tauri-spike/project-bot/automation'
+import { repositoryCatalog, repositoryChoice, repositoryLinks } from '../../research/tauri-spike/project-bot/repos'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -14,7 +18,7 @@ const authorize = async () => {}
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'aio-tools-'))
   const bundled: Record<string, string> = {}
-  for (const [tool, scripts] of Object.entries({ init: ['draft'], policy: ['policy'], git: ['track', 'status'], approvals: ['pending'] })) {
+  for (const [tool, scripts] of Object.entries({ init: ['draft'], policy: ['policy'], git: ['track', 'status'], approvals: ['pending'], automation: ['automation'], repos: ['plan', 'repository'], usage: [], routing: ['routing'] })) {
     const dir = 'research/tauri-spike/project-bot/skills/project-' + tool
     bundled[tool] = await readFile(dir + '/SKILL.md', 'utf8')
     for (const script of scripts) bundled[script + 'Script'] = await readFile(dir + '/scripts/' + script + '.mjs', 'utf8')
@@ -27,7 +31,7 @@ afterEach(async () => {
 })
 
 it('loads only authorized project instructions and propagates script failures', async () => {
-  for (const tool of ['init', 'policy', 'approvals', 'git']) expect(instructions(tool)).toContain('project-tool')
+  for (const tool of ['init', 'policy', 'approvals', 'git', 'usage', 'repos', 'automation', 'routing']) expect(instructions(tool)).toContain('project-tool')
   expect(() => instructions('draftScript')).toThrow()
   await expect(runSkill('pending', {}, root, signal)).rejects.toThrow('invalid_snapshot')
   vi.unstubAllGlobals()
@@ -142,4 +146,71 @@ it('PB12 rejects forks and ambiguous PRs and preserves failed checks', async () 
   expect(query([{ ...pr, isCrossRepository: true }])).toBeUndefined()
   expect(query([pr])?.checks[0].state).toBe('failed')
   await expect(runSkill('status', {}, root, signal)).rejects.toThrow('not_repository')
+})
+
+it('PB13 reserves once, replays native evidence and never retries an ambiguous outcome', async () => {
+  const request = { requestId: 'a', action: 'create', agentId: 'codex', parameters: { timezone: 'UTC' } }
+  const invoke = vi.fn(async () => ({ outcome: 'confirmed' as const, nativeId: 'one', state: 'active' }))
+  const provider = { operations: async () => ['create', 'query'], invoke }
+  const run = (input = request) => automation(root, 'p', root, input, signal, authorize, provider)
+  expect(await automation(root, 'p', root, request, signal, authorize)).toMatchObject({ decision: 'unsupported' })
+  await Promise.all([run(), run()])
+  expect(await run()).toMatchObject({ decision: 'confirmed', nativeId: 'one' })
+  expect(await run({ ...request, parameters: { timezone: 'other' } })).toMatchObject({ decision: 'conflict' })
+  expect(invoke).toHaveBeenCalledTimes(1)
+  invoke.mockRejectedValueOnce(new Error('disconnected'))
+  const second = { ...request, requestId: 'b' }
+  expect(await run(second)).toMatchObject({ decision: 'unknown' })
+  expect(await run(second)).toMatchObject({ decision: 'unknown' })
+  expect(invoke).toHaveBeenCalledTimes(2)
+})
+
+it('PB15 keeps same-name files isolated, rechecks branch and invalidates stale repository selections', async () => {
+  const paths = ['api', 'ui'].map(name => join(root, name))
+  for (const cwd of paths) {
+    execFileSync('git', ['init', '-b', 'main', cwd], { windowsHide: true })
+    await writeFile(join(cwd, 'index.ts'), cwd)
+  }
+  const grants = paths.map(cwd => ({ cwd, projectId: 'p' }))
+  const catalog = () => repositoryCatalog('p', grants, async () => true, signal)
+  const targets = await catalog()
+  expect(targets).toHaveLength(2)
+  const path = join(root, 'links.json')
+  const { repositoryId, worktreeId, branch } = targets[1]
+  const choice = { repositoryId, worktreeId, branch, version: 1 }
+  const linked = await repositoryLinks(path, paths[0], targets, { action: 'link', repositoryId, version: 0 })
+  const target = repositoryChoice(linked, choice)
+  expect(await readFile(join(target.cwd, 'index.ts'), 'utf8')).toBe(paths[1])
+  expect(() => repositoryChoice(linked, choice, paths[0])).toThrow()
+  execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/next'], { cwd: paths[1], windowsHide: true })
+  const changed = await repositoryLinks(path, paths[0], await catalog(), { action: 'list' })
+  expect(() => repositoryChoice(changed, choice)).toThrow()
+  await repositoryLinks(path, paths[0], targets, { action: 'unlink', repositoryId, version: 1 })
+  const latest = await repositoryLinks(path, paths[0], targets, { action: 'list' })
+  expect(() => repositoryChoice(latest, { ...choice, version: 2 })).toThrow()
+  expect(await readFile(join(target.cwd, 'index.ts'), 'utf8')).toBe(paths[1])
+  expect(await repositoryCatalog('p', grants, async () => false, signal)).toEqual([])
+})
+
+it('PB16 checks ordinary defaults, exclusive choices, capacity and quota without dispatch', async () => {
+  const model = defaultBotModel('codex')!
+  const agents = (['codex', 'pi', 'omp', 'grok-build'] as const).map(id => ({ id, label: id, ready: true }))
+  const evidence = {
+    agents, available: () => true, history: [], exhausted: async () => true,
+    models: async (agent: string) => agent === 'codex'
+      ? [{ id: model, label: model }, { id: 'other', label: 'Other' }]
+      : [{ id: 'mixed', label: 'Mixed', description: 'a/one → b/astra', route: { candidates: 2, strategy: 'order' as const } },
+        { id: 'plain', label: 'Plain' }],
+  }
+  const input = { task: 'review', prefer: 'price' }
+  const report = await recommend(root, signal, input, {}, evidence)
+  expect(report.eligible.map((row: { model: string }) => row.model)).toEqual([model, 'plain'])
+  expect(report.comparison).toBe('unknown')
+  expect(report.excluded).toContainEqual({ agent: 'omp', model: 'plain', reason: 'quota_exhausted' })
+  const explicit = { agent: 'codex' as const, model: 'other' }
+  expect((await recommend(root, signal, { ...input, ...explicit }, explicit, evidence)).eligible).toMatchObject([explicit])
+  const policy = { agent: 'pi' as const, model: 'plain' }
+  expect((await recommend(root, signal, input, policy, evidence)).eligible).toMatchObject([policy])
+  expect((await recommend(root, signal, input, policy, { ...evidence, available: () => false })).eligible).toEqual([])
+  expect((await recommend(root, signal, input, policy, { ...evidence, agents: [] })).eligible).toEqual([])
 })

@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises'
 import { measurementFile } from './capture'
 import { withDatabase } from './database'
 import { reconcile } from './dedup'
+import { scopedUsage, type UsageScope } from '../project-bot/usage'
 
 export { recordUsage } from './capture'
 
@@ -50,7 +51,8 @@ function matchedCost(raw: UsageRequest, matched: unknown, price: Price): UsageRe
   return { ...row, costUsd: other.costUsd, costSource: other.costSource, ...(other.costIsPartial && { costIsPartial: true }) }
 }
 
-async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q: UsageQuery, now: number): Promise<UsageResult> {
+async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q: UsageQuery, now: number, scope?: UsageScope): Promise<UsageResult> {
+  const project = scope && scopedUsage(scope, empty, add)
   const range = q.range ?? '24h'
   const start = range === 'all' ? Number.MIN_SAFE_INTEGER : now - windows[range] * hour
   const intervalMs = range === '24h' || range === '7d' ? hour : 24 * hour
@@ -93,11 +95,14 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
       await setImmediate()
     }
     const raw: UsageRequest = JSON.parse(String(item.data))
+    const owner = project?.owner(raw, item.matched)
+    if (project && !owner) continue
     group('a', raw.app)
     group('p', raw.provider)
     group('m', raw.model)
     if ((q.app && q.app !== raw.app) || (q.provider && q.provider !== raw.provider) || (q.model && q.model !== raw.model)) continue
     const row = matchedCost(raw, item.matched, price)
+    if (owner) project?.include(owner, row)
     if (overview.requests >= offset && items.length < pageSize) items.push(row)
     add(overview, row)
     group('p', row.provider, row)
@@ -109,7 +114,8 @@ async function aggregate(db: DatabaseSync, price: Price, skippedFiles: number, q
     asOf: now,
     overview,
     intervalMs,
-    skippedFiles,
+    skippedFiles: project ? 0 : skippedFiles,
+    ...(project && { project: project.summary() }),
     options: { apps: [], providers: [], models: [] },
     trend: [],
     providers: [],
@@ -177,7 +183,7 @@ export function createUsageQuery(env = process.env, home = homedir(), clock = Da
   let skipped = 0
   let queue = Promise.resolve()
   let price: Price
-  return (q: UsageQuery = {}): Promise<UsageResult> => {
+  return (q: UsageQuery = {}, scope?: UsageScope): Promise<UsageResult> => {
     const task = queue.then(() =>
       withDatabase(profile, async (db, temporary) => {
         if (!ready || temporary || q.refresh || !db.prepare('SELECT 1 FROM cursors LIMIT 1').get()) {
@@ -187,8 +193,8 @@ export function createUsageQuery(env = process.env, home = homedir(), clock = Da
           await reconcile(db)
           ready = !temporary
         }
-        const result = await aggregate(db, price, skipped, q, clock())
-        if (q.refresh && isDefaultUsageView(q) && result.requests.pageSize >= snapshotPageSize && !skipped) {
+        const result = await aggregate(db, price, skipped, q, clock(), scope)
+        if (!scope && q.refresh && isDefaultUsageView(q) && result.requests.pageSize >= snapshotPageSize && !skipped) {
           await publishUsageSnapshot(profile, result)
         }
         return result

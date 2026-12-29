@@ -110,6 +110,12 @@ export function parseBotCliArgs(argv: string[]): ParsedCommand | { help: true; t
   }
   const command = values.shift()
   const dependencies: Record<string, unknown> = {}
+  if (command === 'project-task-continue' && values.includes('--repository')) {
+    const index = values.indexOf('--repository')
+    if (values.lastIndexOf('--repository') !== index) fail('Duplicate --repository')
+    dependencies.repository = JSON.parse(values[index + 1])
+    values.splice(index, 2)
+  }
   if (command === 'project-send' || command === 'project-task-continue') {
     const index = values.indexOf('--depends-on')
     if (index >= 0) {
@@ -424,7 +430,7 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
     const plansPath = parsed.command === 'project-task-plan' ? '/v1/project-task-plans' : '/v1/task-plans'
     const requestId = typeof parsed.args.requestId === 'string' ? parsed.args.requestId : randomUUID()
     const send = () => request(baseUrl, token, plansPath, 'POST',
-      { tasks: parsed.args.tasks, requestId, dependsOn: parsed.args.dependsOn }, Math.max(timeoutMs, 30_000))
+      { tasks: parsed.args.tasks, requestId, dependsOn: parsed.args.dependsOn, repository: parsed.args.repository }, Math.max(timeoutMs, 30_000))
     const result = await send().catch((error) => {
       if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
       return send()
@@ -460,7 +466,7 @@ export async function requestBotControl(baseUrl: string, token: string, parsed: 
   if (parsed.command === 'task-continue' || parsed.command === 'project-task-continue') {
     const taskPath = parsed.command === 'project-task-continue' ? '/v1/project-tasks' : '/v1/tasks'
     return continueTask(baseUrl, token, taskPath, String(parsed.args.task), parsed.args.prompt, parsed.args.requestId,
-      namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs, parsed.args.dependsOn)
+      namedTaskWaitTimeout(parsed.args.timeoutMs), timeoutMs, parsed.args.dependsOn, parsed.args.repository)
   }
   if (typeof parsed.args.batchId === 'string') {
     path = `/v1/queues/${encodeURIComponent(parsed.args.batchId)}`
@@ -653,12 +659,12 @@ async function waitForCurrentTask(baseUrl: string, token: string, tasksPath: str
 }
 
 async function continueTask(baseUrl: string, token: string, tasksPath: string, task: string, prompt: unknown,
-  requestId: unknown = randomUUID(), waitMs: number, timeoutMs: number, dependsOn?: unknown) {
+  requestId: unknown = randomUUID(), waitMs: number, timeoutMs: number, dependsOn?: unknown, repository?: unknown) {
   if (!TASK_NAME.test(task)) fail('Named tasks require a valid task name')
   if (typeof prompt !== 'string' || !prompt.trim()) fail('Named task continuation requires a prompt')
   if (!isContinuationId(requestId)) fail('Invalid --request-id')
   const path = `${tasksPath}/${encodeURIComponent(task)}/input`
-  const send = () => request(baseUrl, token, path, 'POST', { prompt, requestId, dependsOn }, timeoutMs)
+  const send = () => request(baseUrl, token, path, 'POST', { prompt, requestId, dependsOn, repository }, timeoutMs)
   const admitted = await send().catch((error) => {
     if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error
     return send()
@@ -760,9 +766,10 @@ export async function runBotCli(argv: string[], env: NodeJS.ProcessEnv, stdin: R
       if (!plan || typeof plan !== 'object' || !('tasks' in plan) || !Array.isArray(plan.tasks)) {
         fail(invalidPlan)
       }
-      if (parsed.command === 'project-task-plan' && Reflect.ownKeys(plan).some((key) => key !== 'tasks' && key !== 'dependsOn')) {
-        fail('project-task-plan stdin only accepts a tasks array and optional dependsOn')
+      if (parsed.command === 'project-task-plan' && Reflect.ownKeys(plan).some((key) => key !== 'tasks' && key !== 'dependsOn' && key !== 'repository')) {
+        fail('project-task-plan stdin only accepts a tasks array and optional dependsOn and repository')
       }
+      if (parsed.command === 'project-task-plan' && 'repository' in plan) parsed.args.repository = plan.repository
       if (parsed.command === 'project-task-plan' && 'dependsOn' in plan) parsed.args.dependsOn = plan.dependsOn
       parsed.args.tasks = plan.tasks
     } else if (parsed.command === 'task-start' || parsed.command === 'task-continue' || parsed.command === 'project-task-continue' || parsed.command === 'project-send'

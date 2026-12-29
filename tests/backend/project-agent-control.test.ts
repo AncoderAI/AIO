@@ -362,3 +362,25 @@ describe('Project Bot Agent control', () => {
     expect(runs).toHaveLength(1)
   })
 })
+
+it('PB16 keeps ordinary and project dispatch aligned through explicit, default, resume and replacement turns', async () => {
+  const { ordinary, alpha, runs, tasks } = await fixture()
+  for (const [env, prefix] of [[ordinary.env, ''], [alpha.env, 'project-']] as const) {
+    const plan = (task: string, model?: string, replaces?: string) => runBotCli(
+      [prefix + 'task-plan', '--stdin', '--json'], env,
+      Readable.from([JSON.stringify({ tasks: [{ task, agent: 'codex', model, replaces, prompt: 'secret ' + randomUUID() }] })]))
+    await plan('review')
+    await tasks.waitForProject('alpha')
+    await runBotCli([prefix + 'task-continue', 'review', 'continue', '--json'], env)
+    await tasks.waitForProject('alpha')
+    await plan('replace', 'gpt-project', 'review')
+    await tasks.waitForProject('alpha')
+    await expect(plan('unavailable', 'missing')).rejects.toThrow()
+  }
+  expect(runs).toHaveLength(6)
+  const choices = runs.map(row => [row.agent, row.model, Boolean(row.resume)])
+  expect(choices.slice(0, 3)).toEqual(choices.slice(3))
+  expect(runs[1].resume).toBeTruthy()
+  expect(runs[4].resume).toBeTruthy()
+  expect(runs[1].resume).not.toEqual(runs[4].resume)
+})

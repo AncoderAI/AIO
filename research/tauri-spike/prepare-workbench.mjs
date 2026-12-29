@@ -83,6 +83,7 @@ async function projectTools() {
   const tools = {}
   for (const [name, scripts] of Object.entries({
     init: ['draft'], policy: ['policy'], approvals: ['pending'], git: ['status', 'track'],
+    usage: [], routing: ['routing'], automation: ['automation'], repos: ['plan', 'repository'],
   })) {
     const root = 'project-bot/skills/project-' + name + '/'
     tools[name] = (await readFile(local(root + 'SKILL.md'), 'utf8')).replace(/^---[\s\S]*?---\s*/, '')

@@ -18,6 +18,11 @@ const codexFallback = new Map<string, Rates>([
   ['gpt-6.3-astra', { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 }],
 ])
 
+export function codexInputRate(model: string) {
+  const rate = catalog.get('openai/' + model)?.input ?? codexFallback.get(model)?.input
+  return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : undefined
+}
+
 const catalog = new Map<string, Rates>()
 for (const provider of getProviders()) {
   for (const model of getModels(provider)) catalog.set(`${provider}/${model.id}`, { ...model.cost })

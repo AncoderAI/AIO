@@ -8,14 +8,14 @@ import { validProvider, writeProjectState } from './lifecycle'
 declare const AIO_PROJECT_TOOLS: Record<string, string>
 
 export function instructions(name: unknown) {
-  if (typeof name !== 'string' || !['init', 'policy', 'approvals', 'git'].includes(name)
+  if (typeof name !== 'string' || !['init', 'policy', 'approvals', 'git', 'usage', 'automation', 'repos', 'routing'].includes(name)
     || typeof AIO_PROJECT_TOOLS === 'undefined' || !AIO_PROJECT_TOOLS[name]?.trim()) {
     throw new Error('Project Skill unavailable')
   }
   return AIO_PROJECT_TOOLS[name]
 }
 
-export function runSkill(name: 'draft' | 'policy' | 'pending' | 'status' | 'track',
+export function runSkill(name: 'draft' | 'policy' | 'pending' | 'status' | 'track' | 'automation' | 'plan' | 'repository' | 'routing',
   input: unknown, cwd: string, signal: AbortSignal): Promise<Record<string, any>> {
   const script = AIO_PROJECT_TOOLS[name + 'Script']
   if (!script) throw new Error('Missing bundled project script')

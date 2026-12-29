@@ -2646,6 +2646,12 @@ function parseBotCliArgs(argv) {
   }
   const command = values.shift();
   const dependencies = {};
+  if (command === "project-task-continue" && values.includes("--repository")) {
+    const index = values.indexOf("--repository");
+    if (values.lastIndexOf("--repository") !== index) fail("Duplicate --repository");
+    dependencies.repository = JSON.parse(values[index + 1]);
+    values.splice(index, 2);
+  }
   if (command === "project-send" || command === "project-task-continue") {
     const index = values.indexOf("--depends-on");
     if (index >= 0) {
@@ -2974,7 +2980,7 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
       token,
       plansPath,
       "POST",
-      { tasks: parsed.args.tasks, requestId, dependsOn: parsed.args.dependsOn },
+      { tasks: parsed.args.tasks, requestId, dependsOn: parsed.args.dependsOn, repository: parsed.args.repository },
       Math.max(timeoutMs, 3e4)
     );
     const result = await send().catch((error) => {
@@ -3017,7 +3023,8 @@ async function requestBotControl(baseUrl, token, parsed, timeoutMs = 1e4) {
       parsed.args.requestId,
       namedTaskWaitTimeout(parsed.args.timeoutMs),
       timeoutMs,
-      parsed.args.dependsOn
+      parsed.args.dependsOn,
+      parsed.args.repository
     );
   }
   if (typeof parsed.args.batchId === "string") {
@@ -3204,12 +3211,12 @@ async function waitForCurrentTask(baseUrl, token, tasksPath, task, timeoutMs, re
   if (summary.status === "idle" || summary.status === "failed") return summary;
   return waitForNamedTask(baseUrl, token, task, summary, timeoutMs, tasksPath);
 }
-async function continueTask(baseUrl, token, tasksPath, task, prompt, requestId = (0, import_node_crypto3.randomUUID)(), waitMs, timeoutMs, dependsOn) {
+async function continueTask(baseUrl, token, tasksPath, task, prompt, requestId = (0, import_node_crypto3.randomUUID)(), waitMs, timeoutMs, dependsOn, repository) {
   if (!TASK_NAME.test(task)) fail("Named tasks require a valid task name");
   if (typeof prompt !== "string" || !prompt.trim()) fail("Named task continuation requires a prompt");
   if (!isContinuationId(requestId)) fail("Invalid --request-id");
   const path = `${tasksPath}/${encodeURIComponent(task)}/input`;
-  const send = () => request(baseUrl, token, path, "POST", { prompt, requestId, dependsOn }, timeoutMs);
+  const send = () => request(baseUrl, token, path, "POST", { prompt, requestId, dependsOn, repository }, timeoutMs);
   const admitted = await send().catch((error) => {
     if (!(error instanceof TypeError) && error.name !== "TimeoutError") throw error;
     return send();
@@ -3311,9 +3318,10 @@ async function runBotCli(argv, env, stdin = process.stdin) {
       if (!plan || typeof plan !== "object" || !("tasks" in plan) || !Array.isArray(plan.tasks)) {
         fail(invalidPlan);
       }
-      if (parsed.command === "project-task-plan" && Reflect.ownKeys(plan).some((key) => key !== "tasks" && key !== "dependsOn")) {
-        fail("project-task-plan stdin only accepts a tasks array and optional dependsOn");
+      if (parsed.command === "project-task-plan" && Reflect.ownKeys(plan).some((key) => key !== "tasks" && key !== "dependsOn" && key !== "repository")) {
+        fail("project-task-plan stdin only accepts a tasks array and optional dependsOn and repository");
       }
+      if (parsed.command === "project-task-plan" && "repository" in plan) parsed.args.repository = plan.repository;
       if (parsed.command === "project-task-plan" && "dependsOn" in plan) parsed.args.dependsOn = plan.dependsOn;
       parsed.args.tasks = plan.tasks;
     } else if (parsed.command === "task-start" || parsed.command === "task-continue" || parsed.command === "project-task-continue" || parsed.command === "project-send" || parsed.command === "workflow-start") parsed.args.prompt = value;

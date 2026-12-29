@@ -92,7 +92,8 @@ export interface BotQueueOptions {
   projectReceipts?(scope: { projectId: string; cwd: string }): Promise<import('../../src/types/api').BotRecoveryResult[]>
   projectMemory?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   executorDefaults?(projectId: string, cwd: string, agent: HeadlessProvider, model: string | undefined, signal: AbortSignal): Promise<{ model?: string; reasoningEffort?: string }>
-  projectTool?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
+  projectRepository?(scope: { projectId: string; cwd: string }, value: unknown, signal: AbortSignal, task?: string): Promise<{ cwd: string; projectId: string } | undefined>
+  projectTool?(scope: { projectId: string; cwd: string; ownerId: string }, data: Record<string, unknown>, signal: AbortSignal): Promise<unknown>
   acceptProject?(scope: { projectId: string; cwd: string }, data: Record<string, unknown>): Promise<unknown>
   readProject?(scope: { projectId: string; cwd: string }, command: ProjectBotCommand, query: ReturnType<typeof projectBotQuery>): Promise<unknown>
   acquireCapacity?(request: { projectId: string; ownerProjectId?: string; signal?: AbortSignal }): Promise<CapacityLease>
@@ -882,7 +883,7 @@ export class BotControlService {
     return loading
   }
 
-  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[], requestId?: string, project = false) {
+  private dispatchTasks(session: BotSession, tasks: BotDispatchTask[], requestId?: string, project = false, repository?: unknown) {
     const catalog = this.queueOptions?.catalog
     const namedTasks = this.queueOptions?.namedTasks
     if (!catalog || !namedTasks) throw new TypeError('Bot dispatch catalog is unavailable')
@@ -891,7 +892,8 @@ export class BotControlService {
     }
     if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
     const id = requestId ?? randomUUID()
-    const fingerprint = dispatchFingerprint(tasks)
+    const fingerprint = repository === undefined ? dispatchFingerprint(tasks)
+      : createHash('sha256').update(JSON.stringify([dispatchFingerprint(tasks), repository])).digest('hex')
     const previous = this.dispatchAdmissions.get(session.ownerId) ?? Promise.resolve()
     const admission = previous.then(async () => {
       session.closed.signal.throwIfAborted()
@@ -943,7 +945,11 @@ export class BotControlService {
           }
           const delegated = this.delegatedNamedTaskEnvironment(session, task)
           try {
-            started.push(await namedTasks.start(session.ownerId, session.cwd, session.projectId, {
+            const target = project && repository !== undefined && session.projectId
+              ? await this.queueOptions?.projectRepository?.({ cwd: session.cwd, projectId: session.projectId }, repository, session.closed.signal)
+              : undefined
+            if (repository !== undefined && !target) throw new Error('Repository admission unavailable')
+            started.push(await namedTasks.start(session.ownerId, target?.cwd ?? session.cwd, target?.projectId ?? session.projectId, {
               task, agent, model, prompt, replaces, environment: {}, ...(codexReasoningEffort ? { codexReasoningEffort } : {}),
               dispatchId: id, dispatchHash: fingerprint,
               trustedEnvironment: delegated.environment, onSettled: delegated.release,
@@ -988,6 +994,9 @@ export class BotControlService {
     return control.run(scope, async () => {
       await control.assertDispatch(scope, target)
       await this.checkDispatchContext(scope, data)
+      if (target?.kind === 'task' && this.queueOptions?.projectRepository) {
+        await this.queueOptions.projectRepository(scope, data.repository, session.closed.signal, target.task)
+      }
       session.closed.signal.throwIfAborted()
       return start()
     })
@@ -1019,7 +1028,7 @@ export class BotControlService {
         if (url.search) throw new TypeError('Expected JSON body only')
         const data = await body(request)
         checkProjectCredentials(data, this.tokens.keys())
-        const scope = { projectId: session.projectId, cwd: session.cwd }
+        const scope = { projectId: session.projectId, cwd: session.cwd, ownerId: session.ownerId }
         return json(response, 200, await waitInScope(session, response, signal => tool(scope, data, signal)))
       }
       if (url.pathname === '/v1/project-accept') {
@@ -1153,7 +1162,7 @@ export class BotControlService {
         if (!Array.isArray(tasks) || tasks.length > 16) throw new TypeError('Invalid dispatch plan')
         if (requestId !== undefined && !isContinuationId(requestId)) throw new TypeError('Invalid dispatch request ID')
         const start = () => this.dispatchTasks(session, tasks.map(dispatchTask),
-          typeof requestId === 'string' ? requestId : undefined, Boolean(agentPath))
+          typeof requestId === 'string' ? requestId : undefined, Boolean(agentPath), agentPath ? plan.repository : undefined)
         return json(response, 202, await (agentPath ? this.projectDispatch(session, undefined, start, plan) : start()))
       }
       if (workflowRoute) {
